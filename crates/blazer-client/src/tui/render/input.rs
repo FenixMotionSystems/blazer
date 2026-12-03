@@ -102,6 +102,24 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             ),
             theme.accent,
         )
+    } else if app.active_input_should_wait()
+        && !app
+            .active_session()
+            .is_some_and(|session| session.is_subagent)
+    {
+        // While the agent works the box is a choice between two moments, and
+        // no key on screen says which is which. Where the terminal cannot
+        // deliver Ctrl+Enter the label names the prefix that does (2026-12-03).
+        let key = if app.keyboard_enhanced {
+            "input-title-while-busy"
+        } else {
+            "input-title-while-busy-prefix"
+        };
+        let hint = crate::tui::i18n::t_simple(&app.lang, key);
+        (
+            format!(" {}{}{} ", spinner, hint, image_chip),
+            theme.primary,
+        )
     } else {
         (
             format!(" {}{}{} ", spinner, tr!(app, "input-title"), image_chip),
@@ -167,34 +185,42 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     };
 
     if let Some(queue_area) = queue_area {
-        let previews = app.queued_command_previews(queue_area.height as usize);
-        let mut lines = Vec::with_capacity(previews.len());
-        for (index, preview) in previews.into_iter().enumerate() {
-            if index == 0 {
-                lines.push(Line::from(vec![
-                    Span::styled("⏳ ", Style::default().fg(theme.warning)),
-                    // The space belongs here, not in the locale: Fluent trims
-                    // trailing whitespace off a value, so "En cola: " arrived
-                    // as "En cola:" and the preview came out welded to the
-                    // colon.
-                    Span::styled(
-                        format!("{} ", tr!(app, "in-queue")),
-                        Style::default().fg(theme.warning),
-                    ),
-                    // The first row is the one Ctrl+T would bring into the box.
-                    Span::styled("▶ ", Style::default().fg(theme.warning)),
-                    Span::styled(preview, Style::default().fg(theme.fg)),
-                    Span::styled(
-                        format!("  {}", tr!(app, "queue-edit-hint")),
-                        Style::default().fg(theme.fg_dim),
-                    ),
-                ]));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::styled("   ", Style::default()),
-                    Span::styled(preview, Style::default().fg(theme.fg)),
-                ]));
+        let rows = app.queued_command_rows(queue_area.height as usize);
+        // One column for the kind, so the words line up. Its width is the
+        // widest label in front, so a single «ya» does not start further left
+        // than the rest and the rows do not shuffle as the queue drains.
+        let label_width = rows
+            .iter()
+            .filter_map(|row| row.label.as_deref())
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap_or(0);
+        let mut lines = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            let mut spans: Vec<Span> = Vec::new();
+            match row.label {
+                Some(label) => {
+                    let padding = label_width.saturating_sub(UnicodeWidthStr::width(&*label));
+                    let color = if row.opens_now {
+                        theme.accent
+                    } else {
+                        theme.warning
+                    };
+                    spans.push(Span::styled(label, Style::default().fg(color)));
+                    spans.push(Span::raw(" ".repeat(padding + 2)));
+                }
+                // An order or a wake the app composed: no kind to show, but the
+                // same column, so the person's messages stay aligned.
+                None => spans.push(Span::raw(" ".repeat(label_width + 2))),
             }
+            if index == 0 {
+                // The row Ctrl+T would bring into the box.
+                spans.push(Span::styled("▶ ", Style::default().fg(theme.warning)));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(row.text, Style::default().fg(theme.fg)));
+            lines.push(Line::from(spans));
         }
         f.render_widget(Paragraph::new(lines), queue_area);
     }
@@ -769,6 +795,142 @@ mod input_render_tests {
         assert!(text.contains("▶ primera"), "first row marks the next out: {text}");
         assert!(text.contains("segunda (+2 img)"), "{text}");
         assert!(text.contains("tercera"), "{text}");
+    }
+
+    /// Renders the composer at a given size and returns everything on screen.
+    fn render_the_composer(app: &mut App, width: u16, height: u16) -> String {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, width, height);
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    /// Design of 2026-12-03 (B): «¿alguna forma de saber si un mensaje es para
+    /// el final o para en cuanto pueda?». The two kinds were painted exactly
+    /// alike, so there was none. Each row now says which one it is.
+    #[test]
+    fn the_queue_rows_say_at_the_end_or_now() {
+        use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+        let mut app = App::default();
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: "cambia el color del botón".into(),
+                images: vec![],
+            },
+            CommandPriority::Normal,
+        );
+        app.command_queue().push(
+            QueuedCommand::Reminder {
+                id: "r1".into(),
+                text: "mira también el log de ayer".into(),
+                images: vec![],
+            },
+            CommandPriority::Normal,
+        );
+
+        let text = render_the_composer(&mut app, 90, 6);
+        assert!(
+            text.contains('⏳') && text.contains("Al final"),
+            "the at-the-end row carries no label: {text}"
+        );
+        assert!(
+            text.contains('⚡') && text.contains("Ya"),
+            "the now row carries no label: {text}"
+        );
+    }
+
+    /// Same screen, other language: the labels are born in both.
+    #[test]
+    fn the_queue_labels_are_written_in_english_too() {
+        use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_en();
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: "change the button colour".into(),
+                images: vec![],
+            },
+            CommandPriority::Normal,
+        );
+        app.command_queue().push(
+            QueuedCommand::Reminder {
+                id: "r1".into(),
+                text: "look at yesterday's log".into(),
+                images: vec![],
+            },
+            CommandPriority::Normal,
+        );
+
+        let text = render_the_composer(&mut app, 90, 6);
+        assert!(text.contains("At the end"), "{text}");
+        assert!(text.contains("Now"), "{text}");
+        assert!(
+            !text.contains("Al final") && !text.contains("⚡ Ya"),
+            "Spanish leaked into the English screen: {text}"
+        );
+    }
+
+    /// A «ya» cannot be read while the agent waits for an answer: the label has
+    /// to say when it will be, or it reads as if it were stuck.
+    #[test]
+    fn a_now_message_waiting_for_an_answer_says_so() {
+        use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+        let mut app = App::default();
+        app.status = crate::tui::AppStatus::WaitingApproval;
+        app.command_queue().push(
+            QueuedCommand::Reminder {
+                id: "r1".into(),
+                text: "mira el log".into(),
+                images: vec![],
+            },
+            CommandPriority::Normal,
+        );
+
+        let text = render_the_composer(&mut app, 90, 6);
+        assert!(
+            text.contains("se leerá cuando contestes"),
+            "the now row promises a moment that has not come: {text}"
+        );
+    }
+
+    /// The key that makes a message wait at the end and the one that jumps it
+    /// to the next safe step are on the box, where the person is looking.
+    #[test]
+    fn while_the_agent_works_the_composer_title_says_what_each_key_does() {
+        let mut app = App::default();
+        app.keyboard_enhanced = true;
+        app.status = crate::tui::AppStatus::Generating;
+        app.active_session_mut().unwrap().is_agent_running = true;
+
+        let text = render_the_composer(&mut app, 90, 4);
+        assert!(text.contains("Enter: al final"), "{text}");
+        assert!(text.contains("Ctrl+Enter: ya"), "{text}");
+
+        // A terminal that cannot tell Ctrl+Enter from Enter gets the prefix
+        // that does the same thing, or the label would be a lie.
+        app.keyboard_enhanced = false;
+        let text = render_the_composer(&mut app, 90, 4);
+        assert!(text.contains("!reminder: ya"), "{text}");
+        assert!(!text.contains("Ctrl+Enter: ya"), "{text}");
+
+        // Idle, Enter sends at once: there is no choice to explain.
+        app.status = crate::tui::AppStatus::Ready;
+        app.active_session_mut().unwrap().is_agent_running = false;
+        let text = render_the_composer(&mut app, 90, 4);
+        assert!(!text.contains("Enter: al final"), "{text}");
     }
 
     #[test]

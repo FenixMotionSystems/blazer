@@ -929,6 +929,8 @@ where
 
     let mut app = App::new();
     app.terminal_profile = terminal_profile;
+    // The box explains Ctrl+Enter only where that chord can arrive.
+    app.keyboard_enhanced = keyboard_enhancement_enabled;
     let mut paste_burst = PasteBurst::default();
 
     // Resume a previous session if requested via --resume <id>

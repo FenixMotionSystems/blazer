@@ -199,6 +199,18 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// Whether the agent is stopped waiting for the person: an approval to
+    /// give, a question to answer. A «ya» cannot be read until they do, and
+    /// the queue row says so instead of promising a moment that has not come.
+    pub(super) fn agent_waits_for_the_person(&self) -> bool {
+        matches!(
+            self.status,
+            AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) || self.active_session().is_some_and(|s| {
+            !s.pending_approvals.is_empty() || s.pending_user_question.is_some()
+        })
+    }
+
     pub(super) fn display_mode_name(&self) -> &str {
         if self.is_chat_mode() {
             "chat"
