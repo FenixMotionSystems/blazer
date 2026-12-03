@@ -206,15 +206,23 @@ impl App {
     }
 
     pub(super) fn persist_focused_session_pair_in_dir(&mut self, sessions_dir: &Path) {
-        // Server sessions live on the server; their pair will travel with the
-        // request and be persisted through the session API (later step). Do
-        // not create a local ghost transcript for them here.
-        if self.resolved_connection_mode_snapshot() == "server" {
-            return;
-        }
         let Some(session) = self.active_session() else {
             return;
         };
+        // A server-mode session is still written here, on this machine: its
+        // transcript is the one it reopens from, so a `/model` mid-session has
+        // to land in it, or the reopen goes back to the first turn's pair (the
+        // ChatGPT session that came back on Inkling, 03-12). What must not
+        // happen is a ghost transcript for a session that has none yet: the
+        // first-turn flush writes that one.
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let Some(entry) = session.session.as_ref() else {
+                return;
+            };
+            if !blazer_core::session_file_path(sessions_dir, &entry.id).exists() {
+                return;
+            }
+        }
         if session.read_only || !session.model_pair_pending {
             return;
         }
