@@ -5684,8 +5684,10 @@ impl Agent {
             .use_builtin_agent(agent_type)
             // One result and done: this child's single answer is what the
             // coordinator reads, so the harness checks it opened something
-            // before it reports (see `reads_before_concluding`).
-            .concludes_once(true)
+            // before it reports (see `reads_before_concluding`) — except in a
+            // swarm turn, where the same tool gives birth to a live member that
+            // is addressed again and again.
+            .concludes_once(self.swarm_context.is_none())
             .resolved_runtime(&runtime)
             // Same durable runtime as the host, exactly as `spawn_swarm_member`
             // does it. Without this the child is built with `durable_events:
