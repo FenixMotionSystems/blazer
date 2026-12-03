@@ -1495,14 +1495,21 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
 }
 
 /// Attempt `stream_completion`, retrying the initial request when the provider
-/// emits a retryable error (HTTP 429 / 5xx-like) as its very first event.
+/// emits a retryable error (HTTP 429 / 5xx-like) before it has said anything.
 ///
 /// We can only retry *before* any tokens have been delivered: once the model
 /// starts streaming we have no safe way to resume mid-response. So this peeks
-/// the first event from the channel: if it is `StreamEvent::Error` with a
-/// retryable classification, we drop the receiver, back off, and start over.
-/// Otherwise we splice the peeked event back into a fresh channel that the
+/// the first meaningful event from the channel: if it is `StreamEvent::Error`
+/// with a retryable classification, we drop the receiver, back off, and start
+/// over. Otherwise we splice what was peeked back into a fresh channel that the
 /// caller drains normally.
+///
+/// "Meaningful" because the leading `Usage` events are not: the ChatGPT
+/// subscription emits its window frame (`x-codex-*`) before the provider has
+/// decided anything, so an attempt from ChatGPT ALWAYS opens with `Usage`.
+/// Looking only at the first event meant a 502 behind it was read as "no error"
+/// and handed through — nothing from ChatGPT was ever retried. Those frames are
+/// kept and replayed, so nothing the provider said is lost.
 ///
 /// Note: the underlying `LlmProvider::stream_completion` trait only surfaces
 /// errors as message strings — there are no HTTP headers reachable here, so
@@ -1535,70 +1542,89 @@ async fn stream_with_retry(
             limits,
         );
 
-        // Peek the first event.
-        let first = rx.recv().await;
-        match first {
-            Some(StreamEvent::Error { message }) => {
-                let kind = classify(None, &message);
-                if !is_retryable(kind) {
-                    // Not retryable — splice the error back and return.
-                    return splice_first(StreamEvent::Error { message }, rx);
+        // Peek past the leading `Usage` frames, up to the first event that
+        // says how the attempt is going. `leading` keeps them in order so the
+        // caller reads exactly what the provider sent.
+        let mut leading: Vec<StreamEvent> = Vec::new();
+        let mut first_error: Option<String> = None;
+        loop {
+            match rx.recv().await {
+                Some(StreamEvent::Usage(windows)) => {
+                    leading.push(StreamEvent::Usage(windows));
                 }
-                let is_last = attempt + 1 >= config.max_attempts;
-                if is_last {
-                    warn!(
-                        attempt = attempt + 1,
-                        max = config.max_attempts,
-                        "provider error after final retry: {message}"
-                    );
-                    return splice_first(StreamEvent::Error { message }, rx);
+                Some(StreamEvent::Error { message }) => {
+                    first_error = Some(message);
+                    break;
                 }
-                let delay = backoff_delay(attempt, &config);
+                Some(event) => {
+                    leading.push(event);
+                    break;
+                }
+                // Closed: with nothing but usage frames this is a stream that
+                // said nothing, handled below like any other empty attempt.
+                None => break,
+            }
+        }
+
+        if let Some(message) = first_error {
+            let kind = classify(None, &message);
+            if !is_retryable(kind) {
+                // Not retryable — splice the error back and return.
+                return splice_attempt(leading, Some(StreamEvent::Error { message }), rx);
+            }
+            let is_last = attempt + 1 >= config.max_attempts;
+            if is_last {
                 warn!(
                     attempt = attempt + 1,
                     max = config.max_attempts,
-                    delay_ms = delay.as_millis() as u64,
-                    "retryable provider error, backing off: {message}"
+                    "provider error after final retry: {message}"
                 );
-                last_error = Some(message);
-                // A stop during the wait ends the turn here, not after the
-                // backoff: the person asked for it and the slot should be free.
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = cancel.cancelled() => return empty_receiver(),
-                }
-                continue;
+                return splice_attempt(leading, Some(StreamEvent::Error { message }), rx);
             }
-            Some(event) => {
-                // First event is a normal token / done — splice it back.
-                return splice_first(event, rx);
+            let delay = backoff_delay(attempt, &config);
+            warn!(
+                attempt = attempt + 1,
+                max = config.max_attempts,
+                delay_ms = delay.as_millis() as u64,
+                "retryable provider error, backing off: {message}"
+            );
+            last_error = Some(message);
+            // A stop during the wait ends the turn here, not after the
+            // backoff: the person asked for it and the slot should be free.
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel.cancelled() => return empty_receiver(),
             }
-            None => {
-                // Channel closed with no events. Treat as transient and retry
-                // with backoff, matching the connection-error policy.
-                let is_last = attempt + 1 >= config.max_attempts;
-                if is_last {
-                    let msg = last_error
-                        .clone()
-                        .unwrap_or_else(|| "provider stream closed unexpectedly".to_string());
-                    return error_only_receiver(msg);
-                }
-                let delay = backoff_delay(attempt, &config);
-                warn!(
-                    attempt = attempt + 1,
-                    max = config.max_attempts,
-                    delay_ms = delay.as_millis() as u64,
-                    "provider stream closed with no events, retrying"
-                );
-                last_error = Some("provider stream closed unexpectedly".to_string());
-                // A stop during the wait ends the turn here, not after the
-                // backoff: the person asked for it and the slot should be free.
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = cancel.cancelled() => return empty_receiver(),
-                }
-                continue;
-            }
+            continue;
+        }
+
+        // The first meaningful event is a normal token / done (or there was
+        // none): splice what was peeked back. An attempt that said nothing at
+        // all is transient and retried with backoff, matching the
+        // connection-error policy.
+        if !leading.is_empty() {
+            return splice_attempt(leading, None, rx);
+        }
+        let is_last = attempt + 1 >= config.max_attempts;
+        if is_last {
+            let msg = last_error
+                .clone()
+                .unwrap_or_else(|| "provider stream closed unexpectedly".to_string());
+            return error_only_receiver(msg);
+        }
+        let delay = backoff_delay(attempt, &config);
+        warn!(
+            attempt = attempt + 1,
+            max = config.max_attempts,
+            delay_ms = delay.as_millis() as u64,
+            "provider stream closed with no events, retrying"
+        );
+        last_error = Some("provider stream closed unexpectedly".to_string());
+        // A stop during the wait ends the turn here, not after the
+        // backoff: the person asked for it and the slot should be free.
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = cancel.cancelled() => return empty_receiver(),
         }
     }
 
@@ -1607,15 +1633,25 @@ async fn stream_with_retry(
     )
 }
 
-/// Build a new receiver that yields `first` and then everything from `rest`.
-fn splice_first(
-    first: StreamEvent,
+/// Build a new receiver that yields what was peeked from an attempt (`leading`,
+/// then `extra` when the attempt ended on an error) and then everything left in
+/// `rest`.
+fn splice_attempt(
+    leading: Vec<StreamEvent>,
+    extra: Option<StreamEvent>,
     mut rest: mpsc::Receiver<StreamEvent>,
 ) -> mpsc::Receiver<StreamEvent> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        if tx.send(first).await.is_err() {
-            return;
+        for event in leading {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+        if let Some(event) = extra {
+            if tx.send(event).await.is_err() {
+                return;
+            }
         }
         while let Some(ev) = rest.recv().await {
             if tx.send(ev).await.is_err() {
@@ -4006,6 +4042,115 @@ mod tests {
             }
             other => panic!("expected the silence error, got {other:?}"),
         }
+    }
+
+    /// ChatGPT sends the window frame (`x-codex-*`) before the provider has
+    /// decided anything, so a failed attempt's FIRST event is `Usage`. The
+    /// relay only looked at that first event, classified it as no error at
+    /// all, and handed the failure through: nothing from ChatGPT was ever
+    /// retried, not even a 502. Codex retries the stream (up to five attempts,
+    /// `model-provider-info/src/lib.rs:74-75`).
+    struct UsageThenFailingProvider {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl LlmProvider for UsageThenFailingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Usage(vec![blazer_common::usage::UsageWindow {
+                        label: "5h".into(),
+                        used_percent: 12.0,
+                        window_minutes: 300,
+                        resets_at_unix: None,
+                    }]))
+                    .await;
+                if attempt == 0 {
+                    let _ = tx
+                        .send(StreamEvent::Error {
+                            message: blazer_common::stream_guard::stream_error_message(
+                                "The server had an error while processing your request \
+                                 (server_error)",
+                            ),
+                        })
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(StreamEvent::Token {
+                            content: "hola".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(StreamEvent::Done {
+                            tokens_predicted: 1,
+                            tokens_evaluated: 3,
+                            duration_ms: 1,
+                            finish_reason: Some("stop".into()),
+                        })
+                        .await;
+                }
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leading_usage_event_does_not_hide_a_transient_failure_from_the_retry() {
+        let provider = Arc::new(UsageThenFailingProvider {
+            attempts: Arc::new(AtomicUsize::new(0)),
+        });
+        let attempts = provider.attempts.clone();
+        let provider: Arc<dyn LlmProvider> = provider;
+        let mut rx = stream_with_retry(
+            provider,
+            ChatInput::default(),
+            relay_limits(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let mut tokens = String::new();
+        let mut usage_before_the_answer = 0;
+        let mut errored = None;
+        while let Some(event) = next(&mut rx).await {
+            match event {
+                StreamEvent::Usage(windows) => {
+                    assert_eq!(windows.len(), 1, "the window frame still travels");
+                    usage_before_the_answer += 1;
+                }
+                StreamEvent::Token { content } => tokens.push_str(&content),
+                StreamEvent::Error { message } => errored = Some(message),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the transient failure behind the usage frame was retried"
+        );
+        assert_eq!(errored, None, "the second attempt answered");
+        assert_eq!(tokens, "hola", "the answer that arrived is the one kept");
+        assert_eq!(
+            usage_before_the_answer, 1,
+            "the usage frame of the failed attempt is not lost"
+        );
     }
 
     #[test]
