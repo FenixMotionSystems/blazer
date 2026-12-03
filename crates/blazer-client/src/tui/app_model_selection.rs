@@ -1341,11 +1341,11 @@ fn chatgpt_session_app() -> App {
         let message = app.set_reasoning_effort_for_current_connection(Some("xhigh"));
 
         assert!(
-            message.contains("activo: Muy alto"),
+            message.contains("razonamiento: Muy alto"),
             "the same word the picker paints: {message}"
         );
         assert!(
-            !message.contains("activo: xhigh"),
+            !message.contains("razonamiento: xhigh"),
             "the confirmation is not the wire's word: {message}"
         );
     }
