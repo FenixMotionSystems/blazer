@@ -129,6 +129,46 @@ pub fn parse_link_state(
     }
 }
 
+/// What this tab makes of a key, as a value.
+///
+/// Routing (which key is the modal's) is written here, apart from doing (a
+/// request, a clipboard, a browser), so the legend can be checked against the
+/// handler without a server or a desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChatGptKey {
+    Close,
+    StartLogin,
+    Refresh,
+    Unlink,
+    CopyCode,
+    OpenBrowser,
+}
+
+/// The keys the legend of this tab announces, and nothing else.
+///
+/// A letter with Ctrl or Alt on it is never the tab's: `Ctrl+C` is the copy
+/// shortcut everywhere, and it must keep copying while the modal is open.
+pub(super) fn chatgpt_key_meaning(
+    modal: &ChatGptModal,
+    key: &crossterm::event::KeyEvent,
+) -> Option<ChatGptKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let linked = modal.link == ChatGptLink::Linked;
+    let pending = matches!(modal.link, ChatGptLink::Pending { .. });
+    match key.code {
+        KeyCode::Esc if plain => Some(ChatGptKey::Close),
+        KeyCode::Enter if plain && !linked => Some(ChatGptKey::StartLogin),
+        KeyCode::Char('r' | 'R') if plain => Some(ChatGptKey::Refresh),
+        KeyCode::Char('d' | 'D') if plain && linked => Some(ChatGptKey::Unlink),
+        KeyCode::Char('c' | 'C') if plain && pending => Some(ChatGptKey::CopyCode),
+        KeyCode::Char('o' | 'O') if plain && pending => Some(ChatGptKey::OpenBrowser),
+        _ => None,
+    }
+}
+
 impl App {
     /// Open the link flow. Reached from `/provider` by picking the ChatGPT
     /// entry, where every other provider would ask for an API key — there is no
@@ -241,13 +281,25 @@ impl App {
         }
     }
 
+    /// Whether this tab claims the key before the composer does.
+    ///
+    /// Its keys are the ones its legend announces (`chatgpt-keys`): Enter, Esc
+    /// and the four letters. Before this, they reached the modal only through
+    /// Enter's chain, so as characters they fell into the chat behind it and
+    /// the letter was typed while nothing happened here (audit of 03-12).
+    pub(super) fn chatgpt_takes_the_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        matches!(self.modal.as_ref(), Some(AppModal::ChatGpt(_)))
+            && self.handle_chatgpt_key(key)
+    }
+
     /// Returns true when the key was consumed by this modal.
     pub(super) fn handle_chatgpt_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
-        use crossterm::event::KeyCode;
         let Some(AppModal::ChatGpt(modal)) = self.modal.as_ref() else {
             return false;
         };
-        let linked = modal.link == ChatGptLink::Linked;
+        let Some(meaning) = chatgpt_key_meaning(modal, &key) else {
+            return false;
+        };
         let pending = match &modal.link {
             ChatGptLink::Pending {
                 user_code,
@@ -255,17 +307,17 @@ impl App {
             } => Some((user_code.clone(), verification_uri.clone())),
             _ => None,
         };
-        match key.code {
-            KeyCode::Esc => {
+        match meaning {
+            ChatGptKey::Close => {
                 self.modal = None;
             }
             // Enter starts a login, or does nothing once linked — unlinking is
             // deliberately a different key, so leaning on Enter cannot drop a
             // working credential.
-            KeyCode::Enter if !linked => self.start_chatgpt_link(),
-            KeyCode::Char('r') | KeyCode::Char('R') => self.refresh_chatgpt_link(),
-            KeyCode::Char('d') | KeyCode::Char('D') if linked => self.unlink_chatgpt(),
-            KeyCode::Char('c') | KeyCode::Char('C') if pending.is_some() => {
+            ChatGptKey::StartLogin => self.start_chatgpt_link(),
+            ChatGptKey::Refresh => self.refresh_chatgpt_link(),
+            ChatGptKey::Unlink => self.unlink_chatgpt(),
+            ChatGptKey::CopyCode => {
                 let copied = try_copy_to_clipboard(&pending.as_ref().unwrap().0);
                 if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
                     modal.code_copied = copied;
@@ -277,7 +329,7 @@ impl App {
                     crate::tui::i18n::t_simple(&self.lang, key).to_string(),
                 );
             }
-            KeyCode::Char('o') | KeyCode::Char('O') if pending.is_some() => {
+            ChatGptKey::OpenBrowser => {
                 let opened = open_external(&pending.as_ref().unwrap().1);
                 if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
                     modal.browser_opened = opened;
@@ -289,7 +341,6 @@ impl App {
                     crate::tui::i18n::t_simple(&self.lang, key).to_string(),
                 );
             }
-            _ => return false,
         }
         true
     }
@@ -443,5 +494,134 @@ mod tests {
         assert_eq!(chatgpt_code_toast(false).0, ToastKind::Error);
         assert_eq!(chatgpt_browser_toast(true).0, ToastKind::Success);
         assert_eq!(chatgpt_browser_toast(false).0, ToastKind::Error);
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use crate::tui::modals::AppModal;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn app_with_the_tab_open(pending: bool) -> App {
+        let mut app = App::default();
+        let mut modal = ChatGptModal::new();
+        if pending {
+            modal.link = ChatGptLink::Pending {
+                user_code: "FJKT-Q9W2".into(),
+                verification_uri: "https://auth.openai.com/codex/device".into(),
+            };
+        }
+        app.modal = Some(AppModal::ChatGpt(modal));
+        app
+    }
+
+    /// The legend of this tab announces `r`, `d`, `c` and `o`
+    /// (`modals/mod.rs`, `chatgpt-keys`). They reached the modal only through
+    /// Enter's chain, so as characters they fell into the chat behind it: the
+    /// letter was typed and nothing happened.
+    #[test]
+    fn the_letters_the_legend_names_reach_the_tab() {
+        let mut app = app_with_the_tab_open(true);
+        if let Some(s) = app.active_session_mut() {
+            s.input = "lo que estaba escribiendo".into();
+            s.input_cursor = s.input.len();
+        }
+
+        // `c` copies a code and touches no network. `r`, `d` and `o` take the
+        // same route — the table below pins that each one is this tab's — and
+        // they are not pressed here because they ask the server or open a
+        // browser. The route is the same for all four.
+        assert!(
+            app.chatgpt_takes_the_key(press(KeyCode::Char('c'))),
+            "the copy key is announced by the legend and must not fall to the composer"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "lo que estaba escribiendo",
+            "the letter must not be typed behind the modal"
+        );
+    }
+
+    /// A letter the tab does not answer is left to the composer: routing must
+    /// not turn the modal into a keyboard trap.
+    #[test]
+    fn a_letter_the_tab_does_not_answer_is_left_alone() {
+        let mut app = app_with_the_tab_open(true);
+        assert!(!app.chatgpt_takes_the_key(press(KeyCode::Char('x'))));
+        assert!(!app.chatgpt_takes_the_key(press(KeyCode::Char('1'))));
+    }
+
+    /// Ctrl+C is the copy shortcut, never the tab's `c`: it must keep copying
+    /// while the modal is open.
+    #[test]
+    fn control_c_is_not_the_tabs_c() {
+        let mut app = app_with_the_tab_open(true);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(
+            !app.chatgpt_takes_the_key(ctrl_c),
+            "Ctrl+C has to stay the copy shortcut"
+        );
+    }
+
+    /// The four letters the legend names, and what each one means in the two
+    /// states that have letters of their own. A key that is not in this table
+    /// is the composer's.
+    #[test]
+    fn the_legend_and_the_handler_agree_key_by_key() {
+        let pending = ChatGptModal {
+            link: ChatGptLink::Pending {
+                user_code: "FJKT-Q9W2".into(),
+                verification_uri: "https://auth.openai.com/codex/device".into(),
+            },
+            ..ChatGptModal::new()
+        };
+        let linked = ChatGptModal {
+            link: ChatGptLink::Linked,
+            ..ChatGptModal::new()
+        };
+        let meaning = |modal: &ChatGptModal, code| chatgpt_key_meaning(modal, &press(code));
+
+        assert_eq!(meaning(&pending, KeyCode::Char('r')), Some(ChatGptKey::Refresh));
+        assert_eq!(meaning(&linked, KeyCode::Char('r')), Some(ChatGptKey::Refresh));
+        assert_eq!(meaning(&linked, KeyCode::Char('d')), Some(ChatGptKey::Unlink));
+        assert_eq!(meaning(&pending, KeyCode::Char('c')), Some(ChatGptKey::CopyCode));
+        assert_eq!(meaning(&pending, KeyCode::Char('o')), Some(ChatGptKey::OpenBrowser));
+
+        // What does not apply is not swallowed: `d` on a code waiting would
+        // unlink nothing, and `c`/`o` with no code have nothing to offer.
+        assert_eq!(meaning(&pending, KeyCode::Char('d')), None);
+        assert_eq!(meaning(&linked, KeyCode::Char('c')), None);
+        assert_eq!(meaning(&linked, KeyCode::Char('o')), None);
+        assert_eq!(meaning(&linked, KeyCode::Char('q')), None, "q is not this tab's");
+
+        assert_eq!(meaning(&pending, KeyCode::Enter), Some(ChatGptKey::StartLogin));
+        assert_eq!(meaning(&linked, KeyCode::Enter), None, "Enter never unlinks");
+        assert_eq!(meaning(&pending, KeyCode::Esc), Some(ChatGptKey::Close));
+
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(
+            chatgpt_key_meaning(&pending, &ctrl_r),
+            None,
+            "Ctrl+R belongs to the app, not to this tab"
+        );
+    }
+
+    /// With the tab closed the same keys are the composer's.
+    #[test]
+    fn with_no_tab_open_nothing_is_claimed() {
+        let mut app = App::default();
+        for code in [
+            KeyCode::Char('r'),
+            KeyCode::Char('d'),
+            KeyCode::Char('c'),
+            KeyCode::Char('o'),
+        ] {
+            assert!(!app.chatgpt_takes_the_key(press(code)));
+        }
     }
 }
