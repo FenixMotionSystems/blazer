@@ -1611,11 +1611,19 @@ mod server_tool_mode_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.backend_refresh_tx = Some(tx);
 
-        // Turn 1: the cache is empty, so this reads the server.
+        // Turn 1: the cache is empty, so this asks the server and goes on with
+        // the text protocol it already assumed.
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Text
         );
+        let first = rx
+            .recv()
+            .await
+            .expect("the first read answers")
+            .expect("a state");
+        app.refreshing_backend = false;
+        app.update_server_backend_cache(first);
 
         // Between turns the person switched the model to native tools on the
         // server. Age the cache past its window, as a real pause would.
