@@ -2422,6 +2422,56 @@ mod queued_message_per_session_tests {
         assert!(hub.claim_next(&member_id).unwrap().is_none());
     }
 
+    /// An order keeps its panel too: `/lang` left waiting in the coordinator
+    /// cannot run while the member's panel is on screen, and it runs in the
+    /// coordinator when that panel is back in front.
+    ///
+    /// The audit of 03-12 asked for `push_from` on `QueuedCommand::SlashCommand`
+    /// because the queue was one for the whole app. Lote 56 removed the origin
+    /// with the shared queue (`782d7273`, `c39e7c4a`): what waits in a session's
+    /// queue is that session's, orders included. This is the guard for the
+    /// order half, which lote 56's own tests did not cover.
+    #[tokio::test]
+    async fn a_queued_order_runs_in_the_chat_it_was_typed_in() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
+        app.lang = crate::tui::i18n::lang_es();
+        app.status = AppStatus::Generating;
+        app.active_session_mut().unwrap().is_agent_running = true;
+        app.sessions["coord"].command_queue.push(
+            QueuedCommand::SlashCommand("/lang en".into()),
+            CommandPriority::Normal,
+        );
+        assert_eq!(
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "the order waits in the coordinator's queue"
+        );
+
+        // Alt+W to the idle member while the coordinator keeps working.
+        app.active_session_id = Some("member".into());
+        app.process_next_queued_command().await;
+        assert_eq!(
+            app.lang,
+            crate::tui::i18n::lang_es(),
+            "another panel's order must not run here"
+        );
+        assert_eq!(
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "and it is still waiting where it was typed"
+        );
+
+        app.active_session_id = Some("coord".into());
+        app.status = AppStatus::Ready;
+        app.process_next_queued_command().await;
+        assert_eq!(
+            app.lang,
+            crate::tui::i18n::lang_en(),
+            "it ran in its own chat"
+        );
+        assert!(app.sessions["coord"].command_queue.is_empty());
+    }
+
     /// A wake the app composes itself is queued in the session it is aimed at
     /// and drains there, like any order.
     #[tokio::test]
