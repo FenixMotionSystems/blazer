@@ -79,7 +79,7 @@ fn run_order_from_a_full_composer(line: &str, busy: bool) -> Option<String> {
 }
 
 /// One spelling per order. The family spellings resolve to these same rows
-/// (`/session new` is `/new`), so the table is the whole list.
+/// (`/conv new` is `/new`), so the table is the whole list.
 ///
 /// `/probe` is the one row left out: its handler talks to the provider over the
 /// network and needs a Tokio runtime to do it, which a test build has no
@@ -125,17 +125,17 @@ fn an_order_that_waits_its_turn_also_leaves_the_composer_empty() {
     );
 }
 
-/// A family spelling (`/session new`) is the row (`/new`) once normalised, and
+/// A family spelling (`/conv new`) is the row (`/new`) once normalised, and
 /// leaves the same empty box behind.
 #[test]
 fn a_family_spelling_empties_the_composer_too() {
     let _home = HomeGuard::new();
-    let mut app = app_with_composer_holding("/session new");
+    let mut app = app_with_composer_holding("/conv new");
     let key = app.active_session_id.clone().unwrap();
 
-    app.execute_or_queue_command("/session new".into());
+    app.execute_or_queue_command("/conv new".into());
 
-    assert_eq!(composer_dirt(&app, &key, "/session new"), None);
+    assert_eq!(composer_dirt(&app, &key, "/conv new"), None);
 }
 
 /// An order that did not come from the box — one launched from `/help`, or from

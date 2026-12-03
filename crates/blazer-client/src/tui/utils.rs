@@ -182,10 +182,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         handler: CommandHandler::Sync(SyncCommand::New),
     },
     CommandSpec {
-        name: "session",
-        short: "session",
+        // The family of the orders that rename, fork and hand a session over.
+        // It is NOT called `/session`: `/ses…` has to reach the picker first,
+        // and that name came before `/sessions` in this very table (03-12).
+        name: "conv",
+        short: "conv",
         aliases: &[],
-        desc: "cmddesc-session",
+        desc: "cmddesc-conv",
         when_busy: CommandWhenBusy::Immediate,
         needs_server: false,
         next_turn: false,
@@ -705,8 +708,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         // Taking a session over — between two windows of this machine or
         // between two computers — belongs to the session, not to remote
-        // control (decided 02-12): it is `/session take`, and `/take` is its
-        // shortcut the way `/fork` is `/session fork`'s. `/remote` does not
+        // control (decided 02-12): it is `/conv take`, and `/take` is its
+        // shortcut the way `/fork` is `/conv fork`'s. `/remote` does not
         // reach it: the alias was retired on 03-12.
         name: "take",
         short: "take",
@@ -1975,12 +1978,12 @@ mod command_prompt_tests {
             // And the family that used to hold them no longer repeats them.
             let session = section
                 .lines()
-                .find(|line| line.starts_with("- /session ") || line.starts_with("- /session ("))
+                .find(|line| line.starts_with("- /conv ") || line.starts_with("- /conv ("))
                 .expect("the session family keeps a line");
             for name in ["new", "clear", "compact", "sessions"] {
                 assert!(
                     !session.contains(name),
-                    "/session still carries the daily /{name}: {session}"
+                    "/conv still carries the daily /{name}: {session}"
                 );
             }
         }

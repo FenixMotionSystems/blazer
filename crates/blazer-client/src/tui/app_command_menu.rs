@@ -6,7 +6,7 @@ impl App {
             .active_session()
             .map_or(String::new(), |s| s.input.clone());
         let Some(prefix) = slash_menu_query(&input) else {
-            // `/session <prefix>`: what the family holds, so the spelling is
+            // `/conv <prefix>`: what the family holds, so the spelling is
             // learned while it is being typed.
             let Some((family, sub_prefix)) =
                 crate::tui::command_families::family_being_typed(&input)
@@ -32,7 +32,7 @@ impl App {
     }
 
     /// How a chosen row is written in the composer: the family spelling while a
-    /// family is being typed (`/session new`), the row's own name otherwise.
+    /// family is being typed (`/conv new`), the row's own name otherwise.
     pub(super) fn command_menu_spelling(&self, row_name: &str) -> String {
         let input = self
             .active_session()
@@ -199,13 +199,45 @@ pub(super) fn mention_absolute_path(root: &str, hit: &str) -> String {
 mod family_menu_tests {
     use super::*;
 
+    /// `/ses` is how a person asks for the session picker: it is the only one
+    /// there. `/conv` used to come first — an order no other harness has,
+    /// offered above the picker the person was reaching for (03-12).
+    #[test]
+    fn slash_ses_offers_the_session_picker_first() {
+        for typed in ["/ses", "/sess", "/sessi", "/sessio", "/sessions"] {
+            let mut app = App::default();
+            app.active_session_mut().unwrap().input = typed.to_string();
+            let rows = app.filtered_commands();
+            let first = rows
+                .first()
+                .map(|index| COMMANDS[*index].name)
+                .unwrap_or_default();
+            assert_eq!(first, "sessions", "{typed} offered /{first} first");
+        }
+    }
+
+    /// And no order keeps a name that starts with `ses` except the picker.
+    #[test]
+    fn nothing_but_the_picker_is_spelled_ses() {
+        for spec in COMMANDS {
+            for token in spec.tokens() {
+                if token.starts_with("ses") {
+                    assert_eq!(
+                        token, "sessions",
+                        "/{token} still answers to ses…: the picker must be alone"
+                    );
+                }
+            }
+        }
+    }
+
     /// Typing the space after a family name turns the menu into that family's
     /// subcommands, written the family's way — this is what teaches
-    /// `/session new` without a manual.
+    /// `/conv new` without a manual.
     #[test]
     fn the_menu_offers_the_family_subcommands_while_the_family_is_typed() {
         let mut app = App::default();
-        app.active_session_mut().unwrap().input = "/session ".to_string();
+        app.active_session_mut().unwrap().input = "/conv ".to_string();
 
         let rows = app.filtered_commands();
         let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
@@ -213,9 +245,9 @@ mod family_menu_tests {
             names,
             vec!["new", "sessions", "rename", "compact", "clear", "rewind", "fork", "take"]
         );
-        assert_eq!(app.command_menu_spelling("new"), "/session new");
+        assert_eq!(app.command_menu_spelling("new"), "/conv new");
 
-        app.active_session_mut().unwrap().input = "/session co".to_string();
+        app.active_session_mut().unwrap().input = "/conv co".to_string();
         let rows = app.filtered_commands();
         let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
         assert_eq!(names, vec!["compact"]);
@@ -295,7 +327,7 @@ mod family_menu_tests {
     }
 
     /// `/compact` is a row of its own, offered by the name the other harnesses
-    /// use, and its subcommands hang from it the same way `/session`'s do.
+    /// use, and its subcommands hang from it the same way `/conv`'s do.
     #[test]
     fn compacting_is_offered_by_its_own_name_and_teaches_its_subcommands() {
         let mut app = App::default();

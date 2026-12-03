@@ -6,7 +6,7 @@ use regex::RegexBuilder;
 /// The command a help entry launches, or `None` if it only explains.
 ///
 /// The order is a field of the entry, never a token fished out of a translated
-/// title: `/session take, /take` is two orders in one line, and reading the
+/// title: `/conv take, /take` is two orders in one line, and reading the
 /// first slash found ran the wrong one. Only `Comando` and `Modo` entries carry
 /// a command at all (shortcuts and concepts describe, they cannot run).
 pub(super) fn help_entry_command(entry: &HelpEntry) -> Option<String> {
@@ -171,7 +171,7 @@ impl App {
     /// the highlighted order, and of nothing else), and `Ctrl+E` runs the order
     /// the sheet describes. Running an order from the list of orders was one
     /// keypress away from reading it, and the wrong row one arrow away from
-    /// that, which is how the `/take` row ended up launching `/session`.
+    /// that, which is how the `/take` row ended up launching `/conv`.
     ///
     /// `false` = not the help modal, or a key it does not answer.
     pub(super) fn handle_help_key(&mut self, key: KeyEvent) -> bool {
@@ -620,9 +620,9 @@ mod tests {
 
         assert!(app.help_detail_open(), "click answers the same as Enter");
     }
-    /// The `/take` row ran `/session`.
+    /// The `/take` row ran `/conv`.
     ///
-    /// The order used to be guessed from the translated title — «/session take,
+    /// The order used to be guessed from the translated title — «/conv take,
     /// /take» — and the first slash token won. An entry now carries the order
     /// it launches, and the title is only what you read.
     #[test]
@@ -637,7 +637,7 @@ mod tests {
             .map(|token| token.trim_end_matches(',').to_string());
         assert_eq!(
             derived.as_deref(),
-            Some("/session"),
+            Some("/conv"),
             "the title still names the family first; that is the trap"
         );
 
