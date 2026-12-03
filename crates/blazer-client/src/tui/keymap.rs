@@ -96,6 +96,10 @@ impl super::App {
         action: InputAction,
         clipboard: &mut dyn Clipboard,
     ) -> bool {
+        // A paste or a line break is a keystroke like any other: the guard has
+        // to see it, or a prompt that appears right after one is born armed
+        // and the next Enter answers it instead of the message.
+        self.note_key_for_prompt_guard(std::time::Instant::now());
         match action {
             InputAction::PasteText(text) => {
                 if !self.startup_complete {
@@ -437,4 +441,41 @@ mod apply_tests {
         );
     }
 
+    /// Review of lot 61 (A1): a paste is a keystroke. It used to leave the
+    /// guard's clock at the last typed character, so a permission born right
+    /// after the paste was armed and the next Enter approved a tool.
+    #[test]
+    fn a_paste_right_before_a_permission_does_not_arm_it() {
+        use std::time::{Duration, Instant};
+
+        let mut app = app_ready();
+        let mut clipboard = FakeClipboard::empty();
+        // The person typed this line five seconds ago and has been reading
+        // it since; the paste is the only thing that happened now.
+        app.prompt_guard
+            .take_key(Instant::now() - Duration::from_secs(5));
+
+        app.apply_input_action(InputAction::PasteText("dos\nlineas".into()), &mut clipboard);
+
+        app.active_session_mut().unwrap().pending_approvals =
+            vec![crate::tui::models::PendingApproval {
+                id: "tool-1".into(),
+                tool_name: "run_command".into(),
+                args: serde_json::json!({ "command": "cargo test" }),
+                risk_warning: None,
+            }];
+        let prompt = app.pending_prompt_id();
+        app.prompt_guard
+            .observe(prompt.as_deref(), Instant::now() + Duration::from_millis(300));
+
+        assert!(
+            !app.prompt_has_keyboard(),
+            "the paste was 300 ms ago: Enter was meant for the message, not the permission"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "dos\nlineas",
+            "the paste landed in the composer like any other paste"
+        );
+    }
 }

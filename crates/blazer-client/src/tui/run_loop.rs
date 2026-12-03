@@ -1736,18 +1736,13 @@ where
                                 app.apply_input_action(action, &mut clipboard);
                                 continue;
                             };
-                            {
-                                let now = Instant::now();
-                                // The prompt may have appeared since the last
-                                // frame, and its birth decision depends on when
-                                // the previous key was — so look at it BEFORE
-                                // this key becomes the last one. A prompt that
-                                // shows up 3 s into silence is live for this
-                                // very key; one that interrupts typing is not.
-                                let prompt_id = app.pending_prompt_id();
-                                app.prompt_guard.observe(prompt_id.as_deref(), now);
-                                app.prompt_guard.take_key(now);
-                            }
+                            // The prompt may have appeared since the last
+                            // frame, and its birth decision depends on when
+                            // the previous key was — so look at it BEFORE
+                            // this key becomes the last one. A prompt that
+                            // shows up 3 s into silence is live for this
+                            // very key; one that interrupts typing is not.
+                            app.note_key_for_prompt_guard(Instant::now());
                             // The keyboard is steering now: the pointer resting over a
                             // list no longer decides the highlight.
                             app.modal_pointer = false;
