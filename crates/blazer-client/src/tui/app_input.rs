@@ -177,6 +177,13 @@ impl App {
             Some(s) => s,
             None => return false,
         };
+        // First press of the run: the history on disk is this project's, and
+        // the arrows are the only thing that asks for it.
+        if s.input_history.is_empty() {
+            if let Some(project) = App::history_project(s) {
+                s.input_history = crate::tui::prompt_history::load(&project);
+            }
+        }
         if s.input_history.is_empty() {
             return false;
         }
