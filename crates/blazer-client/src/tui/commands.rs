@@ -2189,7 +2189,7 @@ mod family_dispatch_tests {
     /// `/remote take` does not exist any more (decided 03-12: «quítalo ya»).
     /// The family answers the line it answers for any word it does not know,
     /// it does not take anything, and it does not name a spelling that is
-    /// gone: `/session take` — or its shortcut `/take` — is the only way.
+    /// gone: `/conv take` — or its shortcut `/take` — is the only way.
     #[test]
     fn the_remote_family_does_not_take_sessions() {
         let mut app = App::default();
@@ -2216,13 +2216,13 @@ mod family_dispatch_tests {
         assert_eq!(user_messages(&app), 0, "nothing reaches the model");
     }
 
-    /// `/session take` and its shortcut `/take` are the same order, and the
+    /// `/conv take` and its shortcut `/take` are the same order, and the
     /// shortcut is the only one of the two that `/remote` does not answer.
     #[test]
     fn taking_a_session_is_the_session_family_and_its_shortcut() {
         let mut by_family = App::default();
         by_family.lang = lang_es();
-        by_family.handle_command("/session take");
+        by_family.handle_command("/conv take");
         let mut by_shortcut = App::default();
         by_shortcut.lang = lang_es();
         by_shortcut.handle_command("/take");
@@ -2230,7 +2230,7 @@ mod family_dispatch_tests {
         assert_eq!(system_messages(&by_family), system_messages(&by_shortcut));
     }
 
-    /// `/session clear` and `/clear` are one order written two ways.
+    /// `/conv clear` and `/clear` are one order written two ways.
     #[test]
     fn a_family_spelling_does_the_same_as_its_shortcut() {
         let mut by_shortcut = App::default();
@@ -2238,7 +2238,7 @@ mod family_dispatch_tests {
         by_shortcut.handle_command("/clear");
         let mut by_family = App::default();
         by_family.lang = lang_es();
-        by_family.handle_command("/session clear");
+        by_family.handle_command("/conv clear");
 
         assert!(!last_message(&by_shortcut).trim().is_empty());
         assert_eq!(last_message(&by_shortcut), last_message(&by_family));
@@ -2265,11 +2265,11 @@ mod family_dispatch_tests {
     fn a_bare_family_lists_its_subcommands_and_is_not_a_message() {
         let mut app = App::default();
         app.lang = lang_es();
-        app.handle_command("/session");
+        app.handle_command("/conv");
 
         let answer = last_message(&app);
-        assert!(answer.contains("/session new"), "{answer}");
-        assert!(answer.contains("/session compact"), "{answer}");
+        assert!(answer.contains("/conv new"), "{answer}");
+        assert!(answer.contains("/conv compact"), "{answer}");
         assert_eq!(user_messages(&app), 0, "nothing was sent as a user message");
     }
 
@@ -2279,15 +2279,15 @@ mod family_dispatch_tests {
     fn an_unknown_subcommand_answers_with_the_list() {
         let mut app = App::default();
         app.lang = lang_es();
-        app.handle_command("/session inventado");
+        app.handle_command("/conv inventado");
 
         let answer = last_message(&app);
         assert!(answer.contains("inventado"), "{answer}");
-        assert!(answer.contains("/session new"), "{answer}");
+        assert!(answer.contains("/conv new"), "{answer}");
         assert_eq!(user_messages(&app), 0);
     }
 
-    /// While the agent works, `/session compact` must wait for the turn like
+    /// While the agent works, `/conv compact` must wait for the turn like
     /// `/compact`: the queue keeps the row's spelling, not the family's.
     #[test]
     fn a_family_spelling_is_routed_and_queued_as_its_row() {
@@ -2295,7 +2295,7 @@ mod family_dispatch_tests {
         app.lang = lang_es();
         app.status = AppStatus::Generating;
 
-        app.execute_or_queue_command("/session compact".to_string());
+        app.execute_or_queue_command("/conv compact".to_string());
         assert!(
             matches!(
                 app.command_queue().peek(),
@@ -2305,8 +2305,8 @@ mod family_dispatch_tests {
         );
 
         // A family that answers on the screen runs at once, even mid-turn.
-        app.execute_or_queue_command("/session".to_string());
-        assert!(last_message(&app).contains("/session new"));
+        app.execute_or_queue_command("/conv".to_string());
+        assert!(last_message(&app).contains("/conv new"));
     }
 }
 

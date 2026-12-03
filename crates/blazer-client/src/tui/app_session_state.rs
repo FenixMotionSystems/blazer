@@ -1477,7 +1477,7 @@ impl App {
                 session.input_draft.clear();
             }
         }
-        // The family spelling is normalised BEFORE routing: `/session compact`
+        // The family spelling is normalised BEFORE routing: `/conv compact`
         // has to wait for the turn like `/compact`, and the queue must hold
         // the row's spelling.
         let cmd = match crate::tui::command_families::normalize_command_line(&cmd) {

@@ -14,7 +14,7 @@ use blazer_core::peer_sessions::{PeerHome, PeerMessage, PeerRegistration, PeerSt
 impl App {
     /// Register every session of this window, by name, with the state it is in
     /// right now. Called once per frame: a handful of hash lookups, and it
-    /// keeps names honest after `/session rename` and `/new` without threading
+    /// keeps names honest after `/conv rename` and `/new` without threading
     /// a call through every command.
     pub(super) fn sync_peer_sessions(&mut self) {
         for (id, session) in &self.sessions {

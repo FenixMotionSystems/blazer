@@ -91,13 +91,13 @@ is an order of its own, with that name: `/compact`, `/clear`, `/new`, `/sessions
 `crates/blazer-client/src/tui/command_families.rs`. It appears in the
 autocomplete and in `/help` with that name, and the coordinator's prompt lists it
 by that name. A family groups the rare spellings; it never hides a daily one,
-and a daily order keeps its family spelling as a synonym (`/session compact` is
+and a daily order keeps its family spelling as a synonym (`/conv compact` is
 `/compact`).
 
 | Family | Groups |
 |---|---|
 | `/compact` | `undo` |
-| `/session` | `rename`, `fork`, `take` |
+| `/conv` | `rename`, `fork`, `take` |
 | `/model` | `models`, `effort`, `maxoutput`, `toolmode`, `generation` |
 | `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
@@ -110,6 +110,12 @@ Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
 subcommand of an existing family goes there; only one used every day gets a name
 of its own, and it takes the name the other harnesses use when the order exists
 there too.
+
+**No order is named `/session`.** `/ses…` has to reach `/sessions`, the picker,
+first: a family called `/session` sat above it in the autocomplete and offered an
+order no other harness has (03-12). The session family is `/conv`; its spells
+(`/conv rename`, `/conv fork`, `/conv take`) are synonyms of `/rename`, `/fork`
+and `/take`, and every one of them is still there by its own name.
 
 What follows from the rule:
 

@@ -1725,8 +1725,8 @@ pub struct HelpEntry {
     pub summary_key: &'static str,
     pub detail_key: &'static str,
     /// The order this entry launches, written down here and never guessed from
-    /// a translated title. `/session take, /take` is two orders in one line and
-    /// the first token used to win, so the `/take` row ran `/session`.
+    /// a translated title. `/conv take, /take` is two orders in one line and
+    /// the first token used to win, so the `/take` row ran `/conv`.
     pub command: Option<&'static str>,
 }
 
@@ -1758,10 +1758,10 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
-            title_key: "help-cmd-session-title",
-            summary_key: "help-cmd-session-summary",
-            detail_key: "help-cmd-session-detail",
-            command: Some("/session"),
+            title_key: "help-cmd-conv-title",
+            summary_key: "help-cmd-conv-summary",
+            detail_key: "help-cmd-conv-detail",
+            command: Some("/conv"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
@@ -4539,7 +4539,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             }
             if let Some((machine, connected)) = remote_rows.get(&entry.id) {
                 // Which computer has it, and whether it is there right now:
-                // the two things that decide whether `/session take` can ask it
+                // the two things that decide whether `/conv take` can ask it
                 // to let go.
                 let label = if *connected {
                     format!(" {machine}")
