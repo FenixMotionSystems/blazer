@@ -665,13 +665,24 @@ async fn resolve_relay_provider(
         Option<SlotHandle>,
         ResolvedPair,
     ),
-    String,
+    RelayResolveError,
 > {
+    // A pair, or nothing at all. `provider_handle_for_request(None, None)`
+    // answers with the ACTIVE provider — that is the silent fallback this
+    // rule exists to remove.
+    if !names_a_pair(provider_id, model) {
+        return Err(RelayResolveError::no_pair());
+    }
     let handle = state
         .backend
         .provider_handle_for_request(provider_id, model)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RelayResolveError {
+            message: error.to_string(),
+            // The caller named a pair and it did not resolve: their mistake,
+            // and the message says which half.
+            names_a_missing_pair: true,
+        })?;
     // `provider_handle_for_request` hands back a client built for exactly the
     // pair asked for, and caches it. Rebuilding here would construct a second
     // client per request and throw away the cached one, on the hottest path
@@ -813,6 +824,16 @@ fn turn_state_cell(request: &OpenAiChatRequest) -> Arc<blazer_common::llm::TurnS
         cell.remember(token);
     }
     cell
+}
+
+/// Whether a relayed request names a route at all.
+///
+/// Blank counts as absent: a UI that writes an empty field has not chosen a
+/// provider, and treating `Some("")` as a route would send the request to the
+/// provider called "" — or, worse, quietly to the active one.
+fn names_a_pair(provider_id: Option<&str>, model: Option<&str>) -> bool {
+    let named = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty());
+    named(provider_id).is_some() || named(model).is_some()
 }
 
 fn blazer_slot_fields(request: &OpenAiChatRequest) -> (Option<String>, CallKind) {
@@ -1778,6 +1799,30 @@ mod tests {
         }))
         .expect("the request parses");
         assert_eq!(turn_state_cell(&plain).token(), None);
+    }
+
+    /// A relayed request without a pair is refused, and the sentence says what
+    /// is missing — in both languages, because it reaches a screen.
+    ///
+    /// The old behaviour was `provider_handle_for_request(None, None)`, i.e. the
+    /// server's ACTIVE provider: whatever session touched it last. That is how
+    /// a `gpt-6.2-sol` turn was answered by the local model on 03-12.
+    #[test]
+    fn a_relayed_request_without_a_pair_is_refused() {
+        assert!(!names_a_pair(None, None));
+        assert!(!names_a_pair(Some("  "), Some("")));
+        assert!(names_a_pair(Some("chatgpt"), None));
+        assert!(names_a_pair(None, Some("gpt-6.2-sol")));
+
+        let refusal = RelayResolveError::no_pair();
+        assert!(refusal.names_a_missing_pair, "the caller's mistake: a 400");
+        assert!(refusal.message.contains("proveedor"), "{}", refusal.message);
+        assert!(refusal.message.contains("provider"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("relay"),
+            "the sentence has to say the server does not choose: {}",
+            refusal.message
+        );
     }
 
     #[test]

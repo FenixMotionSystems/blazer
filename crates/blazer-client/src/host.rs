@@ -4974,6 +4974,25 @@ fn server_pair_error(error: server_agent::PairError) -> anyhow::Error {
         PairError::NoModel { provider_id } => anyhow!(
             "el proveedor «{provider_id}» del servidor no declara ningún modelo: pasa --model"
         ),
+        PairError::NoPair => anyhow!(
+            "no se nombró proveedor ni modelo y el servidor no elige por ti: pasa --provider y --model \
+             / no provider and no model were named and the server does not choose for you: pass \
+             --provider and --model"
+        ),
+        PairError::UnknownModel { model, candidates } => anyhow!(
+            "ningún proveedor del servidor anuncia «{model}»{}: pasa --provider / no provider on the \
+             server announces «{model}»{}: pass --provider",
+            if candidates.is_empty() {
+                String::new()
+            } else {
+                format!(" (lo anuncian: {})", candidates.join(", "))
+            },
+            if candidates.is_empty() {
+                String::new()
+            } else {
+                format!(" (announced by: {})", candidates.join(", "))
+            }
+        ),
     }
 }
 
