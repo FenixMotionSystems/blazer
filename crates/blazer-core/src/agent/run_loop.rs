@@ -584,6 +584,8 @@ impl Agent {
         // buffer (reset on every new user input).
         self.history_len_at_turn_start = self.history.len();
         self.native_turn_tail.clear();
+        // Nothing of this turn is on disk yet (see `persist_wire_turn_step`).
+        self.wire_turn_written = 0;
 
         // Reset per-turn skills tracking
         self.skills_used_this_turn.clear();
@@ -4075,6 +4077,13 @@ impl Agent {
                         .push(ChatMessage::with_images("user", clean_block, tool_images));
                 }
 
+                // The step is closed: its calls and their results are in the
+                // turn's wire. Write them down now, so a process that ends
+                // before the turn does cannot lose the form the model was
+                // given (a native model that reads its own calls as text
+                // copies that shape).
+                self.persist_wire_turn_step();
+
                 // 8. Check compaction
                 self.check_and_trigger_compaction().await?;
 
@@ -7177,6 +7186,343 @@ pub(crate) mod native_loop_tests {
     #[tokio::test]
     async fn text_turns_keep_the_cached_prefix_across_turns_and_reloads() {
         the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Text, false).await;
+    }
+
+    /// The entries a turn cut mid-flight leaves behind — the assistant reply in
+    /// its display form plus the tool results — already say which call ran, with
+    /// its name and arguments, so the native pair is rebuilt from them.
+    ///
+    /// Rebuilt from the display form instead, a native model got every call back
+    /// as `<tool_call>` text inside the answer and every result as a `[Tool: x]`
+    /// message written by the user: one example per round of writing calls in
+    /// prose, and it copied them (audit 2026-12-03, finding 4: 2 of 18 turns,
+    /// 94 of 316 calls).
+    #[tokio::test]
+    async fn a_turn_without_a_wire_copy_is_rebuilt_native_from_its_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        // The transcript exactly as a turn that never reached its end leaves it:
+        // no `WireTurn`, the reply with its call rendered as text, the result in
+        // its own entry.
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), "cut-turn").unwrap();
+        store
+            .append(&SessionEntry::TurnStart {
+                ts: "2026-12-03T23:32:00Z".into(),
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "lee note.txt".into(),
+                ts: "2026-12-03T23:32:00Z".into(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: format!(
+                    "Leo.{}",
+                    crate::agent::helpers::render_tool_call_block(
+                        "read_file",
+                        &serde_json::json!({ "path": target.display().to_string() }),
+                    )
+                ),
+                thinking: None,
+                ts: "2026-12-03T23:32:10Z".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::ToolCall {
+                name: "read_file".into(),
+                args: serde_json::json!({ "path": target.display().to_string() }),
+                result: "file-body".into(),
+                ts: "2026-12-03T23:32:11Z".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Dice file-body.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("cut-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("¿y ahora?".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let messages = &inputs[0].messages;
+        let assistant = messages
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("the recorded call must come back as a native call");
+        let calls = assistant.tool_calls.clone().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert!(
+            calls[0].arguments["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("note.txt")),
+            "the arguments come from the entry: {:?}",
+            calls[0].arguments
+        );
+        assert!(
+            !assistant.content.contains("<tool_call>"),
+            "the call is native now, not text: {}",
+            assistant.content
+        );
+        let result = messages
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("the result answers the call");
+        assert_eq!(result.tool_call_id.as_deref(), Some(calls[0].id.as_str()));
+        assert!(
+            result.content.contains("file-body"),
+            "the result keeps what the tool said: {}",
+            result.content
+        );
+        assert!(
+            messages.iter().all(|m| !m.content.contains("<tool_call>")),
+            "a native model never sees the text protocol: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.starts_with("[Tool: ")),
+            "a result is not a message from the person: {messages:?}"
+        );
+    }
+
+    /// Codex writes every item into the rollout as it happens, so a turn can
+    /// never lose the shape it was sent in. Blazer kept the turn's wire copy in
+    /// memory until `finish_wire_turn`: a process that closed mid-turn left the
+    /// text form behind, and the reload turned it into examples of calls written
+    /// as prose (audit 2026-12-03, finding 4).
+    ///
+    /// The copy of a step that has closed is on disk before the next call goes
+    /// out, and the end of the turn replaces it instead of adding a second one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_closed_step_leaves_its_wire_copy_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Leo.".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": target.display().to_string() }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Dice file-body.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("step-wire-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .with_hook(Arc::new(SessionSnapshotHook {
+                dir: dir.path().to_path_buf(),
+                session_id: "step-wire-turn".into(),
+                snapshots: snapshots.clone(),
+            }))
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("lee note.txt".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        // Read at the close of the first step, before the second call was made.
+        let seen = snapshots.lock().unwrap();
+        let first_step = seen.first().expect("the hook ran after the first step");
+        let wire: Vec<&Vec<ChatMessage>> = first_step
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::WireTurn { messages, .. } => Some(messages),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            wire.len(),
+            1,
+            "one wire copy of the closed step, on disk before the next call: {first_step:?}"
+        );
+        assert!(
+            wire[0]
+                .iter()
+                .any(|m| m.role == "assistant" && m.tool_calls.is_some()),
+            "the step's native call is in the copy: {:?}",
+            wire[0]
+        );
+        assert!(
+            wire[0].iter().any(|m| m.role == "tool"),
+            "the step's result is in the copy: {:?}",
+            wire[0]
+        );
+        // The file as the process left it between the two steps — this is the
+        // restart the audit describes.
+        let cut_file = seen.first().expect("the first step").clone();
+        drop(seen);
+
+        // Restarting from that file resumes in native form, with nothing to
+        // rebuild from the display entries.
+        let mut cut = crate::session::SessionStore::new_in_dir(dir.path(), "cut-mid-turn").unwrap();
+        for entry in &cut_file {
+            cut.append(entry).unwrap();
+        }
+        drop(cut);
+        let restarted_provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Sigo.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut restarted = AgentBuilder::new()
+            .main_provider(restarted_provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("cut-mid-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        restarted
+            .run_with_images("¿sigo?".into(), vec![])
+            .await
+            .expect("turn completes");
+        let restarted_input = restarted_provider.inputs.lock().unwrap();
+        let resumed = &restarted_input[0].messages;
+        let resumed_call = resumed
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("the closed step must still be a native call after the restart");
+        let call_id = resumed_call
+            .tool_calls
+            .as_ref()
+            .and_then(|calls| calls.first())
+            .map(|call| call.id.clone())
+            .expect("the resumed call carries an id");
+        assert!(
+            resumed
+                .iter()
+                .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id.as_str())),
+            "and its result must answer it: {resumed:?}"
+        );
+        assert!(
+            resumed.iter().all(|m| !m.content.contains("<tool_call>")),
+            "a native model never sees them as text: {resumed:?}"
+        );
+        assert!(
+            !resumed
+                .iter()
+                .any(|m| m.role == "user" && m.content.starts_with("[Tool: ")),
+            "and a result is never a message from the person: {resumed:?}"
+        );
+
+        // The end of the turn writes the whole thing once more; a reload must
+        // see each step exactly once, not one copy per write.
+        let reloaded_provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Tercera.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut reloaded = AgentBuilder::new()
+            .main_provider(reloaded_provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("step-wire-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        reloaded
+            .run_with_images("¿y tras recargar?".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let after = reloaded_provider.inputs.lock().unwrap();
+        let messages = &after[0].messages;
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.role == "assistant" && m.tool_calls.is_some())
+                .count(),
+            1,
+            "one call, written once: {messages:?}"
+        );
+        assert_eq!(
+            messages.iter().filter(|m| m.role == "tool").count(),
+            1,
+            "one result, written once: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.role == "user" && m.content == "lee note.txt")
+                .count(),
+            1,
+            "the turn's own first message is in the copy once: {messages:?}"
+        );
+        assert!(
+            messages.iter().all(|m| !m.content.contains("<tool_call>")),
+            "a native model never sees the text protocol: {messages:?}"
+        );
+    }
+
+    /// Reads the session file at the close of every model turn, so a test can
+    /// see what was on disk while the turn was still in flight.
+    struct SessionSnapshotHook {
+        dir: std::path::PathBuf,
+        session_id: String,
+        snapshots: Arc<Mutex<Vec<Vec<SessionEntry>>>>,
+    }
+
+    impl crate::hooks::AgentHook for SessionSnapshotHook {
+        fn name(&self) -> &str {
+            "session_snapshot"
+        }
+
+        fn post_model_turn(
+            &self,
+            _session_id: &str,
+        ) -> anyhow::Result<crate::hooks::HookPostModelTurnResult> {
+            let store = crate::session::SessionStore::new_in_dir(&self.dir, &self.session_id)?;
+            self.snapshots.lock().unwrap().push(store.load()?);
+            Ok(crate::hooks::HookPostModelTurnResult {
+                system_reminder: None,
+                force_new_turn: false,
+            })
+        }
     }
 
     #[tokio::test]

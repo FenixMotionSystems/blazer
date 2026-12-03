@@ -388,6 +388,9 @@ pub struct Agent {
     /// that sits there, so the end of the turn can check nothing (a
     /// compaction) moved it before replacing the turn with its wire copy.
     wire_turn_anchor: Option<(usize, ChatMessage)>,
+    /// How many of `native_turn_tail`'s messages are already in the turn's
+    /// wire copy on disk. Reset per turn (see `persist_wire_turn_step`).
+    wire_turn_written: usize,
 
     // Final merged generation config (builtin + user defaults + user per-type).
     generation: GenerationConfig,
@@ -3021,6 +3024,59 @@ impl Agent {
         let _ = self.append_session_entry(&SessionEntry::WireTurn {
             messages: wire,
             ts: now_ts(),
+            appended: false,
+        });
+    }
+
+    /// Write the wire copy of the turn in flight, one closed step at a time.
+    ///
+    /// The turn's wire was only written by `finish_wire_turn`, so a process that
+    /// closed (or was killed) mid-turn left nothing on disk: the reload rebuilt
+    /// the turn from the display entries, every call as `<tool_call>` text
+    /// inside the answer and every result as a `[Tool: x]` message from the
+    /// user. A native model reads those as examples of calling tools in prose
+    /// and copies them — 2 of 18 turns of one real session, 94 of 316 calls
+    /// (audit 2026-12-03, finding 4). Codex cannot lose that form because it
+    /// writes every item into its rollout as it happens; this is the same idea,
+    /// at the step boundary, and only for native turns: a text turn's display
+    /// form IS its wire (see `SessionEntry::WireTurn::appended`).
+    fn persist_wire_turn_step(&mut self) {
+        if !matches!(self.tool_mode, blazer_common::llm::ToolMode::Native) {
+            return;
+        }
+        let Some((mark, first)) = self.wire_turn_anchor.clone() else {
+            return;
+        };
+        if self.wire_turn_written >= self.native_turn_tail.len() {
+            return;
+        }
+        let anchored = self
+            .history
+            .get(mark)
+            .is_some_and(|m| m.role == first.role && m.content == first.content);
+        if !anchored {
+            // A compaction rewrote the history mid-turn, as in `finish_wire_turn`.
+            return;
+        }
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        if self.wire_turn_written == 0 {
+            // The turn's first message and anything the host injected before
+            // the first call: only the wire knows what the model was given.
+            let start = self
+                .history_len_at_turn_start
+                .clamp(mark, self.history.len());
+            messages.extend(self.history[mark..start].iter().cloned());
+        }
+        messages.extend(
+            self.native_turn_tail[self.wire_turn_written..]
+                .iter()
+                .cloned(),
+        );
+        self.wire_turn_written = self.native_turn_tail.len();
+        let _ = self.append_session_entry(&SessionEntry::WireTurn {
+            messages,
+            ts: now_ts(),
+            appended: true,
         });
     }
 
