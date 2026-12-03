@@ -488,6 +488,10 @@ pub async fn relay_chat_completions(
         }
     };
 
+    // Read before the literal takes `request` apart field by field: `extra` and
+    // `chat_template_kwargs` are moved out of it there, and a borrow of the
+    // whole struct is not possible afterwards.
+    let session_parent = parent_session(&request);
     let mut input = ChatInput {
         system,
         messages,
@@ -514,7 +518,7 @@ pub async fn relay_chat_completions(
         // cache key derived from it (see `responses::prompt_cache_key`), and
         // without it here a relayed sub-agent looked like a brand-new
         // conversation to the endpoint and re-read the whole prefix.
-        session_parent: parent_session(&request),
+        session_parent,
         slot_call_kind: slot_kind,
         ..Default::default()
     };
