@@ -503,11 +503,13 @@ pub struct BackendProviderView {
     pub model_output_tokens: BTreeMap<String, u32>,
     pub model_reasoning_efforts: BTreeMap<String, String>,
     /// The reasoning-effort ladder each model actually takes, keyed by model id
-    /// — an override when the provider has one, else models.dev, and absent when
-    /// nobody describes the model. The TUI's `/effort` and its profile form read
-    /// this in server mode: the models a server alone carries are missing from
-    /// the client's own copy of the catalogue, and they used to fall back to the
-    /// generic levels.
+    /// — the person's own override when there is one, else the catalogue's
+    /// rungs, else the built-in table, and absent when the model takes none.
+    /// The TUI's `/effort` and its profile form read this in server mode, and so
+    /// does the web's effort selector: the models a server alone carries are
+    /// missing from any client's own copy of the catalogue, and when each
+    /// surface fell back on its own table the same model showed two ladders.
+    /// See `effective_effort_ladders`.
     #[serde(default)]
     pub model_effort_values: BTreeMap<String, Vec<String>>,
     pub vision_supported: bool,
@@ -555,6 +557,55 @@ pub struct BackendProviderView {
 pub struct ModelPriceView {
     pub input: f64,
     pub output: f64,
+}
+
+/// The reasoning ladder every advertised model of this provider takes, keyed by
+/// model id: the person's own when written by hand, else the catalogue's rungs,
+/// else the built-in table — the same answer `/api/backend/valid-efforts`
+/// gives. One field, read by both surfaces: the TUI's `/effort` picker and
+/// profile form, and the web's effort selector. On 03-12 the same Inkling model
+/// showed `low/medium/high/max` in the TUI and `none/on` in the web — one model,
+/// two ladders — because each surface asked a different server question.
+///
+/// The live `/props` probe is left out on purpose: this runs for every provider
+/// on every `/api/backend`, and one probe per call would hold the snapshot on a
+/// network timeout. What is left does not move between two reads.
+fn effective_effort_ladders(provider_id: &str, config: &LlmConfig) -> BTreeMap<String, Vec<String>> {
+    let caps = blazer_common::reasoning::ReasoningCaps::default();
+    let mut out = BTreeMap::new();
+    for model in config.advertised_models() {
+        let (values, _name) = efforts_answer(
+            config.manual_effort_values_for(&model),
+            provider_id,
+            &model,
+            &caps,
+        );
+        if !values.is_empty() {
+            out.insert(model, values);
+        }
+    }
+    out
+}
+
+/// The `valid`/`providerName` pair the server answers for one model: the
+/// hand-written ladder first, then what the endpoint announced about itself,
+/// then the catalogue and the built-in tables.
+///
+/// It lives beside the snapshot because both readers need the same answer — the
+/// snapshot for every surface (`effective_effort_ladders`) and the
+/// `/api/backend/valid-efforts` endpoint for a surface asking about one pair.
+/// Two implementations of this chain are how one model came to show two
+/// ladders.
+pub fn efforts_answer(
+    manual: Option<Vec<String>>,
+    provider_id: &str,
+    model: &str,
+    caps: &blazer_common::reasoning::ReasoningCaps,
+) -> (Vec<String>, String) {
+    match manual.filter(|values| !values.is_empty()) {
+        Some(values) => (values, model.to_string()),
+        None => blazer_common::llm::valid_efforts_with_caps(provider_id, model, caps),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1995,7 +2046,7 @@ impl BackendManager {
                     model_context_sizes: runtime.config.model_context_sizes.clone(),
                     model_output_tokens: runtime.config.model_output_tokens.clone(),
                     model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
-                    model_effort_values: runtime.config.model_effort_values(),
+                    model_effort_values: effective_effort_ladders(id, &runtime.config),
                     vision_supported: runtime.config.vision_supported_for_active_model(),
                     vision_capable: runtime.config.any_model_supports_vision(),
                     model_metadata_source: runtime.config.model_metadata_source.clone(),
@@ -7781,6 +7832,13 @@ pub(crate) mod tests {
             },
         );
         config.providers.insert("alpha".into(), alpha);
+        // A catalogue provider, so the rungs models.dev lists for this exact
+        // model are in the answer both surfaces read.
+        let mut catalogued = local_provider("Abliteration", "abliterated-model");
+        catalogued.models = vec!["abliterated-model".into()];
+        config
+            .providers
+            .insert("abliteration-ai".into(), catalogued);
         let manager = BackendManager::new(&config).unwrap();
 
         let view = manager.snapshot().await.unwrap();
@@ -7790,16 +7848,44 @@ pub(crate) mod tests {
             Some(&vec!["low".to_string(), "max".to_string()]),
             "the ladder of the model that declares one"
         );
-        assert!(
-            !alpha.model_effort_values.contains_key("alpha-model"),
-            "a model nobody describes stays out of the map: {:?}",
-            alpha.model_effort_values
+        assert_eq!(
+            alpha.model_effort_values.get("alpha-model"),
+            Some(&vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "max".to_string()
+            ]),
+            "a model nobody describes still answers with the table's ladder: a \
+             surface that got nothing here fell back on its own list and showed \
+             a second ladder for the same model (lote 66)"
         );
 
         let json = serde_json::to_value(alpha).unwrap();
         assert!(
             json.get("modelEffortValues").is_some(),
             "the wire name the TUI reads: {json}"
+        );
+
+        // The Inkling case of 03-12: the catalogue names seven rungs for this
+        // model, and this is the field the TUI and the web both paint.
+        let catalogued = view
+            .providers
+            .iter()
+            .find(|p| p.id == "abliteration-ai")
+            .unwrap();
+        assert_eq!(
+            catalogued.model_effort_values.get("abliterated-model"),
+            Some(&vec![
+                "none".to_string(),
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string()
+            ]),
+            "the catalogue's rungs, not a surface's own guess"
         );
 
         let _ = std::fs::remove_file(providers_path);

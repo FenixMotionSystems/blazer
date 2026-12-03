@@ -4710,6 +4710,14 @@ pub fn valid_efforts_with_caps(
             efforts.extend(caps.effort_ladder.iter().cloned());
             return (efforts, "Local (escalera del modelo)".to_string());
         }
+        // The template names no ladder, only a toggle. A catalogue entry that
+        // lists this exact model's rungs says more than "on/off" does — and
+        // `on` is not one of its rungs, so offering it is offering a word the
+        // model never uses (lote 66: Inkling answered none/on while the
+        // catalogue lists none…max). Facts about this model first.
+        if let Some(ladder) = catalog_effort_ladder(provider_id, model) {
+            return (ladder, model.to_string());
+        }
         return if caps.supports_enable_thinking {
             // Three answers, not two. "Auto" sends nothing and keeps whatever
             // the container was started with, so on a server whose default is
@@ -4998,6 +5006,32 @@ mod openai_compat_tests {
         assert_eq!(
             valid_efforts_with_caps("openai", "gpt-5.6", &unknown).0,
             valid_efforts_for_provider("openai", "gpt-5.6").0
+        );
+    }
+
+    /// A template that only flips thinking on and off is a coarser statement
+    /// than a catalogue entry naming the model's rungs, and `on` is not one of
+    /// them. Inkling in server mode answered «none, on» — the web painted
+    /// «Auto, Desactivado, Activado» — while the catalogue lists seven rungs
+    /// (lote 66).
+    #[test]
+    fn the_catalogues_rungs_beat_a_bare_thinking_toggle() {
+        use crate::reasoning::ReasoningCaps;
+
+        let toggle = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: false,
+            effort_ladder: Vec::new(),
+        };
+
+        let (efforts, _label) =
+            valid_efforts_with_caps("abliteration-ai", "abliterated-model", &toggle);
+
+        assert_eq!(
+            efforts,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "the rungs the catalogue lists for this model, not on/off"
         );
     }
 

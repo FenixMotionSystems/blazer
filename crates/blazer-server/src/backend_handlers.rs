@@ -1044,31 +1044,18 @@ pub(crate) async fn valid_efforts_handler(
         Ok(handle) => handle.config.manual_effort_values_for(&query.model),
         Err(_) => None,
     };
-    let (valid, provider_name) = efforts_answer(manual, &query.provider_id, &query.model, &caps);
+    let (valid, provider_name) =
+        backend::efforts_answer(manual, &query.provider_id, &query.model, &caps);
     axum::Json(serde_json::json!({
         "valid": valid,
         "providerName": provider_name,
     }))
 }
 
-/// The `valid`/`providerName` pair `valid_efforts_handler` answers with: the
-/// hand-written ladder first, then what the endpoint announced about itself,
-/// then the catalogue and the built-in tables.
-fn efforts_answer(
-    manual: Option<Vec<String>>,
-    provider_id: &str,
-    model: &str,
-    caps: &blazer_common::reasoning::ReasoningCaps,
-) -> (Vec<String>, String) {
-    match manual.filter(|values| !values.is_empty()) {
-        Some(values) => (values, model.to_string()),
-        None => blazer_common::llm::valid_efforts_with_caps(provider_id, model, caps),
-    }
-}
-
 #[cfg(test)]
 mod valid_efforts_tests {
     use super::*;
+    use crate::backend::efforts_answer;
     use blazer_common::reasoning::ReasoningCaps;
 
     /// Un endpoint local que anuncia su propia escalera (Qwen3.8: xhigh,
