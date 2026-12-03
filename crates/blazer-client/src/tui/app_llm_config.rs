@@ -1,20 +1,116 @@
 use super::*;
 
-/// The effort a relayed turn carries, taken from this process's own
-/// connection. `None` (unset or blank) leaves the server's model-wide setting
-/// untouched, which is the pre-existing behaviour; a value rides the request
-/// so the surface decides how hard to think without reconfiguring the model
-/// for everybody else.
-fn relay_reasoning_effort(connection: &BlazerClientTomlConnection) -> Option<String> {
-    connection
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
 impl App {
+    /// The effort this connection asks for, when the turn is for a `(provider,
+    /// model)` it speaks for.
+    ///
+    /// `[connection].reasoning_effort` is ONE flat value, and it belongs to the
+    /// pair it was chosen for. `/effort` records that pair beside it
+    /// (`reasoning_effort_provider`/`reasoning_effort_model`); a file written
+    /// before those existed names its pair through `provider`/`model` (direct)
+    /// or `server_provider`/`server_model` (the pair this install last picked on
+    /// the server). It used to follow every turn instead, so the `high` typed
+    /// next to `deepseek-v4.1-flash` ran `gpt-6.2-sol` at `high` as well: the
+    /// ChatGPT subscription has its own per-model default (Codex's), and `high`
+    /// is several times its five-hour window for work that comes out the same
+    /// (audit finding 5, 2026-12-03).
+    ///
+    /// `None` means "this effort is not about this model": the caller then
+    /// falls back to what the model's own configuration says — the provider's
+    /// `model_reasoning_efforts`, and for the subscription its model default
+    /// (`blazer_common::reasoning::chatgpt_default_effort`).
+    ///
+    /// A connection that names no model at all is not a contradiction: it has
+    /// nothing to attribute the effort to, and the effort is the only statement
+    /// the person made, so it speaks for whatever the turn carries.
+    pub(super) fn connection_effort_for_pair(
+        connection: &BlazerClientTomlConnection,
+        provider_id: Option<&str>,
+        model: &str,
+    ) -> Option<String> {
+        let effort = connection
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?
+            .to_string();
+
+        // A recorded pair is the whole answer: once `/effort` has said which
+        // model the level is for, an older pair in the same file must not
+        // resurrect it.
+        if let Some(recorded) = connection
+            .reasoning_effort_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return (Self::same_model(recorded, model)
+                && Self::same_provider(connection.reasoning_effort_provider.as_deref(), provider_id))
+            .then_some(effort);
+        }
+
+        let direct_model = connection
+            .model
+            .as_deref()
+            .or(connection.model_name.as_deref());
+        let pairs = [
+            (direct_model, connection.provider.as_deref()),
+            (
+                connection.server_model.as_deref(),
+                connection.server_provider.as_deref(),
+            ),
+        ];
+        let mut names_a_model = false;
+        for (named_model, named_provider) in pairs {
+            let Some(named_model) = named_model.map(str::trim).filter(|m| !m.is_empty()) else {
+                continue;
+            };
+            names_a_model = true;
+            if Self::same_provider(named_provider, provider_id)
+                && Self::same_model(named_model, model)
+            {
+                return Some(effort);
+            }
+        }
+
+        (!names_a_model).then_some(effort)
+    }
+
+    /// Whether two spellings of a provider id name the same provider.
+    ///
+    /// A missing half on either side is not a mismatch: a direct connection may
+    /// name no provider (a custom endpoint), and a relay request may travel with
+    /// the model alone.
+    fn same_provider(known: Option<&str>, provider_id: Option<&str>) -> bool {
+        match (
+            known.map(str::trim).filter(|value| !value.is_empty()),
+            provider_id.map(str::trim).filter(|value| !value.is_empty()),
+        ) {
+            (Some(known), Some(turn)) => known.eq_ignore_ascii_case(turn),
+            _ => true,
+        }
+    }
+
+    /// Whether two spellings of a model id name the same model, with the same
+    /// namespace-aware rule the per-model maps use (`provider/model` vs
+    /// `model`).
+    fn same_model(known: &str, model: &str) -> bool {
+        let known = known.trim();
+        let model = model.trim();
+        if known.is_empty() || model.is_empty() {
+            return false;
+        }
+        let suffix = |value: &str| {
+            value
+                .rsplit_once('/')
+                .map(|(_, tail)| tail.to_string())
+                .unwrap_or_else(|| value.to_string())
+        };
+        known.eq_ignore_ascii_case(model)
+            || suffix(known).eq_ignore_ascii_case(model)
+            || suffix(model).eq_ignore_ascii_case(known)
+    }
+
     /// The single lowering from "what the TUI resolved about the user's
     /// provider" to a `blazer_common::llm::ProviderConfig`, for DIRECT mode.
     ///
@@ -683,20 +779,31 @@ impl App {
     pub(super) fn llm_for_server_relay(&self) -> std::result::Result<ResolvedLlmConfig, String> {
         let endpoint = server_relay_base_url(&self.resolved_server_url_snapshot())
             .map_err(|err| err.to_string())?;
-        let model = self
-            .active_turn_model_pair()
-            .0
-            .ok_or_else(|| i18n::t_simple(&self.lang, "no-active-server-model").to_string())?;
+        let (model, _) = self.active_turn_model_pair();
+        let model =
+            model.ok_or_else(|| i18n::t_simple(&self.lang, "no-active-server-model").to_string())?;
+        // The pair the RELAY REQUEST carries: `relay_turn_provider_config` names
+        // the session's provider, so that is the one an effort has to match to
+        // be about this turn. Falling back to the server's active provider here
+        // would refuse the effort to a session that names none — the exact case
+        // where a value written next to the same model must keep working.
+        let request_provider = self.session_model_pair().1;
 
         Ok(ResolvedLlmConfig {
             endpoint,
-            model,
+            model: model.clone(),
             api_key: self.server_api_token_snapshot(),
             // The effort is this client's, and it travels in the request body
             // the relay already reads (`reasoning_effort`). Leaving it `None`
             // is what made `/effort` have to reconfigure the server's model —
-            // and with it the web and every sub-agent.
-            reasoning_effort: relay_reasoning_effort(&self.connection_snapshot),
+            // and with it the web and every sub-agent. It only rides the pair it
+            // was chosen for: another provider's model gets the model's own
+            // level instead.
+            reasoning_effort: Self::connection_effort_for_pair(
+                &self.connection_snapshot,
+                request_provider.as_deref(),
+                &model,
+            ),
             preserve_reasoning: None,
         })
     }
@@ -1039,6 +1146,32 @@ mod tests {
         assert_eq!(
             generation.profiles["repetido"].base, "execute",
             "on a name in both, the one /agents saved wins"
+        );
+    }
+
+    /// Un turno directo sobre el modelo de la conexión conserva su esfuerzo:
+    /// deepseek sigue mandando el `high` que tenía.
+    #[test]
+    fn a_direct_turn_on_the_connected_model_keeps_its_effort() {
+        let connection = BlazerClientTomlConnection {
+            mode: Some("direct".into()),
+            provider: Some("opencode-go".into()),
+            base_url: Some("https://opencode.ai/zen/v1".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            reasoning_effort: Some("high".into()),
+            ..BlazerClientTomlConnection::default()
+        };
+        let scoped = App::connection_for_pair(
+            &connection,
+            Some("opencode-go"),
+            Some("deepseek-v4.1-flash"),
+        );
+        let llm = App::llm_config_from_connection(&scoped, None).expect("the pair resolves");
+        assert_eq!(llm.model, "deepseek-v4.1-flash");
+        assert_eq!(
+            llm.reasoning_effort.as_deref(),
+            Some("high"),
+            "deepseek conserva el high que tenía"
         );
     }
 

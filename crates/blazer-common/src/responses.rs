@@ -226,6 +226,18 @@ fn final_output_text(event: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Whether this URL is the ChatGPT subscription's endpoint.
+///
+/// One host test for the one endpoint that is a restricted variant of the
+/// Responses API rather than the whole thing: it refuses fields the real API
+/// ignores (`temperature`, `max_output_tokens`), and its models are the ones
+/// whose default effort Codex publishes. `contains` and not a URL parse because
+/// the host also shows up in hand-written bases that already point at the
+/// endpoint (`https://chatgpt.com/backend-api/codex/responses`).
+fn is_chatgpt_subscription(url: &str) -> bool {
+    url.contains("chatgpt.com")
+}
+
 /// Whether this endpoint tolerates a `temperature` field at all.
 ///
 /// The ChatGPT subscription does not: it answers
@@ -237,7 +249,7 @@ fn final_output_text(event: &Value) -> Option<String> {
 /// SET — so choosing effort `none`, which reads like "just answer me", was
 /// exactly what made every request fail.
 fn accepts_temperature(url: &str) -> bool {
-    !url.contains("chatgpt.com")
+    !is_chatgpt_subscription(url)
 }
 
 /// Whether this endpoint tolerates `max_output_tokens`.
@@ -252,7 +264,7 @@ fn accepts_temperature(url: &str) -> bool {
 /// compaction sets an explicit budget. So a session on this provider could
 /// never compact, and would simply grow until it hit the wall.
 fn accepts_max_output_tokens(url: &str) -> bool {
-    !url.contains("chatgpt.com")
+    !is_chatgpt_subscription(url)
 }
 
 /// `finish_reason` for an answer the provider cut, in the one vocabulary the
@@ -826,6 +838,29 @@ impl LlmProvider for OpenAiResponsesClient {
             .clone()
             .filter(|effort| !effort.trim().is_empty())
             .or_else(|| self.config.reasoning_effort.clone());
+        // The level that follows when nobody chose one. It has to be resolved
+        // HERE, and not at each construction site: this is the only place that
+        // knows both the model and the endpoint — the subscription is a URL, not
+        // a provider id — and every surface that reaches it (the TUI, the web,
+        // the relay, a sub-agent) must get the same answer.
+        let subscription = is_chatgpt_subscription(&url);
+        let effort = match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            Some(level) if level != "none" => Some(level.to_string()),
+            // `none` says "do not think", and a `gpt-6*` has no such rung: the
+            // honest translation is to omit the level and let the model use its
+            // own. Dropping the whole block instead also drops the summary and
+            // the encrypted items, which is the other half of this finding.
+            Some(_) if subscription => None,
+            // Nothing chosen, for an endpoint whose models have their own
+            // level: Codex's per-model default (see
+            // `reasoning::CHATGPT_DEFAULT_EFFORTS`). A model the table does not
+            // know answers `None`, and `None` means "no level" — never another
+            // provider's.
+            _ if subscription => {
+                crate::reasoning::chatgpt_default_effort(&model).map(str::to_string)
+            }
+            _ => None,
+        };
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -865,8 +900,8 @@ impl LlmProvider for OpenAiResponsesClient {
             // showing what we asked it for.
             // Reasoning models reject `temperature`; only send it when the
             // request isn't a reasoning one.
-            match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-                Some(level) if level != "none" => {
+            match effort.as_deref() {
+                Some(level) => {
                     body["reasoning"] = json!({
                         // Without a summary the reasoning is billed and never
                         // shown — the same trap as Anthropic's `display`.
@@ -878,16 +913,26 @@ impl LlmProvider for OpenAiResponsesClient {
                     // survives a turn — so the round-trip depends on it.
                     body["include"] = json!(["reasoning.encrypted_content"]);
                 }
-                // Effort "none" or absent. Normally that means a plain request
-                // where temperature applies — but not everywhere, and only
-                // when something actually declared one (request, model,
-                // provider or family table) — no built-in default.
-                _ if accepts_temperature(&url) => {
+                // The subscription always reasons; a model nobody described
+                // just cannot be told a level. Sending the block with only the
+                // summary is what Codex does for a model with no default, and
+                // it keeps the summary and the encrypted items coming — which
+                // is precisely what an absent block loses.
+                None if subscription => {
+                    body["reasoning"] = json!({ "summary": "auto" });
+                    body["include"] = json!(["reasoning.encrypted_content"]);
+                }
+                // Effort absent, for every other endpoint. Normally that means
+                // a plain request where temperature applies — but not
+                // everywhere, and only when something actually declared one
+                // (request, model, provider or family table) — no built-in
+                // default.
+                None if accepts_temperature(&url) => {
                     if let Some(temperature) = temperature {
                         body["temperature"] = json!(temperature);
                     }
                 }
-                _ => {}
+                None => {}
             }
             // Raw passthrough LAST: request-level wins over provider-level,
             // both lose to anything managed above (llm::merge_extra_body).

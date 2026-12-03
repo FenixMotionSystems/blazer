@@ -153,6 +153,12 @@ impl App {
                     reasoning_effort: current
                         .as_ref()
                         .and_then(|cfg| cfg.reasoning_effort.clone()),
+                    // A brand-new file has no choice behind that effort yet, so
+                    // there is no pair to record: it speaks for the model the
+                    // connection itself names, which is the one it was resolved
+                    // from.
+                    reasoning_effort_provider: None,
+                    reasoning_effort_model: None,
                     sync_slug: None,
                     access_client_id: None,
                     model_context_sizes: BTreeMap::new(),

@@ -2170,3 +2170,145 @@ fn the_provider_account_of_the_cache_is_found_at_any_depth() {
         "a response that says nothing yields no line"
     );
 }
+
+const PLAIN_COMPLETION: &str =
+    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+
+/// The body one ordinary turn sends for `model`, against a local stand-in for
+/// the endpoint.
+///
+/// `subscription` appends `chatgpt.com` to the path: the guard matches the host
+/// anywhere in the URL, so a local server takes the production branch without a
+/// real call — the same trick as
+/// `the_chatgpt_subscription_never_receives_a_max_output_tokens`.
+async fn body_for(model: &str, effort: Option<&str>, subscription: bool) -> Value {
+    let (base, server) = spawn_sse_server(PLAIN_COMPLETION).await;
+    let base = if subscription {
+        format!("{base}/chatgpt.com/responses")
+    } else {
+        base
+    };
+    let mut cfg = config(&base);
+    cfg.model_name = Some(model.to_string());
+    cfg.reasoning_effort = effort.map(str::to_string);
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    serde_json::from_str(&server.await.unwrap()).unwrap()
+}
+
+/// The subscription runs at the model's own default, not at whatever the
+/// connection's flat effort says.
+///
+/// Codex's `models-manager/models.json` carries a `default_reasoning_level` per
+/// model: `low` for the sol/terra/astra line and `medium` for the luna one.
+/// Blazer took the effort from `[connection].reasoning_effort`, which is one
+/// value per connection — so a level written next to `deepseek-v4.1-flash`
+/// (today `high`) ran every ChatGPT turn at `high` for work that comes out the
+/// same, draining the five-hour window several times faster (audit finding 5).
+#[tokio::test]
+async fn the_subscription_runs_at_each_models_own_default_effort() {
+    for (model, expected) in [
+        ("gpt-6.2-sol", "low"),
+        ("gpt-6.1-terra", "low"),
+        ("gpt-6-astra", "low"),
+        ("gpt-6-luna", "medium"),
+    ] {
+        let body = body_for(model, None, true).await;
+        assert_eq!(body["reasoning"]["effort"], expected, "{model}: {body}");
+        assert_eq!(body["reasoning"]["summary"], "auto", "{model}: {body}");
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "{model} must still hand its reasoning back: {body}"
+        );
+    }
+}
+
+/// An effort chosen for one model moves that model and no other.
+#[tokio::test]
+async fn a_chosen_effort_moves_one_model_and_no_other() {
+    let chosen = body_for("gpt-6.2-sol", Some("high"), true).await;
+    assert_eq!(chosen["reasoning"]["effort"], "high", "{chosen}");
+
+    // Same endpoint, nothing chosen: luna keeps its own level rather than
+    // inheriting the one just picked for sol.
+    let untouched = body_for("gpt-6-luna", None, true).await;
+    assert_eq!(
+        untouched["reasoning"]["effort"], "medium",
+        "luna keeps its own default: {untouched}"
+    );
+}
+
+/// A blank value is not a level: it must never reach the wire as `""`, and the
+/// subscription must still be asked for its reasoning.
+#[tokio::test]
+async fn a_blank_effort_is_not_sent_as_an_empty_level() {
+    for blank in ["", "   ", "\t"] {
+        let body = body_for("gpt-6.2-sol", Some(blank), true).await;
+        assert_ne!(body["reasoning"]["effort"], json!(""), "{blank:?}: {body}");
+        assert_eq!(
+            body["reasoning"]["effort"], "low",
+            "{blank:?} falls to the model's default: {body}"
+        );
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "{blank:?}: {body}"
+        );
+    }
+}
+
+/// A model nobody described gets no level — the subscription must not inherit
+/// another provider's effort — and the block still travels, because dropping it
+/// also drops the summary and the encrypted items.
+#[tokio::test]
+async fn a_model_the_table_does_not_know_gets_no_effort_but_keeps_the_block() {
+    let body = body_for("gpt-7-nobody-listed-me", None, true).await;
+    assert!(body["reasoning"].is_object(), "{body}");
+    assert!(
+        body["reasoning"].get("effort").is_none(),
+        "no invented level: {body}"
+    );
+    assert_eq!(body["reasoning"]["summary"], "auto", "{body}");
+    assert_eq!(
+        body["include"],
+        json!(["reasoning.encrypted_content"]),
+        "{body}"
+    );
+}
+
+/// `none` asks for no thinking, and the subscription has no rung for it — no
+/// `gpt-6*` can turn reasoning off. The honest translation is to leave the
+/// level out and let the model use its own, never to drop the block: that
+/// drops the summary and the items too.
+#[tokio::test]
+async fn none_on_the_subscription_leaves_the_level_out() {
+    let body = body_for("gpt-6.2-sol", Some("none"), true).await;
+    assert!(body["reasoning"].is_object(), "{body}");
+    assert!(
+        body["reasoning"].get("effort").is_none(),
+        "the model has no `none` rung: {body}"
+    );
+    assert_eq!(
+        body["include"],
+        json!(["reasoning.encrypted_content"]),
+        "{body}"
+    );
+    assert!(
+        body.get("temperature").is_none(),
+        "the subscription refuses temperature: {body}"
+    );
+}
+
+/// The model defaults belong to the subscription. Every other `/responses`
+/// endpoint keeps sending exactly what it sent before, so a `gpt-6*` model
+/// reached through one of them is not handed Codex's level.
+#[tokio::test]
+async fn the_model_defaults_are_the_subscriptions_only() {
+    let body = body_for("gpt-6.2-sol", None, false).await;
+    assert!(body.get("reasoning").is_none(), "{body}");
+    assert!(body.get("include").is_none(), "{body}");
+}

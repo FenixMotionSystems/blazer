@@ -32,7 +32,14 @@ provider = "openrouter"
 # api_format = "openai"
 
 # Reasoning effort for providers that accept one ("low", "medium", "high"…).
+# One value, for the model it was chosen for: `/effort` records that model
+# beside it (`reasoning_effort_model`, and its provider), and every other model
+# keeps the level its own configuration names. A ChatGPT subscription model
+# nobody chose one for runs at Codex's default (low/medium), never at another
+# provider's level.
 # reasoning_effort = "medium"
+# reasoning_effort_provider = "openai"
+# reasoning_effort_model = "gpt-5.6"
 
 # Send prior-turn reasoning back on the next request. Absent = on.
 # preserve_reasoning = true
