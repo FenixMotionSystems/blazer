@@ -345,11 +345,23 @@ impl RelayTurns {
     /// A new answer in the same conversation means the previous one is stale:
     /// nobody wants the two of them writing to one session, and on a local
     /// model the second waits for the first to free the slot.
-    pub fn begin(self: &Arc<Self>, session_id: Option<&str>) -> RelayTurn {
+    ///
+    /// That is true of a conversation's turns and of nothing else. A one-shot
+    /// that merely NAMES the conversation it belongs to — a title, a recap, the
+    /// web filter — is not a second answer: it leaves the turn alone and is
+    /// left alone, so the two run to their own ends (03-12: a title arriving
+    /// while the person waited cut the turn, and a turn cut the title). It
+    /// therefore takes no place in the map, and the only thing that ends it is
+    /// its own surface leaving.
+    pub fn begin(self: &Arc<Self>, session_id: Option<&str>, kind: CallKind) -> RelayTurn {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let cancel = CancellationToken::new();
         // A request that names no conversation is nobody's second answer: it
         // cancels nothing and is only cancelled by its own surface leaving.
+        let session_id = match kind {
+            CallKind::Aux => None,
+            CallKind::Session => session_id,
+        };
         let displaced = session_id.and_then(|session_id| {
             let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
             live.insert(
@@ -545,9 +557,16 @@ pub async fn relay_chat_completions(
     // One call per conversation, and the previous one is cancelled when this
     // one starts: a stop or a second answer has to reach the provider, or a
     // local model keeps the slot busy writing into a stream nobody reads.
-    let turn = state
-        .relay_turns
-        .begin(request.blazer_session_id.as_deref().map(str::trim).filter(|id| !id.is_empty()));
+    let turn = state.relay_turns.begin(
+        request
+            .blazer_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty()),
+        // And what it is for: a one-shot that names this conversation must not
+        // displace its turn, nor the turn it.
+        slot_kind,
+    );
     let rx = stream_with_retry(
         provider,
         input,
@@ -1729,11 +1748,11 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let mut sse = Box::pin(sse_stream(rx, turn));
 
         // The next answer for the same conversation takes its place.
-        let replacement = turns.begin(Some("conv-1"));
+        let replacement = turns.begin(Some("conv-1"), CallKind::Session);
         // What a cancelled provider answers with: a `Done` and nothing else.
         tx.send(done_with(None)).await.unwrap();
 
@@ -1751,7 +1770,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let mut sse = Box::pin(sse_stream(rx, turn));
         tx.send(StreamEvent::Token { content: "Blur Cam y".into() })
             .await
@@ -1847,7 +1866,7 @@ mod tests {
 
         let provider = Arc::new(EndlessProvider::default());
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let rx = stream_with_retry(
             provider.clone(),
             endless_input(),
@@ -1879,17 +1898,123 @@ mod tests {
         );
     }
 
+    /// A one-shot that names the conversation is not a second answer to it.
+    ///
+    /// 03-12: the title and the recap travel to the relay with the
+    /// conversation's own `blazer_session_id`, and `RelayTurns` cancelled the
+    /// live call of that conversation — so the title cut the turn the person
+    /// was waiting for, or the turn cut the title, and one of the two ended
+    /// with nothing at all.
+    #[tokio::test]
+    async fn an_auxiliary_call_and_a_turn_share_a_conversation_and_both_finish() {
+        use futures::StreamExt;
+
+        let turns = Arc::new(RelayTurns::new());
+
+        let (turn_tx, turn_rx) = mpsc::channel(4);
+        let session = turns.begin(Some("conv-1"), CallKind::Session);
+        let session_token = session.cancel_token();
+        let mut turn_frames = Box::pin(sse_stream(turn_rx, session));
+
+        let (aux_tx, aux_rx) = mpsc::channel(4);
+        let aux = turns.begin(Some("conv-1"), CallKind::Aux);
+        let aux_token = aux.cancel_token();
+        let mut aux_frames = Box::pin(sse_stream(aux_rx, aux));
+
+        assert!(
+            !session_token.is_cancelled(),
+            "a title does not displace the turn it belongs to"
+        );
+        assert!(!aux_token.is_cancelled(), "and is not displaced either");
+        assert_eq!(turns.live(), 1, "a one-shot takes no place in the map");
+
+        // Both answer: the turn with fewer words, the title its own.
+        turn_tx
+            .send(StreamEvent::Token {
+                content: "sigo".into(),
+            })
+            .await
+            .unwrap();
+        turn_tx.send(done_with(Some("stop"))).await.unwrap();
+        aux_tx
+            .send(StreamEvent::Token {
+                content: "un título".into(),
+            })
+            .await
+            .unwrap();
+        aux_tx.send(done_with(Some("stop"))).await.unwrap();
+
+        let mut collected = String::new();
+        while let Some(Ok(bytes)) = turn_frames.next().await {
+            collected.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        let mut collected_aux = String::new();
+        while let Some(Ok(bytes)) = aux_frames.next().await {
+            collected_aux.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        assert!(collected.contains("sigo"), "the turn answered: {collected}");
+        assert!(
+            collected.contains("\"finish_reason\":\"stop\""),
+            "the turn finished on its own ending: {collected}"
+        );
+        assert!(
+            collected_aux.contains("un título"),
+            "the title answered: {collected_aux}"
+        );
+        assert!(
+            collected_aux.contains("\"finish_reason\":\"stop\""),
+            "and finished too: {collected_aux}"
+        );
+        // Neither ended because the other took its place: a displaced call says
+        // so in its own terminal frame, and neither of these does. (Both turns
+        // are dropped now, which cancels what is left of them by design.)
+        for frames in [&collected, &collected_aux] {
+            assert!(
+                !frames.contains("cancelled"),
+                "nobody was displaced: {frames}"
+            );
+        }
+    }
+
+    /// And the other direction: a new turn still ends the previous answer of
+    /// its conversation, and the aux call running beside it survives.
+    #[tokio::test]
+    async fn a_new_turn_displaces_the_previous_one_and_leaves_the_aux_call_alone() {
+        let turns = Arc::new(RelayTurns::new());
+        let first = turns.begin(Some("conv-1"), CallKind::Session);
+        let first_token = first.cancel_token();
+        let aux = turns.begin(Some("conv-1"), CallKind::Aux);
+        let aux_token = aux.cancel_token();
+
+        let second = turns.begin(Some("conv-1"), CallKind::Session);
+        assert!(
+            first_token.is_cancelled(),
+            "the answer it replaces is cancelled"
+        );
+        assert!(
+            !aux_token.is_cancelled(),
+            "the one-shot that named the same conversation is untouched"
+        );
+        assert!(!second.cancel_token().is_cancelled(), "the new one runs");
+        assert_eq!(turns.live(), 1, "one turn per conversation");
+
+        drop(first);
+        drop(second);
+        drop(aux);
+        assert_eq!(turns.live(), 0);
+    }
+
     /// A second answer in the same conversation means the first one is stale:
     /// it is cancelled as the new one starts, so two generations never write to
     /// one session and the slot is free for the next.
     #[tokio::test]
     async fn a_second_answer_in_the_same_conversation_cancels_the_first() {
         let turns = Arc::new(RelayTurns::new());
-        let first = turns.begin(Some("conv-1"));
+        let first = turns.begin(Some("conv-1"), CallKind::Session);
         let first_token = first.cancel_token();
         assert!(!first_token.is_cancelled());
 
-        let second = turns.begin(Some("conv-1"));
+        let second = turns.begin(Some("conv-1"), CallKind::Session);
         assert!(
             first_token.is_cancelled(),
             "the answer it replaces is cancelled"
@@ -1898,7 +2023,7 @@ mod tests {
         assert_eq!(turns.live(), 1, "one call per conversation");
 
         // Another conversation is nobody's business.
-        let other = turns.begin(Some("conv-2"));
+        let other = turns.begin(Some("conv-2"), CallKind::Session);
         assert!(!second.cancel_token().is_cancelled());
         assert_eq!(turns.live(), 2);
 
