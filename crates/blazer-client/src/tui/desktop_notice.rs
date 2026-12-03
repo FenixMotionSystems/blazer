@@ -735,17 +735,50 @@ impl crate::tui::App {
     ///
     /// The rules are read from the session's own state, so an answer given in
     /// the TUI, in the web chat or through the remote control all take the
-    /// notice back without any of those paths knowing a notice exists.
+    /// notice back without any of those paths knowing a notice exists:
+    ///
+    /// - a permission's ask left `pending_approvals` (answered, denied,
+    ///   cancelled, or replaced by another ask),
+    /// - a question's ask left `pending_user_question` (answered or cancelled),
+    /// - the turn the news was about is over and no new one has begun,
+    /// - the window is back in front of that session, so what it announced is
+    ///   on screen anyway.
     pub(super) fn desktop_notice_still_applies(
         &self,
         session_id: &str,
         kind: &NoticeKind,
     ) -> bool {
-        let _ = (session_id, kind);
-        // Every notice is still true for now: the withdrawal rules are the
-        // next commit, and these are the seams its tests drive.
-        true
+        let Some(session) = self.sessions.get(session_id) else {
+            // The panel is gone: nothing is waiting there any more.
+            return false;
+        };
+        if self.terminal_focused && self.active_session_id.as_deref() == Some(session_id) {
+            return false;
+        }
+        match kind {
+            NoticeKind::Permission { tool_name } => session
+                .pending_approvals
+                .iter()
+                .any(|pending| pending.tool_name == *tool_name),
+            NoticeKind::Question => session.pending_user_question.is_some(),
+            NoticeKind::TurnDone | NoticeKind::Error => !turn_in_flight(session),
+        }
     }
+}
+
+/// Whether a turn is under way in this session, which makes «done» and «it
+/// stopped with an error» old news.
+///
+/// A stream left behind by the turn that failed is that turn's remains — the
+/// `Error` arm keeps it to paint the red line — and not a new turn, so it does
+/// not count as one.
+fn turn_in_flight(session: &crate::tui::session_state::TuiSessionState) -> bool {
+    session.is_agent_running
+        || session.sub_agent_turn_active
+        || session.streaming_response.as_ref().is_some_and(|stream| {
+            stream.last_error.is_none()
+                && (!stream.content.trim().is_empty() || !stream.thinking.trim().is_empty())
+        })
 }
 
 #[cfg(test)]
