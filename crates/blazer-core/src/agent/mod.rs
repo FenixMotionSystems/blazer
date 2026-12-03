@@ -3556,7 +3556,15 @@ impl Agent {
             ts,
             kind,
         });
-        let content = format!("[Injected mid-session] {}", injected);
+        // The person's own words reach the model bare. A note the runtime
+        // wrote keeps the marker, which is what tells the two apart in the
+        // transcript and in `is_person_message` (2026-12-03: a «ya» is the
+        // person talking beside the last tool result, not a system annotation).
+        let content = if from_the_human {
+            injected
+        } else {
+            format!("[Injected mid-session] {}", injected)
+        };
         // Only the human's own message carries the pictures they sent with it.
         let message = if from_the_human && !self.pending_injection_images.is_empty() {
             // These arrive from the host's upload handler, which already
@@ -3638,7 +3646,10 @@ impl Agent {
                 ts,
                 kind: None,
             });
-            let content = format!("[Injected mid-session] {}", text);
+            // Bare, as the person wrote it: a «ya» is read beside the tool
+            // result that just arrived, and nothing in front of it may make it
+            // read as a note from the runtime (2026-12-03).
+            let content = text;
             let message = if images.is_empty() {
                 ChatMessage::text("user", content)
             } else {
