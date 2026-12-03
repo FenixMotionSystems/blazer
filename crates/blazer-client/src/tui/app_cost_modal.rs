@@ -1161,14 +1161,20 @@ pub fn render_cost_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let hint_period = tr!(app, "costm-key-period").to_string();
     let hint_view = tr!(app, "costm-key-view").to_string();
     let hint_scroll = tr!(app, "costm-key-scroll").to_string();
+    let hint_reload = tr!(app, "costm-key-reload").to_string();
     let hint_export = tr!(app, "costm-key-export").to_string();
     let hint_close = tr!(app, "costm-key-close").to_string();
     let block = hints::picker_block(
         title,
         &[
-            ("←→", hint_period.as_str()),
-            ("Tab", hint_view.as_str()),
+            // The keys are grouped the way the handler reads them: both
+            // arrows and 1-6 move the period, and Tab and Shift+Tab move the
+            // view in opposite directions. Naming them separately did not fit
+            // an 80-column terminal (2026-12-03).
+            ("←→/1-6", hint_period.as_str()),
+            ("Tab/Shift+Tab", hint_view.as_str()),
             ("↑↓", hint_scroll.as_str()),
+            ("r", hint_reload.as_str()),
             ("e", hint_export.as_str()),
             ("Esc", hint_close.as_str()),
         ],
@@ -1673,5 +1679,31 @@ mod tests {
         assert_eq!(bar(0.5, 10), "█████░░░░░");
         assert_eq!(bar(0.0, 4), "░░░░");
         assert_eq!(bar(2.0, 4), "████", "never past the width");
+    }
+
+    /// `1`-`6` pick a period, `Shift+Tab` walks the views backwards and `r`
+    /// reloads the ledger — all three worked and none was in the legend.
+    #[test]
+    fn the_legend_names_every_key_that_works() {
+        for (lang, expected) in [
+            (
+                crate::tui::i18n::lang_es(),
+                ["1-6", "periodo", "Shift+Tab", "vista", "recargar"],
+            ),
+            (
+                crate::tui::i18n::lang_en(),
+                ["1-6", "period", "Shift+Tab", "view", "reload"],
+            ),
+        ] {
+            let mut app = app_with(sample());
+            app.lang = lang.clone();
+            let screen = draw(&mut app, 140, 40);
+            for needle in expected {
+                assert!(
+                    screen.contains(needle),
+                    "{lang}: the cost legend is missing {needle:?}:\n{screen}"
+                );
+            }
+        }
     }
 }

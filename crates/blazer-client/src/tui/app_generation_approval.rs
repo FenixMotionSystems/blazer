@@ -1190,6 +1190,7 @@ pub fn render_generation_approval_modal(f: &mut Frame, app: &mut App, theme: &Th
     let enter = tr!(app, "genapp-key-generate").to_string();
     let esc = tr!(app, "genapp-key-cancel").to_string();
     let tab = tr!(app, "genapp-key-next").to_string();
+    let back = tr!(app, "genapp-key-prev").to_string();
     let arrows = tr!(app, "genapp-key-change").to_string();
     let slots = tr!(app, "genapp-key-slot").to_string();
     let block = hints::picker_block(
@@ -1197,7 +1198,10 @@ pub fn render_generation_approval_modal(f: &mut Frame, app: &mut App, theme: &Th
         &[
             ("Enter", enter.as_str()),
             ("Esc", esc.as_str()),
-            ("Tab", tab.as_str()),
+            // Tab and ↓ move one way, Shift+Tab and ↑ the other: the card was
+            // the only one with a BackTab that said nothing about it.
+            ("Tab/↓", tab.as_str()),
+            ("Shift+Tab/↑", back.as_str()),
             ("←→", arrows.as_str()),
             ("1-3", slots.as_str()),
         ],
@@ -1801,5 +1805,23 @@ mod tests {
         let screen = draw(&mut app_with(m), 110, 40);
         assert!(!screen.contains("$0.00"), "{screen}");
         assert!(screen.contains("401"), "{screen}");
+    }
+
+    /// Going back a field worked with Shift+Tab and with ↑, and the card — the
+    /// only modal with an explicit BackTab — said nothing about it.
+    #[test]
+    fn the_legend_names_going_back_a_field() {
+        for (lang, expected) in [
+            (crate::tui::i18n::lang_es(), "campo anterior"),
+            (crate::tui::i18n::lang_en(), "previous field"),
+        ] {
+            let mut app = app_with(modal());
+            app.lang = lang.clone();
+            let screen = draw(&mut app, 120, 44);
+            assert!(
+                screen.contains("Shift+Tab/↑") && screen.contains(expected),
+                "{lang}: the card legend must name {expected:?}:\n{screen}"
+            );
+        }
     }
 }
