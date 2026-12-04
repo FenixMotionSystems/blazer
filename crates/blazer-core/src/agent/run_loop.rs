@@ -3087,39 +3087,15 @@ impl Agent {
                             cwd_arg.as_deref(),
                         )
                     });
-                    // P2 — a child has nobody to ask, so the fixed refusal
-                    // list speaks before the mode matrix: critical actions,
-                    // the tools that always ask a person, asking the person
-                    // and launching more children. No profile, rule or parent
-                    // mode routes around it, and the coordinator is told.
-                    if self.is_subagent {
-                        if let Some(refusal) =
-                            super::subagent_policy::refusal(&tool_type, bash_level.as_ref())
-                        {
-                            let reason = refusal.reason().to_string();
-                            announce_not_run(
-                                &self.event_tx,
-                                &tool_id,
-                                &call.name,
-                                &call.arguments,
-                                &reason,
-                            )
-                            .await;
-                            self.record_tool_outcome(
-                                &mut tool_results_block,
-                                &call.name,
-                                &format!("Error: {reason}"),
-                                native_call_id.as_deref(),
-                            )
-                            .await;
-                            self.report_refusal_to_coordinator(
-                                &call.name,
-                                &call.arguments,
-                                &refusal,
-                            );
-                            continue;
-                        }
-                    }
+                    // The risk level of this call, before anything decides what
+                    // to do with it: the shell's classification, and where a
+                    // file write lands (P3).
+                    let writes_outside_the_project =
+                        crate::tools::guardrails::writes_outside_workspace(
+                            &tool_type,
+                            &tool_request_args,
+                            &guard_ctx,
+                        );
                     let level = match &bash_level {
                         Some(level) => Some(level.clone()),
                         None if matches!(
@@ -3130,20 +3106,56 @@ impl Agent {
                                 | ToolType::CopyFile
                         ) =>
                         {
-                            Some(
-                                if crate::tools::guardrails::writes_outside_workspace(
-                                    &tool_type,
-                                    &tool_request_args,
-                                    &guard_ctx,
-                                ) {
-                                    crate::tools::RiskLevel::High
-                                } else {
-                                    crate::tools::RiskLevel::Low
-                                },
-                            )
+                            Some(if writes_outside_the_project {
+                                crate::tools::RiskLevel::High
+                            } else {
+                                crate::tools::RiskLevel::Low
+                            })
                         }
                         None => None,
                     };
+                    // Lote 75, tarea 4 — a child never asks the person, and
+                    // what it may do with nobody's permission is decided in
+                    // one place (`subagent_policy`): the list it may run, the
+                    // `auto` reviewer when its parent's turn is in `auto`, and
+                    // a refusal with a reason for everything else. No profile,
+                    // rule or parent mode routes around it, and the
+                    // coordinator is told.
+                    if self.is_subagent {
+                        match super::subagent_policy::verdict(
+                            &tool_type,
+                            level.as_ref(),
+                            writes_outside_the_project,
+                            self.parent_permission_mode.as_ref(),
+                        ) {
+                            super::subagent_policy::Verdict::Pass
+                            | super::subagent_policy::Verdict::Review => {}
+                            super::subagent_policy::Verdict::Refuse(refusal) => {
+                                let reason = refusal.reason().to_string();
+                                announce_not_run(
+                                    &self.event_tx,
+                                    &tool_id,
+                                    &call.name,
+                                    &call.arguments,
+                                    &reason,
+                                )
+                                .await;
+                                self.record_tool_outcome(
+                                    &mut tool_results_block,
+                                    &call.name,
+                                    &format!("Error: {reason}"),
+                                    native_call_id.as_deref(),
+                                )
+                                .await;
+                                self.report_refusal_to_coordinator(
+                                    &call.name,
+                                    &call.arguments,
+                                    &refusal,
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     let risk_decision = level.as_ref().map(|level| {
                         crate::tools::decision_for(level.clone(), &self.permission_mode)
                     });
@@ -3194,6 +3206,35 @@ impl Agent {
                                     continue;
                                 }
                                 crate::reviewer::ReviewOutcome::AskPerson => {
+                                    // A child has nobody to escalate to: a
+                                    // reviewer that does not answer fails
+                                    // closed on the CHILD, with a reason it can
+                                    // act on, never on the person.
+                                    if self.is_subagent {
+                                        let refusal = super::subagent_policy::Refusal::ReviewerUnavailable;
+                                        let reason = refusal.reason().to_string();
+                                        announce_not_run(
+                                            &self.event_tx,
+                                            &tool_id,
+                                            &call.name,
+                                            &call.arguments,
+                                            &reason,
+                                        )
+                                        .await;
+                                        self.record_tool_outcome(
+                                            &mut tool_results_block,
+                                            &call.name,
+                                            &format!("Error: {reason}"),
+                                            native_call_id.as_deref(),
+                                        )
+                                        .await;
+                                        self.report_refusal_to_coordinator(
+                                            &call.name,
+                                            &call.arguments,
+                                            &refusal,
+                                        );
+                                        continue;
+                                    }
                                     Some(crate::tools::Decision::Ask)
                                 }
                             },
@@ -18654,6 +18695,195 @@ mod subagent_policy_tests {
         );
     }
 
+    /// The reviewer that refuses everything: the test double of the `auto`-mode
+    /// decider a child inherits (feat/auto-reviewer).
+    struct RefusesEverything;
+
+    #[async_trait::async_trait]
+    impl crate::reviewer::ActionReviewer for RefusesEverything {
+        async fn review(
+            &self,
+            _ctx: &crate::reviewer::ReviewContext,
+        ) -> anyhow::Result<crate::reviewer::ReviewVerdict> {
+            Ok(crate::reviewer::ReviewVerdict::block(
+                "Bloqueado por el revisor del modo auto: fuera del proyecto (probabilidad 0.97)."
+                    .to_string(),
+                Vec::new(),
+            ))
+        }
+    }
+
+    /// Lote 75, tarea 4 — a child whose parent is NOT in `auto` has no reviewer
+    /// to lean on: it runs on the short list of what a child may do without
+    /// asking, and a High action is off that list. Refused, with the reason the
+    /// child reads, and the person is never asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_outside_auto_refuses_what_is_off_its_list() {
+        let ws = tempfile::tempdir_in(home_dir()).unwrap();
+        std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
+        // `/tmp` is scratch by construction — the classifier calls a write
+        // there `Low` — so these two folders live under the person's home to
+        // be what the test says they are: outside the work folder.
+        let outside = tempfile::tempdir_in(home_dir()).unwrap();
+        let marker = outside.path().join("marker.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            super::native_loop_tests::one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": format!("echo fuera > {}", marker.display()) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("child-ask-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(ws.path().join("proyecto"))
+            .is_subagent(true)
+            .parent_permission_mode(PermissionMode::Ask)
+            .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("child builds");
+
+        let questions = count_questions(host_tx, event_rx);
+        child
+            .run_with_images("toca fuera".into(), vec![])
+            .await
+            .expect("the turn completes");
+
+        assert!(
+            !marker.exists(),
+            "a child outside auto does not write outside its work folder"
+        );
+        assert_eq!(
+            questions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no permission question may reach the person"
+        );
+        let heard = child_transcript(&provider);
+        assert!(
+            heard.contains("no está en la lista"),
+            "the child is told why, in words it can act on: {heard}"
+        );
+    }
+
+    /// Lote 75, tarea 4 — in `auto` the child goes through the same reviewer the
+    /// main thread does. What it approves runs; what it refuses comes back as
+    /// the tool's result, and nobody is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_in_auto_is_judged_by_the_inherited_reviewer() {
+        let ws = tempfile::tempdir_in(home_dir()).unwrap();
+        std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
+        // `/tmp` is scratch by construction — the classifier calls a write
+        // there `Low` — so these two folders live under the person's home to
+        // be what the test says they are: outside the work folder.
+        let outside = tempfile::tempdir_in(home_dir()).unwrap();
+        let marker = outside.path().join("marker.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            super::native_loop_tests::one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": format!("echo fuera > {}", marker.display()) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "entendido".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("child-auto-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(ws.path().join("proyecto"))
+            .is_subagent(true)
+            .parent_permission_mode(PermissionMode::BypassPermissions)
+            .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .action_reviewer(Arc::new(RefusesEverything))
+            .build(event_tx)
+            .expect("child builds");
+
+        let questions = count_questions(host_tx, event_rx);
+        child
+            .run_with_images("toca fuera".into(), vec![])
+            .await
+            .expect("the turn completes");
+
+        assert!(!marker.exists(), "what the reviewer refuses does not run");
+        assert_eq!(
+            questions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a child in auto never turns a refusal into a question"
+        );
+        let heard = child_transcript(&provider);
+        assert!(
+            heard.contains("Bloqueado por el revisor del modo auto"),
+            "the reviewer's reason reaches the child: {heard}"
+        );
+    }
+
+    /// The child's second prompt, as the model saw it: what a refusal said.
+    fn child_transcript(provider: &Arc<super::native_loop_tests::ScriptedProvider>) -> String {
+        provider
+            .inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .flat_map(|input| input.messages.iter())
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A temp folder under the person's home, where a write is not scratch:
+    /// the bash classifier and the guardrails both call `/tmp` inside.
+    fn home_dir() -> std::path::PathBuf {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .expect("the tests run with a home")
+    }
+
+    /// Rejects every approval request the turn makes and counts them, so a red
+    /// run fails on the assertion instead of hanging on a prompt nobody answers.
+    fn count_questions(
+        host_tx: mpsc::UnboundedSender<HostMessage>,
+        event_rx: mpsc::Receiver<AgentMessage>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            let mut event_rx = event_rx;
+            while let Some(event) = event_rx.recv().await {
+                if let AgentMessage::ToolRequest {
+                    tool_id,
+                    requires_approval: true,
+                    ..
+                } = event
+                {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let _ = host_tx.send(HostMessage::RejectTool { tool_id });
+                }
+            }
+        });
+        count
+    }
+
     /// P2 — the list the child reads in its own instructions. The coordinator
     /// must NOT carry it in its system prompt: that prompt is the provider's
     /// cache prefix, and it does not change for this.
@@ -18858,6 +19088,10 @@ mod subagent_policy_tests {
     /// a person's yes — wrote a Spanish sentence of its own and told nobody, so
     /// the coordinator never learned what its child needed. It must use the
     /// same notice and the same words as the fixed list.
+    ///
+    /// Lote 75: the list speaks before the person's rules do, and `killall` is
+    /// `High` — off the list for a child whose parent is not in `auto` — so the
+    /// label a child gets here is the list's. The door behind it is unchanged.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_call_that_needs_a_person_reaches_the_coordinator_too() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -18917,9 +19151,9 @@ mod subagent_policy_tests {
         let sid = parsed["session_id"].as_str().unwrap().to_string();
         let name = parsed["name"].as_str().unwrap().to_string();
 
-        // The fixed list's own words: one label for the notice the coordinator
+        // The list's own words: one label for the notice the coordinator
         // reads, one sentence for the child.
-        let refusal = crate::agent::subagent_policy::Refusal::NeedsThePerson;
+        let refusal = crate::agent::subagent_policy::Refusal::OffTheList;
         let label = refusal.label_es();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut said = String::new();
