@@ -134,30 +134,38 @@
   let mentionFilter = $state<string | null>(null);
 
   /**
-   * `@` at the start of a word opens the library selector, and the `@text`
-   * leaves the sentence: what is picked becomes a chip in the composer, so
-   * leaving the characters behind would show the same thing twice.
+   * `@` at the start of a word opens the library selector. Nothing is taken
+   * out of the sentence yet: the `@…` stays where it was typed, the selector
+   * filters by it, and only picking something removes it, so a person who
+   * closes the selector keeps the words they wrote.
    *
    * A session that runs on somebody's computer has no pile on this server to
    * adopt from, so the selector stays out of its way instead of failing later.
+   * A chat that has not been sent yet is not refused: the chip mints the chat's
+   * id when the item is picked, the way an upload does.
    */
   function openMentionFromCursor() {
-    if (mentionFilter !== null || !showAttachments) return;
-    if (!app.activeChatId || app.activeRemoteId) return;
+    if (!showAttachments) return;
+    if (!isServerConnectionMode(conn.config) || app.activeRemoteId) return;
     const cursor = taEl?.selectionStart ?? text.length;
     const mention = mentionQuery(text, cursor);
-    if (!mention) return;
-    if (!canAddMore(pending.length)) {
-      uploadError = copy.libraryMax.replace('{count}', String(MAX_LIBRARY_ATTACHMENTS));
-      setTimeout(() => { uploadError = null; }, 6000);
+    if (!mention) {
+      // The word is over — a space, or no `@` left — so there is nothing to
+      // filter by and the selector goes away.
+      mentionFilter = null;
       return;
     }
-    text = applyMentionPick(text, mention);
+    // Ten files a message, the same cap the core puts on citations. Said once,
+    // when the selector is asked for, not on every letter typed after it.
+    if (!canAddMore(pending.length)) {
+      if (mentionFilter === null) {
+        uploadError = copy.libraryMax.replace('{count}', String(MAX_LIBRARY_ATTACHMENTS));
+        setTimeout(() => { uploadError = null; }, 6000);
+      }
+      mentionFilter = null;
+      return;
+    }
     mentionFilter = mention.query;
-    void tick().then(() => {
-      autoGrow();
-      taEl?.focus();
-    });
   }
 
   function closeMentionPicker() {
@@ -166,9 +174,15 @@
   }
 
   /** Picking an item adopts it into this chat and shows its chip here; the
-   *  message is sent with the id the server just minted, like an upload. */
+   *  message is sent with the id the server just minted, like an upload. The
+   *  `@…` the selector opened on leaves the sentence now, and not before. */
   async function pickFromLibrary(item: LibraryItem, _chat: LibraryChat) {
     mentionFilter = null;
+    const mention = mentionQuery(text, taEl?.selectionStart ?? text.length);
+    if (mention) {
+      text = applyMentionPick(text, mention);
+      void tick().then(() => autoGrow());
+    }
     const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
     if (!sessionId) return;
     try {

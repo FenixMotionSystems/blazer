@@ -6,8 +6,12 @@
    * library page shows — two tabs, sessions that fold, a sticky header — and
    * that does not fit in a list beside the cursor. `@` opens it, picking closes
    * it, Escape or the backdrop closes it without attaching anything.
+   *
+   * The filter takes the focus when it opens, so the letters typed after the
+   * `@` land in it rather than in the composer underneath.
    */
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { portal } from '$lib/actions/portal';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { fetchLibrary, library } from '$lib/stores/library.svelte';
@@ -25,8 +29,13 @@
 
   const copy = $derived(copyFor(app.locale));
 
+  let dialogEl: HTMLDivElement | null = $state(null);
+
   onMount(() => {
     void fetchLibrary();
+    void tick().then(() => {
+      dialogEl?.querySelector<HTMLInputElement>('.lib-filter')?.focus();
+    });
   });
 
   function onBackdrop(event: MouseEvent) {
@@ -44,12 +53,13 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="picker-backdrop" role="presentation" onclick={onBackdrop}>
+<div class="picker-backdrop" role="presentation" onclick={onBackdrop} use:portal>
   <div
     class="picker"
     role="dialog"
     aria-modal="true"
     aria-label={copy.libraryPickerLabel}
+    bind:this={dialogEl}
   >
     <header class="picker-head">
       <span class="picker-title">{copy.libraryPickerLabel}</span>
