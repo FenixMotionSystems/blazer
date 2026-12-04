@@ -239,6 +239,8 @@ fn exec_payload(o: exec::ExecOutput) -> Value {
         "limit_exceeded": o.limit_hit.map(|hit| hit.as_str()),
         "memory_cap_bytes": o.memory_cap_bytes,
         "process_cap": o.process_cap,
+        // The OOM watchdog killed it: not a cap of its own, a different fact.
+        "killed_by_watchdog": o.killed_by_watchdog,
     })
 }
 
@@ -530,6 +532,7 @@ mod tests {
             limit_hit: None,
             memory_cap_bytes: Some(2 * 1024 * 1024 * 1024),
             process_cap: Some(512),
+            killed_by_watchdog: false,
         });
         assert_eq!(answer["stdout"], "ok");
         assert_eq!(answer["exit_code"], 0);
@@ -550,10 +553,32 @@ mod tests {
             limit_hit: Some(crate::exec::LimitHit::Memory),
             memory_cap_bytes: Some(64 * 1024 * 1024),
             process_cap: Some(24),
+            killed_by_watchdog: false,
         });
         assert_eq!(answer["limit_exceeded"], "memory");
         assert_eq!(answer["memory_cap_bytes"], 64 * 1024 * 1024);
         assert_eq!(answer["process_cap"], 24);
+    }
+
+    /// A command the OOM watchdog killed looks like a bare SIGKILL (exit
+    /// `None`/137) to the caller. The answer says so in its own field, because
+    /// the model must not read it as "the command failed on its own".
+    #[test]
+    fn the_exec_answer_says_when_the_oom_watchdog_killed_it() {
+        let answer = exec_payload(ExecOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            timed_out: false,
+            nested_scratch: false,
+            limit_hit: None,
+            memory_cap_bytes: Some(2 * 1024 * 1024 * 1024),
+            process_cap: Some(512),
+            killed_by_watchdog: true,
+        });
+        assert_eq!(answer["killed_by_watchdog"], true);
+        // Not a cap of its own: the watchdog kill is a different fact.
+        assert_eq!(answer["limit_exceeded"], serde_json::Value::Null);
     }
 
     #[test]

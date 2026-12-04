@@ -219,8 +219,8 @@ impl RunCgroup {
             .ok()
     }
 
-    /// The run's own folder in cgroupfs. Tests read the caps back from it.
-    #[cfg(test)]
+    /// The run's own folder in cgroupfs: the watchdog kills through it, and
+    /// tests read the caps back from it.
     pub fn dir(&self) -> &Path {
         &self.dir
     }

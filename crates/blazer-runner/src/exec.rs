@@ -24,6 +24,9 @@ pub struct ExecOutput {
     pub memory_cap_bytes: Option<u64>,
     /// The process cap this run actually had.
     pub process_cap: Option<u64>,
+    /// True when the OOM watchdog killed this run because the machine was short
+    /// of memory: the answer has to say so, or the kill reads as a crash.
+    pub killed_by_watchdog: bool,
 }
 
 /// Which cap a command ran into.
@@ -298,6 +301,14 @@ pub fn run_with_limits(
     if let Some(cg) = cgroup.as_ref() {
         cg.apply(child.id());
     }
+    // From here until the command is gone, the OOM watchdog may see it. The
+    // slot registers itself and removes the run on drop, so the watchdog can
+    // never kill a command that already finished (a reused pid included).
+    let watchdog_slot = crate::watchdog::register(
+        run_id.clone(),
+        child.id(),
+        cgroup.as_ref().map(|cg| cg.dir().to_path_buf()),
+    );
     // Drain both streams concurrently (not sequentially — reading stdout to
     // completion before starting stderr would deadlock a command that fills
     // the stderr pipe buffer while blazer-runner is still stuck reading
@@ -345,6 +356,7 @@ pub fn run_with_limits(
         limit_hit,
         memory_cap_bytes: applied.and_then(|limits| limits.memory_bytes),
         process_cap: applied.and_then(|limits| limits.pids),
+        killed_by_watchdog: watchdog_slot.was_killed(),
     })
 }
 

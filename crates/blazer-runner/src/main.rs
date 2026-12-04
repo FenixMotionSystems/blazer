@@ -15,6 +15,7 @@ mod exec;
 mod profiles;
 mod recipes;
 mod snippets;
+mod watchdog;
 mod workspace;
 
 /// What the runner does at startup about authentication.
@@ -82,6 +83,12 @@ async fn main() -> anyhow::Result<()> {
     // Garbage-collect idle ephemeral workspaces so compile/throwaway workspaces
     // can't accumulate and fill the volume. Persistent workspaces are never reaped.
     spawn_reaper(state.clone());
+
+    // The last line of defence against the kernel's OOM killer: when the machine
+    // is short of memory it kills the biggest command in the jail, and only a
+    // command the jail registered — never this process, the server or anything
+    // else on the machine (lote 80).
+    watchdog::spawn();
 
     let token = blazer_common::runner_auth::token_from_env();
     let allow_no_token = std::env::var("BLAZER_RUNNER_ALLOW_NO_TOKEN")
