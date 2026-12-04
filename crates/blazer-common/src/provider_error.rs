@@ -390,9 +390,12 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
 /// this is asked the loop has already spent its retries, so the bare 429 is no
 /// longer enough — the person needs the two ways out, wait or change model.
 ///
-/// A request that is too large points at compacting or at a fresh session.
-/// Both readings of a 413 land here: a body of bytes and a full window are
-/// different causes but the same dead end for the person holding the chat.
+/// A request that is too large has two causes that do not get the same fix, so
+/// the two readings of a 413 say different things: a body of bytes is lightened
+/// by dropping attachments (images travel base64-encoded and are not tokens,
+/// so compacting the text cannot help), and a full window is compacted. Both
+/// name the order the person can type, `/compact`; the old text said
+/// `/session compact`, and no order is named `/session` (04-12).
 ///
 /// Auth, server errors and first-byte stalls keep saying nothing: the provider
 /// names the problem and the loop already retried what could be retried, so a
@@ -423,10 +426,19 @@ pub fn advice(kind: ProviderErrorKind, message: &str) -> Option<String> {
                     .to_string(),
             })
         }
-        ProviderErrorKind::ContextOverflow | ProviderErrorKind::RequestTooLarge => Some(
-            "La petición es demasiado grande para el proveedor: compacta la sesión \
-             (/session compact) o abre otra. / The request is too large for the provider: \
-             compact the session (/session compact) or open another one."
+        ProviderErrorKind::RequestTooLarge => Some(
+            "La petición es demasiado grande para el proveedor: quita adjuntos (las imágenes \
+             viajan dentro de la petición y no cuentan como tokens, así que compactar el texto \
+             no lo arregla); si aun así no cabe, compacta con /compact. / The request is too \
+             large for the provider: drop attachments (images travel inside the request and do \
+             not count as tokens, so compacting the text cannot fix it); if it still does not \
+             fit, compact with /compact."
+                .to_string(),
+        ),
+        ProviderErrorKind::ContextOverflow => Some(
+            "La sesión no cabe en la ventana del proveedor: compacta con /compact o abre otra. \
+             / The session does not fit the provider's window: compact with /compact or open \
+             another one."
                 .to_string(),
         ),
         _ => None,
@@ -709,14 +721,21 @@ mod tests {
         );
     }
 
-    /// Un 413 es «demasiado grande», y el 413 del proveedor puede llegar como
-    /// cuerpo enorme o como ventana llena. Los dos caminos dicen lo mismo:
-    /// compactar o abrir otra sesión.
+    /// Un 413 es «demasiado grande», y el 413 del proveedor llega por dos
+    /// caminos que no se arreglan igual: un cuerpo de bytes y una ventana llena.
+    ///
+    /// Un cuerpo de bytes se aligera quitando adjuntos — las imágenes viajan en
+    /// base64 dentro de la petición y no cuentan como tokens, así que compactar
+    /// el texto no lo arregla. Una ventana llena se arregla compactando, y
+    /// abriendo otra sesión si aun así no cabe.
+    ///
+    /// Los dos nombran `/compact`, que es la orden que existe: el consejo decía
+    /// `/session compact`, de una familia que ya no está (04-12).
     #[test]
-    fn a_request_that_is_too_large_points_at_compacting_or_another_session() {
-        for message in [
-            "HTTP 413: request body too large",
-            "the request exceeds the context window",
+    fn a_request_that_is_too_large_says_what_to_do_about_its_cause() {
+        for (message, body_of_bytes) in [
+            ("HTTP 413: request body too large", true),
+            ("the request exceeds the context window", false),
         ] {
             let kind = classify(Some(413), message);
             assert!(
@@ -727,9 +746,19 @@ mod tests {
                 "{message} classified as {kind:?}"
             );
             let said = advice(kind, message).expect("a 413 says what to do");
-            assert!(said.contains("/session compact"), "{said}");
-            assert!(said.contains("abre otra"), "{said}");
-            assert!(said.contains("open another one"), "{said}");
+            assert!(said.contains("/compact"), "{said}");
+            assert!(
+                !said.contains("/session"),
+                "no order is named /session: {said}"
+            );
+            assert!(said.contains("compacta con /compact"), "{said}");
+            assert!(said.contains("compact with /compact"), "{said}");
+            // The attachments are the fix for a body of bytes, and only for it.
+            assert_eq!(said.contains("adjuntos"), body_of_bytes, "{said}");
+            assert_eq!(said.contains("attachments"), body_of_bytes, "{said}");
+            // A full window has a second way out, a heavy body does not need one.
+            assert_eq!(said.contains("abre otra"), !body_of_bytes, "{said}");
+            assert_eq!(said.contains("open another one"), !body_of_bytes, "{said}");
         }
     }
 
