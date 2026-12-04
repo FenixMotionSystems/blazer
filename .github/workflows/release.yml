@@ -1,0 +1,424 @@
+name: Release (draft)
+
+# Builds the terminal UI for the platforms it ships on and leaves a DRAFT,
+# PRE-RELEASE on GitHub. Nothing here publishes anything: the draft waits for
+# a person to look at it, install it, and press Publish. That is deliberate —
+# `blazer update` on every machine in the world reads the published release, so
+# publishing is the last step and it is a human one.
+#
+# ## When it runs
+#
+# Only from a `v*` tag (and by hand, for a tag that already exists). The tag
+# has to match the workspace version in Cargo.toml: `v0.2.0` builds `0.2.0`,
+# and `blazer update` compares the two. Bumping the version is the release
+# ritual; the `check` job refuses to build a tag that lies.
+#
+# ## Which runners — THE ONE SWITCH
+#
+# The repository is private today and the organisation is on GitHub Free with
+# no included minutes, so a private workflow must run on our own machines:
+# `[self-hosted, linux-pc]` and `[self-hosted, windows-pc]`. The Linux one is a
+# bubblewrap Ubuntu 24.04, which is also where Linux binaries must be built
+# (never on the laptop's Arch: that glibc is newer than anyone else's).
+#
+# The day the repository is public this flips BY ITSELF: public repositories get
+# free GitHub-hosted runners, and on a public repository our own runners must
+# never be used again, because a tag pushed by anyone with write access would
+# then execute code on a personal machine.
+#
+# The rule lives in one expression, repeated in each job because GitHub gives
+# `runs-on` no place to share it:
+#
+#     private repo            -> self-hosted (today)
+#     public repo             -> GitHub-hosted (ubuntu-22.04, windows-2022)
+#
+# If it ever guesses wrong, set the repository variable
+# BLAZER_RELEASE_RUNNERS to `github` or `self-hosted` and it stops guessing.
+#
+# ## macOS
+#
+# There is no Mac runner, so `build-macos` is written, correct and OFF. Turn it
+# on with the repository variable BLAZER_RELEASE_MACOS=true — and only once the
+# repository is public, because that job can only run on GitHub's Macs, and a
+# private repository has no free minutes. The asset names it would produce are
+# already the ones `blazer update` and install.sh ask for.
+#
+# ## The files it leaves
+#
+# The asset names are a contract with crates/blazer-client/src/update.rs and
+# with install.sh / install.ps1; a test in update.rs reads this file and keeps
+# the three lists equal:
+#
+#     blazer-linux-x86_64
+#     blazer-windows-x86_64.exe
+#     blazer-darwin-x86_64      (prepared, off)
+#     blazer-darwin-aarch64     (prepared, off)
+#     SHA256SUMS                (the list every installer checks against)
+
+on:
+  push:
+    tags: ['v*']
+  # Re-running a release that failed halfway. The tag must already exist.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build, e.g. v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The self-hosted laptop is also somebody's desktop: four rustc processes at a
+  # time, like cargo-safe.sh does, instead of one per core. On a two-core
+  # GitHub runner this changes nothing.
+  CARGO_BUILD_JOBS: '4'
+
+jobs:
+  check:
+    name: The tag matches Cargo.toml
+    timeout-minutes: 15
+    # See "Which runners" at the top: private -> self-hosted, public -> GitHub.
+    runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && '["ubuntu-24.04"]' || '["self-hosted","linux-pc"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Tag and version have to agree
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::'$TAG' is not a version tag (v1.2.3)"; exit 1 ;;
+          esac
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::the tag is $TAG and the workspace version is $version; bump Cargo.toml first (blazer update compares them)"
+            exit 1
+          fi
+          {
+            echo "### Releasing $TAG"
+            echo
+            echo '```'
+            cargo --version
+            rustc --version
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  install-scripts:
+    name: Install scripts (bash)
+    timeout-minutes: 15
+    runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && '["ubuntu-24.04"]' || '["self-hosted","linux-pc"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - name: install.sh against a fake release server
+        # No network: the test starts scripts/tests/fake-release-server.py and
+        # points install.sh at it. Needs python3 (it is in Ubuntu's base image).
+        run: bash scripts/tests/install-sh.test.sh
+
+  install-scripts-windows:
+    name: Install scripts (PowerShell)
+    timeout-minutes: 15
+    runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && '["windows-2022"]' || '["self-hosted","windows-pc"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - name: install.ps1 against a fake release server
+        # Windows PowerShell 5.1 on purpose: it is the one every Windows has,
+        # and the installer has to work there too, not only in PowerShell 7.
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/tests/install-ps1.test.ps1
+
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: [check, install-scripts, install-scripts-windows]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            asset: blazer-linux-x86_64
+            binary: target/release/blazer
+            # The laptop's bwrap is Ubuntu 24.04 (glibc 2.39), so a binary built
+            # there only runs on distributions at least that new. GitHub's
+            # ubuntu-22.04 gives glibc 2.35 and is the portable one — which is
+            # why a public repository gets a better Linux binary than we do.
+            runs_on_self: '["self-hosted","linux-pc"]'
+            runs_on_github: '["ubuntu-22.04"]'
+            shell: bash
+          - platform: windows
+            asset: blazer-windows-x86_64.exe
+            binary: target/release/blazer.exe
+            runs_on_self: '["self-hosted","windows-pc"]'
+            runs_on_github: '["windows-2022"]'
+            shell: powershell
+    runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && matrix.runs_on_github || matrix.runs_on_self) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      # The release profile in Cargo.toml is opt-level 3, fat LTO, one codegen
+      # unit and stripped. That is the binary we ship; if fat LTO ever stops
+      # fitting in a runner's memory, override it here instead of weakening
+      # everyone's release build:
+      #   CARGO_PROFILE_RELEASE_LTO: thin
+      - name: Build the TUI (release profile)
+        shell: ${{ matrix.shell }}
+        run: cargo build --release --locked -p blazer-client
+
+      - name: Package, checksum and measure
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -eu
+          asset='${{ matrix.asset }}'
+          mkdir -p dist
+          cp '${{ matrix.binary }}' "dist/$asset"
+          chmod 755 "dist/$asset"
+          ( cd dist && sha256sum "$asset" > SHA256SUMS )
+          size=$(stat -c %s "dist/$asset")
+          hash=$(cut -d' ' -f1 "dist/SHA256SUMS")
+          {
+            echo "### $asset"
+            echo
+            echo '| file | bytes | sha256 |'
+            echo '|---|---|---|'
+            echo "| \`$asset\` | $size | \`$hash\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat dist/SHA256SUMS
+
+      - name: Package, checksum and measure
+        if: matrix.platform == 'windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = '${{ matrix.asset }}'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -LiteralPath '${{ matrix.binary }}' -Destination "dist\$asset"
+          $hash = (Get-FileHash -LiteralPath "dist\$asset" -Algorithm SHA256).Hash.ToLower()
+          # LF and no BOM: the same file the Linux job writes, so one manifest
+          # reads the same everywhere.
+          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS", "$hash  $asset`n", (New-Object Text.UTF8Encoding($false)))
+          $size = (Get-Item -LiteralPath "dist\$asset").Length
+          $summary = @"
+          ### $asset
+
+          | file | bytes | sha256 |
+          |---|---|---|
+          | ``$asset`` | $size | ``$hash`` |
+          "@
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          Get-Content -LiteralPath 'dist\SHA256SUMS'
+
+      - name: Keep the files for the release job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: Build ${{ matrix.asset }} (prepared, disabled)
+    # OFF by default and it stays off while the repository is private: there is
+    # no Mac runner of ours, and GitHub's Macs need minutes we do not have.
+    # Turn it on with the repository variable BLAZER_RELEASE_MACOS=true once the
+    # repository is public. Until then `blazer update` on a Mac says, honestly,
+    # that the release has no binary for it.
+    if: vars.BLAZER_RELEASE_MACOS == 'true'
+    needs: [check, install-scripts]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-x86_64
+            asset: blazer-darwin-x86_64
+            runs_on: '["macos-13"]'
+          - platform: darwin-aarch64
+            asset: blazer-darwin-aarch64
+            runs_on: '["macos-14"]'
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - name: Build the TUI (release profile)
+        run: cargo build --release --locked -p blazer-client
+      - name: Package, checksum and measure
+        run: |
+          set -eu
+          asset='${{ matrix.asset }}'
+          mkdir -p dist
+          cp target/release/blazer "dist/$asset"
+          chmod 755 "dist/$asset"
+          ( cd dist && shasum -a 256 "$asset" > SHA256SUMS )
+          size=$(stat -f %z "dist/$asset")
+          hash=$(cut -d' ' -f1 "dist/SHA256SUMS")
+          {
+            echo "### $asset"
+            echo
+            echo '| file | bytes | sha256 |'
+            echo '|---|---|---|'
+            echo "| \`$asset\` | $size | \`$hash\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the files for the release job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Draft release (never published here)
+    needs: [check, build, build-macos]
+    # `always()` because `build-macos` is skipped when it is off, and a skipped
+    # job would otherwise take this one down with it. What must hold is check
+    # and the platforms we do build.
+    if: |
+      always()
+      && needs.check.result == 'success'
+      && needs.build.result == 'success'
+      && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
+    timeout-minutes: 20
+    runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && '["ubuntu-24.04"]' || '["self-hosted","linux-pc"]') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Collect the binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+
+      - name: One SHA256SUMS and the notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          # One manifest for every platform, in a stable order: this is the
+          # file install.sh, install.ps1 and `blazer update` check against.
+          find dist -mindepth 2 -maxdepth 2 -name SHA256SUMS | sort > dist/manifests.txt
+          if [ ! -s dist/manifests.txt ]; then
+            echo "::error::no platform left a SHA256SUMS"
+            exit 1
+          fi
+          xargs cat < dist/manifests.txt > dist/SHA256SUMS
+          shopt -s nullglob
+          for file in dist/*/blazer-*; do
+            mv "$file" dist/
+          done
+
+          {
+            echo "Built from \`$TAG\` ($(git rev-parse --short=8 HEAD))."
+            echo
+            echo '| binary | bytes | sha256 |'
+            echo '|---|---|---|'
+            while read -r hash name; do
+              [ -n "${name:-}" ] || continue
+              size=$(stat -c %s "dist/$name")
+              echo "| \`$name\` | $size | \`$hash\` |"
+            done < dist/SHA256SUMS
+            echo
+            echo '`SHA256SUMS` travels with them: `blazer update`, `install.sh`'
+            echo 'and `install.ps1` refuse a download that does not match it.'
+            echo
+            echo '---'
+            echo
+            echo 'This is a **draft** and a **pre-release** on purpose. GitHub'
+            echo 'hides both from `/releases/latest`, so `blazer update` cannot'
+            echo 'see this until somebody publishes it *and* clears the'
+            echo 'pre-release flag. Publishing is the human step.'
+            echo
+            echo 'See `docs/install.md` for installing, updating and uninstalling.'
+          } > dist/release-body.md
+
+          {
+            echo '### Draft release'
+            echo
+            echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo
+            echo 'Draft and pre-release. To make it installable, publish it'
+            echo 'with the pre-release flag cleared.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create the draft pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases"
+          auth="Authorization: Bearer $GH_TOKEN"
+
+          python3 - "$TAG" dist/release-body.md > dist/release.json <<'PY'
+          import json, sys
+          tag, body = sys.argv[1], open(sys.argv[2], encoding="utf-8").read()
+          print(json.dumps({
+              "tag_name": tag,
+              "name": "Blazer " + tag,
+              "draft": True,
+              "prerelease": True,
+              "body": body,
+          }))
+          PY
+
+          status=$(curl -sS -o dist/create.json -w '%{http_code}' \
+            -X POST -H "$auth" -H 'Accept: application/vnd.github+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            --data-binary @dist/release.json "$api")
+
+          if [ "$status" = "201" ]; then
+            id=$(python3 -c 'import json;print(json.load(open("dist/create.json"))["id"])')
+          elif [ "$status" = "422" ]; then
+            # A re-run of the same tag: reuse the draft, never touch a release
+            # somebody has already published.
+            curl -sS -o dist/existing.json -H "$auth" -H 'Accept: application/vnd.github+json' \
+              "$api/tags/$TAG"
+            id=$(python3 -c 'import json;d=json.load(open("dist/existing.json"));print(d["id"] if d.get("draft") else "")')
+            if [ -z "$id" ]; then
+              echo "::error::there is already a PUBLISHED release for $TAG; not touching it"
+              exit 1
+            fi
+          else
+            echo "::error::creating the release failed ($status)"
+            cat dist/create.json
+            exit 1
+          fi
+
+          for file in dist/blazer-* dist/SHA256SUMS; do
+            [ -e "$file" ] || continue
+            name=$(basename "$file")
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -X POST -H "$auth" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@$file" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=$name")
+            case "$code" in
+              201) echo "uploaded $name" ;;
+              422) echo "$name was already attached (re-run)" ;;
+              *) echo "::error::uploading $name failed ($code)"; exit 1 ;;
+            esac
+          done
