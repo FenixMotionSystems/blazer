@@ -179,7 +179,7 @@ fn shell_quote(s: &str) -> String {
 /// would otherwise yield `name == ".."`, aiming the clone at repo/'s PARENT
 /// instead of a subdirectory of it. Defense in depth: don't rely on the
 /// jail's mount layout happening to already block a write there (unverified
-/// either way, see docs/audit-2026-07-11.md) — same convention
+/// either way) — same convention
 /// `workspace::Store::ensure_valid_id` uses for workspace ids.
 fn safe_clone_name(repo_url: &str) -> &str {
     let name = repo_url

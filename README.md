@@ -32,7 +32,7 @@ Most AI tools rent you intelligence by the token from someone else's cloud. Blaz
 ```
         Surfaces (one shared brain)                     blazer-server
  ┌──────────────┐   ┌──────────────┐            ┌──────────────────────────┐
- │  Web (SPA)   │   │  TUI `blazer`│            │  agent loop + tools      │
+ │  Web (SPA)   │   │  TUI `blazer`│            │  web chat: loop + tools  │
  │  chat+canvas │   │  direct /    │  WebSocket │  memory (7 layers)       │
  │              │◄─►│  server mode │◄══════════►│  self-improving skills   │
  └──────────────┘   └──────────────┘  /ws/chat  │  sessions (JSONL)        │
@@ -47,9 +47,9 @@ Most AI tools rent you intelligence by the token from someone else's cloud. Blaz
                                           └────────────────┘
 ```
 
-- **`blazer-server`** — the agent core: runs the loop, tools, memory and skills; serves the web SPA and exposes `/ws/chat`.
+- **`blazer-server`** — the web backend: runs the loop and the tools for the **web chat**, serves the SPA, exposes `/ws/chat`, and relays model calls (holding the keys) for a TUI in `server` mode.
 - **web** — SvelteKit SPA: chat plus a live **canvas** (CodeMirror) for code/markdown/docs.
-- **`blazer`** (TUI) — terminal client; `direct` mode embeds the core, `server` mode talks to `blazer-server`.
+- **`blazer`** (TUI) — terminal client; `direct` mode embeds the core, `server` mode relays completions through `blazer-server`. In **both** modes it runs its own tools on your machine — the server never executes them for it.
 
 ## Quickstart
 
@@ -84,10 +84,10 @@ cp examples/client.example.toml blazer-client.toml # mode = "direct" or "server"
 
 | Folder | What's inside | Go there to… |
 |--------|---------------|--------------|
-| `crates/` | The Rust code: `blazer-core` (the agent), `blazer-server`, `blazer-client` (the terminal UI), `blazer-common`, `blazer-extras` (optional connectors: YouTube, GitHub, mail…), `blazer-rag`, `blazer-mcp`, `blazer-mcp-server`, `blazer-runner` (the Coder sandbox) | read or change how Blazer works |
+| `crates/` | The Rust code: `blazer-core` (the agent), `blazer-server`, `blazer-client` (the terminal UI), `blazer-common`, `blazer-extras` (optional connectors: YouTube, GitHub, mail…), `blazer-rag`, `blazer-mcp`, `blazer-runner` (the sandbox) | read or change how Blazer works |
 | `web/` | The web app (SvelteKit) | change the browser UI |
 | `examples/` | Every example config, ready to copy | set Blazer up |
-| `docs/` | Guides and design notes — start at [docs/README.md](docs/README.md) | learn how something works |
+| `docs/` | Architecture, guides and reference — start at [docs/README.md](docs/README.md) | learn how something works |
 | `deploy/` | Docker images and a production compose — see [deploy/README.md](deploy/README.md) | run Blazer on a server |
 | `prompts/` | The system prompts per mode and profile | tune what the agent is told |
 | `skills/` | Skills shipped with Blazer | see or add built-in skills |
@@ -113,7 +113,7 @@ Blazer is used daily; it's also moving fast. Honest state:
 | `blazer-server` + `/ws/chat`, direct & server modes | ✅ working |
 | Self-improving skills (auto-author, outcome scoring, prune) | ✅ working |
 | Custom **Agentes** (instructions + tool policy + per-project knowledge, built via a conversational builder) | ✅ working — create/edit agents, upload knowledge (docx/pdf/xlsx → text) |
-| Knowledge **RAG** (semantic retrieval over an agent's knowledge, server-side) | ✅ working — `blazer-rag` engine (chunk + embed + LanceDB), prompt manifest + `knowledge_search` tool, wired into the server's tool roster |
+| Knowledge **RAG** (semantic retrieval over an agent's knowledge, server-side) | ✅ working — `blazer-rag` engine (chunk + embed + its own vector store), prompt manifest + `knowledge_search` tool, wired into the server's tool roster |
 | Sub-agents & **swarm** (spawn focused child agents — blocking / async / parallel) | ⚙️ working |
 | **Coder** (autonomous coding jobs that ingest spec docs and push to a branch) | 🧪 newer, less battle-tested |
 | Terminal UI | ⚙️ working, rougher edges |
@@ -127,7 +127,7 @@ More on the broader vision (desktop, office suite, and where this is heading): *
 
 ## License
 
-[GNU AGPL v3](LICENSE) — © 2025. Built with local models, for people who want to own their stack. The AGPL means: run it, fork it, build on it — but if you offer a modified Blazer as a network service, you share your source too.
+[AGPL-3.0-only](LICENSE) — © 2025. Built with local models, for people who want to own their stack. The AGPL means: run it, fork it, build on it — but if you offer a modified Blazer as a network service, you share your source too.
 
 Two parts are derived from other projects and keep their licences: the ChatGPT
 sign-in flow and the agent-lifecycle model come from [OpenAI

@@ -970,7 +970,7 @@ mod context_resolution_tests {
 
     /// The live state of 2026-11-27: server default OpenCode/DeepSeek (1M),
     /// `local` serving inkling at 350k.
-    fn aura_state() -> super::ServerBackendStateView {
+    fn deployed_server_state() -> super::ServerBackendStateView {
         serde_json::from_value(serde_json::json!({
             "activeProviderId": "opencode-go",
             "activeProviderLabel": "OpenCode Go",
@@ -988,7 +988,7 @@ mod context_resolution_tests {
     }
 
     fn resolve(session_provider: Option<&str>, session_model: Option<&str>) -> Option<usize> {
-        let state = aura_state();
+        let state = deployed_server_state();
         let (provider, model) = server_context_target(&state, session_provider, session_model)?;
         declared_context_for_with_default(
             provider.context_size.map(|v| v as usize),
@@ -1248,7 +1248,7 @@ mod header_fit_tests {
 
 /// One truth for "what model is this turn actually using": the header, the
 /// startup badge and `/status` had drifted apart and each read a different
-/// source (live, 30-11, TUI on aura: `/status` said `deepseek-v4.1-flash` /
+/// source (live, 30-11, TUI on the deploy machine: `/status` said `deepseek-v4.1-flash` /
 /// `opencode-go` while the session ran `inkling-2-mini` and the window showed
 /// DeepSeek's 1M).
 #[cfg(test)]
@@ -1258,7 +1258,7 @@ mod server_mode_truth_tests {
     const DIRECT_MODEL: &str = "deepseek-v4.1-flash";
 
     /// A TUI whose `[connection]` still holds the direct provider it used
-    /// before it was pointed at aura — the state a real install was in.
+    /// before it was pointed at the server — the state a real install was in.
     fn app() -> App {
         let mut app = App::default();
         app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
@@ -1275,7 +1275,7 @@ mod server_mode_truth_tests {
         app
     }
 
-    fn aura_state(per_model_window: bool, context_is_default: bool) -> ServerBackendStateView {
+    fn deployed_server_state(per_model_window: bool, context_is_default: bool) -> ServerBackendStateView {
         let mut sizes = serde_json::Map::new();
         if per_model_window {
             sizes.insert("inkling-2-mini".into(), serde_json::json!(350_000));
@@ -1300,7 +1300,7 @@ mod server_mode_truth_tests {
     }
 
     fn connected(app: &mut App, model: &str, provider: &str) {
-        app.update_server_backend_cache(aura_state(true, false));
+        app.update_server_backend_cache(deployed_server_state(true, false));
         app.active_session_mut().unwrap().model = Some(model.into());
         app.active_session_mut().unwrap().provider_id = Some(provider.into());
     }
@@ -1357,7 +1357,7 @@ mod server_mode_truth_tests {
     #[test]
     fn a_server_declaring_one_window_for_its_provider_is_believed() {
         let mut app = app();
-        app.update_server_backend_cache(aura_state(false, true));
+        app.update_server_backend_cache(deployed_server_state(false, true));
         app.active_session_mut().unwrap().model = Some("inkling-2-mini".into());
         app.active_session_mut().unwrap().provider_id = Some("aura".into());
         assert_eq!(app.resolved_max_context_tokens(), 350_000);
@@ -1370,7 +1370,7 @@ mod server_mode_truth_tests {
     #[test]
     fn the_startup_badge_names_the_model_the_server_will_serve() {
         let mut app = app();
-        app.update_server_backend_cache(aura_state(true, false));
+        app.update_server_backend_cache(deployed_server_state(true, false));
         app.active_session_mut().unwrap().model = Some("inkling-2-mini".into());
         app.active_session_mut().unwrap().provider_id = Some("aura".into());
         // No `backend_refresh_tx`: the background refresh has nowhere to go,

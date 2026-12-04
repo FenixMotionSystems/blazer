@@ -9173,7 +9173,7 @@ mod native_tool_tests {
 
     #[test]
     fn llama_cpps_list_parses_despite_its_ollama_style_models_array() {
-        // Exact shape of llama-server's /v1/models (aura, 2026-11-27): the
+        // Exact shape of llama-server's /v1/models (live, 2026-11-27): the
         // OpenAI `data` list AND an Ollama-style `models` list with `name`, no
         // `slug`. Reading `models` as the ChatGPT shape failed the whole body
         // ("missing field slug"), so the web's model list for a local

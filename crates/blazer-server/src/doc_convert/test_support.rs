@@ -1,7 +1,7 @@
 //! Test-only scaffolding for the PDF conversion path: PDFs built in the test
 //! itself, and a fake glmocr.
 //!
-//! The real OCR lives on aura and is production — tests must never call it. The
+//! The real OCR lives on the deploy machine and is production — tests must never call it. The
 //! fake is reached through the same seam production uses (`stage_pdf_for_glmocr`
 //! writes the file, `glmocr_parse` POSTs its `file://` URL to
 //! `BLAZER_OCR_FULL_URL`), so what the fake sees is exactly what glmocr would

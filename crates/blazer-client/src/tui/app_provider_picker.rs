@@ -570,7 +570,7 @@ impl App {
             ProviderPickerSource::Server => {
                 // Two round trips (the key, then the switch), both off the UI
                 // thread: this is the Enter that used to freeze the TUI for a
-                // couple of seconds on aura (30-11).
+                // couple of seconds on the deploy machine (30-11).
                 let server_url = self.resolved_server_url_snapshot();
                 let lang = self.lang.clone();
                 let target = provider_id.clone();
@@ -1112,7 +1112,7 @@ impl App {
                         // server's default: after a session picked another one
                         // the list marked the server's, and Enter on the row
                         // already switched the session (reported 30-11 with a
-                        // session live on opencode-go and the server on aura).
+                        // session live on opencode-go and the server on the box).
                         let active = self
                             .session_model_pair()
                             .1

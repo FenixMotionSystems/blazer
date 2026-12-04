@@ -200,7 +200,7 @@ pub fn compute_context_window_metrics(
 ///
 /// WHY the model call (Auto) comes BEFORE the free string surgery (Micro):
 /// this deliberately departs from the "capa barata primero" ordering of the
-/// DeepSeek harness (`docs/notes/2026-08-23-deepseek-harness-lecciones.md` §6),
+/// DeepSeek harness (§6 of the lessons we took from it),
 /// which optimises for *not paying for the model call*. We optimise for
 /// FIDELITY instead. `micro_compact_entries` cuts tool results down to 500
 /// chars; whatever it throws away, no summariser can ever recover. Pruning is

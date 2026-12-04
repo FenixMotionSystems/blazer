@@ -1,49 +1,45 @@
 # Docs
 
-Documentation index for Blazer.
-
-The `docs/` tree contains repository documentation plus a few explicitly marked
-local-only handoffs. Working plans, audits and architectural memory live in the
-Git-ignored `docs/superpowers/` tree; its entry point is
-`docs/superpowers/README.md` on development machines. The local
-`docs/organized/` tree is an editorial staging area: curated summaries intended
-to be promoted here later, not copies of the internal plans.
-
-The maintainer's own documents — the pending-fixes notes, the coordination
-roadmap and the archive of retired plans — are not in this repository. They
-live in the project's private repository, outside `docs/`, so nothing here
-points at them: this tree is what is published.
+Documentation index for Blazer. This tree is the published one: what someone
+who runs Blazer or works on it needs to know. Design specs, implementation
+plans, night audits and the maintainer's own notebooks are not here — they live
+in the project's private repository, and nothing below points at them.
 
 ## Architecture
 
-- `architecture/ARCHITECTURE.md` — high-level system overview, crates, surfaces
-- `architecture/ARCHITECTURE_VISION.md` — platform-wide design vision and goals
-- sessions and memory: the on-disk layout is the one in
-  `architecture/ARCHITECTURE_VISION.md` ("Memory & Storage System"); the internal
-  session-memory design notes are not published in this repo
-- `architecture/project-memory-workspace-contract.md` — accepted public
-  contract for projects, runner workspaces, memory and session sync
+- `architecture/ARCHITECTURE.md` — how the pieces fit: the crates, the agent
+  loop, the surfaces, and where each tool runs
+- `architecture/knowledge-retrieval.md` — how `knowledge_search` indexes and
+  retrieves a project's documents and the agent's memory
+- `architecture/llm-wire-formats.md` — the wire shapes Blazer speaks (Chat
+  Completions, Anthropic Messages, OpenAI Responses), reasoning and auth
+- `architecture/project-memory-workspace-contract.md` — the accepted contract
+  between project, runner workspace, session and memory
+- `architecture/surface-integration-overview.md` — how the TUI, the editor and
+  the web reach the server: capabilities, auth, memory, `routes.json`
 
 ## Operations
 
-- `ops/AUTH.md` — accounts auth setup
+- `ops/AUTH.md` — the credential store, separate from the provider config, and
+  its namespaces
 - `ops/MCP_AUTOCONFIG.md` — MCP setup: the config file, remote servers with a
   key, the topologies and the commands
-- `ops/` — operational docs for MCP, runtime behavior, host-facing flows
 
-## Features & Design
+## Features
 
-- `ocr-architecture.md` — local-only OCR subsystem handoff
-- `ocr-endpoint.md` — OCR endpoint docs
-- `mcp-server.md` — MCP server integration
-- `notifications.md` — the desktop notices: when one appears, why none of them
-  stays on screen, and the one switch (`[notify] desktop`, `BLAZER_NOTIFY=off`)
-  that turns all of them off
+- `how-it-learns.md` — memory and the skills that write, score and prune
+  themselves
 - `connectors.md` — the "Conector Blazer v1" contract, in English and Spanish:
-  what a connector is, the card Blazer reads, permissions, how to register
-  one, versioning, the licence of the examples and the curated list
-- `how-it-learns.md` — learning/context system
-- `specs/client-app-remote-control-tab.md` — correct purpose for the web tab that controls Fenix AI Nexus devices remotely
+  what a connector is, the card Blazer reads, permissions, versioning and the
+  licence of the examples
+- `notifications.md` — the desktop notices: when one appears, why none stays on
+  screen, and the one switch (`[notify] desktop`, `BLAZER_NOTIFY=off`) that
+  turns all of them off
+- `mcp-server.md` — the local MCP server that exposes the safe tools
+- `ocr-endpoint.md` — `POST /api/ocr` for images and PDFs, with no agent loop
+- `terminal-keyboard-support.md` — what Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V,
+  text paste and image paste do in kitty, WezTerm, Windows Terminal, conhost,
+  VS Code, Warp, GNOME Terminal/VTE, Alacritty, iTerm2 and Ghostty
 
 ## Configuration
 
@@ -53,12 +49,12 @@ points at them: this tree is what is published.
 
 ## Reference
 
-- `terminal-keyboard-support.md` — what Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V,
-  text paste and image paste do in kitty, WezTerm, Windows Terminal, conhost,
-  VS Code, Warp, GNOME Terminal/VTE, Alacritty, iTerm2 and Ghostty
-- `contributions-welcome.md` — ideas we would welcome as contributions but do not plan to build
-
-- `audit-2026-06-17.md` — security audit record
+- `PROMPTING.md` — how the system prompt is assembled, layer by layer
+- `QUICKSTART.md` — from a config file to a running TUI
+- `audit-2026-06-17.md` — the security audit record: what was checked, what was
+  fixed and what is still open
+- `contributions-welcome.md` — ideas we would welcome as contributions but do
+  not plan to build
 
 ## Power users
 
@@ -69,10 +65,9 @@ points at them: this tree is what is published.
 
 ## Authority
 
-For current behavior, trust the code and tests first, then
-`architecture/`. Feature specs describe intended behavior and may lag behind
-implementation; dated audits and implementation plans are historical evidence,
-not contracts.
+For current behavior, trust the code and tests first, then `architecture/`.
+Where a document and the code disagree, the code is right. The dated audit is
+evidence of what was true that day, not a contract.
 
 ## Entry points
 

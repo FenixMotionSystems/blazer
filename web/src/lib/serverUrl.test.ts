@@ -14,7 +14,7 @@ describe('migrateLegacyServerUrl', () => {
   });
 
   test('keeps a genuine user-set override', () => {
-    expect(migrateLegacyServerUrl('https://aura.example.com')).toBe('https://aura.example.com');
+    expect(migrateLegacyServerUrl('https://blazer.example.com')).toBe('https://blazer.example.com');
     // A different localhost port is a real choice, not the legacy default.
     expect(migrateLegacyServerUrl('http://localhost:9000')).toBe('http://localhost:9000');
   });
@@ -27,7 +27,7 @@ describe('pickServerUrl', () => {
     expect(pickServerUrl(LEGACY_LOCALHOST_DEFAULT, 'http://192.0.2.10:8181')).toBe(
       'http://192.0.2.10:8181',
     );
-    expect(pickServerUrl('', 'https://aura.ts.net')).toBe('https://aura.ts.net');
+    expect(pickServerUrl('', 'https://blazer.example.ts.net')).toBe('https://blazer.example.ts.net');
     expect(pickServerUrl(undefined, 'http://192.0.2.10:8181')).toBe('http://192.0.2.10:8181');
   });
 

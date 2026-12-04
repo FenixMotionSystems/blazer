@@ -731,7 +731,7 @@ impl App {
     /// (a `deepseek-v4.1-flash` / `opencode-go` pair that only described the
     /// connection this install used before it was pointed at the server) while
     /// the header read the session's pair and the request read the same pair
-    /// through `llm_for_server_relay` (live, 30-11, TUI on aura).
+    /// through `llm_for_server_relay` (live, 30-11, TUI on the deploy machine).
     ///
     /// Server mode, exactly what the relay request carries: the session's own
     /// pair, else the server's active provider and model, else the pair this

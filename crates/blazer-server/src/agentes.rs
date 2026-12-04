@@ -227,8 +227,8 @@ pub struct ProjectMemoryIndexEntry {
 /// Sanitize an uploaded file's client-supplied name before it's joined onto
 /// the knowledge dir. Stripping `/`/`\` alone still leaves a bare `".."` (no
 /// separator) intact, which would target the knowledge dir's PARENT —
-/// harmless today only because `fs::write` fails cleanly against a directory
-/// (see docs/audit-2026-07-11.md), not because the input was rejected.
+/// harmless today only because `fs::write` fails cleanly against a directory,
+/// not because the input was rejected.
 /// Falls back to a safe literal, same convention as `safe_clone_name`.
 fn sanitize_upload_filename(filename: &str) -> String {
     let replaced = filename.replace(['/', '\\'], "_");

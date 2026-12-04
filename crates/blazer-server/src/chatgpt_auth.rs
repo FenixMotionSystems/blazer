@@ -13,8 +13,7 @@
 //! Why device code and not the redirect flow: the callback URI is fixed at
 //! `http://localhost:1455/auth/callback` because the issuer's allow-list holds
 //! that exact string, and `localhost` is whichever machine runs the *browser*.
-//! For a server on another box that redirect can never arrive. See
-//! `docs/specs/2026-08-15-chatgpt-oauth-wiring-design.md` §1.
+//! For a server on another box that redirect can never arrive.
 
 use std::sync::Arc;
 

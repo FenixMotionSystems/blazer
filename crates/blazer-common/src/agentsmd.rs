@@ -545,7 +545,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             notes.join("deploy.md"),
-            "# Despliegue\nEl push a main despliega aura.",
+            "# Despliegue\nEl push a main despliega el servidor.",
         )
         .unwrap();
         let files = load_all_memory_files_from(
@@ -567,7 +567,7 @@ mod tests {
         );
         assert!(prompt.contains("Despliegue"), "notes are listed: {prompt}");
         assert!(
-            !prompt.contains("El push a main despliega aura."),
+            !prompt.contains("El push a main despliega el servidor."),
             "{prompt}"
         );
     }

@@ -68,13 +68,12 @@ what tells blazer to actually forward the image to the model.
 The endpoint is **engine-agnostic**: swapping GLM-OCR for another OCR model
 (Surya, etc.) is just a `base_url` change — clients never notice.
 
-### Current deployment (aura)
+### A reference deployment
 
-GLM-OCR runs as the `glm-ocr` Docker container on the P100
+GLM-OCR runs as the `glm-ocr` Docker container on a GPU box
 (`ggml-org/llama.cpp:server-cuda`, `GLM-OCR-Q8_0.gguf` + mmproj,
-`-ngl 99 --ctx-size 8192 -np 1 --flash-attn on --temp 0.1`), on the `aura_default`
-network so blazer reaches it at `http://glm-ocr:8080/v1`. Uses ~2.4GB VRAM.
-Remote for now (iteration); can move local later.
+`-ngl 99 --ctx-size 8192 -np 1 --flash-attn on --temp 0.1`), on the server's
+Docker network so blazer reaches it at `http://glm-ocr:8080/v1`. Uses ~2.4GB VRAM.
 
 > **`--flash-attn on` matters:** with it *off* the attention buffer balloons VRAM
 > from ~2.4GB to ~6.7GB on this model, with no quality difference. (GLM-OCR's

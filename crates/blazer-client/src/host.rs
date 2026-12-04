@@ -1350,7 +1350,7 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
                 match server_agent::fetch_state(&client, url, Some(server_agent::STATE_TIMEOUT)) {
                     Ok(state) => {
                         // The server sends every provider models.dev knows
-                        // (~350 on aura). Only the ones it can run are worth
+                        // (~350 on the deploy machine). Only the ones it can run are worth
                         // choosing from: configured, or its active one — the
                         // rule the TUI's own picker uses.
                         let providers: Vec<Value> = state
@@ -7560,7 +7560,7 @@ mod tests {
         assert_eq!(direct[0]["more"], 0);
     }
 
-    /// Seen with the real aura (17-11): the server lists every provider
+    /// Seen on the deploy machine (17-11): the server lists every provider
     /// models.dev knows (~350), and the report claimed the connection was
     /// «server» for a TUI set to direct. Only what the server can actually
     /// run is listed — configured, or its active one, the TUI's own rule — and
@@ -10386,7 +10386,7 @@ mod tests {
 
     /// A fake llama.cpp for the slot probe: it answers every request with the
     /// `/props` body it was given and records the path it was asked for. Never
-    /// a real server — the tests do not touch aura's llama.cpp.
+    /// a real server — the tests do not touch the server's llama.cpp.
     struct FakeProps {
         url: String,
         asked: Arc<StdMutex<Vec<String>>>,
@@ -13065,7 +13065,7 @@ mod tests {
 
     /// An agent started by `blazer mcp` or `blazer run` on a server connection
     /// has no screen, and used to have no connectors of the server's either: its
-    /// executor was `None`, so the mail of aura was in the web chat and nowhere
+    /// executor was `None`, so the server's mail was in the web chat and nowhere
     /// else. It now gets the same list, read from the server.
     #[tokio::test]
     async fn an_agent_without_a_screen_sees_the_connector_the_server_owns() {

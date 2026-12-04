@@ -241,10 +241,10 @@ describe('remote watch: before the first frame', () => {
   test('the pane already says which computer and what it was doing', () => {
     const view = viewFromRow({
       id: 'tui-9', title: 'Cambiar el logo', machine: 'workstation', state: 'waiting_permission',
-      connected: true, workspace: '/home/user/proyectos/aura', lastAt: '2026-11-18T10:00:00+00:00',
+      connected: true, workspace: '/home/user/proyectos/blazer', lastAt: '2026-11-18T10:00:00+00:00',
     });
     expect(view).toMatchObject({
-      id: 'tui-9', title: 'Cambiar el logo', machine: 'workstation', workspace: '/home/user/proyectos/aura',
+      id: 'tui-9', title: 'Cambiar el logo', machine: 'workstation', workspace: '/home/user/proyectos/blazer',
       state: 'waiting_permission', connected: true, loading: true, messages: [],
     });
 

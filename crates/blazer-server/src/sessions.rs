@@ -935,7 +935,7 @@ fn append_dir_recursive<W: std::io::Write>(
 /// Returns the session_id extracted from the archive root directory.
 /// Cap on total bytes written when unpacking an imported session archive. A
 /// small .tar.zst can decompress to gigabytes (zstd ratio ~1000:1); without this
-/// a single authenticated upload could fill aura's disk (DoS). Sessions are
+/// a single authenticated upload could fill the server's disk (DoS). Sessions are
 /// jsonl + assets — 512MB is generous.
 const MAX_IMPORT_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 

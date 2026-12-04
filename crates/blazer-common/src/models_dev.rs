@@ -518,7 +518,7 @@ pub fn context_window_for_model(model: &str) -> Option<u32> {
 /// TTL gate (`refresh_cache_if_stale`) keeps it to one fetch across TUI/FenixPad/server.
 pub async fn refresh_cache() -> Result<usize> {
     // models.dev returns 403 to requests without a browser-like User-Agent (seen
-    // from the aura server's datacenter IP). Without this header the fetch fails,
+    // from a datacenter IP). Without this header the fetch fails,
     // the error is swallowed by callers' `let _ =`, and the cache silently keeps a
     // stale/empty catalog — which is why mimo-v2.5 fell back to the flat 16384
     // context while baked-snapshot models still worked.

@@ -6589,7 +6589,7 @@ mod meta_parser_tests {
 mod human_turn_tests {
     use super::is_human_turn_for_entry;
 
-    // Verified on Aura, entry 18 of a real research session: the reviewer's
+    // Verified live, entry 18 of a real research session: the reviewer's
     // critique is persisted with the plain user role. Titling read it as "the
     // last thing the user said" and named a Spanish session in English.
     #[test]

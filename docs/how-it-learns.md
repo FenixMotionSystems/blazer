@@ -55,5 +55,6 @@ its skill set becomes — and every step of that is an auditable file on your di
   stays as plain files on your disk. Local-first: the cloud providers are optional and
   yours to pick, not a requirement.
 
-See the design/spec docs under `docs/superpowers/specs/` for the full skills-engine and
-failure-signal designs.
+The engine is in `crates/blazer-core/src/agent/skill_reflection.rs` (when to reflect,
+what to keep) and `crates/blazer-core/src/skill_proposals.rs` (the proposals you accept
+or reject); the tools the model calls are in `crates/blazer-core/src/tools/skills.rs`.

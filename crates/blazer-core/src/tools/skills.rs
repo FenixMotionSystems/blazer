@@ -1493,9 +1493,9 @@ mod tests {
         let manifest =
             serde_json::json!({ "memory": { "global": memory_global.path() } }).to_string();
         let args = serde_json::json!({
-            "name": "Deploy Aura",
+            "name": "Deploy Server",
             "category": "ops",
-            "description": "Push the server image to aura.",
+            "description": "Push the server image to the deploy box.",
             "body": "## Steps\n1. docker push ...",
             "scope": "global",
         });
@@ -1509,7 +1509,7 @@ mod tests {
             "the manifest memory.global dir must stay untouched"
         );
         let index = std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap();
-        assert!(index.contains("- deploy-server — Push the server image to aura."));
+        assert!(index.contains("- deploy-server — Push the server image to the deploy box."));
     }
 
     /// The copy the server installed on every deploy must not outlive the
@@ -1557,7 +1557,7 @@ mod tests {
             home.path(),
             "ops",
             "deploy-server",
-            "Push the server image to aura.",
+            "Push the server image to the deploy box.",
             "## Steps\n1. docker push",
         )
         .unwrap();
@@ -1573,7 +1573,7 @@ mod tests {
         );
         let index = std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap();
         assert!(
-            index.contains("- deploy-server — Push the server image to aura."),
+            index.contains("- deploy-server — Push the server image to the deploy box."),
             "{index}"
         );
         assert!(!index.contains("agent-builder"), "{index}");
@@ -1630,7 +1630,7 @@ mod tests {
             legacy.path(),
             "ops",
             "deploy-server",
-            "Deploy to aura.",
+            "Deploy to the deploy box.",
             "body2",
         )
         .unwrap();
@@ -1657,7 +1657,7 @@ mod tests {
             .is_file());
         let index = std::fs::read_to_string(canonical.path().join("SKILLS.md")).unwrap();
         assert!(index.contains("- render-step — Render step files."));
-        assert!(index.contains("- deploy-server — Deploy to aura."));
+        assert!(index.contains("- deploy-server — Deploy to the deploy box."));
         assert!(!legacy.path().join("skills").exists());
         assert!(
             legacy.path().join("MEMORY.md").is_file(),
