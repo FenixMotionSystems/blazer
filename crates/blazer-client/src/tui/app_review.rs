@@ -27,9 +27,17 @@ pub(super) const REVIEW_PENDING_KIND: &str = "review-pending";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ReviewRoute {
     /// The «Revisión» row of `/models`: the person pinned a model for this, so
-    /// that is what answers even when it is not the session's. `server_model`
-    /// names it for the server.
-    Slot { server_model: Option<String> },
+    /// that is what answers even when it is not the session's.
+    ///
+    /// `model` is the pinned name, and the notice says it out loud — a pinned
+    /// row in DIRECT mode has no other way to be named, and «revisando con —»
+    /// is the row telling the person nothing. `server_model` is the same name
+    /// when the call goes through the server, which resolves the provider from
+    /// the model alone.
+    Slot {
+        model: String,
+        server_model: Option<String>,
+    },
     /// Nothing pinned: the pair this session is on, provider included.
     Session {
         provider: Option<String>,
@@ -41,7 +49,7 @@ impl ReviewRoute {
     /// The model a review in flight belongs to, for the notice that says so.
     fn model(&self) -> Option<&str> {
         match self {
-            ReviewRoute::Slot { server_model } => server_model.as_deref(),
+            ReviewRoute::Slot { model, .. } => Some(model.as_str()),
             ReviewRoute::Session { model, .. } => model.as_deref(),
         }
     }
@@ -85,7 +93,7 @@ impl App {
         // process default is another provider entirely.
         let connection = self.session_connection_snapshot();
         let (slot, provider, model) = match &route {
-            ReviewRoute::Slot { server_model } => {
+            ReviewRoute::Slot { server_model, .. } => {
                 (Some(TaskSlot::Review), None, server_model.clone())
             }
             ReviewRoute::Session { provider, model } => (None, provider.clone(), model.clone()),
@@ -156,6 +164,7 @@ impl App {
         if let Some(binding) = Self::task_binding(connection, TaskSlot::Review) {
             let server = Self::resolved_connection_mode_for(connection) == "server";
             return ReviewRoute::Slot {
+                model: binding.model().to_string(),
                 server_model: server.then(|| binding.model().to_string()),
             };
         }
@@ -435,6 +444,69 @@ mod tests {
         );
     }
 
+    // ---- which model answers ---------------------------------------------
+
+    /// Nothing pinned: the session's own pair, the one the bar shows.
+    #[test]
+    fn with_nothing_pinned_the_review_asks_the_sessions_pair() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.active_session_mut().unwrap().model = Some("gpt-6.2-sol".into());
+        app.active_session_mut().unwrap().provider_id = Some("chatgpt".into());
+
+        let route = app.review_route(&app.connection_snapshot.clone());
+
+        assert_eq!(
+            route,
+            ReviewRoute::Session {
+                provider: Some("chatgpt".into()),
+                model: Some("gpt-6.2-sol".into()),
+            }
+        );
+    }
+
+    /// The «Revisión» row of `/models` is what answers when the person pinned
+    /// one, and the notice names it: the row is the whole reason a review can
+    /// run on a model that is not the session's.
+    #[test]
+    fn a_pinned_review_row_is_what_answers_and_the_notice_names_it() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("client.toml");
+        std::fs::write(
+            &config,
+            "[connection]\nmode = \"direct\"\n\n[workloads.direct.review]\n\
+             provider = \"lmstudio\"\nmodel = \"revisor-4b\"\n",
+        )
+        .expect("the config is written");
+        let blazer_home = blazer_core::blazer_dir();
+        std::fs::create_dir_all(&blazer_home).expect("blazer home");
+        std::fs::write(
+            blazer_home.join("providers.json"),
+            r#"{"providers": [{
+                "id": "lmstudio",
+                "baseUrl": "http://localhost:1234/v1",
+                "models": ["revisor-4b"]
+            }]}"#,
+        )
+        .expect("a configured provider");
+        let _override = crate::tui::config_paths::test_override::override_client_config_path(config);
+
+        let app = App::default();
+        let route = app.review_route(&app.connection_snapshot.clone());
+
+        assert_eq!(
+            route,
+            ReviewRoute::Slot {
+                model: "revisor-4b".into(),
+                // Direct mode: the pair lives in `[workloads.direct]`, so the
+                // server has nothing to resolve.
+                server_model: None,
+            }
+        );
+        assert_eq!(route.model(), Some("revisor-4b"));
+    }
+
     /// The agent reads the conversation from the JSONL, so the review has to be
     /// there: otherwise the next turn cannot say a word about what it just
     /// reviewed.
@@ -458,5 +530,162 @@ mod tests {
             .expect("the answer is in the file");
         assert_eq!(assistant.0, "a.txt:12 — high: se come el error");
         assert_eq!(assistant.1, None, "a normal answer, nothing marked");
+    }
+
+    // ---- the whole chain, once -------------------------------------------
+
+    /// `git` for the fixture, with its own identity and without the machine's
+    /// config: a `commit.gpgsign` in somebody's global file must not turn this
+    /// test red.
+    fn git(dir: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A repo with one commit and one file modified on top: the tree `/review`
+    /// is meant for. `None` when this machine has no git.
+    fn dirty_repo() -> Option<tempfile::TempDir> {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        if !git(dir.path(), &["init", "-q"]) {
+            return None;
+        }
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "uno"]);
+        std::fs::write(dir.path().join("a.txt"), "v2 sucio\n").unwrap();
+        Some(dir)
+    }
+
+    /// A `/api/backend/complete` that keeps every body it was asked with and
+    /// answers `answer`.
+    fn recording_server(
+        answer: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).to_string());
+                let reply_body = serde_json::json!({ "content": answer }).to_string();
+                let mut stream = stream;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    reply_body.len(),
+                    reply_body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    /// The whole order, once: the diff of THIS session's tree goes out with the
+    /// reviewer's brief, and the answer comes back as an assistant message with
+    /// no «reviewing…» row left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_order_sends_this_sessions_tree_and_lands_the_answer() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let Some(repo) = dirty_repo() else { return };
+        let (url, seen) = recording_server("a.txt:2 — low: se come el escape");
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot = BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some(url),
+            ..Default::default()
+        };
+        let key = app.active_session_id.clone().expect("a session");
+        let session = app.sessions.get_mut(&key).expect("the panel");
+        // The repo of this test, not the one the suite runs in, and a store of
+        // its own so nothing lands in the real home.
+        session.workspace_dir = Some(repo.path().to_path_buf());
+        session.store_dir = Some(repo.path().join("sessions"));
+
+        app.start_review();
+        assert!(
+            messages_of(&app, &key)
+                .iter()
+                .any(|m| m.kind.as_deref() == Some(REVIEW_PENDING_KIND)),
+            "the order says it is working"
+        );
+
+        for _ in 0..400 {
+            if app.poll_review_inbox() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let bodies = seen.lock().unwrap().clone();
+        let body: serde_json::Value =
+            serde_json::from_str(bodies.first().expect("one call")).expect("a JSON body");
+        let prompt = body["prompt"].as_str().expect("a prompt");
+        assert!(
+            prompt.contains("+v2 sucio"),
+            "the diff of this session's tree is what goes out: {prompt}"
+        );
+        assert!(
+            body["system"].as_str().is_some_and(|s| s.contains("You review a code change")),
+            "the reviewer's brief rides along: {body}"
+        );
+
+        let messages = messages_of(&app, &key);
+        let answer = messages.last().expect("the answer");
+        assert!(
+            matches!(answer.role, MessageRole::Assistant),
+            "a normal assistant message: {:?}",
+            answer.role
+        );
+        assert!(answer.content.contains("a.txt:2"), "{}", answer.content);
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.kind.as_deref() != Some(REVIEW_PENDING_KIND)),
+            "the notice does not outlive the answer"
+        );
+        assert!(app.review_inflight.is_empty());
     }
 }
