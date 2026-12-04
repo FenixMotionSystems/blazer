@@ -34,6 +34,10 @@ pub struct StatusReport {
     pub ws_chat: String,
     /// The client config file `/server` writes to.
     pub config_file: String,
+    /// Whether Blazer may put notices on the desktop, as the one switch says
+    /// right now (`[notify] desktop`, `BLAZER_NOTIFY=off`). A person who wants
+    /// them gone has no other place to find the line (04-12).
+    pub desktop_notices: bool,
     pub workspace: String,
     pub session_id: String,
     // Context
@@ -197,6 +201,7 @@ impl App {
             config_file: Self::client_config_path_for_write()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "—".into()),
+            desktop_notices: super::desktop_notice::enabled(),
             workspace: super::effective_workspace_dir().display().to_string(),
             session_id: self
                 .active_disk_session_id()
@@ -357,6 +362,17 @@ fn build_status_lines(
     lines.push(Line::from(vec![
         key(&t("status-row-config")),
         Span::styled(report.config_file.clone(), dim),
+    ]));
+    // The one switch, named where the config file is already named: what it is
+    // now, and the line that changes it.
+    let notices = if report.desktop_notices {
+        t("status-notices-on")
+    } else {
+        t("status-notices-off")
+    };
+    lines.push(Line::from(vec![
+        key(&t("status-row-notices")),
+        Span::styled(notices, dim),
     ]));
     lines.push(Line::from(vec![
         key(&t("status-row-folder")),
@@ -583,6 +599,38 @@ mod tests {
         assert_eq!(
             report.session_id, "abcdef12",
             "the panel key is not the id the session lives under on disk"
+        );
+    }
+
+    /// `/status` names the one switch that silences the desktop notices, in
+    /// both directions: a person who wants them gone has no other place to find
+    /// the line, and the row next to `Config` is where the file is named
+    /// (04-12). The path is the thread-local test override — the person's own
+    /// config must never decide whether this passes.
+    #[test]
+    fn the_status_modal_names_the_desktop_notice_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[notify]\ndesktop = true\n").unwrap();
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_en();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 100, 45);
+        assert!(screen.contains("Notices"), "the row: {screen}");
+        assert!(
+            screen.contains("desktop = false"),
+            "the line that turns them off: {screen}"
+        );
+
+        std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 100, 45);
+        assert!(
+            screen.contains("off in [notify] desktop"),
+            "the switch as it stands: {screen}"
         );
     }
 
