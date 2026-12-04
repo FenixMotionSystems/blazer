@@ -61,6 +61,8 @@ anyhow.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 regex.workspace = true
+# `blazer update` checks the download against the release's SHA256SUMS.
+sha2.workspace = true
 urlencoding = "2"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"

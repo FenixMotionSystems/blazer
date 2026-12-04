@@ -18,6 +18,14 @@ use anyhow::{anyhow, Context, Result};
 /// can point somewhere else without a rebuild.
 const DEFAULT_REPO: &str = "FenixMotionSystems/blazer";
 
+/// The manifest that travels beside the binaries in every release.
+///
+/// One name for one file: the workflow writes it, the two install scripts read
+/// it, and `install` refuses to put anything on disk that this file does not
+/// vouch for. The names agreeing is the whole contract (see the test at the
+/// bottom of this module).
+pub const CHECKSUMS_ASSET: &str = "SHA256SUMS";
+
 /// How long to wait before deciding the network is not going to answer.
 ///
 /// Short on purpose: this runs while the interface is starting, and a slow
@@ -30,6 +38,9 @@ pub struct Release {
     pub version: String,
     /// The binary for THIS platform, if the release shipped one.
     pub asset_url: Option<String>,
+    /// `SHA256SUMS`, if the release shipped one. It has to: nothing is
+    /// installed without it.
+    pub checksums_url: Option<String>,
     pub notes_url: String,
 }
 
@@ -51,19 +62,96 @@ pub fn repo() -> String {
     std::env::var("BLAZER_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_string())
 }
 
+/// An optional token, for a repository the world cannot read.
+///
+/// The public channel needs nothing: GitHub serves public releases to anyone.
+/// A private fork (or this repository before it is opened) answers 404 without
+/// credentials, which looks exactly like "no releases yet" — so the token is
+/// read from the environment, never from a file, and never printed.
+fn github_token() -> Option<String> {
+    std::env::var("BLAZER_GITHUB_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// The headers both requests go out with.
+fn default_headers() -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+    let mut headers = HeaderMap::new();
+    if let Some(token) = github_token() {
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(AUTHORIZATION, value);
+        }
+    }
+    headers
+}
+
 /// The asset name this platform installs.
 ///
 /// This is a CONTRACT with whatever publishes the releases: the workflow has
 /// to name its files this way or `update` will find a release and no binary in
 /// it. Kept as one function so there is a single place to read the convention.
 pub fn asset_name() -> String {
-    let os = match std::env::consts::OS {
+    asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The same rule, for any platform.
+///
+/// `macos` is the name Rust gives this system and `darwin` the one the rest of
+/// the world uses for its binaries; only Windows carries an extension. The
+/// install scripts spell the same names out by hand, which is why the names are
+/// pinned by a test and not only by a comment.
+pub fn asset_name_for(os: &str, arch: &str) -> String {
+    let os = match os {
         "macos" => "darwin",
         other => other,
     };
-    let arch = std::env::consts::ARCH;
-    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let suffix = if os == "windows" { ".exe" } else { "" };
     format!("blazer-{os}-{arch}{suffix}")
+}
+
+/// The SHA-256 of `bytes`, in the lowercase hex `sha256sum` prints.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// The hash `manifest` gives for `file`.
+///
+/// `SHA256SUMS` is plain text: a 64-character hex hash, whitespace, and the file
+/// name, with a `*` before it when it was written in binary mode (`sha256sum
+/// -b`, and the PowerShell job). Anything that is not a full hash is not a
+/// checksum and is skipped rather than compared.
+fn checksum_for(manifest: &str, file: &str) -> Option<String> {
+    manifest.lines().find_map(|line| {
+        let (hash, rest) = line.trim().split_once(char::is_whitespace)?;
+        let name = rest.trim_start().trim_start_matches('*').trim();
+        let is_hash = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+        (is_hash && name == file).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Refuse bytes that are not the ones the release published.
+///
+/// Pure, so the check that guards the swap is tested without a network: a
+/// mismatched download is the one case where installing would leave the user
+/// with no working binary and no `blazer update` to fix it.
+fn verify_download(file: &str, bytes: &[u8], manifest: &str) -> Result<()> {
+    let Some(expected) = checksum_for(manifest, file) else {
+        return Err(anyhow!(
+            "{file} no está en {CHECKSUMS_ASSET}: la release no acredita ese binario"
+        ));
+    };
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(anyhow!(
+            "el sha256 de {file} no coincide: esperaba {expected}, ha llegado {actual}"
+        ));
+    }
+    Ok(())
 }
 
 /// Compare two versions the way a human would read them.
@@ -123,6 +211,7 @@ async fn fetch_latest() -> Result<Option<Release>> {
     let client = reqwest::Client::builder()
         .timeout(CHECK_TIMEOUT)
         .user_agent(format!("blazer/{}", crate::cli::version_number()))
+        .default_headers(default_headers())
         .build()
         .context("no se pudo preparar el cliente HTTP")?;
 
@@ -146,18 +235,8 @@ async fn fetch_latest() -> Result<Option<Release>> {
         .to_string();
 
     let wanted = asset_name();
-    let asset_url = body
-        .get("assets")
-        .and_then(|value| value.as_array())
-        .and_then(|assets| {
-            assets.iter().find_map(|asset| {
-                let name = asset.get("name")?.as_str()?;
-                (name == wanted)
-                    .then(|| asset.get("browser_download_url")?.as_str())
-                    .flatten()
-                    .map(str::to_string)
-            })
-        });
+    let binary_url = asset_url(&body, &wanted);
+    let checksums_url = asset_url(&body, CHECKSUMS_ASSET);
 
     let notes_url = body
         .get("html_url")
@@ -167,9 +246,25 @@ async fn fetch_latest() -> Result<Option<Release>> {
 
     Ok(Some(Release {
         version,
-        asset_url,
+        asset_url: binary_url,
+        checksums_url,
         notes_url,
     }))
+}
+
+/// The download URL of the asset called `wanted`, if the release carries it.
+fn asset_url(body: &serde_json::Value, wanted: &str) -> Option<String> {
+    body.get("assets")
+        .and_then(|value| value.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|asset| {
+                let name = asset.get("name")?.as_str()?;
+                (name == wanted)
+                    .then(|| asset.get("browser_download_url")?.as_str())
+                    .flatten()
+                    .map(str::to_string)
+            })
+        })
 }
 
 /// Download `release` and put it where this binary is running from.
@@ -184,12 +279,27 @@ async fn fetch_latest() -> Result<Option<Release>> {
 /// The download lands next to the target rather than in `/tmp` so the rename
 /// stays inside one filesystem; across filesystems it would fall back to a
 /// copy and bring the whole problem back.
+///
+/// The bytes are checked against the release's `SHA256SUMS` before anything is
+/// written: an update is the one moment the program replaces itself, and a
+/// download that is not the published file must never become the binary that
+/// has no way to run `blazer update` again.
 pub async fn install(release: &Release) -> Result<PathBuf> {
     let Some(url) = release.asset_url.as_deref() else {
         return Err(anyhow!(
             "la release {} no trae un binario para {}",
             release.version,
             asset_name()
+        ));
+    };
+
+    // No manifest, no install. The release always ships one; a release without
+    // it is either not ours or older than this rule, and either way there is no
+    // way to tell a good download from a mangled one.
+    let Some(checksums_url) = release.checksums_url.as_deref() else {
+        return Err(anyhow!(
+            "la release {} no trae {CHECKSUMS_ASSET}; no instalo un binario que no puedo comprobar",
+            release.version
         ));
     };
 
@@ -200,6 +310,7 @@ pub async fn install(release: &Release) -> Result<PathBuf> {
 
     let client = reqwest::Client::builder()
         .user_agent(format!("blazer/{}", crate::cli::version_number()))
+        .default_headers(default_headers())
         .build()?;
     let bytes = client
         .get(url)
@@ -221,6 +332,18 @@ pub async fn install(release: &Release) -> Result<PathBuf> {
             bytes.len()
         ));
     }
+
+    let manifest = client
+        .get(checksums_url)
+        .send()
+        .await
+        .context("no se pudo descargar la lista de checksums")?
+        .error_for_status()
+        .context("la lista de checksums no está")?
+        .text()
+        .await
+        .context("la lista de checksums llegó cortada")?;
+    verify_download(&asset_name(), &bytes, &manifest)?;
 
     let staged = directory.join(format!(".blazer-update-{}", std::process::id()));
     std::fs::write(&staged, &bytes)
@@ -412,6 +535,28 @@ mod tests {
         std::env::remove_var("BLAZER_UPDATE_REPO");
     }
 
+    /// The public channel needs no credentials; a private repository answers
+    /// 404 without one, which reads exactly like "there is nothing published".
+    /// The token comes from the environment and from nowhere else.
+    #[test]
+    fn a_token_is_sent_only_when_the_environment_has_one() {
+        use reqwest::header::AUTHORIZATION;
+
+        std::env::set_var("BLAZER_GITHUB_TOKEN", "  secreto  ");
+        assert_eq!(github_token().as_deref(), Some("secreto"));
+        assert_eq!(
+            default_headers().get(AUTHORIZATION).unwrap(),
+            "Bearer secreto"
+        );
+
+        std::env::set_var("BLAZER_GITHUB_TOKEN", "   ");
+        assert_eq!(github_token(), None);
+        assert!(default_headers().get(AUTHORIZATION).is_none());
+
+        std::env::remove_var("BLAZER_GITHUB_TOKEN");
+        assert!(default_headers().get(AUTHORIZATION).is_none());
+    }
+
     /// Windows will not let an update overwrite a running image, so the old
     /// binary is renamed aside (`blazer.old.exe`) and the new one copied into
     /// its place; the leftover stays locked until its process ends. Every order
@@ -444,5 +589,163 @@ mod tests {
         assert!(old_executable_paths(dir.path(), "blazer.old.exe")
             .iter()
             .all(|path| path.file_name().unwrap() != "blazer.old.exe"));
+    }
+
+    // ---- the contract with the release -----------------------------------
+
+    /// The release workflow uploads exactly these files, and every surface that
+    /// installs them has to agree: the updater, the shell installer and the
+    /// PowerShell installer. They are three languages and none of them can call
+    /// the other, so the agreement is checked here, reading the three files.
+    ///
+    /// A name that only exists in one of them is a release nobody can install,
+    /// and it would show up as a 404 on a user's machine rather than in CI.
+    #[test]
+    fn the_asset_names_agree_with_the_release_and_the_install_scripts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |file: &str| {
+            let path = root.join(file);
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("no puedo leer {}: {error}", path.display()))
+        };
+
+        let workflow = read(".github/workflows/release.yml");
+        let shell = read("install.sh");
+        let powershell = read("install.ps1");
+
+        let published = asset_names_in(&workflow);
+        assert!(
+            !published.is_empty(),
+            "el workflow no nombra ningún binario que publicar"
+        );
+
+        // Every published name has to be asked for by the script of its own
+        // platform: Windows by the PowerShell one, everything else by `install.sh`.
+        for name in &published {
+            let script = if name.starts_with("blazer-windows-") {
+                &powershell
+            } else {
+                &shell
+            };
+            assert!(
+                asset_names_in(script).contains(name),
+                "la release publica {name} y el instalador no lo pide"
+            );
+        }
+
+        // And nothing may name a binary this binary would never ask for.
+        for name in asset_names_in(&workflow)
+            .into_iter()
+            .chain(asset_names_in(&shell))
+            .chain(asset_names_in(&powershell))
+        {
+            let producible = ["linux", "macos", "windows"]
+                .iter()
+                .flat_map(|os| ["x86_64", "aarch64"].map(|arch| (*os, arch)))
+                .any(|(os, arch)| asset_name_for(os, arch) == name);
+            assert!(producible, "{name} no es un nombre que produzca asset_name_for");
+        }
+
+        // One checksum manifest, one name, read by all three.
+        for (file, text) in [
+            (".github/workflows/release.yml", &workflow),
+            ("install.sh", &shell),
+            ("install.ps1", &powershell),
+        ] {
+            assert!(text.contains(CHECKSUMS_ASSET), "{file} no nombra {CHECKSUMS_ASSET}");
+        }
+    }
+
+    /// `asset_name_for` and `asset_name` are one rule: the platform pairs the
+    /// release builds must give the names the release says it gives.
+    #[test]
+    fn the_names_follow_one_rule() {
+        assert_eq!(asset_name_for("linux", "x86_64"), "blazer-linux-x86_64");
+        assert_eq!(
+            asset_name_for("windows", "x86_64"),
+            "blazer-windows-x86_64.exe"
+        );
+        // The updater calls the platform `macos`; the asset says `darwin`.
+        assert_eq!(asset_name_for("macos", "aarch64"), "blazer-darwin-aarch64");
+        assert_eq!(asset_name(), asset_name_for(std::env::consts::OS, std::env::consts::ARCH));
+    }
+
+    /// `SHA256SUMS` is written by `sha256sum` (two spaces) and by our PowerShell
+    /// job and by `shasum` (space and a star). Reading only one of them would
+    /// make the check pass on Linux and fail on Windows, or the other way round.
+    #[test]
+    fn the_checksum_manifest_is_read_the_way_the_tools_write_it() {
+        let first = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let second = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let manifest = format!(
+            "{first}  blazer-linux-x86_64\n{second} *blazer-windows-x86_64.exe\n\n"
+        );
+
+        assert_eq!(
+            checksum_for(&manifest, "blazer-linux-x86_64").as_deref(),
+            Some(first)
+        );
+        assert_eq!(
+            checksum_for(&manifest, "blazer-windows-x86_64.exe").as_deref(),
+            Some(second)
+        );
+        assert_eq!(checksum_for(&manifest, "blazer-darwin-aarch64"), None);
+        // A line somebody truncated is not a checksum.
+        assert_eq!(checksum_for("abc  blazer-linux-x86_64\n", "blazer-linux-x86_64"), None);
+    }
+
+    /// The whole point of the manifest: a download that is not the published
+    /// binary never reaches the user's disk. `install` refuses before the rename.
+    #[test]
+    fn a_binary_that_does_not_match_its_checksum_is_refused() {
+        let bytes = b"esto no es el binario que el manifiesto describe";
+        let manifest = format!("{}  blazer-linux-x86_64\n", "0".repeat(64));
+
+        let error = verify_download("blazer-linux-x86_64", bytes, &manifest)
+            .expect_err("un sha256 que no coincide no puede instalarse");
+        assert!(error.to_string().contains("sha256"), "{error}");
+
+        // The same bytes, with their real hash, go through.
+        let honest = format!(
+            "{}  blazer-linux-x86_64\n",
+            sha256_hex(bytes)
+        );
+        verify_download("blazer-linux-x86_64", bytes, &honest).unwrap();
+
+        // And an asset the manifest does not mention is not vouched for.
+        let error = verify_download("blazer-darwin-aarch64", bytes, &honest)
+            .expect_err("un asset sin línea en el manifiesto no está verificado");
+        assert!(error.to_string().contains("blazer-darwin-aarch64"), "{error}");
+    }
+
+    /// The names a file says out loud: `blazer-<something>-<something>`, with an
+    /// optional extension. Deliberately not a regex: the three files are YAML,
+    /// shell and PowerShell, and the only thing that matters is that the same
+    /// literal appears in each.
+    fn asset_names_in(text: &str) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("blazer-") {
+            rest = &rest[start..];
+            let end = rest
+                .find(|character: char| {
+                    !(character.is_ascii_alphanumeric()
+                        || character == '-'
+                        || character == '.'
+                        || character == '_')
+                })
+                .unwrap_or(rest.len());
+            let candidate = &rest[..end];
+            let parts = candidate
+                .trim_start_matches("blazer-")
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .count();
+            if parts == 2 {
+                names.insert(candidate.to_string());
+            }
+            rest = &rest[end..];
+        }
+        names
     }
 }
