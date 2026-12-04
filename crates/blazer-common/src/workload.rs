@@ -8,8 +8,6 @@
 //! resolve, or a route its own call site names (`/api/backend/title`,
 //! `/api/fim`, `/api/ocr`, `/api/decision`). A table of paths nobody dials is
 //! worse than none: it reads as a contract and drifts.
-//!
-//! See docs/specs/provider-config-and-relay.md.
 
 use serde::{Deserialize, Serialize};
 
