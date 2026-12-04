@@ -340,10 +340,11 @@ pub enum Verdict {
 /// The child's call, decided in one place.
 ///
 /// `parent_mode` is the mode the coordinator's turn runs in, which is what the
-/// task means by «if the parent is in auto»: a child of an `auto` parent leans
-/// on the reviewer, and a child of any other mode has only the list. A surface
-/// that does not say (`None`) is read as `auto` — today's behaviour, and never
-/// less safe than refusing.
+/// task means by «if the parent is in auto»: a child of an `auto` parent — or
+/// of a `swarm` one, the mode whose turn never turns an action into a question
+/// either — leans on the reviewer, and a child of any other mode has only the
+/// list. A surface that does not say (`None`) is read as `auto` — today's
+/// behaviour, and never less safe than refusing.
 pub fn verdict(
     tool_type: &ToolType,
     level: Option<&RiskLevel>,
@@ -362,7 +363,12 @@ pub fn verdict(
         return Verdict::Pass;
     }
     match parent_mode {
-        None | Some(PermissionMode::BypassPermissions) => Verdict::Review,
+        // `auto`, and `swarm` — the mode a coordinator orchestrates in, whose
+        // own matrix answers `Pass` for a High action and therefore never turns
+        // one into a question. Both lean on the reviewer the child inherits.
+        None | Some(PermissionMode::BypassPermissions) | Some(PermissionMode::Swarm) => {
+            Verdict::Review
+        }
         Some(_) => Verdict::Refuse(Refusal::OffTheList),
     }
 }
@@ -616,12 +622,22 @@ mod tests {
             Some(&PermissionMode::BypassPermissions),
         );
         assert_eq!(outside, Verdict::Review, "auto's reviewer judges it");
+        let swarm = verdict(
+            &ToolType::WriteFile,
+            Some(&RiskLevel::High),
+            true,
+            Some(&PermissionMode::Swarm),
+        );
+        assert_eq!(
+            swarm,
+            Verdict::Review,
+            "a coordinator's swarm turn asks nobody either: the reviewer judges"
+        );
         for mode in [
             PermissionMode::Default,
             PermissionMode::Ask,
             PermissionMode::AcceptEdits,
             PermissionMode::Yolo,
-            PermissionMode::Swarm,
         ] {
             let refused = verdict(
                 &ToolType::WriteFile,

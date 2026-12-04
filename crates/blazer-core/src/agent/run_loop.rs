@@ -19263,9 +19263,9 @@ mod subagent_policy_tests {
     /// the coordinator never learned what its child needed. It must use the
     /// same notice and the same words as the fixed list.
     ///
-    /// Lote 75: the list speaks before the person's rules do, and `killall` is
-    /// `High` — off the list for a child whose parent is not in `auto` — so the
-    /// label a child gets here is the list's. The door behind it is unchanged.
+    /// Lote 75: the person's rule is what speaks here — the child's parent runs
+    /// in `swarm`, which leans on the reviewer and never asks, so the rule that
+    /// asks is the door, and it still refuses instead of prompting.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_call_that_needs_a_person_reaches_the_coordinator_too() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -19325,9 +19325,9 @@ mod subagent_policy_tests {
         let sid = parsed["session_id"].as_str().unwrap().to_string();
         let name = parsed["name"].as_str().unwrap().to_string();
 
-        // The list's own words: one label for the notice the coordinator
+        // The fixed list's own words: one label for the notice the coordinator
         // reads, one sentence for the child.
-        let refusal = crate::agent::subagent_policy::Refusal::OffTheList;
+        let refusal = crate::agent::subagent_policy::Refusal::NeedsThePerson;
         let label = refusal.label_es();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut said = String::new();

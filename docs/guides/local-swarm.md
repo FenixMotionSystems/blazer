@@ -94,10 +94,11 @@ A sub-agent never asks the person. Nobody is there to answer it, so every call
 it makes is decided up front, in one place
 (`crates/blazer-core/src/agent/subagent_policy.rs`). There are two faces:
 
-- **The coordinator's turn is in `auto`.** The child inherits the auto-mode
-  reviewer. What the reviewer approves runs; what it refuses — and anything
-  critical — is refused, and the reason comes back to the child as the tool's
-  result. A reviewer that does not answer fails closed on the child too.
+- **The coordinator's turn is in `auto` — or in `swarm`, whose turn never asks
+  either.** The child inherits the auto-mode reviewer. What the reviewer
+  approves runs; what it refuses — and anything critical — is refused, and the
+  reason comes back to the child as the tool's result. A reviewer that does not
+  answer fails closed on the child too.
 - **The coordinator's turn is in any other mode.** The child runs on the short
   list below, and nothing else. No profile, rule or mode widens it.
 
