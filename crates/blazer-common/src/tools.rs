@@ -992,7 +992,7 @@ impl ToolType {
             Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
             Self::GetAgentDraft => "Returns the agent draft as it now stands: the fields set so far, and any hand edits the person made since your last turn. Takes no arguments.",
             Self::ListAgentTools => "Lists the tools a saved agent can use, grouped by family, with the real name of each one. Block one of these names with `tools_blocked`; an invented name blocks nothing.",
-            Self::ListModels => "Lists the models this server serves: name, provider, context window, whether it sees images, whether it handles tool calls, its price per million tokens when there is one, and which one is the default.",
+            Self::ListModels => "Find a model to put a worker on. Pass what the person said in `query` (\"deepseek v4.1 flash opencode go\", a provider, an id or a human name) and get the best few matches, each with the `provider` and `model` to name, its context window, whether it is covered by a subscription plan, and where it lives: `server` (the connected server's providers), `tui` (this machine's own) or `local` (direct mode). No query lists what this host has, best first. A hit is named with `provider` + `model` on sub_agent, or on a swarm_spawn member. A pair this host does not serve is refused with the list of what it does — never replaced by the active model.",
             Self::ListProjectKnowledge => "Lists the project's knowledge documents: name, size and its first line. Every agent of the project already reads them; point at a real one in the instructions when it helps.",
             Self::ListProjectAgents => "Lists the other agents this project already has: name, slug and description. Check before creating a second agent that does the same job.",
             Self::TestAgent => "Runs the agent you are building with one message, for real: its own instructions, the model it recommends, its tools and the project's knowledge. Answers with what it said, which tools it used and what the trial cost. Calls that would leave Blazer (mail, GitHub, storage, contacts, paid image or video) are simulated: nothing is sent and nothing is paid.",
@@ -3741,11 +3741,27 @@ impl ToolType {
             }),
             Self::GetAgentDraft
             | Self::ListAgentTools
-            | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => serde_json::json!({
                 "type": "object",
                 "properties": {},
+                "required": []
+            }),
+            // Lote 75 — the list a coordinator searches when it wants a worker
+            // on another model. Both arguments are optional: no query lists
+            // what the host has.
+            Self::ListModels => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "What the person said about the model, in their words: a provider, an id, a human name, or several of them. Every word has to match something — \"deepseek v4.1 flash opencode go\" finds deepseek-v4.1-flash on opencode-go. Leave it out to see what the host has."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many matches to return. Defaults to 8; at most 25."
+                    }
+                },
                 "required": []
             }),
             Self::TestAgent => serde_json::json!({
@@ -4550,9 +4566,9 @@ impl ToolType {
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str]",
             Self::GetAgentDraft
             | Self::ListAgentTools
-            | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
+            Self::ListModels => "query?: str (what the person said), limit?: int",
             Self::TestAgent => "message: str",
             Self::ProbeProvider => "base_url: str, format: openai|anthropic, model?: str, key_ref?: str",
             Self::ProposeProvider => "id: str, base_url: str, format: openai|anthropic, label?: str, models?: [str], default_model?: str, api_key_env?: str, source?: cloud|local|lan, context_size?: int",
@@ -4693,9 +4709,9 @@ impl ToolType {
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str]",
             Self::GetAgentDraft
             | Self::ListAgentTools
-            | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
+            Self::ListModels => "query?: str (what the person said), limit?: int",
             Self::TestAgent => "message: str",
             Self::ProbeProvider => "base_url: str, format: openai|anthropic, model?: str, key_ref?: str",
             Self::ProposeProvider => "id: str, base_url: str, format: openai|anthropic, label?: str, models?: [str], default_model?: str, api_key_env?: str, source?: cloud|local|lan, context_size?: int",
