@@ -558,6 +558,12 @@ impl App {
         let Some(AppModal::GenerationApproval(modal)) = self.modal.as_mut() else {
             return false;
         };
+        // Every key is consumed except this one: the repaint chord belongs to
+        // the screen, and the card is exactly what the person is looking at
+        // when its drawing has gone out of step.
+        if crate::tui::run_loop::is_repaint_shortcut(&key) {
+            return false;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
@@ -1823,5 +1829,19 @@ mod tests {
                 "{lang}: the card legend must name {expected:?}:\n{screen}"
             );
         }
+    }
+
+    /// The card owns every key while it is open, but not this one: Ctrl+L is
+    /// how the person fixes a card whose own drawing went out of step, and the
+    /// card swallowed it.
+    #[test]
+    fn the_generation_card_leaves_the_repaint_chord_alone() {
+        let mut app = app_with(modal());
+        let consumed = app.handle_generation_approval_key(KeyEvent::new(
+            KeyCode::Char('l'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(!consumed, "the repaint chord has to reach the run loop");
+        assert_eq!(open(&app).focus, Field::Prompt, "and stay where it was");
     }
 }

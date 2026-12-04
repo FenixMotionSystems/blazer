@@ -29,7 +29,11 @@ fn is_ctrl_c_key(key: &KeyEvent) -> bool {
 /// this event mean the shortcut, or is it a character for the prompt? A miss
 /// here is not harmless — whatever the terminal sent falls through to the text
 /// arm and is typed into the message.
-fn is_repaint_shortcut(key: &KeyEvent) -> bool {
+///
+/// The modals that own every other key (the cost screen, the key field, the
+/// generation card) ask this one first and decline it, so the chord reaches
+/// the screen no matter what is drawn on it.
+pub(crate) fn is_repaint_shortcut(key: &KeyEvent) -> bool {
     match key.code {
         // Some terminals surface the ASCII form feed instead of naming the
         // chord, the way Ctrl+C arrives as ETX, and others keep the Shift that
@@ -2329,10 +2333,12 @@ where
                                 }
                                 (_, _) if is_repaint_shortcut(&key) => {
                                     // Ctrl+L — the convention every terminal
-                                    // program shares: repaint. Handled before
-                                    // any modal/filter branch so it works from
-                                    // wherever the drawing went wrong, which is
-                                    // the only moment anyone reaches for it.
+                                    // program shares: repaint. The modals that
+                                    // own every other key decline this one
+                                    // (`is_repaint_shortcut`, see the doc), so
+                                    // it arrives here from wherever the drawing
+                                    // went wrong, which is the only moment
+                                    // anyone reaches for it.
                                     app.request_full_repaint();
                                     needs_redraw = true;
                                     continue;
