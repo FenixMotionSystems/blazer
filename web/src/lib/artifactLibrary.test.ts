@@ -4,6 +4,7 @@ import {
   countItems,
   filterLibrary,
   fold,
+  libraryPath,
   tabOf,
   type LibraryChat,
   type LibraryItem,
@@ -144,6 +145,21 @@ describe('the filter', () => {
   test('the count on a tab is what it would show', () => {
     expect(countItems(groups)).toBe(3);
     expect(countItems(filterLibrary(groups, 'camion'))).toBe(1);
+  });
+});
+
+describe('what the picker asks for', () => {
+  test('the ask names the project, so no other project comes back', () => {
+    expect(libraryPath('cocina')).toBe('/api/library?project=cocina');
+    expect(libraryPath('trajes-2026')).toBe('/api/library?project=trajes-2026');
+  });
+
+  test('a chat with no project asks for the loose library', () => {
+    expect(libraryPath('')).toBe('/api/library?project=');
+  });
+
+  test('the library page asks for everything, with its label', () => {
+    expect(libraryPath(null)).toBe('/api/library');
   });
 });
 

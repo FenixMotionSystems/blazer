@@ -535,7 +535,7 @@ pub async fn collect_chat_assets(
 
 /// Which conversations a listing walks.
 #[derive(Clone, Copy)]
-enum Scope<'a> {
+pub enum Scope<'a> {
     /// Every chat, whichever pile it draws from. The library view and the `@`
     /// picker want this one.
     All,
@@ -565,15 +565,20 @@ pub async fn collect_project_chat_assets(
 /// Every conversation on this server that has something to its name, whatever
 /// scope it lives in.
 ///
-/// The `@` picker and the library page show one library, not a pile per
-/// project: a person picks by conversation, and each group says which project
-/// it belongs to. Reading is the only thing this crosses — picking something
-/// still adopts it into the chat's own scope (see [`adopt_asset_as_attachment`]).
+/// The library page asks for `Scope::All`: one library, not a pile per project,
+/// a person picks by conversation and each group says which project it belongs
+/// to. The `@` picker asks for the project the conversation is in (or
+/// `Scope::Loose` when it is in none), because a mention is about the work in
+/// front of you and what the other harnesses offer is exactly the project you
+/// are in — «other projects» were a door nobody asked for (Javiju, 04-12).
+/// Reading is the only thing `Scope::All` crosses; picking something still
+/// adopts it into the chat's own scope (see [`adopt_asset_as_attachment`]).
 pub async fn collect_library_chats(
     base_dir: &Path,
     sessions_dir: &Path,
+    scope: Scope<'_>,
 ) -> Result<Vec<ChatAssetGroup>> {
-    chat_asset_groups(base_dir, sessions_dir, Scope::All).await
+    chat_asset_groups(base_dir, sessions_dir, scope).await
 }
 
 /// Make an existing asset of the library a real attachment of `target_session`,
@@ -4044,7 +4049,7 @@ mod library_tests {
         let base = dir.path();
         let sessions = fixture(base);
 
-        let chats = collect_library_chats(base, &sessions).await.unwrap();
+        let chats = collect_library_chats(base, &sessions, Scope::All).await.unwrap();
 
         let ids: Vec<&str> = chats.iter().map(|chat| chat.session_id.as_str()).collect();
         assert!(ids.contains(&"suelto"), "{ids:?}");

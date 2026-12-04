@@ -119,13 +119,31 @@ pub(crate) fn safe_name(name: &str) -> String {
     }
 }
 
-/// Ask the server for its library.
+/// The URL that asks the server for one library: the project the conversation
+/// is in (`Some("")` when it is in none).
+///
+/// `@` offers what is in front of the person — the project they are working in
+/// and its bindings — and the server does the narrowing, so the names of other
+/// projects never reach this machine (Javiju, 04-12: «solo el proyecto actual»,
+/// which is what every other harness does). A slug is already a single path
+/// segment (`folder_link::is_linkable_slug`), so it needs no escaping.
+pub(crate) fn library_url(base: &str, project: &str) -> String {
+    format!(
+        "{}/api/library?project={}",
+        base.trim_end_matches('/'),
+        project
+    )
+}
+
+/// Ask the server for its library, narrowed to the project this conversation
+/// is in.
 pub(crate) async fn fetch_library(
     base: &str,
     token: Option<&str>,
     lang: &str,
+    project: &str,
 ) -> Result<Vec<MentionHit>, String> {
-    let url = format!("{}/api/library", base.trim_end_matches('/'));
+    let url = library_url(base, project);
     let client = reqwest::Client::new();
     let mut request = client.get(url);
     if let Some(token) = token {
@@ -247,6 +265,20 @@ mod tests {
         assert_eq!(safe_name("foto con espacios.png"), "foto con espacios.png");
         assert_eq!(safe_name("   "), "adjunto");
         assert_eq!(safe_name(".oculto"), "oculto");
+    }
+
+    /// Lote 87, tarea 2 — the ask names the project, so the server answers with
+    /// that project's library and no other. `""` is a conversation with none.
+    #[test]
+    fn the_ask_names_the_project_the_conversation_is_in() {
+        assert_eq!(
+            library_url("http://localhost:8080/", "cocina"),
+            "http://localhost:8080/api/library?project=cocina"
+        );
+        assert_eq!(
+            library_url("http://localhost:8080", ""),
+            "http://localhost:8080/api/library?project="
+        );
     }
 
     #[test]
