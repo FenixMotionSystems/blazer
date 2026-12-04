@@ -127,13 +127,14 @@ pub fn citation_note(citations: &[Citation]) -> String {
 
     for (index, citation) in unique.iter().take(shown).enumerate() {
         let number = index + 1;
+        let marker = blazer_common::llm::file_marker(number);
         let path = Path::new(&citation.path);
         let name = citation.name();
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
                 note.push_str(&format!(
-                    "\n[File {number}] {name} — could not be read: {error}. Path: {}\n",
+                    "\n{marker} {name} — could not be read: {error}. Path: {}\n",
                     citation.path
                 ));
                 continue;
@@ -144,7 +145,7 @@ pub fn citation_note(citations: &[Citation]) -> String {
             && looks_like_text(&bytes);
         if !inlinable {
             note.push_str(&format!(
-                "\n[File {number}] {name} ({size} bytes) is not inlined: it is a binary or \
+                "\n{marker} {name} ({size} bytes) is not inlined: it is a binary or \
                  encoded document. Read it with your tools from {} — a PDF with the page tool, \
                  anything else with the shell or with read_file when it is text.\n",
                 citation.path
@@ -156,7 +157,7 @@ pub fn citation_note(citations: &[Citation]) -> String {
         let cut = cut_at(&text, CITATION_TEXT_LIMIT);
         let truncated = cut.len() < text.len();
         note.push_str(&format!(
-            "\n[File {number}] {name} ({size} bytes) — {}\n",
+            "\n{marker} {name} ({size} bytes) — {}\n",
             citation.path
         ));
         note.push_str("----- begin -----\n");

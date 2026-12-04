@@ -48,14 +48,15 @@ impl App {
         }
     }
 
-    /// Build the file index by walking the session's project dir.
-    /// Falls back to "." when no project dir is known.
+    /// Rebuild what `@` offers: the project's files, this machine's documents
+    /// and — when a server library left some — the server's.
     ///
-    /// Cached **per root**, not once and forever: the index is App-global while
-    /// the root comes from the active session, so a cache keyed on "is it
-    /// empty?" served the first project's files to every session opened after
-    /// it.
-    pub(super) fn build_file_index(&mut self) {
+    /// Cached **per root** and **for a second**: the walk is thousands of stat
+    /// calls on a big project, and the menu opens on every `@` of a sentence.
+    /// The short life is what makes a file created a moment ago show up without
+    /// restarting the TUI, which was the other half of the 12-11 complaint
+    /// («el índice no se refresca»).
+    pub(super) fn build_mention_index(&mut self) {
         use walkdir::WalkDir;
         // Walk the active session's project dir, NOT the process CWD: launching
         // the TUI from a parent folder (e.g. ~/proyectos) would otherwise index
@@ -66,10 +67,15 @@ impl App {
             .and_then(|entry| entry.project_dir.clone())
             .filter(|p| !p.trim().is_empty() && p != ".")
             .unwrap_or_else(|| ".".to_string());
-        if self.file_index_root.as_deref() == Some(root.as_str()) {
+        let fresh = self
+            .mention_indexed_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2));
+        if self.mention_root.as_deref() == Some(root.as_str()) && fresh {
             return;
         }
-        let mut files: Vec<String> = Vec::new();
+
+        let mut hits: Vec<mentions::MentionHit> = Vec::new();
+        let root_path = std::path::Path::new(&root);
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
@@ -88,111 +94,135 @@ impl App {
                     && name != "dist"
             })
         {
-            if let Ok(entry) = entry {
-                if entry.file_type().is_file() {
-                    let path = entry.path().display().to_string();
-                    let path = path
-                        .trim_start_matches(&format!("{root}/"))
-                        .trim_start_matches(".\\")
-                        .trim_start_matches("./")
-                        .to_string();
-                    files.push(path);
-                }
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_file() {
+                continue;
             }
+            let absolute = entry.path().to_path_buf();
+            let label = absolute
+                .strip_prefix(root_path)
+                .unwrap_or(&absolute)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let image = is_image_path(&label);
+            hits.push(mentions::MentionHit {
+                label,
+                path: Some(absolute),
+                origin: mentions::MentionOrigin::Project,
+                image,
+            });
         }
-        files.sort();
-        self.file_index = files;
-        self.file_index_root = Some(root);
+        hits.sort_by(|left, right| left.label.cmp(&right.label));
+
+        // What this machine keeps for the agent: the notes it reads and the
+        // plans and artifacts it can hand over. The workspace's memory folder
+        // is derived from the project, the way the memory prompt derives it.
+        let memory = crate::memory_dirs::MemoryDirs::for_workspace(root_path);
+        let session_dir = self
+            .active_session_id
+            .clone()
+            .map(|id| self.session_store_dir().join(id));
+        hits.extend(mentions::blazer_documents(
+            &blazer_core::blazer_dir(),
+            &memory.workspace,
+            session_dir.as_deref(),
+        ));
+
+        self.mention_hits = hits;
+        self.mention_root = Some(root);
+        self.mention_indexed_at = Some(std::time::Instant::now());
     }
 
-    /// Text after the last '@' up to cursor (the mention filter)
+    /// The text after the `@` the cursor is in, or empty when there is none.
     pub(super) fn get_mention_filter(&self) -> String {
         let input = self
             .active_session()
             .map_or(String::new(), |s| s.input.clone());
         let cursor = self.active_session().map_or(0, |s| s.input_cursor);
-        let before = &input[..cursor];
-        if let Some(at_pos) = before.rfind('@') {
-            before[at_pos + 1..].to_string()
-        } else {
-            String::new()
-        }
+        mentions::mention_query(&input, cursor)
+            .map(|(_, query)| query)
+            .unwrap_or_default()
     }
 
-    /// Filtered file indices matching the current mention filter
+    /// The hit at a position of the menu.
+    pub(super) fn mention_at(&self, index: usize) -> Option<&mentions::MentionHit> {
+        self.mention_hits.get(index)
+    }
+
+    /// The rows that match the filter, best first, as positions in
+    /// [`App::mention_at`].
     pub(super) fn filtered_mentions(&self) -> Vec<usize> {
-        let filter = self.get_mention_filter().to_lowercase();
-        self.file_index
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| filter.is_empty() || f.to_lowercase().contains(&filter))
-            .map(|(i, _)| i)
-            .take(8)
-            .collect()
+        let filter = self.get_mention_filter();
+        mentions::rank_labels(self.mention_hits.iter().map(|hit| hit.label.as_str()), &filter)
     }
 
-    /// Insert selected mention into input, replacing @<filter> with @<path>
-    pub(super) fn accept_mention(&mut self) {
+    /// Open the `@` menu: build the index of what this machine can cite.
+    pub(super) fn open_mention_popup(&mut self) {
+        // Only at the start of a word: an address typed in passing is not a
+        // mention, and the menu stays shut.
+        if !self
+            .active_session()
+            .map(|s| mentions::mention_query(&s.input, s.input_cursor).is_some())
+            .unwrap_or(false)
+        {
+            self.mention_popup_selected = None;
+            return;
+        }
+        self.build_mention_index();
         let mentions = self.filtered_mentions();
+        self.mention_popup_selected = if mentions.is_empty() { None } else { Some(0) };
+    }
+
+    /// A chosen row becomes what `@` means: the thing itself, with its content.
+    ///
+    /// A picture rides as an image attachment of the turn; anything else is a
+    /// citation, whose text the core puts in the message (`blazer_core::
+    /// citations`).
+    pub(super) fn accept_mention(&mut self) {
+        let listed = self.filtered_mentions();
         let selected = self.mention_popup_selected.unwrap_or(0);
-        if let Some(&file_idx) = mentions.get(selected) {
-            let file_path = self.file_index[file_idx].clone();
-            if is_image_path(&file_path) {
-                // Remove the @... fragment from the input; the cursor is then
-                // sitting exactly where the person named the file, which is
-                // where its marker belongs.
-                if let Some(s) = self.active_session_mut() {
-                    let before = &s.input[..s.input_cursor];
-                    if let Some(at_pos) = before.rfind('@') {
-                        let after = s.input[s.input_cursor..].to_string();
-                        s.input = format!("{}{}", &s.input[..at_pos], after.trim_start());
-                        s.input_cursor = at_pos;
-                    }
-                }
-                let root = self
-                    .file_index_root
-                    .clone()
-                    .unwrap_or_else(|| ".".to_string());
-                self.attach_image_at_cursor(mention_absolute_path(&root, &file_path));
-            } else {
-                if let Some(s) = self.active_session_mut() {
-                    let before = &s.input[..s.input_cursor];
-                    if let Some(at_pos) = before.rfind('@') {
-                        let new_input = format!(
-                            "{}{}{}",
-                            &s.input[..at_pos + 1],
-                            file_path,
-                            &s.input[s.input_cursor..]
-                        );
-                        s.input_cursor = at_pos + 1 + file_path.len();
-                        s.input = new_input;
-                    }
-                }
-            }
+        let Some(&index) = listed.get(selected) else {
+            return;
+        };
+        let Some(hit) = self.mention_at(index).cloned() else {
+            return;
+        };
+        let Some(path) = hit.path.clone() else {
+            return;
+        };
+        // A citation is capped per message, like the web's: past the cap the
+        // person is told rather than the extra file going quietly missing.
+        if !hit.image
+            && self
+                .active_session()
+                .map_or(0, |s| s.pending_citations.len())
+                >= blazer_core::citations::MAX_CITATIONS
+        {
+            self.push_system_message(tr!(self, "mention-too-many"));
+            return;
+        }
+        self.remove_mention_fragment();
+        let path = path.to_string_lossy().into_owned();
+        if hit.image {
+            self.attach_image_at_cursor(path);
+        } else {
+            self.attach_citation_at_cursor(path);
         }
     }
-}
 
-/// Where a `@` hit actually lives on disk.
-///
-/// The index stores paths relative to the folder it was walked from, which is
-/// the session's project dir — **not** the process's working directory, which
-/// is wherever the TUI happened to be launched from. Resolving against the
-/// latter is how `@photo.png` ended up attaching a path that doesn't exist.
-pub(super) fn mention_absolute_path(root: &str, hit: &str) -> String {
-    let hit_path = std::path::Path::new(hit);
-    if hit_path.is_absolute() {
-        return hit.to_string();
+    /// Take `@…` out of the line; the cursor stays where the person named it,
+    /// which is where its marker belongs.
+    pub(super) fn remove_mention_fragment(&mut self) {
+        if let Some(s) = self.active_session_mut() {
+            let before = &s.input[..s.input_cursor];
+            let Some(at) = before.rfind('@') else {
+                return;
+            };
+            let after = s.input[s.input_cursor..].to_string();
+            s.input = format!("{}{}", &s.input[..at], after.trim_start());
+            s.input_cursor = at;
+        }
     }
-    let root_path = std::path::Path::new(root);
-    let base = if root_path.is_absolute() {
-        root_path.to_path_buf()
-    } else if root == "." {
-        std::env::current_dir().unwrap_or_default()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(root_path)
-    };
-    base.join(hit_path).to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -381,34 +411,36 @@ mod mention_index_tests {
         if let Some(s) = app.active_session_mut() {
             s.session = Some(session_entry(&first_dir));
         }
-        app.build_file_index();
+        app.build_mention_index();
         assert!(
-            app.file_index.iter().any(|f| f == "only-in-first.txt"),
+            app.mention_hits.iter().any(|h| h.label == "only-in-first.txt"),
             "{:?}",
-            app.file_index
+            app.mention_hits.iter().map(|h| &h.label).collect::<Vec<_>>()
         );
 
         let second_dir = second.path().display().to_string();
         if let Some(s) = app.active_session_mut() {
             s.session = Some(session_entry(&second_dir));
         }
-        app.build_file_index();
+        app.build_mention_index();
         assert!(
-            app.file_index.iter().any(|f| f == "only-in-second.txt"),
+            app.mention_hits.iter().any(|h| h.label == "only-in-second.txt"),
             "the index kept the previous project's files: {:?}",
-            app.file_index
+            app.mention_hits.iter().map(|h| &h.label).collect::<Vec<_>>()
         );
         assert!(
-            !app.file_index.iter().any(|f| f == "only-in-first.txt"),
+            !app.mention_hits.iter().any(|h| h.label == "only-in-first.txt"),
             "{:?}",
-            app.file_index
+            app.mention_hits.iter().map(|h| &h.label).collect::<Vec<_>>()
         );
     }
 
-    /// Walking the same folder twice in a row must not re-walk it: that is the
-    /// whole point of the cache, and the walk blocks the keystroke.
+    /// Walking the same folder twice in a row must not re-walk it: the walk
+    /// blocks the keystroke. But a second is the longest the index is trusted,
+    /// because a file created a moment ago has to show up without a restart —
+    /// the other half of the 12-11 complaint.
     #[test]
-    fn staying_in_the_same_project_does_not_re_walk_it() {
+    fn the_index_is_cached_for_a_moment_and_then_refreshed() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("first.txt"), "x").expect("write");
 
@@ -417,31 +449,120 @@ mod mention_index_tests {
         if let Some(s) = app.active_session_mut() {
             s.session = Some(session_entry(&root));
         }
-        app.build_file_index();
+        app.build_mention_index();
         std::fs::write(dir.path().join("second.txt"), "x").expect("write");
-        app.build_file_index();
+        app.build_mention_index();
 
-        assert_eq!(
-            app.file_index.len(),
-            1,
-            "the cache was skipped and the folder was walked again: {:?}",
-            app.file_index
+        let labels: Vec<&str> = app.mention_hits.iter().map(|h| h.label.as_str()).collect();
+        assert!(
+            !labels.contains(&"second.txt"),
+            "the cache was skipped and the folder was walked again: {labels:?}"
         );
+
+        // Once the cache is old, the same call sees the new file.
+        app.mention_indexed_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        app.build_mention_index();
+        let labels: Vec<&str> = app.mention_hits.iter().map(|h| h.label.as_str()).collect();
+        assert!(labels.contains(&"second.txt"), "{labels:?}");
     }
 
+    /// The point of the whole lot: what the person cited reaches the model with
+    /// its text, not as a path it may or may not open.
     #[test]
-    fn a_hit_resolves_against_the_folder_it_was_indexed_from() {
-        assert_eq!(
-            mention_absolute_path("/home/j/proyectos/blazer", "assets/logo.png"),
-            "/home/j/proyectos/blazer/assets/logo.png"
-        );
+    fn a_cited_file_leaves_a_marker_and_travels_with_its_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("informe.md"), "# Informe\n\nTodo bien.\n").expect("write");
+        let mut app = App::default();
+        let root = dir.path().display().to_string();
+        if let Some(s) = app.active_session_mut() {
+            s.session = Some(session_entry(&root));
+            s.input = "revisa @inf".to_string();
+            s.input_cursor = s.input.len();
+        }
+
+        app.open_mention_popup();
+        assert!(app.mention_popup_selected.is_some(), "the menu opened");
+        app.accept_mention();
+
+        let session = app.active_session().expect("a session");
+        assert_eq!(session.input, "revisa [File 1]", "{}", session.input);
+        assert_eq!(session.pending_citations.len(), 1);
+        assert!(session
+            .pending_citations[0]
+            .path
+            .ends_with("informe.md"));
+        let note = blazer_core::citations::citation_note(&session.pending_citations);
+        assert!(note.contains("# Informe"), "{note}");
+        assert!(note.contains("Todo bien."), "{note}");
     }
 
+    /// A picture is not a citation: it rides as an image of the turn, which is
+    /// the one thing a model can actually look at.
     #[test]
-    fn an_absolute_hit_is_left_alone() {
-        assert_eq!(
-            mention_absolute_path("/home/j/proyectos/blazer", "/tmp/shot.png"),
-            "/tmp/shot.png"
-        );
+    fn a_cited_picture_becomes_an_image_attachment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("foto.png"), b"png").expect("write");
+        let mut app = App::default();
+        let root = dir.path().display().to_string();
+        if let Some(s) = app.active_session_mut() {
+            s.session = Some(session_entry(&root));
+            s.input = "@foto".to_string();
+            s.input_cursor = s.input.len();
+        }
+
+        app.open_mention_popup();
+        app.accept_mention();
+
+        let session = app.active_session().expect("a session");
+        assert_eq!(session.pending_citations.len(), 0, "a picture is not text");
+        assert_eq!(session.pending_images.len(), 1);
+        assert!(session.input.contains("[Image 1]"), "{}", session.input);
+    }
+
+    /// The machine's own notes are offered next to the project's files, and say
+    /// where they come from.
+    #[test]
+    fn a_note_under_blazer_is_offered_and_labelled() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        if let Some(s) = App::default().active_session() {
+            let _ = s;
+        }
+        let mut app = App::default();
+        let root = dir.path().display().to_string();
+        if let Some(s) = app.active_session_mut() {
+            s.session = Some(session_entry(&root));
+            s.input = "@".to_string();
+            s.input_cursor = 1;
+        }
+        // A note in the global memory the agent reads.
+        let memory = blazer_core::blazer_dir().join("memory");
+        std::fs::create_dir_all(&memory).expect("memory dir");
+        std::fs::write(memory.join("gustos.md"), "café\n").expect("write");
+
+        app.open_mention_popup();
+        let labels: Vec<&str> = app.mention_hits.iter().map(|h| h.label.as_str()).collect();
+        let note = app
+            .mention_hits
+            .iter()
+            .find(|h| h.label == "gustos.md")
+            .unwrap_or_else(|| panic!("the note is offered: {labels:?}"));
+        assert_eq!(note.origin, mentions::MentionOrigin::Blazer);
+    }
+
+    /// `@` in the middle of an address is not a mention, so the menu stays shut
+    /// and the address stays as typed.
+    #[test]
+    fn an_at_inside_an_address_opens_nothing() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.input = "escribe a javi@correo.com".to_string();
+            s.input_cursor = s.input.len();
+        }
+        app.open_mention_popup();
+        assert_eq!(app.get_mention_filter(), "");
+        assert!(app.mention_popup_selected.is_none(), "the menu stays shut");
+        let session = app.active_session().expect("a session");
+        assert_eq!(session.input, "escribe a javi@correo.com", "as typed");
     }
 }

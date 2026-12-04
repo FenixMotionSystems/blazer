@@ -184,6 +184,18 @@ impl ImageAttachment {
     }
 }
 
+/// What the message text calls the `index`-th **cited document** of a turn
+/// (1-based): `[File 1]`.
+///
+/// Separate from [`attachment_marker`] because a citation is a different thing
+/// from a picture: its text already travels in the message (see
+/// `blazer_core::citations`), and the marker is the anchor a sentence points at.
+/// Two places have to agree on this string — the TUI, which writes it, and the
+/// note that reaches the model — so it lives here, beside the other one.
+pub fn file_marker(index: usize) -> String {
+    format!("[File {index}]")
+}
+
 /// What the message text calls the `index`-th attachment of a turn (1-based),
 /// named after what it is: `[Image 1]`, `[Audio 2]`, `[Video 3]`.
 ///

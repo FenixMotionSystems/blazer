@@ -132,7 +132,11 @@ impl App {
         retry_in: std::time::Duration,
     ) {
         self.command_queue().push(
-            QueuedCommand::UserTurn { text, images },
+            QueuedCommand::UserTurn {
+                text,
+                images,
+                citations: Vec::new(),
+            },
             CommandPriority::Normal,
         );
         if self.server_hold_announced {

@@ -70,7 +70,7 @@ impl App {
         let mut recovered = 0;
         for command in self.command_queue().take_user_messages() {
             match command {
-                QueuedCommand::UserTurn { text, images: pasted } => {
+                QueuedCommand::UserTurn { text, images: pasted, .. } => {
                     texts.push(text);
                     images.extend(pasted);
                     recovered += 1;
@@ -584,12 +584,14 @@ mod reminder_dispatch_tests {
             QueuedCommand::UserTurn {
                 text: "A".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );
         app.command_queue().push(
             QueuedCommand::UserTurn {
                 text: "B".into(),
+                citations: Vec::new(),
                 images: vec![ImageAttachment {
                     path: "/tmp/queued-b.png".into(),
                     mime_type: "image/png".into(),
@@ -675,6 +677,7 @@ mod reminder_dispatch_tests {
             QueuedCommand::UserTurn {
                 text: "mío".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );

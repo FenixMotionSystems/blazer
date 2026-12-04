@@ -638,20 +638,22 @@ impl App {
         // losing the draft. Images travel with their text, and a chip becomes
         // the paste it stands for: the queue is text for the model.
         self.expand_collapsed_pastes();
-        let (draft_text, draft_images) = match self.active_session_mut() {
+        let (draft_text, draft_images, draft_citations) = match self.active_session_mut() {
             Some(session) => (
                 std::mem::take(&mut session.input),
                 std::mem::take(&mut session.pending_images),
+                std::mem::take(&mut session.pending_citations),
             ),
-            None => (String::new(), Vec::new()),
+            None => (String::new(), Vec::new(), Vec::new()),
         };
-        if !draft_text.is_empty() || !draft_images.is_empty() {
+        if !draft_text.is_empty() || !draft_images.is_empty() || !draft_citations.is_empty() {
             // The draft was being written in this panel, so it belongs to it —
             // and the queue being rotated is this panel's own.
             self.command_queue().push(
                 QueuedCommand::UserTurn {
                     text: draft_text,
                     images: draft_images,
+                    citations: draft_citations,
                 },
                 CommandPriority::Normal,
             );
@@ -661,10 +663,15 @@ impl App {
             QueuedCommand::SlashCommand(cmd) | QueuedCommand::UserMessage(cmd) => {
                 self.prefill_input(cmd);
             }
-            QueuedCommand::UserTurn { text, images } => {
+            QueuedCommand::UserTurn {
+                text,
+                images,
+                citations,
+            } => {
                 self.prefill_input(text);
                 if let Some(s) = self.active_session_mut() {
                     s.pending_images.extend(images);
+                    s.pending_citations.extend(citations);
                 }
             }
             QueuedCommand::Reminder { id, text, images } => {
@@ -686,7 +693,7 @@ fn queued_command_summary(queued: &QueuedCommand) -> String {
     let summary = match queued {
         QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
         QueuedCommand::UserMessage(message) => message.clone(),
-        QueuedCommand::UserTurn { text, images }
+        QueuedCommand::UserTurn { text, images, .. }
         | QueuedCommand::Reminder { text, images, .. } => {
             if images.is_empty() {
                 text.clone()

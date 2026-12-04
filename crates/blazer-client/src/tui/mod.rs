@@ -25,6 +25,7 @@ mod app_chatgpt_modal;
 mod app_click;
 mod app_client_config;
 mod app_command_menu;
+mod mentions;
 mod commands;
 pub(crate) mod rehome;
 pub(crate) mod desktop_notice;
@@ -344,6 +345,9 @@ struct PendingTurn {
     kind: SubmitKind,
     user_input: String,
     pending_images: Vec<ImageAttachment>,
+    /// Documents attached with `@`, carried to the build so the model's copy of
+    /// the message can hold their text.
+    pending_citations: Vec<blazer_core::citations::Citation>,
     connection_mode: String,
     session_id: String,
 }
@@ -359,6 +363,8 @@ struct PendingBuild {
     kind: SubmitKind,
     user_input: String,
     pending_images: Vec<ImageAttachment>,
+    /// The documents cited with `@` in this turn.
+    pending_citations: Vec<blazer_core::citations::Citation>,
     host_tx: tokio::sync::mpsc::UnboundedSender<HostMessage>,
     peer_session_id: String,
     /// The agent's own event stream, read by the forwarder once it runs.
@@ -656,10 +662,16 @@ pub struct App {
 
     // @ mentions popup
     mention_popup_selected: Option<usize>,
-    file_index: Vec<String>,
-    /// The folder `file_index` was walked from. Its paths are relative to this,
-    /// and it is what tells a cached index apart from a stale one.
-    file_index_root: Option<String>,
+    /// Everything `@` can cite: the project's files and this machine's
+    /// documents under `~/.blazer`. One list because it is one gesture; each
+    /// row says where it comes from (`mentions.rs`).
+    mention_hits: Vec<mentions::MentionHit>,
+    /// The project folder `mention_hits` was walked from, so a cached index is
+    /// told apart from a stale one.
+    mention_root: Option<String>,
+    /// When that walk happened: a file created since is worth seeing without
+    /// restarting, so the index is rebuilt when it is old.
+    mention_indexed_at: Option<std::time::Instant>,
 
     // WebSocket command sender for server mode (used to forward approvals/rejections)
     server_ws_tx: Option<tokio::sync::mpsc::UnboundedSender<WsMessage>>,
@@ -1063,8 +1075,9 @@ impl Default for App {
             command_menu_selected: None,
             command_menu_dismissed: None,
             mention_popup_selected: None,
-            file_index: vec![],
-            file_index_root: None,
+            mention_hits: Vec::new(),
+            mention_root: None,
+            mention_indexed_at: None,
             server_ws_tx: None,
             exit_prompt_until: None,
             esc_clear_armed_until: None,
@@ -1740,6 +1753,7 @@ impl App {
             QueuedCommand::UserTurn {
                 text: steer_msg,
                 images,
+                citations: Vec::new(),
             },
             CommandPriority::Interrupt,
         );
@@ -1977,14 +1991,17 @@ impl App {
         }
 
         // Stage 1: extract input data from session
-        let (user_input, pending_images) = if internal_mailbox_turn {
-            (String::new(), Vec::new())
+        let (user_input, pending_images, pending_citations) = if internal_mailbox_turn {
+            (String::new(), Vec::new(), Vec::new())
         } else {
             let s = match self.active_session_mut() {
                 Some(s) => s,
                 None => return,
             };
-            if s.input.trim().is_empty() && s.pending_images.is_empty() {
+            if s.input.trim().is_empty()
+                && s.pending_images.is_empty()
+                && s.pending_citations.is_empty()
+            {
                 return;
             }
             let user_input = s.input.trim().to_string();
@@ -1993,8 +2010,10 @@ impl App {
             s.input.clear();
             s.input_cursor = 0;
             let pending_images = std::mem::take(&mut s.pending_images);
-            (user_input, pending_images)
+            let pending_citations = std::mem::take(&mut s.pending_citations);
+            (user_input, pending_images, pending_citations)
         };
+
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();
         // A near-miss of a real command is answered here, without a model
@@ -2025,6 +2044,7 @@ impl App {
                 QueuedCommand::UserTurn {
                     text: user_input,
                     images: pending_images,
+                    citations: pending_citations,
                 },
                 CommandPriority::Normal,
             );
@@ -2124,6 +2144,7 @@ impl App {
             kind,
             user_input,
             pending_images,
+            pending_citations,
             connection_mode,
             session_id,
         });
@@ -2148,6 +2169,7 @@ impl App {
             kind,
             user_input,
             pending_images,
+            pending_citations,
             connection_mode,
             session_id,
         } = self.pending_turns.remove(0);
@@ -2592,6 +2614,7 @@ impl App {
             kind,
             user_input,
             pending_images,
+            pending_citations,
             host_tx,
             peer_session_id,
             rx,
@@ -2624,6 +2647,7 @@ impl App {
             kind,
             user_input,
             pending_images,
+            pending_citations,
             host_tx,
             peer_session_id,
             mut rx,
@@ -2675,7 +2699,20 @@ impl App {
                 for note in runtime_notes {
                     let _ = agent.runtime_injection_sender().send(note);
                 }
-                let input = user_input.clone();
+                // What the model reads: the person's words, plus the text of
+                // everything they cited with `@`. The transcript keeps their
+                // words alone — the `[File N]` markers are already in it, and
+                // the note is the model's.
+                let input = if pending_citations.is_empty() {
+                    user_input.clone()
+                } else {
+                    format!(
+                        "{}{}",
+                        user_input,
+                        blazer_core::citations::citation_note(&pending_citations)
+                    )
+                };
+                let display = user_input.clone();
                 let images = pending_images.clone();
                 let peers_for_end = self.session_peers.clone();
                 let peer_session_for_end = peer_session_id.clone();
@@ -2688,7 +2725,14 @@ impl App {
                             let _ = agent.run_manual_compaction().await;
                         }
                         SubmitKind::Typed => {
-                            let _ = agent.run_with_images(input, images).await;
+                            let _ = agent
+                                .run_with_images_with_display(
+                                    input,
+                                    display,
+                                    images,
+                                    blazer_core::agent::AttachmentRecord::WriteHere,
+                                )
+                                .await;
                         }
                     }
                     // The turn is over: what arrives now waits in the queue
@@ -3317,6 +3361,7 @@ mod pending_build_tests {
             kind: SubmitKind::Typed,
             user_input: "hola".into(),
             pending_images: Vec::new(),
+            pending_citations: Vec::new(),
             host_tx,
             peer_session_id: String::new(),
             rx: tokio::sync::mpsc::channel::<blazer_core::AgentMessage>(8).1,
@@ -3516,6 +3561,7 @@ mod is_agent_busy_tests {
             Some(QueuedCommand::UserTurn {
                 text: "STEERED".into(),
                 images: vec![],
+                citations: vec![],
             }),
             "steer must preempt the queue (Interrupt priority), not wait behind it"
         );
@@ -3534,6 +3580,7 @@ mod is_agent_busy_tests {
             Some(QueuedCommand::UserTurn {
                 text: "mira esto [Image 1]".into(),
                 images: vec![image],
+                citations: vec![],
             }),
         );
     }
