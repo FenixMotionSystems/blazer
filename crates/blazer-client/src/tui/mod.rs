@@ -2431,6 +2431,10 @@ impl App {
             } else {
                 self.direct_provider_catalog_snapshot()
             })
+            // Lote 75 — the models a worker may be named on, each with where it
+            // comes from: `list_models` answers from this, and a spawn is
+            // checked against it instead of against the active model.
+            .model_choices(self.spawn_model_choices())
             // In server mode the call goes through the relay, and the relay is
             // what books it. This process writing its own line for the same
             // call is precisely the double count to avoid.

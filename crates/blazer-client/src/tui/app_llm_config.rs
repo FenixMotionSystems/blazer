@@ -858,6 +858,64 @@ impl App {
         Self::direct_provider_catalog_for_namespace(&namespace)
     }
 
+    /// Lote 75, tarea 2 — the models a worker may be named on, as `list_models`
+    /// answer them, in direct mode: every model the configured providers declare
+    /// (`providers.json` + the catalogue's names, contexts and plans), plus the
+    /// conversation's own pair even when no entry carries it.
+    ///
+    /// Server mode adds the server's side to this list (tarea 3): only the
+    /// surface sees both catalogues at once, which is why the list is built
+    /// here and not in the core.
+    pub(super) fn direct_spawn_model_choices(
+        &self,
+        origin: blazer_common::model_search::ModelOrigin,
+    ) -> Vec<blazer_common::model_search::ModelChoice> {
+        use blazer_common::model_search::{choices_from_entries, ModelChoice};
+
+        let mut choices = blazer_common::llm::writable_providers_path()
+            .map(|path| {
+                let entries = blazer_common::providers_store::load_at(&path);
+                choices_from_entries(&entries, origin)
+            })
+            .unwrap_or_default();
+        // The conversation's own model: a `[connection]` in client.toml names a
+        // provider that providers.json may not carry, and a worker on it is
+        // still worth naming.
+        let (model, provider) = self.session_model_pair();
+        if let (Some(provider), Some(model)) = (provider, model) {
+            if !choices
+                .iter()
+                .any(|choice| choice.provider == provider && choice.model == model)
+            {
+                choices.push(ModelChoice::new(provider, model, origin));
+            }
+        }
+        choices
+    }
+
+    /// Lote 75 — the whole list a worker may be named on: this machine's
+    /// models, and in server mode the server's too, each with its origin.
+    ///
+    /// `server` mode means the person is connected to a Blazer server but the
+    /// keys in `providers.json` are still theirs, so those models are `Tui`:
+    /// a worker on one runs here, with these keys, not through the relay.
+    /// Direct mode has no server, so everything is `Local`.
+    pub(super) fn spawn_model_choices(&self) -> Vec<blazer_common::model_search::ModelChoice> {
+        use blazer_common::model_search::ModelOrigin;
+
+        let server_mode = self.resolved_connection_mode_snapshot() == "server";
+        let origin = if server_mode {
+            ModelOrigin::Tui
+        } else {
+            ModelOrigin::Local
+        };
+        let mut choices = self.direct_spawn_model_choices(origin);
+        if server_mode {
+            choices.extend(self.server_spawn_model_choices());
+        }
+        choices
+    }
+
     pub(super) fn direct_provider_catalog_for_namespace(
         namespace: &str,
     ) -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {

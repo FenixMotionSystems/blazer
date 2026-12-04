@@ -409,6 +409,12 @@ pub struct Agent {
     // Provider configs keyed by provider ID for profile-based routing.
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
 
+    /// Lote 75 — the models a worker may be named on, with their origin. Built
+    /// by the surface (only it knows the server's catalogue and this machine's
+    /// at once); `list_models` answers from it and `served_models` checks a
+    /// named pair against it.
+    model_choices: Vec<blazer_common::model_search::ModelChoice>,
+
     // Cached token estimate (avoids O(N) disk read per turn)
     cached_context_token_estimate: usize,
 
@@ -5489,6 +5495,15 @@ impl Agent {
     /// lists. Sorted and de-duplicated, so one refusal reads like the next.
     fn served_models(&self, provider_id: &str) -> Vec<String> {
         let mut models: Vec<String> = Vec::new();
+        // Lote 75 — what the host's own list says this provider serves. It is
+        // the only source that knows a provider serving models the configured
+        // one is not (a server's catalogue, a subscription's full list), and the
+        // one that tells `tui:mistral` apart from `mistral`.
+        for choice in &self.model_choices {
+            if choice.provider == provider_id {
+                models.push(choice.model.clone());
+            }
+        }
         if let Some(model) = self
             .provider_catalog
             .get(provider_id)
@@ -5784,6 +5799,10 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            // Lote 75 — the child reads the same list: it cannot spawn (the
+            // policy refuses it) but `list_models` must not lie inside a child
+            // either.
+            .model_choices(self.model_choices.clone())
             .tool_mode(runtime.tool_mode)
             .context_window_tokens(runtime.context_window_tokens)
             .output_reserve_tokens(runtime.output_reserve_tokens);
@@ -6379,6 +6398,10 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            // Lote 75 — the child reads the same list: it cannot spawn (the
+            // policy refuses it) but `list_models` must not lie inside a child
+            // either.
+            .model_choices(self.model_choices.clone())
             .tool_mode(runtime.tool_mode)
             .context_window_tokens(runtime.context_window_tokens)
             .output_reserve_tokens(runtime.output_reserve_tokens);
@@ -7507,6 +7530,10 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            // Lote 75 — the child reads the same list: it cannot spawn (the
+            // policy refuses it) but `list_models` must not lie inside a child
+            // either.
+            .model_choices(self.model_choices.clone())
             .tool_mode(runtime.tool_mode)
             .context_window_tokens(runtime.context_window_tokens)
             .output_reserve_tokens(runtime.output_reserve_tokens);

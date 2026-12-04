@@ -694,6 +694,35 @@ pub enum ToolMode {
 }
 
 /// All fields needed to instantiate any provider.
+/// Lote 75 — the prefix a provider id carries when it has to say whose keys it
+/// uses.
+///
+/// In server mode the same provider id can exist on both sides: `mistral` on
+/// the server (its keys, its relay) and `mistral` configured in the TUI (this
+/// machine's keys, a direct call). The agent names the second one `tui:mistral`
+/// and the first one `mistral`. Everything that asks a provider about itself —
+/// its effort ladder, its price, its catalogue entry — strips the prefix: the
+/// provider's own id is `mistral` either way.
+pub const TUI_PROVIDER_PREFIX: &str = "tui:";
+
+/// The provider's own id, with the origin prefix stripped: `tui:mistral` →
+/// `mistral`.
+pub fn physical_provider_id(provider_id: &str) -> &str {
+    provider_id
+        .strip_prefix(TUI_PROVIDER_PREFIX)
+        .unwrap_or(provider_id)
+}
+
+/// The catalogue key for one side of a clash: this machine's provider is
+/// prefixed when the server carries a provider with the same id.
+pub fn provider_key_for_origin(provider_id: &str, this_machine: bool, clashes: bool) -> String {
+    if this_machine && clashes {
+        format!("{TUI_PROVIDER_PREFIX}{provider_id}")
+    } else {
+        provider_id.to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderConfig {
     pub provider: ProviderKind,

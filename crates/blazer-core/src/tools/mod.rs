@@ -360,6 +360,10 @@ pub struct ToolExecutor {
     /// that owns it. `None` in the TUI and in tests: those have no project,
     /// no catalogue of tools and no models to check a name against.
     designer_desk: std::sync::Mutex<Option<Arc<dyn DesignerDesk>>>,
+    /// Lote 75 — the models a worker may be named on, each with its origin.
+    /// The surface fills it (it is the only one that knows the server's
+    /// catalogue and this machine's at once); `list_models` answers from it.
+    model_choices: std::sync::Mutex<Vec<blazer_common::model_search::ModelChoice>>,
     /// The configuration designer's workbench: the two files it may propose a
     /// change to, and the secret the person typed in the panel. `None` outside
     /// a `config_designer` turn in the server.
@@ -1209,6 +1213,7 @@ impl ToolExecutor {
             web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
             designer_desk: std::sync::Mutex::new(None),
+            model_choices: std::sync::Mutex::new(Vec::new()),
             config_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
@@ -1245,6 +1250,7 @@ impl ToolExecutor {
             web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
             designer_desk: std::sync::Mutex::new(None),
+            model_choices: std::sync::Mutex::new(Vec::new()),
             config_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
@@ -1364,6 +1370,18 @@ impl ToolExecutor {
         *self.designer_desk.lock().unwrap() = desk;
     }
 
+    /// Lote 75 — hand `list_models` the models this host can put a worker on.
+    pub fn set_model_choices(
+        &self,
+        choices: Vec<blazer_common::model_search::ModelChoice>,
+    ) {
+        *self.model_choices.lock().unwrap() = choices;
+    }
+
+    fn model_choices(&self) -> Vec<blazer_common::model_search::ModelChoice> {
+        self.model_choices.lock().unwrap().clone()
+    }
+
     /// The configuration designer's workbench for this turn: the two files, the
     /// session's draft folder and the key from the panel's secret field.
     pub fn set_config_desk(
@@ -1379,6 +1397,25 @@ impl ToolExecutor {
 
     fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
         self.designer_desk.lock().unwrap().clone()
+    }
+
+    /// Lote 75 — `list_models` outside the agent designer: the few best models
+    /// for what a person said (`query`), one line each, never the catalogue.
+    fn list_models_answer(&self, args: &serde_json::Value) -> String {
+        let query = args
+            .get("query")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let limit = args
+            .get("limit")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+            .unwrap_or(blazer_common::model_search::SEARCH_LIMIT);
+        let choices = self.model_choices();
+        let hits = blazer_common::model_search::find_models(&choices, &query, limit);
+        blazer_common::model_search::render_models(&query, &hits, choices.len())
     }
 
     /// Mark this runtime as a trial run of a draft agent. Everything that only
@@ -2760,8 +2797,12 @@ impl ToolExecutor {
                 None => Ok(NOT_A_DESIGNER.to_string()),
             },
             ToolType::ListModels => match self.designer_desk() {
+                // The agent designer reads its own project's catalogue, which is
+                // the one it is building against.
                 Some(desk) => desk.models().await,
-                None => Ok(NOT_A_DESIGNER.to_string()),
+                // Everywhere else: the models this host can put a worker on,
+                // found from what the person said (lote 75).
+                None => Ok(self.list_models_answer(&args)),
             },
             ToolType::ListProjectKnowledge => match self.designer_desk() {
                 Some(desk) => desk.knowledge().await,
@@ -3025,6 +3066,56 @@ mod browser_dispatch_tests {
                 r.output
             }
         }
+    }
+
+    /// Lote 75, tarea 2 — `list_models` is what a coordinator uses to find the
+    /// model a person named. Before this it answered "not a designer" in every
+    /// surface but the agent designer, so the only way to name a model was to
+    /// guess an id.
+    #[tokio::test]
+    async fn list_models_finds_a_model_from_what_a_person_said() {
+        use blazer_common::model_search::{ModelChoice, ModelOrigin};
+
+        let exec = ToolExecutor::new();
+        exec.set_model_choices(vec![
+            ModelChoice::new("opencode-go", "deepseek-v4.1-flash", ModelOrigin::Server)
+                .with_label(Some("DeepSeek V4.1 Flash".into()))
+                .with_context(Some(1_000_000)),
+            ModelChoice::new("mistral", "mistral-large", ModelOrigin::Server)
+                .with_label(Some("Mistral Large".into()))
+                .with_context(Some(128_000)),
+        ]);
+        let result = exec
+            .execute(
+                ToolType::ListModels,
+                serde_json::json!({"query": "deepseek v4.1 flash opencode go"}),
+            )
+            .await
+            .expect("list_models answers");
+        assert!(result.success, "{}", result.output);
+        assert!(result.output.contains("deepseek-v4.1-flash"), "{}", result.output);
+        assert!(result.output.contains("provider=opencode-go"), "{}", result.output);
+        assert!(result.output.contains("origin=server"), "{}", result.output);
+        assert!(result.output.contains("ctx=1000000"), "{}", result.output);
+        assert!(
+            !result.output.contains("mistral-large"),
+            "the rest of the catalogue stays out: {}",
+            result.output
+        );
+    }
+
+    /// Lote 75, tarea 2 — with nothing to offer, it says so. Inventing a model
+    /// (or quietly naming the active one) is the failure this answer exists to
+    /// prevent.
+    #[tokio::test]
+    async fn list_models_says_plainly_that_it_has_nothing() {
+        let exec = ToolExecutor::new();
+        let result = exec
+            .execute(ToolType::ListModels, serde_json::json!({"query": "deepseek"}))
+            .await
+            .expect("list_models answers");
+        assert!(result.success, "{}", result.output);
+        assert!(result.output.contains("no models"), "{}", result.output);
     }
 
     // 2026-11-02: one way to make a canvas, the content in the call. An empty

@@ -584,6 +584,47 @@ impl App {
         catalog
     }
 
+    /// Lote 75 — the server's own providers and their models, as the agent's
+    /// list: what a worker can be put on when the keys are the server's.
+    ///
+    /// From the state already in hand (the provider picker fetched it), so this
+    /// costs no round trip per turn. The label a person would recognise is not
+    /// here — the server's view carries ids, and the models.dev names live in
+    /// the 5 MB catalogue this must not load per turn — so a search finds them
+    /// by provider and id, which is what the coordinator is asked to say.
+    pub(super) fn server_spawn_model_choices(
+        &self,
+    ) -> Vec<blazer_common::model_search::ModelChoice> {
+        use blazer_common::model_search::{ModelChoice, ModelOrigin};
+
+        let Some(state) = self.server_backend_state.clone() else {
+            return Vec::new();
+        };
+        let mut choices = Vec::new();
+        for provider in &state.providers {
+            for model in &provider.models {
+                choices.push(
+                    ModelChoice::new(
+                        provider.id.clone(),
+                        model.clone(),
+                        ModelOrigin::Server,
+                    )
+                    .with_context(
+                        provider
+                            .model_context_sizes
+                            .get(model)
+                            .copied()
+                            .or(provider.context_size),
+                    )
+                    .with_subscription(blazer_common::usage::is_subscription_provider(
+                        &provider.id,
+                    )),
+                );
+            }
+        }
+        choices
+    }
+
     /// Ask for the tool modes a turn could not resolve from the cache, once,
     /// on the runtime. One task for all of them, and nothing about the answer
     /// touches the screen until `poll_server_tool_modes` drains it.
