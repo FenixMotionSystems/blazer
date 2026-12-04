@@ -29,6 +29,27 @@ pub enum StoredCredential {
         /// before this existed, and on providers that need no such thing.
         #[serde(default)]
         account_id: Option<String>,
+        /// Which sign-in path issued this token. `"codex"` for the path
+        /// Blazer has used until now (and for every credential written before
+        /// this field existed, which is why absent reads as `codex`); the
+        /// ChatGPT plan's own path stores `"official"`.
+        ///
+        /// Kept as a string here on purpose: the credential store is shared by
+        /// every provider and must not grow a dependency on one of them.
+        /// `chatgpt_oauth::SignInMethod` is what interprets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signin: Option<String>,
+        /// The client id the issuer handed out during dynamic registration
+        /// (the official path). `None` for an API key and for the Codex path,
+        /// whose client id is a constant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        /// The machine this credential belongs to, as the issuer knows it
+        /// (`ext_agent_host_id`). Rotating it means the account sees a new
+        /// machine, so it is written once and copied with the credential when a
+        /// server imports a login.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
     },
 }
 
@@ -39,6 +60,42 @@ impl StoredCredential {
             StoredCredential::OAuthToken { access, .. } => Some(access.trim().to_string()),
         }
         .filter(|value| !value.is_empty())
+    }
+
+    /// The sign-in path named on an OAuth credential, if it names one.
+    ///
+    /// `None` covers both an API key and any credential written before the
+    /// field existed; callers treat those as the path they were already using.
+    pub fn signin(&self) -> Option<&str> {
+        match self {
+            StoredCredential::OAuthToken { signin, .. } => signin.as_deref(),
+            StoredCredential::ApiKey { .. } => None,
+        }
+    }
+
+    /// The client id the issuer issued for this credential. Only the ChatGPT
+    /// plan's path has one.
+    pub fn client_id(&self) -> Option<&str> {
+        match self {
+            StoredCredential::OAuthToken { client_id, .. } => client_id.as_deref(),
+            StoredCredential::ApiKey { .. } => None,
+        }
+    }
+
+    /// The machine this credential speaks for.
+    pub fn host_id(&self) -> Option<&str> {
+        match self {
+            StoredCredential::OAuthToken { host_id, .. } => host_id.as_deref(),
+            StoredCredential::ApiKey { .. } => None,
+        }
+    }
+
+    /// Overwrite the machine id, leaving every other field alone. Used by the
+    /// server when it imports a login: the tokens travel, the machine does not.
+    pub fn set_host_id(&mut self, host: &str) {
+        if let StoredCredential::OAuthToken { host_id, .. } = self {
+            *host_id = Some(host.trim().to_string()).filter(|value| !value.is_empty());
+        }
     }
 }
 
@@ -420,6 +477,9 @@ mod oauth_store_tests {
                 refresh: Some("rt-server".into()),
                 expires: Some(1_000),
                 account_id: None,
+                signin: None,
+                client_id: None,
+                host_id: None,
             },
         );
         assert!(store.get_oauth_token("server", "chatgpt").is_some());
@@ -441,6 +501,9 @@ mod oauth_store_tests {
                 refresh: Some("rt".into()),
                 expires: Some(4_242),
                 account_id: None,
+                signin: None,
+                client_id: None,
+                host_id: None,
             },
         );
         match store.get_oauth_token("tui", "chatgpt") {
@@ -484,6 +547,9 @@ mod oauth_store_tests {
                 refresh: None,
                 expires: None,
                 account_id: None,
+                signin: None,
+                client_id: None,
+                host_id: None,
             },
         );
         assert_eq!(

@@ -84,6 +84,9 @@ pub fn store_mcp_token(token: &McpToken) -> anyhow::Result<()> {
             refresh: token.refresh_token.clone(),
             expires: token.expires_at,
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         },
     );
     store.save()?;
