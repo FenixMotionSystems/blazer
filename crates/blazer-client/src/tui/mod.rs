@@ -377,7 +377,6 @@ struct PendingBuild {
     http_clients_before: usize,
 }
 
-/// Application state
 /// What Alt+↑ did to the queue, so the key and the person are told the same
 /// thing (design of 2026-12-03, B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +391,7 @@ pub(crate) enum QueuedKindFlip {
     NobodyListening,
 }
 
+/// Application state
 /// What started an agent run from the TUI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmitKind {
