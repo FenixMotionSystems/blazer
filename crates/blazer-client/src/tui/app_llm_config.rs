@@ -893,27 +893,60 @@ impl App {
         choices
     }
 
-    /// Lote 75 — the whole list a worker may be named on: this machine's
-    /// models, and in server mode the server's too, each with its origin.
+    /// Lote 75 — the whole list a worker may be named on: the server's models
+    /// and this machine's, each with its origin.
     ///
     /// `server` mode means the person is connected to a Blazer server but the
     /// keys in `providers.json` are still theirs, so those models are `Tui`:
     /// a worker on one runs here, with these keys, not through the relay.
     /// Direct mode has no server, so everything is `Local`.
+    ///
+    /// A provider id that exists on both sides is disambiguated the only way it
+    /// can be: this machine's carries the `tui:` prefix and the server's keeps
+    /// the bare id. The keys `build_agent` registers in the provider catalogue
+    /// follow the same rule (`provider_catalog_for_turn`), or a spawn on
+    /// `tui:mistral` would name something no client was built for.
     pub(super) fn spawn_model_choices(&self) -> Vec<blazer_common::model_search::ModelChoice> {
         use blazer_common::model_search::ModelOrigin;
 
-        let server_mode = self.resolved_connection_mode_snapshot() == "server";
-        let origin = if server_mode {
-            ModelOrigin::Tui
-        } else {
-            ModelOrigin::Local
-        };
-        let mut choices = self.direct_spawn_model_choices(origin);
-        if server_mode {
-            choices.extend(self.server_spawn_model_choices());
+        if self.resolved_connection_mode_snapshot() != "server" {
+            return self.direct_spawn_model_choices(ModelOrigin::Local);
         }
+        let server = self.server_spawn_model_choices();
+        let server_ids: std::collections::BTreeSet<String> =
+            server.iter().map(|choice| choice.provider.clone()).collect();
+        let mut choices = self.direct_spawn_model_choices(ModelOrigin::Tui);
+        for choice in &mut choices {
+            choice.provider = blazer_common::llm::provider_key_for_origin(
+                &choice.provider,
+                true,
+                server_ids.contains(&choice.provider),
+            );
+        }
+        choices.extend(server);
         choices
+    }
+
+    /// Lote 75 — the provider catalogue one turn gets, keyed exactly like the
+    /// list above: the server's relay clients, plus this machine's own
+    /// providers (`tui:`-prefixed when an id clashes), so a worker named on a
+    /// `tui:` provider is built here, with these keys.
+    pub(super) fn provider_catalog_for_turn(
+        &mut self,
+        connection_mode: &str,
+    ) -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {
+        if connection_mode != "server" {
+            return self.direct_provider_catalog_snapshot();
+        }
+        let mut catalog = self.server_provider_catalog_snapshot();
+        let this_machine = self.direct_provider_catalog_snapshot();
+        for (id, config) in this_machine {
+            let key = blazer_common::llm::provider_key_for_origin(&id, true, catalog.contains_key(&id));
+            // The server's side wins a clash: its relay client is what a bare
+            // id means, and this machine's copy is reachable as `tui:<id>`.
+            catalog.entry(key).or_insert(config);
+        }
+        catalog
     }
 
     pub(super) fn direct_provider_catalog_for_namespace(
