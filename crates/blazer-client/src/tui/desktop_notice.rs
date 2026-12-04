@@ -154,8 +154,27 @@ pub(crate) fn system_notifier() -> Box<dyn DesktopNotifier> {
     Box::new(SilentNotifier)
 }
 
-/// `BLAZER_NOTIFY=off` (or `0`, `no`, `false`) turns notices off.
+/// Whether notices may be shown at all: the one switch, read by every surface
+/// that can put one on the desktop (04-12).
+///
+/// Two doors, either one closes it: `BLAZER_NOTIFY=off` for one run, and
+/// `[notify] desktop = false` in the config this client reads for good. It used
+/// to be that the variable silenced everything and the file silenced only the
+/// agents a host ran, so a person who turned them off in the config kept
+/// getting the TUI's.
 pub(crate) fn enabled() -> bool {
+    enabled_at(super::config_paths::find_client_config_path().as_deref())
+}
+
+/// The same switch against one explicit config file: the TUI asks about the one
+/// its own cwd finds, a host about the one that governs the agent's workspace,
+/// and a test about the file it just wrote.
+pub(crate) fn enabled_at(config_path: Option<&std::path::Path>) -> bool {
+    env_allows() && config_allows(config_path)
+}
+
+/// `BLAZER_NOTIFY=off` (or `0`, `no`, `false`) turns notices off.
+fn env_allows() -> bool {
     !matches!(
         std::env::var("BLAZER_NOTIFY")
             .unwrap_or_default()
@@ -164,6 +183,17 @@ pub(crate) fn enabled() -> bool {
             .as_str(),
         "off" | "0" | "no" | "false"
     )
+}
+
+/// `[notify] desktop` from that file. Absent, unreadable or unparseable means
+/// on: a preference file that cannot be read must not take the notices away.
+fn config_allows(config_path: Option<&std::path::Path>) -> bool {
+    config_path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| toml::from_str::<super::models::BlazerClientToml>(&text).ok())
+        .and_then(|config| config.notify)
+        .and_then(|notify| notify.desktop)
+        .unwrap_or(true)
 }
 
 /// The first line of `text`, short enough for a notice.
@@ -869,6 +899,30 @@ mod tests {
             NoticeKind::Permission {
                 tool_name: "bash".into()
             }
+        );
+    }
+
+    /// One switch for every surface (04-12): `[notify] desktop = false` in the
+    /// config this client reads and `BLAZER_NOTIFY=off`. The TUI used to read
+    /// only the variable, so the file that silences a host agent left the TUI
+    /// ringing the desktop anyway.
+    ///
+    /// The path is the thread-local test override, not the real lookup: the
+    /// person's own config must never decide whether this passes.
+    #[test]
+    fn the_client_config_switch_silences_the_tui_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
+        let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
+
+        let (mut app, sid) = unfocused_app();
+        permission_request(&mut app, &sid);
+
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "the switch has to be obeyed: {:?}",
+            app.pending_desktop_notices
         );
     }
 

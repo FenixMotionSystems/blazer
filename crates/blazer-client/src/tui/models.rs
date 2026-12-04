@@ -124,6 +124,25 @@ pub struct BlazerClientToml {
     /// setting would drop it on the floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_limits: Option<BTreeMap<String, usize>>,
+    /// `[notify]` — whether Blazer may put notices on the person's desktop.
+    /// Carried here because the writer re-serialises the whole file: a table
+    /// no reader of this struct uses would be deleted by the first setting
+    /// anybody saved (04-12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<BlazerClientTomlNotify>,
+}
+
+/// `[notify]` — the one switch that silences the desktop notices.
+///
+/// It governs every surface that can show one (04-12): the TUI, the agents a
+/// host runs without a screen, and the MCP server. `BLAZER_NOTIFY=off` in the
+/// environment turns the same off without a file, for one run.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlNotify {
+    /// `desktop = false` turns them off. Absent means on: failing to read a
+    /// preference file must not silence the person's notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<bool>,
 }
 
 /// `[deck]` — whether this TUI offers its sessions to the agent host, where
@@ -805,6 +824,28 @@ pub enum ClickAction {
 
 #[cfg(test)]
 mod tests {
+    /// `save_client_toml` re-serialises the whole config, so a table the TUI
+    /// does not use still has to be carried by [`super::BlazerClientToml`] or
+    /// writing any setting drops it from the person's file. `[notify] desktop`
+    /// is one of those: it is the answer to «may Blazer put notices on my
+    /// desktop?», and the TUI used to erase it (04-12).
+    #[test]
+    fn a_setting_the_tui_does_not_use_survives_a_save() {
+        let parsed: super::BlazerClientToml =
+            toml::from_str("[connection]\nmode = \"direct\"\n\n[notify]\ndesktop = false\n").unwrap();
+        let written = toml::to_string_pretty(&parsed).unwrap();
+        assert!(written.contains("[notify]"), "{written}");
+        assert!(written.contains("desktop = false"), "{written}");
+
+        // And the switch comes back as the `false` it was, not as "unset".
+        let again: super::BlazerClientToml = toml::from_str(&written).unwrap();
+        assert_eq!(
+            again.notify.and_then(|table| table.desktop),
+            Some(false),
+            "{written}"
+        );
+    }
+
     // In server mode the TUI asked its own copy of models.dev which rungs a
     // model takes. A model only the server has is not in that copy, so `/effort`
     // and the profile form fell back to the generic levels. `/api/backend` now

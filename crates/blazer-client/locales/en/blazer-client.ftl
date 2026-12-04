@@ -41,6 +41,9 @@ status-row-provider = Provider
 status-row-mode = Mode
 status-row-ws-chat = WS chat
 status-row-config = Config
+status-row-notices = Notices
+status-notices-on = on · [notify] desktop = false turns them off
+status-notices-off = off in [notify] desktop
 status-row-folder = Folder
 status-row-session = Session
 status-row-context = Context

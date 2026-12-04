@@ -937,20 +937,11 @@ struct ClientToml {
     connection: Option<ConnectionToml>,
     /// Only the one switch: the rest of `[ui]` is the TUI's business.
     ui: Option<UiToml>,
-    /// `[notify] desktop = false` turns the agent-stop notices off.
-    notify: Option<NotifyToml>,
     /// `[agent_limits] local = 1, mistral = 2`: how many agents of one
     /// provider may run at once. Absent means what the environment says, and
     /// with neither, no ceiling.
     #[serde(default)]
     agent_limits: Option<BTreeMap<String, usize>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct NotifyToml {
-    /// Whether a stop that waits for a person may reach the desktop. Absent
-    /// means yes; `BLAZER_NOTIFY=off` turns it off for every surface.
-    desktop: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -4898,20 +4889,15 @@ fn notice_for_stop(name: &str, kind: &StopKind) -> Option<DesktopNotice> {
     })
 }
 
-/// Whether a notice may be shown. Either switch turns it off:
-/// `BLAZER_NOTIFY=off` (the variable the TUI already honoured) and
-/// `[notify] desktop = false` in the client config that governs this
-/// workspace. Absent means on.
+/// Whether a notice may be shown here. The one switch, read by the TUI and by
+/// this host from the same table (`[notify] desktop`), plus `BLAZER_NOTIFY=off`
+/// for one run — see `desktop_notice::enabled_at`, which owns the rule (04-12).
+///
+/// The file is the one that governs this agent's workspace, not the cwd of the
+/// process: an agent started from `agents serve` in another folder must obey
+/// the config beside its own project.
 fn desktop_notice_enabled(cwd: &Path) -> bool {
-    desktop_notice::enabled() && client_notice_switch(cwd).unwrap_or(true)
-}
-
-fn client_notice_switch(cwd: &Path) -> Option<bool> {
-    find_client_config_path(cwd)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| toml::from_str::<ClientToml>(&text).ok())
-        .and_then(|config| config.notify)
-        .and_then(|notify| notify.desktop)
+    desktop_notice::enabled_at(find_client_config_path(cwd).as_deref())
 }
 
 fn stop_status(kind: &StopKind) -> &'static str {
@@ -12612,35 +12598,24 @@ mod tests {
     }
 
     /// The config switch is one line in the file the client already reads;
-    /// absent means the notices are on.
+    /// absent means the notices are on. Read through the function the TUI and
+    /// the host both ask, so this is the one rule and not a second copy of it.
     #[test]
     fn the_notice_switch_is_read_from_the_client_config() {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
         // A config with other sections and no [notify] leaves the notices on.
         // The file has to exist here: without one the lookup walks up to the
         // real ~/.blazer/client.toml and the test would read the machine.
-        std::fs::write(
-            dir.path().join("blazer-client.toml"),
-            "[ui]\nlang = \"en\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            client_notice_switch(dir.path()),
-            None,
-            "no [notify] section, no opinion: on"
+        std::fs::write(&path, "[ui]\nlang = \"en\"\n").unwrap();
+        assert!(
+            desktop_notice::enabled_at(Some(&path)),
+            "no [notify] table, no opinion: on"
         );
-        std::fs::write(
-            dir.path().join("blazer-client.toml"),
-            "[notify]\ndesktop = false\n",
-        )
-        .unwrap();
-        assert_eq!(client_notice_switch(dir.path()), Some(false));
-        std::fs::write(
-            dir.path().join("blazer-client.toml"),
-            "[notify]\ndesktop = true\n",
-        )
-        .unwrap();
-        assert_eq!(client_notice_switch(dir.path()), Some(true));
+        std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
+        assert!(!desktop_notice::enabled_at(Some(&path)), "off");
+        std::fs::write(&path, "[notify]\ndesktop = true\n").unwrap();
+        assert!(desktop_notice::enabled_at(Some(&path)), "on");
     }
 
     /// What the barrier promises, read in one go: where a build under test says
