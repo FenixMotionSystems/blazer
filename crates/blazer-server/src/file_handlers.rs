@@ -1,6 +1,11 @@
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
 use blazer_core::SessionStore;
 
 use super::sessions_dir;
@@ -513,21 +518,127 @@ mod project_chat_assets_tests {
         assert!(json["artifacts"].as_array().is_some());
     }
 
+    /// Lote 87, tarea 2 — the `@` picker offers the project the conversation is
+    /// in and nothing else: «otros proyectos» disappear from the selector, as
+    /// Javiju decided on 04-12. The library page keeps asking for everything,
+    /// because browsing the whole server is what a page is for.
+    #[tokio::test]
+    async fn the_picker_asks_for_one_project_and_gets_only_that_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(base));
+        let sessions = crate::sessions_dir(&state.config);
+        index(&sessions);
+        uploaded_in_project(base, "chat-uno");
+        upload(base, None, "suelto", "upl-suelto", "suelta.png");
+
+        let app = Router::new()
+            .route("/api/library", get(list_library_handler))
+            .with_state(state);
+
+        let ids_for = |app: axum::Router, uri: &'static str| async move {
+            let response = app
+                .oneshot(axum::http::Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            json["chats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|chat| chat["sessionId"].as_str().unwrap().to_string())
+                .collect::<Vec<String>>()
+        };
+
+        let one_project = ids_for(app.clone(), "/api/library?project=viajes").await;
+        assert!(one_project.contains(&"chat-uno".to_string()), "{one_project:?}");
+        assert!(
+            !one_project.contains(&"suelto".to_string()),
+            "another project is another project: {one_project:?}"
+        );
+
+        // A chat with no project asks for the loose ones and gets those only.
+        let loose = ids_for(app.clone(), "/api/library?project=").await;
+        assert_eq!(loose, ["suelto"], "the loose chat is the loose library");
+
+        // No `project` at all: the library page's own view, everything with a
+        // label saying where it lives.
+        let everything = ids_for(app, "/api/library").await;
+        assert!(everything.len() >= 2, "{everything:?}");
+        assert!(everything.contains(&"suelto".to_string()), "{everything:?}");
+    }
+
+    /// A project name that could walk out of its folder is refused, not
+    /// filtered into something else.
+    #[tokio::test]
+    async fn a_project_the_server_cannot_address_is_a_bad_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(base));
+        let sessions = crate::sessions_dir(&state.config);
+        index(&sessions);
+
+        let app = Router::new()
+            .route("/api/library", get(list_library_handler))
+            .with_state(state);
+        for uri in ["/api/library?project=../fuera", "/api/library?project=a/b"] {
+            let response = app
+                .clone()
+                .oneshot(axum::http::Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+
     fn uploaded_in_project(base: &std::path::Path, session: &str) {
         let id = format!("upl-{session}");
         upload(base, Some("viajes"), session, &id, "foto.png");
     }
 }
 
+/// What `GET /api/library` may ask for. `project` is the project the `@` picker
+/// is in; `Some("")` is a conversation with no project, and no `project` at all
+/// is the library page asking for everything.
+#[derive(serde::Deserialize)]
+pub(crate) struct LibraryQuery {
+    #[serde(default)]
+    project: Option<String>,
+}
+
 /// GET /api/library — every conversation with something to its name.
 ///
-/// One list for the whole server, each group saying which project it is in, so
-/// the `@` picker and the library page can show the two tabs and the sessions
-/// without walking projects one by one from the browser (03-12).
-pub(crate) async fn list_library_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// One list, each group saying which project it is in, so the `@` picker and
+/// the library page can show the two tabs and the sessions without walking
+/// projects one by one from the browser (03-12).
+///
+/// `?project=<slug>` narrows it to that project's chats — the conversations of
+/// every folder bound to it — and `?project=` to the ones with no project: the
+/// picker offers what is in front of the person and nothing else (lote 87).
+pub(crate) async fn list_library_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LibraryQuery>,
+) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
     let sessions = sessions_dir(&state.config);
-    match crate::files::collect_library_chats(&worktrees_dir, &sessions).await {
+    let scope = match query.project.as_deref() {
+        None => crate::files::Scope::All,
+        Some("") => crate::files::Scope::Loose,
+        Some(slug) if crate::sync::is_safe_slug(slug) => crate::files::Scope::Project(slug),
+        Some(slug) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": format!("invalid project slug: {slug}"),
+                })),
+            );
+        }
+    };
+    match crate::files::collect_library_chats(&worktrees_dir, &sessions, scope).await {
         Ok(chats) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({ "chats": chats })),

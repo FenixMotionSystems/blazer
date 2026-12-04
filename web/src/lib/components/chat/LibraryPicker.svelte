@@ -21,18 +21,21 @@
   interface Props {
     /** Text typed after the `@`, when there was one: the filter starts there. */
     filter?: string;
+    /** The project this conversation is in: its library is what is offered.
+     *  `''` is a chat with no project. */
+    project?: string;
     takenIds?: string[];
     onpick: (item: LibraryItem, chat: LibraryChat) => void;
     onclose: () => void;
   }
-  let { filter = '', takenIds = [], onpick, onclose }: Props = $props();
+  let { filter = '', project = '', takenIds = [], onpick, onclose }: Props = $props();
 
   const copy = $derived(copyFor(app.locale));
 
   let dialogEl: HTMLDivElement | null = $state(null);
 
   onMount(() => {
-    void fetchLibrary();
+    void fetchLibrary(project);
     void tick().then(() => {
       dialogEl?.querySelector<HTMLInputElement>('.lib-filter')?.focus();
     });
