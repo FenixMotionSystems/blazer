@@ -518,3 +518,95 @@ mod project_chat_assets_tests {
         upload(base, Some("viajes"), session, &id, "foto.png");
     }
 }
+
+/// GET /api/library — every conversation with something to its name.
+///
+/// One list for the whole server, each group saying which project it is in, so
+/// the `@` picker and the library page can show the two tabs and the sessions
+/// without walking projects one by one from the browser (03-12).
+pub(crate) async fn list_library_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let sessions = sessions_dir(&state.config);
+    match crate::files::collect_library_chats(&worktrees_dir, &sessions).await {
+        Ok(chats) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "chats": chats })),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct AdoptAttachmentRequest {
+    /// `user` for an upload, `model` for something an agent published.
+    origin: String,
+    source_session_id: String,
+    item_id: String,
+}
+
+/// POST /api/attachments/adopt/{session_id} — attach a library item to this
+/// chat without uploading it again.
+///
+/// The person picked something they already have. The server copies it into
+/// this chat's scope (deduplicated by content) and records it in the transcript,
+/// so from that moment it is an ordinary attachment of this conversation: the
+/// same note, the same tools, no new bytes from the browser.
+pub(crate) async fn adopt_attachment_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AdoptAttachmentRequest>,
+) -> impl IntoResponse {
+    let session_id = session_id.trim().to_string();
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "session_id cannot be empty" })),
+        );
+    }
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    // The target's scope, resolved here and never taken from the request: an
+    // attachment has to land in the pile this chat reads from.
+    let project = crate::runner::project_scope_for_session(&state.config, &session_id);
+    match crate::files::adopt_asset_as_attachment(
+        &worktrees_dir,
+        &sessions_dir(&state.config),
+        &session_id,
+        project.as_deref(),
+        request.origin.trim(),
+        request.source_session_id.trim(),
+        request.item_id.trim(),
+    )
+    .await
+    {
+        Ok(file) => {
+            if let Ok(mut store) =
+                SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
+            {
+                let _ = crate::files::ensure_session_workspace(
+                    &worktrees_dir,
+                    &session_id,
+                    project.as_deref(),
+                )
+                .await;
+                let _ = store.append(&blazer_core::SessionEntry::Attachment {
+                    file_id: file.id.clone(),
+                    original_name: file.original_name.clone(),
+                    stored_path: file.absolute_path.clone(),
+                    mime_type: file.mime_type.clone(),
+                    kind: file.kind.clone(),
+                    size_bytes: file.size_bytes,
+                    preview: file.text_preview.clone(),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+            (StatusCode::OK, axum::Json(serde_json::json!(file)))
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}

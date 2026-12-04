@@ -595,7 +595,9 @@ images-title = Attachments
 esc-remove-last = Esc removes last
 commands-title = Commands
 no-matches = No matches
-mention-title = @ File
+mention-title = @ Attach
+mention-server-failed = The server's library did not answer
+mention-too-many = A message carries at most 10 files; remove one before adding another
 mode-picker-title = 🤖 Change Mode
 
 # ==============================================================================

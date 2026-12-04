@@ -129,6 +129,7 @@ fn app_with_a_staged_turn(base: &str) -> App {
         kind: SubmitKind::Typed,
         user_input: "hola".to_string(),
         pending_images: Vec::new(),
+        pending_citations: Vec::new(),
         connection_mode: "server".to_string(),
         session_id,
     });

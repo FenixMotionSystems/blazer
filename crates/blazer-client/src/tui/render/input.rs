@@ -551,8 +551,18 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
         return;
     }
 
-    let menu_height = (mentions.len() + 2) as u16;
-    let menu_width = 52u16.min(input_area.width);
+    // Eight rows at a time, scrolled so the chosen one is always on screen: the
+    // popup used to show the first eight and nothing else, so the ninth result
+    // of a big project could not be reached (12-11).
+    const VISIBLE: usize = 8;
+    let selected = app.mention_popup_selected.unwrap_or(0).min(mentions.len() - 1);
+    let first = selected
+        .saturating_sub(VISIBLE - 1)
+        .min(mentions.len().saturating_sub(VISIBLE));
+    let last = (first + VISIBLE).min(mentions.len());
+
+    let menu_height = (last - first + 2) as u16;
+    let menu_width = 72u16.min(input_area.width.max(20));
     let menu_y = input_area.y.saturating_sub(menu_height);
     let menu_area = Rect::new(input_area.x, menu_y, menu_width, menu_height);
 
@@ -571,11 +581,13 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
     let inner = block.inner(menu_area);
     f.render_widget(block, menu_area);
 
-    let selected = app.mention_popup_selected.unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
-
-    for (visual_idx, &file_idx) in mentions.iter().enumerate() {
-        let path = &app.file_index[file_idx];
+    for (visual_idx, &hit_idx) in mentions.iter().enumerate().skip(first).take(last - first) {
+        let Some(hit) = app.mention_at(hit_idx) else {
+            continue;
+        };
+        let label = hit.label.clone();
+        let origin = hit.origin.label(crate::tui::i18n::code(&app.lang));
         let is_sel = visual_idx == selected;
 
         let (bullet, style_main) = if is_sel {
@@ -583,14 +595,25 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
         } else {
             ("○", Style::default().fg(theme.fg))
         };
-
-        lines.push(Line::from(vec![
+        // The origin, on the right, so "project / blazer / server" is read as a
+        // word and not guessed from an icon or a colour.
+        let mut spans = vec![
             Span::styled(format!(" {} ", bullet), style_main.clone()),
-            Span::styled(format!("@{}", path), style_main),
-        ]));
+            Span::styled(label.clone(), style_main),
+        ];
+        let used = spans.iter().map(|span| span.content.chars().count()).sum::<usize>();
+        let origin_len = origin.chars().count();
+        if used + origin_len + 2 < menu_width as usize {
+            let pad = menu_width as usize - used - origin_len - 2;
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(
+                format!("{origin} "),
+                Style::default().fg(theme.fg_dim),
+            ));
+        }
+        lines.push(Line::from(spans));
 
-        // Register clickable region
-        let y = inner.y + visual_idx as u16;
+        let y = inner.y + (visual_idx - first) as u16;
         app.clickable_regions.push(ClickableRegion {
             rect: Rect::new(inner.x, y, inner.width, 1),
             action: ClickAction::SelectMention(visual_idx),
@@ -769,6 +792,7 @@ mod input_render_tests {
                     ImageAttachment::from_path("/tmp/una.png"),
                     ImageAttachment::from_path("/tmp/otra.png"),
                 ],
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );

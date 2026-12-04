@@ -1591,20 +1591,29 @@ impl App {
                     s.input = input;
                 }
             }
-            QueuedCommand::UserTurn { text, images } => {
-                // Submit the queued turn with ITS images, and give back
-                // whatever the person was composing meanwhile untouched.
+            QueuedCommand::UserTurn {
+                text,
+                images,
+                citations,
+            } => {
+                // Submit the queued turn with ITS images and citations, and
+                // give back whatever the person was composing meanwhile
+                // untouched.
                 let composing = self.active_session_mut().map(|s| {
                     let input = std::mem::replace(&mut s.input, text);
                     let pasted = std::mem::replace(&mut s.pending_images, images);
+                    let cited = std::mem::replace(&mut s.pending_citations, citations);
                     s.input_cursor = s.input.len();
-                    (input, pasted)
+                    (input, pasted, cited)
                 });
                 self.handle_submit().await;
-                if let (Some((input, pasted)), Some(s)) = (composing, self.active_session_mut()) {
+                if let (Some((input, pasted, cited)), Some(s)) =
+                    (composing, self.active_session_mut())
+                {
                     s.input_cursor = input.len();
                     s.input = input;
                     s.pending_images = pasted;
+                    s.pending_citations = cited;
                 }
             }
             QueuedCommand::Reminder { id, text, images } => {
@@ -1777,6 +1786,7 @@ mod queue_and_the_modal_in_front_tests {
             QueuedCommand::UserTurn {
                 text: "revisa el informe".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );
@@ -2483,6 +2493,7 @@ mod queued_message_per_session_tests {
             QueuedCommand::UserTurn {
                 text: "revisa el informe".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );
@@ -2503,6 +2514,7 @@ mod queued_message_per_session_tests {
             QueuedCommand::UserTurn {
                 text: "revisa el informe".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );
@@ -2545,6 +2557,7 @@ mod queued_message_per_session_tests {
             QueuedCommand::UserTurn {
                 text: "hazlo así".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );
@@ -2577,6 +2590,7 @@ mod queued_message_per_session_tests {
             QueuedCommand::UserTurn {
                 text: "no lo pierdas".into(),
                 images: Vec::new(),
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );

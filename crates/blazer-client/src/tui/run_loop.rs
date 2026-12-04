@@ -1231,6 +1231,9 @@ where
         if app.poll_recap_inbox() {
             needs_redraw = true;
         }
+        if app.poll_mention_inbox() {
+            needs_redraw = true;
+        }
         if app.poll_remote_take_inbox() {
             needs_redraw = true;
         }
@@ -2553,17 +2556,23 @@ where
                                             s.input_cursor += c.len_utf8();
                                         }
                                         app.refresh_command_menu();
-                                        // Open / update @ mention popup
-                                        if c == '@' && app.command_menu_selected.is_none() {
-                                            app.build_file_index();
-                                            let mentions = app.filtered_mentions();
-                                            app.mention_popup_selected =
-                                                if mentions.is_empty() { None } else { Some(0) };
+                                        // Open / update the @ menu. Only at the
+                                        // start of a word, so an address typed
+                                        // in passing does not open it (12-11).
+                                        let at_word_start = app
+                                            .active_session()
+                                            .map(|s| {
+                                                mentions::mention_query(&s.input, s.input_cursor)
+                                                    .is_some()
+                                            })
+                                            .unwrap_or(false);
+                                        if c == '@'
+                                            && at_word_start
+                                            && app.command_menu_selected.is_none()
+                                        {
+                                            app.open_mention_popup();
                                         } else if app.mention_popup_selected.is_some() {
-                                            let input = app
-                                                .active_session()
-                                                .map_or(String::new(), |s| s.input.clone());
-                                            if !input.contains('@') {
+                                            if !at_word_start {
                                                 app.mention_popup_selected = None;
                                             } else {
                                                 let mentions = app.filtered_mentions();
@@ -2812,6 +2821,13 @@ where
                                 (KeyCode::Tab | KeyCode::BackTab, modifiers) => {
                                     let shift_tab = modifiers.contains(KeyModifiers::SHIFT)
                                         || matches!(key.code, KeyCode::BackTab);
+                                    // Tab picks the highlighted @ row, the way it
+                                    // does in every other harness (12-11: it did
+                                    // nothing and the popup stayed open).
+                                    if !shift_tab && app.mention_popup_selected.is_some() {
+                                        app.accept_mention();
+                                        continue;
+                                    }
                                     // Cycle agent form fields if AgentNew modal is open.
                                     if app.provider_custom_cycle_field(shift_tab) {
                                         continue;

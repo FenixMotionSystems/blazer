@@ -503,12 +503,17 @@ pub struct ChatAssetItem {
     pub origin: &'static str,
 }
 
-/// A chat without a project, with everything it has published or received.
+/// One conversation, with everything it has published or received.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAssetGroup {
     pub session_id: String,
     pub title: String,
+    /// The project the chat lives in, when it lives in one. The whole-library
+    /// view lists loose chats and project chats in one list, and this is what
+    /// tells the person which is which (03-12).
+    #[serde(default)]
+    pub project: Option<String>,
     pub size_bytes: u64,
     pub newest_at: Option<String>,
     pub items: Vec<ChatAssetItem>,
@@ -525,7 +530,19 @@ pub async fn collect_chat_assets(
     base_dir: &Path,
     sessions_dir: &Path,
 ) -> Result<Vec<ChatAssetGroup>> {
-    chat_asset_groups(base_dir, sessions_dir, None).await
+    chat_asset_groups(base_dir, sessions_dir, Scope::Loose).await
+}
+
+/// Which conversations a listing walks.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    /// Every chat, whichever pile it draws from. The library view and the `@`
+    /// picker want this one.
+    All,
+    /// Chats with no project, plus the shared pile.
+    Loose,
+    /// The chats of one project, plus that project's pile.
+    Project(&'a str),
 }
 
 /// The same grouping for the chats that live inside one project (02-12).
@@ -542,36 +559,200 @@ pub async fn collect_project_chat_assets(
     if !crate::sync::is_safe_slug(slug) {
         anyhow::bail!("invalid project slug: {slug}");
     }
-    chat_asset_groups(base_dir, sessions_dir, Some(slug.trim())).await
+    chat_asset_groups(base_dir, sessions_dir, Scope::Project(slug.trim())).await
 }
 
-/// One group per conversation of this scope: the loose chats (`None`) or the
-/// chats of one project.
+/// Every conversation on this server that has something to its name, whatever
+/// scope it lives in.
+///
+/// The `@` picker and the library page show one library, not a pile per
+/// project: a person picks by conversation, and each group says which project
+/// it belongs to. Reading is the only thing this crosses — picking something
+/// still adopts it into the chat's own scope (see [`adopt_asset_as_attachment`]).
+pub async fn collect_library_chats(
+    base_dir: &Path,
+    sessions_dir: &Path,
+) -> Result<Vec<ChatAssetGroup>> {
+    chat_asset_groups(base_dir, sessions_dir, Scope::All).await
+}
+
+/// Make an existing asset of the library a real attachment of `target_session`,
+/// without uploading it again.
+///
+/// `origin` is `user` (an upload, found in the pile of its own scope) or
+/// `model` (something an agent published, found in its chat's `artifacts/`).
+/// The bytes are copied into the target chat's scope when they are not already
+/// there, and deduplicated by content when they are, so picking the same thing
+/// twice leaves one blob.
+pub async fn adopt_asset_as_attachment(
+    base_dir: &Path,
+    sessions_dir: &Path,
+    target_session: &str,
+    target_project: Option<&str>,
+    origin: &str,
+    source_session: &str,
+    item_id: &str,
+) -> Result<SessionFileRecord> {
+    for id in [target_session, source_session, item_id] {
+        if !blazer_core::is_safe_session_id(id) {
+            anyhow::bail!("invalid id: {id}");
+        }
+    }
+    // The source's own scope, read from the index: an upload lives in the pile
+    // of the project its chat belongs to, and guessing `None` would look in the
+    // shared pile and call a real file missing.
+    let source_project = project_of_session(sessions_dir, source_session);
+    let (bytes, name, mime_type) = match origin {
+        "user" => {
+            let record =
+                load_session_file(base_dir, source_session, source_project.as_deref(), item_id)
+                    .await?;
+            let bytes = fs::read(&record.absolute_path)
+                .await
+                .with_context(|| format!("cannot read {}", record.absolute_path))?;
+            (bytes, record.original_name, record.mime_type)
+        }
+        "model" => {
+            let record = load_session_artifact(base_dir, source_session, item_id).await?;
+            let bytes = fs::read(&record.absolute_path)
+                .await
+                .with_context(|| format!("cannot read {}", record.absolute_path))?;
+            let name = record
+                .label
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or(record.original_name);
+            (bytes, name, record.mime_type)
+        }
+        other => anyhow::bail!("unknown origin `{other}`: expected `user` or `model`"),
+    };
+    store_attachment_bytes(
+        base_dir,
+        target_session,
+        target_project,
+        &name,
+        &mime_type,
+        &bytes,
+    )
+    .await
+}
+
+/// The project a chat belongs to, according to the session index — never
+/// inferred from a path.
+fn project_of_session(sessions_dir: &Path, session_id: &str) -> Option<String> {
+    blazer_core::load_session_index_in_dir(sessions_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|entry| entry.id == session_id)
+        .and_then(|entry| entry.project_dir)
+        .map(|slug| slug.trim().to_string())
+        .filter(|slug| !slug.is_empty() && crate::sync::is_safe_slug(slug))
+}
+
+/// Store `bytes` as an attachment of `session_id`, in the pile of its scope.
+///
+/// Content-addressed like an upload: the same bytes already in this pile become
+/// a record for this session, not a second blob — which is what makes picking
+/// the same library item twice free.
+async fn store_attachment_bytes(
+    base_dir: &Path,
+    session_id: &str,
+    project: Option<&str>,
+    original_name: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<SessionFileRecord> {
+    let pile = project_assets_dir(base_dir, project);
+    fs::create_dir_all(&pile).await?;
+    let sha256 = sha256_hex(bytes);
+    if let Some(existing) = find_by_content(&pile, &sha256, bytes.len() as u64).await {
+        if existing.session_id == session_id {
+            return Ok(existing);
+        }
+        let record = SessionFileRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            ..existing
+        };
+        fs::write(
+            pile.join(format!("{}.json", record.id)),
+            serde_json::to_string_pretty(&record)?,
+        )
+        .await?;
+        return Ok(record);
+    }
+
+    let kind = classify_file_kind(original_name, mime_type);
+    let file_id = Uuid::new_v4().to_string();
+    let stored_name = format!("{}-{}", file_id, sanitize_filename(original_name));
+    let file_path = pile.join(&stored_name);
+    fs::write(&file_path, bytes).await?;
+    let (text_preview, parse_status) = extract_preview(bytes, original_name, mime_type, &kind);
+    let record = SessionFileRecord {
+        id: file_id,
+        session_id: session_id.to_string(),
+        original_name: original_name.to_string(),
+        stored_name,
+        relative_path: asset_relative_path(base_dir, &file_path),
+        absolute_path: file_path.display().to_string(),
+        mime_type: mime_type.to_string(),
+        kind: kind.as_str().to_string(),
+        size_bytes: bytes.len() as u64,
+        created_at: Utc::now().to_rfc3339(),
+        text_preview,
+        parse_status,
+        content_sha256: Some(sha256),
+    };
+    fs::write(
+        pile.join(format!("{}.json", record.id)),
+        serde_json::to_string_pretty(&record)?,
+    )
+    .await?;
+    Ok(record)
+}
+
+/// One group per conversation of this scope: the loose chats, the chats of one
+/// project, or all of them. Each group carries the project it belongs to, so a
+/// caller that walks every scope still knows where a chat lives.
 ///
 /// Only top-level sessions: a subagent's artifacts belong to the chat that
 /// spawned it, and a session with no files is not a row.
 async fn chat_asset_groups(
     base_dir: &Path,
     sessions_dir: &Path,
-    project: Option<&str>,
+    scope: Scope<'_>,
 ) -> Result<Vec<ChatAssetGroup>> {
     let index = blazer_core::load_session_index_in_dir(sessions_dir).unwrap_or_default();
-    let uploads = collect_pile(base_dir, project).await.unwrap_or_default();
+    // One pile read per scope, cached: `Scope::All` touches every project, and
+    // re-reading a pile per chat would walk the same folder once per row.
+    let mut piles: std::collections::HashMap<Option<String>, Vec<SessionFileRecord>> =
+        std::collections::HashMap::new();
 
     let mut groups = Vec::new();
     for entry in index {
-        // The conversation belongs to this scope or it does not.
         let entry_project = entry
             .project_dir
             .as_deref()
             .map(str::trim)
             .filter(|slug| !slug.is_empty());
-        if entry_project != project {
+        // The conversation belongs to this scope or it does not.
+        let belongs = match scope {
+            Scope::All => true,
+            Scope::Loose => entry_project.is_none(),
+            Scope::Project(slug) => entry_project == Some(slug),
+        };
+        if !belongs {
             continue;
         }
         if entry.parent_session_id.is_some() || !blazer_core::is_safe_session_id(&entry.id) {
             continue;
         }
+        let key = entry_project.map(ToOwned::to_owned);
+        if !piles.contains_key(&key) {
+            let loaded = collect_pile(base_dir, key.as_deref()).await.unwrap_or_default();
+            piles.insert(key.clone(), loaded);
+        }
+        let uploads = &piles[&key];
 
         let mut items: Vec<ChatAssetItem> = Vec::new();
         for artifact in list_session_artifacts(base_dir, &entry.id)
@@ -616,6 +797,7 @@ async fn chat_asset_groups(
         groups.push(ChatAssetGroup {
             session_id: entry.id,
             title: entry.title.unwrap_or_default(),
+            project: entry_project.map(ToOwned::to_owned),
             size_bytes,
             newest_at,
             items,
@@ -3778,5 +3960,226 @@ startxref
         drop(sent);
         drop(agent);
         let _ = collector.await;
+    }
+}
+
+/// The library the `@` picker and the grouped library page need: every chat
+/// with something to its name, whether it lives inside a project or not.
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// An index with one loose chat, one chat inside a project, their child
+    /// sessions, and the two piles they draw uploads from.
+    fn fixture(base: &Path) -> std::path::PathBuf {
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("index.json"),
+            serde_json::json!([
+                { "id": "suelto", "title": "Cocina nueva", "preview": null,
+                  "project_dir": null, "created_at": "2026-12-01T10:00:00Z",
+                  "last_updated": "2026-12-01T10:00:00Z" },
+                { "id": "coche-chat", "title": "Presupuesto coche", "preview": null,
+                  "project_dir": "coche", "created_at": "2026-12-01T12:00:00Z",
+                  "last_updated": "2026-12-01T12:00:00Z" },
+                { "id": "hijo", "title": null, "preview": null,
+                  "project_dir": "coche", "parent_session_id": "coche-chat",
+                  "created_at": "2026-12-01T12:05:00Z",
+                  "last_updated": "2026-12-01T12:05:00Z" }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        // One upload in the loose pile and one in the project's.
+        for (project, session, id, name, bytes, at) in [
+            (None, "suelto", "up-suelto", "notas.md", b"# notas\n".as_slice(), "2026-12-01T11:00:00Z"),
+            (
+                Some("coche"),
+                "coche-chat",
+                "up-coche",
+                "factura.txt",
+                b"total 12\n".as_slice(),
+                "2026-12-01T13:00:00Z",
+            ),
+        ] {
+            let pile = project_assets_dir(base, project);
+            std::fs::create_dir_all(&pile).unwrap();
+            let stored = format!("{id}-{name}");
+            std::fs::write(pile.join(&stored), bytes).unwrap();
+            let absolute_path = pile.join(&stored).display().to_string();
+            let relative_path = asset_relative_path(base, &pile.join(&stored));
+            let record = SessionFileRecord {
+                id: id.into(),
+                session_id: session.into(),
+                original_name: name.into(),
+                relative_path,
+                stored_name: stored,
+                absolute_path,
+                mime_type: "text/markdown".into(),
+                kind: "markdown".into(),
+                size_bytes: bytes.len() as u64,
+                created_at: at.into(),
+                text_preview: None,
+                parse_status: "text".into(),
+                content_sha256: Some(sha256_hex(bytes)),
+            };
+            std::fs::write(
+                pile.join(format!("{id}.json")),
+                serde_json::to_string(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        sessions
+    }
+
+    /// The picker shows one machine: every conversation with something in it,
+    /// each saying which project it belongs to (or none). Before this the
+    /// global view knew the projects only as a count.
+    #[tokio::test]
+    async fn the_whole_library_lists_every_chat_and_says_which_project_it_is_in() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = fixture(base);
+
+        let chats = collect_library_chats(base, &sessions).await.unwrap();
+
+        let ids: Vec<&str> = chats.iter().map(|chat| chat.session_id.as_str()).collect();
+        assert!(ids.contains(&"suelto"), "{ids:?}");
+        assert!(ids.contains(&"coche-chat"), "{ids:?}");
+        assert!(!ids.contains(&"hijo"), "a subagent is not a chat: {ids:?}");
+        let suelto = chats.iter().find(|chat| chat.session_id == "suelto").unwrap();
+        assert_eq!(suelto.project, None, "{suelto:?}");
+        assert_eq!(suelto.title, "Cocina nueva");
+        let coche = chats
+            .iter()
+            .find(|chat| chat.session_id == "coche-chat")
+            .unwrap();
+        assert_eq!(coche.project.as_deref(), Some("coche"), "{coche:?}");
+        assert_eq!(coche.items.len(), 1, "{coche:?}");
+        assert_eq!(coche.items[0].origin, "user");
+        // Newest conversation first, whichever scope it lives in.
+        assert_eq!(ids.first(), Some(&"coche-chat"), "{ids:?}");
+
+        // And the loose listing keeps meaning "only the loose ones".
+        let loose = collect_chat_assets(base, &sessions).await.unwrap();
+        assert_eq!(loose.len(), 1, "{loose:?}");
+        assert_eq!(loose[0].session_id, "suelto");
+    }
+
+    /// What the picker hands back has to be sendable: the model only sees
+    /// attachments of the chat it is answering in. An artifact published in
+    /// another chat is copied into this chat's pile, once, and from then on it
+    /// is an ordinary attachment of this conversation.
+    #[tokio::test]
+    async fn an_artifact_from_another_chat_is_adopted_with_its_bytes() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = fixture(base);
+        let published = publish_artifact_from_bytes(
+            base,
+            "coche-chat",
+            "informe.md",
+            b"# informe del coche\n",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let adopted = adopt_asset_as_attachment(
+            base,
+            &sessions,
+            "suelto",
+            None,
+            "model",
+            "coche-chat",
+            &published.id,
+        )
+        .await
+        .expect("the artifact is adopted");
+
+        assert_eq!(adopted.session_id, "suelto");
+        assert_ne!(adopted.id, published.id, "a new record of this chat's own");
+        assert_eq!(adopted.original_name, "informe.md");
+        assert_eq!(
+            std::fs::read(&adopted.absolute_path).unwrap(),
+            b"# informe del coche\n"
+        );
+        assert!(
+            adopted.absolute_path.contains("workspaces"),
+            "the loose chat's pile: {}",
+            adopted.absolute_path
+        );
+        // The turn finds it by id the same way it finds an upload.
+        let loaded = load_session_file(base, "suelto", None, &adopted.id)
+            .await
+            .expect("loadable by the chat that adopted it");
+        assert_eq!(loaded.id, adopted.id);
+
+        // Picking it twice must not store it twice: one blob, one id.
+        let again = adopt_asset_as_attachment(
+            base,
+            &sessions,
+            "suelto",
+            None,
+            "model",
+            "coche-chat",
+            &published.id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.id, adopted.id, "the same record, not a second copy");
+    }
+
+    /// An upload belongs to the pile of its project. Adopting one from another
+    /// project copies its bytes into this project's pile — the projects stay
+    /// isolated in storage even when the person deliberately reaches across.
+    #[tokio::test]
+    async fn an_upload_from_another_project_is_copied_into_this_one() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = fixture(base);
+
+        let adopted = adopt_asset_as_attachment(
+            base,
+            &sessions,
+            "coche-chat",
+            Some("coche"),
+            "user",
+            "suelto",
+            "up-suelto",
+        )
+        .await
+        .expect("the upload is adopted");
+
+        assert_eq!(adopted.session_id, "coche-chat");
+        assert_ne!(adopted.id, "up-suelto");
+        assert_eq!(adopted.original_name, "notas.md");
+        assert_eq!(std::fs::read(&adopted.absolute_path).unwrap(), b"# notas\n");
+        assert!(
+            adopted.absolute_path.contains("projects/coche/assets"),
+            "it lands in this project's pile: {}",
+            adopted.absolute_path
+        );
+        // The original is still where it was.
+        assert!(project_assets_dir(base, None).join("up-suelto-notas.md").exists());
+    }
+
+    /// Nothing to adopt is an error with a reason, not a silent empty file.
+    #[tokio::test]
+    async fn adopting_something_that_is_not_there_fails() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = fixture(base);
+        let error =
+            adopt_asset_as_attachment(base, &sessions, "suelto", None, "model", "suelto", "nope")
+                .await
+                .expect_err("no such artifact");
+        assert!(
+            error.to_string().to_lowercase().contains("artifact"),
+            "{error}"
+        );
     }
 }

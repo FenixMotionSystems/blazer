@@ -19,6 +19,17 @@ fn lang_from_config_file() -> Option<LanguageIdentifier> {
 // ---------------------------------------------------------------------------
 // Language identifier helpers (no macro needed, parse at runtime)
 // ---------------------------------------------------------------------------
+/// The two-letter code for a language, for the few places that word something
+/// themselves instead of going through Fluent (the `@` menu says where a hit
+/// comes from, in both languages).
+pub fn code(lang: &LanguageIdentifier) -> &'static str {
+    if lang.language.as_str() == "en" {
+        "en"
+    } else {
+        "es"
+    }
+}
+
 pub fn lang_es() -> LanguageIdentifier {
     "es".parse().expect("valid lang id")
 }

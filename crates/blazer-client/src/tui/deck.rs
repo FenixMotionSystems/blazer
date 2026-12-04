@@ -640,6 +640,7 @@ impl App {
                         QueuedCommand::UserTurn {
                             text: message,
                             images: Vec::new(),
+                            citations: Vec::new(),
                         },
                         CommandPriority::Normal,
                     );

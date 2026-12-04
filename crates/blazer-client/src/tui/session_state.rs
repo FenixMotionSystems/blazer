@@ -109,6 +109,10 @@ pub struct TuiSessionState {
     pub tool_completed_at: HashMap<String, Instant>,
     pub session_approved: HashSet<String>,
     pub pending_images: Vec<ImageAttachment>,
+    /// Documents the person attached with `@`: their text travels inside the
+    /// message (see `blazer_core::citations`), and the `[File N]` marker in the
+    /// input says where in the sentence each one was named.
+    pub pending_citations: Vec<blazer_core::citations::Citation>,
     /// Messages of the person's waiting for the model while it works — the
     /// same box the web uses. A reminder goes here and into the visible queue;
     /// the agent takes it at the next pause between calls and reports each
@@ -253,6 +257,7 @@ impl TuiSessionState {
             tool_completed_at: HashMap::new(),
             session_approved: HashSet::new(),
             pending_images: vec![],
+            pending_citations: vec![],
             injection_box: std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default()),
             command_queue: CommandQueue::new(),
             is_agent_running: false,

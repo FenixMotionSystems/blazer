@@ -113,9 +113,10 @@ use backend_handlers::{
 use blazer_mcp::McpDetectionHook;
 use config::Config;
 use file_handlers::{
-    asset_references_handler, delete_asset_handler, download_artifact_handler,
-    download_file_handler, list_artifacts_handler, list_assets_handler, list_files_handler,
-    list_project_assets_handler, publish_artifact_handler, upload_files_handler,
+    adopt_attachment_handler, asset_references_handler, delete_asset_handler,
+    download_artifact_handler, download_file_handler, list_artifacts_handler, list_assets_handler,
+    list_files_handler, list_library_handler, list_project_assets_handler,
+    publish_artifact_handler, upload_files_handler,
 };
 use files::{
     attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
@@ -2037,6 +2038,15 @@ async fn main() -> Result<()> {
             post(upload_files_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route("/api/assets", get(list_assets_handler))
+        // The whole library in one list, by conversation: what the web's
+        // `@` picker and the library page show, and what a TUI in server mode
+        // fetches so both surfaces offer the same things (03-12).
+        .route("/api/library", get(list_library_handler))
+        // Make a library item an attachment of this chat without re-uploading.
+        .route(
+            "/api/attachments/adopt/{session_id}",
+            post(adopt_attachment_handler),
+        )
         // Fixed segments before the variable so a project literally named
         // "file" cannot shadow the per-file routes.
         .route(

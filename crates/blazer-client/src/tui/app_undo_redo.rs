@@ -68,6 +68,19 @@ impl App {
     /// layer already carries intact: the provider, the JSONL, a reload and a
     /// compaction. So the position survives all of them for free, and even
     /// after the image itself is gone the transcript still says one was here.
+    pub(super) fn attach_citation_at_cursor(&mut self, path: String) {
+        let index = self
+            .active_session()
+            .map(|s| s.pending_citations.len() + 1)
+            .unwrap_or(1);
+        let marker = blazer_common::llm::file_marker(index);
+        self.insert_text_at_cursor(&marker);
+        if let Some(s) = self.active_session_mut() {
+            s.pending_citations
+                .push(blazer_core::citations::Citation::new(path));
+        }
+    }
+
     pub(super) fn attach_image_at_cursor(&mut self, path: String) {
         let index = self
             .active_session()
