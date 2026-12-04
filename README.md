@@ -127,7 +127,7 @@ More on the broader vision (desktop, office suite, and where this is heading): *
 
 ## License
 
-[GNU AGPL v3](LICENSE) — © 2025. Built with local models, for people who want to own their stack. The AGPL means: run it, fork it, build on it — but if you offer a modified Blazer as a network service, you share your source too.
+[AGPL-3.0-only](LICENSE) — © 2025. Built with local models, for people who want to own their stack. The AGPL means: run it, fork it, build on it — but if you offer a modified Blazer as a network service, you share your source too.
 
 Two parts are derived from other projects and keep their licences: the ChatGPT
 sign-in flow and the agent-lifecycle model come from [OpenAI
