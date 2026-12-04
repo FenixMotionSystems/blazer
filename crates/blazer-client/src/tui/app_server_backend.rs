@@ -928,7 +928,7 @@ impl App {
     /// Point the server's DEFAULT pair at `(provider, model)` — the pair a
     /// request that names neither gets, and what a new session inherits.
     /// `POST /api/backend/default`; `/api/backend/select` is its deprecated
-    /// alias, and this is the one place the TUI writes it.
+    /// alias, which the `/provider` add-key flow still posts to.
     ///
     /// Snapshot-backed on purpose: a sibling process that rewrote
     /// `client.toml` must not send this installation's choice to another
