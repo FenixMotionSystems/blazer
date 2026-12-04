@@ -1956,23 +1956,102 @@ mod project_scope_tests {
         );
     }
 
+    /// The two halves of one reading: where the project's notes go
+    /// (`project_memory_dir`) and the folder they have to be under
+    /// (`blazer_workspaces_dir`). Both come from `BLAZER_HOME`, so the reading
+    /// is taken inside the crate-wide lock every test that pins the home holds:
+    /// a sibling's pin landing between the halves would name two folders
+    /// (intermittent red of 04-12, see the tests below).
+    fn project_memory_and_the_folder_it_must_be_under(root: &Path) -> (PathBuf, PathBuf) {
+        let _globals = crate::test_support::hold_the_globals();
+        (
+            project_memory_dir(None, Some(root)).unwrap(),
+            crate::blazer_workspaces_dir()
+                .join(crate::workspace_id_from_path(root))
+                .join("memory"),
+        )
+    }
+
     #[test]
     fn project_memory_lives_in_blazer_home_not_in_the_repo() {
         // Decided 30-11: never inside the repository, where git would see it,
         // and where the design already had the same notes under `workspace`.
         let root = Path::new("/tmp/p/projects/amp");
-        let dir = project_memory_dir(None, Some(root)).unwrap();
-        assert_eq!(
-            dir,
-            crate::blazer_workspaces_dir()
-                .join(crate::workspace_id_from_path(root))
-                .join("memory")
-        );
+        let (dir, expected) = project_memory_and_the_folder_it_must_be_under(root);
+        assert_eq!(dir, expected);
         assert!(
             !dir.starts_with(root),
             "project memory must not live inside the project: {}",
             dir.display()
         );
+    }
+
+    /// The intermittent red of 04-12: the test above failed once in the full
+    /// core suite and passed three times alone.
+    ///
+    /// It reads `BLAZER_HOME` twice — once inside `project_memory_dir`, once
+    /// inside `blazer_workspaces_dir` — and nothing in between. A sibling test
+    /// that pins the home for the length of its own guard lands in that gap, and
+    /// the two halves of one reading then name different folders. The suite runs
+    /// in parallel, so the pins come and go while this test reads; what a
+    /// reading has to survive is their pins, not their absence.
+    ///
+    /// With both halves inside the crate-wide lock no pin can land between them
+    /// and 2.000 readings all name one folder. With the halves apart, the same
+    /// loop catches two folders in the first few readings.
+    #[test]
+    fn the_project_memory_folder_is_read_while_no_other_test_moves_the_home() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Pins that come and go at once: three is what makes the race certain
+        /// without turning the test into a scheduling benchmark.
+        const SIBLINGS: usize = 3;
+        /// Readings asked for while they pin. Cheap: under the lock the whole
+        /// test is a few hundredths of a second.
+        const READINGS: usize = 2_000;
+
+        let pinned = std::env::temp_dir().join(format!(
+            "blazer-memory-pinned-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = Path::new("/tmp/p/projects/amp");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let siblings: Vec<_> = (0..SIBLINGS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            // The pin *is* the lock and the variable: a sibling
+                            // holds them between two of its own readings, and
+                            // that is the moment a reading without the lock is
+                            // caught in.
+                            crate::test_support::with_blazer_home_pinned(&pinned, || {});
+                        }
+                    })
+                })
+                .collect();
+            let mut wrong = Vec::new();
+            for _ in 0..READINGS {
+                let (dir, expected) = project_memory_and_the_folder_it_must_be_under(root);
+                if dir != expected {
+                    wrong.push(format!(
+                        "one reading named two folders: {} and {}",
+                        dir.display(),
+                        expected.display()
+                    ));
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for sibling in siblings {
+                let _ = sibling.join();
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        });
     }
 
     #[test]
