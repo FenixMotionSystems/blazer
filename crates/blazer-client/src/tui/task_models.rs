@@ -58,8 +58,9 @@ pub enum TaskSlot {
     /// the server's `decision` route (`/api/decision`).
     Decision,
     /// Not a task: the pair a NEW session inherits. In direct mode this is the
-    /// `[connection]` default; in server mode the row is prepared locally and
-    /// reported as not yet written to the server.
+    /// `[connection]` default; in server mode it is the server's own default
+    /// pair (`POST /api/backend/default`), which the row writes when it changes
+    /// and leaves alone when it does not.
     Default,
 }
 

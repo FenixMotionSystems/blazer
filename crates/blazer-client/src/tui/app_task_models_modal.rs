@@ -5,7 +5,9 @@ use super::modals::{
     ProviderPickerModal, ProviderPickerSource, TaskModelsModal,
 };
 use super::models::TaskModelPref;
-use super::models::{BlazerClientToml, BlazerClientTomlConnection, BlazerClientTomlRecap};
+use super::models::{
+    BlazerClientToml, BlazerClientTomlConnection, BlazerClientTomlRecap, ServerBackendStateView,
+};
 use super::task_models::{
     recap_provider_options, recap_settings, task_model_options, TaskSlot, RECAP_OFF,
 };
@@ -77,9 +79,11 @@ fn recap_from_modal(modal: &TaskModelsModal) -> Option<BlazerClientTomlRecap> {
 }
 
 /// Apply the "Por defecto" row to `[connection]`. In direct mode this is the
-/// model/provider a new session inherits. In server mode it is only prepared
-/// locally (`server_provider`/`server_model`) — nothing is written to the
-/// server yet, and the row says so.
+/// model/provider a new session inherits. In server mode the pair belongs to
+/// the server (`POST /api/backend/default`, pushed by `save_task_models`), and
+/// what lands here is this installation's memory of it: the row still knows
+/// the pair before the first `/api/backend` answer arrives, and it is what a
+/// new session inherits meanwhile.
 fn apply_default_row(modal: &TaskModelsModal, config: &mut BlazerClientToml) {
     let Some(row) = modal
         .rows
@@ -240,8 +244,8 @@ impl App {
             }
         }
         // The "Por defecto" row starts on the pair new sessions inherit now:
-        // `[connection]` in direct mode, the server's current pair in server
-        // mode (prepared locally, not written to the server).
+        // `[connection]` in direct mode, the server's own default in server
+        // mode — its `defaultModel`, not the provider's own model.
         if let Some(row) = modal
             .rows
             .iter()
@@ -477,15 +481,20 @@ impl App {
     /// Persist the modal's rows into `[workloads]`, replacing only the current
     /// mode's sub-table — the other mode's preferences are left untouched.
     ///
-    /// In SERVER mode the decision row (the `auto`-mode reviewer) is not only a
-    /// local preference: the decision model runs on the server, so the choice
-    /// is written through to its route (the same route the web's Routing edits)
-    /// and a failure is reported instead of being hidden behind a saved file.
+    /// In SERVER mode two rows are not only local preferences: the decision row
+    /// (the `auto`-mode reviewer) and the «Por defecto» row both name something
+    /// the server owns, so the choice is written through to it (the same routes
+    /// the web's Routing edits) and a failure is reported instead of being
+    /// hidden behind a saved file.
     fn save_task_models(&mut self) -> std::result::Result<String, String> {
         let saved = self.persist_task_models()?;
         if let Some(connection) = saved.connection {
             self.connection_snapshot = connection;
             self.reset_session_model_caches();
+        }
+        if let Some((provider, model)) = saved.default_route {
+            let updated = self.set_server_default_pair(&provider, &model)?;
+            self.update_server_backend_cache(updated);
         }
         if let Some((provider, model)) = saved.decision_route {
             let updated = Self::update_server_decision_route(
@@ -562,11 +571,18 @@ impl App {
         } else {
             None
         };
+        // Read before the file is written: the comparison is against what the
+        // SERVER says (its cached state), and the save below replaces this
+        // process's copy of `[connection]` — a fallback source for that pair
+        // when the state has not arrived yet.
+        let default_route =
+            Self::default_route_from_modal(modal, self.server_backend_state.as_ref());
         config.workloads = Some(all);
         apply_default_row(modal, &mut config);
         Self::save_client_toml(&path, &config)?;
         Ok(PersistedTaskModels {
             connection: config.connection.clone(),
+            default_route,
             decision_route,
             path,
         })
@@ -589,6 +605,35 @@ impl App {
             Some(provider) => (Some(provider), modal.selected_model_for(row)),
             None => (None, None),
         }
+    }
+
+    /// The «Por defecto» row as the pair to write on the server, when the
+    /// person changed it. `None` means "leave the server alone": direct mode
+    /// has no server default, an inherited row names nothing, and a row that
+    /// already says what the server says is not a choice.
+    ///
+    /// Both halves are required. A provider without a model is `(heredado)` on
+    /// the model side, and the server reads a missing model as "keep the one
+    /// you have" — which would move the previous provider's model onto the new
+    /// one.
+    fn default_route_from_modal(
+        modal: &TaskModelsModal,
+        server_state: Option<&ServerBackendStateView>,
+    ) -> Option<(String, String)> {
+        if !modal.is_server {
+            return None;
+        }
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)?;
+        let provider = modal.provider_for(row)?;
+        let model = modal.selected_model_for(row)?;
+        let already = super::app_session_model::server_default_pair(server_state, None, None);
+        if already == (Some(model.clone()), Some(provider.clone())) {
+            return None;
+        }
+        Some((provider, model))
     }
 
     /// Type into the free-text model cell (only reachable for a provider with
@@ -979,10 +1024,14 @@ mod tests {
 }
 
 /// What `persist_task_models` left the caller owing: the connection this
-/// process must start using, the server route to push, and the file written.
+/// process must start using, the server routes to push, and the file written.
 struct PersistedTaskModels {
     path: std::path::PathBuf,
     connection: Option<BlazerClientTomlConnection>,
+    /// The «Por defecto» row, when it names a pair the server does not already
+    /// have — `None` in direct mode, when the row inherits, and when the row is
+    /// untouched. It is `POST /api/backend/default`.
+    default_route: Option<(String, String)>,
     /// The `auto`-mode reviewer row, which lives on the SERVER — `None` in
     /// direct mode, where there is nothing to push.
     decision_route: Option<(Option<String>, Option<String>)>,
@@ -1509,5 +1558,303 @@ mod task_row_picker_tests {
 
         assert!(!app.return_to_task_models_from_picker());
         assert!(matches!(app.modal, Some(AppModal::ModelPicker(_))));
+    }
+}
+
+/// The «Por defecto» row: the pair a NEW session inherits.
+///
+/// Since 2026-12-01 that pair belongs to the server — `POST
+/// /api/backend/default`, stored as `default_provider_id`/`default_model` in
+/// `routes.json` — and this row said «prepared, not written to the server
+/// yet» while it only wrote `[connection]` on this machine. The design's step 5
+/// is the endpoint; this is the row that was left without it.
+#[cfg(test)]
+mod default_row_tests {
+    use super::*;
+    use crate::tui::config_paths::test_override::override_client_config_path;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    /// A server whose DEFAULT model is not the default provider's own model:
+    /// exactly what a restart leaves behind, because `routes.json` keeps the
+    /// pair and the provider keeps the model it was configured with.
+    const SERVER_STATE: &str = r#"{
+        "defaultProviderId": "cloud",
+        "defaultModel": "mimo-v2-300b",
+        "activeProviderId": "cloud",
+        "activeProviderLabel": "Cloud",
+        "activeModel": "the-providers-own-model",
+        "providers": [
+            {"id": "cloud", "label": "Cloud", "provider": "openai",
+             "baseUrl": "http://cloud", "activeModel": "the-providers-own-model",
+             "models": ["the-providers-own-model", "mimo-v2-300b"]},
+            {"id": "local", "label": "Local", "provider": "openai",
+             "baseUrl": "http://local", "activeModel": "qwen3.6-4b",
+             "models": ["qwen3.6-4b"]}
+        ]
+    }"#;
+
+    fn server_state() -> ServerBackendStateView {
+        serde_json::from_str(SERVER_STATE).expect("the server view parses")
+    }
+
+    /// A server-mode app on a `client.toml` of this test's own, pointing at
+    /// `server_url` so the save's server calls land on the test's own port.
+    fn app_on(
+        server_url: &str,
+    ) -> (
+        App,
+        crate::tui::config_paths::test_override::Guard,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("client.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[ui]\nlang = \"es\"\n\n[connection]\nmode = \"server\"\nserver_url = \"{server_url}\"\n"
+            ),
+        )
+        .expect("write the test config");
+        let guard = override_client_config_path(path);
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some(server_url.into());
+        app.server_backend_state = Some(server_state());
+        (app, guard, dir)
+    }
+
+    fn default_row(app: &App) -> usize {
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("the /models modal is open");
+        };
+        modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)
+            .expect("the default row exists")
+    }
+
+    fn pick(app: &mut App, provider: &str, model: &str) {
+        let row = default_row(app);
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_mut() else {
+            panic!("the /models modal is open");
+        };
+        modal.set_row(row, Some(provider), Some(model));
+    }
+
+    /// Options shaped like the modal's own: two providers, one model each.
+    fn options() -> Vec<(Vec<String>, Vec<(String, Vec<String>)>)> {
+        TaskSlot::ALL
+            .iter()
+            .map(|_| {
+                (
+                    vec![
+                        crate::tui::task_models::INHERITED.to_string(),
+                        "cloud".into(),
+                        "local".into(),
+                    ],
+                    vec![
+                        ("cloud".to_string(), vec!["mimo-v2-300b".to_string()]),
+                        ("local".to_string(), vec!["qwen3.6-4b".to_string()]),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    fn modal(is_server: bool) -> TaskModelsModal {
+        TaskModelsModal::new(
+            is_server,
+            if is_server {
+                "pidiendo a Aura".into()
+            } else {
+                "configuración local de esta TUI".into()
+            },
+            options(),
+        )
+    }
+
+    fn set(modal: &mut TaskModelsModal, provider: Option<&str>, model: Option<&str>) {
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)
+            .expect("the default row exists");
+        modal.set_row(row, provider, model);
+    }
+
+    /// The row has to open on the pair the SERVER says is the default, not on
+    /// the model the provider's own config carries.
+    #[test]
+    fn the_default_row_opens_on_the_pair_the_server_reports() {
+        let (mut app, _guard, _dir) = app_on("http://127.0.0.1:9");
+        app.open_task_models_modal();
+        let row = default_row(&app);
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("the /models modal is open");
+        };
+        assert_eq!(modal.provider_for(row).as_deref(), Some("cloud"));
+        assert_eq!(
+            modal.selected_model_for(row).as_deref(),
+            Some("mimo-v2-300b"),
+            "the server's default model, not the provider's own"
+        );
+    }
+
+    /// Closing `/models` without touching the row leaves the server alone: the
+    /// row is a setting, and opening it is not a choice.
+    #[test]
+    fn an_untouched_default_row_is_not_a_pair_to_write() {
+        let mut modal = modal(true);
+        set(&mut modal, Some("cloud"), Some("mimo-v2-300b"));
+        assert_eq!(
+            App::default_route_from_modal(&modal, Some(&server_state())),
+            None
+        );
+    }
+
+    /// Choosing another pair is exactly the pair the server has to store.
+    #[test]
+    fn a_changed_default_row_is_the_pair_to_write() {
+        let mut modal = modal(true);
+        set(&mut modal, Some("local"), Some("qwen3.6-4b"));
+        assert_eq!(
+            App::default_route_from_modal(&modal, Some(&server_state())),
+            Some(("local".to_string(), "qwen3.6-4b".to_string()))
+        );
+    }
+
+    /// Direct mode has no server default: the row is `[connection]`, and
+    /// nothing is pushed anywhere.
+    #[test]
+    fn a_direct_modal_has_no_server_default_to_write() {
+        let mut modal = modal(false);
+        set(&mut modal, Some("local"), Some("qwen3.6-4b"));
+        assert_eq!(
+            App::default_route_from_modal(&modal, Some(&server_state())),
+            None
+        );
+    }
+
+    /// The whole trip: Esc on `/models` with the row moved is one
+    /// `POST /api/backend/default` carrying that pair.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn escaping_writes_a_changed_default_to_the_server() {
+        let (url, seen) = recording_server();
+        let (mut app, _guard, _dir) = app_on(&url);
+        app.open_task_models_modal();
+        pick(&mut app, "local", "qwen3.6-4b");
+
+        assert!(
+            app.handle_task_models_key(KeyEvent::from(KeyCode::Esc)),
+            "Esc is the save key of /models"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        let (line, body) = requests
+            .iter()
+            .find(|(line, _)| line.contains("/api/backend/default"))
+            .unwrap_or_else(|| panic!("the default was written: {requests:?}"));
+        assert!(line.starts_with("POST "), "{line}: the default is a POST");
+        let body: serde_json::Value = serde_json::from_str(body).expect("the body is JSON");
+        assert_eq!(body["providerId"], "local", "{body}");
+        assert_eq!(body["modelName"], "qwen3.6-4b", "{body}");
+    }
+
+    /// And with the row untouched, Esc writes nothing there: no `select`, no
+    /// `default`, nothing that moves the pair a sibling session inherits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn escaping_without_a_change_does_not_write_the_default() {
+        let (url, seen) = recording_server();
+        let (mut app, _guard, _dir) = app_on(&url);
+        app.open_task_models_modal();
+
+        assert!(app.handle_task_models_key(KeyEvent::from(KeyCode::Esc)));
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|(line, _)| line.contains("/api/backend/default")),
+            "no default write for a row nobody touched: {requests:?}"
+        );
+    }
+
+    /// The row used to say, on screen, that it was not written to the server.
+    #[test]
+    fn the_default_row_shows_the_servers_pair_without_the_unwritten_note() {
+        let (mut app, _guard, _dir) = app_on("http://127.0.0.1:9");
+        app.lang = crate::tui::i18n::lang_es();
+        app.open_task_models_modal();
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 50)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::modals::render_task_models_modal(frame, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Por defecto"), "{screen:?}");
+        assert!(
+            screen.contains("mimo-v2-300b"),
+            "the row shows the server's default model: {screen:?}"
+        );
+        assert!(
+            !screen.contains("sin escribir en el servidor"),
+            "the row is written now: {screen:?}"
+        );
+    }
+
+    /// A `/api/backend` that answers `SERVER_STATE` and keeps every request
+    /// line and body it was asked with.
+    fn recording_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                sink.lock().unwrap().push((
+                    request_line.trim_end().to_string(),
+                    String::from_utf8_lossy(&body).to_string(),
+                ));
+                let mut stream = stream;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    SERVER_STATE.len(),
+                    SERVER_STATE
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, seen)
     }
 }

@@ -5706,7 +5706,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let inherited = i18n::t_simple(&lang, "task-models-inherited").to_string();
     let off = i18n::t_simple(&lang, "task-models-off").to_string();
 
-    for (i, slot) in modal.rows.iter().enumerate() {
+    for (i, _) in modal.rows.iter().enumerate() {
         let selected = i == modal.selected;
         let style = if selected {
             Style::default()
@@ -5737,14 +5737,6 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         let model = modal.model_cell(i);
         let model = if model == crate::tui::task_models::INHERITED {
             inherited.clone()
-        } else {
-            model
-        };
-        let model = if *slot == crate::tui::task_models::TaskSlot::Default && modal.is_server {
-            format!(
-                "{model} · {}",
-                i18n::t_simple(&lang, "task-models-prepared-not-written")
-            )
         } else {
             model
         };

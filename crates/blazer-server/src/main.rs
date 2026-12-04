@@ -1800,6 +1800,23 @@ async fn main() -> Result<()> {
         // gets. `select` is the name it went by before a session could carry
         // its own pair, and stays as a deprecated alias: same handler, same
         // effect, one place that writes it.
+        //
+        // Deployment order (design `2026-11-14-modelo-por-sesion`, step 8), and
+        // the reason `select` is still here:
+        //
+        // 1. This server ships first. It takes `provider_id` in the relay body,
+        //    stores the pair as `default_provider_id`/`default_model` in
+        //    `routes.json`, and reports `default*` in `GET /api/backend`. The
+        //    `select` route and the `active*` fields keep mirroring them, so a
+        //    client that has not been updated still works.
+        // 2. Then the clients stop calling `select` when a SESSION changes its
+        //    model, and name their own pair in every request: a request that
+        //    names a provider and a model never reads this default. The TUI did
+        //    that on 03-12; the web still calls `select` from its model picker
+        //    and from `probeServer`.
+        // 3. `select` and the `active*` aliases are removed only when no client
+        //    in the wild calls them. Removing them earlier turns an old web's
+        //    picker into a 404 and its `active*` reads into a missing field.
         .route("/api/backend/default", post(select_backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))

@@ -354,6 +354,14 @@ fn server_provider_model(state: &ServerBackendStateView, provider_id: &str) -> O
 /// writes together). Mixing the two sources is how a new session got
 /// client.toml's `inkling-2-mini` with the server's OpenCode: the header said
 /// inkling and the turn went to DeepSeek (live, 2026-11-27).
+///
+/// The server reports this pair under its own names since 2026-12-01
+/// (`defaultProviderId`/`defaultModel`), with `active*` as their mirror. The
+/// model is READ from `defaultModel`, not derived from the default provider:
+/// a restart brings the pair back from `routes.json` while the provider's own
+/// config keeps the model it was written with, and deriving it showed — and
+/// then wrote back — the provider's model as if it were the default. A server
+/// older than those names sends only the aliases, and there they are the pair.
 pub(super) fn server_default_pair(
     state: Option<&ServerBackendStateView>,
     client_provider: Option<&str>,
@@ -361,10 +369,15 @@ pub(super) fn server_default_pair(
 ) -> (Option<String>, Option<String>) {
     match state {
         Some(state) => {
-            let provider = non_empty(Some(state.active_provider_id.as_str()));
-            let model = provider
-                .as_deref()
-                .and_then(|id| server_provider_model(state, id));
+            let named_default = non_empty(state.default_provider_id.as_deref());
+            let provider = named_default
+                .clone()
+                .or_else(|| non_empty(Some(state.active_provider_id.as_str())));
+            let model = match provider.as_deref() {
+                Some(_) if named_default.is_some() => non_empty(state.default_model.as_deref()),
+                Some(id) => server_provider_model(state, id),
+                None => None,
+            };
             (model, provider)
         }
         None => (non_empty(client_model), non_empty(client_provider)),
@@ -740,6 +753,45 @@ mod pair_tests {
             ),
             pair("modelo-x", "local"),
             "a provider that has not refreshed its list is not a wrong provider"
+        );
+    }
+
+    /// 2026-12-01: the pair a request that names nothing inherits is reported
+    /// under its own names, `defaultProviderId`/`defaultModel`; `active*` is a
+    /// mirror kept for clients that only know those. Reading the mirror is not
+    /// the same value: a restart brings the pair back from `routes.json` and
+    /// leaves the provider's own config on the model it was written with, so
+    /// `/models` opened its «Por defecto» row on the provider's model and then
+    /// wrote that back as the default.
+    #[test]
+    fn the_default_pair_is_read_from_the_default_names() {
+        let state: ServerBackendStateView = serde_json::from_value(serde_json::json!({
+            "defaultProviderId": "cloud",
+            "defaultModel": "mimo-v2-300b",
+            "activeProviderId": "cloud",
+            "activeProviderLabel": "Cloud",
+            "activeModel": "the-providers-own-model",
+            "providers": [
+                {"id": "cloud", "label": "Cloud", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "the-providers-own-model",
+                 "models": ["the-providers-own-model", "mimo-v2-300b"]}
+            ]
+        }))
+        .expect("the newest server view parses");
+        assert_eq!(
+            server_default_pair(Some(&state), None, None),
+            pair("mimo-v2-300b", "cloud")
+        );
+    }
+
+    /// A server older than those names sends only the aliases, and they ARE
+    /// the default there: nothing changes for it.
+    #[test]
+    fn an_older_server_reports_its_default_in_the_active_aliases() {
+        let state = deployed("local", "inkling-2-mini");
+        assert_eq!(
+            server_default_pair(Some(&state), None, None),
+            pair("inkling-2-mini", "local")
         );
     }
 
