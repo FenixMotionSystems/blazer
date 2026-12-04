@@ -1158,6 +1158,7 @@ pub fn task_slot_key(slot: crate::tui::task_models::TaskSlot) -> &'static str {
         crate::tui::task_models::TaskSlot::WebFilter => "task-slot-web-filter",
         crate::tui::task_models::TaskSlot::Vision => "task-slot-vision",
         crate::tui::task_models::TaskSlot::Recap => "task-slot-recap",
+        crate::tui::task_models::TaskSlot::Review => "task-slot-review",
         crate::tui::task_models::TaskSlot::Compaction => "task-slot-compaction",
         crate::tui::task_models::TaskSlot::Decision => "task-slot-decision",
         crate::tui::task_models::TaskSlot::Default => "task-slot-default",
@@ -1292,12 +1293,24 @@ impl TaskModelsModal {
         }
     }
 
-    /// The selected provider id for a row, `None` for index 0 (`"(heredado)"`).
+    /// The selected provider id for a row. `None` for the two words this modal
+    /// invents — «(heredado)» and the recap's «(apagado)» — because neither is
+    /// a provider and neither may be stored as one.
     pub fn provider_for(&self, row: usize) -> Option<String> {
         self.provider_options
             .get(row)?
             .get(self.provider_index[row])
-            .filter(|id| id.as_str() != "(heredado)")
+            .filter(|id| !crate::tui::task_models::is_row_sentinel(id))
+            .cloned()
+    }
+
+    /// The provider column's entry for a row exactly as it stands, sentinel
+    /// included: what the row IS, which is what a borrowed picker marks as
+    /// current. `provider_for` cannot answer that — it drops the sentinels.
+    pub fn provider_label_for(&self, row: usize) -> Option<String> {
+        self.provider_options
+            .get(row)?
+            .get(*self.provider_index.get(row)?)
             .cloned()
     }
 
@@ -1377,7 +1390,7 @@ impl TaskModelsModal {
         if self.model_is_dropdown_mode_for(row) {
             let options = self.current_model_options_for(row);
             let model = options.get(self.model_index[row])?;
-            if model == "(heredado)" {
+            if model == crate::tui::task_models::INHERITED {
                 None
             } else {
                 Some(model.clone())
@@ -1401,8 +1414,18 @@ impl TaskModelsModal {
 
     /// What the model cell of a row displays: the picked value, or a dash when
     /// the row inherits.
+    ///
+    /// The dash is not a lie: it says «nothing pinned here», which is true both
+    /// for «(heredado)» and for the recap's «(apagado)». What it never does is
+    /// print a model that is not the one selected — a row sitting on a sentinel
+    /// whose index is not 0 (the recap's «off», when the recap is on) must not
+    /// show the model it was on before.
     pub fn model_cell(&self, row: usize) -> String {
-        if self.provider_index[row] == 0 {
+        if self.provider_index[row] == 0
+            || self
+                .provider_label_for(row)
+                .is_some_and(|label| crate::tui::task_models::is_row_sentinel(&label))
+        {
             return "—".to_string();
         }
         if self.model_is_dropdown_mode_for(row) {
@@ -1767,8 +1790,8 @@ pub struct HelpEntry {
     pub summary_key: &'static str,
     pub detail_key: &'static str,
     /// The order this entry launches, written down here and never guessed from
-    /// a translated title. `/conv take, /take` is two orders in one line and
-    /// the first token used to win, so the `/take` row ran `/conv`.
+    /// a translated title. A title naming two orders in one line used to be
+    /// read as the first token, so the `/take` row ran another order.
     pub command: Option<&'static str>,
 }
 
@@ -1797,13 +1820,6 @@ pub fn help_entries() -> Vec<HelpEntry> {
             summary_key: "help-cmd-clear-summary",
             detail_key: "help-cmd-clear-detail",
             command: Some("/clear"),
-        },
-        HelpEntry {
-            category: HelpCategory::Comando,
-            title_key: "help-cmd-conv-title",
-            summary_key: "help-cmd-conv-summary",
-            detail_key: "help-cmd-conv-detail",
-            command: Some("/conv"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
@@ -2024,13 +2040,6 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
-            title_key: "help-cmd-rename-title",
-            summary_key: "help-cmd-rename-summary",
-            detail_key: "help-cmd-rename-detail",
-            command: Some("/rename"),
-        },
-        HelpEntry {
-            category: HelpCategory::Comando,
             title_key: "help-cmd-exa-title",
             summary_key: "help-cmd-exa-summary",
             detail_key: "help-cmd-exa-detail",
@@ -2056,6 +2065,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
             summary_key: "help-cmd-recap-summary",
             detail_key: "help-cmd-recap-detail",
             command: Some("/recap"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
+            title_key: "help-cmd-review-title",
+            summary_key: "help-cmd-review-summary",
+            detail_key: "help-cmd-review-detail",
+            command: Some("/review"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
@@ -4588,7 +4604,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             }
             if let Some((machine, connected)) = remote_rows.get(&entry.id) {
                 // Which computer has it, and whether it is there right now:
-                // the two things that decide whether `/conv take` can ask it
+                // the two things that decide whether `/take` can ask it
                 // to let go.
                 let label = if *connected {
                     format!(" {machine}")
@@ -5688,6 +5704,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .unwrap_or(12)
         .max(12);
     let inherited = i18n::t_simple(&lang, "task-models-inherited").to_string();
+    let off = i18n::t_simple(&lang, "task-models-off").to_string();
 
     for (i, slot) in modal.rows.iter().enumerate() {
         let selected = i == modal.selected;
@@ -5709,6 +5726,11 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         // word of the interface it is being read in (lote 73).
         let provider = if provider == crate::tui::task_models::INHERITED {
             inherited.clone()
+        } else if provider == crate::tui::task_models::RECAP_OFF {
+            // The recap's «off» is stored as a sentinel for the same reason
+            // «(heredado)» is: the file holds one value, the row says it in the
+            // language being read.
+            off.clone()
         } else {
             provider
         };

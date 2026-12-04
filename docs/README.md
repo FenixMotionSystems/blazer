@@ -42,6 +42,12 @@ points at them: this tree is what is published.
 - `how-it-learns.md` — learning/context system
 - `specs/client-app-remote-control-tab.md` — correct purpose for the web tab that controls Fenix AI Nexus devices remotely
 
+## Configuration
+
+- `configuration.md` — where `client.toml` lives, and the settings that are not
+  written for you: `[recap]`, the recap you get when you come back to a session
+  (off unless you ask for it)
+
 ## Reference
 
 - `terminal-keyboard-support.md` — what Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V,

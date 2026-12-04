@@ -171,6 +171,10 @@ impl App {
                 remote: None,
                 deck: None,
                 agent_limits: None,
+                // A brand-new file says nothing about the automatic recap: it
+                // is off, and it is not written here for anyone to turn on by
+                // accident.
+                recap: None,
             }
         };
         Ok((path.to_path_buf(), config))

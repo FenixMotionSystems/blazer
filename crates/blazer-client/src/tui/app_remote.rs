@@ -135,7 +135,7 @@ pub(crate) struct PendingRemoteCopy {
     pub proposed: Option<std::path::PathBuf>,
 }
 
-/// A `/conv take` waiting for the yes that moves a session whose owner is
+/// A `/take` waiting for the yes that moves a session whose owner is
 /// away.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingTake {
@@ -171,7 +171,7 @@ pub(super) enum TakeStep {
     Failed(String),
 }
 
-/// One finished `/conv take`: what the server answered, and for which
+/// One finished `/take`: what the server answered, and for which
 /// session. Carried from the runtime to the UI thread through
 /// `App::remote_take_inbox`.
 #[derive(Clone, Debug)]
@@ -181,7 +181,7 @@ pub(super) struct RemoteTakeOutcome {
     pub step: TakeStep,
 }
 
-/// The two questions the remote control asks — the yes of `/conv take` and
+/// The two questions the remote control asks — the yes of `/take` and
 /// the folder of `/remote folder` — as a short list the arrows walk and Enter
 /// answers, like the theme, model and session pickers. The orders stay: this is
 /// the same answer without typing it.
@@ -195,7 +195,7 @@ pub struct RemotePromptModal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemotePromptChoice {
-    /// `/conv take yes`: the other computer is away and this one takes it.
+    /// `/take yes`: the other computer is away and this one takes it.
     TakeYes,
     /// Nothing moves; the copy stays where it was.
     TakeNo,
@@ -282,7 +282,7 @@ pub(super) fn parse_remote_request(args: &[&str]) -> RemoteRequest {
         ["all", "off"] => RemoteRequest::AllOff,
         ["keep"] => RemoteRequest::Keep,
         // Taking a session over is not a subcommand of this family: it is
-        // `/conv take` (or its shortcut `/take`), decided on 03-12. `take`
+        // `/take`, decided on 03-12. `take`
         // falls to the usage line with every other word this family does not
         // know.
         // `/remote archive` takes the server copy out of the list; `off` puts
@@ -588,7 +588,7 @@ impl App {
         })
     }
 
-    /// Ask the yes `/conv take` needs when the other computer is away. The
+    /// Ask the yes `/take` needs when the other computer is away. The
     /// answer a stray Enter lands on is the one that moves nothing.
     fn open_remote_take_prompt(&mut self) {
         self.modal = Some(AppModal::RemotePrompt(RemotePromptModal {
@@ -682,7 +682,7 @@ impl App {
         true
     }
 
-    /// `/conv take [yes]`: the hand-over, spelled by the session it belongs
+    /// `/take [yes]`: the hand-over, spelled by the session it belongs
     /// to (decided 02-12).
     ///
     /// A word it does not know is answered with how the order is used, rather
@@ -701,7 +701,7 @@ impl App {
         self.remote_take_command(confirm)
     }
 
-    /// What `/conv take [yes]` runs: this read-only copy becomes this
+    /// What `/take [yes]` runs: this read-only copy becomes this
     /// computer's session.
     ///
     /// The server asks its owner to let go. With the owner away there is nobody
@@ -774,7 +774,7 @@ impl App {
         crate::tr!(self, "remote-take-waiting", machine = machine).to_string()
     }
 
-    /// Settle one `/conv take` answer on the UI thread: the side effects
+    /// Settle one `/take` answer on the UI thread: the side effects
     /// (ownership, the pending question, the refresh) need `&mut self`, which
     /// is why the request only carries the answer back here.
     fn settle_remote_take(&mut self, key: String, machine: String, step: TakeStep) -> String {
@@ -825,7 +825,7 @@ impl App {
                     machine: owner_machine.clone(),
                 });
                 // The yes, asked with a picker: arrows and Enter, the same
-                // answer `/conv take yes` gives.
+                // answer `/take yes` gives.
                 self.open_remote_take_prompt();
                 match uploaded_at {
                     Some(uploaded_at) => crate::tr!(
@@ -851,7 +851,7 @@ impl App {
         }
     }
 
-    /// Drain the answers of every `/conv take` that finished since the last
+    /// Drain the answers of every `/take` that finished since the last
     /// frame. The UI thread applies them; the request never did.
     pub(super) fn poll_remote_take_inbox(&mut self) -> bool {
         let finished = match self.remote_take_inbox.lock() {
@@ -2077,7 +2077,7 @@ mod tests {
             });
     }
 
-    /// `/conv take` ya no espera en el hilo de la interfaz: la petición corre
+    /// `/take` ya no espera en el hilo de la interfaz: la petición corre
     /// en el runtime y deja su respuesta en la bandeja, que el bucle vacía.
     #[test]
     fn a_finished_take_lands_on_the_ui_thread() {
@@ -2118,7 +2118,7 @@ mod tests {
         let body = &rest[..end];
         assert!(
             !body.contains("block_on"),
-            "/conv take must not wait on the UI thread: {body}"
+            "/take must not wait on the UI thread: {body}"
         );
         assert!(
             body.contains("remote_take_inbox"),
@@ -2327,7 +2327,7 @@ mod tests {
             .join("\n");
         assert!(said.contains("portatil"), "{said}");
         assert!(
-            said.contains("/conv fork"),
+            said.contains("/fork"),
             "the unsent work is offered as a new session: {said}"
         );
     }
@@ -2445,7 +2445,7 @@ mod tests {
         // No server is configured, and none is needed: this path must not
         // download anything.
         let said = app.open_remote_copy(&row, Some(project.path().to_path_buf())).await;
-        assert!(said.contains("/conv fork"), "{said}");
+        assert!(said.contains("/fork"), "{said}");
         let session = app.active_session().expect("the local copy is open");
         assert!(session.read_only);
         assert_eq!(session.remote_machine.as_deref(), Some("portatil"));
@@ -2457,7 +2457,7 @@ mod tests {
             "what never uploaded is still here"
         );
 
-        // And it can be kept: `/conv fork` writes it as a session of this
+        // And it can be kept: `/fork` writes it as a session of this
         // computer, with a new id, leaving the lost one exactly as it was.
         let said = app.fork_session_in(&sessions_dir, Some("lo que no subió"));
         let kept = app.active_disk_session_id().expect("the new session");
@@ -2572,7 +2572,7 @@ mod tests {
         assert_eq!(second, format!("released:{id}"));
     }
 
-    /// `/conv take` in a session that is not another computer's copy says so
+    /// `/take` in a session that is not another computer's copy says so
     /// and touches nothing.
     #[test]
     fn taking_what_is_not_a_copy_does_nothing() {
@@ -2611,7 +2611,7 @@ mod tests {
         assert_eq!(parse_remote_request(&["all", "off"]), RemoteRequest::AllOff);
         assert_eq!(parse_remote_request(&["keep"]), RemoteRequest::Keep);
         // `/remote take` was retired on 03-12: taking a session is
-        // `/conv take` (or its shortcut `/take`), and the family answers
+        // `/take`, and the `/remote` family answers
         // the usage line for the word it no longer knows.
         assert_eq!(parse_remote_request(&["take"]), RemoteRequest::Usage);
         assert_eq!(parse_remote_request(&["take", "yes"]), RemoteRequest::Usage);
@@ -3061,7 +3061,7 @@ mod tests {
         assert_eq!(app.sessions[&key].messages.last().unwrap().kind, None);
     }
 
-    /// «El «sí» de `/conv take` y la elección de `/remote folder` se hacen
+    /// «El «sí» de `/take` y la elección de `/remote folder` se hacen
     /// escribiendo órdenes»: the two questions the remote control asks are
     /// answered with the arrows and Enter, like every other picker, and the
     /// orders keep working for anyone who has them in their fingers.
@@ -3080,7 +3080,7 @@ mod tests {
         );
 
         // The order still explains itself, and the same answer is on screen.
-        assert!(said.contains("/conv take yes"), "{said}");
+        assert!(said.contains("/take yes"), "{said}");
         assert!(
             app.modal.is_some(),
             "the yes is asked with a picker, not only with an order"

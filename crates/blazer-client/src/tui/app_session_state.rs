@@ -1477,7 +1477,7 @@ impl App {
                 session.input_draft.clear();
             }
         }
-        // The family spelling is normalised BEFORE routing: `/conv compact`
+        // The family spelling is normalised BEFORE routing: `/compact undo`
         // has to wait for the turn like `/compact`, and the queue must hold
         // the row's spelling.
         let cmd = match crate::tui::command_families::normalize_command_line(&cmd) {
@@ -2090,8 +2090,6 @@ mod routing_tests {
             "/exa",
             "/new",
             "/n",
-            "/rename",
-            "/rn",
             "/goal",
             "/g",
             "/ask",
@@ -3908,33 +3906,6 @@ mod session_switch_tests {
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
 
-    /// `/rename` names the conversation in its own file. Under the launch
-    /// folder the real transcript kept its old title and the auto-namer could
-    /// still overwrite it.
-    #[test]
-    fn a_session_from_another_folder_is_renamed_there() {
-        let _home = HomeGuard::new();
-        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-nombre");
-        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
-
-        let mut app = app_with_open_session(&entry, &other_sessions);
-        app.handle_command("/rename Nombre nuevo");
-
-        assert!(
-            blazer_core::session_has_locked_title(&other_sessions, &entry.id),
-            "the new title never reached the session's folder"
-        );
-        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
-        let text = std::fs::read_to_string(&there).expect("the session's own file");
-        assert!(text.contains("Nombre nuevo"), "title not in the file: {text}");
-        assert!(
-            !App::local_sessions_dir().join(&entry.id).exists(),
-            "the launch folder got a copy of another project's session"
-        );
-
-        let _ = std::fs::remove_dir_all(&other_workspace);
-    }
-
     /// `/fork` copies the conversation next to the original: it is the same
     /// project's conversation. Under the launch folder the copy started empty
     /// (the source file was not there) and lived in the wrong project; and the
@@ -3996,7 +3967,7 @@ mod session_switch_tests {
 
     /// A session from another folder that already carries a name is not the
     /// namer's to name again. Here the person locked the old default title
-    /// (`/rename`, or Ctrl+R and Enter on a session from before titles were
+    /// (Ctrl+R and Enter in the picker, on a session from before titles were
     /// generated). Read in the launch folder, where such a session has no
     /// file, that name and that lock do not exist: the namer went after the
     /// session on every turn until its attempt budget ran out, and with the

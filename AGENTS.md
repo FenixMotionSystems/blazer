@@ -91,13 +91,12 @@ is an order of its own, with that name: `/compact`, `/clear`, `/new`, `/sessions
 `crates/blazer-client/src/tui/command_families.rs`. It appears in the
 autocomplete and in `/help` with that name, and the coordinator's prompt lists it
 by that name. A family groups the rare spellings; it never hides a daily one,
-and a daily order keeps its family spelling as a synonym (`/conv compact` is
-`/compact`).
+and a daily order keeps its family spelling as a synonym (`/status recap` is
+`/recap`).
 
 | Family | Groups |
 |---|---|
 | `/compact` | `undo` |
-| `/conv` | `rename`, `fork`, `take` |
 | `/model` | `models`, `effort`, `maxoutput`, `toolmode`, `generation` |
 | `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
@@ -106,16 +105,34 @@ and a daily order keeps its family spelling as a synonym (`/conv compact` is
 | `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
 
 Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
-`/permisos`, `/todo`, `/theme`, `/lang`, `/matrix`. A new order that fits as a
+`/permisos`, `/todo`, `/theme`, `/lang`, `/matrix`, `/review` (the diff that is
+hanging, or the last commit: Codex's and opencode's order of that name, 03-12 —
+`/init` was explicitly not one). A new order that fits as a
 subcommand of an existing family goes there; only one used every day gets a name
 of its own, and it takes the name the other harnesses use when the order exists
 there too.
 
-**No order is named `/session`.** `/ses…` has to reach `/sessions`, the picker,
-first: a family called `/session` sat above it in the autocomplete and offered an
-order no other harness has (03-12). The session family is `/conv`; its spells
-(`/conv rename`, `/conv fork`, `/conv take`) are synonyms of `/rename`, `/fork`
-and `/take`, and every one of them is still there by its own name.
+**No order is named `/session`, and the session has no family at all.**
+`/ses…` has to reach `/sessions`, the picker, first: a family called `/session`
+sat above it in the autocomplete and offered an order no other harness has
+(03-12). The `/conv` family that followed it is gone for the same reason
+(03-12): Claude Code, Codex and opencode spell these orders with a name of their
+own, and a family nobody else has is one more thing to learn before typing
+`/new`. `/new`, `/sessions`, `/fork`, `/take`, `/rewind`, `/clear` and
+`/compact` are loose orders, each under the name the other harnesses use, and
+so is `/review`.
+
+Where an action lives, when it touches a session:
+
+- **A session in the list** is acted on inside the `/sessions` picker, with a
+  key and its line in the picker's own footer. Renaming is `Ctrl+R` on the
+  highlighted row, the session you are in included; there is no `/rename` order
+  (03-12).
+- **The conversation you are in**, in an action the other harnesses also have,
+  is an order of its own: `/compact`, `/clear`, `/new`, `/rewind`, `/fork`,
+  `/take`.
+- An action that asks for something new about the workspace is an order of its
+  own too: `/review` reads the diff and has a model write about it.
 
 What follows from the rule:
 

@@ -1385,6 +1385,9 @@ impl App {
             SyncCommand::Recap => {
                 self.start_recap();
             }
+            SyncCommand::Review => {
+                self.start_review();
+            }
             SyncCommand::Key => {
                 self.start_key_entry(&parts[1..]);
             }
@@ -1694,23 +1697,6 @@ impl App {
             SyncCommand::Help => {
                 self.open_help_modal();
             }
-            SyncCommand::Rename => {
-                let new_title = if parts.len() > 1 {
-                    parts[1..].join(" ")
-                } else {
-                    String::new()
-                };
-                let new_title = new_title.trim().to_string();
-                let lang = self.lang.clone();
-                if new_title.is_empty() {
-                    let m = i18n::t_simple(&lang, "cmd-rename-usage").to_string();
-                    self.push_system_message(m);
-                } else if self.active_session_mut().is_some() {
-                    let store_dir = self.session_store_dir();
-                    let message = self.rename_active_session_in(&store_dir, &new_title);
-                    self.push_system_message(message);
-                }
-            }
             SyncCommand::Theme => {
                 let msg = match parts.get(1).copied() {
                     Some(name) if !name.trim().is_empty() => self.set_active_theme(name.trim()),
@@ -1776,26 +1762,11 @@ impl App {
         self.save_history();
     }
 
-    /// `/rename` writes the title into the transcript on disk. That file is
-    /// named by `session.id`, not by the panel key: `/new` keeps the key on
-    /// the conversation before, so keying the store by the key renamed a
-    /// session that was not on screen (11-11).
-    pub(super) fn rename_active_session_in(
-        &mut self,
-        sessions_dir: &Path,
-        new_title: &str,
-    ) -> String {
-        let Some(disk_id) = self.active_disk_session_id() else {
-            return i18n::t_simple(&self.lang, "cmd-rename-usage").into_owned();
-        };
-        self.rename_session_in(sessions_dir, &disk_id, new_title)
-            .unwrap_or_else(|message| message)
-    }
-
-    /// The one write behind both `/rename` and Ctrl+R in the session picker:
-    /// the title goes into `session_id`'s transcript with `title_locked`, so
-    /// the auto-namer never overwrites it, and every panel showing that
-    /// session learns the new title.
+    /// The one write behind Ctrl+R in the session picker: the title goes into
+    /// `session_id`'s transcript with `title_locked`, so the auto-namer never
+    /// overwrites it, and every panel showing that session learns the new
+    /// title. It is keyed by the id the session lives under on disk, never by
+    /// the panel key, which `/new` keeps on the conversation before (11-11).
     pub(super) fn rename_session_in(
         &mut self,
         sessions_dir: &Path,
@@ -2090,66 +2061,6 @@ mod provider_switch_tests {
 }
 
 #[cfg(test)]
-mod rename_tests {
-    use super::*;
-
-    /// The panel's map key is not the id the session lives under on disk: after
-    /// `/new` the key stays on the conversation before. `/rename` must write to
-    /// the transcript of `session.id`, or the title lands on a session that is
-    /// not on screen (11-11).
-    fn app_showing_disk_session(key: &str, disk_id: &str) -> App {
-        let mut app = App::default();
-        let mut state = crate::tui::session_state::TuiSessionState::new(key.to_string());
-        state.session = Some(blazer_core::SessionIndexEntry {
-            id: disk_id.to_string(),
-            title: None,
-            preview: None,
-            project_dir: None,
-            agent_slug: None,
-            model: None,
-            provider_id: None,
-            parent_session_id: None,
-            origin: None,
-            created_at: "2026-11-11T00:00:00Z".into(),
-            last_updated: "2026-11-11T00:00:00Z".into(),
-        });
-        app.sessions.clear();
-        app.sessions.insert(key.to_string(), state);
-        app.active_session_id = Some(key.to_string());
-        app
-    }
-
-    #[test]
-    fn rename_writes_the_title_to_the_disk_session_transcript() {
-        let sessions = tempfile::TempDir::new().unwrap();
-        let mut app = app_showing_disk_session("panel-1", "disco-1");
-
-        let message = app.rename_active_session_in(sessions.path(), "Nuevo titulo");
-        assert!(!message.is_empty(), "the person gets an answer");
-
-        assert!(
-            blazer_core::session_has_locked_title(sessions.path(), "disco-1"),
-            "the title is in the transcript of the disk id"
-        );
-        assert!(
-            !blazer_core::session_has_locked_title(sessions.path(), "panel-1"),
-            "nothing is written under the panel key"
-        );
-        assert_eq!(
-            app.active_session()
-                .unwrap()
-                .session
-                .as_ref()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Nuevo titulo"),
-            "the header shows the new title"
-        );
-    }
-}
-
-#[cfg(test)]
 mod family_dispatch_tests {
     use super::*;
     use crate::tui::i18n::lang_es;
@@ -2189,7 +2100,7 @@ mod family_dispatch_tests {
     /// `/remote take` does not exist any more (decided 03-12: «quítalo ya»).
     /// The family answers the line it answers for any word it does not know,
     /// it does not take anything, and it does not name a spelling that is
-    /// gone: `/conv take` — or its shortcut `/take` — is the only way.
+    /// gone: `/take` is the only way.
     #[test]
     fn the_remote_family_does_not_take_sessions() {
         let mut app = App::default();
@@ -2216,29 +2127,34 @@ mod family_dispatch_tests {
         assert_eq!(user_messages(&app), 0, "nothing reaches the model");
     }
 
-    /// `/conv take` and its shortcut `/take` are the same order, and the
-    /// shortcut is the only one of the two that `/remote` does not answer.
+    /// Taking a session over is one order, `/take`, and it answers on its own.
+    /// The `/conv` family that used to spell it `/conv take` is gone (03-12):
+    /// the line it used to answer is not an order any more, so it goes to the
+    /// model like any other text.
     #[test]
-    fn taking_a_session_is_the_session_family_and_its_shortcut() {
-        let mut by_family = App::default();
-        by_family.lang = lang_es();
-        by_family.handle_command("/conv take");
-        let mut by_shortcut = App::default();
-        by_shortcut.lang = lang_es();
-        by_shortcut.handle_command("/take");
-
-        assert_eq!(system_messages(&by_family), system_messages(&by_shortcut));
+    fn taking_a_session_is_one_order_and_the_family_spelling_is_gone() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/take");
+        assert!(
+            !system_messages(&app).is_empty(),
+            "the order answers where it always did"
+        );
+        assert!(
+            !crate::tui::command_families::is_known_command("/conv take"),
+            "the family spelling answers nothing"
+        );
     }
 
-    /// `/conv clear` and `/clear` are one order written two ways.
+    /// `/status recap` and `/recap` are one order written two ways.
     #[test]
     fn a_family_spelling_does_the_same_as_its_shortcut() {
         let mut by_shortcut = App::default();
         by_shortcut.lang = lang_es();
-        by_shortcut.handle_command("/clear");
+        by_shortcut.handle_command("/recap");
         let mut by_family = App::default();
         by_family.lang = lang_es();
-        by_family.handle_command("/conv clear");
+        by_family.handle_command("/status recap");
 
         assert!(!last_message(&by_shortcut).trim().is_empty());
         assert_eq!(last_message(&by_shortcut), last_message(&by_family));
@@ -2265,11 +2181,11 @@ mod family_dispatch_tests {
     fn a_bare_family_lists_its_subcommands_and_is_not_a_message() {
         let mut app = App::default();
         app.lang = lang_es();
-        app.handle_command("/conv");
+        app.handle_command("/skills");
 
         let answer = last_message(&app);
-        assert!(answer.contains("/conv new"), "{answer}");
-        assert!(answer.contains("/conv compact"), "{answer}");
+        assert!(answer.contains("/skills on"), "{answer}");
+        assert!(answer.contains("/skills pending"), "{answer}");
         assert_eq!(user_messages(&app), 0, "nothing was sent as a user message");
     }
 
@@ -2279,15 +2195,15 @@ mod family_dispatch_tests {
     fn an_unknown_subcommand_answers_with_the_list() {
         let mut app = App::default();
         app.lang = lang_es();
-        app.handle_command("/conv inventado");
+        app.handle_command("/skills inventado");
 
         let answer = last_message(&app);
         assert!(answer.contains("inventado"), "{answer}");
-        assert!(answer.contains("/conv new"), "{answer}");
+        assert!(answer.contains("/skills on"), "{answer}");
         assert_eq!(user_messages(&app), 0);
     }
 
-    /// While the agent works, `/conv compact` must wait for the turn like
+    /// While the agent works, `/compact undo` must wait for the turn like
     /// `/compact`: the queue keeps the row's spelling, not the family's.
     #[test]
     fn a_family_spelling_is_routed_and_queued_as_its_row() {
@@ -2295,18 +2211,18 @@ mod family_dispatch_tests {
         app.lang = lang_es();
         app.status = AppStatus::Generating;
 
-        app.execute_or_queue_command("/conv compact".to_string());
+        app.execute_or_queue_command("/compact undo".to_string());
         assert!(
             matches!(
                 app.command_queue().peek(),
-                Some(QueuedCommand::SlashCommand(cmd)) if cmd == "/compact"
+                Some(QueuedCommand::SlashCommand(cmd)) if cmd == "/compact undo"
             ),
             "the queue holds the row spelling"
         );
 
         // A family that answers on the screen runs at once, even mid-turn.
-        app.execute_or_queue_command("/conv".to_string());
-        assert!(last_message(&app).contains("/conv new"));
+        app.execute_or_queue_command("/skills".to_string());
+        assert!(last_message(&app).contains("/skills on"));
     }
 }
 

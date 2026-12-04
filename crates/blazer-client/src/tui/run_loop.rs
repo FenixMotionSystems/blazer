@@ -1234,6 +1234,11 @@ where
         if app.poll_mention_inbox() {
             needs_redraw = true;
         }
+        // `/review` writes into a session's chat from its own task, the same
+        // way: the loop only ever picks the answer up.
+        if app.poll_review_inbox() {
+            needs_redraw = true;
+        }
         if app.poll_remote_take_inbox() {
             needs_redraw = true;
         }

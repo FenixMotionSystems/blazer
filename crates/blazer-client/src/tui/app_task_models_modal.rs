@@ -5,19 +5,23 @@ use super::modals::{
     ProviderPickerModal, ProviderPickerSource, TaskModelsModal,
 };
 use super::models::TaskModelPref;
-use super::models::{BlazerClientToml, BlazerClientTomlConnection};
-use super::task_models::{task_model_options, TaskSlot};
+use super::models::{BlazerClientToml, BlazerClientTomlConnection, BlazerClientTomlRecap};
+use super::task_models::{
+    recap_provider_options, recap_settings, task_model_options, TaskSlot, RECAP_OFF,
+};
 use super::App;
 use crate::tui::i18n;
 
 /// The stored form of what the modal currently shows, for the modal's mode
 /// only. Rows that inherit (provider index 0) or carry no model are absent —
 /// an untouched row must not be stamped into the file. The "Por defecto" row
-/// is not a task: it changes `[connection]`, not `[workloads]`.
+/// is not a task: it changes `[connection]`, not `[workloads]`. The Recap row
+/// is not one either: since 03-12 it is a switch as well as a pair, and it
+/// lives in `[recap]` alone (`recap_from_modal`).
 fn workloads_from_modal(modal: &TaskModelsModal) -> super::models::BlazerClientTomlWorkloads {
     let mut out = super::models::BlazerClientTomlWorkloads::default();
     for (i, slot) in modal.rows.iter().enumerate() {
-        if *slot == TaskSlot::Default || modal.provider_index[i] == 0 {
+        if *slot == TaskSlot::Default || *slot == TaskSlot::Recap || modal.provider_index[i] == 0 {
             continue;
         }
         let Some(model) = modal.selected_model_for(i) else {
@@ -35,6 +39,41 @@ fn workloads_from_modal(modal: &TaskModelsModal) -> super::models::BlazerClientT
         entries.insert(slot.as_str().to_string(), pref);
     }
     out
+}
+
+/// Which row a slot occupies in `/models`. The rows are `TaskSlot::ALL` in
+/// order and the option lists are built in that same order, so one index names
+/// the row in both.
+fn modal_row_of(slot: TaskSlot) -> Option<usize> {
+    TaskSlot::ALL.iter().position(|candidate| *candidate == slot)
+}
+
+/// What the Recap row means, as `[recap]` will hold it.
+///
+/// The row is a switch and a pair at once: «(apagado)» is off, «(heredado)» is
+/// on with the session's own model (no pair), and a provider is on with that
+/// pair. Choosing off DROPS the pair — `[recap]` is one home for one state,
+/// and a pair kept behind a «no» would turn itself back on the moment somebody
+/// read it as a preference; choosing a model again is the same gesture that
+/// turned it on the first time.
+fn recap_from_modal(modal: &TaskModelsModal) -> Option<BlazerClientTomlRecap> {
+    let row = modal
+        .rows
+        .iter()
+        .position(|slot| *slot == TaskSlot::Recap)?;
+    let selected = modal.provider_label_for(row);
+    if selected.as_deref() == Some(RECAP_OFF) {
+        return Some(BlazerClientTomlRecap {
+            enabled: Some(false),
+            provider: None,
+            model: None,
+        });
+    }
+    Some(BlazerClientTomlRecap {
+        enabled: Some(true),
+        provider: modal.provider_for(row),
+        model: modal.selected_model_for(row),
+    })
 }
 
 /// Apply the "Por defecto" row to `[connection]`. In direct mode this is the
@@ -113,10 +152,26 @@ impl App {
         );
         let direct_catalog =
             blazer_common::llm::load_keyed_provider_catalog(cwd.as_deref(), &namespaces);
-        let options: Vec<(Vec<String>, Vec<(String, Vec<String>)>)> = TaskSlot::ALL
+        // Read once: the switch below, the prefill and the save all have to be
+        // looking at the same file.
+        let config = Self::load_client_toml_for_write()
+            .ok()
+            .map(|(_, config)| config);
+        let mode = if is_server { "server" } else { "direct" };
+        let recap = config
+            .as_ref()
+            .map(|config| recap_settings(config, mode))
+            .unwrap_or_default();
+        let mut options: Vec<(Vec<String>, Vec<(String, Vec<String>)>)> = TaskSlot::ALL
             .iter()
             .map(|slot| task_model_options(*slot, is_server, &server_providers, &direct_catalog))
             .collect();
+        // The Recap row is a switch as well as a pair (03-12): its provider
+        // list says which state the row is in before the person touches it.
+        if let Some(row) = modal_row_of(TaskSlot::Recap) {
+            let providers = std::mem::take(&mut options[row].0);
+            options[row].0 = recap_provider_options(providers, recap.enabled);
+        }
         let header = if is_server {
             i18n::t(
                 &self.lang,
@@ -128,7 +183,7 @@ impl App {
             i18n::t_simple(&self.lang, "task-models-header-direct").to_string()
         };
         let mut modal = TaskModelsModal::new(is_server, header, options);
-        if let Ok((_, config)) = Self::load_client_toml_for_write() {
+        if let Some(config) = config.as_ref() {
             if let Some(workloads) = config.workloads.as_ref() {
                 let entries = if is_server {
                     &workloads.server
@@ -148,6 +203,17 @@ impl App {
                         modal.set_row(i, pref.provider.as_deref(), pref.model.as_deref());
                     }
                 }
+            }
+        }
+        // The Recap row opens on what `[recap]` says, not on `[workloads]`:
+        // off sits on its «off» entry (whatever pair an older file may still
+        // carry, it is not in force), on sits on its pair, and «on with the
+        // session's own model» sits on «(heredado)». Opening and Escaping
+        // therefore writes nothing at all, because the row already says what
+        // the file says.
+        if let Some(row) = modal_row_of(TaskSlot::Recap) {
+            if recap.enabled {
+                modal.set_row(row, recap.provider.as_deref(), recap.model.as_deref());
             }
         }
         // Server mode: the decision row (the `auto`-mode reviewer) is the
@@ -253,10 +319,13 @@ impl App {
         let Some(providers) = modal.provider_options.get(row) else {
             return false;
         };
+        // The row's own entry, sentinel included: «(heredado)» and the recap's
+        // «(apagado)» are what a row with no provider says, and the picker has
+        // to mark the one the row is actually on.
         let current = self
             .task_picker_provider
             .clone()
-            .or_else(|| modal.provider_for(row));
+            .or_else(|| modal.provider_label_for(row));
         let entries: Vec<ProviderPickerEntry> = providers
             .iter()
             .map(|id| ProviderPickerEntry {
@@ -266,7 +335,7 @@ impl App {
                 detail: String::new(),
                 provider_id: id.clone(),
                 current: current.as_deref() == Some(id.as_str())
-                    || (current.is_none() && id == "(heredado)"),
+                    || (current.is_none() && id == crate::tui::task_models::INHERITED),
                 source: ProviderPickerSource::TaskRow,
                 api_key_configured: true,
                 api_key_env: None,
@@ -309,10 +378,14 @@ impl App {
             return false;
         };
         self.task_picker_provider = Some(provider.to_string());
-        let chosen = (provider != "(heredado)").then_some(provider);
+        // A sentinel is a choice of its own — «(apagado)» on the recap row is
+        // how the automatic recap is turned off — so it lands on the row by
+        // name instead of being read as "no provider" and dropped.
+        let sentinel = crate::tui::task_models::is_row_sentinel(provider);
+        let chosen = (!sentinel).then_some(provider);
         let models = modal.model_options_for_provider(row, chosen);
-        if models.len() <= 1 {
-            return self.finish_task_row(row, chosen, None);
+        if sentinel || models.len() <= 1 {
+            return self.finish_task_row(row, Some(provider), None);
         }
         self.modal = Some(AppModal::ModelPicker(ModelPickerModal {
             title: i18n::t(
@@ -409,16 +482,80 @@ impl App {
     /// is written through to its route (the same route the web's Routing edits)
     /// and a failure is reported instead of being hidden behind a saved file.
     fn save_task_models(&mut self) -> std::result::Result<String, String> {
+        let saved = self.persist_task_models()?;
+        if let Some(connection) = saved.connection {
+            self.connection_snapshot = connection;
+            self.reset_session_model_caches();
+        }
+        if let Some((provider, model)) = saved.decision_route {
+            let updated = Self::update_server_decision_route(
+                provider.as_deref().unwrap_or(""),
+                model.as_deref(),
+            )?;
+            self.update_server_backend_cache(updated);
+        }
+        Ok(saved.path.display().to_string())
+    }
+
+    /// The file half of `save_task_models`: `[workloads]`, `[recap]` and
+    /// `[connection]`, with no server anywhere in it.
+    ///
+    /// Split out because the route push below is the only thing here that needs
+    /// one, and the automatic recap's switch has to be testable without a relay
+    /// to talk to: a test lives on what lands in `client.toml`.
+    fn persist_task_models(&mut self) -> std::result::Result<PersistedTaskModels, String> {
         let (path, mut config) = Self::load_client_toml_for_write()?;
         let Some(AppModal::TaskModels(modal)) = self.modal.as_ref() else {
             return Err("no task-models modal open".to_string());
         };
+        let mode = if modal.is_server { "server" } else { "direct" };
+        // What the file says NOW, read before it is rewritten: the Recap row
+        // only touches `[recap]` when it changes something, which is what keeps
+        // «open /models, press Esc» from rewriting the table.
+        let recap_now = recap_settings(&config, mode);
+        let stale_recap_slot = config
+            .workloads
+            .as_ref()
+            .map(|workloads| {
+                if modal.is_server {
+                    &workloads.server
+                } else {
+                    &workloads.direct
+                }
+            })
+            .is_some_and(|entries| entries.contains_key(TaskSlot::Recap.as_str()));
         let rows = workloads_from_modal(modal);
         let mut all = config.workloads.take().unwrap_or_default();
         if modal.is_server {
             all.server = rows.server;
         } else {
             all.direct = rows.direct;
+        }
+        // The Recap row has one home now. Whatever `[workloads]` said for this
+        // mode is dropped, so the table and the slot can never disagree about
+        // whether the automatic recap runs — an old slot is migrated into
+        // `[recap]` below, before it goes.
+        if modal.is_server {
+            all.server.remove(TaskSlot::Recap.as_str());
+        } else {
+            all.direct.remove(TaskSlot::Recap.as_str());
+        }
+        if let Some(desired) = recap_from_modal(modal) {
+            let unchanged = if desired.enabled == Some(true) {
+                recap_now.enabled
+                    && recap_now.provider == desired.provider
+                    && recap_now.model == desired.model
+            } else {
+                !recap_now.enabled
+            };
+            // Unchanged and no slot: `[recap]` is not written, not even
+            // normalised, so the bytes stay the person's own (comments and key
+            // order included). A slot left from lote 68 is migrated here: the
+            // table takes over the state the slot described, so turning the
+            // recap off still works after the slot is gone.
+            if !unchanged || stale_recap_slot {
+                config.recap = Some(desired);
+            }
         }
         let decision_route = if modal.is_server {
             Some(Self::decision_route_from_modal(modal))
@@ -428,18 +565,11 @@ impl App {
         config.workloads = Some(all);
         apply_default_row(modal, &mut config);
         Self::save_client_toml(&path, &config)?;
-        if let Some(connection) = config.connection.clone() {
-            self.connection_snapshot = connection;
-            self.reset_session_model_caches();
-        }
-        if let Some((provider, model)) = decision_route {
-            let updated = Self::update_server_decision_route(
-                provider.as_deref().unwrap_or(""),
-                model.as_deref(),
-            )?;
-            self.update_server_backend_cache(updated);
-        }
-        Ok(path.display().to_string())
+        Ok(PersistedTaskModels {
+            connection: config.connection.clone(),
+            decision_route,
+            path,
+        })
     }
 
     /// The decision row of the modal as `(provider, model)`, with `(heredado)`
@@ -478,10 +608,12 @@ mod tests {
     fn fixture_options() -> Vec<(Vec<String>, Vec<(String, Vec<String>)>)> {
         // Providers with NO cached model lists, so the model cell is free text
         // in every row — the simplest state for these save/clear tests. One
-        // entry per row of the modal: título, filtro web, visión, recap, la
-        // compactación, el revisor del modo auto y «Por defecto».
+        // entry per row of the modal, in `TaskSlot::ALL` order: título, filtro
+        // web, visión, recap, revisión, la compactación, el revisor del modo
+        // auto y «Por defecto».
         vec![
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
@@ -489,6 +621,42 @@ mod tests {
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
         ]
+    }
+
+    /// Every row is on screen at the size a terminal is most likely to be.
+    /// The modal grows with the rows, and a row nobody can see is a setting
+    /// nobody can change: adding «Revisión» brought the rows to eight and the
+    /// height to thirty lines, which is exactly a common terminal.
+    #[test]
+    fn every_row_is_drawn_on_a_small_terminal() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(AppModal::TaskModels(TaskModelsModal::new(
+            false,
+            "directo".into(),
+            fixture_options(),
+        )));
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::modals::render_task_models_modal(frame, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for slot in TaskSlot::ALL {
+            let label = crate::tui::modals::task_slot_display(&app, slot);
+            assert!(
+                screen.contains(&label),
+                "the «{label}» row is not on screen:\n{screen}"
+            );
+        }
     }
 
     /// The `/models` rows are filled from the same catalogue the agents form
@@ -806,6 +974,327 @@ mod tests {
         assert!(
             screen.contains("auto-mode reviewer"),
             "the row's English name is on screen: {screen:?}"
+        );
+    }
+}
+
+/// What `persist_task_models` left the caller owing: the connection this
+/// process must start using, the server route to push, and the file written.
+struct PersistedTaskModels {
+    path: std::path::PathBuf,
+    connection: Option<BlazerClientTomlConnection>,
+    /// The `auto`-mode reviewer row, which lives on the SERVER — `None` in
+    /// direct mode, where there is nothing to push.
+    decision_route: Option<(Option<String>, Option<String>)>,
+}
+
+/// The automatic recap's row (03-12, block A, point 5): off unless somebody
+/// asked for it, and the row is where they ask.
+///
+/// It is a switch as well as a pair, so it is the one row whose provider list
+/// changes meaning with the state of the file: «(apagado)» while off (nothing
+/// will write a card), «(heredado)» while on (on, with the session's model),
+/// plus the «off» entry so there is a way back from on. Everything it saves
+/// goes to `[recap]`, never to `[workloads]`.
+#[cfg(test)]
+mod recap_row_tests {
+    use super::*;
+    use crate::tui::config_paths::test_override::override_client_config_path;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    struct Fixture {
+        app: App,
+        path: std::path::PathBuf,
+        // After `path`, so both outlive the app: the thread-local override of
+        // the config path, and the directory the file lives in.
+        _guard: crate::tui::config_paths::test_override::Guard,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// A server-mode app on a `client.toml` of this test's own (the
+        /// thread-local override: no parallel test reads or writes this file),
+        /// with one provider on the server so the rows are the same on every
+        /// machine.
+        fn new(text: &str) -> Self {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("client.toml");
+            std::fs::write(&path, text).expect("write the test config");
+            let guard = override_client_config_path(path.clone());
+            let mut app = App::default();
+            app.connection_snapshot.mode = Some("server".into());
+            app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+            app.server_backend_state = Some(
+                serde_json::from_value(serde_json::json!({
+                    "activeProviderId": "local",
+                    "activeProviderLabel": "Local",
+                    "activeModel": "m1",
+                    "providers": [{
+                        "id": "local",
+                        "label": "Local",
+                        "provider": "openai",
+                        "baseUrl": "http://local",
+                        "activeModel": "m1",
+                        "models": ["m1", "m2"]
+                    }]
+                }))
+                .expect("the server view parses"),
+            );
+            Self {
+                app,
+                path,
+                _guard: guard,
+                _dir: dir,
+            }
+        }
+
+        fn open(&mut self) {
+            self.app.open_task_models_modal();
+        }
+
+        fn recap_row(&self) -> usize {
+            let Some(AppModal::TaskModels(modal)) = self.app.modal.as_ref() else {
+                panic!("the /models modal is open");
+            };
+            modal
+                .rows
+                .iter()
+                .position(|slot| *slot == TaskSlot::Recap)
+                .expect("the Recap row exists")
+        }
+
+        fn modal(&self) -> &TaskModelsModal {
+            match self.app.modal.as_ref() {
+                Some(AppModal::TaskModels(modal)) => modal,
+                _ => panic!("the /models modal is open"),
+            }
+        }
+
+        fn put_row(&mut self, provider: Option<&str>, model: Option<&str>) {
+            let row = self.recap_row();
+            match self.app.modal.as_mut() {
+                Some(AppModal::TaskModels(modal)) => modal.set_row(row, provider, model),
+                _ => panic!("the /models modal is open"),
+            }
+        }
+
+        /// The save, up to the file. Esc runs exactly this (and then pushes the
+        /// reviewer's route, which needs a server this test has no reason to
+        /// stand up: what the recap's switch writes is the file).
+        fn save(&mut self) {
+            self.app
+                .persist_task_models()
+                .expect("the file is written");
+        }
+
+        /// Esc closes AND saves `/models` — there is no other key.
+        fn escape(&mut self) {
+            assert!(
+                self.app
+                    .handle_task_models_key(KeyEvent::from(KeyCode::Esc)),
+                "Esc is the save key of /models"
+            );
+        }
+
+        fn file(&self) -> String {
+            std::fs::read_to_string(&self.path).expect("the config file is there")
+        }
+
+        fn saved(&self) -> BlazerClientToml {
+            toml::from_str(&self.file()).expect("the saved config parses")
+        }
+
+        /// The `[recap]` table as it stands in the file, one block of text:
+        /// what the brief asks to keep byte-identical when nothing changed.
+        fn recap_table(&self) -> String {
+            let text = self.file();
+            let start = text.find("[recap]").expect("the recap table is in the file");
+            let rest = &text[start..];
+            let end = rest[1..]
+                .find("\n[")
+                .map(|offset| offset + 1)
+                .unwrap_or(rest.len());
+            rest[..end].trim_end().to_string()
+        }
+
+        fn screen(&mut self) -> String {
+            let theme = crate::tui::theme::Theme::default();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 50)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::tui::modals::render_task_models_modal(frame, &mut self.app, &theme)
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        }
+    }
+
+    /// Off by default: the row says «off», because «(heredado)» would read as
+    /// "on, with the session's model" and no card is coming.
+    #[test]
+    fn with_the_recap_off_the_row_offers_off_instead_of_inherit() {
+        let mut fixture = Fixture::new("");
+        fixture.app.lang = crate::tui::i18n::lang_es();
+        fixture.open();
+        let row = fixture.recap_row();
+        assert_eq!(
+            fixture.modal().provider_options[row].first().map(String::as_str),
+            Some("(apagado)"),
+            "the stored sentinel: {:?}",
+            fixture.modal().provider_options[row]
+        );
+        let screen = fixture.screen();
+        assert!(
+            screen.contains("Apagado"),
+            "and it is drawn in the language being read: {screen:?}"
+        );
+    }
+
+    #[test]
+    fn with_the_recap_off_the_row_says_off_in_english_too() {
+        let mut fixture = Fixture::new("");
+        fixture.app.lang = crate::tui::i18n::lang_en();
+        fixture.open();
+        let screen = fixture.screen();
+        assert!(
+            screen.contains("Off"),
+            "the English word for the off entry: {screen:?}"
+        );
+    }
+
+    /// On, index 0 is «(heredado)» — on, with the session's model — and the
+    /// «off» entry sits right under it: that is the only way back from on.
+    #[test]
+    fn with_the_recap_on_the_row_offers_inherit_and_off() {
+        let mut fixture = Fixture::new("[recap]\nenabled = true\n");
+        fixture.open();
+        let row = fixture.recap_row();
+        assert_eq!(
+            fixture.modal().provider_options[row],
+            vec![
+                "(heredado)".to_string(),
+                "(apagado)".to_string(),
+                "local".to_string()
+            ]
+        );
+        assert_eq!(
+            fixture.modal().provider_for(row),
+            None,
+            "neither sentence is a provider"
+        );
+    }
+
+    /// Choosing a model turns it on and saves it in `[recap]`; the old
+    /// `[workloads].recap` slot (lote 68) is dropped, because the table is the
+    /// one home now.
+    #[test]
+    fn choosing_a_model_writes_the_switch_and_drops_the_old_slot() {
+        let mut fixture = Fixture::new(
+            "[workloads.server.recap]\nprovider = \"local\"\nmodel = \"m1\"\n",
+        );
+        fixture.open();
+        fixture.put_row(Some("local"), Some("m2"));
+        fixture.save();
+
+        let saved = fixture.saved();
+        let recap = saved.recap.expect("[recap] is written");
+        assert_eq!(recap.enabled, Some(true));
+        assert_eq!(recap.provider.as_deref(), Some("local"));
+        assert_eq!(recap.model.as_deref(), Some("m2"));
+        let workloads = saved.workloads.unwrap_or_default();
+        assert!(
+            !workloads.server.contains_key("recap"),
+            "one home now: {:?}",
+            workloads.server
+        );
+    }
+
+    /// Choosing «off» turns it off, and the pair goes with it: a pair kept
+    /// behind a «no» is how a file starts contradicting its own switch.
+    #[test]
+    fn choosing_off_writes_an_explicit_false() {
+        let mut fixture = Fixture::new(
+            "[recap]\nenabled = true\nprovider = \"local\"\nmodel = \"m1\"\n",
+        );
+        fixture.open();
+        fixture.put_row(Some("(apagado)"), None);
+        fixture.save();
+
+        let recap = fixture.saved().recap.expect("[recap] is written");
+        assert_eq!(recap.enabled, Some(false));
+        assert_eq!(recap.provider, None);
+        assert_eq!(recap.model, None);
+    }
+
+    /// Opening `/models` and pressing Esc without touching anything must leave
+    /// the switch exactly as it was: the row already says what the file says,
+    /// so nothing is written over it.
+    #[test]
+    fn opening_and_escaping_leaves_the_recap_table_as_it_was() {
+        let mut fixture = Fixture::new(
+            "# mi configuración\n[recap]\nenabled = true\nprovider = \"local\"\nmodel = \"m1\"\n",
+        );
+        let before = fixture.recap_table();
+        fixture.open();
+        assert_eq!(
+            fixture.modal().provider_for(fixture.recap_row()).as_deref(),
+            Some("local"),
+            "the row opens on the pair the file names"
+        );
+        fixture.save();
+
+        assert_eq!(
+            fixture.recap_table(),
+            before,
+            "the recap's bytes are the person's own"
+        );
+        assert_eq!(fixture.saved().recap.and_then(|recap| recap.enabled), Some(true));
+    }
+
+    /// The wiring the other tests cannot press: Esc really does close and save
+    /// `/models`, and with the recap off it leaves the file without a `[recap]`
+    /// table. Direct mode on purpose — there is no server to push anything to.
+    #[test]
+    fn escape_closes_and_saves_without_inventing_a_recap_table() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("client.toml");
+        std::fs::write(&path, "[ui]\nlang = \"es\"\n").expect("write the test config");
+        let _guard = override_client_config_path(path.clone());
+
+        let mut app = App::default();
+        app.open_task_models_modal();
+        assert!(
+            app.handle_task_models_key(KeyEvent::from(KeyCode::Esc)),
+            "Esc is the save key of /models"
+        );
+        assert!(app.modal.is_none(), "and it closes on a save that worked");
+        let saved: BlazerClientToml =
+            toml::from_str(&std::fs::read_to_string(&path).expect("the file is there")).unwrap();
+        assert!(
+            saved.recap.is_none(),
+            "off is the absence of the table, not a line saying so"
+        );
+    }
+
+    /// The same, with the recap off: Esc must not stamp `enabled = false` into
+    /// a file that never mentioned the table.
+    #[test]
+    fn opening_and_escaping_with_the_recap_off_writes_no_table() {
+        let mut fixture = Fixture::new("[ui]\nlang = \"es\"\n");
+        fixture.open();
+        fixture.save();
+
+        assert!(
+            fixture.saved().recap.is_none(),
+            "off is the absence of the table, not a line saying so: {}",
+            fixture.file()
         );
     }
 }

@@ -412,24 +412,75 @@ mod family_menu_tests {
 
     /// Typing the space after a family name turns the menu into that family's
     /// subcommands, written the family's way — this is what teaches
-    /// `/conv new` without a manual.
+    /// `/model effort` without a manual.
     #[test]
     fn the_menu_offers_the_family_subcommands_while_the_family_is_typed() {
         let mut app = App::default();
-        app.active_session_mut().unwrap().input = "/conv ".to_string();
+        app.active_session_mut().unwrap().input = "/model ".to_string();
 
         let rows = app.filtered_commands();
         let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
         assert_eq!(
             names,
-            vec!["new", "sessions", "rename", "compact", "clear", "rewind", "fork", "take"]
+            vec![
+                "model",
+                "models",
+                "effort",
+                "context",
+                "maxoutput",
+                "toolmode",
+                "generation"
+            ]
         );
-        assert_eq!(app.command_menu_spelling("new"), "/conv new");
+        assert_eq!(app.command_menu_spelling("effort"), "/model effort");
 
-        app.active_session_mut().unwrap().input = "/conv co".to_string();
+        app.active_session_mut().unwrap().input = "/model co".to_string();
         let rows = app.filtered_commands();
         let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
-        assert_eq!(names, vec!["compact"]);
+        assert_eq!(names, vec!["context"]);
+    }
+
+    /// The session has no family, so the menu does not offer one: not a row
+    /// called `/conv`, not a spelling of it, and nothing to pick under `/` or
+    /// `/co` that leads there (03-12).
+    #[test]
+    fn the_slash_menu_offers_no_session_family() {
+        let mut app = App::default();
+        for typed in ["/", "/c", "/co", "/con", "/conv", "/conv "] {
+            app.active_session_mut().unwrap().input = typed.to_string();
+            let rows = app.filtered_commands();
+            for index in rows {
+                let spec = &COMMANDS[index];
+                assert_ne!(spec.name, "conv", "{typed} offers /conv");
+                for token in spec.tokens() {
+                    assert_ne!(token, "conv", "{typed} offers /conv as a spelling");
+                }
+            }
+        }
+        // And the session orders are still there, each by its own name.
+        for typed in [
+            "/new", "/fork", "/take", "/rewind", "/compact", "/clear", "/sessions",
+        ] {
+            app.active_session_mut().unwrap().input = typed.to_string();
+            let rows = app.filtered_commands();
+            let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
+            assert!(
+                names.contains(&typed.trim_start_matches('/')),
+                "{typed} does not reach its own row: {names:?}"
+            );
+        }
+        // `/rename` is a key in the picker now, so the menu does not offer it
+        // while it is being typed either (03-12).
+        for typed in ["/", "/re", "/ren", "/rn", "/rename"] {
+            app.active_session_mut().unwrap().input = typed.to_string();
+            for index in app.filtered_commands() {
+                let spec = &COMMANDS[index];
+                assert_ne!(spec.name, "rename", "{typed} offers /rename");
+                for token in spec.tokens() {
+                    assert_ne!(token, "rename", "{typed} offers /rename as a spelling");
+                }
+            }
+        }
     }
 
     /// 17-11: «/server on no hace nada», nor `/provider opencode-go`.

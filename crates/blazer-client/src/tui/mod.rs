@@ -181,6 +181,7 @@ mod app_provider_picker;
 mod app_recap;
 mod app_remote;
 mod app_remote_files;
+mod app_review;
 mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
@@ -863,10 +864,14 @@ pub struct App {
     recap_inflight: std::collections::HashSet<String>,
     /// Where the background call leaves its result for the loop.
     recap_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_recap::RecapOutcome>>>,
-    /// `/conv take` answers: the request runs on the runtime (it used to
+    /// `/review` (see `app_review`): sessions with a review in flight, and
+    /// where the background call leaves its answer for the loop.
+    review_inflight: std::collections::HashSet<String>,
+    review_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_review::ReviewOutcome>>>,
+    /// `/take` answers: the request runs on the runtime (it used to
     /// freeze the TUI for up to 20 s) and leaves its answer here for the loop.
     remote_take_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_remote::RemoteTakeOutcome>>>,
-    /// Sessions with a `/conv take` in flight, so a second order says so
+    /// Sessions with a `/take` in flight, so a second order says so
     /// instead of posting the same request again.
     remote_take_inflight: std::collections::HashSet<String>,
     /// The "no recap model configured" notice is shown once per run.
@@ -957,13 +962,13 @@ pub struct App {
     pub(crate) deck: deck::DeckState,
     /// Copies of sessions that belong to another computer, as the server last
     /// listed them. The picker shows them next to the local ones, and opening
-    /// one brings it here read-only until `/conv take` says otherwise.
+    /// one brings it here read-only until `/take` says otherwise.
     pub(crate) remote_copies: Vec<app_remote::RemoteCopyRow>,
     /// A copy waiting for the person to say in which folder to continue, when
     /// the one the session worked in does not exist here. Never created on its
     /// own: `is_dir` is checked before anything is unpacked.
     pub(crate) pending_remote_copy: Option<app_remote::PendingRemoteCopy>,
-    /// A `/conv take` of a session whose owner is away, waiting for the yes
+    /// A `/take` of a session whose owner is away, waiting for the yes
     /// that moves it. Nothing happens without it.
     pub(crate) pending_take: Option<app_remote::PendingTake>,
     /// `/take` between two windows of this machine (D2): the request this
@@ -1163,6 +1168,8 @@ impl Default for App {
             session_title_attempts: std::collections::HashMap::new(),
             recap_inflight: std::collections::HashSet::new(),
             recap_inbox: std::sync::Arc::default(),
+            review_inflight: std::collections::HashSet::new(),
+            review_inbox: std::sync::Arc::default(),
             remote_take_inbox: std::sync::Arc::default(),
             remote_take_inflight: std::collections::HashSet::new(),
             probe_busy: false,
@@ -1391,9 +1398,10 @@ impl App {
         Some(inner.unwrap_or_else(|| key.to_string()))
     }
 
-    /// Window/tab title. `/rename` already owns the durable manual session
-    /// title, so the terminal follows that same source of truth rather than
-    /// introducing a second setting that could drift from the top bar.
+    /// Window/tab title. Renaming from the session picker (`Ctrl+R`) already
+    /// owns the durable manual session title, so the terminal follows that same
+    /// source of truth rather than introducing a second setting that could
+    /// drift from the top bar.
     pub(crate) fn terminal_title(&self) -> String {
         self.active_session()
             .and_then(|state| state.session.as_ref())
@@ -2055,7 +2063,7 @@ impl App {
         // A near-miss of a real command is answered here, without a model
         // round trip: `/mdoe auto` used to reach the model and title the
         // session. A path (`/etc/hosts`) has no suggestion and falls through.
-        // Families count as commands: `/conv` is an order, not a message.
+        // Families count as commands: `/tools` is an order, not a message.
         let known_command = crate::tui::command_families::is_known_command(&user_input);
         if !internal_mailbox_turn && !known_command {
             if let Some(message) = unknown_command_reply(&self.lang, first_token) {

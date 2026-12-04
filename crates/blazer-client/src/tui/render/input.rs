@@ -491,7 +491,7 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
     for (visual_idx, &cmd_idx) in filtered.iter().enumerate() {
         let spec = &COMMANDS[cmd_idx];
         let (name, short, desc) = (spec.name, spec.short, spec.desc);
-        // Inside a family the menu teaches its spelling (`/conv new`), not
+        // Inside a family the menu teaches its spelling (`/model effort`), not
         // the row's own name.
         let spelling = app.command_menu_spelling(name);
         let is_sel = visual_idx == selected;
