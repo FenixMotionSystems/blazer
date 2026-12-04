@@ -1,6 +1,5 @@
 //! Which model this TUI asks for, per task, and how that resolves against the
-//! current connection mode. See
-//! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
+//! current connection mode.
 
 use super::app_context_metrics::resolve_context_from_map;
 use super::models::{

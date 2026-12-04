@@ -9,7 +9,7 @@
 //! polling; reopening shows the same code.
 //!
 //! Direct mode is a different flow (browser + loopback callback) and is not this
-//! module's job — see `docs/specs/2026-08-15-chatgpt-oauth-wiring-design.md` §6.
+//! module's job.
 
 use super::*;
 

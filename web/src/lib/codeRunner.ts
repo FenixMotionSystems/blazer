@@ -22,8 +22,7 @@
  *    What the worker model DOES buy: terminate() always stops a runaway loop,
  *    and the ~12 MB engine loads lazily on first Python run. There is no
  *    stdin: `input()` raises, exactly like ChatGPT's runner. Interactive
- *    snippets are what the (future) server-side PTY endpoint is for — see
- *    docs/web-run-endpoint-spec.md.
+ *    snippets are what a future server-side PTY endpoint is for.
  */
 
 export type RunnableLang = 'js' | 'python';

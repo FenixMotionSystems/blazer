@@ -14,8 +14,7 @@
  *        { type: 'error', text: string }
  *
  * There is no stdin: `input()` raises OSError, same as ChatGPT's runner.
- * Interactive snippets are what the server-side PTY endpoint is for
- * (docs/web-run-endpoint-spec.md).
+ * Interactive snippets are what a future server-side PTY endpoint is for.
  */
 
 let pyodideReady = null;
