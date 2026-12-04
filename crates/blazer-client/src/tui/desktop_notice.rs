@@ -24,6 +24,13 @@
 //! group, and `History.Remove` for the Action Center's copy; macOS's
 //! `osascript` gives nothing back, so a notice shown there is never taken back
 //! (see `MacNotifier`).
+//!
+//! And no notice is sticky (04-12). A permission used to be shown with
+//! `critical` urgency, which in GNOME means «stay on screen until somebody
+//! closes you»: the card of a permission answered in the first minute was
+//! still there hours later. Every notice is now `normal` and carries a
+//! deadline of its own ([`NOTICE_TIMEOUT_MS`]); taking it back early is the
+//! other half, and happens when the news stops being true.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -35,6 +42,11 @@ pub(crate) struct DesktopNotice {
     pub title: String,
     pub body: String,
     /// Waiting on the person (a permission or a question), not just news.
+    ///
+    /// It never makes a notice louder on the desktop: every notice is normal
+    /// and expires on its own (04-12). kitty reads it as the urgency of the
+    /// line it draws and then drops (`u=2`), and the tests read it as the mark
+    /// of an ask.
     pub urgent: bool,
 }
 
@@ -260,9 +272,9 @@ pub(crate) fn deliver_native(notice: &DesktopNotice) {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let urgency = if notice.urgent { "critical" } else { "normal" };
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Blazer", "-u", urgency, &notice.title, &notice.body])
+        let (program, args) = notify_send_command(notice, false);
+        let _ = std::process::Command::new(program)
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -342,47 +354,85 @@ fn on_path(program: &str) -> bool {
     })
 }
 
+/// How long a notice claims the screen before the desktop puts it away.
+///
+/// Every notice says this, on every path (04-12). A notice is a nudge: what it
+/// announces has its own place (the session, the web chat, the agent's
+/// report), and a card that stays until it is closed is one the person has to
+/// clean up by hand.
+const NOTICE_TIMEOUT_MS: u32 = 10_000;
+
+/// The urgency every notice asks the desktop's notification server for.
+///
+/// `critical` is what makes GNOME keep a notice on screen until it is closed:
+/// nobody asked for a modal, and a permission answered in the first minute
+/// must not leave a card behind all afternoon (04-12).
+const NOTICE_URGENCY: &str = "normal";
+/// The same, as the freedesktop hint's byte (`1` = normal, `2` = critical).
+const NOTICE_URGENCY_HINT: u8 = 1;
+
+/// The `notify-send` command line that shows `notice`, as `(program, args)`.
+///
+/// `printed_id` adds `-p`, whose answer is the id `CloseNotification` needs.
+/// The same line serves the TUI (`spawn_show`, which reads that id) and the
+/// host with no screen (`deliver_native`, which does not), so the two can
+/// never disagree about how loud or how long a notice is — or whether it
+/// leaves at all.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn notify_send_command(notice: &DesktopNotice, printed_id: bool) -> (&'static str, Vec<String>) {
+    let mut args = vec!["-a".to_string(), "Blazer".to_string()];
+    if printed_id {
+        args.push("-p".to_string());
+    }
+    args.extend([
+        "-u".to_string(),
+        NOTICE_URGENCY.to_string(),
+        "-t".to_string(),
+        NOTICE_TIMEOUT_MS.to_string(),
+        notice.title.clone(),
+        notice.body.clone(),
+    ]);
+    ("notify-send", args)
+}
+
+/// The `gdbus` command line that shows `notice` and prints the id as its
+/// answer. Preferred when it is on `PATH`, because the id comes back in the
+/// method reply instead of in a `-p` flag.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn gdbus_show_command(notice: &DesktopNotice) -> (&'static str, Vec<String>) {
+    let hints = format!("{{'urgency': <byte {NOTICE_URGENCY_HINT}>}}");
+    let args = vec![
+        "call".to_string(),
+        "--session".to_string(),
+        "--dest".to_string(),
+        "org.freedesktop.Notifications".to_string(),
+        "--object-path".to_string(),
+        "/org/freedesktop/Notifications".to_string(),
+        "--method".to_string(),
+        "org.freedesktop.Notifications.Notify".to_string(),
+        "Blazer".to_string(),
+        "0".to_string(),
+        String::new(),
+        notice.title.clone(),
+        notice.body.clone(),
+        "[]".to_string(),
+        hints,
+        NOTICE_TIMEOUT_MS.to_string(),
+    ];
+    ("gdbus", args)
+}
+
 /// Start the notice. `gdbus` when it is there (the answer is the id), and the
 /// old `notify-send` otherwise, now asking it to print the id (`-p`).
 #[cfg(all(unix, not(target_os = "macos")))]
 fn spawn_show(notice: &DesktopNotice) -> Option<std::process::Child> {
-    let mut command = if on_path("gdbus") {
-        let urgency = if notice.urgent { 2 } else { 1 };
-        let hints = format!("{{'urgency': <byte {urgency}>}}");
-        let mut command = std::process::Command::new("gdbus");
-        command.args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.Notify",
-            "Blazer",
-            "0",
-            "",
-            notice.title.as_str(),
-            notice.body.as_str(),
-            "[]",
-            hints.as_str(),
-            "-1",
-        ]);
-        command
+    let (program, args) = if on_path("gdbus") {
+        gdbus_show_command(notice)
     } else {
-        let mut command = std::process::Command::new("notify-send");
-        command.args([
-            "-a",
-            "Blazer",
-            "-p",
-            "-u",
-            if notice.urgent { "critical" } else { "normal" },
-            notice.title.as_str(),
-            notice.body.as_str(),
-        ]);
-        command
+        notify_send_command(notice, true)
     };
-    command
+    std::process::Command::new(program)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -466,6 +516,11 @@ fn spawn_close(id: u32) {
 /// has no dependency-free entry point in this tree, so the toast is asked for
 /// through the PowerShell that ships with Windows: the script is fixed and the
 /// words travel in the environment, so no quote in a permission can rewrite it.
+///
+/// It asks for no `scenario` and no `duration`: a plain `ToastGeneric` is a
+/// banner Windows takes away by itself (`long` would keep it ~25 s on screen),
+/// and nothing here makes it a reminder (04-12). Its copy in the Action Center
+/// is what the handle above exists to remove.
 ///
 /// **None of this can be compiled or run on Linux** (this worktree's machine):
 /// the WinRT activation, the AppUserModelID (`Blazer.TUI`) an unpackaged
@@ -565,6 +620,11 @@ fn spawn_powershell(script: &str, environment: &[(&str, &str)]) {
 /// back: a notice shown here stays in Notification Center until the person
 /// clears it (03-12). That is a limit of the tool, not of the rules above, and
 /// it is why `show` returns no handle.
+///
+/// Nothing to change for 04-12 either: `display notification` takes no
+/// urgency and no timeout, and macOS shows it as a banner that leaves by
+/// itself. Whether it then stays in Notification Center is the person's own
+/// setting for Blazer, not ours to override.
 #[cfg(target_os = "macos")]
 pub(crate) struct MacNotifier;
 
@@ -1045,6 +1105,78 @@ mod tests {
     fn a_summary_is_the_first_real_line_cut_short() {
         assert_eq!(summary_line("\n  hola mundo  \nmás", 50), "hola mundo");
         assert_eq!(summary_line("abcdefghij", 4), "abcd…");
+    }
+
+    // -----------------------------------------------------------------
+    // 04-12: no notice is sticky
+    // -----------------------------------------------------------------
+
+    /// The value that follows `flag`, for reading a command line back.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        let at = args.iter().position(|arg| arg == flag)?;
+        args.get(at + 1).map(String::as_str)
+    }
+
+    /// A permission is the loudest thing a notice says, and it used to say it
+    /// with `-u critical`: in GNOME that stays on screen until the person
+    /// closes it, so a permission answered in the first minute left a card
+    /// behind all afternoon (04-12). No notice is a modal: normal urgency, and
+    /// a deadline of its own, on every path.
+    ///
+    /// The builders read here are the ones `spawn_show` (the TUI) and
+    /// `deliver_native` (the host with no screen) hand to the desktop, so this
+    /// test speaks for both.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn no_notice_asks_the_desktop_to_keep_it() {
+        let urgent = DesktopNotice {
+            title: "Blazer · agente-1".into(),
+            body: "Espera tu permiso para skill_write".into(),
+            urgent: true,
+        };
+
+        let (program, args) = notify_send_command(&urgent, true);
+        assert_eq!(program, "notify-send");
+        assert_eq!(
+            value_after(&args, "-u"),
+            Some("normal"),
+            "urgency: {args:?}"
+        );
+        assert_eq!(
+            value_after(&args, "-t"),
+            Some("10000"),
+            "an expiry of its own: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "-p"),
+            "the id is what lets it be taken back: {args:?}"
+        );
+
+        let (program, args) = gdbus_show_command(&urgent);
+        assert_eq!(program, "gdbus");
+        assert!(
+            args.iter().any(|arg| arg == "{'urgency': <byte 1>}"),
+            "normal urgency: {args:?}"
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("10000"),
+            "expire_timeout, never -1: {args:?}"
+        );
+
+        // A turn that ended was already quiet; it stays quiet, and now also
+        // time-limited.
+        let news = DesktopNotice {
+            urgent: false,
+            ..urgent.clone()
+        };
+        let (_, args) = notify_send_command(&news, false);
+        assert_eq!(value_after(&args, "-t"), Some("10000"), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "-p"),
+            "no id asked for: {args:?}"
+        );
     }
 
     // -----------------------------------------------------------------
