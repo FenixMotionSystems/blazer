@@ -241,51 +241,6 @@ fn barred(notice: &DesktopNotice) -> bool {
     false
 }
 
-/// The same notice, through the desktop's own notifier only — never through
-/// the terminal.
-///
-/// The host (MCP, `blazer agents`) owns its stdout: it carries JSON-RPC lines
-/// or a report. Writing an OSC sequence there would put terminal escapes in
-/// the middle of the protocol, so a child agent's notice goes to notify-send
-/// (or osascript) and nowhere else. This host's notices are not withdrawn:
-/// the child that asked for one is gone by the time it stops being true.
-pub(crate) fn deliver_native(notice: &DesktopNotice) {
-    // A test build never rings the person's desktop notifier. The suite once
-    // put real notices on the screen (01-12); the door records the request and
-    // stops. See `crate::tui::machine_guard`.
-    if barred(notice) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "display notification {:?} with title {:?}",
-            escape_safe(&notice.body),
-            escape_safe(&notice.title)
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let (program, args) = notify_send_command(notice, false);
-        let _ = std::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(any(unix, target_os = "macos")))]
-    {
-        let _ = notice;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Linux: the desktop's notification server, over D-Bus
 // ---------------------------------------------------------------------------
@@ -373,25 +328,24 @@ const NOTICE_URGENCY_HINT: u8 = 1;
 
 /// The `notify-send` command line that shows `notice`, as `(program, args)`.
 ///
-/// `printed_id` adds `-p`, whose answer is the id `CloseNotification` needs.
-/// The same line serves the TUI (`spawn_show`, which reads that id) and the
-/// host with no screen (`deliver_native`, which does not), so the two can
-/// never disagree about how loud or how long a notice is — or whether it
-/// leaves at all.
+/// `-p` is not optional: its answer is the id `CloseNotification` needs, and
+/// every notice here is taken back the moment it stops being true. The same
+/// line serves the TUI (`spawn_show`, which reads that id) and the agent host
+/// with no screen (the same notifier), so the two cannot disagree about how
+/// loud, how long, or for how long a notice stays.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn notify_send_command(notice: &DesktopNotice, printed_id: bool) -> (&'static str, Vec<String>) {
-    let mut args = vec!["-a".to_string(), "Blazer".to_string()];
-    if printed_id {
-        args.push("-p".to_string());
-    }
-    args.extend([
+fn notify_send_command(notice: &DesktopNotice) -> (&'static str, Vec<String>) {
+    let args = vec![
+        "-a".to_string(),
+        "Blazer".to_string(),
+        "-p".to_string(),
         "-u".to_string(),
         NOTICE_URGENCY.to_string(),
         "-t".to_string(),
         NOTICE_TIMEOUT_MS.to_string(),
         notice.title.clone(),
         notice.body.clone(),
-    ]);
+    ];
     ("notify-send", args)
 }
 
@@ -429,7 +383,7 @@ fn spawn_show(notice: &DesktopNotice) -> Option<std::process::Child> {
     let (program, args) = if on_path("gdbus") {
         gdbus_show_command(notice)
     } else {
-        notify_send_command(notice, true)
+        notify_send_command(notice)
     };
     std::process::Command::new(program)
         .args(args)
@@ -1073,7 +1027,8 @@ mod tests {
 
     /// Before the barrier, a notice queued off-screen went to `notify-send`
     /// (or `osascript`) in the test process itself. It must stop at the door,
-    /// and no notifier may run.
+    /// and no notifier may run. The door is the one the product's own
+    /// notifier walks through, including the one a host with no screen uses.
     #[test]
     fn a_test_build_never_rings_the_desktop_notifier() {
         let sentinels = crate::tui::machine_guard_tests::Sentinels::install();
@@ -1084,7 +1039,7 @@ mod tests {
             urgent: true,
         };
 
-        deliver_native(&notice);
+        let _ = system_notifier().show(&notice);
 
         let asked = blazer_common::machine_guard::attempts();
         assert!(
@@ -1124,8 +1079,8 @@ mod tests {
     /// behind all afternoon (04-12). No notice is a modal: normal urgency, and
     /// a deadline of its own, on every path.
     ///
-    /// The builders read here are the ones `spawn_show` (the TUI) and
-    /// `deliver_native` (the host with no screen) hand to the desktop, so this
+    /// The builders read here are the ones this notifier hands to the desktop,
+    /// and the TUI and the host with no screen both show through it, so this
     /// test speaks for both.
     #[test]
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1136,7 +1091,7 @@ mod tests {
             urgent: true,
         };
 
-        let (program, args) = notify_send_command(&urgent, true);
+        let (program, args) = notify_send_command(&urgent);
         assert_eq!(program, "notify-send");
         assert_eq!(
             value_after(&args, "-u"),
@@ -1166,16 +1121,16 @@ mod tests {
         );
 
         // A turn that ended was already quiet; it stays quiet, and now also
-        // time-limited.
+        // time-limited — and it is taken back too, so its id is asked for.
         let news = DesktopNotice {
             urgent: false,
             ..urgent.clone()
         };
-        let (_, args) = notify_send_command(&news, false);
+        let (_, args) = notify_send_command(&news);
         assert_eq!(value_after(&args, "-t"), Some("10000"), "{args:?}");
         assert!(
-            !args.iter().any(|arg| arg == "-p"),
-            "no id asked for: {args:?}"
+            args.iter().any(|arg| arg == "-p"),
+            "every notice is taken back, so every notice asks for its id: {args:?}"
         );
     }
 
