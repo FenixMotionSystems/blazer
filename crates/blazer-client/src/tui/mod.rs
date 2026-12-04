@@ -25,6 +25,7 @@ mod app_chatgpt_modal;
 mod app_click;
 mod app_client_config;
 mod app_command_menu;
+mod mention_fetch;
 mod mentions;
 mod commands;
 pub(crate) mod rehome;
@@ -662,9 +663,10 @@ pub struct App {
 
     // @ mentions popup
     mention_popup_selected: Option<usize>,
-    /// Everything `@` can cite: the project's files and this machine's
-    /// documents under `~/.blazer`. One list because it is one gesture; each
-    /// row says where it comes from (`mentions.rs`).
+    /// Everything `@` can cite: the project's files, this machine's documents
+    /// under `~/.blazer`, and — in server mode — what the server's library
+    /// holds. One list because it is one gesture; each row says where it comes
+    /// from (`mentions.rs`).
     mention_hits: Vec<mentions::MentionHit>,
     /// The project folder `mention_hits` was walked from, so a cached index is
     /// told apart from a stale one.
@@ -672,6 +674,18 @@ pub struct App {
     /// When that walk happened: a file created since is worth seeing without
     /// restarting, so the index is rebuilt when it is old.
     mention_indexed_at: Option<std::time::Instant>,
+    /// The server's library, fetched when `@` opens in server mode. Empty in
+    /// direct mode, where there is no server to ask.
+    server_mentions: Vec<mentions::MentionHit>,
+    /// What a background fetch left for the event loop to collect. A channel
+    /// would need the sender everywhere the run loop is built; this is the
+    /// shape `recap_inbox` already has.
+    mention_inbox: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<mentions::MentionHit>, String>>>>,
+    /// A server item that was picked and is being fetched. One slot, like the
+    /// library's: picking another before the first lands replaces it.
+    citation_inbox: std::sync::Arc<
+        std::sync::Mutex<Option<Result<std::path::PathBuf, String>>>,
+    >,
 
     // WebSocket command sender for server mode (used to forward approvals/rejections)
     server_ws_tx: Option<tokio::sync::mpsc::UnboundedSender<WsMessage>>,
@@ -1078,6 +1092,9 @@ impl Default for App {
             mention_hits: Vec::new(),
             mention_root: None,
             mention_indexed_at: None,
+            server_mentions: Vec::new(),
+            mention_inbox: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            citation_inbox: std::sync::Arc::new(std::sync::Mutex::new(None)),
             server_ws_tx: None,
             exit_prompt_until: None,
             esc_clear_armed_until: None,

@@ -588,6 +588,7 @@ esc-remove-last = Esc quita último
 commands-title = Comandos
 no-matches = Sin coincidencias
 mention-title = @ Adjuntar
+mention-server-failed = La biblioteca del servidor no ha respondido
 mention-too-many = Un mensaje lleva como mucho 10 archivos; quita alguno antes de añadir otro
 mode-picker-title = 🤖 Cambiar Modo
 

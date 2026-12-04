@@ -109,6 +109,7 @@ impl App {
                 label,
                 path: Some(absolute),
                 origin: mentions::MentionOrigin::Project,
+                remote: None,
                 image,
             });
         }
@@ -144,19 +145,30 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The hit at a position of the menu.
+    /// The hit at a position of the menu: this machine's first, then the
+    /// server's. One list for the person, two stores here because one of them
+    /// arrives over the network.
     pub(super) fn mention_at(&self, index: usize) -> Option<&mentions::MentionHit> {
-        self.mention_hits.get(index)
+        self.mention_hits
+            .get(index)
+            .or_else(|| index.checked_sub(self.mention_hits.len()).and_then(|i| self.server_mentions.get(i)))
     }
 
     /// The rows that match the filter, best first, as positions in
     /// [`App::mention_at`].
     pub(super) fn filtered_mentions(&self) -> Vec<usize> {
         let filter = self.get_mention_filter();
-        mentions::rank_labels(self.mention_hits.iter().map(|hit| hit.label.as_str()), &filter)
+        mentions::rank_labels(
+            self.mention_hits
+                .iter()
+                .map(|hit| hit.label.as_str())
+                .chain(self.server_mentions.iter().map(|hit| hit.label.as_str())),
+            &filter,
+        )
     }
 
-    /// Open the `@` menu: build the index of what this machine can cite.
+    /// Open the `@` menu: build the index and, in server mode, ask the server
+    /// for its library in the background. The two arrive as one list.
     pub(super) fn open_mention_popup(&mut self) {
         // Only at the start of a word: an address typed in passing is not a
         // mention, and the menu stays shut.
@@ -169,15 +181,105 @@ impl App {
             return;
         }
         self.build_mention_index();
+        self.request_server_mentions();
         let mentions = self.filtered_mentions();
         self.mention_popup_selected = if mentions.is_empty() { None } else { Some(0) };
+    }
+
+    /// Ask the server for its library, off the event loop.
+    ///
+    /// Nothing here opens a connection in direct mode: there is no server to
+    /// ask, and a menu that hangs is worse than a menu without that section.
+    pub(super) fn request_server_mentions(&mut self) {
+        let Some(base) = self.mention_server_base() else {
+            self.server_mentions.clear();
+            return;
+        };
+        let token = self.server_api_token_snapshot();
+        let lang = crate::tui::i18n::code(&self.lang).to_string();
+        let inbox = self.mention_inbox.clone();
+        tokio::spawn(async move {
+            let result = crate::tui::mention_fetch::fetch_library(&base, token.as_deref(), &lang).await;
+            if let Ok(mut slot) = inbox.lock() {
+                *slot = Some(result);
+            }
+        });
+    }
+
+    /// The server to ask, when this session is connected to one.
+    fn mention_server_base(&self) -> Option<String> {
+        if self.resolved_connection_mode_snapshot() != "server" {
+            return None;
+        }
+        let url = self.resolved_server_url_snapshot();
+        if url.trim().is_empty() {
+            None
+        } else {
+            Some(url)
+        }
+    }
+
+    /// Pick up whatever the background fetches left: the server's library, and
+    /// a picked server file that has just landed. Returns whether anything
+    /// changed, so the loop knows to redraw.
+    pub(super) fn poll_mention_inbox(&mut self) -> bool {
+        // Taken out first, so the lock is not held while the app is edited.
+        let library = self
+            .mention_inbox
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let fetched = self
+            .citation_inbox
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let mut changed = false;
+        if let Some(result) = library {
+            match result {
+                Ok(hits) => {
+                    self.server_mentions = hits;
+                    if self.mention_popup_selected.is_some()
+                        && self.filtered_mentions().is_empty()
+                    {
+                        self.mention_popup_selected = None;
+                    }
+                }
+                Err(error) => {
+                    // Said once, as a system line: the menu still works for
+                    // everything on this machine.
+                    let notice = format!("{}: {error}", tr!(self, "mention-server-failed"));
+                    self.push_system_message(notice);
+                }
+            }
+            changed = true;
+        }
+        if let Some(result) = fetched {
+            match result {
+                Ok(path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    if is_image_path(&path) {
+                        self.attach_image_at_cursor(path);
+                    } else {
+                        self.attach_citation_at_cursor(path);
+                    }
+                }
+                Err(error) => {
+                    let notice = format!("{}: {error}", tr!(self, "mention-server-failed"));
+                    self.push_system_message(notice);
+                }
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// A chosen row becomes what `@` means: the thing itself, with its content.
     ///
     /// A picture rides as an image attachment of the turn; anything else is a
     /// citation, whose text the core puts in the message (`blazer_core::
-    /// citations`).
+    /// citations`). A server item is fetched first, into this session's
+    /// assets — from then on it is a file on this machine like any other.
     pub(super) fn accept_mention(&mut self) {
         let listed = self.filtered_mentions();
         let selected = self.mention_popup_selected.unwrap_or(0);
@@ -187,6 +289,10 @@ impl App {
         let Some(hit) = self.mention_at(index).cloned() else {
             return;
         };
+        if let Some(remote) = hit.remote.clone() {
+            self.start_remote_mention(&remote);
+            return;
+        }
         let Some(path) = hit.path.clone() else {
             return;
         };
@@ -208,6 +314,49 @@ impl App {
         } else {
             self.attach_citation_at_cursor(path);
         }
+    }
+
+    /// Fetch a server item in the background; the marker appears when it lands
+    /// (`poll_mention_inbox`).
+    fn start_remote_mention(&mut self, remote: &mentions::RemoteItem) {
+        let Some(base) = self.mention_server_base() else {
+            self.push_system_message(tr!(self, "mention-server-failed"));
+            return;
+        };
+        let token = self.server_api_token_snapshot();
+        let destination = self.mention_download_path(remote);
+        let Some(destination) = destination else {
+            self.push_system_message(tr!(self, "mention-server-failed"));
+            return;
+        };
+        let inbox = self.citation_inbox.clone();
+        let remote = remote.clone();
+        tokio::spawn(async move {
+            let result = crate::tui::mention_fetch::download(
+                &base,
+                token.as_deref(),
+                &remote,
+                &destination,
+            )
+            .await;
+            if let Ok(mut slot) = inbox.lock() {
+                *slot = Some(result);
+            }
+        });
+        self.remove_mention_fragment();
+    }
+
+    /// Where a fetched item is written: this session's own assets, under the
+    /// name the person knows. `None` when the session cannot say where.
+    pub(super) fn mention_download_path(&self, remote: &mentions::RemoteItem) -> Option<std::path::PathBuf> {
+        let session_id = self.active_session_id.clone()?;
+        Some(
+            self.session_store_dir()
+                .join(session_id)
+                .join("assets")
+                .join("user")
+                .join(crate::tui::mention_fetch::safe_name(&remote.name)),
+        )
     }
 
     /// Take `@…` out of the line; the cursor stays where the person named it,

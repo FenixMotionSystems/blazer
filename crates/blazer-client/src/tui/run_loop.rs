@@ -1229,6 +1229,9 @@ where
         if app.poll_recap_inbox() {
             needs_redraw = true;
         }
+        if app.poll_mention_inbox() {
+            needs_redraw = true;
+        }
         if app.poll_remote_take_inbox() {
             needs_redraw = true;
         }

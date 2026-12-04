@@ -29,6 +29,8 @@ pub(crate) enum MentionOrigin {
     Project,
     /// A note or document this machine keeps for the agent, under `~/.blazer`.
     Blazer,
+    /// Something the server's library holds (only in server mode).
+    Server,
 }
 
 impl MentionOrigin {
@@ -39,6 +41,8 @@ impl MentionOrigin {
             (Self::Project, _) => "project",
             (Self::Blazer, "es") => "blazer",
             (Self::Blazer, _) => "blazer",
+            (Self::Server, "es") => "servidor",
+            (Self::Server, _) => "server",
         }
     }
 }
@@ -54,9 +58,21 @@ pub(crate) struct MentionHit {
     /// on the server, which is fetched when it is picked.
     pub(crate) path: Option<PathBuf>,
     pub(crate) origin: MentionOrigin,
+    /// Identity of a server item, for the fetch that turns it into a local file.
+    pub(crate) remote: Option<RemoteItem>,
     /// Whether the bytes are a picture, which rides as an image attachment
     /// instead of as text.
     pub(crate) image: bool,
+}
+
+/// A library item that lives on the server.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteItem {
+    pub(crate) session_id: String,
+    pub(crate) item_id: String,
+    /// `model` for what an agent published, `user` for an upload.
+    pub(crate) origin: String,
+    pub(crate) name: String,
 }
 
 /// Accents and case out of the way, the same fold the web's filter does.
@@ -213,6 +229,7 @@ pub(crate) fn blazer_documents(
             label: "SKILLS.md".to_string(),
             path: Some(skills),
             origin: MentionOrigin::Blazer,
+            remote: None,
             image: false,
         });
     }
@@ -255,6 +272,7 @@ fn collect_files(root: &Path, base: &Path, hits: &mut Vec<MentionHit>, cap: usiz
             label,
             path: Some(path),
             origin: MentionOrigin::Blazer,
+            remote: None,
             image,
         });
     }
@@ -269,6 +287,7 @@ mod tests {
             label: label.to_string(),
             path: Some(PathBuf::from(format!("/tmp/{label}"))),
             origin: MentionOrigin::Project,
+            remote: None,
             image: false,
         }
     }
@@ -376,5 +395,7 @@ mod tests {
     fn each_origin_says_where_it_comes_from_in_both_languages() {
         assert_eq!(MentionOrigin::Project.label("es"), "proyecto");
         assert_eq!(MentionOrigin::Project.label("en"), "project");
+        assert_eq!(MentionOrigin::Server.label("es"), "servidor");
+        assert_eq!(MentionOrigin::Server.label("en"), "server");
     }
 }
