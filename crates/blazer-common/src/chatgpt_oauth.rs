@@ -44,6 +44,124 @@ pub const SESSION_EXPIRED_NOTICE: &str = "La sesión de ChatGPT ha caducado: vue
      vincularla desde Ajustes → Proveedores. / Your ChatGPT session has expired: link it \
      again from Settings → Providers.";
 
+// ── Which path a credential belongs to ───────────────────────────────────────
+//
+// Two sign-in paths reach the same models and neither may spend the other's
+// credential: a token issued by Codex's client id is renewed with Codex's
+// client id, and one issued by dynamic registration is renewed with the client
+// id the issuer handed back. Using one with the other's client id answers
+// `invalid_grant`, which reads like "your session died" and is not.
+
+/// Which sign-in path a ChatGPT credential was obtained through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignInMethod {
+    /// The Codex CLI's flow: its public client id, its fixed `localhost:1455`
+    /// callback, its `/backend-api/codex` endpoint. Hidden behind
+    /// `[chatgpt] signin = "codex"`.
+    Codex,
+    /// «Sign in with ChatGPT» with plan usage: dynamic registration, our own
+    /// issued client id, a loopback callback on any free port, `api.openai.com`.
+    Official,
+}
+
+/// What `[chatgpt] signin` falls back to when nobody wrote it and no
+/// credential has an opinion.
+///
+/// **This is the one value to change the day the repository goes public.** The
+/// official path is the one OpenAI allows for open-source projects; while the
+/// repository is private, a fresh install keeps starting on the path that
+/// already works. Flip it to [`SignInMethod::Official`] and nothing else here
+/// changes: an existing Codex credential still resolves to the Codex path
+/// (see [`resolve_sign_in`]), so nobody's working session breaks.
+pub const DEFAULT_SIGN_IN: SignInMethod = SignInMethod::Codex;
+
+impl SignInMethod {
+    /// Read the value of `[chatgpt] signin`. `None` for anything else, so a
+    /// typo falls back to the resolution below instead of guessing.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(Self::Codex),
+            "official" => Some(Self::Official),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Official => "official",
+        }
+    }
+}
+
+/// The path to use: what the file says, else what the stored credential says,
+/// else [`DEFAULT_SIGN_IN`].
+///
+/// The credential wins over the default on purpose. `signin` defaulting to
+/// `codex` while a Codex token sits in `auth.json` is the whole reason Javiju's
+/// daily session does not notice this lot; the inverse (a default of
+/// `official` over a working Codex token) would ask him to sign in again for
+/// nothing. When the repository opens and the default flips, this same rule
+/// keeps every existing Codex session running.
+pub fn resolve_sign_in(
+    configured: Option<SignInMethod>,
+    has_codex_credential: bool,
+    has_official_credential: bool,
+) -> SignInMethod {
+    if let Some(method) = configured {
+        return method;
+    }
+    if has_codex_credential {
+        return SignInMethod::Codex;
+    }
+    if has_official_credential {
+        return SignInMethod::Official;
+    }
+    DEFAULT_SIGN_IN
+}
+
+/// Which path a stored credential belongs to. A credential written before the
+/// field existed says nothing, and silence means the Codex path.
+pub fn credential_signin(credential: &crate::auth::StoredCredential) -> SignInMethod {
+    credential
+        .signin()
+        .and_then(SignInMethod::parse)
+        .unwrap_or(SignInMethod::Codex)
+}
+
+/// Which paths have a credential stored in `namespace`, as
+/// `(codex, official)`.
+///
+/// One slot holds one credential, so at most one of these is true. It is a pair
+/// anyway because that is what [`resolve_sign_in`] asks for, and because the
+/// surfaces that need this question (the TUI and the server) should not each
+/// re-read the store their own way.
+/// The path of the credential stored in `namespace`, when there is one.
+///
+/// Different question from [`resolve_sign_in`]: this one does not apply the
+/// default or the config, it only says what the tokens in the slot can renew
+/// with. A caller that has to renew a token it already loaded needs this one —
+/// the config cannot change which `client_id` issued them.
+pub fn stored_sign_in(namespace: &str) -> Option<SignInMethod> {
+    crate::auth::AuthStore::load()
+        .ok()
+        .and_then(|store| store.get_oauth_token(namespace, "chatgpt").map(credential_signin))
+}
+
+pub fn stored_paths(namespace: &str) -> (bool, bool) {
+    match crate::auth::AuthStore::load()
+        .ok()
+        .and_then(|store| store.get_oauth_token(namespace, "chatgpt").cloned())
+    {
+        Some(credential) => match credential_signin(&credential) {
+            SignInMethod::Codex => (true, false),
+            SignInMethod::Official => (false, true),
+        },
+        None => (false, false),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PkceCodes {
     pub code_verifier: String,
@@ -135,6 +253,19 @@ pub struct StoredTokens {
     /// credential is correct and the login reported success.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Which sign-in path issued these tokens. `None` on everything written
+    /// before the official path existed, which reads as the Codex path.
+    #[serde(default)]
+    pub signin: Option<SignInMethod>,
+    /// The client id the issuer issued during dynamic registration. Only the
+    /// official path has one; the Codex path uses [`CLIENT_ID`].
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// The machine the account sees. Carried with the credential so a server
+    /// that imports a login can keep speaking as its own machine: tokens
+    /// travel, machine ids do not.
+    #[serde(default)]
+    pub host_id: Option<String>,
 }
 
 /// Pull `chatgpt_account_id` out of an `id_token`.
@@ -172,7 +303,24 @@ impl StoredTokens {
             access_token: response.access_token,
             refresh_token: response.refresh_token,
             expires_at: response.expires_in.map(|seconds| now_unix + seconds),
+            signin: None,
+            client_id: None,
+            host_id: None,
         }
+    }
+
+    /// Which path these tokens belong to. Absent means the Codex path — the
+    /// only one that existed before the official one.
+    pub fn signin(&self) -> SignInMethod {
+        self.signin.unwrap_or(SignInMethod::Codex)
+    }
+
+    /// The same tokens, marked as issued by the official path.
+    pub fn as_official(mut self, client_id: &str, host_id: &str) -> Self {
+        self.signin = Some(SignInMethod::Official);
+        self.client_id = Some(client_id.trim().to_string()).filter(|id| !id.is_empty());
+        self.host_id = Some(host_id.trim().to_string()).filter(|id| !id.is_empty());
+        self
     }
 
     /// Whether the access token should be refreshed before the next request.
@@ -201,6 +349,15 @@ impl StoredTokens {
             refresh: self.refresh_token.clone(),
             expires: self.expires_at.and_then(|at| u64::try_from(at).ok()),
             account_id: self.account_id.clone(),
+            // The Codex path writes nothing: absent is how the store said
+            // "codex" before the field existed, and staying absent keeps those
+            // files byte-identical after a refresh.
+            signin: match self.signin() {
+                SignInMethod::Codex => None,
+                SignInMethod::Official => Some(SignInMethod::Official.as_str().to_string()),
+            },
+            client_id: self.client_id.clone(),
+            host_id: self.host_id.clone(),
         }
     }
 
@@ -213,11 +370,18 @@ impl StoredTokens {
                 refresh,
                 expires,
                 account_id,
+                ..
             } => Some(Self {
                 access_token: access.clone(),
                 refresh_token: refresh.clone(),
                 expires_at: expires.and_then(|at| i64::try_from(at).ok()),
                 account_id: account_id.clone(),
+                signin: credential
+                    .signin()
+                    .and_then(SignInMethod::parse)
+                    .or(Some(SignInMethod::Codex)),
+                client_id: credential.client_id().map(str::to_string),
+                host_id: credential.host_id().map(str::to_string),
             }),
             crate::auth::StoredCredential::ApiKey { .. } => None,
         }
@@ -423,18 +587,24 @@ impl StoredTokens {
         // provider tells Blazer from Codex, and a client that identifies itself
         // only while signing in is indistinguishable afterwards — which is
         // exactly when it matters.
-        let mut headers = vec![
-            ("originator".to_string(), ORIGINATOR.to_string()),
-            (
-                "User-Agent".to_string(),
-                format!(
-                    "{ORIGINATOR}/{} ({} {})",
-                    env!("CARGO_PKG_VERSION"),
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                ),
+        //
+        // Only on the Codex path. It exists because that path borrows Codex's
+        // client id and its own id is the only thing saying who is asking; the
+        // official path registers a client id of its own, and OpenAI's guide
+        // for it never mentions the header (OpenCode does not send it either).
+        let mut headers = Vec::new();
+        if self.signin() == SignInMethod::Codex {
+            headers.push(("originator".to_string(), ORIGINATOR.to_string()));
+        }
+        headers.push((
+            "User-Agent".to_string(),
+            format!(
+                "{ORIGINATOR}/{} ({} {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
             ),
-        ];
+        ));
         // An account id we never learned yields no header at all, which fails
         // visibly at the provider instead of sending an empty one that looks
         // valid.
@@ -448,6 +618,452 @@ impl StoredTokens {
         }
         headers
     }
+}
+
+// ── The official path: «Sign in with ChatGPT», plan usage ────────────────────
+//
+// OpenAI's own carril for open-source projects: no client id to request, no
+// review, no secret. The app presents itself as `dynamic_agent_client`, the
+// issuer registers it during that first login, and the callback carries the
+// `client_id` it issued (`oaiapp_…`) — which is then what every later exchange
+// and renewal must use. Everything here is additive: the Codex flow above keeps
+// its constants and its behaviour untouched, because it is what a working
+// installation is spending today.
+
+/// The placeholder client id that starts a dynamic registration. Never stored
+/// as the connection's client: the issued one replaces it.
+pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
+
+/// How Blazer introduces itself while registering. The issuer shows it on the
+/// consent screen, so it is the product name, not the binary name.
+pub const AGENT_NAME_HINT: &str = "blazer";
+
+/// The permissions the plan path needs. `chatgpt.tokens.use.direct` is the one
+/// that says "spend the person's plan"; without it the login works and the
+/// account is refused at the first request, which is the failure worth naming.
+pub const OFFICIAL_SCOPE: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+
+/// The resource the tokens are for. The issuer binds them to it, so the same
+/// value has to be claimed again on exchange and renewal.
+pub const OFFICIAL_RESOURCE: &str = "https://api.openai.com/v1";
+
+/// Where the plan's own API lives. Not configurable: this is a first-party
+/// endpoint, and the whole point of the official path is that it is not
+/// somebody else's `/backend-api`.
+pub const OFFICIAL_BASE_URL: &str = "https://api.openai.com/v1";
+pub const OFFICIAL_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
+pub const OFFICIAL_MODELS_ENDPOINT: &str = "https://api.openai.com/v1/models";
+
+/// The path of the loopback callback. Scheme, host and path are fixed by the
+/// issuer from registration onward; **only the port may vary**. `localhost` is
+/// explicitly forbidden here, unlike the Codex path above.
+pub const OFFICIAL_CALLBACK_PATH: &str = "/auth/callback";
+
+/// Where the person manages the plan's usage, for the message that follows a
+/// spent allowance.
+pub const USAGE_SETTINGS_URL: &str = "https://chatgpt.com/settings/usage";
+
+pub fn official_authorize_endpoint(issuer: &str) -> String {
+    format!(
+        "{}/api/accounts/authorize",
+        issuer.trim_end_matches('/')
+    )
+}
+
+pub fn official_token_endpoint(issuer: &str) -> String {
+    format!(
+        "{}/api/accounts/oauth/token",
+        issuer.trim_end_matches('/')
+    )
+}
+
+pub fn official_revoke_endpoint(issuer: &str) -> String {
+    format!(
+        "{}/api/accounts/oauth/revoke",
+        issuer.trim_end_matches('/')
+    )
+}
+
+/// `http://127.0.0.1:<port>/auth/callback`. `127.0.0.1`, never `localhost`:
+/// the issuer's parameter table says so in as many words, and a `localhost`
+/// callback is a different registration.
+pub fn official_redirect_uri(port: u16) -> String {
+    format!("http://127.0.0.1:{port}{OFFICIAL_CALLBACK_PATH}")
+}
+
+/// The URL to open on the machine that has a browser.
+///
+/// `client_id` is [`DYNAMIC_CLIENT_ID`] the first time and the issued one
+/// afterwards; both go through the same builder, because a re-login of an
+/// already registered client is the same call with a different id.
+pub fn official_authorize_url(
+    issuer: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    pkce: &PkceCodes,
+    state: &str,
+    nonce: &str,
+    host_id: &str,
+) -> String {
+    let query = [
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("scope", OFFICIAL_SCOPE),
+        ("resource", OFFICIAL_RESOURCE),
+        ("code_challenge", &pkce.code_challenge),
+        ("code_challenge_method", "S256"),
+        // Who is asking, in the consent screen's own words.
+        ("agent_name_hint", AGENT_NAME_HINT),
+        // Which machine of theirs this login belongs to. Two machines of one
+        // account can share the issued client id; this is what tells them
+        // apart for usage and revocation.
+        ("ext_agent_host_id", host_id),
+        // `nonce` is what makes an intercepted `id_token` useless, and `state`
+        // is CSRF protection: without it any page the browser visits could
+        // hand us a code for someone else's account.
+        ("nonce", nonce),
+        ("state", state),
+    ];
+    let qs = query
+        .iter()
+        .map(|(key, value)| format!("{key}={}", urlencoding::encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{qs}", official_authorize_endpoint(issuer))
+}
+
+/// The form that trades an authorization code for tokens on the official path.
+pub fn official_exchange_form(
+    code: &str,
+    redirect_uri: &str,
+    client_id: &str,
+    pkce: &PkceCodes,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code.to_string()),
+        ("redirect_uri", redirect_uri.to_string()),
+        ("client_id", client_id.to_string()),
+        ("code_verifier", pkce.code_verifier.clone()),
+        ("resource", OFFICIAL_RESOURCE.to_string()),
+    ]
+}
+
+/// The form that renews on the official path. The issued `client_id` is not
+/// optional here: renewing with the dynamic placeholder (or Codex's id) is an
+/// `invalid_grant`, which reads like a dead session.
+pub fn official_refresh_form(refresh_token: &str, client_id: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_token.to_string()),
+        ("client_id", client_id.to_string()),
+        ("resource", OFFICIAL_RESOURCE.to_string()),
+    ]
+}
+
+/// What the loopback callback carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficialCallback {
+    pub code: String,
+    pub state: String,
+    /// The client id the issuer registered for us, present on a first login.
+    /// Later logins of an already registered client need not repeat it.
+    pub client_id: Option<String>,
+}
+
+/// Pull the code, the state and (when there is one) the issued client id out of
+/// the loopback query. A denial is an error with the issuer's own word in it,
+/// not a timeout.
+pub fn parse_official_callback(query: &str) -> Result<OfficialCallback> {
+    let mut code = None;
+    let mut state = None;
+    let mut client_id = None;
+    let mut error = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = urlencoding::decode(value)
+            .map(|decoded| decoded.into_owned())
+            .unwrap_or_else(|_| value.to_string());
+        match key {
+            "code" => code = Some(value),
+            "state" => state = Some(value),
+            "client_id" => client_id = Some(value).filter(|id| !id.trim().is_empty()),
+            "error" | "error_description" if error.is_none() => error = Some(value),
+            _ => {}
+        }
+    }
+    if let Some(error) = error {
+        return Err(anyhow!("authorization denied: {error}"));
+    }
+    match (code, state) {
+        (Some(code), Some(state)) => Ok(OfficialCallback {
+            code,
+            state,
+            client_id,
+        }),
+        _ => Err(anyhow!("callback missing code or state")),
+    }
+}
+
+/// The machine identifier the plan path sends as `ext_agent_host_id`.
+///
+/// `BLAZER_CHATGPT_HOST_ID` wins so tests and containers can pin one;
+/// otherwise the value is minted once and kept in `~/.blazer/chatgpt_host_id`.
+/// Losing that file does not log anybody out — it only makes this machine look
+/// new — which is why it is written best-effort and never fails the caller.
+pub fn agent_host_id_path() -> std::path::PathBuf {
+    crate::machine_guard::blazer_dir().join("chatgpt_host_id")
+}
+
+pub fn agent_host_id() -> String {
+    if let Ok(pinned) = std::env::var("BLAZER_CHATGPT_HOST_ID") {
+        let pinned = pinned.trim();
+        if !pinned.is_empty() {
+            return pinned.to_string();
+        }
+    }
+    let path = agent_host_id_path();
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let existing = existing.trim();
+        if !existing.is_empty() {
+            return existing.to_string();
+        }
+    }
+    let minted = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, format!("{minted}\n"));
+    minted
+}
+
+/// One model the account's own list offers.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PlanModel {
+    /// What goes in `model`.
+    #[serde(default, alias = "slug", alias = "id")]
+    pub slug: String,
+    /// What the screen shows. Falls back to the slug.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// `"list"` for the ones a person may pick. Absent on shapes that do not
+    /// carry it, in which case the entry is kept.
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+impl PlanModel {
+    pub fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.slug)
+    }
+}
+
+/// The pickable models in a `GET /v1/models` body.
+///
+/// The catalogue belongs to the account, so this never invents one: an entry
+/// without a slug is dropped, and only `visibility: "list"` is offered when the
+/// field is present. An empty answer is a valid answer — the caller shows the
+/// subscription's own default rather than a made-up list.
+pub fn plan_models_from_body(body: &serde_json::Value) -> Vec<PlanModel> {
+    body.get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| serde_json::from_value::<PlanModel>(entry.clone()).ok())
+                .filter(|model| !model.slug.trim().is_empty())
+                .filter(|model| {
+                    model
+                        .visibility
+                        .as_deref()
+                        .map(|visibility| visibility == "list")
+                        .unwrap_or(true)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a plan path refusal means, when it is one of the two that must not be
+/// retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanFailure {
+    /// The allowance for the window is spent. Retrying is not the fix: the
+    /// person has to see the ceiling and the link to their usage settings.
+    UsageLimit,
+    /// The account cannot use the plan from here. Retrying repeats the same
+    /// refusal; signing in again does not change it.
+    NotEligible,
+}
+
+pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
+pub const NOT_ELIGIBLE_CODE: &str = "subscription_sharing_user_not_eligible";
+
+/// Classify a refusal by the code in its body. `None` means "not one of these",
+/// and the caller keeps whatever it would have done.
+pub fn classify_plan_failure(status: u16, body: &str) -> Option<PlanFailure> {
+    if status != 429 && status != 403 {
+        return None;
+    }
+    if body.contains(USAGE_LIMIT_CODE) {
+        return Some(PlanFailure::UsageLimit);
+    }
+    if body.contains(NOT_ELIGIBLE_CODE) {
+        return Some(PlanFailure::NotEligible);
+    }
+    None
+}
+
+/// What a person reads when the allowance runs out mid-answer. Two languages in
+/// one string, like [`SESSION_EXPIRED_NOTICE`].
+pub const USAGE_LIMIT_NOTICE: &str = "Se agotó el uso de tu plan de ChatGPT para esta \
+     ventana: espera a que se renueve o revisa el tope en ChatGPT → Ajustes → Uso \
+     (chatgpt.com/settings/usage). / Your ChatGPT plan usage for this window is spent: \
+     wait for the reset or check the cap in ChatGPT → Settings → Usage \
+     (chatgpt.com/settings/usage).";
+
+pub const NOT_ELIGIBLE_NOTICE: &str = "Esta cuenta no puede usar la suscripción de ChatGPT \
+     desde Blazer: hace falta un plan Go, Plus, Pro o Business. Volver a entrar no lo \
+     cambia. / This account cannot use the ChatGPT subscription from Blazer: a Go, Plus, \
+     Pro or Business plan is required. Signing in again does not change it.";
+
+/// Trade an authorization code for tokens on the official path.
+///
+/// The issued `client_id` and this machine's id are stamped on the tokens
+/// before they are returned, so the credential is self-describing from then on:
+/// a renewal does not have to remember which login produced it.
+#[allow(clippy::too_many_arguments)]
+pub async fn official_exchange_code(
+    http: &reqwest::Client,
+    issuer: &str,
+    code: &str,
+    redirect_uri: &str,
+    client_id: &str,
+    pkce: &PkceCodes,
+    host_id: &str,
+    now_unix: i64,
+) -> Result<StoredTokens> {
+    let response = http
+        .post(official_token_endpoint(issuer))
+        .form(&official_exchange_form(
+            code,
+            redirect_uri,
+            client_id,
+            pkce,
+        ))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        if let Some(failure) = classify_plan_failure(status, &body) {
+            return Err(anyhow!(plan_failure_message(failure)));
+        }
+        return Err(anyhow!(
+            "official code exchange failed: HTTP {status}: {}",
+            body.chars().take(300).collect::<String>()
+        ));
+    }
+    let tokens = response.json::<TokenResponse>().await?;
+    Ok(StoredTokens::from_response(tokens, now_unix).as_official(client_id, host_id))
+}
+
+/// Renew tokens obtained on the official path.
+///
+/// The issuer rotates the refresh token on every renewal, so the fresh one has
+/// to be kept; when the answer omits it, the one we hold is still the valid
+/// one. `client_id` comes from the credential because renewal with the
+/// placeholder (or Codex's id) is refused.
+pub async fn official_refresh(
+    http: &reqwest::Client,
+    issuer: &str,
+    tokens: &StoredTokens,
+    now_unix: i64,
+) -> Result<StoredTokens> {
+    let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+        return Err(anyhow!(
+            "the ChatGPT session has expired and cannot be renewed — sign in again"
+        ));
+    };
+    let client_id = tokens
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != DYNAMIC_CLIENT_ID)
+        .ok_or_else(|| {
+            anyhow!(
+                "this ChatGPT credential has no issued client id, so it cannot be renewed — \
+                 sign in again"
+            )
+        })?;
+    let response = http
+        .post(official_token_endpoint(issuer))
+        .form(&official_refresh_form(refresh_token, client_id))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        if let Some(failure) = classify_plan_failure(status, &body) {
+            return Err(anyhow!(plan_failure_message(failure)));
+        }
+        return Err(anyhow!(
+            "official token refresh rejected: HTTP {status} — sign in again"
+        ));
+    }
+    let mut fresh = StoredTokens::from_response(response.json::<TokenResponse>().await?, now_unix);
+    if fresh.refresh_token.is_none() {
+        fresh.refresh_token = Some(refresh_token.to_string());
+    }
+    if fresh.account_id.is_none() {
+        fresh.account_id = tokens.account_id.clone();
+    }
+    Ok(fresh.as_official(client_id, tokens.host_id.as_deref().unwrap_or_default()))
+}
+
+fn plan_failure_message(failure: PlanFailure) -> String {
+    match failure {
+        PlanFailure::UsageLimit => USAGE_LIMIT_NOTICE.to_string(),
+        PlanFailure::NotEligible => NOT_ELIGIBLE_NOTICE.to_string(),
+    }
+}
+
+/// Ask the account which models its plan offers.
+///
+/// `base` is the API root (`https://api.openai.com/v1`), overridable so tests
+/// and a future proxy can point it elsewhere without a second code path.
+pub async fn plan_models(
+    http: &reqwest::Client,
+    base: &str,
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Result<Vec<PlanModel>> {
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let mut request = http.get(&url).bearer_auth(access_token);
+    if let Some(account_id) = account_id.map(str::trim).filter(|id| !id.is_empty()) {
+        request = request.header(ACCOUNT_HEADER, account_id);
+    }
+    let response = request.send().await?;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        if let Some(failure) = classify_plan_failure(status, &body) {
+            return Err(anyhow!(plan_failure_message(failure)));
+        }
+        return Err(anyhow!(
+            "the plan's model list failed: HTTP {status}: {}",
+            body.chars().take(300).collect::<String>()
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| anyhow!("unreadable model list: {error}"))?;
+    Ok(plan_models_from_body(&parsed))
 }
 
 // ── The flow ─────────────────────────────────────────────────────────────────
@@ -644,6 +1260,13 @@ pub struct SubscriptionCredential {
 /// Load the linked ChatGPT account for `namespace`, renewing it if it is close
 /// to expiry, and hand back what a request needs.
 ///
+/// `method` is the path the caller resolved ([`resolve_sign_in`]). A credential
+/// issued by the other path is **not** returned: `Ok(None)` says "nothing
+/// linked on this path", which is exactly what a fresh install choosing the
+/// official path must see even when a Codex token sits in the same slot. The
+/// two paths cannot renew each other's tokens (`invalid_grant`), so mixing them
+/// would be a login that works until the first hour passes.
+///
 /// The renewal is written back to the store before returning. Skipping that
 /// write would "work" for one process and then expire again in the next one,
 /// which looks exactly like a broken login and is not.
@@ -654,22 +1277,33 @@ pub struct SubscriptionCredential {
 pub async fn subscription_credential(
     http: &reqwest::Client,
     namespace: &str,
+    method: SignInMethod,
     now_unix: i64,
 ) -> Result<Option<SubscriptionCredential>> {
     let mut store = crate::auth::AuthStore::load()?;
-    let Some(credential) = store.get_oauth_token(namespace, "chatgpt") else {
+    let Some(stored) = store.get_oauth_token(namespace, "chatgpt").cloned() else {
         return Ok(None);
     };
-    let tokens = StoredTokens::from_credential(credential)
+    if credential_signin(&stored) != method {
+        return Ok(None);
+    }
+    let tokens = StoredTokens::from_credential(&stored)
         .ok_or_else(|| anyhow!("the stored ChatGPT credential is not an OAuth token"))?;
 
-    let tokens = match refreshed_if_needed(http, DEFAULT_ISSUER, &tokens, now_unix).await? {
-        Some(renewed) => {
-            store.set_oauth_token(namespace, "chatgpt", renewed.to_credential());
-            store.save()?;
-            renewed
-        }
-        None => tokens,
+    let tokens = if tokens.needs_refresh(now_unix) {
+        let renewed = match method {
+            SignInMethod::Official => {
+                official_refresh(http, DEFAULT_ISSUER, &tokens, now_unix).await?
+            }
+            SignInMethod::Codex => refreshed_if_needed(http, DEFAULT_ISSUER, &tokens, now_unix)
+                .await?
+                .unwrap_or(tokens),
+        };
+        store.set_oauth_token(namespace, "chatgpt", renewed.to_credential());
+        store.save()?;
+        renewed
+    } else {
+        tokens
     };
 
     Ok(Some(SubscriptionCredential {
@@ -812,7 +1446,7 @@ mod tests {
         let (path, _guard) = scratch_store("chatgpt-absent");
         let http = reqwest::Client::new();
 
-        let found = subscription_credential(&http, "tui", 1_000).await.unwrap();
+        let found = subscription_credential(&http, "tui", SignInMethod::Codex, 1_000).await.unwrap();
 
         assert!(found.is_none());
         let _ = std::fs::remove_file(&path);
@@ -833,13 +1467,16 @@ mod tests {
                 refresh_token: Some("rt".into()),
                 expires_at: Some(9_000_000_000),
                 account_id: Some("acct-abc123".into()),
+                signin: None,
+                client_id: None,
+                host_id: None,
             }
             .to_credential(),
         );
         store.save().unwrap();
         let http = reqwest::Client::new();
 
-        let found = subscription_credential(&http, "tui", 1_000)
+        let found = subscription_credential(&http, "tui", SignInMethod::Codex, 1_000)
             .await
             .unwrap()
             .expect("a linked account");
@@ -870,13 +1507,16 @@ mod tests {
                 refresh_token: None,
                 expires_at: Some(9_000_000_000),
                 account_id: None,
+                signin: None,
+                client_id: None,
+                host_id: None,
             }
             .to_credential(),
         );
         store.save().unwrap();
         let http = reqwest::Client::new();
 
-        assert!(subscription_credential(&http, "tui", 1_000)
+        assert!(subscription_credential(&http, "tui", SignInMethod::Codex, 1_000)
             .await
             .unwrap()
             .is_none());
@@ -899,13 +1539,16 @@ mod tests {
                 refresh_token: None,
                 expires_at: Some(1_000),
                 account_id: None,
+                signin: None,
+                client_id: None,
+                host_id: None,
             }
             .to_credential(),
         );
         store.save().unwrap();
         let http = reqwest::Client::new();
 
-        let error = subscription_credential(&http, "tui", 9_000_000_000)
+        let error = subscription_credential(&http, "tui", SignInMethod::Codex, 9_000_000_000)
             .await
             .unwrap_err()
             .to_string();
@@ -923,6 +1566,9 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at: Some(2_000_000_000),
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let http = reqwest::Client::new();
         // Far from expiry, so no request is made at all — the unreachable issuer
@@ -942,6 +1588,9 @@ mod tests {
             refresh_token: None,
             expires_at: Some(1),
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let http = reqwest::Client::new();
         let error = refreshed_if_needed(&http, "http://127.0.0.1:1", &tokens, 1_000_000_000)
@@ -984,6 +1633,9 @@ mod tests {
             refresh_token: None,
             expires_at: None,
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let headers = tokens.extra_headers();
         assert!(
@@ -1007,6 +1659,9 @@ mod tests {
             refresh_token: None,
             expires_at: None,
             account_id: Some("acct-abc123".into()),
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let headers = tokens.extra_headers();
         assert!(
@@ -1026,6 +1681,9 @@ mod tests {
             refresh_token: None,
             expires_at: None,
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let headers = tokens.extra_headers();
 
@@ -1055,6 +1713,9 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at: Some(1_800_000_000),
             account_id: Some("acct-abc123".into()),
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let back = StoredTokens::from_credential(&tokens.to_credential()).unwrap();
         assert_eq!(back.account_id.as_deref(), Some("acct-abc123"));
@@ -1070,6 +1731,9 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at: Some(1_800_000_000),
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         let back = StoredTokens::from_credential(&tokens.to_credential())
             .expect("an OAuth credential reads back as tokens");
@@ -1089,6 +1753,9 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at: Some(-1),
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         match tokens.to_credential() {
             crate::auth::StoredCredential::OAuthToken { expires, .. } => {
@@ -1163,6 +1830,9 @@ mod tests {
             refresh_token: Some("rt".into()),
             expires_at: None,
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         assert!(refreshable.needs_refresh(0));
         // Nothing to refresh with: don't claim it needs one.
@@ -1233,5 +1903,437 @@ mod tests {
         assert!(refresh
             .iter()
             .any(|(key, value)| *key == "scope" && value.contains("offline_access")));
+    }
+
+    // ── The official path, against a fake issuer and a fake API ─────────────
+    //
+    // No real call to OpenAI: everything below talks to a server this test
+    // binds on 127.0.0.1, which is the only way to pin the wire shape without
+    // spending somebody's plan.
+
+    /// One request the fake issuer or API received.
+    #[derive(Debug, Clone)]
+    struct FakeRequest {
+        method: String,
+        path: String,
+        body: String,
+        headers: String,
+    }
+
+    /// A server that answers the next N requests with the given (status, body)
+    /// in order and hands back everything it read.
+    async fn spawn_fake_server(
+        replies: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<FakeRequest>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, payload) in replies {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length: ")
+                                    .or_else(|| line.strip_prefix("Content-Length: "))
+                            })
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if text.len() >= head_end + 4 + len {
+                            let head = text[..head_end].to_string();
+                            let request_body = text[head_end + 4..].to_string();
+                            let request_line =
+                                head.lines().next().unwrap_or_default().to_string();
+                            let mut parts = request_line.split_whitespace();
+                            let method = parts.next().unwrap_or_default().to_string();
+                            let path = parts.next().unwrap_or_default().to_string();
+                            let response = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                            seen.push(FakeRequest {
+                                method,
+                                path,
+                                body: request_body,
+                                headers: head,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn the_official_authorize_url_registers_dynamically_and_returns_to_loopback() {
+        // The three things that make this path different from Codex's, in one
+        // URL: the dynamic placeholder (no client id of ours to register by
+        // hand), the fixed scopes that include spending the plan, and a
+        // `127.0.0.1` callback whose port is the only free part.
+        let pkce = generate_pkce();
+        let url = official_authorize_url(
+            DEFAULT_ISSUER,
+            DYNAMIC_CLIENT_ID,
+            &official_redirect_uri(43210),
+            &pkce,
+            "state-1",
+            "nonce-1",
+            "urn:uuid:host-1",
+        );
+
+        assert!(
+            url.starts_with("https://auth.openai.com/api/accounts/authorize?"),
+            "{url}"
+        );
+        assert!(url.contains("client_id=dynamic_agent_client"), "{url}");
+        assert!(url.contains("chatgpt.tokens.use.direct"), "{url}");
+        assert!(url.contains("code_challenge_method=S256"), "{url}");
+        assert!(url.contains("nonce=nonce-1"), "{url}");
+        assert!(url.contains("state=state-1"), "{url}");
+        assert!(url.contains("agent_name_hint=blazer"), "{url}");
+        // `localhost` is forbidden on this path; only the port varies.
+        let encoded = urlencoding::encode(&official_redirect_uri(43210)).to_string();
+        assert!(url.contains(&format!("redirect_uri={encoded}")), "{url}");
+        assert!(official_redirect_uri(43210).starts_with("http://127.0.0.1:43210"));
+    }
+
+    #[test]
+    fn the_callback_carries_the_client_id_openai_issued() {
+        // The issued id is what every later exchange and renewal has to name.
+        // Losing it here is not cosmetic: the placeholder is refused, and the
+        // person sees a login that worked and a token that cannot be renewed.
+        let parsed = parse_official_callback(
+            "code=the-code&state=the-state&client_id=oaiapp_abc123",
+        )
+        .expect("the callback parses");
+        assert_eq!(parsed.code, "the-code");
+        assert_eq!(parsed.state, "the-state");
+        assert_eq!(parsed.client_id.as_deref(), Some("oaiapp_abc123"));
+
+        // A re-login of an already registered client need not repeat it.
+        let no_client = parse_official_callback("code=c&state=s").unwrap();
+        assert!(no_client.client_id.is_none());
+
+        // A denial is an error with the issuer's word, not a timeout.
+        let denied = parse_official_callback("error=access_denied&state=s").unwrap_err();
+        assert!(denied.to_string().contains("access_denied"));
+        assert!(parse_official_callback("state=only").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_exchange_names_the_issued_client_and_the_resource() {
+        let (issuer, server) = spawn_fake_server(vec![(
+            200,
+            r#"{"access_token":"at-1","refresh_token":"rt-1","expires_in":3600,"id_token":null}"#,
+        )])
+        .await;
+        let pkce = generate_pkce();
+        let http = reqwest::Client::new();
+
+        let tokens = official_exchange_code(
+            &http,
+            &issuer,
+            "the-code",
+            &official_redirect_uri(43210),
+            "oaiapp_abc123",
+            &pkce,
+            "urn:uuid:host-1",
+            1_000,
+        )
+        .await
+        .expect("the exchange succeeds");
+
+        assert_eq!(tokens.access_token, "at-1");
+        assert_eq!(tokens.signin(), SignInMethod::Official);
+        assert_eq!(tokens.client_id.as_deref(), Some("oaiapp_abc123"));
+        assert_eq!(tokens.host_id.as_deref(), Some("urn:uuid:host-1"));
+        assert_eq!(tokens.expires_at, Some(4_600));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/api/accounts/oauth/token");
+        let body = &seen[0].body;
+        assert!(body.contains("grant_type=authorization_code"), "{body}");
+        assert!(body.contains("client_id=oaiapp_abc123"), "{body}");
+        assert!(body.contains("code_verifier="), "{body}");
+        assert!(
+            body.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"),
+            "the tokens are bound to the resource: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_renewal_uses_the_issued_client_and_keeps_the_rotated_token() {
+        // The official path rotates the refresh token on every renewal. Keeping
+        // the old one turns a 30-day session into a one-shot one.
+        let (issuer, server) = spawn_fake_server(vec![(
+            200,
+            r#"{"access_token":"at-2","refresh_token":"rt-2","expires_in":3600}"#,
+        )])
+        .await;
+        let tokens = StoredTokens {
+            access_token: "at-1".into(),
+            refresh_token: Some("rt-1".into()),
+            expires_at: Some(1_000),
+            account_id: Some("acct-1".into()),
+            signin: Some(SignInMethod::Official),
+            client_id: Some("oaiapp_abc123".into()),
+            host_id: Some("urn:uuid:host-1".into()),
+        };
+        let http = reqwest::Client::new();
+
+        let renewed = official_refresh(&http, &issuer, &tokens, 1_000_000)
+            .await
+            .expect("the renewal succeeds");
+
+        assert_eq!(renewed.access_token, "at-2");
+        assert_eq!(renewed.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(renewed.client_id.as_deref(), Some("oaiapp_abc123"));
+        assert_eq!(renewed.host_id.as_deref(), Some("urn:uuid:host-1"));
+        assert_eq!(
+            renewed.account_id.as_deref(),
+            Some("acct-1"),
+            "the account id survives a renewal that omits the id_token"
+        );
+
+        let seen = server.await.unwrap();
+        let body = &seen[0].body;
+        assert!(body.contains("grant_type=refresh_token"), "{body}");
+        assert!(body.contains("refresh_token=rt-1"), "{body}");
+        assert!(body.contains("client_id=oaiapp_abc123"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_credential_without_an_issued_client_id_cannot_be_renewed() {
+        // Renewing with the placeholder is `invalid_grant`, which reads like a
+        // dead session. Saying what is actually missing costs one sentence.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(1),
+            account_id: None,
+            signin: Some(SignInMethod::Official),
+            client_id: Some(DYNAMIC_CLIENT_ID.into()),
+            host_id: None,
+        };
+        let http = reqwest::Client::new();
+        let error = official_refresh(&http, "http://127.0.0.1:1", &tokens, 1_000)
+            .await
+            .expect_err("no issued client id is an error");
+        assert!(
+            error.to_string().contains("sign in again"),
+            "the message must say what to do: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plan_list_comes_from_the_account_and_skips_what_it_hides() {
+        let (api, server) = spawn_fake_server(vec![(
+            200,
+            r#"{"data":[
+                {"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","visibility":"list"},
+                {"slug":"gpt-6-astra","display_name":"GPT-6 Astra","visibility":"list"},
+                {"slug":"hidden-model","visibility":"hide"},
+                {"display_name":"no slug","visibility":"list"}
+            ]}"#,
+        )])
+        .await;
+        let http = reqwest::Client::new();
+
+        let models = plan_models(&http, &format!("{api}/v1"), "at-1", Some("acct-1"))
+            .await
+            .expect("the list is readable");
+
+        let slugs: Vec<&str> = models.iter().map(|model| model.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["gpt-6.2-sol", "gpt-6-astra"]);
+        assert_eq!(models[0].label(), "GPT-6.2 Sol");
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[0].path, "/v1/models");
+        assert!(
+            seen[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains("chatgpt-account-id: acct-1"),
+            "{:?}",
+            seen[0].headers
+        );
+    }
+
+    #[test]
+    fn a_spent_allowance_is_a_ceiling_not_a_retry() {
+        // Retrying a spent allowance hammers the endpoint and tells nobody
+        // anything. Both refusals have to be recognised by their own code.
+        let limit = classify_plan_failure(
+            429,
+            r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#,
+        );
+        assert_eq!(limit, Some(PlanFailure::UsageLimit));
+        assert!(USAGE_LIMIT_NOTICE.contains("settings/usage"));
+
+        let ineligible = classify_plan_failure(
+            403,
+            r#"{"error":{"code":"subscription_sharing_user_not_eligible"}}"#,
+        );
+        assert_eq!(ineligible, Some(PlanFailure::NotEligible));
+        assert_eq!(classify_plan_failure(429, r#"{"error":"slow down"}"#), None);
+    }
+
+    #[test]
+    fn a_config_value_that_is_not_one_of_the_two_falls_back_to_the_resolution() {
+        assert_eq!(SignInMethod::parse(" official "), Some(SignInMethod::Official));
+        assert_eq!(SignInMethod::parse("CODEX"), Some(SignInMethod::Codex));
+        assert_eq!(SignInMethod::parse("oficial"), None);
+    }
+
+    #[test]
+    fn a_working_codex_credential_keeps_its_path_even_when_the_default_says_otherwise() {
+        // This is what keeps a live session on the path it can renew: the
+        // default flips the day the repository opens, and nothing about a
+        // stored Codex token changes that day. A login that cannot be renewed
+        // with the client id it was issued under is a login that dies in an
+        // hour.
+        assert_eq!(
+            resolve_sign_in(None, true, false),
+            SignInMethod::Codex,
+            "the path the credential can renew with wins over the default"
+        );
+        assert_eq!(
+            resolve_sign_in(None, false, true),
+            SignInMethod::Official,
+            "a credential of the official path resolves to it too"
+        );
+        assert_eq!(
+            resolve_sign_in(None, false, false),
+            DEFAULT_SIGN_IN,
+            "nothing stored: the one value to change that day decides"
+        );
+        assert_eq!(
+            resolve_sign_in(Some(SignInMethod::Official), true, false),
+            SignInMethod::Official,
+            "what the file says wins over everything"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_paths_credential_is_never_used_by_the_other() {
+        // The two paths cannot renew each other's tokens (`invalid_grant`), so
+        // handing one to the other is a login that works for an hour and then
+        // dies with no way back. `Ok(None)` is the honest answer: nothing is
+        // linked on this path.
+        let (path, _guard) = scratch_store("chatgpt-cross-path");
+        let mut store = crate::auth::AuthStore::default();
+        let codex = StoredTokens {
+            access_token: "at-codex".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(9_000_000_000),
+            account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
+        };
+        store.set_oauth_token("tui", "chatgpt", codex.to_credential());
+        store.save().unwrap();
+        let http = reqwest::Client::new();
+
+        assert!(
+            subscription_credential(&http, "tui", SignInMethod::Official, 1_000)
+                .await
+                .unwrap()
+                .is_none(),
+            "a Codex credential must not answer for the official path"
+        );
+        assert!(subscription_credential(&http, "tui", SignInMethod::Codex, 1_000)
+            .await
+            .unwrap()
+            .is_some());
+
+        // And the other way round.
+        let mut store = crate::auth::AuthStore::default();
+        let official = StoredTokens {
+            access_token: "at-official".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(9_000_000_000),
+            account_id: None,
+            signin: Some(SignInMethod::Official),
+            client_id: Some("oaiapp_abc123".into()),
+            host_id: None,
+        };
+        store.set_oauth_token("tui", "chatgpt", official.to_credential());
+        store.save().unwrap();
+        assert!(
+            subscription_credential(&http, "tui", SignInMethod::Codex, 1_000)
+                .await
+                .unwrap()
+                .is_none(),
+            "an official credential must not answer for the Codex path"
+        );
+        assert!(subscription_credential(&http, "tui", SignInMethod::Official, 1_000)
+            .await
+            .unwrap()
+            .is_some());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_credential_written_before_the_field_existed_reads_as_codex() {
+        // Every `auth.json` in the wild, Javiju's included, has no `signin`.
+        // Reading that as anything but the Codex path would ask him to sign in
+        // again for nothing.
+        let stored: crate::auth::StoredCredential = serde_json::from_str(
+            r#"{"type":"o_auth_token","access":"at","refresh":"rt","expires":99}"#,
+        )
+        .unwrap();
+        assert_eq!(credential_signin(&stored), SignInMethod::Codex);
+        assert_eq!(
+            StoredTokens::from_credential(&stored).unwrap().signin(),
+            SignInMethod::Codex
+        );
+    }
+
+    #[test]
+    fn the_plan_path_does_not_borrow_codexs_originator() {
+        // `originator` is Codex's client id talking; the official path has an id
+        // of its own and OpenAI's guide for it never mentions the header.
+        let official = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: None,
+            expires_at: None,
+            account_id: None,
+            signin: Some(SignInMethod::Official),
+            client_id: Some("oaiapp_abc123".into()),
+            host_id: None,
+        };
+        assert!(!official
+            .extra_headers()
+            .iter()
+            .any(|(name, _)| name == "originator"));
+        // The user agent stays: it is how a server log knows who called.
+        assert!(official
+            .extra_headers()
+            .iter()
+            .any(|(name, value)| name == "User-Agent" && value.starts_with("blazer/")));
     }
 }

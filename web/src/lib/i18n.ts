@@ -369,6 +369,13 @@ export const I18N = {
     chatgptExpired: 'El código caducó sin aprobarse.',
     chatgptNoServer: 'No hay servidor configurado.',
     chatgptUnreachable: 'No se pudo hablar con el servidor.',
+    chatgptNeedsPush:
+        'Este servidor no tiene credenciales de la vía oficial, y el inicio de sesión solo puede terminar en el navegador de tu portátil. Inícialo allí y cópiala aquí con una orden:',
+    chatgptPushCommand: 'En el portátil:',
+    chatgptPushHint:
+        'El servidor pone su propio identificador de máquina antes de guardarla, y renueva la sesión por su cuenta desde ahí.',
+    chatgptPathHint:
+        'Vía oficial («Sign in with ChatGPT»): OpenAI registra la app en el primer inicio de sesión y no hace falta clave de socio. La vía de Codex sigue en el código, oculta tras [chatgpt] signin = "codex" en la configuración.',
     answerAgent: 'Responde al agente…',
     sendClarification: 'Envía una aclaración (sin detener)…',
     // ChatInput
@@ -1354,6 +1361,13 @@ export const I18N = {
     chatgptExpired: 'The code expired without being approved.',
     chatgptNoServer: 'No server configured.',
     chatgptUnreachable: 'Could not reach the server.',
+    chatgptNeedsPush:
+        'This server has no official-path credential, and a sign-in can only finish in your laptop\'s browser. Start it there and copy it here with one command:',
+    chatgptPushCommand: 'On the laptop:',
+    chatgptPushHint:
+        'The server stamps its own machine id before storing it, and renews the session on its own from then on.',
+    chatgptPathHint:
+        'Official path ("Sign in with ChatGPT"): OpenAI registers the app on the first sign-in and no partner key is needed. The Codex path is still in the code, hidden behind [chatgpt] signin = "codex" in the configuration.',
     answerAgent: 'Answer the agent…',
     sendClarification: 'Send a clarification (without stopping)…',
     // ChatInput

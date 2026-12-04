@@ -50,8 +50,29 @@ pub struct Config {
     #[serde(default)]
     pub agents: BTreeMap<String, UserAgentProfile>,
 
+    /// `[chatgpt]` — which sign-in path this server's subscription uses.
+    #[serde(default)]
+    pub chatgpt: ChatgptConfig,
+
     #[serde(skip)]
     config_dir: Option<PathBuf>,
+}
+
+/// `[chatgpt] signin = "codex" | "official"` on the server side.
+///
+/// Same two paths as the TUI's `[chatgpt]` table and the same rule: the file
+/// wins, then the credential, then `chatgpt_oauth::DEFAULT_SIGN_IN`. Absent is
+/// not a third value.
+///
+/// The server cannot run the official browser flow — the callback must be
+/// `127.0.0.1` on the machine with the browser, which a server on another box
+/// is not — so on this side `official` changes where the credential comes from:
+/// a login pushed from the laptop (`blazer chatgpt push-login <server>`), not a
+/// code typed into a page.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ChatgptConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signin: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,17 +1071,40 @@ impl LlmConfig {
         // `ensure_chatgpt_credential_fresh`, which writes the new token back
         // here for this function to find.
         if provider_id == "chatgpt" {
+            // The path decides both the endpoint and which credential may be
+            // spent: the two paths cannot renew each other's tokens, so serving
+            // one with the other's token is a request that dies at the first
+            // hour (lote 86).
+            //
+            // Read off the credential, not off `[chatgpt] signin`: this is the
+            // request path, and the only question it can answer is "which
+            // `client_id` issued these tokens". The table decides which login
+            // the surfaces offer (`Config::chatgpt_sign_in`); it cannot make a
+            // Codex token renewable by the official endpoint.
+            let sign_in = blazer_common::chatgpt_oauth::stored_sign_in("server")
+                .unwrap_or(blazer_common::chatgpt_oauth::DEFAULT_SIGN_IN);
             let stored = blazer_common::auth::AuthStore::load()
                 .ok()
                 .and_then(|store| {
-                    store
-                        .get_oauth_token("server", "chatgpt")
-                        .and_then(blazer_common::chatgpt_oauth::StoredTokens::from_credential)
+                    let credential = store.get_oauth_token("server", "chatgpt")?;
+                    (blazer_common::chatgpt_oauth::credential_signin(credential) == sign_in)
+                        .then(|| {
+                            blazer_common::chatgpt_oauth::StoredTokens::from_credential(credential)
+                        })
+                        .flatten()
                 });
             if let Some(tokens) = stored {
                 return blazer_common::llm::ProviderConfig {
                     provider: blazer_common::llm::ProviderKind::OpenAiResponses,
-                    base_url: blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT.to_string(),
+                    base_url: match sign_in {
+                        blazer_common::chatgpt_oauth::SignInMethod::Codex => {
+                            blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT
+                        }
+                        blazer_common::chatgpt_oauth::SignInMethod::Official => {
+                            blazer_common::chatgpt_oauth::OFFICIAL_RESPONSES_ENDPOINT
+                        }
+                    }
+                    .to_string(),
                     extra_headers: tokens.extra_headers(),
                     api_key: Some(tokens.access_token),
                     model_name: self.api_model_name(provider_id),
@@ -1085,6 +1129,10 @@ impl LlmConfig {
                     // A provider this server was configured with is a real one:
                     // it books nothing, and no Blazer-only field goes upstream.
                     blazer_relay: false,
+                    // This is the plan's restricted endpoint: the address alone
+                    // does not say it any more (`api.openai.com` serves the
+                    // plain API too).
+                    chatgpt_plan: true,
                 };
             }
         }
@@ -1112,6 +1160,9 @@ impl LlmConfig {
             context_window_tokens: Some(self.context_size_for_active_model() as usize),
             // This server calls the provider itself; it is not behind a relay.
             blazer_relay: false,
+            // Only the `chatgpt` arm above serves a plan; a base URL of one is
+            // not enough to tell (lote 86).
+            chatgpt_plan: false,
         }
     }
 
@@ -1673,6 +1724,23 @@ impl AgentConfig {
 // ---------------------------------------------------------------------------
 
 impl Config {
+    /// Which sign-in path this server's ChatGPT subscription uses.
+    ///
+    /// Read from `[chatgpt] signin`, else from the credential the store holds,
+    /// else the shared default. The server keeps its own credential in its own
+    /// namespace, so the answer can differ from the laptop's — and that is
+    /// fine: each machine spends what it can renew.
+    pub fn chatgpt_sign_in(&self) -> blazer_common::chatgpt_oauth::SignInMethod {
+        use blazer_common::chatgpt_oauth as oauth;
+        let configured = self
+            .chatgpt
+            .signin
+            .as_deref()
+            .and_then(oauth::SignInMethod::parse);
+        let (codex, official) = oauth::stored_paths("server");
+        oauth::resolve_sign_in(configured, codex, official)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         load_dotenv_for_path(path.as_ref().parent());
         let text = std::fs::read_to_string(path.as_ref())
@@ -2049,6 +2117,7 @@ impl Default for Config {
             research: ResearchConfig::default(),
             pdf: PdfConfig::default(),
             agents: BTreeMap::new(),
+            chatgpt: ChatgptConfig::default(),
             config_dir: None,
         }
     }
@@ -2906,6 +2975,9 @@ apiKey = "sk-from-options"
                 refresh_token: Some("rt".into()),
                 expires_at: Some(9_000_000_000),
                 account_id: account_id.map(ToOwned::to_owned),
+                signin: None,
+                client_id: None,
+                host_id: None,
             }
             .to_credential(),
         );

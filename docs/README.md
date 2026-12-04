@@ -45,7 +45,8 @@ in the project's private repository, and nothing below points at them.
 
 - `configuration.md` — where `client.toml` lives, and the settings that are not
   written for you: `[recap]`, the recap you get when you come back to a session
-  (off unless you ask for it)
+  (off unless you ask for it), and `[chatgpt] signin`, which of the two ChatGPT
+  sign-in paths this machine uses
 
 ## Reference
 
@@ -60,6 +61,9 @@ in the project's private repository, and nothing below points at them.
 
 ## Power users
 
+- `guides/chatgpt-subscription.md` — the ChatGPT plan's two sign-in paths
+  (official «Sign in with ChatGPT» and the hidden Codex one), which is the
+  default, and how a server gets a credential it cannot obtain itself
 - `guides/local-swarm.md` — durable local swarm lifecycle, delivery, reuse and
   per-member provider/model profiles
 - `guides/power-users/browser-drivers.md` — browser selection and BiDi driver

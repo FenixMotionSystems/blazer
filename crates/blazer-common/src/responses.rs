@@ -226,21 +226,27 @@ fn final_output_text(event: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Whether this URL is the ChatGPT subscription's endpoint.
+/// Whether this request is going to the ChatGPT plan: a restricted variant of
+/// the Responses API rather than the whole thing.
 ///
-/// One host test for the one endpoint that is a restricted variant of the
-/// Responses API rather than the whole thing: it refuses fields the real API
-/// ignores (`temperature`, `max_output_tokens`), and its models are the ones
-/// whose default effort Codex publishes. `contains` and not a URL parse because
-/// the host also shows up in hand-written bases that already point at the
-/// endpoint (`https://chatgpt.com/backend-api/codex/responses`).
-fn is_chatgpt_subscription(url: &str) -> bool {
-    url.contains("chatgpt.com")
+/// The truth is the provider config's `chatgpt_plan` flag (lote 86). It used to
+/// be "the URL contains `chatgpt.com`", which stopped being true the day the
+/// official path moved to `api.openai.com/v1/responses`: the same host serves
+/// the plain API, so a host test either lost the guard where it is needed or
+/// applied it where it is not.
+///
+/// The host test survives **only** as a net for a hand-written
+/// `https://chatgpt.com/backend-api/codex/responses` base — the old endpoint
+/// someone typed into `providers.json` themselves — which carries no flag and
+/// still refuses both fields. It never turns an `api.openai.com` request into a
+/// plan request: that answer has to come from the credential.
+fn is_chatgpt_subscription(url: &str, marked_by_credential: bool) -> bool {
+    marked_by_credential || url.contains("chatgpt.com")
 }
 
 /// Whether this endpoint tolerates a `temperature` field at all.
 ///
-/// The ChatGPT subscription does not: it answers
+/// The ChatGPT plan does not: it answers
 /// `400 {"detail":"Unsupported parameter: temperature"}` and refuses the turn
 /// outright, rather than ignoring the field the way most providers do. Its
 /// models are all reasoning models, so there is nothing to express with it.
@@ -248,23 +254,23 @@ fn is_chatgpt_subscription(url: &str) -> bool {
 /// The existing guard only skipped temperature when a reasoning effort was
 /// SET — so choosing effort `none`, which reads like "just answer me", was
 /// exactly what made every request fail.
-fn accepts_temperature(url: &str) -> bool {
-    !is_chatgpt_subscription(url)
+fn accepts_temperature(subscription: bool) -> bool {
+    !subscription
 }
 
 /// Whether this endpoint tolerates `max_output_tokens`.
 ///
 /// Same story as `accepts_temperature`, same endpoint, same shape of refusal:
 /// `400 {"detail":"Unsupported parameter: max_output_tokens"}`. The ChatGPT
-/// subscription endpoint is a restricted variant of the Responses API, not the
-/// whole thing — it rejects fields outright instead of ignoring them.
+/// plan's endpoint is a restricted variant of the Responses API, not the whole
+/// thing — it rejects fields outright instead of ignoring them.
 ///
 /// It only surfaced on compaction (reported live 2026-09-14: "Automatic
 /// compaction failed"), because an ordinary turn sends no output cap while
 /// compaction sets an explicit budget. So a session on this provider could
 /// never compact, and would simply grow until it hit the wall.
-fn accepts_max_output_tokens(url: &str) -> bool {
-    !is_chatgpt_subscription(url)
+fn accepts_max_output_tokens(subscription: bool) -> bool {
+    !subscription
 }
 
 /// `finish_reason` for an answer the provider cut, in the one vocabulary the
@@ -843,7 +849,7 @@ impl LlmProvider for OpenAiResponsesClient {
         // knows both the model and the endpoint — the subscription is a URL, not
         // a provider id — and every surface that reaches it (the TUI, the web,
         // the relay, a sub-agent) must get the same answer.
-        let subscription = is_chatgpt_subscription(&url);
+        let subscription = is_chatgpt_subscription(&url, self.config.chatgpt_plan);
         let effort = match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
             Some(level) if level != "none" => Some(level.to_string()),
             // `none` says "do not think", and a `gpt-6*` has no such rung: the
@@ -880,7 +886,7 @@ impl LlmProvider for OpenAiResponsesClient {
                 body["instructions"] = json!(input.system);
             }
             if let Some(max) = max_tokens {
-                if accepts_max_output_tokens(&url) {
+                if accepts_max_output_tokens(subscription) {
                     body["max_output_tokens"] = json!(max);
                 }
             }
@@ -927,7 +933,7 @@ impl LlmProvider for OpenAiResponsesClient {
                 // everywhere, and only when something actually declared one
                 // (request, model, provider or family table) — no built-in
                 // default.
-                None if accepts_temperature(&url) => {
+                None if accepts_temperature(subscription) => {
                     if let Some(temperature) = temperature {
                         body["temperature"] = json!(temperature);
                     }

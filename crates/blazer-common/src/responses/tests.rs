@@ -767,20 +767,46 @@ async fn a_reasoning_item_that_never_completes_still_replays_what_arrived() {
 }
 
 #[test]
-fn the_chatgpt_subscription_never_receives_a_temperature() {
+fn the_chatgpt_plan_never_receives_a_temperature() {
     // It answers `400 {"detail":"Unsupported parameter: temperature"}` and
     // refuses the turn outright. The old guard only skipped temperature when a
     // reasoning effort was SET, so choosing effort `none` — which reads as
     // "just answer me" — was exactly what made every request fail.
-    assert!(!accepts_temperature(
-        "https://chatgpt.com/backend-api/codex/responses"
-    ));
+    //
+    // Both paths, because both are the plan: the old endpoint on `chatgpt.com`
+    // and the official one, which lives on `api.openai.com` and can only be
+    // recognised by the credential's flag (lote 86).
+    assert!(!accepts_temperature(is_chatgpt_subscription(
+        "https://chatgpt.com/backend-api/codex/responses",
+        false
+    )));
+    assert!(!accepts_temperature(is_chatgpt_subscription(
+        "https://api.openai.com/v1/responses",
+        true
+    )));
+}
+
+#[test]
+fn the_same_host_without_the_flag_is_the_plain_api() {
+    // The point of the flag: `api.openai.com` serves the plan AND the ordinary
+    // Responses API, so a host test would either guard the wrong requests or
+    // let the plan's through. The credential decides, not the address.
+    assert!(accepts_temperature(is_chatgpt_subscription(
+        "https://api.openai.com/v1/responses",
+        false
+    )));
 }
 
 #[test]
 fn every_other_responses_endpoint_still_gets_one() {
-    assert!(accepts_temperature("https://opencode.ai/zen/v1/responses"));
-    assert!(accepts_temperature("http://localhost:8081/v1/responses"));
+    assert!(accepts_temperature(is_chatgpt_subscription(
+        "https://opencode.ai/zen/v1/responses",
+        false
+    )));
+    assert!(accepts_temperature(is_chatgpt_subscription(
+        "http://localhost:8081/v1/responses",
+        false
+    )));
 }
 
 #[tokio::test]
@@ -797,13 +823,14 @@ async fn the_chatgpt_subscription_never_receives_a_max_output_tokens() {
     // checks `accepts_max_output_tokens` passes just as happily when nothing
     // calls it, which is precisely the wiring that was missing.
     //
-    // The odd path is the point — the guard matches "chatgpt.com" anywhere in
-    // the URL, so putting it in the path lets a local mock stand in for the
-    // real endpoint and still take the production branch.
+    // The flag is the marker, so a local mock can stand in for the real
+    // endpoint and still take the production branch (lote 86: the host stopped
+    // being the answer the day the plan moved to `api.openai.com`).
     let (base, server) =
         spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
             .await;
-    let mut cfg = config(&format!("{base}/chatgpt.com/responses"));
+    let mut cfg = config(&format!("{base}/v1/responses"));
+    cfg.chatgpt_plan = true;
     cfg.max_tokens = Some(4096);
     let client = OpenAiResponsesClient::new(cfg);
 

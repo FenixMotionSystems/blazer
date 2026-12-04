@@ -40,9 +40,30 @@ pub enum Cli {
     Mcp,
     /// `blazer connector …`: what a connector made for Blazer is checked with.
     Connector(ConnectorCommand),
+    /// `blazer chatgpt …`: the ChatGPT subscription when the login happened on
+    /// another machine.
+    Chatgpt(ChatgptCommand),
     /// `blazer attach <nombre>`: open the TUI on a headless agent.
     Attach {
         name: String,
+    },
+}
+
+/// What `blazer chatgpt` can do.
+///
+/// One order, and it exists because the official path's callback must be
+/// `127.0.0.1` on the machine with the browser: a server has no browser, so
+/// OpenAI's own guide for self-hosted machines says to sign in on the laptop
+/// and copy the credential over. This is that copy, over the authenticated
+/// channel the TUI already has, instead of `scp` and a hand-edited JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatgptCommand {
+    /// Push this machine's official-path credential to a server.
+    PushLogin {
+        /// The server's address. Absent: the one in `client.toml`.
+        server: Option<String>,
+        /// `es` or `en`; the environment decides when it is absent.
+        lang: Option<String>,
     },
 }
 
@@ -168,6 +189,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
             "reply" => return parse_reply(&args[1..]),
             "mcp" => return Ok(Cli::Mcp),
             "connector" | "conector" => return parse_connector(&args[1..]),
+            "chatgpt" => return parse_chatgpt(&args[1..]),
             "attach" => {
                 let name = args.get(1).ok_or_else(|| ParseError {
                     message: "`blazer attach` necesita el nombre del agente.".into(),
@@ -421,6 +443,51 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
         }
         other => Err(ParseError {
             message: format!("Subcomando de `blazer agents` desconocido: «{other}»."),
+        }),
+    }
+}
+
+/// `blazer chatgpt push-login [<servidor>] [--lang es|en]`.
+fn parse_chatgpt(args: &[&str]) -> Result<Cli, ParseError> {
+    let Some(order) = args.first() else {
+        return Err(ParseError {
+            message: "`blazer chatgpt` necesita una orden: `push-login <servidor>`.".into(),
+        });
+    };
+    match *order {
+        "push-login" => {
+            let mut server = None;
+            let mut lang = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index] {
+                    "--lang" => {
+                        let value = take_value(args, &mut index, "--lang")?;
+                        lang = Some(value.to_string());
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(ParseError {
+                            message: format!("No conozco la opción «{flag}» de `blazer chatgpt`."),
+                        })
+                    }
+                    value => {
+                        if server.is_some() {
+                            return Err(ParseError {
+                                message: "`blazer chatgpt push-login` toma un solo servidor."
+                                    .into(),
+                            });
+                        }
+                        server = Some(value.to_string());
+                    }
+                }
+                index += 1;
+            }
+            Ok(Cli::Chatgpt(ChatgptCommand::PushLogin { server, lang }))
+        }
+        other => Err(ParseError {
+            message: format!(
+                "No conozco la orden «{other}» de `blazer chatgpt`; la única es `push-login`."
+            ),
         }),
     }
 }
@@ -925,6 +992,28 @@ pub fn command_help(topic: &str) -> String {
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
+        "chatgpt" => (
+            "blazer chatgpt <subcomando>",
+            "La suscripción de ChatGPT cuando el inicio de sesión ocurrió en otra máquina.",
+            "SUBCOMANDOS",
+            &[(
+                "push-login [<servidor>]",
+                "Copia a ese servidor la credencial de la vía oficial que ya está vinculada aquí, por el canal autenticado de siempre. El servidor pone su propio identificador de máquina.",
+            )],
+        ),
+        "chatgpt push-login" => (
+            "blazer chatgpt push-login [<servidor>] [--lang es|en]",
+            "Copia la credencial de la vía oficial de este portátil al servidor. Hace falta porque la vuelta del inicio de sesión solo puede llegar a 127.0.0.1 en la máquina que tiene el navegador.",
+            "OPCIONES",
+            &[
+                (
+                    "<servidor>",
+                    "La dirección del servidor. Si se omite, la de client.toml.",
+                ),
+                ("--lang es|en", "El idioma del informe. Por defecto, BLAZER_LANG o español."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
         "update" | "upgrade" => (
             "blazer update [--check]",
             "Busca una versión nueva y la instala.",
@@ -1399,4 +1488,42 @@ mod tests {
         assert_ne!(agents, watch);
         assert!(watch.contains("--jsonl") && !agents.contains("--jsonl"));
     }
+
+    /// `blazer chatgpt push-login <servidor>`: the copy that makes the official
+    /// path usable on a machine with no browser.
+    #[test]
+    fn chatgpt_push_login_takes_the_server_and_the_language() {
+        assert_eq!(
+            parse(&["chatgpt", "push-login", "https://aura.example"]),
+            Ok(Cli::Chatgpt(ChatgptCommand::PushLogin {
+                server: Some("https://aura.example".into()),
+                lang: None,
+            }))
+        );
+        // Absent: the one in `client.toml`, resolved at run time.
+        assert_eq!(
+            parse(&["chatgpt", "push-login", "--lang", "en"]),
+            Ok(Cli::Chatgpt(ChatgptCommand::PushLogin {
+                server: None,
+                lang: Some("en".into()),
+            }))
+        );
+    }
+
+    #[test]
+    fn chatgpt_without_a_known_order_is_a_usage_error() {
+        // Opening the TUI would hide the mistake until the person notices the
+        // command never ran.
+        assert!(parse(&["chatgpt"]).is_err());
+        assert!(parse(&["chatgpt", "push"]).is_err());
+        assert!(parse(&["chatgpt", "push-login", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn the_chatgpt_page_exists_and_is_its_own() {
+        let page = command_help("chatgpt push-login");
+        assert!(page.contains("push-login"));
+        assert!(page.contains("127.0.0.1"));
+    }
 }
+

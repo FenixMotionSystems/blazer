@@ -829,6 +829,18 @@ pub struct ProviderConfig {
     /// `false` for every provider a person configures: a direct call is booked
     /// by whoever made it, as it always was.
     pub blazer_relay: bool,
+    /// This request spends a ChatGPT plan through the **official** path, whose
+    /// `api.openai.com/v1/responses` is a restricted variant of the Responses
+    /// API: it refuses `temperature`, `max_output_tokens` and a handful of other
+    /// fields instead of ignoring them, and its models are the ones whose
+    /// default effort is tabulated for the plan.
+    ///
+    /// It is a flag and not a host test because the host no longer says it: the
+    /// official endpoint shares `api.openai.com` with the plain API, so looking
+    /// for `chatgpt.com` (which is what this used to do) would silently drop
+    /// every guard on the path that needs them most. The builders that know —
+    /// the server's provider config and the TUI's subscription config — set it.
+    pub chatgpt_plan: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2453,6 +2465,9 @@ impl Default for ProviderConfig {
             // A provider someone configured is a real one: its calls are booked
             // by whoever made them, and no Blazer-only field goes on the wire.
             blazer_relay: false,
+            // Only the builders that know a plan credential set this (see the
+            // field's own note); a URL is not enough to tell any more.
+            chatgpt_plan: false,
         }
     }
 }
@@ -9218,6 +9233,18 @@ mod native_tool_tests {
         assert_eq!(
             openai_compat_models_url("https://opencode.ai/zen/v1").unwrap(),
             "https://opencode.ai/zen/v1/models"
+        );
+    }
+
+    #[test]
+    fn the_official_plan_endpoint_lists_its_models_on_the_api_root() {
+        // `https://api.openai.com/v1/responses` is the plan's endpoint (lote
+        // 86), and its list lives one level up. Appending blindly would build
+        // `.../responses/v1/models`, which is a route nowhere. It must not get
+        // Codex's `client_version` query either: that one is `chatgpt.com`'s.
+        assert_eq!(
+            openai_compat_models_url("https://api.openai.com/v1/responses").unwrap(),
+            "https://api.openai.com/v1/models"
         );
     }
 

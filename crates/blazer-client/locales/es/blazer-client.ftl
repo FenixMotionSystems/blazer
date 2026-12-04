@@ -147,6 +147,8 @@ chatgpt-assist-browser = Navegador abierto · pulsa c para copiar el código.
 chatgpt-assist-code = Código copiado · pulsa o para abrir el navegador.
 chatgpt-assist-hint = Pulsa c para copiar y o para abrir el navegador.
 chatgpt-pending-can-close = Puedes cerrar: el servidor sigue esperando.
+chatgpt-needs-push = Este servidor usa el inicio de sesión oficial y todavía no tiene credencial. El inicio tiene que terminar en el navegador de esta máquina y viajar al servidor:
+chatgpt-needs-push-detail = Ejecuta esa orden aquí. El servidor pone su propio identificador de máquina y renueva la sesión desde entonces.
 chatgpt-expired = El código caducó sin aprobarse.
 chatgpt-unlinked = Sin vincular.
 chatgpt-unlinked-detail = Es distinto de una clave de API: otro endpoint y otra factura.
@@ -180,6 +182,8 @@ chatgpt-direct-token-unreadable = Respuesta de token ilegible: { $error }
 chatgpt-direct-store-open-failed = Vinculada, pero no se pudo abrir el almacén: { $error }
 chatgpt-direct-linked = Cuenta de ChatGPT vinculada en esta máquina.
 chatgpt-direct-save-failed = Vinculada, pero no se pudo guardar: { $error }
+chatgpt-official-bind-failed = No se pudo abrir un puerto libre en 127.0.0.1: { $error }. Ejecuta /chatgpt otra vez.
+chatgpt-official-linked = Cuenta de ChatGPT vinculada en esta máquina con tu plan (inicio de sesión oficial).
 
 # ==============================================================================
 # Historial de la caja de texto (app_input.rs)

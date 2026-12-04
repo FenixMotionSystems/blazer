@@ -1905,6 +1905,12 @@ async fn main() -> Result<()> {
             "/api/auth/chatgpt",
             axum::routing::delete(chatgpt_auth::unlink_handler),
         )
+        // The official path's server case: a login pushed from the machine that
+        // has the browser (lote 86).
+        .route(
+            "/api/auth/chatgpt/import",
+            post(chatgpt_auth::import_handler),
+        )
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
         .route(
             "/api/ocr",

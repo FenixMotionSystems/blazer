@@ -64,3 +64,30 @@ Before this table existed, a recap model could be pinned per task in
 asked for recaps — and its pair is used until `[recap]` names one. The first
 time `/models` is saved, that state moves into `[recap]` and the old slot goes,
 so there is one home for one switch.
+
+## `[chatgpt]`: which sign-in path the subscription uses
+
+```toml
+[chatgpt]
+signin = "official"   # or "codex"
+```
+
+Blazer can spend a ChatGPT plan by two sign-in paths. `official` is «Sign in
+with ChatGPT» with plan usage — dynamic registration, its own issued client id,
+`api.openai.com` — the one OpenAI's guide allows for open-source projects.
+`codex` is the flow Blazer has used until now and the one a working
+installation is spending today.
+
+Absent is not a third value. The resolution is: this table, then the credential
+already stored, then the built-in default
+(`chatgpt_oauth::DEFAULT_SIGN_IN`, today `codex`). That order is what lets the
+default change without asking anybody to sign in again: a stored Codex
+credential keeps resolving to the Codex path even the day the default becomes
+`official`.
+
+`blazer-server` reads the same table from `server.toml`. Its credential is its
+own (`server` namespace in `auth.json`), and on the official path it cannot be
+obtained on the server — the callback must be `127.0.0.1` where the browser is.
+It arrives with `blazer chatgpt push-login <server>`.
+
+See `guides/chatgpt-subscription.md` for the two paths in full.

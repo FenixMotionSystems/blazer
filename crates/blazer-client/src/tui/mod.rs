@@ -213,7 +213,7 @@ mod prompt_history;
 pub mod chrome;
 mod clipboard;
 mod command_families;
-mod config_paths;
+pub(crate) mod config_paths;
 mod image_utils;
 mod list_filter;
 mod list_view;
