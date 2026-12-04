@@ -3122,11 +3122,20 @@ impl Agent {
                     // rule or parent mode routes around it, and the
                     // coordinator is told.
                     if self.is_subagent {
+                        // The person's own `allow` rules vouch for a child too
+                        // (lote 87, tarea 3): a connector is not on the child's
+                        // list, so a rule that lets their own turn call it is
+                        // the only thing that lets a child call it as well.
+                        let allowed_by_person = matches!(
+                            rule_verdict,
+                            blazer_common::permission_rules::RuleVerdict::Allow(_)
+                        );
                         match super::subagent_policy::verdict(
                             &tool_type,
                             level.as_ref(),
                             writes_outside_the_project,
                             self.parent_permission_mode.as_ref(),
+                            allowed_by_person,
                         ) {
                             super::subagent_policy::Verdict::Pass
                             | super::subagent_policy::Verdict::Review => {}
@@ -18995,6 +19004,67 @@ mod subagent_policy_tests {
         assert!(
             heard.contains("no está en la lista"),
             "the child is told why, in words it can act on: {heard}"
+        );
+    }
+
+    /// Lote 87, tarea 3 — the person's own `allow` rule is the door for what a
+    /// child's list does not cover: their turn would not have asked either, so
+    /// the child leans on the same rule instead of being refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_persons_own_rule_lets_a_child_do_what_it_allows() {
+        let ws = tempfile::tempdir_in(home_dir()).unwrap();
+        std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+        std::fs::create_dir_all(ws.path().join(".blazer")).unwrap();
+        std::fs::write(
+            ws.path().join(".blazer").join("permissions.json"),
+            r#"{"allow": ["bash(echo*)"]}"#,
+        )
+        .unwrap();
+        let outside = tempfile::tempdir_in(home_dir()).unwrap();
+        let marker = outside.path().join("permitido.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            super::native_loop_tests::one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": format!("echo vale > {}", marker.display()) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider)
+            // A child of an `ask` turn has no reviewer: the only thing that can
+            // vouch for this call is the rule the person wrote.
+            .parent_permission_mode(PermissionMode::Ask)
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("child-rule-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(ws.path().to_path_buf())
+            .is_subagent(true)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("child builds");
+
+        let questions = count_questions(host_tx, event_rx);
+        child
+            .run_with_images("escribe fuera".into(), vec![])
+            .await
+            .expect("the turn completes");
+
+        assert!(
+            marker.exists(),
+            "the person's allow rule is enough for a child too"
+        );
+        assert_eq!(
+            questions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "and nothing is asked of the person"
         );
     }
 
