@@ -529,6 +529,18 @@ mod project_chat_assets_tests {
         let state = std::sync::Arc::new(test_state_with_worktrees_dir(base));
         let sessions = crate::sessions_dir(&state.config);
         index(&sessions);
+        // A second project, so «another project» is a project and not just the
+        // loose pile: its chat must not show up in `viajes`' picker either.
+        let index_path = sessions.join("index.json");
+        let mut entries: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        entries.as_array_mut().unwrap().push(serde_json::json!({
+            "id": "coche-chat", "title": "Presupuesto coche", "preview": null,
+            "project_dir": "coche", "created_at": "2026-12-01T07:00:00Z",
+            "last_updated": "2026-12-01T07:00:00Z"
+        }));
+        std::fs::write(&index_path, entries.to_string()).unwrap();
+        upload(base, Some("coche"), "coche-chat", "upl-coche", "factura.png");
         uploaded_in_project(base, "chat-uno");
         upload(base, None, "suelto", "upl-suelto", "suelta.png");
 
@@ -558,8 +570,21 @@ mod project_chat_assets_tests {
         assert!(one_project.contains(&"chat-uno".to_string()), "{one_project:?}");
         assert!(
             !one_project.contains(&"suelto".to_string()),
-            "another project is another project: {one_project:?}"
+            "a loose chat is not this project's: {one_project:?}"
         );
+        assert!(
+            !one_project.contains(&"coche-chat".to_string()),
+            "another project must not appear in this one's picker: {one_project:?}"
+        );
+        assert!(
+            one_project.iter().all(|id| id != "coche-chat"),
+            "{one_project:?}"
+        );
+
+        // And the other way round: the other project's own ask is the other
+        // project's library.
+        let the_other = ids_for(app.clone(), "/api/library?project=coche").await;
+        assert_eq!(the_other, ["coche-chat"], "each project its own: {the_other:?}");
 
         // A chat with no project asks for the loose ones and gets those only.
         let loose = ids_for(app.clone(), "/api/library?project=").await;
