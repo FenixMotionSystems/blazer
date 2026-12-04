@@ -111,7 +111,15 @@ The list is `ALLOWANCES` in that file, and this section mirrors it row for row
 - **non-destructive commands** — run shell commands that do not destroy anything: builds, tests, git status and diff, listings, and the sandboxed workspace_exec
 - **keep your own notes** — create and tick your todo list, and write a plan in the session's plans folder
 - **talk to your coordinator and your team** — send a message, ask the coordinator a question, answer one, and list who is in the team
-- **use the project's connectors** — call an MCP tool; one that changes something outside, or that needs a person's yes, is refused
+
+Connectors are their own case. A connector call can send mail or change
+something outside, so it is **not** on the list: a child may call one only when
+the person's own permission rules already allow that call
+(`permissions.json`, the same `allow` their turn runs under). The rule is where
+they said yes in advance, so nothing is being skipped. With no such rule the
+call is off the list like any other, and a connector whose card says
+`always_ask` is refused outright: a person says yes to those every time, and a
+child cannot ask.
 
 Everything else is refused with a reason that names the way out: tell the
 coordinator, which is the one that can ask the person. The refusals that are

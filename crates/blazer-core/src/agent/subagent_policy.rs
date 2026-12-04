@@ -291,12 +291,6 @@ pub const ALLOWANCES: &[Allowance] = &[
             ToolType::SwarmList,
         ],
     },
-    Allowance {
-        what: "use the project's connectors",
-        detail: "call an MCP tool; one that changes something outside, or that needs a \
-                 person's yes, is refused",
-        tools: &[ToolType::McpCall],
-    },
 ];
 
 /// Whether a child may run this call with nobody's permission.
@@ -345,16 +339,32 @@ pub enum Verdict {
 /// either — leans on the reviewer, and a child of any other mode has only the
 /// list. A surface that does not say (`None`) is read as `auto` — today's
 /// behaviour, and never less safe than refusing.
+///
+/// `allowed_by_person` is the person's own permission rules vouching for this
+/// call — an `allow` their own turn would honour. A child leans on it the same
+/// way: no approval was going to be asked of them, so there is nothing it is
+/// skipping. It is the only door that lets a child use a connector, because a
+/// connector call is not on the list (lote 87, tarea 3).
 pub fn verdict(
     tool_type: &ToolType,
     level: Option<&RiskLevel>,
     writes_outside_workspace: bool,
     parent_mode: Option<&PermissionMode>,
+    allowed_by_person: bool,
 ) -> Verdict {
     if let Some(refusal) = refusal(tool_type, level) {
         return Verdict::Refuse(refusal);
     }
     if allowed_without_asking(tool_type, level, writes_outside_workspace) {
+        return Verdict::Pass;
+    }
+    // The person's own `allow` rule vouches for a child exactly as it does for
+    // their own turn: they wrote it, they mean it, and no approval was going to
+    // be asked of them anyway — the rule is where they said yes in advance. It
+    // is what makes a connector usable by a child at all (lote 87, tarea 3): a
+    // connector call is not on the list, and one the person has allowed is the
+    // only kind a child may call.
+    if allowed_by_person {
         return Verdict::Pass;
     }
     // `plan` children are read-only by the mode itself, and that mode's own
@@ -575,13 +585,14 @@ mod tests {
             PermissionMode::Yolo,
             PermissionMode::Swarm,
         ] {
-            let read = verdict(&ToolType::ReadFile, None, false, Some(&mode));
+            let read = verdict(&ToolType::ReadFile, None, false, Some(&mode), false);
             assert_eq!(read, Verdict::Pass, "reading is always on the list");
             let ordinary = verdict(
                 &ToolType::Bash,
                 Some(&RiskLevel::Medium),
                 false,
                 Some(&mode),
+                false,
             );
             assert_eq!(
                 ordinary,
@@ -593,15 +604,16 @@ mod tests {
                 Some(&RiskLevel::Low),
                 false,
                 Some(&mode),
+                false,
             );
             assert_eq!(inside, Verdict::Pass, "a write inside the folder too");
-            let asking = verdict(&ToolType::AskUser, None, false, Some(&mode));
+            let asking = verdict(&ToolType::AskUser, None, false, Some(&mode), false);
             assert_eq!(
                 asking,
                 Verdict::Refuse(Refusal::AsksThePerson),
                 "asking the person is refused in {mode:?}"
             );
-            let child = verdict(&ToolType::SubAgent, None, false, Some(&mode));
+            let child = verdict(&ToolType::SubAgent, None, false, Some(&mode), false);
             assert_eq!(
                 child,
                 Verdict::Refuse(Refusal::SpawnsChildren),
@@ -620,6 +632,7 @@ mod tests {
             Some(&RiskLevel::High),
             true,
             Some(&PermissionMode::BypassPermissions),
+            false,
         );
         assert_eq!(outside, Verdict::Review, "auto's reviewer judges it");
         let swarm = verdict(
@@ -627,6 +640,7 @@ mod tests {
             Some(&RiskLevel::High),
             true,
             Some(&PermissionMode::Swarm),
+            false,
         );
         assert_eq!(
             swarm,
@@ -644,6 +658,7 @@ mod tests {
                 Some(&RiskLevel::High),
                 true,
                 Some(&mode),
+                false,
             );
             assert_eq!(
                 refused,
@@ -657,6 +672,7 @@ mod tests {
             Some(&RiskLevel::Critical),
             false,
             Some(&PermissionMode::BypassPermissions),
+            false,
         );
         assert_eq!(critical, Verdict::Refuse(Refusal::Critical));
     }
@@ -670,6 +686,7 @@ mod tests {
             Some(&RiskLevel::High),
             true,
             Some(&PermissionMode::Plan),
+            false,
         );
         assert_eq!(high, Verdict::Pass, "plan mode answers with its own reason");
     }
@@ -876,6 +893,63 @@ mod tests {
         assert_eq!(refusal(&ToolType::ReadFile, None), None);
         assert_eq!(refusal(&ToolType::WriteFile, None), None);
         assert_eq!(refusal(&ToolType::Bash, Some(&RiskLevel::Low)), None);
+    }
+
+    /// Lote 87, tarea 3 — a connector call is not one of the allowances any
+    /// more. A child may use one only when the person's own permission rules
+    /// already allow that call, exactly as their own turn would: an allow rule
+    /// is where they said yes in advance, so no approval is being skipped.
+    #[test]
+    fn a_connector_call_needs_the_persons_own_rule() {
+        assert!(
+            ALLOWANCES
+                .iter()
+                .all(|row| !row.tools.contains(&ToolType::McpCall)),
+            "`mcp_call` is not on the fixed list (lote 87, tarea 3)"
+        );
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
+            PermissionMode::Swarm,
+        ] {
+            assert_eq!(
+                verdict(&ToolType::McpCall, None, false, Some(&mode), true),
+                Verdict::Pass,
+                "the person's rule vouches for it in {mode:?}"
+            );
+            assert_ne!(
+                verdict(&ToolType::McpCall, None, false, Some(&mode), false),
+                Verdict::Pass,
+                "and with no rule of theirs, a connector is not free in {mode:?}"
+            );
+        }
+        // A tool that always needs the person is not opened by a rule: the
+        // fixed refusal speaks before the person's allow does.
+        assert_eq!(
+            verdict(
+                &ToolType::MailWrite,
+                None,
+                false,
+                Some(&PermissionMode::Ask),
+                true
+            ),
+            Verdict::Refuse(Refusal::NeedsThePerson),
+            "an allow rule never unlocks what always asks a person"
+        );
+        // A critical command stays refused too.
+        assert_eq!(
+            verdict(
+                &ToolType::Bash,
+                Some(&RiskLevel::Critical),
+                false,
+                Some(&PermissionMode::BypassPermissions),
+                true
+            ),
+            Verdict::Refuse(Refusal::Critical)
+        );
     }
 
     /// Both lists exist, say the same things, and each one names the right
