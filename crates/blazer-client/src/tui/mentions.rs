@@ -179,7 +179,7 @@ pub(crate) fn rank(hits: &[MentionHit], query: &str) -> Vec<usize> {
 
 /// The `@` being typed at the cursor, and where it starts.
 ///
-/// Only at the start of a word: `javi@correo.com` is an address, not a mention,
+/// Only at the start of a word: `user@example.com` is an address, not a mention,
 /// and a filter that opened inside one was one of the 12-11 complaints.
 pub(crate) fn mention_query(input: &str, cursor: usize) -> Option<(usize, String)> {
     let cursor = cursor.min(input.len());
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(mention_query("@", 1), Some((0, String::new())));
         assert_eq!(mention_query("uno\ndos @pre", 12), Some((8, "pre".to_string())));
         // An address is not a mention, and neither is a path.
-        assert_eq!(mention_query("javi@correo.com", 15), None);
+        assert_eq!(mention_query("user@example.com", 16), None);
         assert_eq!(mention_query("/home/javi@host", 15), None);
         // A space after the `@` means the person moved on.
         assert_eq!(mention_query("@informe y", 11), None);

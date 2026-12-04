@@ -756,13 +756,13 @@ mod mention_index_tests {
     fn an_at_inside_an_address_opens_nothing() {
         let mut app = App::default();
         if let Some(s) = app.active_session_mut() {
-            s.input = "escribe a javi@correo.com".to_string();
+            s.input = "escribe a user@example.com".to_string();
             s.input_cursor = s.input.len();
         }
         app.open_mention_popup();
         assert_eq!(app.get_mention_filter(), "");
         assert!(app.mention_popup_selected.is_none(), "the menu stays shut");
         let session = app.active_session().expect("a session");
-        assert_eq!(session.input, "escribe a javi@correo.com", "as typed");
+        assert_eq!(session.input, "escribe a user@example.com", "as typed");
     }
 }

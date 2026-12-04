@@ -6,7 +6,7 @@
  * rules themselves come from the design of 03-12 and from what goes wrong in
  * every editor that gets this wrong:
  *
- *  - the menu opens on an `@` at the **start of a word**, so `javi@correo.com`
+ *  - the menu opens on an `@` at the **start of a word**, so `user@example.com`
  *    does not open it in the middle of an address;
  *  - it follows the cursor: in `@informe y luego @foto` the filter is the one
  *    the cursor is in, not the last `@` in the line;
