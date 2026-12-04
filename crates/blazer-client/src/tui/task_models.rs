@@ -253,9 +253,8 @@ pub fn recap_provider_options(providers: Vec<String>, enabled: bool) -> Vec<Stri
 /// stays pure: no filesystem, no config discovery, testable in isolation.
 ///
 /// For `Server` bindings the call sites use `.model()` only — the route is
-/// already known at the call site (`/api/backend/title` and friends), so
-/// `resolve_endpoint` is not used there. It stays available for future call
-/// sites that need the canonical path.
+/// already known at the call site (`/api/backend/title` and friends), which is
+/// why there is no route map to expand (04-12).
 pub fn resolve_task_binding(
     workloads: Option<&BlazerClientTomlWorkloads>,
     slot: TaskSlot,
@@ -431,11 +430,12 @@ pub fn task_model_options(
 /// emitted twice and every request 404s.
 ///
 /// This is the relay for every task except the title, which has its own route
-/// carrying a `model` field. In particular it is the path for VISION: the
-/// canonical `Workload::Vision.server_path()` is `/api/vision` and **no such
-/// route exists** — nothing in blazer-server mounts it. A vision call is an
-/// ordinary chat completion carrying an image block, and the relay already
-/// resolves a bare model name to whichever provider serves it.
+/// carrying a `model` field. In particular it is the path for VISION: what the
+/// route map called `Workload::Vision.server_path()` was `/api/vision` and **no
+/// such route exists** — nothing in blazer-server mounts it, which is why the
+/// map is gone (04-12). A vision call is an ordinary chat completion carrying an
+/// image block, and the relay already resolves a bare model name to whichever
+/// provider serves it.
 ///
 /// **The one construction site that is NOT `App::direct_provider_config`**, and
 /// it has to stay that way. That constructor resolves `max_tokens` (and would
@@ -524,12 +524,13 @@ impl super::App {
     ///   the namespace-resolved key, which `entry.api_key` does not hold for
     ///   any `api_key_env` provider.
     /// * **Server mode points at the relay root**, not at a workload path.
-    ///   `Workload::Vision.server_path()` is `/api/vision` and that route does
-    ///   not exist — nothing in blazer-server mounts it. A vision call is an
-    ///   ordinary chat completion carrying an image block, and the relay already
-    ///   resolves a bare model name to whichever provider serves it. It must be
-    ///   the ROOT: `chat_completions_url()` appends `/v1/chat/completions` to
-    ///   whatever it is given, so handing it a full path doubles the suffix.
+    ///   The route map's `Workload::Vision.server_path()` was `/api/vision` and
+    ///   that route did not exist — nothing in blazer-server mounts it, which is
+    ///   why the map is gone (04-12). A vision call is an ordinary chat
+    ///   completion carrying an image block, and the relay already resolves a
+    ///   bare model name to whichever provider serves it. It must be the ROOT:
+    ///   `chat_completions_url()` appends `/v1/chat/completions` to whatever it
+    ///   is given, so handing it a full path doubles the suffix.
     pub(super) fn task_provider_config(
         connection: &BlazerClientTomlConnection,
         slot: TaskSlot,
@@ -810,10 +811,10 @@ mod tests {
 
     #[test]
     fn the_relay_config_points_at_the_server_root_not_at_a_workload_path() {
-        // The bug this guards: building the config from
-        // `resolve_endpoint(Workload::Vision)` gave `{server}/api/vision`, and
-        // no such route exists — nothing in blazer-server mounts it, so every
-        // image_analysis call in server mode 404'd. Using the LLM path instead
+        // The bug this guards: building the config from the route map's vision
+        // path gave `{server}/api/vision`, and no such route exists — nothing in
+        // blazer-server mounts it, so every image_analysis call in server mode
+        // 404'd. Using the LLM path instead
         // is equally wrong here, because `chat_completions_url()` appends the
         // suffix itself and would emit it twice.
         let config = relay_provider_config(
