@@ -409,6 +409,12 @@ pub struct Agent {
     // Provider configs keyed by provider ID for profile-based routing.
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
 
+    /// Lote 75 — the models a worker may be named on, with their origin. Built
+    /// by the surface (only it knows the server's catalogue and this machine's
+    /// at once); `list_models` answers from it and `served_models` checks a
+    /// named pair against it.
+    model_choices: Vec<blazer_common::model_search::ModelChoice>,
+
     // Cached token estimate (avoids O(N) disk read per turn)
     cached_context_token_estimate: usize,
 
@@ -5403,6 +5409,24 @@ impl Agent {
         Ok((provider, Some(config)))
     }
 
+    /// Lote 75 — whether a child on this runtime books its own calls.
+    ///
+    /// In server mode the parent is `billed_by_relay`: the relay books what it
+    /// relays. A child put on a model that lives on THIS machine (a `tui:`
+    /// provider, or a direct entry next to the relay clients) never reaches the
+    /// relay, so nobody would book it — the child must. The rule is read from
+    /// the catalogue entry, not from the id's shape: an entry that is not a
+    /// relay client is a direct call.
+    fn child_books_its_own_calls(&self, runtime: &crate::ResolvedAgentRuntime) -> bool {
+        if !self.billed_by_relay {
+            return false;
+        }
+        self.provider_catalog
+            .get(&runtime.provider_id)
+            .map(|config| !config.blazer_relay)
+            .unwrap_or(false)
+    }
+
     fn provider_wire_identity(
         config: Option<&blazer_common::llm::ProviderConfig>,
     ) -> (&'static str, &'static str) {
@@ -5544,6 +5568,15 @@ impl Agent {
     /// lists. Sorted and de-duplicated, so one refusal reads like the next.
     fn served_models(&self, provider_id: &str) -> Vec<String> {
         let mut models: Vec<String> = Vec::new();
+        // Lote 75 — what the host's own list says this provider serves. It is
+        // the only source that knows a provider serving models the configured
+        // one is not (a server's catalogue, a subscription's full list), and the
+        // one that tells `tui:mistral` apart from `mistral`.
+        for choice in &self.model_choices {
+            if choice.provider == provider_id {
+                models.push(choice.model.clone());
+            }
+        }
         if let Some(model) = self
             .provider_catalog
             .get(provider_id)
@@ -5569,8 +5602,10 @@ impl Agent {
             .unwrap_or_default();
         let catalog =
             blazer_common::llm::load_direct_provider_catalog(self.workspace_dir.as_deref());
+        // Lote 75 — the catalogue lists a provider by its own id, whatever side
+        // of a clash this is.
         if let Some(entry) = blazer_common::models_dev::catalog_entry_for_provider(
-            provider_id,
+            blazer_common::llm::physical_provider_id(provider_id),
             base_url,
             &catalog,
         ) {
@@ -5641,10 +5676,14 @@ impl Agent {
             // What this exact model takes, as far as this machine knows: the
             // catalogue first, and the hand-written table for the models it
             // does not describe (the same order the `/effort` picker uses).
+            // Lote 75 — the ladder belongs to the provider itself, not to the
+            // side whose keys it uses: `tui:mistral` takes the same levels as
+            // `mistral`.
+            let physical = blazer_common::llm::physical_provider_id(provider_id);
             let ladder: Vec<String> =
-                blazer_common::llm::catalog_effort_ladder(provider_id, resolved_model)
+                blazer_common::llm::catalog_effort_ladder(physical, resolved_model)
                     .unwrap_or_else(|| {
-                        blazer_common::llm::valid_efforts_for_provider(provider_id, resolved_model)
+                        blazer_common::llm::valid_efforts_for_provider(physical, resolved_model)
                             .0
                             .iter()
                             .map(|level| level.to_string())
@@ -5779,6 +5818,9 @@ impl Agent {
             Some(&launch),
         );
 
+        // Lote 75 — a child on a model that lives on this machine pays for its
+        // own calls: the relay never sees them.
+        let books_here = self.child_books_its_own_calls(&runtime);
         let builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(&subagent_dir)
@@ -5797,8 +5839,10 @@ impl Agent {
             // goes through the same door as the main thread.
             .action_reviewer_opt(self.action_reviewer.clone())
             // The child reaches the model through the same door the parent
-            // does: if that door books the call, the child must not.
-            .billed_by_relay(self.billed_by_relay)
+            // does: if that door books the call, the child must not. A child
+            // on a model that lives on this machine (lote 75, `tui:` provider)
+            // never reaches the relay, so it books its own calls.
+            .billed_by_relay(self.billed_by_relay && !books_here)
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
@@ -5839,6 +5883,10 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            // Lote 75 — the child reads the same list: it cannot spawn (the
+            // policy refuses it) but `list_models` must not lie inside a child
+            // either.
+            .model_choices(self.model_choices.clone())
             .tool_mode(runtime.tool_mode)
             .context_window_tokens(runtime.context_window_tokens)
             .output_reserve_tokens(runtime.output_reserve_tokens);
@@ -6393,6 +6441,9 @@ impl Agent {
         // The existing session id reloads the complete history; the resolved
         // runtime is either the persisted launch verbatim (default) or a fresh
         // explicit resolution (`re_resolve=true`).
+        // Lote 75 — a child on a model that lives on this machine pays for its
+        // own calls: the relay never sees them.
+        let books_here = self.child_books_its_own_calls(&runtime);
         let builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(&subagent_dir)
@@ -6411,8 +6462,10 @@ impl Agent {
             // goes through the same door as the main thread.
             .action_reviewer_opt(self.action_reviewer.clone())
             // The child reaches the model through the same door the parent
-            // does: if that door books the call, the child must not.
-            .billed_by_relay(self.billed_by_relay)
+            // does: if that door books the call, the child must not. A child
+            // on a model that lives on this machine (lote 75, `tui:` provider)
+            // never reaches the relay, so it books its own calls.
+            .billed_by_relay(self.billed_by_relay && !books_here)
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
@@ -6434,6 +6487,10 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            // Lote 75 — the child reads the same list: it cannot spawn (the
+            // policy refuses it) but `list_models` must not lie inside a child
+            // either.
+            .model_choices(self.model_choices.clone())
             .tool_mode(runtime.tool_mode)
             .context_window_tokens(runtime.context_window_tokens)
             .output_reserve_tokens(runtime.output_reserve_tokens);
@@ -7538,6 +7595,9 @@ impl Agent {
         let (member_host_tx, member_host_rx) =
             tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
+        // Lote 75 — a child on a model that lives on this machine pays for its
+        // own calls: the relay never sees them.
+        let books_here = self.child_books_its_own_calls(&runtime);
         let builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(&subagent_dir)
@@ -7556,8 +7616,10 @@ impl Agent {
             // goes through the same door as the main thread.
             .action_reviewer_opt(self.action_reviewer.clone())
             // The child reaches the model through the same door the parent
-            // does: if that door books the call, the child must not.
-            .billed_by_relay(self.billed_by_relay)
+            // does: if that door books the call, the child must not. A child
+            // on a model that lives on this machine (lote 75, `tui:` provider)
+            // never reaches the relay, so it books its own calls.
+            .billed_by_relay(self.billed_by_relay && !books_here)
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
@@ -7581,6 +7643,10 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            // Lote 75 — the child reads the same list: it cannot spawn (the
+            // policy refuses it) but `list_models` must not lie inside a child
+            // either.
+            .model_choices(self.model_choices.clone())
             .tool_mode(runtime.tool_mode)
             .context_window_tokens(runtime.context_window_tokens)
             .output_reserve_tokens(runtime.output_reserve_tokens);
@@ -14531,6 +14597,93 @@ mod subagent_relay_identity_tests {
             extra_body: Some(extra),
             ..ProviderConfig::default()
         }
+    }
+
+    /// Lote 75, tarea 3 — a provider only this machine has, next to the
+    /// server's relay clients. A worker put on it runs here, with these keys,
+    /// and pays for its own calls (the relay never sees them). A worker on the
+    /// server's provider is unchanged: the relay books it.
+    #[tokio::test]
+    async fn a_worker_on_a_tui_provider_runs_here_with_these_keys() {
+        use blazer_common::llm::{ProviderConfig, ProviderKind};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = crate::test_support::blazer_home_guard();
+        let mut catalog = std::collections::HashMap::new();
+        // The server's Mistral: reached through the relay, booked by the relay.
+        catalog.insert(
+            "mistral".to_string(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model_name: Some("mistral-large".into()),
+                blazer_relay: true,
+                ..Default::default()
+            },
+        );
+        // This machine's Mistral: its own key, a direct call.
+        catalog.insert(
+            "tui:mistral".to_string(),
+            ProviderConfig {
+                provider: ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:2/v1".into(),
+                api_key: Some("tui-key".into()),
+                model_name: Some("mistral-small".into()),
+                ..Default::default()
+            },
+        );
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(crate::agent::run_loop::native_loop_tests::ScriptedProvider::new(vec![])))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .provider_id("mistral".into())
+            .model_name("mistral-large".into())
+            .provider_catalog(catalog)
+            .billed_by_relay(true)
+            .build(event_tx)
+            .expect("the coordinator builds");
+
+        let here = agent
+            .resolve_child_runtime(
+                None,
+                "execute",
+                Some(&crate::AgentRuntimeOverride {
+                    provider_id: Some("tui:mistral".into()),
+                    model: Some("mistral-small".into()),
+                    ..Default::default()
+                }),
+            )
+            .expect("the child resolves");
+        assert_eq!(here.provider_id, "tui:mistral");
+        assert!(
+            agent.child_books_its_own_calls(&here),
+            "a call the relay never sees has to be booked by the child"
+        );
+        let (_, config) = agent
+            .provider_for_runtime(&here)
+            .expect("the provider builds");
+        let config = config.expect("the catalogue entry, not the parent's provider");
+        assert!(!config.blazer_relay, "a direct call, not the relay");
+        assert_eq!(config.api_key.as_deref(), Some("tui-key"));
+        assert_eq!(config.model_name.as_deref(), Some("mistral-small"));
+
+        // The server's side is untouched: the relay books it.
+        let there = agent
+            .resolve_child_runtime(
+                None,
+                "execute",
+                Some(&crate::AgentRuntimeOverride {
+                    provider_id: Some("mistral".into()),
+                    model: Some("mistral-large".into()),
+                    ..Default::default()
+                }),
+            )
+            .expect("the server's side resolves");
+        assert!(
+            !agent.child_books_its_own_calls(&there),
+            "the relay books what the relay relays"
+        );
     }
 
     /// A stand-in for the relay: it keeps the body of every POST and answers

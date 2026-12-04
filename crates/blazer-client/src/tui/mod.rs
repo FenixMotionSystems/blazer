@@ -2422,15 +2422,15 @@ impl App {
             // — while the server-side state it already holds names the active
             // provider exactly.
             .provider_id_opt(self.turn_provider_id())
-            .provider_catalog(if connection_mode == "server" {
-                // The server's providers, each as a relay client that names
-                // its own provider_id. A child pinned to another provider can
-                // then be launched through the server instead of dying with
-                // "provider 'X' is not available to the parent runtime".
-                self.server_provider_catalog_snapshot()
-            } else {
-                self.direct_provider_catalog_snapshot()
-            })
+            // The server's providers, each as a relay client that names its
+            // own provider_id — plus, in server mode, this machine's own
+            // providers (`tui:`-prefixed when the ids clash): a worker pinned
+            // to one of those runs here, with these keys (lote 75).
+            .provider_catalog(self.provider_catalog_for_turn(connection_mode))
+            // The models a worker may be named on, each with where it comes
+            // from: `list_models` answers from this, and a spawn is checked
+            // against it instead of against the active model.
+            .model_choices(self.spawn_model_choices())
             // In server mode the call goes through the relay, and the relay is
             // what books it. This process writing its own line for the same
             // call is precisely the double count to avoid.
