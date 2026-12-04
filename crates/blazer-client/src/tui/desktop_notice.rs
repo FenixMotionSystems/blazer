@@ -31,6 +31,11 @@
 //! still there hours later. Every notice is now `normal` and carries a
 //! deadline of its own ([`NOTICE_TIMEOUT_MS`]); taking it back early is the
 //! other half, and happens when the news stops being true.
+//!
+//! And one switch silences all of it, on every surface ([`enabled`] and
+//! [`enabled_at`]): `BLAZER_NOTIFY=off` for one run and `[notify] desktop =
+//! false` in the client config for good, read by this TUI and by the agent host
+//! alike (04-12).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
