@@ -47,6 +47,10 @@ pub enum TaskSlot {
     /// "Where you left off" cards. A background task: runs on the model the
     /// person picked here, or on a safe default, or not at all.
     Recap,
+    /// `/review`: the second pair of eyes on the current diff. A side call,
+    /// like the recap's, so it answers on the session's own pair unless one is
+    /// pinned here.
+    Review,
     /// The summary `/compact` and the automatic rung write: the model chosen
     /// here if it can carry the conversation, else the session's.
     Compaction,
@@ -61,11 +65,12 @@ pub enum TaskSlot {
 }
 
 impl TaskSlot {
-    pub const ALL: [TaskSlot; 7] = [
+    pub const ALL: [TaskSlot; 8] = [
         TaskSlot::Title,
         TaskSlot::WebFilter,
         TaskSlot::Vision,
         TaskSlot::Recap,
+        TaskSlot::Review,
         TaskSlot::Compaction,
         TaskSlot::Decision,
         TaskSlot::Default,
@@ -77,6 +82,7 @@ impl TaskSlot {
             TaskSlot::WebFilter => "web_filter",
             TaskSlot::Vision => "vision",
             TaskSlot::Recap => "recap",
+            TaskSlot::Review => "review",
             TaskSlot::Compaction => "compaction",
             TaskSlot::Decision => "decision",
             TaskSlot::Default => "default",
@@ -920,6 +926,33 @@ mod tests {
         assert_eq!(
             TaskSlot::from_str("decision").map(|slot| slot.as_str()),
             Some("decision")
+        );
+    }
+
+    /// `/review` is a task like the recap: the session's own pair unless the
+    /// person pinned one in `/models` (03-12, block A). It is stored under
+    /// `[workloads] review`, and its row offers what the recap's row offers —
+    /// nothing here filters by capability the way the vision row does.
+    #[test]
+    fn the_review_task_is_a_slot_of_its_own() {
+        assert_eq!(
+            TaskSlot::from_str("review").map(|slot| slot.as_str()),
+            Some("review")
+        );
+        assert!(
+            TaskSlot::ALL.contains(&TaskSlot::Review),
+            "a slot that is not in ALL never gets a row in /models"
+        );
+        assert_eq!(
+            task_model_options(TaskSlot::Review, false, &[], &direct_fixture()).0,
+            task_model_options(TaskSlot::Recap, false, &[], &direct_fixture()).0,
+            "the review row offers the same providers as the recap row"
+        );
+        let (providers, models) = task_model_options(TaskSlot::Review, true, &server_fixture(), &[]);
+        assert!(providers.contains(&"local".to_string()), "{providers:?}");
+        assert!(
+            models.iter().any(|(id, _)| id == "local"),
+            "a text-only server provider is not filtered out of this row: {models:?}"
         );
     }
 

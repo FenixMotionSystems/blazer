@@ -608,10 +608,12 @@ mod tests {
     fn fixture_options() -> Vec<(Vec<String>, Vec<(String, Vec<String>)>)> {
         // Providers with NO cached model lists, so the model cell is free text
         // in every row — the simplest state for these save/clear tests. One
-        // entry per row of the modal: título, filtro web, visión, recap, la
-        // compactación, el revisor del modo auto y «Por defecto».
+        // entry per row of the modal, in `TaskSlot::ALL` order: título, filtro
+        // web, visión, recap, revisión, la compactación, el revisor del modo
+        // auto y «Por defecto».
         vec![
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),

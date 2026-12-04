@@ -105,7 +105,9 @@ and a daily order keeps its family spelling as a synonym (`/status recap` is
 | `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
 
 Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
-`/permisos`, `/todo`, `/theme`, `/lang`, `/matrix`, `/review`. A new order that fits as a
+`/permisos`, `/todo`, `/theme`, `/lang`, `/matrix`, `/review` (the diff that is
+hanging, or the last commit: Codex's and opencode's order of that name, 03-12 —
+`/init` was explicitly not one). A new order that fits as a
 subcommand of an existing family goes there; only one used every day gets a name
 of its own, and it takes the name the other harnesses use when the order exists
 there too.

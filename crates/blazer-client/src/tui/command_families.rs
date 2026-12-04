@@ -519,6 +519,22 @@ mod tests {
         }
     }
 
+    /// `/review` is an order the TUI answers, not text for the model: the
+    /// composer asks `is_known_command` before it decides to send a line.
+    #[test]
+    fn reviewing_the_current_diff_is_a_known_order() {
+        assert!(is_known_command("/review"));
+        assert_eq!(
+            normalize_command_line("/review"),
+            CommandLine::Passthrough("/review".to_string())
+        );
+        assert!(
+            family_of("/review").is_none(),
+            "/review is a loose order: it fits as a subcommand of nothing"
+        );
+        assert!(!is_daily("review"), "it is not one of the everyday orders");
+    }
+
     #[test]
     fn a_known_line_is_a_row_or_a_family_and_a_path_is_neither() {
         assert!(is_known_command("/tools"));
