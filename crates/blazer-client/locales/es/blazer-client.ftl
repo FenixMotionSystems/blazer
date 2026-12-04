@@ -1594,7 +1594,6 @@ task-models-inherited = (hereda)
 # La entrada «apagado» de la fila Recap: el valor guardado es «(apagado)»,
 # esto es lo que se ve cuando el recap automático está apagado.
 task-models-off = Apagado
-task-models-prepared-not-written = preparado, aún sin escribir en el servidor
 task-models-footnote-server = { $inherit } = lo que decida Aura
 task-models-footnote-direct = { $inherit } = el modelo principal
 # Las columnas de una fila de la lista de perfiles de agente.

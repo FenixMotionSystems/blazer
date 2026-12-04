@@ -1594,7 +1594,6 @@ task-models-inherited = (inherited)
 # The recap row's «off» entry: the stored value is «(apagado)», this is
 # what is shown while the automatic recap is off.
 task-models-off = Off
-task-models-prepared-not-written = prepared, not written to the server yet
 task-models-footnote-server = { $inherit } = whatever Aura decides
 task-models-footnote-direct = { $inherit } = the main model
 # The columns of a row in the agent profile list.

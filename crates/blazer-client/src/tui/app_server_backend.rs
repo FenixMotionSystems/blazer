@@ -925,6 +925,55 @@ impl App {
         })
     }
 
+    /// Point the server's DEFAULT pair at `(provider, model)` — the pair a
+    /// request that names neither gets, and what a new session inherits.
+    /// `POST /api/backend/default`; `/api/backend/select` is its deprecated
+    /// alias, and this is the one place the TUI writes it.
+    ///
+    /// Snapshot-backed on purpose: a sibling process that rewrote
+    /// `client.toml` must not send this installation's choice to another
+    /// address.
+    pub(super) fn set_server_default_pair(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let lang = i18n::resolve_lang();
+        let base = Self::server_http_base_url(&self.resolved_server_url_snapshot());
+        let token = self.server_api_token_snapshot();
+        let client = crate::server_agent::http_client(token.as_deref());
+        let payload = serde_json::json!({
+            "providerId": provider_id,
+            "modelName": model,
+        });
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let res = client
+                    .post(format!("{}/api/backend/default", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    let status_code = res.status().as_u16();
+                    return Err(server_http_status_error(
+                        &lang,
+                        status_code,
+                        token.is_some(),
+                    ));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
     pub(super) fn update_server_backend_cache(&mut self, state: ServerBackendStateView) {
         self.server_backend_state = Some(state);
         self.invalidate_max_context_cache();
@@ -1868,6 +1917,128 @@ mod server_tool_mode_tests {
             started.elapsed() <= App::SERVER_PROBE_TIMEOUT + std::time::Duration::from_secs(1),
             "the turn waited {:?} on a silent server",
             started.elapsed()
+        );
+    }
+}
+
+/// Step 8 of the 2026-11-14 design: asking the server what it is never changes
+/// what it is.
+///
+/// On 2026-11-27 a Windows TUI kept putting OpenCode back on a box that was
+/// meant to run local: every refresh of every client POSTed
+/// `/api/backend/select` when the server's active provider differed from that
+/// machine's `server_provider`, and the default belonged to whoever refreshed
+/// last. The call is gone; this is the guard that keeps it gone.
+#[cfg(test)]
+mod server_probe_is_read_only_tests {
+    use super::*;
+
+    /// A `/api/backend` that answers `SERVER_STATE` and keeps the request line
+    /// and body of everything it was asked with.
+    fn recording_server() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                sink.lock().unwrap().push((
+                    request_line.trim_end().to_string(),
+                    String::from_utf8_lossy(&body).to_string(),
+                ));
+                let mut stream = stream;
+                let answer = SERVER_STATE;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    const SERVER_STATE: &str = r#"{
+        "defaultProviderId": "local",
+        "defaultModel": "inkling-2-mini",
+        "activeProviderId": "local",
+        "activeProviderLabel": "Local",
+        "activeModel": "inkling-2-mini",
+        "providers": [
+            {"id": "local", "label": "Local", "provider": "openai",
+             "baseUrl": "http://server:8181", "activeModel": "inkling-2-mini",
+             "models": ["inkling-2-mini"]}
+        ]
+    }"#;
+
+    #[test]
+    fn probing_the_server_reads_it_and_moves_nothing() {
+        let (url, seen) = recording_server();
+        let state = App::probe_server_connection(&url).expect("the probe reads the state");
+        assert_eq!(
+            state.default_provider_id.as_deref(),
+            Some("local"),
+            "the probe hands back the pair the server reports"
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "one round trip: {requests:?}");
+        let (line, body) = &requests[0];
+        assert!(
+            line.starts_with("GET /api/backend"),
+            "a probe is a read: {line}"
+        );
+        assert!(body.is_empty(), "and a GET carries no pair: {body:?}");
+    }
+
+    /// The refresh the loop runs while a session is open is the same read: it
+    /// must not be a second way to move the default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refreshing_the_server_state_never_writes_the_default() {
+        let (url, seen) = recording_server();
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some(url.clone());
+        // A state already in hand, as a running TUI has: the refresh returns it
+        // and leaves the read on the runtime.
+        app.server_backend_state =
+            Some(serde_json::from_str(SERVER_STATE).expect("the server view parses"));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend_refresh_tx = Some(tx);
+
+        app.refresh_server_backend_state().expect("the read starts");
+        let fetched = rx.recv().await.expect("the read answers");
+        assert!(fetched.is_ok(), "{:?}", fetched.err());
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .all(|(line, _)| line.starts_with("GET /api/backend")),
+            "a refresh only reads: {requests:?}"
         );
     }
 }

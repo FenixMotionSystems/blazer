@@ -513,6 +513,21 @@ pub struct ServerBackendRoutesView {
 // to be guessed at when a view starts asking for one.
 #[allow(dead_code)]
 pub struct ServerBackendStateView {
+    /// The server's DEFAULT pair: who answers a request that names neither
+    /// provider nor model, and what a NEW session inherits. Reported under
+    /// these names since 2026-12-01; `None` on an older server, where the
+    /// `active*` fields below ARE the default and are still read.
+    ///
+    /// The model is not the same value as the default provider's own: a
+    /// restart brings the pair back from `routes.json` while the provider's
+    /// config keeps the model it was written with.
+    #[serde(default)]
+    pub default_provider_id: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// The `active*` pair. Aliases of the default, kept because every client in
+    /// the wild reads these names: not a second state, and never a second
+    /// meaning.
     pub active_provider_id: String,
     pub active_provider_label: String,
     #[serde(default)]
