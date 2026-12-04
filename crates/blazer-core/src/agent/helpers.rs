@@ -574,10 +574,11 @@ pub(super) fn build_spawn_provider_listing(
         .collect();
     format!(
         "\n\n---\nWhere a worker can run (provider → its default model): {}.\n\
-         Pass `provider` and `model` to sub_agent to put a worker on another model — one of these, \
-         or any other model that provider serves, by id — plus `reasoning_effort` when that model \
-         takes one. A name this machine does not have is refused with the list of what it does: \
-         the refusal is the cheap way to ask.",
+         Pass `provider` and `model` to sub_agent (or to a swarm_spawn member) to put a worker on \
+         another model — one of these, or any other model that provider serves, by id — plus \
+         `effort`/`reasoning_effort` when that model takes one. `list_models` finds the pair from \
+         what the person said. A name this machine does not have is refused with the list of what \
+         it does: the refusal is the cheap way to ask.",
         lines.join(", ")
     )
 }

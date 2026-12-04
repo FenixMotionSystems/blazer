@@ -131,6 +131,11 @@ pub struct AgentBuilder {
     /// in its transcript and wakes it if it is idle.
     coordinator_notice_tx: Option<mpsc::UnboundedSender<super::BackgroundAgentEvent>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
+    /// Lote 75 — every model this host can put a worker on, with where it comes
+    /// from (the server's keys, this machine's, or direct mode). The surface
+    /// builds it because only it knows both sides; `list_models` reads it, and
+    /// nothing else does.
+    model_choices: Vec<blazer_common::model_search::ModelChoice>,
     profile_generation_override: Option<GenerationConfig>,
     resolved_generation: Option<GenerationConfig>,
     tool_mode: Option<blazer_common::llm::ToolMode>,
@@ -193,6 +198,7 @@ impl AgentBuilder {
             swarm_events_tx: None,
             coordinator_notice_tx: None,
             provider_catalog: std::collections::HashMap::new(),
+            model_choices: Vec::new(),
             profile_generation_override: None,
             resolved_generation: None,
             tool_mode: None,
@@ -683,6 +689,17 @@ impl AgentBuilder {
         self
     }
 
+    /// Lote 75 — the models a worker may be put on, as `list_models` answers
+    /// them. The surface fills it: in server mode it holds the server's models
+    /// and this machine's, each with its origin.
+    pub fn model_choices(
+        mut self,
+        choices: Vec<blazer_common::model_search::ModelChoice>,
+    ) -> Self {
+        self.model_choices = choices;
+        self
+    }
+
     pub fn profile_generation_override(mut self, gen: GenerationConfig) -> Self {
         self.profile_generation_override = Some(gen);
         self
@@ -778,10 +795,23 @@ impl AgentBuilder {
             swarm_events_tx,
             coordinator_notice_tx,
             provider_catalog,
+            model_choices,
             profile_generation_override,
             resolved_generation,
             tool_mode,
         } = self;
+        // Lote 75 — a surface that fills the list knows better (server mode: the
+        // server's models and this machine's, with their origins). One that does
+        // not — the MCP host, a test — still gets the models its own catalogue
+        // declares, so `list_models` is never an empty promise.
+        let model_choices = if model_choices.is_empty() {
+            blazer_common::model_search::choices_from_catalog(
+                &provider_catalog,
+                blazer_common::model_search::ModelOrigin::Local,
+            )
+        } else {
+            model_choices
+        };
         // A profile that names its MCP connectors sees those and no others
         // (lote 4 of the 01-12 design, task 5). Wrapped here, once, so every
         // way of asking — the prompt's guides, `tool_search`, the turn's
@@ -1546,6 +1576,7 @@ impl AgentBuilder {
                 te.set_server_auth_token(server_auth_token);
                 te.set_knowledge_search(knowledge_search);
                 te.set_designer_desk(designer_desk);
+                te.set_model_choices(model_choices.clone());
                 te.set_config_desk(config_desk);
                 te.set_project_slug(project_slug);
                 te.set_probe_mode(probe_mode);
@@ -1650,8 +1681,11 @@ impl AgentBuilder {
             wire_turn_anchor: None,
             wire_turn_written: 0,
             generation,
+            // Lote 75 — the child's policy reads the mode its parent runs in.
+            parent_permission_mode: parent_permission_mode.clone(),
             user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,
+            model_choices,
             cached_context_token_estimate: current_tokens,
             // No real provider call has happened yet in this Agent instance —
             // the decision falls back to the full estimate until the first

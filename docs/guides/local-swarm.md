@@ -87,3 +87,73 @@ reasoning_effort = "high"
 
 Provider credentials remain host-local and are never persisted in the swarm
 catalog, session JSONL, tool output or logs.
+
+## What a child may do without asking anyone
+
+A sub-agent never asks the person. Nobody is there to answer it, so every call
+it makes is decided up front, in one place
+(`crates/blazer-core/src/agent/subagent_policy.rs`). There are two faces:
+
+- **The coordinator's turn is in `auto` — or in `swarm`, whose turn never asks
+  either.** The child inherits the auto-mode reviewer. What the reviewer
+  approves runs; what it refuses — and anything critical — is refused, and the
+  reason comes back to the child as the tool's result. A reviewer that does not
+  answer fails closed on the child too.
+- **The coordinator's turn is in any other mode.** The child runs on the short
+  list below, and nothing else. No profile, rule or mode widens it.
+
+The list is `ALLOWANCES` in that file, and this section mirrors it row for row
+(a test fails if the two drift apart):
+
+- **read** — read files and folders, look at a PDF's pages or an image, and read the memory, skills, plans and artefacts this project already has
+- **search** — grep and glob the project, search and fetch the web, and search the project's knowledge
+- **write inside your work folder** — write, edit, move and copy files — inside the folder you were given, never outside it
+- **non-destructive commands** — run shell commands that do not destroy anything: builds, tests, git status and diff, listings, and the sandboxed workspace_exec
+- **keep your own notes** — create and tick your todo list, and write a plan in the session's plans folder
+- **talk to your coordinator and your team** — send a message, ask the coordinator a question, answer one, and list who is in the team
+- **use the project's connectors** — call an MCP tool; one that changes something outside, or that needs a person's yes, is refused
+
+Everything else is refused with a reason that names the way out: tell the
+coordinator, which is the one that can ask the person. The refusals that are
+never negotiable (administrator rights, one-line installers, deleting folders
+outside the work folder, forcing a push, keys and scheduled tasks, spending
+money, writing mail/GitHub/storage, asking the person, launching more children)
+are refused before the list is even consulted.
+
+## Putting a member on a named model
+
+A coordinator does not need a profile to put one worker on another model. Every
+spawn accepts the pair directly:
+
+```json
+{"members": [{"objective": "…", "provider": "opencode-go",
+              "model": "deepseek-v4.1-flash", "effort": "high",
+              "description": "on the flash model"}]}
+```
+
+- With no `provider`/`model` the member runs on the coordinator's model, as
+  before.
+- With `profile` it runs on that profile's provider and model, as before.
+- `effort` (or `reasoning_effort`) must be one the model takes; a ladder it does
+  not take is refused with the levels it does.
+- A pair the host cannot serve is refused with the list of what it can, and,
+  when another provider serves that model, the refusal names it. Nothing falls
+  back to the active model: the model a coordinator named is the model, or the
+  call is an error — the same rule the server's relay follows.
+
+To find the pair in the first place the coordinator has `list_models`. It takes
+what the person said — `query: "deepseek v4.1 flash opencode go"` — and answers
+the few best matches, one line each, with the `provider` and `model` to name,
+the context window, whether a subscription plan covers it, and where it lives:
+
+| origin | what it means |
+|---|---|
+| `server` | a provider of the Blazer server this TUI is connected to; its keys and its relay. |
+| `tui` | a provider configured on this machine only — a Mistral the server has never heard of. A member on one runs **here**, with these keys, not through the relay. |
+| `local` | direct mode: no server involved, everything is this machine's. |
+
+When both sides carry the same provider id, this machine's one is named with a
+prefix (`tui:mistral`) and the server's keeps the bare id (`mistral`), so the
+two are never confused. A member on a `tui:` provider is built by the TUI like
+any other member: same parent, same session, same mailbox — only the model call
+goes straight to the provider instead of through the server.

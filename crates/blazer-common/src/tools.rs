@@ -900,16 +900,17 @@ impl ToolType {
                  It works alone and reports only to you; it has no teammates. Several independent \
                  tasks means several sub_agent calls, one each. Use swarm_spawn instead only when the \
                  workers must talk to each other while they work. Its model is the profile's, or \
-                 `provider` + `model` from the list in your instructions, plus `reasoning_effort` \
-                 when that model takes one; a name this machine does not have is refused with the \
-                 list of what there is, never silently replaced by your own model"
+                 `provider` + `model` for any model this host serves — find the pair with \
+                 `list_models`, which takes what the person said — plus `reasoning_effort` when \
+                 that model takes one; a name this machine does not have is refused with the list \
+                 of what there is, never silently replaced by your own model"
             }
             Self::SubAgentInject => "DELEGATION — send a message to a sub-agent YOU spawned (use swarm_message for a member of your swarm)",
             Self::SubAgentResume => {
                 "DELEGATION — relaunch a closed worker with its prior context, which beats spawning one from zero when its saved work already covers the task. Choose explicitly whether it comes back standalone or joins a swarm, and use takeover only for a stale owner"
             }
-            Self::SwarmSpawn => "SWARM — propose a TEAM whose members message each other while they work, with you coordinating. Only for work that genuinely needs that; for several tasks that merely run at the same time, spawn one sub_agent each. The whole team goes in ONE batch call (members array) and the user approves the batch once. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
-            Self::SwarmAdd => "SWARM — add one member to a team that already exists. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
+            Self::SwarmSpawn => "SWARM — propose a TEAM whose members message each other while they work, with you coordinating. Only for work that genuinely needs that; for several tasks that merely run at the same time, spawn one sub_agent each. The whole team goes in ONE batch call (members array) and the user approves the batch once. A member runs on your own model unless you name `profile`, or `provider` + `model` (plus `effort` when that model takes one): find the pair with `list_models` from what the person said, and name a pair this host does not serve and the call is refused with the list of what it does — never run on your model instead. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
+            Self::SwarmAdd => "SWARM — add one member to a team that already exists. It takes `profile`, or `provider` + `model` (+ `effort`) to run on any model this host has; `list_models` finds the pair. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
             Self::SwarmMessage => "SWARM — send a typed, sender-labelled message to a teammate or to the coordinator (use sub_agent_inject for a sub-agent you spawned outside a swarm). Ordinary messages queue without cancelling busy work; reminder never wakes; steer deliberately interrupts and restarts",
             Self::SwarmClose => "SWARM — gracefully close a member: interrupt current work, resolve pending asks, persist Closed, retain its history/catalog record, and return success",
             Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
@@ -992,7 +993,7 @@ impl ToolType {
             Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
             Self::GetAgentDraft => "Returns the agent draft as it now stands: the fields set so far, and any hand edits the person made since your last turn. Takes no arguments.",
             Self::ListAgentTools => "Lists the tools a saved agent can use, grouped by family, with the real name of each one. Block one of these names with `tools_blocked`; an invented name blocks nothing.",
-            Self::ListModels => "Lists the models this server serves: name, provider, context window, whether it sees images, whether it handles tool calls, its price per million tokens when there is one, and which one is the default.",
+            Self::ListModels => "Find a model to put a worker on. Pass what the person said in `query` (\"deepseek v4.1 flash opencode go\", a provider, an id or a human name) and get the best few matches, each with the `provider` and `model` to name, its context window, whether it is covered by a subscription plan, and where it lives: `server` (the connected server's providers), `tui` (this machine's own) or `local` (direct mode). No query lists what this host has, best first. A hit is named with `provider` + `model` on sub_agent, or on a swarm_spawn member. A pair this host does not serve is refused with the list of what it does — never replaced by the active model.",
             Self::ListProjectKnowledge => "Lists the project's knowledge documents: name, size and its first line. Every agent of the project already reads them; point at a real one in the instructions when it helps.",
             Self::ListProjectAgents => "Lists the other agents this project already has: name, slug and description. Check before creating a second agent that does the same job.",
             Self::TestAgent => "Runs the agent you are building with one message, for real: its own instructions, the model it recommends, its tools and the project's knowledge. Answers with what it said, which tools it used and what the trial cost. Calls that would leave Blazer (mail, GitHub, storage, contacts, paid image or video) are simulated: nothing is sent and nothing is paid.",
@@ -2511,6 +2512,18 @@ impl ToolType {
                                     "type": "string",
                                     "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
                                 },
+                                "provider": {
+                                    "type": "string",
+                                    "description": "Where this member runs, without a profile: a provider id from `list_models` (`opencode-go`, or `tui:mistral` when this machine's provider clashes with the server's). Leave it out to use the coordinator's provider."
+                                },
+                                "model": {
+                                    "type": "string",
+                                    "description": "The model that provider serves (`deepseek-v4.1-flash`), from `list_models`. A pair this host does not serve is refused with the list of what it does — never run on the coordinator's model instead."
+                                },
+                                "effort": {
+                                    "type": "string",
+                                    "description": "Optional reasoning effort for that model (`high`, `max`…). One the model does not take is refused with the levels it does."
+                                },
                                 "description": {
                                     "type": "string",
                                     "description": "Human-readable explanation shown to the user in the approval dialog."
@@ -2539,6 +2552,18 @@ impl ToolType {
                     "profile": {
                         "type": "string",
                         "description": "LEGACY single-member form: optional user-defined profile name from config. Overrides `agent_type`."
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: provider id from `list_models`. Defaults to the coordinator's."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: the model that provider serves. A pair this host does not serve is refused."
+                    },
+                    "effort": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: optional reasoning effort for that model."
                     }
                 },
                 "required": []
@@ -2563,6 +2588,18 @@ impl ToolType {
                     "profile": {
                         "type": "string",
                         "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Where the member runs, without a profile: a provider id from `list_models`."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "The model that provider serves, from `list_models`. A pair this host does not serve is refused."
+                    },
+                    "effort": {
+                        "type": "string",
+                        "description": "Optional reasoning effort for that model."
                     },
                     "description": {
                         "type": "string",
@@ -3741,11 +3778,27 @@ impl ToolType {
             }),
             Self::GetAgentDraft
             | Self::ListAgentTools
-            | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => serde_json::json!({
                 "type": "object",
                 "properties": {},
+                "required": []
+            }),
+            // Lote 75 — the list a coordinator searches when it wants a worker
+            // on another model. Both arguments are optional: no query lists
+            // what the host has.
+            Self::ListModels => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "What the person said about the model, in their words: a provider, an id, a human name, or several of them. Every word has to match something — \"deepseek v4.1 flash opencode go\" finds deepseek-v4.1-flash on opencode-go. Leave it out to see what the host has."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many matches to return. Defaults to 8; at most 25."
+                    }
+                },
                 "required": []
             }),
             Self::TestAgent => serde_json::json!({
@@ -4550,9 +4603,9 @@ impl ToolType {
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str]",
             Self::GetAgentDraft
             | Self::ListAgentTools
-            | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
+            Self::ListModels => "query?: str (what the person said), limit?: int",
             Self::TestAgent => "message: str",
             Self::ProbeProvider => "base_url: str, format: openai|anthropic, model?: str, key_ref?: str",
             Self::ProposeProvider => "id: str, base_url: str, format: openai|anthropic, label?: str, models?: [str], default_model?: str, api_key_env?: str, source?: cloud|local|lan, context_size?: int",
@@ -4561,8 +4614,8 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1) — creates/returns a swarm_id",
-            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str}] (min 1) — creates/returns a swarm_id",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
             Self::SwarmList => "scope?: this_session|attached|all, status?: str, swarm_id?: str, include_closed?: bool",
@@ -4693,9 +4746,9 @@ impl ToolType {
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str]",
             Self::GetAgentDraft
             | Self::ListAgentTools
-            | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
+            Self::ListModels => "query?: str (what the person said), limit?: int",
             Self::TestAgent => "message: str",
             Self::ProbeProvider => "base_url: str, format: openai|anthropic, model?: str, key_ref?: str",
             Self::ProposeProvider => "id: str, base_url: str, format: openai|anthropic, label?: str, models?: [str], default_model?: str, api_key_env?: str, source?: cloud|local|lan, context_size?: int",
@@ -4704,8 +4757,8 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
-            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str}] — spawn the FULL team in one call",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
             Self::SwarmList => "scope?: this_session|attached|all, status?: str, swarm_id?: str, include_closed?: bool",
@@ -4878,6 +4931,16 @@ pub struct SwarmSpawnMember {
     pub workspace: Option<String>,
     pub agent_type: Option<String>,
     pub profile: Option<String>,
+    /// Lote 75 — where this member runs, without a throwaway profile: a
+    /// provider this host has (`opencode-go`, `tui:mistral`) and the model it
+    /// serves (`deepseek-v4.1-flash`). Either alone is allowed: a provider
+    /// alone takes its default model, a model alone must be served by the
+    /// coordinator's own provider. Neither means the coordinator's model, as
+    /// before. A pair that cannot be true is refused, never rerouted.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// The reasoning effort for that model (`high`, `max`…), when it takes one.
+    pub effort: Option<String>,
     pub description: String,
 }
 
@@ -4910,6 +4973,12 @@ pub fn parse_swarm_spawn_members(
             workspace: string_field("workspace"),
             agent_type: string_field("agent_type"),
             profile: string_field("profile"),
+            provider: string_field("provider"),
+            model: string_field("model"),
+            // `effort` is what the tool asks for; `reasoning_effort` is the
+            // name sub_agent has always taken, and a coordinator that learned
+            // one will type the other.
+            effort: string_field("effort").or_else(|| string_field("reasoning_effort")),
             description: string_field("description").unwrap_or_default(),
         })
     }
@@ -6003,7 +6072,6 @@ mod tests {
     fn the_designers_reading_tools_roundtrip_and_take_no_args() {
         for (tool, name) in [
             (ToolType::ListAgentTools, "list_tools"),
-            (ToolType::ListModels, "list_models"),
             (ToolType::ListProjectKnowledge, "list_knowledge"),
             (ToolType::ListProjectAgents, "list_project_agents"),
         ] {
@@ -6022,6 +6090,23 @@ mod tests {
                 "{name} is missing from all()"
             );
         }
+        // Lote 75 — `list_models` is the one that takes a question now, and both
+        // of its arguments are optional, so a caller that passes none still
+        // works exactly as before.
+        let models = ToolType::ListModels;
+        assert_eq!(models.name(), "list_models");
+        assert_eq!(ToolType::from_name("list_models"), Some(models.clone()));
+        let schema = models.parameters_schema();
+        assert!(schema["properties"]["query"].is_object());
+        assert!(schema["properties"]["limit"].is_object());
+        assert!(
+            schema["required"]
+                .as_array()
+                .is_some_and(|required| required.is_empty()),
+            "list_models asks for nothing"
+        );
+        assert!(models.is_read_only(), "list_models only reads");
+        assert!(ToolType::all().contains(&models));
     }
 
     #[test]
