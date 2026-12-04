@@ -623,6 +623,42 @@ mod tests {
         ]
     }
 
+    /// Every row is on screen at the size a terminal is most likely to be.
+    /// The modal grows with the rows, and a row nobody can see is a setting
+    /// nobody can change: adding «Revisión» brought the rows to eight and the
+    /// height to thirty lines, which is exactly a common terminal.
+    #[test]
+    fn every_row_is_drawn_on_a_small_terminal() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(AppModal::TaskModels(TaskModelsModal::new(
+            false,
+            "directo".into(),
+            fixture_options(),
+        )));
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::modals::render_task_models_modal(frame, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for slot in TaskSlot::ALL {
+            let label = crate::tui::modals::task_slot_display(&app, slot);
+            assert!(
+                screen.contains(&label),
+                "the «{label}» row is not on screen:\n{screen}"
+            );
+        }
+    }
+
     /// The `/models` rows are filled from the same catalogue the agents form
     /// reads, so they were blind to the same thing: a provider whose key lives
     /// in the auth store (`/key`) was missing from every row.
