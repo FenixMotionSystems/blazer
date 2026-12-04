@@ -900,16 +900,17 @@ impl ToolType {
                  It works alone and reports only to you; it has no teammates. Several independent \
                  tasks means several sub_agent calls, one each. Use swarm_spawn instead only when the \
                  workers must talk to each other while they work. Its model is the profile's, or \
-                 `provider` + `model` from the list in your instructions, plus `reasoning_effort` \
-                 when that model takes one; a name this machine does not have is refused with the \
-                 list of what there is, never silently replaced by your own model"
+                 `provider` + `model` for any model this host serves — find the pair with \
+                 `list_models`, which takes what the person said — plus `reasoning_effort` when \
+                 that model takes one; a name this machine does not have is refused with the list \
+                 of what there is, never silently replaced by your own model"
             }
             Self::SubAgentInject => "DELEGATION — send a message to a sub-agent YOU spawned (use swarm_message for a member of your swarm)",
             Self::SubAgentResume => {
                 "DELEGATION — relaunch a closed worker with its prior context, which beats spawning one from zero when its saved work already covers the task. Choose explicitly whether it comes back standalone or joins a swarm, and use takeover only for a stale owner"
             }
-            Self::SwarmSpawn => "SWARM — propose a TEAM whose members message each other while they work, with you coordinating. Only for work that genuinely needs that; for several tasks that merely run at the same time, spawn one sub_agent each. The whole team goes in ONE batch call (members array) and the user approves the batch once. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
-            Self::SwarmAdd => "SWARM — add one member to a team that already exists. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
+            Self::SwarmSpawn => "SWARM — propose a TEAM whose members message each other while they work, with you coordinating. Only for work that genuinely needs that; for several tasks that merely run at the same time, spawn one sub_agent each. The whole team goes in ONE batch call (members array) and the user approves the batch once. A member runs on your own model unless you name `profile`, or `provider` + `model` (plus `effort` when that model takes one): find the pair with `list_models` from what the person said, and name a pair this host does not serve and the call is refused with the list of what it does — never run on your model instead. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
+            Self::SwarmAdd => "SWARM — add one member to a team that already exists. It takes `profile`, or `provider` + `model` (+ `effort`) to run on any model this host has; `list_models` finds the pair. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
             Self::SwarmMessage => "SWARM — send a typed, sender-labelled message to a teammate or to the coordinator (use sub_agent_inject for a sub-agent you spawned outside a swarm). Ordinary messages queue without cancelling busy work; reminder never wakes; steer deliberately interrupts and restarts",
             Self::SwarmClose => "SWARM — gracefully close a member: interrupt current work, resolve pending asks, persist Closed, retain its history/catalog record, and return success",
             Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
