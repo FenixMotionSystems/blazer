@@ -53,18 +53,13 @@ fn last_call_of(session_id: &str) -> Option<LastCall> {
 }
 
 /// A request reduced to hashes in cache order: tools, system, messages.
+///
+/// The comparison itself is shared with the server's relay
+/// (`cache_diag::PromptFingerprint::of_input`): a TUI in server mode is
+/// fingerprinted twice, once here (its own book, and the `blazer::cache` line)
+/// and once on the server that actually talks to the provider.
 pub(super) fn fingerprint_of(input: &ChatInput) -> PromptFingerprint {
-    let tools = input
-        .tools
-        .as_ref()
-        .and_then(|tools| serde_json::to_string(tools).ok())
-        .unwrap_or_default();
-    let messages: Vec<(String, String)> = input
-        .messages
-        .iter()
-        .map(|m| (m.role.clone(), serde_json::to_string(m).unwrap_or_default()))
-        .collect();
-    PromptFingerprint::new(&tools, &input.system, &messages)
+    PromptFingerprint::of_input(input)
 }
 
 impl Agent {

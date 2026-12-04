@@ -4769,6 +4769,124 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// One turn, three calls, and the question the 04-12 session left open: is
+    /// there anything OURS that changes between two calls of the same turn?
+    ///
+    /// The provider caches a prefix. The session `921a140e` lost its whole
+    /// cache in the middle of a turn — 9 600 cached out of 28 755, then 0 out
+    /// of 29 734, then 18 560 out of 29 846 — and the client's own log said
+    /// «prefix intact» on every one of those calls. What that log compares is
+    /// `tools`, `system` and each message, which is the whole of what we send;
+    /// so this pins it inside the loop as well, where a dynamic block (a
+    /// reminder, a re-rendered head) would be born: nothing of the head may
+    /// move, and every call's messages must start with the previous call's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turns_calls_share_one_head_and_only_ever_add_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.txt");
+        std::fs::write(&target, "contenido\n").unwrap();
+        let path_arg = serde_json::json!({ "path": target.display().to_string() });
+        let reading = |id: &str, sealed: &str, arguments: serde_json::Value| {
+            vec![
+                StreamEvent::Reasoning(blazer_common::llm::ReasoningTrace::Encrypted {
+                    items: vec![serde_json::json!({
+                        "type": "reasoning", "id": format!("rs_{sealed}"),
+                        "summary": [], "encrypted_content": sealed
+                    })],
+                }),
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments,
+                }]),
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            reading("call_1", "sealed-1", path_arg.clone()),
+            reading("call_2", "sealed-2", path_arg),
+            vec![
+                StreamEvent::Token {
+                    content: "ya está".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("turn-cache-prefix".into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("lee a.txt dos veces".into(), vec![]).await.unwrap();
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 3, "one turn, three calls: the script says so");
+        for (index, input) in inputs.iter().enumerate().skip(1) {
+            let previous = &inputs[index - 1];
+            assert_eq!(
+                input.system, previous.system,
+                "call {} of the turn changed the system prompt, which drops the whole cache",
+                index + 1
+            );
+            assert_eq!(
+                format!("{:?}", input.tools),
+                format!("{:?}", previous.tools),
+                "call {} of the turn changed the tool list",
+                index + 1
+            );
+            for (position, message) in previous.messages.iter().enumerate() {
+                let Some(now) = input.messages.get(position) else {
+                    panic!(
+                        "call {} dropped message {position} ({}): the prefix is gone",
+                        index + 1,
+                        message.role
+                    );
+                };
+                assert_eq!(
+                    (now.role.as_str(), now.content.as_str(), now.tool_call_id.as_deref()),
+                    (
+                        message.role.as_str(),
+                        message.content.as_str(),
+                        message.tool_call_id.as_deref()
+                    ),
+                    "call {} rewrote message {position}, which is before the new ones",
+                    index + 1
+                );
+            }
+        }
+        // And the reasoning of each answer is on the wire of the call after it:
+        // an item that never comes back is a turn that reasons from nothing on
+        // every round.
+        for (index, input) in inputs.iter().enumerate().skip(1) {
+            let carried: Vec<String> = input
+                .messages
+                .iter()
+                .filter_map(|message| message.reasoning_trace.as_ref())
+                .flat_map(|trace| match trace {
+                    blazer_common::llm::ReasoningTrace::Encrypted { items } => items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("encrypted_content")
+                                .and_then(|blob| blob.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(
+                carried.contains(&format!("sealed-{index}")),
+                "call {} does not carry the sealed item its predecessor produced: {carried:?}",
+                index + 1
+            );
+        }
+    }
+
     pub(crate) fn one_call(id: &str, name: &str, arguments: serde_json::Value) -> Vec<StreamEvent> {
         vec![
             StreamEvent::ToolCalls(vec![NativeToolCall {

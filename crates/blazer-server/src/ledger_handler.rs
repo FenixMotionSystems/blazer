@@ -222,6 +222,9 @@ pub(crate) struct RelayedCall {
     pub cached_input_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
     pub latency_ms: Option<u64>,
+    /// Where this request's prefix stood next to the conversation's previous
+    /// one, computed on this side of the wire (see `relay::relay_cache_note`).
+    pub cache: Option<blazer_common::cache_diag::CacheNote>,
 }
 
 impl RelayedCall {
@@ -263,7 +266,7 @@ impl RelayedCall {
             latency_ms: self.latency_ms,
             cost_usd,
             cost_source,
-            cache: None,
+            cache: self.cache.clone(),
         }
     }
 }
@@ -622,6 +625,7 @@ mod tests {
             cached_input_tokens: Some(900),
             cache_write_tokens: None,
             latency_ms: Some(1_200),
+            cache: None,
         }
     }
 

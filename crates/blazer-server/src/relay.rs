@@ -227,6 +227,10 @@ struct CallMeter {
     cached_input_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
     latency_ms: Option<u64>,
+    /// What the request looked like next to the conversation's previous call:
+    /// the same note the agent loop writes, computed on the side that talks to
+    /// the provider (see `relay_cache_note`).
+    cache: Option<blazer_common::cache_diag::CacheNote>,
     /// Set when the provider said how long it took; otherwise the wall clock
     /// from the first event to the last is used.
     saw_done: bool,
@@ -286,7 +290,114 @@ impl CallMeter {
             cached_input_tokens: self.cached_input_tokens,
             cache_write_tokens: self.cache_write_tokens,
             latency_ms: self.latency_ms.or_else(|| Some(elapsed.as_millis() as u64)),
+            cache: self.cache,
         })
+    }
+}
+
+/// The last request the relay forwarded for each conversation, so the call
+/// after it can say what changed.
+///
+/// The agent loop keeps the same memory for its own book
+/// (`ledger_hook::LAST_CALL_BY_SESSION`), and a TUI in server mode is
+/// fingerprinted twice for that reason: once in the client, which knows nothing
+/// about what the provider was finally given, and once here, which is the side
+/// that talks to it. Only this one can end up in the server's ledger — the
+/// client's line is deliberately not written (`billed_by_relay`), so before this
+/// existed a server-mode session had no `cache` note anywhere in the book.
+///
+/// Bounded like the client's map, and keyed by conversation: a sub-agent's calls
+/// name the child conversation, so a parent and its children never compare
+/// against each other.
+static LAST_REQUEST_BY_SESSION: std::sync::LazyLock<
+    Mutex<HashMap<String, (blazer_common::cache_diag::PromptFingerprint, std::time::Instant)>>,
+> = std::sync::LazyLock::new(Default::default);
+const LAST_REQUESTS_KEPT: usize = 256;
+
+/// The conversation a request names, trimmed and with blanks dropped: the same
+/// rule the slot fields and the booking use.
+fn session_id_of(request: &OpenAiChatRequest) -> Option<&str> {
+    request
+        .blazer_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// Fingerprint this request and compare it with the conversation's previous
+/// one. `None` for a request that names no conversation (nothing to compare
+/// with, and no line to book it on) or for the first call of one.
+fn relay_cache_note(
+    session_id: Option<&str>,
+    input: &ChatInput,
+) -> Option<blazer_common::cache_diag::CacheNote> {
+    let session_id = session_id?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let fingerprint = blazer_common::cache_diag::PromptFingerprint::of_input(input);
+    let previous = {
+        let Ok(mut map) = LAST_REQUEST_BY_SESSION.lock() else {
+            return None;
+        };
+        let previous = map.get(session_id).cloned();
+        if !map.contains_key(session_id) && map.len() >= LAST_REQUESTS_KEPT {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(id, _)| id.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(session_id.to_string(), (fingerprint.clone(), now));
+        previous
+    };
+    let (previous_fingerprint, previous_at) = previous?;
+    let mut note = blazer_common::cache_diag::compare(Some(&previous_fingerprint), &fingerprint)?;
+    note.gap_ms = Some(now.duration_since(previous_at).as_millis() as u64);
+    Some(note)
+}
+
+/// Write the call's cache story where a server-mode session can read it: the
+/// same `blazer::cache` line the client writes, and the ledger line this
+/// server books. The verdict needs the previous call's hit rate, which is not
+/// known until this call ends, so the line is written by whoever books it (see
+/// `booked_stream`).
+fn log_cache_note(
+    note: Option<&blazer_common::cache_diag::CacheNote>,
+    input: u64,
+    cached: Option<u64>,
+) {
+    let Some(note) = note else {
+        return;
+    };
+    let hit = cached
+        .filter(|_| input > 0)
+        .map(|c| c.min(input) as f64 / input as f64);
+    let hit_text = hit
+        .map(|h| format!("{:.0}%", h * 100.0))
+        .unwrap_or_else(|| "not reported".to_string());
+    let story = format!("{} [relay]", blazer_common::cache_diag::describe(note));
+    match &note.divergence {
+        // Ours, and the note names the item: this is the line to read first.
+        Some(divergence) => warn!(
+            target: "blazer::cache",
+            input, cached = ?cached, hit = %hit_text,
+            "cache lost after OUR change ({divergence:?}): {story}"
+        ),
+        // The other story, and the one the 04-12 session was: the request is
+        // what the last call was, and the cache still went to nothing.
+        None if cached == Some(0) && input > 0 => warn!(
+            target: "blazer::cache",
+            input, cached = ?cached, hit = %hit_text,
+            "cache lost with an identical prefix: the provider dropped it; {story}"
+        ),
+        None => tracing::info!(
+            target: "blazer::cache",
+            input, cached = ?cached, hit = %hit_text, "{story}"
+        ),
     }
 }
 
@@ -303,12 +414,16 @@ fn booked_stream(
     user: Option<String>,
     provider: String,
     model: String,
+    cache: Option<blazer_common::cache_diag::CacheNote>,
 ) -> mpsc::Receiver<StreamEvent> {
     let (tx, out) = mpsc::channel(16);
     tokio::spawn(async move {
         let started = std::time::Instant::now();
         let mut rx = rx;
-        let mut meter = CallMeter::default();
+        let mut meter = CallMeter {
+            cache,
+            ..CallMeter::default()
+        };
         while let Some(event) = rx.recv().await {
             let ended = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
             meter.observe(&event);
@@ -321,6 +436,11 @@ fn booked_stream(
                 break;
             }
         }
+        log_cache_note(
+            meter.cache.as_ref(),
+            meter.input_tokens,
+            meter.cached_input_tokens,
+        );
         if let Some(session_id) = session_id {
             if let Some(line) = meter.into_line(
                 session_id,
@@ -514,6 +634,9 @@ pub async fn relay_chat_completions(
     // takes `request` apart: `messages`, `chat_template_kwargs` and `extra` are
     // moved out of it, so borrowing the whole struct later does not compile.
     let session_parent = parent_session(&request);
+    // The conversation, lifted here with the other Blazer fields because the
+    // literal below takes `request` apart and the cache note needs it after.
+    let cache_session = session_id_of(&request).map(str::to_string);
     // The turn's routing token, seeded with whatever the caller already knows:
     // the cell is what the provider layer reads the token from.
     let turn_state = turn_state_cell(&request);
@@ -607,6 +730,12 @@ pub async fn relay_chat_completions(
         // displace its turn, nor the turn it.
         slot_kind,
     );
+    // What this request looked like next to the conversation's previous call.
+    // `input` is what the provider is about to be handed, so this is the only
+    // side of a server-mode turn that can say where the prefix broke — and the
+    // only one whose word ends up in a ledger: the client deliberately books
+    // nothing for a call the relay already booked.
+    let cache_note = relay_cache_note(cache_session.as_deref(), &input);
     let rx = stream_with_retry(
         provider,
         input,
@@ -638,6 +767,7 @@ pub async fn relay_chat_completions(
         payer,
         resolved.provider,
         resolved.model,
+        cache_note,
     );
 
     if aggregate {
@@ -4302,6 +4432,7 @@ mod tests {
             Some("ana".into()),
             "prima".into(),
             "mimo".into(),
+            None,
         );
         // What the drain sees: exactly the same events, in order.
         let mut seen = Vec::new();
@@ -4346,7 +4477,7 @@ mod tests {
         tx.send(done(10, 100)).await.unwrap();
         drop(tx);
 
-        let mut passed = booked_stream(rx, None, None, None, "p".into(), "m".into());
+        let mut passed = booked_stream(rx, None, None, None, "p".into(), "m".into(), None);
         while passed.recv().await.is_some() {}
         // Give the task the same chance as above before looking.
         for _ in 0..20 {
@@ -4609,6 +4740,336 @@ mod tests {
             .unwrap_or_else(|| panic!("a spent subscription has a notice: {detail}"));
         let at = hour_of(now.timestamp() + 1800);
         assert!(notice.contains(&at), "the hour the body gave: {notice}");
+    }
+
+
+    // ── What the relay says about the cache it could not keep (lote 88) ─────
+    //
+    // A TUI in server mode does not book its calls: the relay does
+    // (`billed_by_relay`). And the relay never wrote a `cache` note, so a
+    // server-mode session's lines in the book said how much was cached and
+    // nothing about WHY — which is exactly the question the 04-12 session left
+    // open (cache pinned at 9 600 while the input grew). The note is computed on
+    // this side now, where the provider's own request is: the same
+    // `blazer_common::cache_diag` the client uses, so the two can be compared.
+
+    fn relay_input(messages: Vec<ChatMessage>) -> ChatInput {
+        ChatInput {
+            system: "You are Blazer.".into(),
+            tools: Some(vec![blazer_common::llm::NativeToolDef {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({"type": "object", "properties": {}}),
+            }]),
+            messages,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_second_call_of_a_conversation_says_where_its_prefix_stood() {
+        // A conversation of this test's own: the memory is per process.
+        let session = "relay-cache-note-1";
+        let first = relay_input(vec![ChatMessage::text("user", "mira /a")]);
+        assert!(
+            relay_cache_note(Some(session), &first).is_none(),
+            "the first call of a conversation has nothing to compare with"
+        );
+
+        let mut grown = first.clone();
+        grown
+            .messages
+            .push(ChatMessage::assistant_tool_calls(
+                "",
+                vec![blazer_common::llm::NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "/a"}),
+                }],
+            ));
+        grown
+            .messages
+            .push(ChatMessage::tool_result("call_1", "AAA"));
+        let note = relay_cache_note(Some(session), &grown).expect("a second call has one");
+        assert_eq!(
+            note.divergence, None,
+            "a turn that only grows keeps its prefix: {note:?}"
+        );
+        assert_eq!((note.shared_messages, note.total_messages), (1, 3));
+        assert!(note.gap_ms.is_some(), "and it knows how long the gap was");
+
+        // An OLD message rewritten is the other story, and the one worth a
+        // warning: the prefix broke under us.
+        let mut rewritten = grown.clone();
+        rewritten.messages[0] = ChatMessage::text("user", "mira /b");
+        let note = relay_cache_note(Some(session), &rewritten).expect("still a second call");
+        assert_eq!(
+            note.divergence,
+            Some(blazer_common::cache_diag::Divergence::Message {
+                index: 0,
+                role: "user".into(),
+                change: blazer_common::cache_diag::MessageChange::Changed,
+            }),
+            "the note names the item and the field that moved: {note:?}"
+        );
+
+        // A different conversation is not a continuation of this one.
+        assert!(relay_cache_note(Some("relay-cache-note-2"), &rewritten).is_none());
+        // And a request that names no conversation has nothing to say.
+        assert!(relay_cache_note(None, &rewritten).is_none());
+        assert!(relay_cache_note(Some("   "), &rewritten).is_none());
+    }
+
+    /// The line the server books for a relayed call carries the note: that is
+    /// what makes the next session's `ledger` answer «why».
+    #[tokio::test]
+    async fn a_relayed_calls_line_in_the_book_carries_its_cache_note() {
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        blazer_common::ledger::activate(dir.path());
+
+        let note = blazer_common::cache_diag::CacheNote {
+            shared_messages: 25,
+            total_messages: 27,
+            divergence: None,
+            gap_ms: Some(2_559),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(done(34, 29_734)).await.unwrap();
+        drop(tx);
+        let mut passed = booked_stream(
+            rx,
+            Some("relay-booked-note".into()),
+            None,
+            None,
+            "chatgpt".into(),
+            "gpt-6.2-sol".into(),
+            Some(note.clone()),
+        );
+        while passed.recv().await.is_some() {}
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let entries: Vec<_> = blazer_common::ledger::Ledger::new(dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|entry| entry.session_id == "relay-booked-note")
+            .collect();
+        blazer_common::ledger::deactivate();
+        assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
+        assert_eq!(
+            entries[0].cache.as_ref(),
+            Some(&note),
+            "the line says where the prefix stood, not only how much was cached"
+        );
+        assert_eq!(
+            blazer_common::cache_diag::describe(entries[0].cache.as_ref().unwrap()),
+            "prefix intact; 25/27 messages shared with the previous call"
+        );
+    }
+
+    // ── The prefix a turn's calls share (lote 88) ───────────────────────────
+    //
+    // The cache of `gpt-6.2-sol` stayed at 9 600 tokens while the input of one
+    // turn grew from 20 951 to 29 734 (session 921a140e, 04-12): the provider
+    // only ever reused the head of the request. A provider caches by PREFIX, so
+    // either our request stops matching the previous call's after that point,
+    // or it does not and the provider dropped it. This is the half that is ours
+    // to prove: the input of call N has to be the exact prefix of call N+1's,
+    // item by item and byte by byte.
+
+    /// The tool list a turn sends: one function, in the OpenAI shape the TUI
+    /// puts on the fence.
+    fn read_file_tool() -> serde_json::Value {
+        serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        }])
+    }
+
+    /// One call of one turn, all the way down the real path: the body a TUI in
+    /// server mode puts on the fence, translated exactly as
+    /// `relay_chat_completions` translates it (`split_messages` +
+    /// `attach_native_reasoning`), handed to the Responses client, and captured
+    /// off the socket that client wrote to.
+    async fn provider_body_of(body: serde_json::Value) -> serde_json::Value {
+        let request: OpenAiChatRequest =
+            serde_json::from_value(body).expect("the relay's own request shape parses");
+        let groups = request.blazer_reasoning_items.clone();
+        let (system, mut messages) = split_messages(request.messages);
+        attach_native_reasoning(&mut messages, groups);
+        let input = ChatInput {
+            system,
+            messages,
+            tools: request.tools.as_deref().map(openai_tools_to_native),
+            session_id: request.blazer_session_id.clone(),
+            ..Default::default()
+        };
+        let (upstream_base, upstream) = spawn_upstream(RESPONSES_ONE_TEXT_DELTA).await;
+        let provider = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+            base_url: upstream_base,
+            model_name: Some("gpt-6.2-sol".into()),
+            ..Default::default()
+        });
+        let mut rx = provider.stream_completion(input, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        serde_json::from_str(&upstream.await.expect("the fake provider captured the call"))
+            .expect("the body is JSON")
+    }
+
+    /// Where `now` stops being `previous` + something, said as item index and
+    /// field — the whole point of the test being able to run unattended.
+    fn prefix_mismatch(previous: &serde_json::Value, now: &serde_json::Value) -> Option<String> {
+        for field in ["instructions", "tools", "prompt_cache_key", "model", "store"] {
+            if previous.get(field) != now.get(field) {
+                return Some(format!("`{field}` changed between the two calls"));
+            }
+        }
+        let before = previous["input"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let after = now["input"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        for (index, item) in before.iter().enumerate() {
+            let Some(now_item) = after.get(index) else {
+                return Some(format!(
+                    "item {index} is gone: the earlier call sent {} items and this one {}",
+                    before.len(),
+                    after.len()
+                ));
+            };
+            if item == now_item {
+                continue;
+            }
+            let keys: std::collections::BTreeSet<&str> = item
+                .as_object()
+                .map(|map| map.keys().map(String::as_str).collect::<Vec<&str>>())
+                .unwrap_or_default()
+                .into_iter()
+                .chain(
+                    now_item
+                        .as_object()
+                        .map(|map| map.keys().map(String::as_str).collect::<Vec<&str>>())
+                        .unwrap_or_default(),
+                )
+                .collect();
+            let changed: Vec<&str> = keys
+                .into_iter()
+                .filter(|key| item.get(*key) != now_item.get(*key))
+                .collect();
+            let kind = item
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| item.get("role").and_then(serde_json::Value::as_str))
+                .unwrap_or("?");
+            return Some(format!(
+                "item {index} (`{kind}`) differs in {}: was {} and is now {}",
+                changed.join(", "),
+                item,
+                now_item
+            ));
+        }
+        None
+    }
+
+    /// The one a turn never gets to skip: what call N sent has to be what call
+    /// N+1 starts with, or the provider has nothing to reuse.
+    #[tokio::test]
+    async fn a_turns_own_prefix_is_stable_from_one_call_to_the_next() {
+        let system = "You are Blazer. Read before you write.";
+        let sealed = serde_json::json!([{
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "**Planning**"}],
+            "encrypted_content": "sealed-blob-1"
+        }]);
+        let call_1 = serde_json::json!({
+            "id": "call_1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"/a\"}"}
+        });
+        let call_2 = serde_json::json!({
+            "id": "call_2", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"/b\"}"}
+        });
+        let first = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "blazer_session_id": "conv-88",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "lee /a y /b"}
+            ],
+            "tools": read_file_tool(),
+        });
+        // What the TUI sends on the second call of the same turn: the same
+        // history plus the answer and its result, with the sealed items the
+        // relay handed over under their call id.
+        let second = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "blazer_session_id": "conv-88",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "lee /a y /b"},
+                {"role": "assistant", "content": null, "tool_calls": [call_1]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "AAA"}
+            ],
+            "tools": read_file_tool(),
+            "blazer_reasoning_items": {"call_1": sealed},
+        });
+        let third = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "blazer_session_id": "conv-88",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "lee /a y /b"},
+                {"role": "assistant", "content": null, "tool_calls": [call_1]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "AAA"},
+                {"role": "assistant", "content": null, "tool_calls": [call_2]},
+                {"role": "tool", "tool_call_id": "call_2", "content": "BBB"}
+            ],
+            "tools": read_file_tool(),
+            "blazer_reasoning_items": {
+                "call_1": sealed,
+                "call_2": [{
+                    "type": "reasoning", "id": "rs_2",
+                    "summary": [], "encrypted_content": "sealed-blob-2"
+                }]
+            },
+        });
+
+        let bodies = vec![
+            provider_body_of(first).await,
+            provider_body_of(second).await,
+            provider_body_of(third).await,
+        ];
+        for (index, pair) in bodies.windows(2).enumerate() {
+            if let Some(where_it_diverges) = prefix_mismatch(&pair[0], &pair[1]) {
+                panic!(
+                    "call {}'s input is not a prefix of call {}'s, so the provider has nothing \
+                     to reuse past that point: {where_it_diverges}\n earlier: {}\n later: {}",
+                    index + 1,
+                    index + 2,
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+        // And the shape this test exists to keep: the sealed item of every
+        // answer is on the wire of the call after it, ahead of its own call.
+        assert_eq!(
+            bodies[1]["input"][1],
+            sealed[0],
+            "the first answer's reasoning goes back ahead of its call: {}",
+            bodies[1]
+        );
+        assert_eq!(bodies[1]["input"][2]["type"], "function_call");
+        assert_eq!(bodies[1]["input"][3]["type"], "function_call_output");
+        // The second call's answer joins the same way, behind its own items.
+        assert_eq!(bodies[2]["input"][4]["type"], "reasoning");
+        assert_eq!(bodies[2]["input"][5]["type"], "function_call");
+        assert_eq!(bodies[2]["input"][6]["type"], "function_call_output");
+        assert_eq!(bodies[2]["input"].as_array().map(Vec::len), Some(7));
     }
 
 }

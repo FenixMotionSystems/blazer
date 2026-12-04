@@ -529,6 +529,30 @@ fn upsert_reasoning_item(items: &mut Vec<Value>, item: Value) {
     }
 }
 
+/// Reasoning items from the terminal snapshot, for the case where they never
+/// arrived as their own `output_item.done`.
+///
+/// The item is kept whole and VERBATIM: it is opaque, and re-serializing it
+/// after parsing is how it stops decrypting on the other side. Only the ones
+/// that carry a blob are kept — a shell with no `encrypted_content` is not
+/// something the provider will accept back.
+fn salvage_final_reasoning(event: &Value, items: &mut Vec<Value>) {
+    let Some(output) = event
+        .get("response")
+        .and_then(|response| response.get("output"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for item in output {
+        if item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && item.get("encrypted_content").is_some_and(|blob| !blob.is_null())
+        {
+            upsert_reasoning_item(items, item.clone());
+        }
+    }
+}
+
 /// Tool calls from the same terminal event, for the case where the arguments
 /// never streamed either.
 ///
@@ -1570,6 +1594,14 @@ impl LlmProvider for OpenAiResponsesClient {
                             if calls.is_empty() {
                                 salvage_final_calls(&event, &mut calls);
                             }
+                            // The same fallback for the reasoning, and for the
+                            // same reason: an endpoint is free to send the
+                            // item only in this snapshot. Missed here, the item
+                            // call N produced is never replayed by call N+1 —
+                            // the model re-reasons from nothing on every round
+                            // of the turn, which is precisely the loss the
+                            // sealed round-trip exists to prevent.
+                            salvage_final_reasoning(&event, &mut encrypted_items);
                             // The provider's own account of the cache, when it
                             // gives one: the reason for a miss is its to name.
                             if let Some(account) = provider_cache_account(&event) {

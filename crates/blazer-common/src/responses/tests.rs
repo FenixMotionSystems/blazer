@@ -2415,3 +2415,55 @@ async fn the_model_defaults_are_the_subscriptions_only() {
     assert!(body.get("reasoning").is_none(), "{body}");
     assert!(body.get("include").is_none(), "{body}");
 }
+
+// ── The sealed item, when the endpoint only hands it over at the end ──────
+//
+// The round-trip of the encrypted reasoning is what makes a turn's second call
+// share a prefix with its first: the item call N produced has to come back at
+// the head of call N+1, ahead of the `function_call` it belongs to (see
+// `build_input`). Lote 72 wired the transport; this is the intake.
+
+/// A stream where the reasoning item never appears as its own
+/// `output_item.done` — it is only inside the terminal `response.completed`
+/// snapshot, next to the call. That is a shape the endpoint really answers
+/// with: `salvage_final_calls` exists for the same reason on the call side.
+const SEALED_ONLY_IN_THE_TERMINAL_SNAPSHOT: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"miro\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{},\"output\":[",
+    "{\"type\":\"reasoning\",\"id\":\"rs_9\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Plan**\"}],",
+    "\"encrypted_content\":\"sealed-9\"},",
+    "{\"type\":\"function_call\",\"call_id\":\"call_9\",\"name\":\"read_file\",",
+    "\"arguments\":\"{\\\"path\\\":\\\"/a\\\"}\"}]}}\n\n",
+);
+
+#[tokio::test]
+async fn a_reasoning_item_that_only_arrives_with_the_end_of_the_stream_still_comes_back() {
+    let (base, _server) = spawn_sse_server(SEALED_ONLY_IN_THE_TERMINAL_SNAPSHOT).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    input.session_id = Some("conv-88".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut trace = None;
+    let mut calls = Vec::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Reasoning(found) => trace = Some(found),
+            StreamEvent::ToolCalls(found) => calls = found,
+            StreamEvent::Done { .. } | StreamEvent::Error { .. } => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(calls.len(), 1, "the call survives, as it already did");
+    let Some(ReasoningTrace::Encrypted { items }) = trace else {
+        panic!(
+            "the sealed item arrived with the terminal snapshot and was dropped, so the next \
+             call of this turn has no reasoning to replay: {trace:?}"
+        );
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["encrypted_content"], "sealed-9");
+    assert_eq!(items[0]["id"], "rs_9");
+}

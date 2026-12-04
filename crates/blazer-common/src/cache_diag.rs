@@ -50,6 +50,35 @@ impl PromptFingerprint {
         }
     }
 
+    /// One request reduced to hashes in cache order: `tools`, `system`, then
+    /// each message.
+    ///
+    /// Lives here, next to the comparison, because two surfaces now fingerprint
+    /// the same request: the agent loop (whose line is the client's book) and
+    /// the server's relay (which is the one that speaks to the provider when a
+    /// TUI sits in server mode, so it is the one that can say what the provider
+    /// was given). Two implementations of "what does the prefix look like"
+    /// would drift, and a diagnosis you cannot compare across the two sides is
+    /// not a diagnosis.
+    pub fn of_input(input: &crate::llm::ChatInput) -> Self {
+        let tools = input
+            .tools
+            .as_ref()
+            .and_then(|tools| serde_json::to_string(tools).ok())
+            .unwrap_or_default();
+        let messages: Vec<(String, String)> = input
+            .messages
+            .iter()
+            .map(|m| {
+                (
+                    m.role.clone(),
+                    serde_json::to_string(m).unwrap_or_default(),
+                )
+            })
+            .collect();
+        Self::new(&tools, &input.system, &messages)
+    }
+
     pub fn message_count(&self) -> usize {
         self.messages.len()
     }
