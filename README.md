@@ -51,6 +51,25 @@ Most AI tools rent you intelligence by the token from someone else's cloud. Blaz
 - **web** — SvelteKit SPA: chat plus a live **canvas** (CodeMirror) for code/markdown/docs.
 - **`blazer`** (TUI) — terminal client; `direct` mode embeds the core, `server` mode relays completions through `blazer-server`. In **both** modes it runs its own tools on your machine — the server never executes them for it.
 
+## Install
+
+The terminal UI ships as a prebuilt binary, checksum verified, no `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.sh | sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+`blazer update` keeps it current, and uninstalling is deleting one file.
+Installing, updating, uninstalling and the Docker server are all in
+**[docs/install.md](docs/install.md)**. While this repository is private the
+raw URL above only works inside it: run `sh install.sh` from a clone instead.
+
+The quickstart below builds everything from source.
+
 ## Quickstart
 
 > Prereqs: **Rust** (`cargo`), **Bun**, and an **OpenAI-compatible LLM endpoint** — a local `llama.cpp`/Ollama/LM Studio, _or_ a free [OpenRouter](https://openrouter.ai) key for a no-GPU try.

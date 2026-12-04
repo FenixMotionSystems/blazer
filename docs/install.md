@@ -1,0 +1,201 @@
+# Install, update and uninstall
+
+Blazer is two things you install separately:
+
+| What | How you get it | This page |
+|---|---|---|
+| **`blazer`**, the terminal UI | a prebuilt binary from the releases page, or from source | everything below |
+| **`blazer-server`**, the web app behind it | Docker (`deploy/server/`) or from source | [The server](#the-server) |
+
+If you want to work on Blazer itself rather than use it, the
+[README](../README.md#quickstart) and [`QUICKSTART.md`](QUICKSTART.md) build
+everything with `cargo`. This page is for installing something that runs.
+
+Releases are **draft and marked pre-release** until a person publishes them.
+GitHub hides drafts and pre-releases from the "latest release" endpoint, so an
+installer that says *there is no release yet* usually means *nothing has been
+published yet*, not that the network is broken.
+
+While this repository is private, every download of a release needs a token
+(`BLAZER_GITHUB_TOKEN`); the public channel needs none.
+
+## Install the terminal UI
+
+### Linux and macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.sh | sh
+```
+
+While the repository is private that URL does not work for anyone outside it;
+use a clone instead:
+
+```bash
+git clone <this-repo> blazer && cd blazer
+sh install.sh
+```
+
+The script:
+
+- reads the newest **published** release (or `BLAZER_VERSION`, if you set one);
+- downloads `blazer-linux-x86_64`, `blazer-linux-aarch64`, `blazer-darwin-x86_64`
+  or `blazer-darwin-aarch64`, whichever matches the machine;
+- checks it against the `SHA256SUMS` the release ships and **installs nothing**
+  if the hash does not match or the file is missing;
+- puts it in `~/.local/bin/blazer`, executable, by writing beside it and
+  renaming — never over a file that is being executed;
+- tells you if `~/.local/bin` is not in your `PATH`, with the line to add.
+
+It never runs `sudo` and writes nowhere else except a temporary directory.
+
+macOS binaries are prepared in the release workflow but not built yet: there is
+no Mac runner. Until there is, build from source on a Mac.
+
+### Windows
+
+From a clone, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Same steps as the shell script, with one difference: it installs
+`blazer.exe` in `%LOCALAPPDATA%\Programs\Blazer` and checks the **user** and
+**machine** `PATH` before complaining. It never asks for administrator rights.
+
+### Options
+
+Both scripts read the same environment variables. Nothing here is required.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `BLAZER_VERSION` | the latest release | tag to install, e.g. `v0.1.0` |
+| `BLAZER_REPO` | `FenixMotionSystems/blazer` | where the releases live (a fork or a mirror) |
+| `BLAZER_INSTALL_DIR` | `~/.local/bin` (`%LOCALAPPDATA%\Programs\Blazer` on Windows) | where the binary goes |
+| `BLAZER_API_BASE` | `https://api.github.com` | release metadata; only for mirrors and the tests |
+| `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | where the assets are; only for mirrors and the tests |
+| `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only while the repository is private: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
+
+### Check the download yourself
+
+Every release carries a `SHA256SUMS` file next to the binaries:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing    # Linux
+shasum -a 256 -c SHA256SUMS                 # macOS
+Get-FileHash -Algorithm SHA256 .\blazer-windows-x86_64.exe   # Windows
+```
+
+`blazer update`, `install.sh` and `install.ps1` read that same file. The
+release workflow's asset names and that manifest are a contract kept honest by
+a test in `crates/blazer-client/src/update.rs`.
+
+### About the Linux binary
+
+The Linux binary is built on Ubuntu 24.04 inside the runner that builds it, so
+it needs glibc 2.39 or newer. On an older distribution — Debian 12, Ubuntu
+22.04 — build from source instead: `cargo build --release -p blazer-client`.
+When the repository goes public, the release job moves to GitHub's
+`ubuntu-22.04` and that floor drops with it.
+
+## Update
+
+```bash
+blazer update --check   # is there something newer?
+blazer update           # install it
+```
+
+`blazer update` reads the newest published release, downloads the asset named
+after this platform, compares it with `SHA256SUMS`, and replaces the binary it
+is running from — by rename, so a Blazer that is open does not see a corrupted
+file. Close and reopen it to use the new one. If the release carries no
+manifest, nothing is installed: a download nobody can vouch for is not worth
+the convenience.
+
+Running `install.sh` / `install.ps1` again does the same thing and is safe: the
+new file is staged beside the old one and renamed over it.
+
+Only the newest **published** release is visible. A draft or a pre-release
+does not exist as far as `update` is concerned.
+
+## Uninstall
+
+```bash
+rm ~/.local/bin/blazer
+```
+
+```powershell
+Remove-Item "$env:LOCALAPPDATA\Programs\Blazer" -Recurse
+```
+
+Nothing else is installed: no service, no registry entry, no shell hook.
+
+What is **left behind**, on purpose, because it is your work and not the
+program:
+
+| Where | What |
+|---|---|
+| `~/.blazer/` (or `$BLAZER_HOME`) | `client.toml`, the credential store, the provider catalog, sessions, memory and the agent profiles |
+| `.blazer/` inside a project | that project's `permissions.json`, `providers.json` and its agents |
+| where the server keeps its data | see [The server](#the-server) |
+
+Delete those folders only if you mean to delete the conversations, keys and
+memory inside them.
+
+## The server
+
+The web app is served by `blazer-server`. Two ways to run it:
+
+### From source
+
+```bash
+cp examples/server.example.toml blazer-server.toml   # point [providers.*] at your model
+cd web && bun install && bun run build && cd ..
+cargo build --release -p blazer-server
+./target/release/blazer-server                       # → http://localhost:8080
+```
+
+Secrets come from `api_key_env` or `~/.blazer/auth.json`, never from the file.
+`examples/server.example.toml`, `examples/client.example.toml` and the
+`examples/*.example.json` files are the commented starting points; copy them and
+edit, do not edit them in place.
+
+### With Docker
+
+`deploy/server/` is the production example: a `docker-compose.yml` for the
+server, the runner sidecar and a snippet runner, plus `.env.example`.
+
+```bash
+cd deploy/server
+cp .env.example .env.local        # fill BLAZER_RUNNER_TOKEN: openssl rand -hex 32
+# create the volumes and the network compose declares external, once:
+docker volume create blazer_blazer-sessions
+docker volume create blazer_blazer-shadow-git
+docker volume create blazer_blazer-worktrees
+docker volume create blazer_blazer-home
+docker volume create blazer-workspaces
+docker network create blazer-net
+docker compose --env-file .env.local up -d
+```
+
+- The real `blazer-server.toml` is **not** in this repository: the compose file
+  mounts it read-only from `/opt/blazer/config` on the host, and the copy in
+  `deploy/server/` is only a placeholder example.
+- The compose file declares its volumes `external`, so they keep their names
+  wherever you run it from, and a restart or an image update never deletes the
+  sessions, workspaces or the coder's git repos.
+- The health endpoint is `GET /health`; the container listens on `127.0.0.1:8181`
+  by default, meant to sit behind a reverse proxy.
+
+`deploy/README.md` covers building the images, and `deploy/server/README.md` the
+full production setup: volumes, provider configuration, secrets and backup.
+
+## Troubleshooting
+
+| What you see | What it means |
+|---|---|
+| a 404 from the releases API (`I could not read the releases…` in `install.sh`, `todavía no tiene releases publicadas` in `blazer update`) | nothing is published: the release is still a draft, or it is marked pre-release |
+| `sha256 mismatch … Nothing was installed` | the download is not the published file. Try again; do not force it |
+| `the release vX has no blazer-<os>-<arch>` | that platform was not built for that release (macOS today) |
+| `blazer: command not found` after installing | the install folder is not in `PATH`; the script printed the line to add |
+| `failed to run custom build command` on an old distribution | glibc too old for the prebuilt binary; build from source |

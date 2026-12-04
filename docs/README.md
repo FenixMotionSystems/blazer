@@ -49,8 +49,10 @@ in the project's private repository, and nothing below points at them.
 
 ## Reference
 
+- `install.md` — installing, updating and uninstalling the terminal UI, and the
+  server (compose and example configs)
 - `PROMPTING.md` — how the system prompt is assembled, layer by layer
-- `QUICKSTART.md` — from a config file to a running TUI
+- `QUICKSTART.md` — from a config file to a running TUI, built from source
 - `audit-2026-06-17.md` — the security audit record: what was checked, what was
   fixed and what is still open
 - `contributions-welcome.md` — ideas we would welcome as contributions but do
@@ -72,5 +74,5 @@ evidence of what was true that day, not a contract.
 ## Entry points
 
 - `README.md` (repo root)
-- `QUICKSTART.md`, `PROMPTING.md` (this folder)
+- `install.md`, `QUICKSTART.md`, `PROMPTING.md` (this folder)
 - `../examples/` — every example config (`server.example.toml`, `client.example.toml`, the `*.example.json` files)

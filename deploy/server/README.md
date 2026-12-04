@@ -3,14 +3,19 @@
 ## Quick start
 
 ```bash
-# 1. Copy and customize the config
-cp blazer-server.toml.example blazer-server.toml
-# Edit blazer-server.toml: set your provider, model name, API keys
+# 1. The real config lives on the host, outside the repo, and compose mounts it
+#    read-only. The blazer-server.toml in this folder is only an example.
+mkdir -p /opt/blazer/config
+cp blazer-server.toml /opt/blazer/config/blazer-server.toml
+# Edit /opt/blazer/config/blazer-server.toml: provider, model name, API keys
 
-# 2. Create persistent volumes (first time only)
+# 2. Create the volumes and the network compose expects, once
 docker volume create blazer_blazer-sessions
 docker volume create blazer_blazer-shadow-git
 docker volume create blazer_blazer-worktrees
+docker volume create blazer_blazer-home
+docker volume create blazer-workspaces
+docker network create blazer-net
 
 # 3. Create .env.local from .env.example, set BLAZER_RUNNER_TOKEN, then start
 docker compose --env-file .env.local up -d

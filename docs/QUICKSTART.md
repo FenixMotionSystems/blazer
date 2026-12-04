@@ -2,6 +2,9 @@
 
 The canonical, validated quickstart now lives in the [README](README.md#quickstart).
 
+This page builds from source. If you only want to use the terminal UI, install
+the released binary instead: [install.md](install.md).
+
 In short — with **Rust**, **Bun**, and an OpenAI-compatible LLM endpoint (local
 `llama.cpp`/Ollama, or a free OpenRouter key):
 
