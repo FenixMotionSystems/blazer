@@ -67,6 +67,49 @@ fn configured_connection() -> (Option<String>, Option<String>) {
     (server, namespace)
 }
 
+/// Why a push cannot happen. An enum and not a sentence: the CLI speaks both
+/// languages, and a message written where the check happens is a message in
+/// one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushRefusal {
+    /// The account linked here is the Codex path's.
+    CodexPath,
+    /// The slot holds something that is not an OAuth token.
+    NotAnOAuthToken,
+    /// Official, but without the id OpenAI issued: no renewal is possible.
+    NoIssuedClientId,
+    /// Official, but with nothing to renew from.
+    NoRefreshToken,
+}
+
+impl PushRefusal {
+    fn message(self, lang: crate::connector_check::Lang) -> &'static str {
+        use crate::connector_check::Lang;
+        match (self, lang) {
+            (Self::CodexPath, Lang::Es) => {
+                "La cuenta vinculada aquí es de la vía Codex; push-login copia la vía oficial."
+            }
+            (Self::CodexPath, Lang::En) => {
+                "The account linked here is on the Codex path; push-login copies the official one."
+            }
+            (Self::NotAnOAuthToken, Lang::Es) => "La credencial guardada no es un token OAuth.",
+            (Self::NotAnOAuthToken, Lang::En) => "The stored credential is not an OAuth token.",
+            (Self::NoIssuedClientId, Lang::Es) => {
+                "La credencial no lleva el identificador de cliente que emitió OpenAI, así que el servidor no podría renovarla."
+            }
+            (Self::NoIssuedClientId, Lang::En) => {
+                "The credential carries no client id issued by OpenAI, so the server could not renew it."
+            }
+            (Self::NoRefreshToken, Lang::Es) => {
+                "La credencial no lleva token de renovación: el servidor se quedaría sin sesión en una hora."
+            }
+            (Self::NoRefreshToken, Lang::En) => {
+                "The credential carries no refresh token: the server would be logged out within an hour."
+            }
+        }
+    }
+}
+
 /// The official-path credential this machine has, as the payload a server
 /// imports. Refuses anything else, and says why.
 ///
@@ -75,26 +118,20 @@ fn configured_connection() -> (Option<String>, Option<String>) {
 /// never renew, and pushing it would look like success for an hour.
 pub fn payload_from_credential(
     credential: &blazer_common::auth::StoredCredential,
-) -> std::result::Result<ImportPayload, String> {
+) -> std::result::Result<ImportPayload, PushRefusal> {
     use blazer_common::chatgpt_oauth as oauth;
 
     if oauth::credential_signin(credential) != oauth::SignInMethod::Official {
-        return Err(
-            "la cuenta vinculada aquí es de la vía Codex; `push-login` copia la vía oficial"
-                .to_string(),
-        );
+        return Err(PushRefusal::CodexPath);
     }
     let tokens = oauth::StoredTokens::from_credential(credential)
-        .ok_or_else(|| "la credencial guardada no es un token OAuth".to_string())?;
+        .ok_or(PushRefusal::NotAnOAuthToken)?;
     let issued = tokens
         .client_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty() && *id != oauth::DYNAMIC_CLIENT_ID)
-        .ok_or_else(|| {
-            "la credencial no lleva el identificador de cliente que emitió OpenAI, así que el servidor no podría renovarla"
-                .to_string()
-        })?;
+        .ok_or(PushRefusal::NoIssuedClientId)?;
     if tokens
         .refresh_token
         .as_deref()
@@ -102,10 +139,7 @@ pub fn payload_from_credential(
         .filter(|token| !token.is_empty())
         .is_none()
     {
-        return Err(
-            "la credencial no lleva token de renovación: el servidor se quedaría sin sesión en una hora"
-                .to_string(),
-        );
+        return Err(PushRefusal::NoRefreshToken);
     }
     Ok(ImportPayload {
         access: tokens.access_token,
@@ -164,8 +198,8 @@ async fn push_login(server: Option<String>, lang: Option<String>) -> Result<i32>
     };
     let payload = match payload_from_credential(&credential) {
         Ok(payload) => payload,
-        Err(message) => {
-            eprintln!("{message}");
+        Err(refusal) => {
+            eprintln!("{}", refusal.message(lang));
             return Ok(1);
         }
     };
@@ -252,8 +286,10 @@ mod tests {
         // The server would store it as official and then fail to renew it at
         // the first hour. Refusing here is the only place the person still has
         // the terminal in front of them.
-        let error = payload_from_credential(&credential(None, None)).unwrap_err();
-        assert!(error.contains("Codex"), "{error}");
+        assert_eq!(
+            payload_from_credential(&credential(None, None)).unwrap_err(),
+            PushRefusal::CodexPath
+        );
     }
 
     #[test]
@@ -272,10 +308,15 @@ mod tests {
     #[test]
     fn an_official_credential_without_the_issued_id_is_refused() {
         for client_id in [None, Some("dynamic_agent_client")] {
-            let error =
+            assert_eq!(
                 payload_from_credential(&credential(Some(SignInMethod::Official), client_id))
-                    .unwrap_err();
-            assert!(error.contains("renovar"), "{error}");
+                    .unwrap_err(),
+                PushRefusal::NoIssuedClientId
+            );
         }
+        // And the message exists in both languages, because the CLI speaks both.
+        assert!(PushRefusal::NoIssuedClientId
+            .message(crate::connector_check::Lang::En)
+            .contains("client id"));
     }
 }

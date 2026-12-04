@@ -245,7 +245,12 @@ pub struct ImportedCredential {
 /// is about the payload.
 fn validate_import(payload: &ImportedCredential) -> Result<(), String> {
     if payload.access.trim().is_empty() {
-        return Err("the access token is empty".into());
+        // Two languages in one string, like the notices in `chatgpt_oauth`: the
+        // web shows this verbatim and so does `blazer chatgpt push-login`.
+        return Err(
+            "La credencial no trae token de acceso. / The credential carries no access token."
+                .into(),
+        );
     }
     let issued = payload
         .client_id
@@ -254,7 +259,8 @@ fn validate_import(payload: &ImportedCredential) -> Result<(), String> {
         .filter(|id| !id.is_empty() && *id != oauth::DYNAMIC_CLIENT_ID);
     if issued.is_none() {
         return Err(
-            "the credential carries no issued client id, so it could not be renewed here".into(),
+            "La credencial no lleva el identificador de cliente que emitió OpenAI, así que aquí no se podría renovar. / The credential carries no client id issued by OpenAI, so it could not be renewed here."
+                .into(),
         );
     }
     if payload
@@ -264,7 +270,10 @@ fn validate_import(payload: &ImportedCredential) -> Result<(), String> {
         .filter(|token| !token.is_empty())
         .is_none()
     {
-        return Err("the credential carries no refresh token".into());
+        return Err(
+            "La credencial no lleva token de renovación. / The credential carries no refresh token."
+                .into(),
+        );
     }
     Ok(())
 }
