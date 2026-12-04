@@ -851,6 +851,7 @@ mod input_render_tests {
             QueuedCommand::UserTurn {
                 text: "cambia el color del botón".into(),
                 images: vec![],
+                citations: vec![],
             },
             CommandPriority::Normal,
         );
@@ -885,6 +886,7 @@ mod input_render_tests {
             QueuedCommand::UserTurn {
                 text: "change the button colour".into(),
                 images: vec![],
+                citations: vec![],
             },
             CommandPriority::Normal,
         );

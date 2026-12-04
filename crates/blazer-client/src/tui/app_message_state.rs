@@ -913,6 +913,7 @@ mod queue_kind_tests {
             QueuedCommand::UserTurn {
                 text: text.into(),
                 images,
+                citations: Vec::new(),
             },
             CommandPriority::Normal,
         );
@@ -966,6 +967,7 @@ mod queue_kind_tests {
             Some(QueuedCommand::UserTurn {
                 text: "mira el log".into(),
                 images: vec![],
+                citations: vec![],
             })
         );
         assert!(
@@ -1082,6 +1084,7 @@ mod cancelled_turn_gives_the_queue_back_tests {
             QueuedCommand::UserTurn {
                 text: "y sube la versión".into(),
                 images: vec![],
+                citations: vec![],
             },
             CommandPriority::Normal,
         );
