@@ -229,51 +229,6 @@ fn barred(notice: &DesktopNotice) -> bool {
     false
 }
 
-/// The same notice, through the desktop's own notifier only — never through
-/// the terminal.
-///
-/// The host (MCP, `blazer agents`) owns its stdout: it carries JSON-RPC lines
-/// or a report. Writing an OSC sequence there would put terminal escapes in
-/// the middle of the protocol, so a child agent's notice goes to notify-send
-/// (or osascript) and nowhere else. This host's notices are not withdrawn:
-/// the child that asked for one is gone by the time it stops being true.
-pub(crate) fn deliver_native(notice: &DesktopNotice) {
-    // A test build never rings the person's desktop notifier. The suite once
-    // put real notices on the screen (01-12); the door records the request and
-    // stops. See `crate::tui::machine_guard`.
-    if barred(notice) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "display notification {:?} with title {:?}",
-            escape_safe(&notice.body),
-            escape_safe(&notice.title)
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let urgency = if notice.urgent { "critical" } else { "normal" };
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Blazer", "-u", urgency, &notice.title, &notice.body])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(any(unix, target_os = "macos")))]
-    {
-        let _ = notice;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Linux: the desktop's notification server, over D-Bus
 // ---------------------------------------------------------------------------
@@ -1013,7 +968,8 @@ mod tests {
 
     /// Before the barrier, a notice queued off-screen went to `notify-send`
     /// (or `osascript`) in the test process itself. It must stop at the door,
-    /// and no notifier may run.
+    /// and no notifier may run. The door is the one the product's own
+    /// notifier walks through, including the one a host with no screen uses.
     #[test]
     fn a_test_build_never_rings_the_desktop_notifier() {
         let sentinels = crate::tui::machine_guard_tests::Sentinels::install();
@@ -1024,7 +980,7 @@ mod tests {
             urgent: true,
         };
 
-        deliver_native(&notice);
+        let _ = system_notifier().show(&notice);
 
         let asked = blazer_common::machine_guard::attempts();
         assert!(
