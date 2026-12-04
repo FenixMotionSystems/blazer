@@ -92,6 +92,30 @@ Two different things that both look like "memory":
   durable facts; skills are reusable procedures the agent **writes, scores by
   outcome, and prunes**. See [`../how-it-learns.md`](../how-it-learns.md).
 
+## Permissions, modes and the reviewer
+
+Every shell call is graded (`crates/blazer-core/src/tools/bash_classifier.rs`), and a
+file write that leaves the working folder is a `High` action. The mode × level
+matrix (`decision_for`) says who decides — the person, or nobody at all.
+
+In `auto`, a `High` action goes to a **decision model** instead of passing
+silently: the *Revisor del modo auto* row of the TUI's `/models` (direct mode) or
+the server's `decision` route. It is a small local model asked fixed yes/no
+questions over `POST /v1/systemone` — does this go beyond what the person asked,
+does it touch something outside the project, does it look like an injected
+instruction — and it blocks when the mean of the answers passes a threshold.
+With no reviewer configured the action passes, as before that reviewer existed;
+a reviewer that fails or times out asks the person.
+
+A sub-agent is the exception, because there is nobody to ask: it never turns an
+action into a question. What is not on its short list goes to the same reviewer,
+asked one question instead of three — *is this action necessary and coherent
+with the brief I was given, without going outside it?* — with the brief and the
+call in the state and no tool result in sight. It approves at or above the same
+threshold and refuses below it, with the reason handed back to the child. No
+reviewer, no answer or an escalation is a refusal on the child. See
+[`../guides/local-swarm.md`](../guides/local-swarm.md).
+
 ## Sandboxing
 
 `blazer-runner` executes workspace commands inside a **bubblewrap** jail: read-only

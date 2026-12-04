@@ -65,6 +65,16 @@
   // session, so without this the text typed in one chat stayed in the box after
   // switching to another. draftKey is the chat `text` and `pending` belong to.
   const currentDraftKey = () => draftKeyOverride ?? draftKeyFor(app.activeChatId);
+
+  /** The project the `@` picker offers: the one this conversation is in.
+   *  A brand-new chat inherits the project that is open; a chat with none asks
+   *  for the loose library, never for «other projects» (lote 87). */
+  function libraryProject(): string {
+    const key = currentDraftKey();
+    const session = app.chatSessions.find((entry) => entry.id === key);
+    if (session) return session.projectSlug ?? '';
+    return key === NEW_CHAT_DRAFT_KEY ? (app.activeProjectSlug ?? '') : '';
+  }
   let draftKey = currentDraftKey();
   const initialDraft = takeDraft(composerDrafts, draftKey);
   let text = $state(initialDraft.text);
@@ -833,6 +843,7 @@
     {#if mentionFilter !== null}
       <LibraryPicker
         filter={mentionFilter}
+        project={libraryProject()}
         takenIds={pending.map((att) => att.id).filter((id): id is string => Boolean(id))}
         onpick={pickFromLibrary}
         onclose={closeMentionPicker}

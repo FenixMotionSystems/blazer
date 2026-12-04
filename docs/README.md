@@ -54,8 +54,6 @@ in the project's private repository, and nothing below points at them.
   server (compose and example configs)
 - `PROMPTING.md` — how the system prompt is assembled, layer by layer
 - `QUICKSTART.md` — from a config file to a running TUI, built from source
-- `audit-2026-06-17.md` — the security audit record: what was checked, what was
-  fixed and what is still open
 - `contributions-welcome.md` — ideas we would welcome as contributions but do
   not plan to build
 
@@ -72,8 +70,7 @@ in the project's private repository, and nothing below points at them.
 ## Authority
 
 For current behavior, trust the code and tests first, then `architecture/`.
-Where a document and the code disagree, the code is right. The dated audit is
-evidence of what was true that day, not a contract.
+Where a document and the code disagree, the code is right.
 
 ## Entry points
 

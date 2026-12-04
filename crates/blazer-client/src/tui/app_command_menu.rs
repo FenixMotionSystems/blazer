@@ -186,7 +186,8 @@ impl App {
         self.mention_popup_selected = if mentions.is_empty() { None } else { Some(0) };
     }
 
-    /// Ask the server for its library, off the event loop.
+    /// Ask the server for its library, off the event loop, narrowed to the
+    /// project this folder is bound to.
     ///
     /// Nothing here opens a connection in direct mode: there is no server to
     /// ask, and a menu that hangs is worse than a menu without that section.
@@ -195,11 +196,33 @@ impl App {
             self.server_mentions.clear();
             return;
         };
+        // Which project this conversation is in: the folder's `link.toml`, or
+        // the TUI's old `sync_slug`. An empty answer is «no project», and the
+        // server answers with the loose chats for it.
+        let workspace = self
+            .active_session()
+            .and_then(|session| session.session.as_ref())
+            .and_then(|entry| entry.project_dir.clone())
+            .filter(|path| !path.trim().is_empty() && path != ".")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(Self::current_workspace_dir);
+        let project = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace,
+            self.connection_snapshot.sync_slug.as_deref(),
+        )
+        .unwrap_or_default();
         let token = self.server_api_token_snapshot();
         let lang = crate::tui::i18n::code(&self.lang).to_string();
         let inbox = self.mention_inbox.clone();
         tokio::spawn(async move {
-            let result = crate::tui::mention_fetch::fetch_library(&base, token.as_deref(), &lang).await;
+            let result = crate::tui::mention_fetch::fetch_library(
+                &base,
+                token.as_deref(),
+                &lang,
+                &project,
+            )
+            .await;
             if let Ok(mut slot) = inbox.lock() {
                 *slot = Some(result);
             }
@@ -756,13 +779,13 @@ mod mention_index_tests {
     fn an_at_inside_an_address_opens_nothing() {
         let mut app = App::default();
         if let Some(s) = app.active_session_mut() {
-            s.input = "escribe a javi@correo.com".to_string();
+            s.input = "escribe a user@example.com".to_string();
             s.input_cursor = s.input.len();
         }
         app.open_mention_popup();
         assert_eq!(app.get_mention_filter(), "");
         assert!(app.mention_popup_selected.is_none(), "the menu stays shut");
         let session = app.active_session().expect("a session");
-        assert_eq!(session.input, "escribe a javi@correo.com", "as typed");
+        assert_eq!(session.input, "escribe a user@example.com", "as typed");
     }
 }

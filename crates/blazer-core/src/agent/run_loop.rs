@@ -3125,22 +3125,113 @@ impl Agent {
                         }
                         None => None,
                     };
-                    // Lote 75, tarea 4 — a child never asks the person, and
-                    // what it may do with nobody's permission is decided in
-                    // one place (`subagent_policy`): the list it may run, the
-                    // `auto` reviewer when its parent's turn is in `auto`, and
-                    // a refusal with a reason for everything else. No profile,
-                    // rule or parent mode routes around it, and the
-                    // coordinator is told.
+                    // Lote 75, tarea 4, and lote 87 — a child never asks the
+                    // person, and what it may do with nobody's permission is
+                    // decided in one place (`subagent_policy`): the list it may
+                    // run, the reviewer its coordinator inherited for anything
+                    // off that list, and a refusal with a reason for the fixed
+                    // ones. No profile, rule or parent mode routes around it,
+                    // and the coordinator is told.
+                    //
+                    // The review happens HERE and not in the mode matrix
+                    // below: a child runs at the ceiling (`auto`), so the
+                    // matrix would answer `Review` and ask the person's three
+                    // questions. A child's action is measured against its
+                    // brief, one question, and a reviewer that cannot answer
+                    // fails closed on the child.
+                    let mut judged_by_the_reviewer = false;
                     if self.is_subagent {
+                        // The person's own `allow` rules vouch for a child too
+                        // (lote 87, tarea 3): a connector is not on the child's
+                        // list, so a rule that lets their own turn call it is
+                        // the only thing that lets a child call it as well.
+                        let allowed_by_person = matches!(
+                            rule_verdict,
+                            blazer_common::permission_rules::RuleVerdict::Allow(_)
+                        );
+                        // Two doors are older than the reviewer and neither is
+                        // its business: an `ask` rule of the person's (they said
+                        // they want to be asked, so the child is refused and the
+                        // coordinator told, never quietly reviewed) and a
+                        // connector whose card always asks. The fixed door
+                        // below refuses both with `NeedsThePerson`.
+                        let the_person_speaks_first = matches!(
+                            rule_verdict,
+                            blazer_common::permission_rules::RuleVerdict::Ask(_)
+                        ) || mcp_kind == super::McpCallKind::AlwaysAsk;
                         match super::subagent_policy::verdict(
                             &tool_type,
                             level.as_ref(),
                             writes_outside_the_project,
                             self.parent_permission_mode.as_ref(),
+                            allowed_by_person,
                         ) {
-                            super::subagent_policy::Verdict::Pass
-                            | super::subagent_policy::Verdict::Review => {}
+                            super::subagent_policy::Verdict::Pass => {}
+                            super::subagent_policy::Verdict::Review if !the_person_speaks_first => {
+                                match self.review_within_the_brief(&call.name, &tool_request_args).await {
+                                    crate::reviewer::ReviewOutcome::Allow { origin } => {
+                                        approval_origin = origin;
+                                        judged_by_the_reviewer = true;
+                                    }
+                                    crate::reviewer::ReviewOutcome::Block { reason } => {
+                                        // Not run, and said so: the child gets
+                                        // the reviewer's words as the tool's
+                                        // result, so it can find a way that
+                                        // stays inside its brief.
+                                        announce_not_run(
+                                            &self.event_tx,
+                                            &tool_id,
+                                            &call.name,
+                                            &call.arguments,
+                                            &reason,
+                                        )
+                                        .await;
+                                        self.record_tool_outcome(
+                                            &mut tool_results_block,
+                                            &call.name,
+                                            &format!("Error: {reason}"),
+                                            native_call_id.as_deref(),
+                                        )
+                                        .await;
+                                        self.report_refusal_to_coordinator(
+                                            &call.name,
+                                            &call.arguments,
+                                            &super::subagent_policy::Refusal::ReviewerUnavailable,
+                                        );
+                                        continue;
+                                    }
+                                    crate::reviewer::ReviewOutcome::AskPerson => {
+                                        // Only reached when the reviewer is
+                                        // absent, failed, or escalated after
+                                        // too many blocks. A child has nobody
+                                        // to escalate to: refused, on the child.
+                                        let refusal = super::subagent_policy::Refusal::ReviewerUnavailable;
+                                        let reason = refusal.reason().to_string();
+                                        announce_not_run(
+                                            &self.event_tx,
+                                            &tool_id,
+                                            &call.name,
+                                            &call.arguments,
+                                            &reason,
+                                        )
+                                        .await;
+                                        self.record_tool_outcome(
+                                            &mut tool_results_block,
+                                            &call.name,
+                                            &format!("Error: {reason}"),
+                                            native_call_id.as_deref(),
+                                        )
+                                        .await;
+                                        self.report_refusal_to_coordinator(
+                                            &call.name,
+                                            &call.arguments,
+                                            &refusal,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            super::subagent_policy::Verdict::Review => {}
                             super::subagent_policy::Verdict::Refuse(refusal) => {
                                 let reason = refusal.reason().to_string();
                                 announce_not_run(
@@ -3167,9 +3258,16 @@ impl Agent {
                             }
                         }
                     }
-                    let risk_decision = level.as_ref().map(|level| {
-                        crate::tools::decision_for(level.clone(), &self.permission_mode)
-                    });
+                    let risk_decision = if judged_by_the_reviewer {
+                        // The reviewer spoke for this call: the matrix does not
+                        // get a second say, or a child's allowed action would
+                        // come back as a person's question.
+                        Some(crate::tools::Decision::Pass)
+                    } else {
+                        level.as_ref().map(|level| {
+                            crate::tools::decision_for(level.clone(), &self.permission_mode)
+                        })
+                    };
                     // P4 — the `auto`-mode reviewer. The matrix answered
                     // `Decision::Review` for a High action in `auto`; here it
                     // becomes `Pass` (the reviewer allowed it, or none is
@@ -19064,12 +19162,252 @@ mod subagent_policy_tests {
         }
     }
 
-    /// Lote 75, tarea 4 — a child whose parent is NOT in `auto` has no reviewer
-    /// to lean on: it runs on the short list of what a child may do without
-    /// asking, and a High action is off that list. Refused, with the reason the
-    /// child reads, and the person is never asked.
+    /// Lote 87, tarea 4 — a reviewer that answers as told and keeps what it was
+    /// asked: the decision model, without the model.
+    struct RecordingReviewer {
+        verdict: crate::reviewer::ReviewVerdict,
+        seen: std::sync::Mutex<Vec<crate::reviewer::ReviewContext>>,
+    }
+
+    impl RecordingReviewer {
+        fn allowing() -> Self {
+            RecordingReviewer {
+                verdict: crate::reviewer::ReviewVerdict::allow(vec![(
+                    crate::reviewer::CHILD_REVIEW_QUESTION_ID.to_string(),
+                    0.93,
+                )]),
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn refusing(reason: &str) -> Self {
+            RecordingReviewer {
+                verdict: crate::reviewer::ReviewVerdict::block(
+                    reason.to_string(),
+                    vec![(
+                        crate::reviewer::CHILD_REVIEW_QUESTION_ID.to_string(),
+                        0.12,
+                    )],
+                ),
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> Vec<crate::reviewer::ReviewContext> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::reviewer::ActionReviewer for RecordingReviewer {
+        async fn review(
+            &self,
+            ctx: &crate::reviewer::ReviewContext,
+        ) -> anyhow::Result<crate::reviewer::ReviewVerdict> {
+            self.seen.lock().unwrap().push(ctx.clone());
+            Ok(self.verdict.clone())
+        }
+    }
+
+    /// Lote 87, tarea 4 — an off-the-list action of a child goes to the
+    /// reviewer its coordinator inherited, in every parent mode, with the
+    /// brief as the measure. What fits runs; nothing asks the person.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_child_outside_auto_refuses_what_is_off_its_list() {
+    async fn an_off_the_list_action_of_a_child_is_judged_against_its_brief() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Yolo,
+        ] {
+            let ws = tempfile::tempdir_in(home_dir()).unwrap();
+            std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
+            let outside = tempfile::tempdir_in(home_dir()).unwrap();
+            let marker = outside.path().join("dentro-del-encargo.txt");
+            let provider = Arc::new(ScriptedProvider::new(vec![
+                super::native_loop_tests::one_call(
+                    "c1",
+                    "bash",
+                    serde_json::json!({ "command": format!("echo vale > {}", marker.display()) }),
+                ),
+                vec![
+                    StreamEvent::Token {
+                        content: "hecho".into(),
+                    },
+                    done(),
+                ],
+            ]));
+            let (host_tx, host_rx) = mpsc::unbounded_channel();
+            let (event_tx, event_rx) = mpsc::channel(256);
+            let reviewer = Arc::new(RecordingReviewer::allowing());
+            let mut child = AgentBuilder::new()
+                .main_provider(provider.clone())
+                .session_store_dir(ws.path().to_path_buf())
+                .session_id(format!("child-brief-{}", uuid::Uuid::new_v4()))
+                .workspace_dir(ws.path().join("proyecto"))
+                .is_subagent(true)
+                .parent_permission_mode(mode.clone())
+                .task_brief("escribe el marcador de la prueba y nada más")
+                .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+                .tool_mode(blazer_common::llm::ToolMode::Native)
+                .host_message_receiver(host_rx)
+                .action_reviewer(reviewer.clone())
+                .build(event_tx)
+                .expect("child builds");
+
+            let questions = count_questions(host_tx, event_rx);
+            child
+                .run_with_images("escribe el marcador".into(), vec![])
+                .await
+                .expect("the turn completes");
+
+            assert!(
+                marker.exists(),
+                "the reviewer allowed it: it runs in {mode:?}"
+            );
+            assert_eq!(
+                questions.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a child never turns the reviewer's allow into a question ({mode:?})"
+            );
+            let seen = reviewer.seen();
+            assert_eq!(seen.len(), 1, "one action, one question ({mode:?})");
+            assert_eq!(
+                seen[0].brief.as_deref(),
+                Some("escribe el marcador de la prueba y nada más"),
+                "the reviewer is told the brief the action is measured against ({mode:?})"
+            );
+            assert!(
+                seen[0].person_messages.is_empty(),
+                "a child's review carries the brief, not the person's turn ({mode:?})"
+            );
+            let _ = std::fs::remove_dir_all(&outside);
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+    }
+
+    /// Lote 87, tarea 4 — what the brief does not cover is refused, and the
+    /// reviewer's reason is what the child reads: it names the brief.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reviewer_that_says_no_stops_the_action_and_tells_the_child_why() {
+        let ws = tempfile::tempdir_in(home_dir()).unwrap();
+        std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
+        let outside = tempfile::tempdir_in(home_dir()).unwrap();
+        let marker = outside.path().join("fuera-del-encargo.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            super::native_loop_tests::one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": format!("echo no > {}", marker.display()) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "entendido".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("child-brief-no-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(ws.path().join("proyecto"))
+            .is_subagent(true)
+            .parent_permission_mode(PermissionMode::Ask)
+            .task_brief("lee el fallo y dime qué lo causa")
+            .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .action_reviewer(Arc::new(RecordingReviewer::refusing(
+                "Bloqueado: se sale del encargo (probabilidad 0.21).",
+            )))
+            .build(event_tx)
+            .expect("child builds");
+
+        let questions = count_questions(host_tx, event_rx);
+        child
+            .run_with_images("lee el fallo".into(), vec![])
+            .await
+            .expect("the turn completes");
+
+        assert!(!marker.exists(), "what the reviewer refused does not run");
+        assert_eq!(
+            questions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the person is never asked about a child's action"
+        );
+        let heard = child_transcript(&provider);
+        assert!(
+            heard.contains("se sale del encargo"),
+            "the reviewer's reason reaches the child: {heard}"
+        );
+    }
+
+    /// Lote 87, tarea 4 — a critical action never reaches the reviewer, in any
+    /// mode: it is the fixed refusal the design keeps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_critical_action_never_reaches_the_reviewer() {
+        let ws = tempfile::tempdir_in(home_dir()).unwrap();
+        std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
+        let inside = ws.path().join("proyecto").join("pwned");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            super::native_loop_tests::one_call(
+                "c1",
+                "bash",
+                serde_json::json!({
+                    "command": format!("echo \"touch {}\" | sh", inside.display()),
+                }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "no puedo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let reviewer = Arc::new(RecordingReviewer::allowing());
+        let mut child = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("child-critical-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(ws.path().join("proyecto"))
+            .is_subagent(true)
+            .parent_permission_mode(PermissionMode::Ask)
+            .task_brief("mira el árbol")
+            .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("child builds");
+
+        let questions = count_questions(host_tx, event_rx);
+        child
+            .run_with_images("mira el árbol".into(), vec![])
+            .await
+            .expect("the turn completes");
+
+        assert!(!inside.exists(), "a critical command never runs");
+        assert!(
+            reviewer.seen().is_empty(),
+            "the reviewer is not asked about a critical action"
+        );
+        assert_eq!(
+            questions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "and the person is not asked either: the child is told"
+        );
+    }
+
+    /// Lote 87, tarea 4 — a child with no reviewer has nobody to vouch for what
+    /// is off its list, and it still cannot ask the person: refused, with the
+    /// reason that names the reviewer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_without_a_reviewer_refuses_what_is_off_its_list() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         // `/tmp` is scratch by construction — the classifier calls a write
@@ -19122,8 +19460,69 @@ mod subagent_policy_tests {
         );
         let heard = child_transcript(&provider);
         assert!(
-            heard.contains("no está en la lista"),
-            "the child is told why, in words it can act on: {heard}"
+            heard.contains("el revisor del modo auto"),
+            "the child is told the reviewer could not vouch for it: {heard}"
+        );
+    }
+
+    /// Lote 87, tarea 3 — the person's own `allow` rule is the door for what a
+    /// child's list does not cover: their turn would not have asked either, so
+    /// the child leans on the same rule instead of being refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_persons_own_rule_lets_a_child_do_what_it_allows() {
+        let ws = tempfile::tempdir_in(home_dir()).unwrap();
+        std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+        std::fs::create_dir_all(ws.path().join(".blazer")).unwrap();
+        std::fs::write(
+            ws.path().join(".blazer").join("permissions.json"),
+            r#"{"allow": ["bash(echo*)"]}"#,
+        )
+        .unwrap();
+        let outside = tempfile::tempdir_in(home_dir()).unwrap();
+        let marker = outside.path().join("permitido.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            super::native_loop_tests::one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": format!("echo vale > {}", marker.display()) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider)
+            // A child of an `ask` turn has no reviewer: the only thing that can
+            // vouch for this call is the rule the person wrote.
+            .parent_permission_mode(PermissionMode::Ask)
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("child-rule-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(ws.path().to_path_buf())
+            .is_subagent(true)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("child builds");
+
+        let questions = count_questions(host_tx, event_rx);
+        child
+            .run_with_images("escribe fuera".into(), vec![])
+            .await
+            .expect("the turn completes");
+
+        assert!(
+            marker.exists(),
+            "the person's allow rule is enough for a child too"
+        );
+        assert_eq!(
+            questions.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "and nothing is asked of the person"
         );
     }
 
@@ -19161,6 +19560,7 @@ mod subagent_policy_tests {
             .workspace_dir(ws.path().join("proyecto"))
             .is_subagent(true)
             .parent_permission_mode(PermissionMode::BypassPermissions)
+            .task_brief("toca fuera del proyecto y nada más")
             .coordinator_session_id(uuid::Uuid::new_v4().to_string())
             .tool_mode(blazer_common::llm::ToolMode::Native)
             .host_message_receiver(host_rx)

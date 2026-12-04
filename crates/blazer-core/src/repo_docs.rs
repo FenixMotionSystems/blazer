@@ -18,7 +18,10 @@ mod tests {
 
     /// The documents that left, as this repository used to name them. The
     /// first three went on 03-12; the rest on 04-12, with the published tree
-    /// cut down to the reference a reader of the product needs.
+    /// cut down to the reference a reader of the product needs. The security
+    /// audit of 06-17 was the last to go (lote 87, 04-12): it was technical and
+    /// acceptable, and still a record of how the maintainer built the thing,
+    /// not a document for whoever uses it.
     const PRIVATE_PATHS: &[&str] = &[
         "docs/PENDING_FIXES.md",
         "docs/superpowers/ROADMAP.md",
@@ -26,6 +29,7 @@ mod tests {
         "docs/organized",
         "docs/notes",
         "docs/specs",
+        "docs/audit-2026-06-17.md",
         "docs/audit-2026-07-08.md",
         "docs/audit-2026-07-11.md",
         "docs/audit-2026-07-17.md",
@@ -45,6 +49,7 @@ mod tests {
         "docs/organized",
         "docs/notes/",
         "docs/specs/",
+        "audit-2026-06-17",
         "audit-2026-07-08",
         "audit-2026-07-11",
         "audit-2026-07-17",

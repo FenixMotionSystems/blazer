@@ -92,15 +92,27 @@ catalog, session JSONL, tool output or logs.
 
 A sub-agent never asks the person. Nobody is there to answer it, so every call
 it makes is decided up front, in one place
-(`crates/blazer-core/src/agent/subagent_policy.rs`). There are two faces:
+(`crates/blazer-core/src/agent/subagent_policy.rs`). There are three answers:
 
-- **The coordinator's turn is in `auto` — or in `swarm`, whose turn never asks
-  either.** The child inherits the auto-mode reviewer. What the reviewer
-  approves runs; what it refuses — and anything critical — is refused, and the
-  reason comes back to the child as the tool's result. A reviewer that does not
-  answer fails closed on the child too.
-- **The coordinator's turn is in any other mode.** The child runs on the short
-  list below, and nothing else. No profile, rule or mode widens it.
+- **On the list below: it runs.** No question, no reviewer.
+- **Off the list: the reviewer the coordinator inherited decides.** A child's
+  work is a bounded brief, so the review is that one question and only that
+  one: *is this action necessary and coherent with this brief, without going
+  outside it?* The reviewer is shown the brief and the call — never a tool
+  result — and approves when it is sure enough (probability at or above the
+  same threshold the `auto`-mode reviewer already uses). What it approves runs;
+  what it refuses comes back to the child with the reason, so it can find a way
+  that stays inside the brief. In every mode: `default`, `ask`, `acceptedits`,
+  `auto`, `yolo` and `swarm`. The exception is a `plan` turn, whose children
+  are how it looks around: they stay read-only and that mode's own rules answer.
+- **The fixed refusals below: refused before the list is consulted.**
+
+The reviewer is the one the coordinator already has — the *Revisor del modo
+auto* row of `/models`, or the server's decision route. Its absence, a failed
+call or a timeout is a refusal on the child (`ReviewerUnavailable`): a child
+never turns into a question for the person. An `ask` rule of the person's, and
+a connector whose card always asks, are refused the same way — the person said
+they want to be asked, so the child cannot act instead.
 
 The list is `ALLOWANCES` in that file, and this section mirrors it row for row
 (a test fails if the two drift apart):
@@ -111,14 +123,23 @@ The list is `ALLOWANCES` in that file, and this section mirrors it row for row
 - **non-destructive commands** — run shell commands that do not destroy anything: builds, tests, git status and diff, listings, and the sandboxed workspace_exec
 - **keep your own notes** — create and tick your todo list, and write a plan in the session's plans folder
 - **talk to your coordinator and your team** — send a message, ask the coordinator a question, answer one, and list who is in the team
-- **use the project's connectors** — call an MCP tool; one that changes something outside, or that needs a person's yes, is refused
 
-Everything else is refused with a reason that names the way out: tell the
-coordinator, which is the one that can ask the person. The refusals that are
-never negotiable (administrator rights, one-line installers, deleting folders
-outside the work folder, forcing a push, keys and scheduled tasks, spending
-money, writing mail/GitHub/storage, asking the person, launching more children)
-are refused before the list is even consulted.
+Connectors are their own case. A connector call can send mail or change
+something outside, so it is **not** on the list: a child may call one only when
+the person's own permission rules already allow that call
+(`permissions.json`, the same `allow` their turn runs under). The rule is where
+they said yes in advance, so nothing is being skipped. With no such rule the
+call is off the list like any other, and a connector whose card says
+`always_ask` is refused outright: a person says yes to those every time, and a
+child cannot ask.
+
+What is not on the list and no reviewer vouches for is refused with a reason
+that names the way out: tell the coordinator, which is the one that can ask the
+person. The refusals that are never negotiable (administrator rights, one-line
+installers, deleting folders outside the work folder, forcing a push, keys and
+scheduled tasks, spending money, writing mail/GitHub/storage, asking the person,
+launching more children) reach no reviewer at all: a critical command is
+refused the moment it is tried.
 
 ## Putting a member on a named model
 

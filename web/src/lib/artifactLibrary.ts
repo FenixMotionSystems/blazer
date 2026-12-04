@@ -60,6 +60,21 @@ export interface LibraryTabs {
 export type LibraryTabId = 'user' | 'agent';
 
 /**
+ * What the picker asks the server for: the library of one project and nothing
+ * else. `project === null` is the library page asking for everything; `''` is a
+ * conversation with no project, and the server answers with the loose chats.
+ *
+ * The narrowing happens on the server (`?project=`), so the names of other
+ * projects never travel to this machine: «solo el proyecto actual y sus
+ * bindings» was Javiju's answer on 04-12, and it is what the other harnesses
+ * do with `@`.
+ */
+export function libraryPath(project: string | null): string {
+  if (project === null) return '/api/library';
+  return `/api/library?project=${encodeURIComponent(project)}`;
+}
+
+/**
  * Accents and case out of the way, like the Deck's filter: «informe» finds
  * «Informe_Q3.pdf» and «camion» finds «Camión». Spanish first because that is
  * what the person types, German and French because they appeared in the Deck

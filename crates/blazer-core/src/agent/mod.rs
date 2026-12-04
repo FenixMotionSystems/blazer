@@ -404,8 +404,15 @@ pub struct Agent {
 
     /// The mode the coordinator's own turn runs in. A child's policy reads it:
     /// in `auto` the reviewer judges its `High` actions, and in any other mode
-    /// the child only has its list (lote 75).
+    /// the child only has its list (lote 75). Since lote 87 every off-the-list
+    /// action goes to the reviewer, and this still tells the policy which mode
+    /// the person was working in.
     parent_permission_mode: Option<PermissionMode>,
+
+    /// The brief the coordinator gave this child, in its own words. The
+    /// reviewer a child inherits asks one question — whether an action fits
+    /// this — so the words travel with the agent (lote 87, tarea 4).
+    task_brief: Option<String>,
 
     // Complete user agent configuration. Child runtime resolution needs the
     // defaults and per-base layers as well as the named profile itself.
@@ -2122,11 +2129,8 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
-        let ctx = crate::reviewer::ReviewContext {
-            tool_name: tool_name.to_string(),
-            arguments: arguments.clone(),
-            person_messages,
-        };
+        let ctx =
+            crate::reviewer::ReviewContext::for_action(tool_name, arguments.clone(), &person_messages);
         let verdict = match crate::reviewer::review_with_timeout(reviewer.as_ref(), &ctx).await {
             Ok(verdict) => verdict,
             Err(error) => {
@@ -2158,6 +2162,70 @@ impl Agent {
             ReviewOutcome::Block {
                 reason: verdict.reason.unwrap_or_else(|| {
                     "Bloqueado por el revisor del modo auto. / Blocked by the auto-mode reviewer."
+                        .to_string()
+                }),
+            }
+        }
+    }
+
+    /// The reviewer a child inherits, asked the child's own question (lote
+    /// 87, tarea 4): is this action necessary and coherent with the brief the
+    /// coordinator gave it, without going outside it.
+    ///
+    /// Everything that would end in a person's answer ends here instead: no
+    /// reviewer, a reviewer that failed or timed out, escalation after too many
+    /// blocks, or a child with no brief to measure against. A child has nobody
+    /// to escalate to, so it fails closed on the child — never on the person.
+    async fn review_within_the_brief(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> crate::reviewer::ReviewOutcome {
+        use crate::reviewer::ReviewOutcome;
+        let brief = self
+            .task_brief
+            .clone()
+            .filter(|brief| !brief.trim().is_empty());
+        let (Some(brief), Some(reviewer)) = (brief, self.action_reviewer.clone()) else {
+            return ReviewOutcome::AskPerson;
+        };
+        if self.reviewer_state.should_escalate() {
+            self.reviewer_state.record_escalation();
+            self.reviewer_store.save(&self.reviewer_state);
+            return ReviewOutcome::AskPerson;
+        }
+        let ctx = crate::reviewer::ReviewContext::for_child(tool_name, arguments.clone(), &brief);
+        let verdict = match crate::reviewer::review_with_timeout(reviewer.as_ref(), &ctx).await {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                tracing::warn!(
+                    tool = %tool_name,
+                    "the brief reviewer did not answer; the child fails closed: {error:#}"
+                );
+                return ReviewOutcome::AskPerson;
+            }
+        };
+        let entry = SessionEntry::ReviewDecision {
+            tool_name: tool_name.to_string(),
+            args: arguments.clone(),
+            allowed: verdict.allowed,
+            scores: verdict.scores.clone(),
+            reason: verdict.reason.clone(),
+            ts: crate::session::now_ts(),
+        };
+        let _ = self.append_session_entry(&entry);
+        if verdict.allowed {
+            self.reviewer_state.record_allow();
+            self.reviewer_store.save(&self.reviewer_state);
+            ReviewOutcome::Allow {
+                origin: "approved_by_reviewer:within_the_brief".to_string(),
+            }
+        } else {
+            self.reviewer_state.record_block();
+            self.reviewer_store.save(&self.reviewer_state);
+            ReviewOutcome::Block {
+                reason: verdict.reason.unwrap_or_else(|| {
+                    "Bloqueado por el revisor: la acción no encaja en el encargo. / Blocked by the reviewer: the action does not fit the brief."
                         .to_string()
                 }),
             }
@@ -5852,6 +5920,9 @@ impl Agent {
             // the child: a `plan` turn's children are `plan`, and the plan one of
             // them writes is the run's, written where the run keeps it.
             .parent_permission_mode(self.permission_mode.clone())
+            // Lote 87 — the reviewer measures a child's actions against the
+            // words it was given: the task, or a swarm member's objective.
+            .task_brief(task.clone())
             .inherited_plans_dir(self.plans_dir.clone())
             .coordinator_session_id(self.session.session_id().to_string())
             // P2 — a refused call is reported to the coordinator by name.
@@ -6475,6 +6546,9 @@ impl Agent {
             // the child: a `plan` turn's children are `plan`, and the plan one of
             // them writes is the run's, written where the run keeps it.
             .parent_permission_mode(self.permission_mode.clone())
+            // Lote 87 — the reviewer measures a child's actions against the
+            // words it was given: the task, or a swarm member's objective.
+            .task_brief(task.clone())
             .inherited_plans_dir(self.plans_dir.clone())
             .coordinator_session_id(self.session.session_id().to_string())
             // P2 — a refused call is reported to the coordinator by name.
@@ -7630,6 +7704,9 @@ impl Agent {
             // the child: a `plan` turn's children are `plan`, and the plan one of
             // them writes is the run's, written where the run keeps it.
             .parent_permission_mode(self.permission_mode.clone())
+            // Lote 87 — the reviewer measures a child's actions against the
+            // words it was given: the task, or a swarm member's objective.
+            .task_brief(member.objective.clone())
             .inherited_plans_dir(self.plans_dir.clone())
             .coordinator_session_id(self.session.session_id().to_string())
             // P2 — a refused call is reported to the coordinator by name.

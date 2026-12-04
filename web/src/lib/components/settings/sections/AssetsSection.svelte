@@ -142,7 +142,7 @@
     try {
       await deleteAsset(pending.id, pending.scope);
       pending = null;
-      await Promise.all([fetchAssets(), fetchLibrary(true)]);
+      await Promise.all([fetchAssets(), fetchLibrary(null, true)]);
     } finally {
       busy = false;
     }
@@ -157,7 +157,7 @@
   // The page reads the same listing the `@` picker does, so the two can never
   // disagree about what exists.
   $effect(() => {
-    if (!settingsData.assetsScope) void fetchLibrary();
+    if (!settingsData.assetsScope) void fetchLibrary(null);
   });
 </script>
 

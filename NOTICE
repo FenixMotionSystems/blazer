@@ -39,6 +39,18 @@ MIT License: https://opensource.org/licenses/MIT
 Copyright (c) the opencode authors.
 
 --------------------------------------------------------------------------------
+diagram-design skill — MIT License
+--------------------------------------------------------------------------------
+
+`skills/design/diagram-design/` ships the `diagram-design` skill as its author
+wrote it: `SKILL.md`, its `references/`, its `assets/`, its `scripts/` and the
+`LICENSE` that came with it, unchanged. Blazer loads it as one more skill; it is
+not part of the product's own code.
+
+MIT License: https://opensource.org/licenses/MIT
+Copyright (c) 2025 Cathryn Lavery.
+
+--------------------------------------------------------------------------------
 
 Anything else in this repository is Blazer's own work under the AGPL-3.0-only
 terms above. Dependencies pulled from crates.io, npm and the Go module proxy
