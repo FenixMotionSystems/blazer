@@ -2426,7 +2426,7 @@ impl App {
             // own provider_id — plus, in server mode, this machine's own
             // providers (`tui:`-prefixed when the ids clash): a worker pinned
             // to one of those runs here, with these keys (lote 75).
-            .provider_catalog(self.provider_catalog_for_turn(connection_mode))
+            .provider_catalog(self.provider_catalog_for_turn(&connection_mode))
             // The models a worker may be named on, each with where it comes
             // from: `list_models` answers from this, and a spawn is checked
             // against it instead of against the active model.
