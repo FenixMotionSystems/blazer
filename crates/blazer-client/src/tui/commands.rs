@@ -1276,9 +1276,19 @@ impl App {
                             connection.mode = Some("direct".into());
                             connection.provider = Some(provider_trimmed.clone());
                             if is_chatgpt {
-                                connection.base_url = Some(
-                                    blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT.to_string(),
-                                );
+                                // One endpoint per sign-in path (lote 86). The
+                                // provider config overwrites this again from
+                                // the credential, but the file must not keep
+                                // pointing at the path this machine abandoned.
+                                connection.base_url = Some(match Self::chatgpt_sign_in() {
+                                    blazer_common::chatgpt_oauth::SignInMethod::Official => {
+                                        blazer_common::chatgpt_oauth::OFFICIAL_RESPONSES_ENDPOINT
+                                    }
+                                    blazer_common::chatgpt_oauth::SignInMethod::Codex => {
+                                        blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT
+                                    }
+                                }
+                                .to_string());
                                 connection.api_format = Some("responses".into());
                                 // The credential is an OAuth token from the
                                 // store, resolved per request. Any key or env

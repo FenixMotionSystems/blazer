@@ -14,6 +14,7 @@
     | { state: 'none' }
     | { state: 'pending'; user_code: string; verification_uri: string; interval_secs: number }
     | { state: 'linked' }
+    | { state: 'needs_push' }
     | { state: 'expired' }
     | { state: 'error'; message: string };
 
@@ -81,6 +82,22 @@
     busy = false;
   }
 
+  /** The order that copies this laptop's official credential here.
+   *
+   *  Built from the address this page is already talking to, because the
+   *  server does not know its own public URL. The server stamps its own
+   *  machine id on arrival: the tokens travel, the machine does not. */
+  const pushCommand = $derived.by(() => {
+    const base = effectiveServerUrl();
+    return base ? `blazer chatgpt push-login ${base}` : 'blazer chatgpt push-login <servidor>';
+  });
+
+  async function copyPush() {
+    if (!(await copyText(pushCommand))) return;
+    copied = true;
+    setTimeout(() => (copied = false), 1500);
+  }
+
   async function copyCode(code: string) {
     // If the copy is blocked, the code is still on screen to type by hand.
     if (!(await copyText(code))) return;
@@ -100,6 +117,7 @@
   <header>
     <h3>{copy.chatgptTitle}</h3>
     <p class="hint">{copy.chatgptHint}</p>
+    <p class="hint">{copy.chatgptPathHint}</p>
   </header>
 
   {#if error}
@@ -136,6 +154,20 @@
            you have already left ours. -->
       <p class="hint">{copy.chatgptNeedsDeviceAuth}</p>
     </div>
+  {:else if link.state === 'needs_push'}
+    <!-- The official path's server case: the callback must be 127.0.0.1 on the
+         machine with the browser, and this machine does not have one. So the
+         login happens on the laptop and arrives over the authenticated channel
+         the TUI already holds. -->
+    <div class="pending">
+      <p class="hint">{copy.chatgptNeedsPush}</p>
+      <p class="hint">{copy.chatgptPushCommand}</p>
+      <button class="command" onclick={copyPush} title={copy.chatgptClickToCopy}>
+        {pushCommand}
+      </button>
+      <p class="hint">{copied ? copy.copied : copy.chatgptClickToCopy}</p>
+      <p class="hint">{copy.chatgptPushHint}</p>
+    </div>
   {:else}
     <div class="row">
       {#if link.state === 'expired'}
@@ -158,6 +190,8 @@
   /* Big and monospaced: this is a code a human copies by eye onto another
      device, which is the whole reason the device flow exists. */
   .code { font-family:var(--mono, monospace); font-size:1.6rem; letter-spacing:.25em; padding:.5rem 1rem; border:1px dashed var(--border); border-radius:8px; background:transparent; color:inherit; cursor:pointer; }
+  /* A shell command, copied verbatim: same monospace, no letter-spacing. */
+  .command { font-family:var(--mono, monospace); font-size:.8rem; padding:.5rem .75rem; border:1px dashed var(--border); border-radius:8px; background:transparent; color:inherit; cursor:pointer; word-break:break-all; text-align:left; }
   .ok { color:var(--ok, #4ade80); font-size:.85rem; }
   .warn { color:var(--warn, #fbbf24); font-size:.85rem; }
   .err { color:var(--err, #f87171); font-size:.85rem; margin:0; }

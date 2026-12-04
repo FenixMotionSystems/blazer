@@ -147,6 +147,8 @@ chatgpt-assist-browser = Browser opened · press c to copy the code.
 chatgpt-assist-code = Code copied · press o to open the browser.
 chatgpt-assist-hint = Press c to copy and o to open the browser.
 chatgpt-pending-can-close = You can close this: the server keeps waiting.
+chatgpt-needs-push = This server uses the official sign-in and has no credential yet. A sign-in has to finish in this machine's browser and travel to the server:
+chatgpt-needs-push-detail = Run that order here. The server stamps its own machine id and renews the session from then on.
 chatgpt-expired = The code expired without being approved.
 chatgpt-unlinked = Not linked.
 chatgpt-unlinked-detail = It is not an API key: another endpoint, another bill.
@@ -180,6 +182,8 @@ chatgpt-direct-token-unreadable = Unreadable token response: { $error }
 chatgpt-direct-store-open-failed = Linked, but the store could not be opened: { $error }
 chatgpt-direct-linked = ChatGPT account linked on this machine.
 chatgpt-direct-save-failed = Linked, but it could not be saved: { $error }
+chatgpt-official-bind-failed = Could not open a free port on 127.0.0.1: { $error }. Run /chatgpt again.
+chatgpt-official-linked = ChatGPT account linked on this machine with your plan (official sign-in).
 
 # ==============================================================================
 # Prompt history (app_input.rs)

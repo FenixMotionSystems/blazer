@@ -178,6 +178,10 @@ impl App {
                 // Absent, not `desktop = true`: a config written by this
                 // version must not pin the switch that a newer one reads.
                 notify: None,
+                // Absent: a new file must not freeze today's sign-in default
+                // into every installation. The resolution reads it when it is
+                // there and the credential when it is not.
+                chatgpt: None,
             }
         };
         Ok((path.to_path_buf(), config))

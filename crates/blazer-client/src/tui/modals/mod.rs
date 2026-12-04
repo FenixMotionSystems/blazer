@@ -7016,6 +7016,26 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 Style::default().fg(theme.fg_dim),
             )));
         }
+        ChatGptLink::NeedsPush => {
+            // The official path's server case. Showing the device code here
+            // would send the person to a page whose code the server cannot use.
+            lines.push(Line::from(t("chatgpt-needs-push")));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "   blazer chatgpt push-login {}",
+                    App::resolved_server_url()
+                ),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                t("chatgpt-needs-push-detail"),
+                Style::default().fg(theme.fg_dim),
+            )));
+        }
         ChatGptLink::Expired => {
             lines.push(Line::from(Span::styled(
                 t("chatgpt-expired"),

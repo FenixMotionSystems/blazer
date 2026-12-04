@@ -1477,9 +1477,16 @@ impl BackendManager {
 
         let now = chrono::Utc::now().timestamp();
         let http = reqwest::Client::new();
-        let credential =
-            match blazer_common::chatgpt_oauth::subscription_credential(&http, "server", now).await
-            {
+        // Which path the stored tokens belong to, not which path the file
+        // prefers: a renewal has to name the `client_id` that issued them, and
+        // the config cannot change that (lote 86).
+        let method = blazer_common::chatgpt_oauth::stored_sign_in("server")
+            .unwrap_or(blazer_common::chatgpt_oauth::DEFAULT_SIGN_IN);
+        let credential = match blazer_common::chatgpt_oauth::subscription_credential(
+            &http, "server", method, now,
+        )
+        .await
+        {
                 Ok(Some(credential)) => credential,
                 // No account linked, or the refresh failed. Either way there is
                 // no bearer to send, and the existing config is only a guess.
@@ -8708,6 +8715,9 @@ pub(crate) mod tests {
                 refresh_token: refresh_token.map(str::to_string),
                 expires_at: Some(expires_at),
                 account_id: None,
+                signin: None,
+                client_id: None,
+                host_id: None,
             }
             .to_credential(),
         );

@@ -332,14 +332,11 @@ impl App {
         // otherwise send what is stored. A token a few minutes past its expiry
         // earns a 401 the user can act on; that is strictly better than losing
         // the session, and the next turn through the async path renews it.
-        let stored = blazer_common::auth::AuthStore::load()
-            .ok()
-            .and_then(|store| {
-                store
-                    .get_oauth_token("tui", "chatgpt")
-                    .and_then(oauth::StoredTokens::from_credential)
-            });
-        let Some(stored) = stored else {
+        // Which path this machine uses decides which credential may be spent:
+        // the two cannot renew each other's tokens, so handing one to the other
+        // is a request that works for an hour and then dies (lote 86).
+        let method = Self::chatgpt_sign_in();
+        let Some(stored) = Self::stored_chatgpt_credential(method) else {
             return;
         };
 
@@ -354,7 +351,7 @@ impl App {
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     let http = reqwest::Client::new();
-                    oauth::subscription_credential(&http, "tui", now).await
+                    oauth::subscription_credential(&http, "tui", method, now).await
                 })
             })
             .ok()
@@ -364,7 +361,15 @@ impl App {
         };
 
         config.provider = ProviderKind::OpenAiResponses;
-        config.base_url = oauth::SUBSCRIPTION_ENDPOINT.to_string();
+        // One endpoint per path, and the flag that tells the Responses client
+        // this is the plan's restricted variant: `api.openai.com` also serves
+        // the plain API, so the address alone no longer says it.
+        config.base_url = match method {
+            oauth::SignInMethod::Codex => oauth::SUBSCRIPTION_ENDPOINT,
+            oauth::SignInMethod::Official => oauth::OFFICIAL_RESPONSES_ENDPOINT,
+        }
+        .to_string();
+        config.chatgpt_plan = true;
         match fresh {
             Some(credential) => {
                 config.api_key = Some(credential.access_token);

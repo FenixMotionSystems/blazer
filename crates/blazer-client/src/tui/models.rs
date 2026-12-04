@@ -136,6 +136,27 @@ pub struct BlazerClientToml {
     /// from being stamped with it on the next unrelated save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recap: Option<BlazerClientTomlRecap>,
+    /// `[chatgpt]` — which sign-in path the ChatGPT subscription uses. Absent
+    /// means "let the credential decide", which is what keeps an existing Codex
+    /// session on the path it can renew (lote 86).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt: Option<BlazerClientTomlChatgpt>,
+}
+
+/// `[chatgpt] signin = "codex" | "official"`.
+///
+/// `"codex"` is the path Blazer has used until now — Codex's client id, the
+/// `localhost:1455` callback — and stays available on purpose: it is what a
+/// working installation is spending today. `"official"` is «Sign in with
+/// ChatGPT» with plan usage, the one OpenAI allows for open-source projects.
+///
+/// Absent is not a third value: it resolves from what is stored (see
+/// `SignInMethod::resolve_sign_in`), so nobody has to edit a file and nobody's
+/// session changes on update.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlazerClientTomlChatgpt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signin: Option<String>,
 }
 
 /// `[recap]` — whether coming back to a session recaps by itself, and which

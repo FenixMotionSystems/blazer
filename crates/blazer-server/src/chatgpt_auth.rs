@@ -14,13 +14,22 @@
 //! `http://localhost:1455/auth/callback` because the issuer's allow-list holds
 //! that exact string, and `localhost` is whichever machine runs the *browser*.
 //! For a server on another box that redirect can never arrive.
+//!
+//! With `[chatgpt] signin = "official"` (lote 86) neither flow runs here. On
+//! the official path the callback must be `127.0.0.1` on the machine with the
+//! browser, and the server does not have one; OpenAI's own guide for
+//! self-hosted machines says to sign in on the laptop and copy the credential
+//! over. That copy is `POST /api/auth/chatgpt/import`, fed by
+//! `blazer chatgpt push-login <server>` over the authenticated channel the TUI
+//! already uses. The credential arrives with **this** machine's id stamped on
+//! it: the tokens travel, the machine does not.
 
 use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use blazer_common::auth::AuthStore;
 use blazer_common::chatgpt_oauth as oauth;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::AppState;
@@ -55,6 +64,10 @@ pub enum LinkState {
         interval_secs: u64,
     },
     Linked,
+    /// This server has no credential and cannot get one by itself: on the
+    /// official path the sign-in happens where the browser is. The surfaces
+    /// show how to push it (`blazer chatgpt push-login <server>`).
+    NeedsPush,
     /// The flow ran out its 15-minute window without approval.
     Expired,
     Error {
@@ -120,6 +133,13 @@ fn load_store() -> AuthStore {
 /// codes for one account means the user types the one the modal happens to show
 /// and the server waits on the other.
 pub async fn start_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Official path: nothing to start here. Answering with the device flow
+    // would give a code the person would find out is useless only after typing
+    // it — the flow they need is the one that pushes a token from their laptop.
+    if state.config.chatgpt_sign_in() == oauth::SignInMethod::Official {
+        return (StatusCode::OK, Json(LinkState::NeedsPush));
+    }
+
     let existing = state.chatgpt_login.read().await.clone();
     if let Some(pending) = existing {
         if now_unix() - pending.started_unix <= oauth::DEVICE_CODE_MAX_WAIT_SECS as i64 {
@@ -159,7 +179,19 @@ pub async fn start_handler(State(state): State<Arc<AppState>>) -> impl IntoRespo
 /// `GET /api/auth/chatgpt/status`
 pub async fn status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let store = load_store();
-    let stored = store.get_oauth_token(NAMESPACE, PROVIDER_ID);
+    let sign_in = state.config.chatgpt_sign_in();
+    // A credential of the other path is not a linked account here: it cannot
+    // be renewed with this path's client id, so showing it as linked would
+    // promise a session that dies at the first hour.
+    let stored = store.get_oauth_token(NAMESPACE, PROVIDER_ID).filter(|credential| {
+        oauth::credential_signin(credential) == sign_in
+    });
+    if stored.is_some() {
+        return (StatusCode::OK, Json(LinkState::Linked));
+    }
+    if sign_in == oauth::SignInMethod::Official {
+        return (StatusCode::OK, Json(LinkState::NeedsPush));
+    }
     let pending = state.chatgpt_login.read().await.clone();
     (
         StatusCode::OK,
@@ -184,6 +216,108 @@ pub async fn unlink_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
             }),
         ),
     }
+}
+
+/// What `blazer chatgpt push-login` sends: a credential minted on a machine
+/// that has a browser.
+///
+/// No host id: the machine that ends up spending it is this one, so the server
+/// stamps its own. No `signin` either — this endpoint only accepts the official
+/// path's tokens, and saying so twice would be a second place to get it wrong.
+#[derive(Debug, Deserialize)]
+pub struct ImportedCredential {
+    access: String,
+    #[serde(default)]
+    refresh: Option<String>,
+    #[serde(default)]
+    expires: Option<u64>,
+    #[serde(default)]
+    account_id: Option<String>,
+    /// The id OpenAI issued during dynamic registration. Without it the token
+    /// cannot be renewed, which turns a 30-day login into a one-hour one.
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+/// Refuse an import that would store a credential that cannot be renewed.
+///
+/// Split out so the rule is testable without an `AppState`: everything it says
+/// is about the payload.
+fn validate_import(payload: &ImportedCredential) -> Result<(), String> {
+    if payload.access.trim().is_empty() {
+        return Err("the access token is empty".into());
+    }
+    let issued = payload
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != oauth::DYNAMIC_CLIENT_ID);
+    if issued.is_none() {
+        return Err(
+            "the credential carries no issued client id, so it could not be renewed here".into(),
+        );
+    }
+    if payload
+        .refresh
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .is_none()
+    {
+        return Err("the credential carries no refresh token".into());
+    }
+    Ok(())
+}
+
+/// `POST /api/auth/chatgpt/import`
+///
+/// The server's half of OpenAI's «Self-hosted VMs» case: the login happened on
+/// a machine with a browser on the official path, and the tokens are copied
+/// here over the authenticated channel the TUI already holds. This machine's
+/// own id replaced the laptop's before anything is stored, so the account sees
+/// two machines and each renewal speaks for itself.
+pub async fn import_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ImportedCredential>,
+) -> impl IntoResponse {
+    if let Err(message) = validate_import(&payload) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(LinkState::Error { message }),
+        );
+    }
+    let credential = blazer_common::auth::StoredCredential::OAuthToken {
+        access: payload.access.trim().to_string(),
+        refresh: payload.refresh.map(|token| token.trim().to_string()),
+        expires: payload.expires,
+        account_id: payload.account_id.map(|id| id.trim().to_string()),
+        signin: Some(oauth::SignInMethod::Official.as_str().to_string()),
+        client_id: payload.client_id.map(|id| id.trim().to_string()),
+        host_id: Some(oauth::agent_host_id()),
+    };
+
+    let mut store = load_store();
+    store.set_oauth_token(NAMESPACE, PROVIDER_ID, credential);
+    match store.save() {
+        Ok(path) => tracing::info!(
+            target: "blazer::auth",
+            path = %path.display(),
+            "ChatGPT account imported from another machine"
+        ),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(LinkState::Error {
+                    message: error.to_string(),
+                }),
+            )
+        }
+    }
+    register_subscription_provider(&state).await;
+    // An import finishes any device flow that was waiting: the account is
+    // linked, and leaving a poller running would re-link it a few seconds later.
+    *state.chatgpt_login.write().await = None;
+    (StatusCode::OK, Json(LinkState::Linked))
 }
 
 /// Poll until approved, refused, or the window closes.
@@ -214,12 +348,20 @@ async fn register_subscription_provider(state: &Arc<AppState>) {
         return;
     }
 
+    // The endpoint this server will actually call, which depends on the path
+    // its credential was issued by (`to_provider_config_for` overwrites it too,
+    // but a provider registered with the other path's address is a lie in
+    // `/api/backend` and in the web's provider list).
+    let endpoint = match state.config.chatgpt_sign_in() {
+        oauth::SignInMethod::Codex => oauth::SUBSCRIPTION_ENDPOINT,
+        oauth::SignInMethod::Official => oauth::OFFICIAL_RESPONSES_ENDPOINT,
+    };
     let request = crate::backend::AddProviderRequest {
         id: "chatgpt".into(),
         label: Some("ChatGPT (suscripción)".into()),
         provider: Some("responses".into()),
         source: None,
-        base_url: Some(oauth::SUBSCRIPTION_ENDPOINT.to_string()),
+        base_url: Some(endpoint.to_string()),
         model_name: Some(oauth::DEFAULT_SUBSCRIPTION_MODEL.to_string()),
         // Neither: the credential is an OAuth token resolved from the store per
         // request. A key or an env var written here would be a second, staler
@@ -351,6 +493,9 @@ mod tests {
             refresh: None,
             expires: None,
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         assert_eq!(
             link_state(Some(&stored), Some(&pending_at(1_000)), 1_010),
@@ -368,6 +513,45 @@ mod tests {
         );
     }
 
+    fn imported(client_id: Option<&str>, refresh: Option<&str>) -> ImportedCredential {
+        ImportedCredential {
+            access: "at-1".into(),
+            refresh: refresh.map(str::to_string),
+            expires: Some(9_000_000_000),
+            account_id: Some("acct-1".into()),
+            client_id: client_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_import_that_could_not_be_renewed_is_refused() {
+        // A token without the issued client id or without a refresh token is a
+        // login that works for an hour and then dies, with nothing on this
+        // machine able to fix it. Refusing it here is the only place the person
+        // still has the laptop in front of them.
+        assert!(validate_import(&imported(Some("oaiapp_abc123"), Some("rt-1"))).is_ok());
+        assert!(validate_import(&imported(None, Some("rt-1"))).is_err());
+        assert!(validate_import(&imported(Some(oauth::DYNAMIC_CLIENT_ID), Some("rt-1"))).is_err());
+        assert!(validate_import(&imported(Some("oaiapp_abc123"), None)).is_err());
+        let mut empty = imported(Some("oaiapp_abc123"), Some("rt-1"));
+        empty.access = "   ".into();
+        assert!(validate_import(&empty).is_err());
+    }
+
+    #[test]
+    fn a_server_without_a_credential_on_the_official_path_says_push() {
+        // The state the web renders as "run this on your laptop". It exists
+        // because a browser on this machine cannot deliver a `127.0.0.1`
+        // callback to another one.
+        match (LinkState::NeedsPush, LinkState::None) {
+            (push, none) => {
+                assert_ne!(push, none);
+                let json = serde_json::to_string(&push).unwrap();
+                assert!(json.contains("needs_push"), "{json}");
+            }
+        }
+    }
+
     #[test]
     fn no_state_a_client_sees_can_contain_a_token() {
         // This shape crosses the network. `device_auth_id` is not in it either:
@@ -377,6 +561,9 @@ mod tests {
             refresh: Some("rt-secret".into()),
             expires: None,
             account_id: None,
+            signin: None,
+            client_id: None,
+            host_id: None,
         };
         for state in [
             link_state(Some(&stored), None, 1_000),

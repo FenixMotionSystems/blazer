@@ -21,6 +21,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, BufWriter};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod chatgpt_cli;
 mod cli;
 mod connector_check;
 mod doctor;
@@ -197,6 +198,10 @@ async fn main() -> Result<()> {
         }
         Ok(cli::Cli::Reply(options)) => {
             let code = agents_cli::reply_cli(options).await?;
+            std::process::exit(code);
+        }
+        Ok(cli::Cli::Chatgpt(command)) => {
+            let code = chatgpt_cli::run_cli(command).await?;
             std::process::exit(code);
         }
         Ok(cli::Cli::Mcp) => {

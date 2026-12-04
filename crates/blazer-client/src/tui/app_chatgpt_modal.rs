@@ -22,6 +22,11 @@ pub enum ChatGptLink {
         verification_uri: String,
     },
     Linked,
+    /// The server is on the official path and has no credential: a sign-in has
+    /// to happen where the browser is (this machine) and travel with
+    /// `blazer chatgpt push-login`. It exists so the modal says what to do
+    /// instead of showing a device code that would do nothing.
+    NeedsPush,
     Expired,
     Error {
         message: String,
@@ -100,6 +105,7 @@ pub fn parse_link_state(
     match value.get("state").and_then(|s| s.as_str()) {
         Some("linked") => ChatGptLink::Linked,
         Some("none") => ChatGptLink::None,
+        Some("needs_push") => ChatGptLink::NeedsPush,
         Some("expired") => ChatGptLink::Expired,
         Some("pending") => ChatGptLink::Pending {
             user_code: value
