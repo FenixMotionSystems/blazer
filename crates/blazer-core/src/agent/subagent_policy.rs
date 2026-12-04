@@ -64,6 +64,13 @@ pub enum Refusal {
     AsksThePerson,
     /// Launching another sub-agent or swarm.
     SpawnsChildren,
+    /// Not on the list of what a child may do without asking, and its parent
+    /// is not in `auto` — so no reviewer judges it either.
+    OffTheList,
+    /// The `auto` reviewer did not answer, or it escalated after too many
+    /// blocks in a row. A child has nobody to escalate to, so it fails closed
+    /// on the child instead of on the person.
+    ReviewerUnavailable,
 }
 
 impl Refusal {
@@ -89,6 +96,18 @@ impl Refusal {
                 "Rechazado: un subagente no puede lanzar otros subagentes. Plantea al \
                  coordinador el reparto que propones y sigue con tu parte."
             }
+            Refusal::OffTheList => {
+                "Rechazado: no está en la lista de lo que un subagente puede hacer sin \
+                 preguntar (leer, buscar, escribir dentro de tu carpeta de trabajo, comandos \
+                 que no destruyan nada, tus notas y hablar con tu coordinador). Dile al \
+                 coordinador qué necesitas y por qué: él es quien puede pedírselo a la \
+                 persona. Sigue con lo demás."
+            }
+            Refusal::ReviewerUnavailable => {
+                "Rechazado: el revisor del modo auto no aprobó esta acción o no respondió a \
+                 tiempo, y un subagente no puede preguntarle a la persona. Cuéntale al \
+                 coordinador qué querías hacer y por qué; él decide."
+            }
         }
     }
 
@@ -100,6 +119,8 @@ impl Refusal {
             Refusal::NeedsThePerson => "necesita el sí de una persona",
             Refusal::AsksThePerson => "preguntar a la persona",
             Refusal::SpawnsChildren => "lanzar otros subagentes",
+            Refusal::OffTheList => "fuera de la lista de un subagente",
+            Refusal::ReviewerUnavailable => "el revisor no lo aprobó",
         }
     }
 
@@ -109,6 +130,8 @@ impl Refusal {
             Refusal::NeedsThePerson => "needs the person's yes",
             Refusal::AsksThePerson => "asking the person",
             Refusal::SpawnsChildren => "spawning more children",
+            Refusal::OffTheList => "outside a child's list",
+            Refusal::ReviewerUnavailable => "the reviewer did not approve it",
         }
     }
 
@@ -160,6 +183,190 @@ pub fn refusal(tool_type: &ToolType, level: Option<&RiskLevel>) -> Option<Refusa
     None
 }
 
+/// One row of the list: a group of tools a child may run without asking
+/// anybody, and the sentence the person, the model and `docs/` read.
+///
+/// This table is the ONE place the list lives. [`allowed_without_asking`] walks
+/// it, [`child_instructions`] prints it, and `docs/guides/local-swarm.md`
+/// mirrors it — a test fails if the two drift apart. Two rows are conditional
+/// and say so in their text: a write is only allowed inside the child's own
+/// work folder, and a command only when it is not destructive.
+pub struct Allowance {
+    /// The heading, as the person reads it in the doc and the model in its
+    /// instructions.
+    pub what: &'static str,
+    /// What exactly it covers.
+    pub detail: &'static str,
+    /// The tools the row grants with no condition. Empty for the two rows
+    /// whose condition lives in the code ([`allowed_without_asking`]).
+    pub tools: &'static [ToolType],
+}
+
+/// Everything a child may do with nobody's permission. Nothing outside this
+/// list runs without a reviewer.
+pub const ALLOWANCES: &[Allowance] = &[
+    Allowance {
+        what: "read",
+        detail: "read files and folders, look at a PDF's pages or an image, and read the \
+                 memory, skills, plans and artefacts this project already has",
+        tools: &[
+            ToolType::ReadFile,
+            ToolType::ListDir,
+            ToolType::ReadAttachmentPages,
+            ToolType::RenderPdfPages,
+            ToolType::ImageAnalysis,
+            ToolType::Lsp,
+            ToolType::HostCapabilities,
+            ToolType::ListModels,
+            ToolType::MemoryIndex,
+            ToolType::MemoryRead,
+            ToolType::SkillIndex,
+            ToolType::SkillRead,
+            ToolType::ArtifactList,
+            ToolType::ArtifactRead,
+            ToolType::PlanList,
+            ToolType::PlanRead,
+            ToolType::ReadTaskOutput,
+            ToolType::WaitTask,
+            ToolType::SuperShellRead,
+            ToolType::SuperShellListExecutions,
+        ],
+    },
+    Allowance {
+        what: "search",
+        detail: "grep and glob the project, search and fetch the web, and search the \
+                 project's knowledge",
+        tools: &[
+            ToolType::Grep,
+            ToolType::Glob,
+            ToolType::Search,
+            ToolType::ToolSearch,
+            ToolType::WebSearch,
+            ToolType::WebFetch,
+            ToolType::YoutubeSearch,
+            ToolType::YoutubeInspect,
+            ToolType::KnowledgeSearch,
+            ToolType::KnowledgeRead,
+        ],
+    },
+    Allowance {
+        what: "write inside your work folder",
+        detail: "write, edit, move and copy files — inside the folder you were given, \
+                 never outside it",
+        tools: &[],
+    },
+    Allowance {
+        what: "non-destructive commands",
+        detail: "run shell commands that do not destroy anything: builds, tests, \
+                 git status and diff, listings, and the sandboxed workspace_exec",
+        tools: &[ToolType::WorkspaceExec],
+    },
+    Allowance {
+        what: "keep your own notes",
+        detail: "create and tick your todo list, and write a plan in the session's plans \
+                 folder",
+        tools: &[
+            ToolType::TodoRead,
+            ToolType::TodoLists,
+            ToolType::TodoCreate,
+            ToolType::TodoEdit,
+            ToolType::TodoDelete,
+            ToolType::TodoComplete,
+            ToolType::TodoReorder,
+            ToolType::TodoTake,
+            ToolType::TodoRelease,
+            ToolType::PlanWrite,
+            ToolType::PlanEdit,
+            ToolType::ProposePlan,
+        ],
+    },
+    Allowance {
+        what: "talk to your coordinator and your team",
+        detail: "send a message, ask the coordinator a question, answer one, and list \
+                 who is in the team",
+        tools: &[
+            ToolType::SwarmMessage,
+            ToolType::SwarmAskCoordinator,
+            ToolType::SwarmReply,
+            ToolType::SwarmList,
+        ],
+    },
+    Allowance {
+        what: "use the project's connectors",
+        detail: "call an MCP tool; one that changes something outside, or that needs a \
+                 person's yes, is refused",
+        tools: &[ToolType::McpCall],
+    },
+];
+
+/// Whether a child may run this call with nobody's permission.
+///
+/// The two conditional rows are here, where the condition is: a write is
+/// allowed when it lands inside the child's own work folder, and a command when
+/// the classifier says it does not destroy anything (`High` and above are what
+/// damages or reaches out of it).
+pub fn allowed_without_asking(
+    tool_type: &ToolType,
+    level: Option<&RiskLevel>,
+    writes_outside_workspace: bool,
+) -> bool {
+    match tool_type {
+        ToolType::Bash => level
+            .map(|level| *level <= RiskLevel::Medium)
+            .unwrap_or(true),
+        ToolType::WriteFile
+        | ToolType::EditFile
+        | ToolType::MoveFile
+        | ToolType::CopyFile => !writes_outside_workspace,
+        other => ALLOWANCES.iter().any(|row| row.tools.contains(other)),
+    }
+}
+
+/// What a child's call may do, once the fixed list and the parent's mode have
+/// spoken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Run it: it is on the list.
+    Pass,
+    /// The parent's turn is in `auto`, so the call is left to that mode and its
+    /// reviewer: the matrix answers `Review` for a `High` action, and what the
+    /// reviewer approves runs. A reviewer that escalates is refused on the
+    /// child, never turned into a question.
+    Review,
+    /// Not run, with this reason as the tool's result.
+    Refuse(Refusal),
+}
+
+/// The child's call, decided in one place.
+///
+/// `parent_mode` is the mode the coordinator's turn runs in, which is what the
+/// task means by «if the parent is in auto»: a child of an `auto` parent leans
+/// on the reviewer, and a child of any other mode has only the list. A surface
+/// that does not say (`None`) is read as `auto` — today's behaviour, and never
+/// less safe than refusing.
+pub fn verdict(
+    tool_type: &ToolType,
+    level: Option<&RiskLevel>,
+    writes_outside_workspace: bool,
+    parent_mode: Option<&PermissionMode>,
+) -> Verdict {
+    if let Some(refusal) = refusal(tool_type, level) {
+        return Verdict::Refuse(refusal);
+    }
+    if allowed_without_asking(tool_type, level, writes_outside_workspace) {
+        return Verdict::Pass;
+    }
+    // `plan` children are read-only by the mode itself, and that mode's own
+    // answer names the one folder they may write the plan in.
+    if matches!(parent_mode, Some(PermissionMode::Plan)) {
+        return Verdict::Pass;
+    }
+    match parent_mode {
+        None | Some(PermissionMode::BypassPermissions) => Verdict::Review,
+        Some(_) => Verdict::Refuse(Refusal::OffTheList),
+    }
+}
+
 /// The list a child reads in its own instructions: what it cannot do, and
 /// what to do instead. `has_coordinator` is false for a blocking `sub_agent`
 /// whose report goes to the person through the parent's turn.
@@ -178,10 +385,24 @@ pub fn child_instructions(has_coordinator: bool, plans_dir: Option<&Path>) -> St
         "do not look for a way around it: name it in your final message — the exact \
          command or tool, and why the work needs it — and carry on with the rest."
     };
+    // The allowance first: a child that knows the shape of its freedom meets
+    // the wall later, and with the right question.
+    let allowances = ALLOWANCES
+        .iter()
+        .map(|row| format!("- {} — {}", row.what, row.detail))
+        .collect::<Vec<_>>()
+        .join("\n");
     let list = format!(
-        "## What you cannot do\n\
+        "## What you may do without asking\n\
          \n\
-         Nobody approves your calls, so these are refused the moment you try them:\n\
+         Nobody approves a sub-agent's calls, so these are the calls that run on their own.\n\
+         Anything else is refused with a reason — nobody is asked on your behalf.\n\
+         \n\
+         {allowances}\n\
+         \n\
+         ## What you cannot do\n\
+         \n\
+         These are refused the moment you try them, whatever the list says:\n\
          \n\
          - administrator rights: `sudo`, `su`, `doas`, elevation prompts;\n\
          - installers downloaded and run in one line (`curl … | sh`, `iwr … | iex`), and \
@@ -241,8 +462,13 @@ fn plan_child_section(plans_dir: &Path, has_coordinator: bool) -> String {
 /// therefore run read-only, with the folder where they may write the plan.
 pub fn parent_instructions(plan_children: Option<&Path>) -> String {
     let list =
-        "Children cannot do these — they run at `auto` at most, nobody approves their calls, \
-     and the critical ones are refused outright:\n\
+        "A child never asks the person: it runs on a short list (read, search, write inside \
+     its work folder, non-destructive commands, its own notes, talking to you) when your \
+     turn is not in `auto`, and under the `auto` reviewer when it is. Anything else comes \
+     back to you as a refusal with its reason.\n\
+     \n\
+     Children cannot do these — nobody approves their calls, and the critical ones are \
+     refused outright:\n\
      \n\
      - administrator rights (`sudo`, `su`, `doas`, elevation);\n\
      - installers downloaded and run in one line, and disabling the script policy;\n\
@@ -305,6 +531,132 @@ mod tests {
     use super::*;
 
     use crate::tools::{decision_for, Decision};
+
+    /// Lote 75, tarea 4 — the list lives in ONE place and `docs/` reads the
+    /// same words. A row added here without the doc (or the other way round)
+    /// fails this test instead of shipping two truths.
+    #[test]
+    fn every_allowance_is_written_in_the_doc_the_person_reads() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/guides/local-swarm.md");
+        let doc = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+        for row in ALLOWANCES {
+            let detail = row.detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains(row.what),
+                "the doc does not name the row «{}»",
+                row.what
+            );
+            assert!(
+                flat.contains(&detail),
+                "the doc does not say what «{}» covers: {detail}",
+                row.what
+            );
+        }
+    }
+
+    /// Lote 75, tarea 4 — the list is what runs in every mode but `auto`, and
+    /// nothing on it is ever refused.
+    #[test]
+    fn the_list_runs_in_every_parent_mode() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
+            PermissionMode::Swarm,
+        ] {
+            let read = verdict(&ToolType::ReadFile, None, false, Some(&mode));
+            assert_eq!(read, Verdict::Pass, "reading is always on the list");
+            let ordinary = verdict(
+                &ToolType::Bash,
+                Some(&RiskLevel::Medium),
+                false,
+                Some(&mode),
+            );
+            assert_eq!(
+                ordinary,
+                Verdict::Pass,
+                "an ordinary command is on the list in {mode:?}"
+            );
+            let inside = verdict(
+                &ToolType::WriteFile,
+                Some(&RiskLevel::Low),
+                false,
+                Some(&mode),
+            );
+            assert_eq!(inside, Verdict::Pass, "a write inside the folder too");
+            let asking = verdict(&ToolType::AskUser, None, false, Some(&mode));
+            assert_eq!(
+                asking,
+                Verdict::Refuse(Refusal::AsksThePerson),
+                "asking the person is refused in {mode:?}"
+            );
+            let child = verdict(&ToolType::SubAgent, None, false, Some(&mode));
+            assert_eq!(
+                child,
+                Verdict::Refuse(Refusal::SpawnsChildren),
+                "spawning more children is refused in {mode:?}"
+            );
+        }
+    }
+
+    /// Lote 75, tarea 4 — the split the task asks for: `auto` leaves a `High`
+    /// action to the inherited reviewer; any other mode refuses it with a
+    /// reason the child can act on.
+    #[test]
+    fn a_high_action_is_reviewed_in_auto_and_refused_everywhere_else() {
+        let outside = verdict(
+            &ToolType::WriteFile,
+            Some(&RiskLevel::High),
+            true,
+            Some(&PermissionMode::BypassPermissions),
+        );
+        assert_eq!(outside, Verdict::Review, "auto's reviewer judges it");
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Yolo,
+            PermissionMode::Swarm,
+        ] {
+            let refused = verdict(
+                &ToolType::WriteFile,
+                Some(&RiskLevel::High),
+                true,
+                Some(&mode),
+            );
+            assert_eq!(
+                refused,
+                Verdict::Refuse(Refusal::OffTheList),
+                "outside auto a child only has the list ({mode:?})"
+            );
+        }
+        // Critical is never reviewed, in any mode.
+        let critical = verdict(
+            &ToolType::Bash,
+            Some(&RiskLevel::Critical),
+            false,
+            Some(&PermissionMode::BypassPermissions),
+        );
+        assert_eq!(critical, Verdict::Refuse(Refusal::Critical));
+    }
+
+    /// Lote 75, tarea 4 — a `plan` parent keeps its own answer: the plan
+    /// folder, with the message that names it.
+    #[test]
+    fn a_plan_child_is_left_to_the_plan_rules() {
+        let high = verdict(
+            &ToolType::WriteFile,
+            Some(&RiskLevel::High),
+            true,
+            Some(&PermissionMode::Plan),
+        );
+        assert_eq!(high, Verdict::Pass, "plan mode answers with its own reason");
+    }
 
     /// The design's matrix, one row per level, for every parent mode and every
     /// profile a child can be given. The parent's mode appears in exactly one

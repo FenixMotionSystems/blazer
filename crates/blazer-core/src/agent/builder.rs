@@ -1681,6 +1681,8 @@ impl AgentBuilder {
             wire_turn_anchor: None,
             wire_turn_written: 0,
             generation,
+            // Lote 75 — the child's policy reads the mode its parent runs in.
+            parent_permission_mode: parent_permission_mode.clone(),
             user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,
             model_choices,

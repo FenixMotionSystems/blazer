@@ -402,6 +402,11 @@ pub struct Agent {
     // Final merged generation config (builtin + user defaults + user per-type).
     generation: GenerationConfig,
 
+    /// The mode the coordinator's own turn runs in. A child's policy reads it:
+    /// in `auto` the reviewer judges its `High` actions, and in any other mode
+    /// the child only has its list (lote 75).
+    parent_permission_mode: Option<PermissionMode>,
+
     // Complete user agent configuration. Child runtime resolution needs the
     // defaults and per-base layers as well as the named profile itself.
     user_generation: crate::UserAgentGenerationConfig,
