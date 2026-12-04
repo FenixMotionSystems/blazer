@@ -124,6 +124,37 @@ pub struct BlazerClientToml {
     /// setting would drop it on the floor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_limits: Option<BTreeMap<String, usize>>,
+    /// The automatic recap on returning to a session. See
+    /// [`BlazerClientTomlRecap`]: read when you write it, never written for
+    /// you — `skip_serializing_if` is what keeps a file that never mentions it
+    /// from being stamped with it on the next unrelated save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap: Option<BlazerClientTomlRecap>,
+}
+
+/// `[recap]` — whether coming back to a session recaps by itself, and which
+/// pair writes that card.
+///
+/// OFF unless the table says otherwise, and the table is not written by
+/// default (03-12, block A, point 5): a recap is a model call nobody asked
+/// for, and from here nobody can know whether a provider is safe to hit or
+/// has quota left. `/models` → Recap writes this table when a model is chosen
+/// there, so the switch and the pair have one home.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlazerClientTomlRecap {
+    /// `true` turns the automatic recap on; `false` turns it off (and
+    /// `/models` drops the pair with it — see `recap_from_modal`). Absent
+    /// means "nobody said", which is off unless a `[workloads].recap` slot was
+    /// pinned before this table existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The provider that writes it. Omit it and the session's own provider
+    /// answers (direct mode: the slot's, if one is pinned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The model that writes it. Omit it and the session's own model answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// `[deck]` — whether this TUI offers its sessions to the agent host, where
@@ -1101,7 +1132,8 @@ mod shipped_client_example {
     /// would accept. Adding a field to `BlazerClientToml` means adding it
     /// here; the cost of that is one line, and the thing it buys is that an
     /// example cannot document a section nothing reads.
-    const DECLARED_SECTIONS: &[&str] = &["connection", "workspace", "ui", "workloads"];
+    const DECLARED_SECTIONS: &[&str] =
+        &["connection", "workspace", "ui", "workloads", "recap"];
 
     #[test]
     fn the_example_documents_no_section_the_tui_cannot_read() {

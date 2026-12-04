@@ -1292,12 +1292,24 @@ impl TaskModelsModal {
         }
     }
 
-    /// The selected provider id for a row, `None` for index 0 (`"(heredado)"`).
+    /// The selected provider id for a row. `None` for the two words this modal
+    /// invents — «(heredado)» and the recap's «(apagado)» — because neither is
+    /// a provider and neither may be stored as one.
     pub fn provider_for(&self, row: usize) -> Option<String> {
         self.provider_options
             .get(row)?
             .get(self.provider_index[row])
-            .filter(|id| id.as_str() != "(heredado)")
+            .filter(|id| !crate::tui::task_models::is_row_sentinel(id))
+            .cloned()
+    }
+
+    /// The provider column's entry for a row exactly as it stands, sentinel
+    /// included: what the row IS, which is what a borrowed picker marks as
+    /// current. `provider_for` cannot answer that — it drops the sentinels.
+    pub fn provider_label_for(&self, row: usize) -> Option<String> {
+        self.provider_options
+            .get(row)?
+            .get(*self.provider_index.get(row)?)
             .cloned()
     }
 
@@ -1377,7 +1389,7 @@ impl TaskModelsModal {
         if self.model_is_dropdown_mode_for(row) {
             let options = self.current_model_options_for(row);
             let model = options.get(self.model_index[row])?;
-            if model == "(heredado)" {
+            if model == crate::tui::task_models::INHERITED {
                 None
             } else {
                 Some(model.clone())
@@ -1401,8 +1413,18 @@ impl TaskModelsModal {
 
     /// What the model cell of a row displays: the picked value, or a dash when
     /// the row inherits.
+    ///
+    /// The dash is not a lie: it says «nothing pinned here», which is true both
+    /// for «(heredado)» and for the recap's «(apagado)». What it never does is
+    /// print a model that is not the one selected — a row sitting on a sentinel
+    /// whose index is not 0 (the recap's «off», when the recap is on) must not
+    /// show the model it was on before.
     pub fn model_cell(&self, row: usize) -> String {
-        if self.provider_index[row] == 0 {
+        if self.provider_index[row] == 0
+            || self
+                .provider_label_for(row)
+                .is_some_and(|label| crate::tui::task_models::is_row_sentinel(&label))
+        {
             return "—".to_string();
         }
         if self.model_is_dropdown_mode_for(row) {
@@ -5667,6 +5689,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .unwrap_or(12)
         .max(12);
     let inherited = i18n::t_simple(&lang, "task-models-inherited").to_string();
+    let off = i18n::t_simple(&lang, "task-models-off").to_string();
 
     for (i, slot) in modal.rows.iter().enumerate() {
         let selected = i == modal.selected;
@@ -5688,6 +5711,11 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         // word of the interface it is being read in (lote 73).
         let provider = if provider == crate::tui::task_models::INHERITED {
             inherited.clone()
+        } else if provider == crate::tui::task_models::RECAP_OFF {
+            // The recap's «off» is stored as a sentinel for the same reason
+            // «(heredado)» is: the file holds one value, the row says it in the
+            // language being read.
+            off.clone()
         } else {
             provider
         };
