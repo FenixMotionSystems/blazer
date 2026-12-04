@@ -76,16 +76,6 @@ pub enum ReviewTarget {
     LastCommit,
 }
 
-impl ReviewTarget {
-    /// How the target is named in English, for the prompt.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReviewTarget::Working => "the uncommitted changes",
-            ReviewTarget::LastCommit => "the last commit",
-        }
-    }
-}
-
 /// What `collect_diff` found, ready for [`review_prompt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectedDiff {
