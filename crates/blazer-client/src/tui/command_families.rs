@@ -26,7 +26,7 @@ pub struct CommandFamily {
     pub name: &'static str,
     /// The family's own row takes free-form arguments, so a second word that
     /// is not a subcommand belongs to it (`/model claude-x`), instead of being
-    /// an unknown subcommand (`/conv inventado`).
+    /// an unknown subcommand (`/tools inventado`).
     pub free_form_args: bool,
     pub subcommands: &'static [FamilySubcommand],
 }
@@ -51,20 +51,6 @@ pub const FAMILIES: &[CommandFamily] = &[
             row: "compact",
             fixed_args: &["undo"],
         }],
-    },
-    CommandFamily {
-        name: "conv",
-        free_form_args: false,
-        subcommands: &[
-            sub("new", "new"),
-            sub("sessions", "sessions"),
-            sub("rename", "rename"),
-            sub("compact", "compact"),
-            sub("clear", "clear"),
-            sub("rewind", "rewind"),
-            sub("fork", "fork"),
-            sub("take", "take"),
-        ],
     },
     CommandFamily {
         name: "model",
@@ -361,8 +347,8 @@ mod tests {
             CommandLine::Passthrough("/effort high".to_string())
         );
         assert_eq!(
-            normalize_command_line("/conv new"),
-            CommandLine::Row("/new".to_string())
+            normalize_command_line("/model models"),
+            CommandLine::Row("/models".to_string())
         );
         assert_eq!(
             normalize_command_line("/provider key sk-123"),
@@ -370,29 +356,82 @@ mod tests {
         );
     }
 
-    /// Taking a session over is the session's order (decided 02-12): it is
-    /// spelled `/conv take`, and `/take` is its shortcut like `/fork` is
-    /// `/conv fork`'s.
+    /// The session has no family. Every other harness spells these orders with
+    /// a name of their own, and a family nobody else has is one more thing to
+    /// learn before typing `/new` (03-12).
     #[test]
-    fn taking_a_session_is_a_session_order() {
+    fn the_session_has_no_family_of_its_own() {
+        assert!(family_of("/conv").is_none(), "/conv is not a family");
         assert_eq!(
-            normalize_command_line("/conv take"),
-            CommandLine::Row("/take".to_string())
+            normalize_command_line("/conv"),
+            CommandLine::Passthrough("/conv".to_string())
         );
         assert_eq!(
-            normalize_command_line("/conv take yes"),
-            CommandLine::Row("/take yes".to_string())
+            normalize_command_line("/conv new"),
+            CommandLine::Passthrough("/conv new".to_string())
         );
-        assert_eq!(
-            normalize_command_line("/take"),
-            CommandLine::Passthrough("/take".to_string())
-        );
+        assert!(!is_known_command("/conv"), "/conv answers to nothing");
+        assert!(!is_known_command("/conv take yes"), "nor its old spellings");
+        for family in FAMILIES {
+            assert_ne!(family.name, "conv");
+            for sub in family.subcommands {
+                assert_ne!(sub.sub, "conv", "/{} offers conv", family.name);
+            }
+        }
+    }
+
+    /// The session orders are loose, each under the name the other harnesses
+    /// use, and each one reaches its row.
+    #[test]
+    fn the_session_orders_are_loose_and_reach_their_row() {
+        for name in [
+            "new", "fork", "take", "rewind", "compact", "clear", "sessions",
+        ] {
+            let spelled = format!("/{name}");
+            assert!(
+                resolve_command_spec(&spelled).is_some(),
+                "{spelled} is an order of its own"
+            );
+            // `/compact` is a family as well as a row, so a bare `/compact`
+            // normalizes to its own row; the rest are loose and pass through.
+            match normalize_command_line(&spelled) {
+                CommandLine::Row(row) | CommandLine::Passthrough(row) => {
+                    assert_eq!(row, spelled, "{spelled} reaches another order")
+                }
+                other => panic!("{spelled} is not an order: {other:?}"),
+            }
+            assert!(is_known_command(&spelled), "{spelled} is a known order");
+        }
+    }
+
+    /// Renaming is not an order any more. Every other harness renames from the
+    /// list of sessions, and so does this one: Ctrl+R on the row under the
+    /// cursor, with the key said in the picker's own footer (03-12). `/rn` went
+    /// with it, and nothing rewrites either spelling to a row.
+    #[test]
+    fn renaming_is_a_key_in_the_session_picker_and_not_an_order() {
+        for spelled in ["/rename", "/rn", "/rename otro título"] {
+            let token = spelled.split_whitespace().next().unwrap();
+            assert!(
+                resolve_command_spec(token).is_none(),
+                "{spelled} still has a row"
+            );
+            assert!(
+                !is_known_command(spelled),
+                "{spelled} still answers: renaming moved to Ctrl+R in /sessions"
+            );
+            assert_eq!(
+                normalize_command_line(spelled),
+                CommandLine::Passthrough(spelled.to_string()),
+                "{spelled} must reach nothing at all"
+            );
+        }
     }
 
     /// `/compact` is an order of its own, the name Claude Code, Codex and Vibe
-    /// use, and its subcommands hang from it: `/compact undo` keeps working,
-    /// `/compact` still takes its own words, and `/conv compact` reaches the
-    /// same row without a word of warning (journal of 03-12).
+    /// use, and its subcommands hang from it: `/compact undo` keeps working and
+    /// `/compact` still takes its own words. The `/conv` family that used to
+    /// repeat it is gone, and with it `/conv compact`.
     #[test]
     fn compacting_is_an_order_of_its_own_with_its_subcommands() {
         let compact = family_of("/compact").expect("/compact is an order of its own");
@@ -408,7 +447,7 @@ mod tests {
         );
         assert_eq!(
             normalize_command_line("/conv compact"),
-            CommandLine::Row("/compact".to_string())
+            CommandLine::Passthrough("/conv compact".to_string())
         );
     }
 
@@ -468,12 +507,12 @@ mod tests {
     #[test]
     fn a_bare_family_runs_its_row_and_a_stranger_is_an_error() {
         assert_eq!(
-            normalize_command_line("/conv"),
-            CommandLine::Row("/conv".to_string())
+            normalize_command_line("/tools"),
+            CommandLine::Row("/tools".to_string())
         );
-        match normalize_command_line("/conv inventado") {
+        match normalize_command_line("/tools inventado") {
             CommandLine::UnknownSubcommand { family, word } => {
-                assert_eq!(family.name, "conv");
+                assert_eq!(family.name, "tools");
                 assert_eq!(word, "inventado");
             }
             other => panic!("{other:?}"),
@@ -482,10 +521,12 @@ mod tests {
 
     #[test]
     fn a_known_line_is_a_row_or_a_family_and_a_path_is_neither() {
-        assert!(is_known_command("/conv"));
-        assert!(is_known_command("/conv new"));
+        assert!(is_known_command("/tools"));
+        assert!(is_known_command("/tools browser"));
         assert!(is_known_command("/model"));
         assert!(is_known_command("/effort high"));
+        assert!(!is_known_command("/conv"));
+        assert!(!is_known_command("/conv new"));
         assert!(!is_known_command("/inventado"));
         assert!(!is_known_command("/etc/hosts"));
         assert!(!is_known_command("hola"));
@@ -495,14 +536,14 @@ mod tests {
     /// each with what it does.
     #[test]
     fn the_family_help_lists_every_spelling() {
-        let session = family_of("/conv").unwrap();
-        let text = family_help_text(&es(), session, None);
-        for sub in session.subcommands {
-            assert!(text.contains(&format!("/conv {}", sub.sub)), "{text}");
+        let tools = family_of("/tools").unwrap();
+        let text = family_help_text(&es(), tools, None);
+        for sub in tools.subcommands {
+            assert!(text.contains(&format!("/tools {}", sub.sub)), "{text}");
         }
-        assert!(text.contains("/conv"), "{text}");
+        assert!(text.contains("/tools"), "{text}");
 
-        let typo = family_help_text(&es(), session, Some("inventado"));
+        let typo = family_help_text(&es(), tools, Some("inventado"));
         assert!(typo.contains("inventado"), "{text}");
     }
 
@@ -510,21 +551,22 @@ mod tests {
     /// what the family holds — never rows.
     #[test]
     fn a_family_is_being_typed_after_its_name_and_a_space() {
-        let (family, prefix) = family_being_typed("/conv ").expect("the family is open");
-        assert_eq!(family.name, "conv");
+        let (family, prefix) = family_being_typed("/model ").expect("the family is open");
+        assert_eq!(family.name, "model");
         assert_eq!(prefix, "");
 
-        let (_, prefix) = family_being_typed("/conv co").expect("the family is open");
+        let (_, prefix) = family_being_typed("/model co").expect("the family is open");
         assert_eq!(prefix, "co");
         assert_eq!(
-            matching_subcommands(family_of("/conv").unwrap(), prefix)
+            matching_subcommands(family_of("/model").unwrap(), prefix)
                 .iter()
                 .map(|s| s.sub)
                 .collect::<Vec<_>>(),
-            vec!["compact"]
+            vec!["context"]
         );
 
-        assert!(family_being_typed("/conv new now").is_none());
+        assert!(family_being_typed("/model claude-x now").is_none());
+        assert!(family_being_typed("/conv ").is_none(), "/conv is not a family");
         assert!(family_being_typed("/mode ").is_none());
         assert!(family_being_typed("hola ").is_none());
     }

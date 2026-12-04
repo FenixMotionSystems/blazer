@@ -102,7 +102,6 @@ pub enum SyncCommand {
     Sk,
     Exa,
     Help,
-    Rename,
     Theme,
     Matrix,
     Lang,
@@ -182,19 +181,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         handler: CommandHandler::Sync(SyncCommand::New),
     },
     CommandSpec {
-        // The family of the orders that rename, fork and hand a session over.
-        // It is NOT called `/session`: `/ses…` has to reach the picker first,
-        // and that name came before `/sessions` in this very table (03-12).
-        name: "conv",
-        short: "conv",
-        aliases: &[],
-        desc: "cmddesc-conv",
-        when_busy: CommandWhenBusy::Immediate,
-        needs_server: false,
-        next_turn: false,
-        handler: CommandHandler::Sync(SyncCommand::FamilyHelp),
-    },
-    CommandSpec {
         // `/resume` is what Claude Code, Codex and Vibe call opening a saved
         // conversation, and what Mistral Vibe lists next to `/sessions`; the
         // picker here is the same order (03-12).
@@ -206,16 +192,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Sessions),
-    },
-    CommandSpec {
-        name: "rename",
-        short: "rn",
-        aliases: &[],
-        desc: "cmddesc-rename",
-        when_busy: CommandWhenBusy::Immediate,
-        needs_server: false,
-        next_turn: false,
-        handler: CommandHandler::Sync(SyncCommand::Rename),
     },
     CommandSpec {
         name: "compact",
@@ -1726,7 +1702,7 @@ pub fn redact_url_token(url: &str) -> String {
 /// is looked up here, and anything that misses is sent to the model as plain
 /// text. So a command can be written, tested and wired into the queue and still
 /// be unreachable, because nobody added its row to the table — which is exactly
-/// what happened to `/models`, `/search`, `/rename` and `/lang`. The reverse
+/// what happened to `/models`, `/search` and `/lang`. The reverse
 /// also happened: `/paste` had a row, a menu entry and a queue rule, and no arm
 /// anywhere, so choosing it did nothing.
 ///
@@ -1884,7 +1860,6 @@ mod command_wiring_tests {
                             | SyncCommand::Sk
                             | SyncCommand::Exa
                             | SyncCommand::Help
-                            | SyncCommand::Rename
                             | SyncCommand::Theme
                             | SyncCommand::Matrix
                             | SyncCommand::Lang
@@ -1976,16 +1951,17 @@ mod command_prompt_tests {
                 );
             }
             // And the family that used to hold them no longer repeats them.
-            let session = section
-                .lines()
-                .find(|line| line.starts_with("- /conv ") || line.starts_with("- /conv ("))
-                .expect("the session family keeps a line");
-            for name in ["new", "clear", "compact", "sessions"] {
-                assert!(
-                    !session.contains(name),
-                    "/conv still carries the daily /{name}: {session}"
-                );
-            }
+            assert!(
+                !section.contains("/conv"),
+                "the session family is gone: {section}"
+            );
+            // Renaming is a key inside `/sessions` now, not an order the
+            // coordinator has to know about: a model told about `/rename`
+            // would offer a line that answers nothing (03-12).
+            assert!(
+                !section.contains("/rename") && !section.contains("/rn"),
+                "renaming is not an order any more: {section}"
+            );
         }
     }
 

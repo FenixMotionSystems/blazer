@@ -205,7 +205,7 @@ session-owner-failed = No puedo bloquear esta sesion: { $error }
 status-session-elsewhere = En otra ventana
 status-session-on-machine = En { $machine }
 session-delete-nothing = No hay ninguna sesion seleccionada.
-session-rename-hint = Ctrl+R renombrar
+session-rename-hint = renombrar
 session-rename-save-hint = Enter guardar
 session-rename-cancel-hint = Esc cancelar
 session-rename-nothing = No hay ninguna sesion seleccionada.
@@ -939,7 +939,7 @@ cmd-lang-current = Current language: { $lang }. Usage: /lang en | /lang es
 
 # ── Control remoto (/remote) ─────────────────────────────────────────────────
 cmddesc-remote = Control remoto desde la web: /remote live | off | all | all off
-cmddesc-take = Tomar esta sesión para esta ventana o este equipo (/conv take)
+cmddesc-take = Tomar esta sesión para esta ventana o este equipo (/take)
 cmd-remote-status-off = Remoto: apagado. «/remote live» ofrece esta sesión; «/remote all» ofrece todas.
 cmd-remote-status-live = Remoto: esta sesión está en vivo.
 cmd-remote-status-kept = Remoto: con copia. Esta sesión se guarda en el servidor al acabar cada turno.
@@ -960,12 +960,12 @@ cmd-remote-not-owner = Esta sesión la tiene otra ventana: aquí solo se puede m
 cmd-remote-now-kept = Remoto: con copia. La sesión ya sale en la web, y su copia se guarda al acabar cada turno.
 cmd-remote-copy-refused = Copia no subida: { $reason }. Se deja de subir esta sesión.
 cmd-remote-usage = Uso: /remote [live | keep | off | all | all off | folder | archive | delete]
-remote-take-usage = Uso: /conv take  (el «sí» que confirma es /conv take yes)
+remote-take-usage = Uso: /take  (el «sí» que confirma es /take yes)
 remote-released = Esta sesión la ha tomado otro equipo. Aquí queda en solo lectura; lo que había está subido.
-remote-lost-ownership = Esta sesión la lleva ahora { $machine }: aquí solo puedes leerla. Lo que no llegó a subirse sigue en este PC: `/conv fork` lo guarda como sesión nueva, sin mezclarlo con la otra.
-remote-copy-opened = Copia de { $machine } traída (última subida: { $uploaded }). Abierta en solo lectura: `/conv take` para seguir aquí.
-remote-copy-opened-no-date = Copia de { $machine } traída. Abierta en solo lectura: `/conv take` para seguir aquí.
-remote-copy-local-kept = Ya había una copia de esta sesión en este PC: se abre en solo lectura y no se baja la de { $machine }, para no pisar lo que no se subió. `/conv fork` guarda lo de aquí como sesión nueva; después, `/conv take` trae la del servidor.
+remote-lost-ownership = Esta sesión la lleva ahora { $machine }: aquí solo puedes leerla. Lo que no llegó a subirse sigue en este PC: `/fork` lo guarda como sesión nueva, sin mezclarlo con la otra.
+remote-copy-opened = Copia de { $machine } traída (última subida: { $uploaded }). Abierta en solo lectura: `/take` para seguir aquí.
+remote-copy-opened-no-date = Copia de { $machine } traída. Abierta en solo lectura: `/take` para seguir aquí.
+remote-copy-local-kept = Ya había una copia de esta sesión en este PC: se abre en solo lectura y no se baja la de { $machine }, para no pisar lo que no se subió. `/fork` guarda lo de aquí como sesión nueva; después, `/take` trae la del servidor.
 remote-copy-download-failed = No se pudo traer la copia de { $machine }: { $error }
 remote-copy-ask-folder = La carpeta { $folder } no existe en este PC. ¿En cuál seguimos? `/remote folder <ruta>` con una carpeta que exista. No se crea ninguna sola.
 remote-copy-ask-folder-proposed = La carpeta { $folder } no existe en este PC. La propuesta es { $proposed } (`/remote folder` la usa); o di otra con `/remote folder <ruta>`. No se crea ninguna sola.
@@ -973,19 +973,19 @@ remote-copy-folder-missing = Esa carpeta no existe en este PC: { $folder }. No s
 remote-copy-nothing-pending = No hay ninguna copia esperando carpeta.
 remote-copy-open-failed = No se pudo abrir la copia: { $error }
 remote-take-taken = Sesión tomada: sigue aquí desde el número de dueño { $epoch }.
-remote-take-away = { $machine } no está conectada. Lo último que subió es de { $uploaded }. Si tenía trabajo sin subir, se quedará allí aparte. Para seguir aquí: `/conv take yes`.
-remote-take-away-no-date = { $machine } no está conectada y no consta la hora de su última subida. Para seguir aquí: `/conv take yes`.
+remote-take-away = { $machine } no está conectada. Lo último que subió es de { $uploaded }. Si tenía trabajo sin subir, se quedará allí aparte. Para seguir aquí: `/take yes`.
+remote-take-away-no-date = { $machine } no está conectada y no consta la hora de su última subida. Para seguir aquí: `/take yes`.
 remote-take-no-answer = { $machine } no ha soltado la sesión a tiempo. Si está trabajando, espera a que acabe y vuelve a pedirla.
 remote-take-busy = Otro equipo ya está pidiendo esta sesión.
 remote-take-waiting = Tomando la sesión de { $machine }… esperando al servidor.
 remote-take-inflight = Ya se está tomando esta sesión; espera a que conteste el servidor.
 remote-take-not-a-copy = Esta sesión no es una copia de otro equipo: no hay nada que tomar.
-remote-take-not-open = Abre primero la copia del selector: `/conv sessions`.
+remote-take-not-open = Abre primero la copia del selector: `/sessions`.
 remote-take-nothing = No hay sesión que tomar aquí.
 remote-take-failed = No se pudo pedir el control: { $error }
 remote-prompt-take-title = Tomar la sesión
 remote-prompt-take-question = El otro equipo no está para soltarla. Si tenía trabajo sin subir, se quedará allí aparte.
-remote-prompt-take-yes = Sí, traerla aquí (`/conv take yes`)
+remote-prompt-take-yes = Sí, traerla aquí (`/take yes`)
 remote-prompt-take-no = No, dejarla donde está
 remote-prompt-take-left = Nada se ha movido: la sesión sigue en { $machine }.
 remote-prompt-folder-title = ¿En qué carpeta seguimos?
@@ -993,7 +993,7 @@ remote-prompt-folder-question = La carpeta { $folder } no existe en este PC. Eli
 remote-prompt-folder-here = Seguir en { $folder }
 remote-prompt-folder-manual = Otra carpeta, escrita a mano (`/remote folder <ruta>`)
 remote-prompt-keys = ↑↓ elegir · Enter confirmar · Esc cerrar. Las órdenes siguen valiendo.
-remote-prompt-closed = Nada cambió. La misma respuesta, escrita: `/conv take yes` o `/remote folder <ruta>`.
+remote-prompt-closed = Nada cambió. La misma respuesta, escrita: `/take yes` o `/remote folder <ruta>`.
 
 local-take-waiting = Pidiendo el control a la otra ventana… esperando a que suelte la sesión.
 local-take-taken = Sesión tomada: sigues aquí y se lee del disco lo que ya estaba hecho.
@@ -1021,7 +1021,6 @@ cmd-theme-list-title = Temas disponibles:
 cmd-theme-active = (activo)
 theme-picker-title = Selector de tema
 theme-picker-subtitle = ↑/↓ previsualiza en vivo · Enter aplicar · Esc restaurar
-cmd-rename-usage = Uso: /rename <nuevo título>
 cmd-rename-set = Título fijado: { $title }
 cmd-rename-save-failed = No se pudo guardar el título: { $error }
 cmd-rename-open-failed = No se pudo abrir la sesión: { $error }
@@ -1225,10 +1224,8 @@ server-routes-unavailable = El server no expone las rutas (versión antigua) —
 # ==============================================================================
 cmddesc-clear = Limpiar el chat
 cmddesc-new = Crear una sesión nueva
-cmddesc-conv = Renombrar, bifurcar o traspasar esta sesión
 cmddesc-skills-family = Órdenes de skills: las propuestas y el interruptor
 cmddesc-sessions = Abrir selector de sesiones guardadas
-cmddesc-rename = Poner un título a esta sesión que el titulado automático no pisa
 cmddesc-compact = Compactar esta sesión: resume lo viejo y sigue aquí
 cmddesc-mcp = Ver y gestionar MCP del server
 cmddesc-mode = Cambiar el modo de permisos de la sesión
@@ -1364,33 +1361,13 @@ help-cmd-new-title = /new, /n
 help-cmd-new-summary = Crear una sesión nueva (pide confirmación si hay mensajes).
 help-cmd-new-detail = Inicia una sesión fresca. Si la sesión actual tiene mensajes, se pedirá confirmación antes de perder trabajo no guardado.
 
-help-cmd-conv-title = /conv
-help-cmd-conv-summary = Las órdenes de sesión, en una: qué hacer con esta conversación.
-help-cmd-conv-detail =
-    `/conv` junta las órdenes que tocan la conversación. Se escriben con su
-    nombre debajo, y cada una sigue funcionando sola como siempre:
-    `/conv new` (también `/new`) empieza una conversación nueva;
-    `/conv sessions` (también `/sessions`) abre la lista de guardadas;
-    `/conv rename <título>` (también `/rename`) fija el título;
-    `/conv compact` (también `/compact`) resume lo viejo en esta misma sesión;
-    `/conv clear` (también `/clear`) limpia la pantalla sin tocar el contexto;
-    `/conv rewind` (también `/rewind`, `/revert` y `/rv`) vuelve a un mensaje:
-    corta la conversación ahí y, si quieres, devuelve también los archivos;
-    `/conv fork [nombre]` (también `/fork`) copia la sesión en otra nueva y
-    deja esta intacta;
-    `/conv take [yes]` (también `/take`) toma esta sesión para esta ventana o
-    este equipo: entre dos ventanas del mismo PC pide el traspaso a la otra, y
-    de una copia de otro equipo se trae lo que subió. `/conv take yes` es la
-    respuesta cuando el otro equipo no está conectado y nadie puede contestar.
-    Una `/conv` sola enseña esta lista y no manda nada al modelo.
-
 help-cmd-sessions-title = /sessions, /ls, /resume
 help-cmd-sessions-summary = Abrir el selector de sesiones guardadas.
-help-cmd-sessions-detail = Abre una lista filtrable de todas las sesiones guardadas. Selecciona una para continuar esa conversación.
+help-cmd-sessions-detail = Abre una lista filtrable de todas las sesiones guardadas. Selecciona una para continuar esa conversación, o pulsa Ctrl+R para renombrar la fila marcada (también la sesión en la que estás): el título queda fijo y el automático no lo pisa.
 
 help-cmd-compact-title = /compact, /cmp
 help-cmd-compact-summary = Compactar el historial de esta sesión, sin salir de ella.
-help-cmd-compact-detail = Resume los mensajes más viejos para liberar espacio de contexto y deja el resumen como marcador en esta misma sesión, que continúa desde ahí. La compactación automática hace lo mismo al llenarse la ventana; /compact la fuerza cuando quieras.\n`/compact` es una orden propia, no un rincón de `/conv`, y sus subórdenes cuelgan de ella: `/compact undo` deshace la última compactación de emergencia sin borrar nada del fichero. `/conv compact` sigue haciendo lo mismo, sin avisos.
+help-cmd-compact-detail = Resume los mensajes más viejos para liberar espacio de contexto y deja el resumen como marcador en esta misma sesión, que continúa desde ahí. La compactación automática hace lo mismo al llenarse la ventana; /compact la fuerza cuando quieras.\n`/compact` es una orden propia y sus subórdenes cuelgan de ella: `/compact undo` deshace la última compactación de emergencia sin borrar nada del fichero.
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = Hub MCP con picker, registry y acciones del server.
@@ -1475,9 +1452,9 @@ help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.
 help-cmd-fork-detail = Crea una sesión nueva con un id nuevo y copia en ella el historial, el título y los ajustes (modelo, proveedor, modo, pensamiento) de la que tienes delante, y la abre. La original se queda como está, en la lista de sesiones. Con `/fork <nombre>` la copia nace con ese título, fijado para que el titulado automático no lo pise. No es `/rewind`: el punto de partida es el final de ahora, no un mensaje anterior.
 
-help-cmd-take-title = /conv take, /take
+help-cmd-take-title = /take
 help-cmd-take-summary = Tomar esta sesión para esta ventana o este equipo.
-help-cmd-take-detail = El traspaso de una sesión es cosa de la sesión, no del control remoto: se pide con `/conv take` (o `/take`). Entre dos ventanas del mismo PC, la otra suelta la sesión y esta pasa a escribirla; entre dos equipos, el servidor pide a la dueña que suelte y suba lo último que tenía, y esta se trae esa copia. Si la dueña no está conectada no hay a quién preguntar: el primer `/conv take` dice quién la tiene y desde cuándo, y `/conv take yes` la toma con lo último que subió (si le quedaba trabajo sin subir, se queda allí aparte). Solo la dueña puede ofrecer una sesión en remoto; pedir el traspaso lo puede hacer cualquiera que vea la copia.
+help-cmd-take-detail = El traspaso de una sesión es cosa de la sesión, no del control remoto: se pide con `/take`. Entre dos ventanas del mismo PC, la otra suelta la sesión y esta pasa a escribirla; entre dos equipos, el servidor pide a la dueña que suelte y suba lo último que tenía, y esta se trae esa copia. Si la dueña no está conectada no hay a quién preguntar: el primer `/take` dice quién la tiene y desde cuándo, y `/take yes` la toma con lo último que subió (si le quedaba trabajo sin subir, se queda allí aparte). Solo la dueña puede ofrecer una sesión en remoto; pedir el traspaso lo puede hacer cualquiera que vea la copia.
 
 help-cmd-tools-title = /tools
 help-cmd-tools-summary = Los interruptores de herramientas, en un panel.
@@ -1519,7 +1496,7 @@ help-cmd-lang-summary = Cambiar idioma entre español e inglés.
 help-cmd-lang-detail = Cambia el idioma de la interfaz. Usa /lang en para inglés o /lang es para español.
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Seguir esta sesión desde la web, sin mover el trabajo del PC.
-help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «/remote keep» hace lo mismo y además guarda una copia de la sesión en el servidor al acabar cada turno, junto a las demás sesiones; al cerrar la TUI se queda ahí, en gris, y se puede leer. /remote folder, /remote archive y /remote delete colocan, archivan o borran las copias de este equipo. Tomar una sesión (el traspaso de dueño) es cosa de la sesión: `/conv take`, o su atajo `/take`.
+help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «/remote keep» hace lo mismo y además guarda una copia de la sesión en el servidor al acabar cada turno, junto a las demás sesiones; al cerrar la TUI se queda ahí, en gris, y se puede leer. /remote folder, /remote archive y /remote delete colocan, archivan o borran las copias de este equipo. Tomar una sesión (el traspaso de dueño) es cosa de la sesión: `/take`.
 help-cmd-deck-title = /deck, /dk
 help-cmd-deck-summary = Publicar las sesiones de esta TUI para el Fenix Deck.
 help-cmd-deck-detail = /deck on anuncia las sesiones de esta TUI al anfitrión de agentes, para que el Deck las vea y pueda aprobar, denegar, parar y dar indicaciones. /deck off deja de anunciarlas y se guarda en la configuración ([deck] enabled). Sin argumento dice cómo está.
@@ -1533,10 +1510,6 @@ help-cmd-help-detail =
     Enter abre la ficha de la fila resaltada: qué hace la orden, con qué se
     escribe y qué toca. Enter no ejecuta nada. Para ejecutar la orden de la
     ficha, Ctrl+E; Esc vuelve a la lista, y Esc otra vez cierra el modal.
-
-help-cmd-rename-title = /rename, /rn
-help-cmd-rename-summary = Renombrar la sesión actual (fijo, no se sobreescribe).
-help-cmd-rename-detail = Establece un título permanente para la sesión actual. El título se almacena y no se sobreescribe con títulos auto-generados.
 
 help-cmd-sk-title = /sk
 help-cmd-sk-summary = Activar o desactivar las skills del agente (solo /sk; sin argumento: estado actual).

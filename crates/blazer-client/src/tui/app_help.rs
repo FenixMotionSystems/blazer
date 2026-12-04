@@ -620,16 +620,16 @@ mod tests {
 
         assert!(app.help_detail_open(), "click answers the same as Enter");
     }
-    /// The `/take` row ran `/conv`.
+    /// The `/take` row runs `/take`.
     ///
     /// The order used to be guessed from the translated title — «/conv take,
     /// /take» — and the first slash token won. An entry now carries the order
-    /// it launches, and the title is only what you read.
+    /// it launches, and the title is only what you read: it names `/take`, the
+    /// order on its own, because the family it used to hang from is gone.
     #[test]
     fn the_take_row_runs_take_and_not_the_first_slash_in_its_title() {
         let take = real("help-cmd-take-title");
 
-        // What the old derivation did, on the title as it still reads today.
         let title = crate::tui::i18n::t_simple(&es(), take.title_key).to_string();
         let derived = title
             .split_whitespace()
@@ -637,8 +637,8 @@ mod tests {
             .map(|token| token.trim_end_matches(',').to_string());
         assert_eq!(
             derived.as_deref(),
-            Some("/conv"),
-            "the title still names the family first; that is the trap"
+            Some("/take"),
+            "the title names /take, with no family before it"
         );
 
         assert_eq!(
@@ -646,6 +646,47 @@ mod tests {
             Some("/take"),
             "the /take row must run /take"
         );
+    }
+
+    /// The help teaches no `/conv`: the sheet for a family nobody else has is
+    /// how the order kept being typed (03-12).
+    #[test]
+    fn the_help_has_no_session_family() {
+        let entries = crate::tui::modals::help_entries();
+        for entry in &entries {
+            assert_ne!(
+                help_entry_command(entry).as_deref(),
+                Some("/conv"),
+                "{} still teaches /conv",
+                entry.title_key
+            );
+            assert_ne!(
+                help_entry_command(entry).as_deref(),
+                Some("/rename"),
+                "{} still launches /rename: renaming is Ctrl+R in the picker",
+                entry.title_key
+            );
+        }
+        for lang in [es(), "en".parse().unwrap()] {
+            let translated = crate::tui::i18n::t_simple(&lang, "help-cmd-take-title").to_string();
+            assert!(
+                !translated.contains("/conv"),
+                "the /take sheet still names the family: {translated}"
+            );
+        }
+    }
+
+    /// The picker's sheet is where renaming is taught now: the key, and on
+    /// which row it acts, in both languages (03-12).
+    #[test]
+    fn the_sessions_sheet_says_how_to_rename() {
+        for lang in [es(), "en".parse().unwrap()] {
+            let detail = crate::tui::i18n::t_simple(&lang, "help-cmd-sessions-detail").to_string();
+            assert!(
+                detail.to_lowercase().contains("ctrl+r"),
+                "the picker's sheet does not say the key: {detail}"
+            );
+        }
     }
 
     /// A row that only explains has no order, even when its title is written

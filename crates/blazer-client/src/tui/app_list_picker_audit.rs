@@ -6,7 +6,7 @@
 //! Lote 73 took `/rewind`, `/tools`, `/agents` and `/models`. What was left
 //! were three panels that are lists too, each with a reason to be missed:
 //!
-//! * the **remote control's question** (`/conv take`, `/remote folder`): a
+//! * the **remote control's question** (`/take`, `/remote folder`): a
 //!   list of orders, drawn as a list, with no mouse at all;
 //! * the **generation tiers** (`/gen`): two columns of rows, drawn as
 //!   paragraphs — the pointer had nothing to hit-test;
