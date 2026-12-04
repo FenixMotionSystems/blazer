@@ -547,6 +547,8 @@ async fn streams_text_reasoning_and_tool_calls() {
             // The cache split is priced elsewhere; this helper only collects
             // text and calls.
             StreamEvent::CacheUsage { .. } => {}
+            // Same for the provider's own diagnosis of it.
+            StreamEvent::CacheDiagnostics(_) => {}
             StreamEvent::Error { message } => panic!("unexpected error: {message}"),
         }
     }
@@ -2466,4 +2468,399 @@ async fn a_reasoning_item_that_only_arrives_with_the_end_of_the_stream_still_com
     assert_eq!(items.len(), 1, "{items:?}");
     assert_eq!(items[0]["encrypted_content"], "sealed-9");
     assert_eq!(items[0]["id"], "rs_9");
+}
+
+// ── Asking the provider to say why the cache missed (lote 89) ─────────────
+//
+// Lote 88 closed with the prefix byte-identical call after call, the key
+// steady, and the cache still pinned at 9 600 — a claim only the provider can
+// settle. GPT-5.6+ answers `prompt_cache_diagnostics` when the request names
+// the response it is to be compared with (`prompt_cache_options.
+// comparison_response_id`), so the client remembers the last response of each
+// conversation and asks. The id is the conversation's own and never another's,
+// and a first call has nothing to name.
+
+/// Read one whole HTTP request off a socket: the head as it arrived, and the
+/// body once `content-length` bytes are in.
+async fn read_one_request(socket: &mut tokio::net::TcpStream) -> Captured {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = socket.read(&mut chunk).await.unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let len = text
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length: ")
+                        .or_else(|| line.strip_prefix("Content-Length: "))
+                })
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if text.len() >= head_end + 4 + len {
+                return Captured {
+                    head: text[..head_end].to_string(),
+                    body: text[head_end + 4..].to_string(),
+                };
+            }
+        }
+    }
+    Captured {
+        head: String::new(),
+        body: String::new(),
+    }
+}
+
+/// One answer a fake endpoint gives.
+struct Reply {
+    status: &'static str,
+    content_type: &'static str,
+    body: String,
+}
+
+impl Reply {
+    fn sse(body: impl Into<String>) -> Self {
+        Self {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            body: body.into(),
+        }
+    }
+
+    /// A refusal with a JSON body, the shape the subscription really answers a
+    /// field it does not know with: `400 {"detail":"Unsupported parameter: …"}`.
+    fn json(status: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: body.into(),
+        }
+    }
+}
+
+/// A server that answers `replies` in order, one per request, handing each
+/// captured request back as it arrives. Several calls of one conversation need
+/// several requests, and the interesting half of this lote is what the second
+/// one carries.
+async fn spawn_replies(replies: Vec<Reply>) -> (String, tokio::sync::mpsc::Receiver<Captured>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        for reply in replies {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let captured = read_one_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+                reply.status,
+                reply.content_type,
+                reply.body.len(),
+                reply.body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            if tx.send(captured).await.is_err() {
+                return;
+            }
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+/// The subscription's own path on a local stand-in.
+///
+/// `carries_codex_affinity` looks at the host OR at the Codex path, so a fake
+/// server under `/backend-api/codex` takes the production branch without a real
+/// call — the same trick `body_for` uses with `chatgpt.com`.
+fn subscription_config(base: &str) -> ProviderConfig {
+    config(&format!("{base}/backend-api/codex"))
+}
+
+/// One call of `conversation`, drained, returning the body it put on the wire.
+async fn call_and_capture(
+    client: &OpenAiResponsesClient,
+    conversation: &str,
+    text: &str,
+    captured: &mut tokio::sync::mpsc::Receiver<Captured>,
+) -> (Value, Vec<StreamEvent>) {
+    let input = ChatInput {
+        system: "be terse".into(),
+        messages: vec![ChatMessage::text("user", text)],
+        session_id: Some(conversation.to_string()),
+        ..Default::default()
+    };
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    let request = captured.recv().await.expect("the call reached the server");
+    let body = serde_json::from_str(&request.body).unwrap_or_else(|e| {
+        panic!("the request body is not JSON ({e}): {}", request.body);
+    });
+    (body, events)
+}
+
+const SSE_WITH_AN_ID: &str = concat!(
+    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}\n\n",
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hola\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}}\n\n",
+);
+
+#[tokio::test]
+async fn the_next_call_of_a_conversation_asks_to_be_compared_with_the_last_response() {
+    let _gate = diagnostics_gate();
+    let (base, mut captured) = spawn_replies(vec![
+        Reply::sse(SSE_WITH_AN_ID),
+        Reply::sse(SSE_WITH_AN_ID),
+        Reply::sse(SSE_WITH_AN_ID),
+    ])
+    .await;
+    let client = OpenAiResponsesClient::new(subscription_config(&base));
+
+    // The first call of a conversation has nothing to compare with, so it must
+    // not name one: a request that points at a response that does not exist is
+    // a diagnostics answer of `comparison_response_not_found` and nothing more.
+    let (first, _) = call_and_capture(&client, "conv-89-a", "hola", &mut captured).await;
+    assert!(
+        first.get("prompt_cache_options").is_none(),
+        "the first call names no comparison: {first}"
+    );
+
+    // The second one names the response the first one produced.
+    let (second, _) = call_and_capture(&client, "conv-89-a", "sigue", &mut captured).await;
+    assert_eq!(
+        second["prompt_cache_options"]["comparison_response_id"], "resp-1",
+        "the call after a finished response asks to be compared with it: {second}"
+    );
+
+    // And a different conversation never inherits it: two ids mixed would ask
+    // the provider about somebody else's prefix.
+    let (other, _) = call_and_capture(&client, "conv-89-b", "hola", &mut captured).await;
+    assert!(
+        other.get("prompt_cache_options").is_none(),
+        "ids do not cross conversations: {other}"
+    );
+}
+
+/// The diagnosis is OpenAI's, so it is asked of OpenAI's endpoints and of
+/// nobody else: any other `/responses` server would ignore the field at best
+/// and refuse the turn at worst.
+#[test]
+fn the_diagnosis_is_only_asked_of_openais_endpoints() {
+    // The subscription (today's Codex path) and the official API (lote 86).
+    assert!(asks_for_cache_diagnostics(
+        "https://chatgpt.com/backend-api/codex/responses"
+    ));
+    assert!(asks_for_cache_diagnostics(
+        "https://api.openai.com/v1/responses"
+    ));
+    // A local runtime, a self-hosted stand-in, somebody else's API.
+    assert!(!asks_for_cache_diagnostics(
+        "http://127.0.0.1:8080/v1/responses"
+    ));
+    assert!(!asks_for_cache_diagnostics(
+        "https://muse.example/v1/responses"
+    ));
+}
+
+/// The lock every test that cares whether `prompt_cache_options` is on the wire
+/// takes.
+///
+/// The endpoint's refusal is remembered for the whole process (a restricted
+/// variant refuses the field once and must not be asked again), so a test that
+/// provokes that refusal would silently disarm any other test running beside
+/// it in the same binary.
+fn diagnostics_gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ── A restricted endpoint that refuses the diagnosis (lote 89) ────────────
+//
+// The subscription is a variant of the Responses API, not the whole thing: it
+// answers a field it does not know with a 400 and refuses the entire turn
+// (`temperature`, `max_output_tokens` — both already handled that way). A
+// measurement is never worth a failed call, so a 400 that names the diagnostics
+// field is retried once without it, the refusal is remembered, and the person
+// never sees it.
+
+const REFUSED_DIAGNOSTICS: &str = "{\"detail\":\"Unsupported parameter: prompt_cache_options\"}";
+
+/// Puts the process-wide refusal back to "nobody has refused" on drop, so a
+/// failing assertion cannot leave every other test in this binary disarmed.
+struct RefusalForgotten;
+
+impl Drop for RefusalForgotten {
+    fn drop(&mut self) {
+        forget_refused_diagnostics();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_diagnostics_field_is_dropped_from_that_call_and_the_rest_of_the_process() {
+    let _gate = diagnostics_gate();
+    let _forgotten = RefusalForgotten;
+    forget_refused_diagnostics();
+    let (base, mut captured) = spawn_replies(vec![
+        // One call asks for nothing, the second asks and is refused, and the
+        // retry of that same second call is the third request.
+        Reply::sse(SSE_WITH_AN_ID),
+        Reply::json("400 Bad Request", REFUSED_DIAGNOSTICS),
+        Reply::sse(SSE_WITH_AN_ID),
+        Reply::sse(SSE_WITH_AN_ID),
+    ])
+    .await;
+    let client = OpenAiResponsesClient::new(subscription_config(&base));
+
+    let (first, _) = call_and_capture(&client, "conv-89-degrade", "hola", &mut captured).await;
+    assert!(
+        first.get("prompt_cache_options").is_none(),
+        "the first call names no comparison: {first}"
+    );
+
+    let (asked, events) =
+        call_and_capture(&client, "conv-89-degrade", "sigue", &mut captured).await;
+    assert_eq!(
+        asked["prompt_cache_options"]["comparison_response_id"], "resp-1",
+        "this is the call that asked and was refused: {asked}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::Error { .. })),
+        "no call of the person's may fail because of a diagnosis: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::Done { .. })),
+        "the ignored answer must still arrive: {events:?}"
+    );
+
+    // The retry: the same call, minus the field the endpoint refused.
+    let retry = captured
+        .recv()
+        .await
+        .expect("the refused call was repeated");
+    let retry: Value = serde_json::from_str(&retry.body).unwrap();
+    assert!(
+        retry.get("prompt_cache_options").is_none(),
+        "the refused field is dropped for this call: {retry}"
+    );
+    assert_eq!(
+        retry["input"], asked["input"],
+        "it is the same call, repeated without the field, not a different one: {retry}"
+    );
+
+    // And nothing else in this process asks again.
+    let (after, _) = call_and_capture(&client, "conv-89-degrade", "y ahora", &mut captured).await;
+    assert!(
+        after.get("prompt_cache_options").is_none(),
+        "the process remembers the refusal: {after}"
+    );
+}
+
+// ── The provider's own diagnosis, as structured fields (lote 89) ──────────
+//
+// Lote 88 could only write the provider's answer as text in the log. The book
+// has to say WHY per call — `type`, `reason`, how many tokens it could have
+// reused and how many it missed — because a jq over the ledger is what a live
+// session is read with (`informe-vibe-lote-89.md`, task 4).
+
+#[tokio::test]
+async fn every_diagnostic_type_the_provider_answers_with_reaches_the_caller() {
+    // (the object the endpoint sends, expected fields)
+    let cases = [
+        ("{\"type\":\"cache_hit\"}", "cache_hit", None, None, None),
+        (
+            "{\"type\":\"cache_miss\",\"reason\":\"tools_changed\",\
+             \"cache_missed_tokens\":5629,\"comparison_reusable_tokens\":5629}",
+            "cache_miss",
+            Some("tools_changed"),
+            Some(5629),
+            Some(5629),
+        ),
+        (
+            "{\"type\":\"comparison_response_not_found\"}",
+            "comparison_response_not_found",
+            None,
+            None,
+            None,
+        ),
+        (
+            "{\"type\":\"unavailable\"}",
+            "unavailable",
+            None,
+            None,
+            None,
+        ),
+    ];
+
+    for (answer, kind, reason, missed, reusable) in cases {
+        let sse = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"hola\"}}\n\n\
+             data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\
+             \"usage\":{{\"input_tokens\":30000,\"output_tokens\":10,\
+             \"input_tokens_details\":{{\"cached_tokens\":9600,\"cache_write_tokens\":4096}}}},\
+             \"prompt_cache_diagnostics\":{answer}}}}}\n\n"
+        );
+        let (base, _server) = spawn_replies(vec![Reply::sse(sse)]).await;
+        let client = OpenAiResponsesClient::new(subscription_config(&base));
+
+        let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+        let mut found = None;
+        let mut cached = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::CacheDiagnostics(diagnostics) => found = Some(diagnostics),
+                StreamEvent::CacheUsage { read, .. } => cached = read,
+                StreamEvent::Done { .. } | StreamEvent::Error { .. } => break,
+                _ => {}
+            }
+        }
+
+        let diagnostics = found.unwrap_or_else(|| panic!("{kind} never reached the caller"));
+        assert_eq!(diagnostics.kind, kind, "{answer}");
+        assert_eq!(diagnostics.reason.as_deref(), reason, "{answer}");
+        assert_eq!(diagnostics.cache_missed_tokens, missed, "{answer}");
+        assert_eq!(diagnostics.comparison_reusable_tokens, reusable, "{answer}");
+        assert_eq!(
+            diagnostics.cache_write_tokens,
+            Some(4096),
+            "the write count the provider reports travels with the diagnosis: {answer}"
+        );
+        assert_eq!(
+            cached,
+            Some(9600),
+            "the split still arrives as it did: {answer}"
+        );
+    }
+}
+
+/// A response that says nothing about the cache yields no diagnosis, and the
+/// caller must not be handed an empty one: `None` and "everything hit" are not
+/// the same answer.
+#[tokio::test]
+async fn a_response_without_diagnostics_produces_no_diagnosis_event() {
+    let (base, _server) = spawn_replies(vec![Reply::sse(SSE_CACHED)]).await;
+    let client = OpenAiResponsesClient::new(subscription_config(&base));
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::CacheDiagnostics(_))),
+        "{events:?}"
+    );
 }

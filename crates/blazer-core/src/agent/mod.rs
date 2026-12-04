@@ -4541,6 +4541,7 @@ impl Agent {
         let mut text = String::new();
         let mut cache_read = None;
         let mut cache_written = None;
+        let mut cache_diagnostics = None;
         let mut called_a_tool = false;
         while let Some(event) = rx.recv().await {
             match event {
@@ -4548,6 +4549,9 @@ impl Agent {
                 StreamEvent::CacheUsage { read, written } => {
                     cache_read = read;
                     cache_written = written;
+                }
+                StreamEvent::CacheDiagnostics(diagnostics) => {
+                    cache_diagnostics = Some(diagnostics);
                 }
                 StreamEvent::Done {
                     tokens_predicted,
@@ -4559,6 +4563,7 @@ impl Agent {
                         tokens_predicted as u64,
                         cache_read,
                         cache_written,
+                        cache_diagnostics.take(),
                     );
                     break;
                 }
@@ -6820,7 +6825,8 @@ impl Agent {
                 // One-shot call: no next turn, nothing to preserve it for.
                 blazer_common::llm::StreamEvent::Reasoning(_)
                 | blazer_common::llm::StreamEvent::Usage(_)
-                | blazer_common::llm::StreamEvent::CacheUsage { .. } => {}
+                | blazer_common::llm::StreamEvent::CacheUsage { .. }
+                | blazer_common::llm::StreamEvent::CacheDiagnostics(_) => {}
             }
         }
 

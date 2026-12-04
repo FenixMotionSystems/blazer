@@ -231,6 +231,10 @@ struct CallMeter {
     /// the same note the agent loop writes, computed on the side that talks to
     /// the provider (see `relay_cache_note`).
     cache: Option<blazer_common::cache_diag::CacheNote>,
+    /// What the provider itself answered about this call's cache, when it did
+    /// (lote 89): the reason for a miss is its to name, and this is the only
+    /// half of the story a server-mode session can read.
+    cache_diagnostics: Option<blazer_common::cache_diag::ProviderCacheDiagnostics>,
     /// Set when the provider said how long it took; otherwise the wall clock
     /// from the first event to the last is used.
     saw_done: bool,
@@ -246,6 +250,11 @@ impl CallMeter {
                 // which prices as a maximum rather than as a free call.
                 self.cached_input_tokens = *read;
                 self.cache_write_tokens = *written;
+            }
+            // The provider's own account of the same call: kept whole, because
+            // every field of it is a different next step (`informe-vibe-lote-89`).
+            StreamEvent::CacheDiagnostics(diagnostics) => {
+                self.cache_diagnostics = Some(diagnostics.clone());
             }
             StreamEvent::Done {
                 tokens_predicted,
@@ -291,6 +300,7 @@ impl CallMeter {
             cache_write_tokens: self.cache_write_tokens,
             latency_ms: self.latency_ms.or_else(|| Some(elapsed.as_millis() as u64)),
             cache: self.cache,
+            cache_diagnostics: self.cache_diagnostics,
         })
     }
 }
@@ -1451,6 +1461,10 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
             state.cache_written_tokens = written;
             SsePayload::Skip
         }
+        // Not the caller's business either: the diagnosis is booked on this
+        // side (`booked_stream`), and a chat-completions client has no field
+        // to put it in.
+        Some(StreamEvent::CacheDiagnostics(_)) => SsePayload::Skip,
         Some(StreamEvent::ToolCalls(calls)) => {
             state.had_tool_calls = true;
             let tool_calls: Vec<serde_json::Value> = calls
@@ -1556,6 +1570,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
                 cached_tokens = read;
                 cache_written_tokens = written;
             }
+            StreamEvent::CacheDiagnostics(_) => {}
             StreamEvent::Done {
                 tokens_predicted,
                 tokens_evaluated,
@@ -4818,6 +4833,63 @@ mod tests {
         // And a request that names no conversation has nothing to say.
         assert!(relay_cache_note(None, &rewritten).is_none());
         assert!(relay_cache_note(Some("   "), &rewritten).is_none());
+    }
+
+    /// The other half of that line, and the half only the provider can give: a
+    /// server-mode session books the diagnosis it was answered with, so `jq`
+    /// over the server's book says `type`, `reason` and the two counts.
+    #[tokio::test]
+    async fn a_relayed_calls_line_in_the_book_carries_the_providers_diagnosis() {
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        blazer_common::ledger::activate(dir.path());
+
+        let diagnosis = blazer_common::cache_diag::ProviderCacheDiagnostics {
+            kind: "cache_miss".into(),
+            reason: Some("tools_changed".into()),
+            cache_missed_tokens: Some(5_629),
+            comparison_reusable_tokens: Some(5_629),
+            cache_write_tokens: Some(4_096),
+        };
+        // The order a real Responses stream arrives in: the diagnosis with the
+        // terminal snapshot, then the split, then `Done`.
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(StreamEvent::CacheDiagnostics(diagnosis.clone()))
+            .await
+            .unwrap();
+        tx.send(StreamEvent::CacheUsage {
+            read: Some(0),
+            written: None,
+        })
+        .await
+        .unwrap();
+        tx.send(done(10, 29_734)).await.unwrap();
+        drop(tx);
+        let mut passed = booked_stream(
+            rx,
+            Some("relay-booked-diagnosis".into()),
+            None,
+            None,
+            "chatgpt".into(),
+            "gpt-6.2-sol".into(),
+            None,
+        );
+        while passed.recv().await.is_some() {}
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let entries: Vec<_> = blazer_common::ledger::Ledger::new(dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|entry| entry.session_id == "relay-booked-diagnosis")
+            .collect();
+        blazer_common::ledger::deactivate();
+        assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
+        assert_eq!(
+            entries[0].cache_diagnostics.as_ref(),
+            Some(&diagnosis),
+            "the provider's own account of the miss is booked, not only logged"
+        );
     }
 
     /// The line the server books for a relayed call carries the note: that is

@@ -1438,7 +1438,10 @@ pub(crate) async fn backend_complete_handler(
             // One-shot helper: no next turn to replay reasoning into, and no
             // surface on this path waiting for subscription windows. The cache
             // split is priced with the main turn, not with this call.
-            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::CacheUsage { .. } => {}
+            StreamEvent::Reasoning(_)
+            | StreamEvent::Usage(_)
+            | StreamEvent::CacheUsage { .. }
+            | StreamEvent::CacheDiagnostics(_) => {}
         }
     }
 

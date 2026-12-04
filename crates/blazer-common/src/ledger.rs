@@ -112,6 +112,18 @@ pub struct LedgerEntry {
     pub cost_source: CostSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheNote>,
+    /// What the provider itself answered about this call's cache, when it was
+    /// asked and answered (`prompt_cache_diagnostics`, GPT-5.6 and later).
+    ///
+    /// `cache` above is our side of the wire: whether the prefix we sent was
+    /// the same one the previous call sent. This is the other half, and the
+    /// only half that can say *why* — `tools_changed` or `model_changed` name
+    /// the cause, `comparison_response_not_found` says the response could not
+    /// be compared at all, and `cache_hit` with a small
+    /// `comparison_reusable_tokens` says the cut is the provider's own cache
+    /// point. Absent on providers that do not diagnose, and on old lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_diagnostics: Option<crate::cache_diag::ProviderCacheDiagnostics>,
 }
 
 impl LedgerEntry {
@@ -954,6 +966,7 @@ mod tests {
                 CostSource::Unknown
             },
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

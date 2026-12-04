@@ -294,6 +294,7 @@ mod tests {
             cost_usd: cost,
             cost_source: CostSource::Computed,
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

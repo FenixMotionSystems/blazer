@@ -644,6 +644,15 @@ pub enum StreamEvent {
         /// `None` outside LiteLLM and vLLM.
         written: Option<u64>,
     },
+    /// What the provider itself answered about the cache of this call, when it
+    /// answers anything (`prompt_cache_diagnostics`, GPT-5.6 and later).
+    ///
+    /// Emitted once per turn, before `Done`, next to `CacheUsage`: the split
+    /// says how much was cached, this says why it was not. Only a request that
+    /// names the response it wants to be compared with is answered, so a
+    /// provider that was not asked — or one that does not know the feature —
+    /// produces no event at all.
+    CacheDiagnostics(crate::cache_diag::ProviderCacheDiagnostics),
     Done {
         tokens_predicted: usize,
         tokens_evaluated: usize,

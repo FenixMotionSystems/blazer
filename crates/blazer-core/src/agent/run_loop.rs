@@ -1068,6 +1068,9 @@ impl Agent {
                 // said, which is not the same as zero.
                 let mut cache_read: Option<u64> = None;
                 let mut cache_written: Option<u64> = None;
+                // And what the provider itself said about that split, when it
+                // was asked for its own diagnosis (lote 89). Same reset.
+                let mut cache_diagnostics = None;
                 // Same reset for what the last call REPORTED: a call cut
                 // mid-stream (steer, pause, cancel) never says, and its partial
                 // turn must not carry the previous call's token counts (seen
@@ -1248,6 +1251,13 @@ impl Agent {
                             cache_read = read;
                             cache_written = written;
                         }
+                        // Its own account of the same call: the reason a prefix
+                        // that never moved still missed is its to name. Held
+                        // until the usage entry below is written, exactly as the
+                        // split is.
+                        StreamEvent::CacheDiagnostics(diagnostics) => {
+                            cache_diagnostics = Some(diagnostics);
+                        }
                         StreamEvent::Token { content } => {
                             full_response.push_str(&content);
                             for msg in parser.feed(&content) {
@@ -1387,6 +1397,7 @@ impl Agent {
                                     output_tokens,
                                     cache_read,
                                     cache_written,
+                                    cache_diagnostics.take(),
                                 );
                             }
                             total_duration_ms += duration_ms;

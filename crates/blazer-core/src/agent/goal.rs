@@ -229,7 +229,8 @@ async fn ask(
             | blazer_common::llm::StreamEvent::ToolCallDelta { .. }
             | blazer_common::llm::StreamEvent::Reasoning(_)
             | blazer_common::llm::StreamEvent::Usage(_)
-            | blazer_common::llm::StreamEvent::CacheUsage { .. } => {}
+            | blazer_common::llm::StreamEvent::CacheUsage { .. }
+            | blazer_common::llm::StreamEvent::CacheDiagnostics(_) => {}
         }
     }
     Ok(response)

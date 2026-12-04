@@ -1021,6 +1021,7 @@ mod tests {
             cost_usd: Some(0.001),
             cost_source: CostSource::Computed,
             cache: None,
+            cache_diagnostics: None,
         };
         let ledger_dir = Ledger::new(dir.path());
         ledger_dir.append(&call("a", 1)).unwrap();

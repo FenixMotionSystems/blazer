@@ -387,6 +387,51 @@ pub(crate) fn provider_cache_account(event: &Value) -> Option<String> {
     Some(parts.join(" "))
 }
 
+/// The provider's own account of this call's cache, as fields the book can
+/// hold.
+///
+/// The same `prompt_cache_diagnostics` object `provider_cache_account` prints,
+/// parsed once here so it can travel structurally: `type` says whether the
+/// prefix was reused, `reason` says why not when it was not, and the two token
+/// counts say what the miss cost and what the compared response could have
+/// given back. Read at any depth for the same reason the text reader is: the
+/// subscription is a restricted variant of the API and has not always put
+/// things where the documentation does.
+///
+/// `None` when the response carries no diagnosis with a `type` — a provider
+/// that says nothing is not a provider that hit.
+fn provider_cache_diagnostics(
+    event: &Value,
+) -> Option<crate::cache_diag::ProviderCacheDiagnostics> {
+    let diagnostics =
+        find_key(event, "prompt_cache_diagnostics").filter(|value| value.is_object())?;
+    let kind = diagnostics
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())?
+        .to_string();
+    let text = |key: &str| {
+        diagnostics
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let count = |key: &str| diagnostics.get(key).and_then(Value::as_u64);
+    Some(crate::cache_diag::ProviderCacheDiagnostics {
+        kind,
+        reason: text("reason"),
+        cache_missed_tokens: count("cache_missed_tokens"),
+        comparison_reusable_tokens: count("comparison_reusable_tokens"),
+        // The write side is not inside the diagnostics object in the docs: it
+        // rides in `input_tokens_details`, so it is searched for separately.
+        cache_write_tokens: count("cache_write_tokens")
+            .or_else(|| find_key(event, "cache_write_tokens").and_then(Value::as_u64)),
+    })
+}
+
 /// What goes in `prompt_cache_key`: the key the provider uses to find the
 /// prefix it cached for the previous call of this same conversation.
 ///
@@ -430,6 +475,144 @@ fn affinity_session(session_id: Option<&str>, session_parent: Option<&str>) -> O
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
+}
+
+/// The last response id of each conversation, so the call after it can ask the
+/// provider to compare against it.
+///
+/// The provider's own diagnosis is the only voice that can settle why a prefix
+/// that is identical call after call is still not reused (lote 88 left exactly
+/// that open). Asking for it is one field — `prompt_cache_options.
+/// comparison_response_id` — and the id it names is the previous response of
+/// this same conversation, never another's: two ids mixed would ask about
+/// somebody else's prefix and answer about it.
+///
+/// One map for the whole process, keyed by endpoint host and conversation,
+/// because the client that talks to the provider is shared across sessions
+/// (`RuntimeProvider.client`) and rebuilt per turn on some surfaces — the id
+/// has to outlive both.
+static LAST_RESPONSE_ID_BY_CONVERSATION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u64, String)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Insertion order, so the oldest conversation is the one evicted.
+static NEXT_RESPONSE_ID_SEQUENCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Bounded like every other per-conversation memory in the process.
+const LAST_RESPONSE_IDS_KEPT: usize = 256;
+
+/// The key one conversation's last response is remembered under.
+///
+/// The host is part of it: a response id means nothing to a different provider,
+/// and two of them can share a conversation id (the web's and a TUI's, a
+/// sub-agent's and its parent's).
+fn conversation_key(url: &str, conversation: &str) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_else(|| url.to_string());
+    format!("{host}|{conversation}")
+}
+
+/// The response the conversation ended with last time, when one is known.
+fn last_response_id_of(key: &str) -> Option<String> {
+    let map = LAST_RESPONSE_ID_BY_CONVERSATION.lock().ok()?;
+    map.get(key).map(|(_, id)| id.clone())
+}
+
+/// Remember the response this call ended with, for the conversation's next one.
+fn remember_response_id(key: &str, id: &str) {
+    let Ok(mut map) = LAST_RESPONSE_ID_BY_CONVERSATION.lock() else {
+        return;
+    };
+    let sequence = NEXT_RESPONSE_ID_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if map.len() >= LAST_RESPONSE_IDS_KEPT && !map.contains_key(key) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (sequence, _))| *sequence)
+            .map(|(key, _)| key.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key.to_string(), (sequence, id.to_string()));
+}
+
+/// Whether to ask this endpoint for its own account of the cache.
+///
+/// `prompt_cache_options` is OpenAI's, and the two paths that use it are the
+/// subscription (Codex's endpoint, `chatgpt.com/backend-api/codex`) and the
+/// official Responses API (`api.openai.com`, lote 86). Any other `/responses`
+/// endpoint is somebody else's server, where the field is ignored at best and a
+/// 400 at worst — and a diagnosis is never worth a failed call.
+///
+/// The subscription is a restricted variant of the API and may refuse the field
+/// outright; that is handled where the request is sent
+/// (`diagnostics_refused`), not here.
+fn asks_for_cache_diagnostics(url: &str) -> bool {
+    carries_codex_affinity(url)
+}
+
+/// Set once an endpoint has refused `prompt_cache_options`, for the rest of the
+/// process.
+///
+/// The subscription may answer
+/// `400 {"detail":"Unsupported parameter: prompt_cache_options"}`, and that is
+/// not a failure to retry with backoff: it is the endpoint telling us, once,
+/// that it has no diagnostics. Asking again on every call would cost one
+/// refused request per call, so the answer is remembered here and the field is
+/// simply not sent again.
+static DIAGNOSTICS_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn diagnostics_refused() -> bool {
+    DIAGNOSTICS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether this refusal is the endpoint saying it has no diagnostics.
+///
+/// A 400 that names the field is the documented shape; anything else — a 429, a
+/// 500, a 400 about `input` — is somebody else's problem and must travel to the
+/// caller untouched.
+fn refuses_cache_diagnostics(status: u16, detail: &str) -> bool {
+    status == 400
+        && (detail.contains("prompt_cache_options") || detail.contains("comparison_response_id"))
+}
+
+/// Remember that this endpoint refuses the field, and say so once, clearly.
+fn refuse_cache_diagnostics(detail: &str) {
+    let already = DIAGNOSTICS_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    if already {
+        return;
+    }
+    let body: String = detail.chars().take(300).collect();
+    tracing::warn!(
+        target: "blazer::cache",
+        "the endpoint refused prompt_cache_options.comparison_response_id: the call is being \
+         repeated without it, and this process will not ask again. Provider's answer: {body}"
+    );
+}
+
+/// Forget a refusal. Tests only: the memory is per process by design.
+#[cfg(test)]
+pub(crate) fn forget_refused_diagnostics() {
+    DIAGNOSTICS_REFUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `id` of the response a frame is about, when it names one.
+///
+/// `response.created` and `response.completed` both carry it
+/// (`response.id`). Read from either: the terminal snapshot is the one that
+/// makes a completed response comparable, and the created one is the fallback
+/// for an endpoint that closes the stream without repeating it.
+fn response_id_in(event: &Value) -> Option<&str> {
+    event
+        .get("response")
+        .and_then(|response| response.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
 }
 
 /// The header that hands a turn its sticky routing token.
@@ -851,6 +1034,13 @@ impl LlmProvider for OpenAiResponsesClient {
             input.session_id.as_deref(),
             input.session_parent.as_deref(),
         );
+        // What the provider's own diagnosis needs: the response this
+        // conversation ended with last time, and the key it is remembered
+        // under. `None` on the first call of a conversation — there is nothing
+        // to compare it with yet — so the field never rides a request that has
+        // no earlier response to name.
+        let conversation = cache_key.as_deref().map(|key| conversation_key(&url, key));
+        let comparison_response_id = conversation.as_deref().and_then(last_response_id_of);
         // The ids the subscription routes and caches by, and the turn's
         // sticky-routing token. Both are per-request here because the provider
         // config (and the client built from it) is shared by every session and
@@ -905,6 +1095,16 @@ impl LlmProvider for OpenAiResponsesClient {
             });
             if let Some(key) = cache_key {
                 body["prompt_cache_key"] = json!(key);
+            }
+            // Ask the provider to audit this call against the response the last
+            // one produced. Setting it only requests diagnostics: the docs are
+            // explicit that it loads no earlier conversation and changes no
+            // caching behaviour, so this is a measurement, not a lever.
+            if let (Some(id), true) = (
+                comparison_response_id.as_deref(),
+                asks_for_cache_diagnostics(&url) && !diagnostics_refused(),
+            ) {
+                body["prompt_cache_options"] = json!({ "comparison_response_id": id });
             }
             if !input.system.trim().is_empty() {
                 body["instructions"] = json!(input.system);
@@ -991,90 +1191,120 @@ impl LlmProvider for OpenAiResponsesClient {
             let head = request_head_fingerprint(&body);
             tracing::info!(target: "blazer::cache", model = %model, "request head: {head}");
 
-            let mut request = http.post(&url).json(&body);
-            if !api_key.trim().is_empty() {
-                request = request.bearer_auth(&api_key);
-            }
-            request = crate::llm::apply_extra_headers(request, &extra_headers);
-            request = crate::llm::apply_opencode_session_header(
-                request,
-                &url,
-                session_id.as_deref(),
-                &extra_headers,
-            );
-            if carries_codex_affinity(&url) {
-                request = apply_affinity_headers(
-                    request,
-                    affinity_session.as_deref(),
-                    turn_state.as_deref(),
-                );
-            }
-
+            // The request is rebuilt from `body` on each attempt, so the one
+            // refusal worth repeating — an endpoint that does not know the
+            // diagnostics field — can drop it and send the SAME call again.
+            let mut asking_for_diagnostics = body.get("prompt_cache_options").is_some();
             // The first-byte limit starts with the request and covers the wait
             // for the response head too. Cancellable, so a pause need not wait
             // out a long prefill.
             let mut clock = crate::stream_guard::StreamClock::start(stream_limits);
-            let sent = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    debug!("responses: cancelled before the response");
-                    let _ = tx
-                        .send(StreamEvent::Done {
-                            tokens_predicted: 0,
-                            tokens_evaluated: 0,
-                            duration_ms: start.elapsed().as_millis() as u64,
-                            finish_reason: None,
-                        })
-                        .await;
-                    return;
+            let response = loop {
+                let mut request = http.post(&url).json(&body);
+                if !api_key.trim().is_empty() {
+                    request = request.bearer_auth(&api_key);
                 }
-                sent = tokio::time::timeout_at(clock.deadline(), request.send()) => sent,
-            };
-            let sent = match sent {
-                Ok(sent) => sent,
-                Err(_) => {
-                    let _ = tx
-                        .send(StreamEvent::Error {
-                            message: clock.stall_message(),
-                        })
-                        .await;
-                    return;
+                request = crate::llm::apply_extra_headers(request, &extra_headers);
+                request = crate::llm::apply_opencode_session_header(
+                    request,
+                    &url,
+                    session_id.as_deref(),
+                    &extra_headers,
+                );
+                if carries_codex_affinity(&url) {
+                    request = apply_affinity_headers(
+                        request,
+                        affinity_session.as_deref(),
+                        turn_state.as_deref(),
+                    );
                 }
-            };
-            let response = match sent {
-                Ok(response) => response,
-                Err(e) => {
-                    let _ = tx
-                        .send(StreamEvent::Error {
-                            message: format!("responses request failed: {e}"),
-                        })
-                        .await;
-                    return;
+
+                let sent = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        debug!("responses: cancelled before the response");
+                        let _ = tx
+                            .send(StreamEvent::Done {
+                                tokens_predicted: 0,
+                                tokens_evaluated: 0,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                finish_reason: None,
+                            })
+                            .await;
+                        return;
+                    }
+                    sent = tokio::time::timeout_at(clock.deadline(), request.send()) => sent,
+                };
+                let sent = match sent {
+                    Ok(sent) => sent,
+                    Err(_) => {
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: clock.stall_message(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let response = match sent {
+                    Ok(response) => response,
+                    Err(e) => {
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: format!("responses request failed: {e}"),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                // The turn's sticky-routing token, if this answer carried one:
+                // the endpoint hands it out on the turn's first request and
+                // every later request of the same turn must replay it. Read
+                // before the status check because a refusal is still part of
+                // the turn's routing.
+                if let Some(state) = turn_state.as_deref() {
+                    if let Some(token) = response
+                        .headers()
+                        .get(TURN_STATE_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                    {
+                        state.remember(token);
+                    }
                 }
-            };
-            // The turn's sticky-routing token, if this answer carried one: the
-            // endpoint hands it out on the turn's first request and every later
-            // request of the same turn must replay it. Read before the status
-            // check because a refusal is still part of the turn's routing.
-            if let Some(state) = turn_state.as_deref() {
-                if let Some(token) = response
-                    .headers()
-                    .get(TURN_STATE_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                {
-                    state.remember(token);
+                // Before the first token on purpose: the bar should update
+                // while the answer is still being written.
+                let windows = crate::usage::windows_from_codex_headers(response.headers());
+                if response.status().is_success() {
+                    if !windows.is_empty() {
+                        let _ = tx.send(StreamEvent::Usage(windows)).await;
+                    }
+                    break response;
                 }
-            }
-            // Before the status check on purpose: a 429 is exactly the moment
-            // the user most needs to see what is left and when it comes back.
-            let windows = crate::usage::windows_from_codex_headers(response.headers());
-            if !windows.is_empty() {
-                let _ = tx.send(StreamEvent::Usage(windows.clone())).await;
-            }
-            if !response.status().is_success() {
                 let status = response.status().as_u16();
                 let hint = crate::llm::retry_hint_prefix(response.headers());
                 let detail = response.text().await.unwrap_or_default();
+                // The one refusal worth repeating: the endpoint does not know
+                // the diagnostics field. It costs the person nothing — the
+                // same call goes out again without it — and the answer is
+                // remembered for the rest of the process.
+                if asking_for_diagnostics && refuses_cache_diagnostics(status, &detail) {
+                    refuse_cache_diagnostics(&detail);
+                    asking_for_diagnostics = false;
+                    if let Some(body) = body.as_object_mut() {
+                        body.remove("prompt_cache_options");
+                    }
+                    // The refused attempt does not count against this call's
+                    // clock: the person is waiting for an answer, not for a
+                    // diagnostic.
+                    clock = crate::stream_guard::StreamClock::start(stream_limits);
+                    continue;
+                }
+                // Every other refusal travels untouched. Read before the status
+                // check on purpose: a 429 is exactly the moment the user most
+                // needs to see what is left and when it comes back.
+                if !windows.is_empty() {
+                    let _ = tx.send(StreamEvent::Usage(windows.clone())).await;
+                }
                 // The body of a refusal says exactly which field the endpoint
                 // did not accept, and it was the one thing the capture did not
                 // keep — so a 400 could only be read off the user's screen,
@@ -1094,7 +1324,7 @@ impl LlmProvider for OpenAiResponsesClient {
                     })
                     .await;
                 return;
-            }
+            };
 
             let mut stream = response.bytes_stream();
             let mut buf = String::new();
@@ -1118,6 +1348,11 @@ impl LlmProvider for OpenAiResponsesClient {
             // Did any delta actually reach the caller? Drives the salvage at
             // `response.completed` — see the comment there.
             let mut emitted_text = false;
+            // The id this call's response goes by, when the endpoint names one.
+            // Kept from `response.created` so a stream that closes without the
+            // terminal snapshot's copy still leaves the conversation something
+            // to be compared with next time.
+            let mut current_response_id: Option<String> = None;
             // Same question for the reasoning summary, which some providers
             // stream and others only deliver whole on `output_item.done`.
             let mut emitted_reasoning = false;
@@ -1561,6 +1796,16 @@ impl LlmProvider for OpenAiResponsesClient {
                                 }
                             }
                         }
+                        "response.created" => {
+                            // The response exists and has a name. Held as the
+                            // fallback for a terminal event that does not repeat
+                            // it, and not remembered yet: a call that dies
+                            // half-way should not make the next one compare
+                            // itself against an answer nobody finished.
+                            if current_response_id.is_none() {
+                                current_response_id = response_id_in(&event).map(str::to_string);
+                            }
+                        }
                         "response.completed" | "response.incomplete" => {
                             // The terminal event carries the whole
                             // response, not just the usage — and
@@ -1602,6 +1847,18 @@ impl LlmProvider for OpenAiResponsesClient {
                             // of the turn, which is precisely the loss the
                             // sealed round-trip exists to prevent.
                             salvage_final_reasoning(&event, &mut encrypted_items);
+                            // Remember what this call's response was called, so
+                            // the conversation's next request can ask the
+                            // provider to compare the two. Before `Done`: the
+                            // caller may start the next call the moment it
+                            // reads the end of this stream.
+                            if let Some(conversation) = conversation.as_deref() {
+                                if let Some(id) = response_id_in(&event)
+                                    .or(current_response_id.as_deref())
+                                {
+                                    remember_response_id(conversation, id);
+                                }
+                            }
                             // The provider's own account of the cache, when it
                             // gives one: the reason for a miss is its to name.
                             if let Some(account) = provider_cache_account(&event) {
@@ -1610,6 +1867,15 @@ impl LlmProvider for OpenAiResponsesClient {
                                     model = %model,
                                     "provider cache account: {account}; {head}"
                                 );
+                            }
+                            // And the same answer as fields, so the book can
+                            // hold it: `type`, `reason` and the two counts are
+                            // what a `jq` over the ledger reads after a live
+                            // session (lote 89).
+                            if let Some(diagnostics) = provider_cache_diagnostics(&event) {
+                                let _ = tx
+                                    .send(StreamEvent::CacheDiagnostics(diagnostics))
+                                    .await;
                             }
                             if let Some(usage) = event
                                 .get("response")

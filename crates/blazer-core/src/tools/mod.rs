@@ -1131,6 +1131,7 @@ impl ToolExecutor {
             cost_usd,
             cost_source,
             cache: None,
+            cache_diagnostics: None,
         });
     }
 

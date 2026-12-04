@@ -194,6 +194,65 @@ pub enum Verdict {
     LostAfterReopen { gap_ms: Option<u64> },
 }
 
+/// What the provider itself answered about the cache of one call
+/// (`prompt_cache_diagnostics`, GPT-5.6 and later).
+///
+/// This is the provider's own account of a miss, and it outranks anything
+/// inferred from our side of the wire: `tools_changed` says the tool list moved,
+/// `model_changed` says the model did, and `cache_hit` with a small reusable
+/// prefix says the cut is where the provider chose to put the cache point.
+/// It is only asked for, never acted on (`prompt_cache_options.
+/// comparison_response_id` requests a diagnosis and changes no caching
+/// behaviour), which is why it belongs in the book next to the reply it
+/// explains.
+///
+/// Every field but `kind` is optional: the docs print `reason` only when a miss
+/// has one, and a restricted endpoint has not always sent the token counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCacheDiagnostics {
+    /// `cache_hit`, `cache_miss`, `comparison_response_not_found` or
+    /// `unavailable`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Why it missed, when the provider says: `model_changed`,
+    /// `prompt_cache_key_changed`, `service_tier_changed`, `tools_changed`,
+    /// `text_format_changed`, `reasoning_effort_changed`, `verbosity_changed`,
+    /// `context_compacted`, `input_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Prompt tokens this call had to read fresh against the compared response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_missed_tokens: Option<u64>,
+    /// Tokens of the compared response that could have been reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_reusable_tokens: Option<u64>,
+    /// Tokens written into the cache, when the provider counts the write side
+    /// apart from the read side (`input_tokens_details.cache_write_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl ProviderCacheDiagnostics {
+    /// One line for a log: the type, the reason when there is one, and the two
+    /// token counts that make the answer readable next to `cached=`/`input=`.
+    pub fn describe(&self) -> String {
+        let mut line = format!("type={}", self.kind);
+        if let Some(reason) = self.reason.as_deref() {
+            line.push_str(&format!(" reason={reason}"));
+        }
+        if let Some(missed) = self.cache_missed_tokens {
+            line.push_str(&format!(" cache_missed_tokens={missed}"));
+        }
+        if let Some(reusable) = self.comparison_reusable_tokens {
+            line.push_str(&format!(" comparison_reusable_tokens={reusable}"));
+        }
+        if let Some(written) = self.cache_write_tokens {
+            line.push_str(&format!(" cache_write_tokens={written}"));
+        }
+        line
+    }
+}
+
 /// A drop of more than this many percentage points against the previous call's
 /// hit rate is worth a warning.
 pub const DROP_THRESHOLD: f64 = 0.40;

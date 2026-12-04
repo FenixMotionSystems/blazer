@@ -246,7 +246,8 @@ pub(crate) async fn ocr_handler(
                 // turn's bill.
                 Some(StreamEvent::Reasoning(_))
                 | Some(StreamEvent::Usage(_))
-                | Some(StreamEvent::CacheUsage { .. }) => {}
+                | Some(StreamEvent::CacheUsage { .. })
+                | Some(StreamEvent::CacheDiagnostics(_)) => {}
             }
         }
         pages.push(OcrPageOut {

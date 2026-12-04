@@ -880,7 +880,10 @@ pub(crate) async fn complete_with_handle_in_slot(
             // One-shot helper: no next turn to replay reasoning into, and no
             // surface here waiting for subscription windows. The cache split
             // is priced with the main turn.
-            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::CacheUsage { .. } => {}
+            StreamEvent::Reasoning(_)
+            | StreamEvent::Usage(_)
+            | StreamEvent::CacheUsage { .. }
+            | StreamEvent::CacheDiagnostics(_) => {}
         }
     }
 

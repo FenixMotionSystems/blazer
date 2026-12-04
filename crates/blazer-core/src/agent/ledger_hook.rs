@@ -93,6 +93,7 @@ impl Agent {
         output_tokens: u64,
         cached: Option<u64>,
         written: Option<u64>,
+        diagnostics: Option<cache_diag::ProviderCacheDiagnostics>,
     ) {
         let Some((fingerprint, started, note)) = self.cache_trace.pending.take() else {
             return;
@@ -191,6 +192,9 @@ impl Agent {
                 cost_usd,
                 cost_source,
                 cache: note,
+                // The provider's own account of the same call, when it gave
+                // one: `cache` is our side of the wire, this is theirs.
+                cache_diagnostics: diagnostics,
             });
         }
 
@@ -290,6 +294,73 @@ mod tests {
         assert!(
             e.cache.is_none(),
             "the first call of a session has nothing to compare with"
+        );
+    }
+
+    /// The provider's own diagnosis reaches the book as fields, not only as a
+    /// line in the log.
+    ///
+    /// Lote 88 could say `prefix intact; 25/27 messages shared` and nothing
+    /// else: the why was the provider's to give, and there was nowhere to put
+    /// it. A `jq` over the ledger is how a live session is read afterwards, so
+    /// the answer has to be a field per call, next to the note.
+    #[tokio::test]
+    async fn a_finished_call_books_the_providers_own_diagnosis() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let diagnosis = blazer_common::cache_diag::ProviderCacheDiagnostics {
+            kind: "cache_miss".into(),
+            reason: Some("input_changed".into()),
+            cache_missed_tokens: Some(9_600),
+            comparison_reusable_tokens: Some(9_600),
+            cache_write_tokens: Some(4_096),
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            StreamEvent::CacheUsage {
+                read: Some(0),
+                written: None,
+            },
+            StreamEvent::CacheDiagnostics(diagnosis.clone()),
+            StreamEvent::Done {
+                tokens_predicted: 200,
+                tokens_evaluated: 29_734,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("ledger-diagnosis-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = ledger::activation_lock().lock().await;
+        ledger::activate(ledger_dir.path());
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|e| e.session_id == "ledger-diagnosis-test")
+            .collect();
+        assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
+        assert_eq!(
+            entries[0].cache_diagnostics.as_ref(),
+            Some(&diagnosis),
+            "the why of the miss goes in the book, field by field"
         );
     }
 

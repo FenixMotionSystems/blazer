@@ -1231,6 +1231,7 @@ mod tests {
                 CostSource::Unknown
             },
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

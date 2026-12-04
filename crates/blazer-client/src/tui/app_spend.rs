@@ -451,6 +451,7 @@ mod tests {
             cost_usd: cost,
             cost_source: source,
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

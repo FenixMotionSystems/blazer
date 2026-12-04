@@ -359,7 +359,8 @@ async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
                 | StreamEvent::ToolCalls(_)
                 | StreamEvent::ToolCallDelta { .. }
                 | StreamEvent::Usage(_)
-                | StreamEvent::CacheUsage { .. } => {}
+                | StreamEvent::CacheUsage { .. }
+                | StreamEvent::CacheDiagnostics(_) => {}
             }
         }
         (out, error)

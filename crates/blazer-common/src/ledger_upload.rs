@@ -262,6 +262,7 @@ mod tests {
             cost_usd: Some(0.01),
             cost_source: CostSource::Computed,
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

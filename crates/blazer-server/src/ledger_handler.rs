@@ -225,6 +225,10 @@ pub(crate) struct RelayedCall {
     /// Where this request's prefix stood next to the conversation's previous
     /// one, computed on this side of the wire (see `relay::relay_cache_note`).
     pub cache: Option<blazer_common::cache_diag::CacheNote>,
+    /// What the provider itself said about the cache of this call, when it was
+    /// asked for its own diagnosis (lote 89). The other half of the story: the
+    /// note above is our side, this one is theirs.
+    pub cache_diagnostics: Option<blazer_common::cache_diag::ProviderCacheDiagnostics>,
 }
 
 impl RelayedCall {
@@ -267,6 +271,7 @@ impl RelayedCall {
             cost_usd,
             cost_source,
             cache: self.cache.clone(),
+            cache_diagnostics: self.cache_diagnostics.clone(),
         }
     }
 }
@@ -471,6 +476,7 @@ mod tests {
             cost_usd: Some(0.01),
             cost_source: CostSource::Computed,
             cache: None,
+            cache_diagnostics: None,
         }
     }
 
@@ -626,6 +632,7 @@ mod tests {
             cache_write_tokens: None,
             latency_ms: Some(1_200),
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

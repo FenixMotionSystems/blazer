@@ -8655,6 +8655,7 @@ mod tests {
                 blazer_common::ledger::CostSource::Unknown
             },
             cache: None,
+            cache_diagnostics: None,
         }
     }
 

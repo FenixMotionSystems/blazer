@@ -177,7 +177,8 @@ impl App {
                         // turn rather than from a compaction.
                         StreamEvent::Reasoning(_)
                         | StreamEvent::Usage(_)
-                        | StreamEvent::CacheUsage { .. } => {}
+                        | StreamEvent::CacheUsage { .. }
+                        | StreamEvent::CacheDiagnostics(_) => {}
                     }
                 }
                 Ok(content)
@@ -299,7 +300,8 @@ impl App {
                         // belongs to the turn's bill for the same reason.
                         StreamEvent::Reasoning(_)
                         | StreamEvent::Usage(_)
-                        | StreamEvent::CacheUsage { .. } => {}
+                        | StreamEvent::CacheUsage { .. }
+                        | StreamEvent::CacheDiagnostics(_) => {}
                     }
                 }
                 title_from_completion(&content)

@@ -2200,7 +2200,8 @@ async fn describe_image_with_vision(
             | Some(StreamEvent::ToolCallDelta { .. })
             | Some(StreamEvent::Reasoning(_))
             | Some(StreamEvent::Usage(_))
-            | Some(StreamEvent::CacheUsage { .. }) => {}
+            | Some(StreamEvent::CacheUsage { .. })
+            | Some(StreamEvent::CacheDiagnostics(_)) => {}
         }
     }
     let text = text.trim().to_string();
