@@ -8,12 +8,10 @@
 //!   cargo test -p blazer-rag --test real_embedder -- --nocapture
 //! ```
 //!
-//! The assertions are the queries that measurably failed before hybrid search
-//! existed. Vector similarity alone put the document introducing `ILSpy` at rank
-//! 23 of 4,400 chunks, and never surfaced a document whose subject was an
-//! unusual product name at all — both are rare tokens, which is exactly what an
-//! embedding compresses away. A unit test cannot catch that: it needs a real
-//! embedder and a corpus with real vocabulary.
+//! The assertions are the queries that are hard for embeddings: a rare tool
+//! name, a product name the corpus mentions once, and a budget table that has to
+//! beat the prose around it on a paraphrased question. A unit test cannot catch
+//! that: it needs a real embedder and a corpus with real vocabulary.
 
 mod common;
 

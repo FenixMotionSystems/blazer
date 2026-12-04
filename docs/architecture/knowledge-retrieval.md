@@ -1,167 +1,168 @@
-# Recuperación de conocimiento (RAG)
+# Knowledge retrieval (RAG)
 
-**Estado:** implementado 2026-08-02
+`knowledge_search` does not answer questions: it **returns leads**. The model uses
+them to decide what to open next with `knowledge_read`. Everything below is built
+around that: if the result is a batch meant to point at readings, what matters is
+that the right chunk **is in the batch**, not that it ranks first. It is recall, not
+precision.
 
-`knowledge_search` no contesta preguntas: **devuelve pistas**. El modelo las usa
-para decidir qué abrir después con `knowledge_read`. Todo lo que sigue está
-diseñado alrededor de esa idea, y varias decisiones sólo tienen sentido con ella
-delante — si el resultado es un lote para orientar lecturas, lo que importa es
-que el chunk bueno **esté en el lote**, no que salga el primero. Es recall, no
-precisión en la cabeza.
+The store is Blazer's own (`crates/blazer-rag`). LanceDB was removed on 2026-09-27:
+Blazer's store matched it query for query on the quality bench (MRR 0.769) at
+~25 ms per search instead of ~430, without the 257 crates it pulled in.
 
-## Las dos búsquedas
+## One store, vectors only
 
-El store corre **las dos mitades y las fusiona** con reciprocal rank fusion
-(BM25 + vectorial, nativo de LanceDB):
+There is **no lexical half**. LanceDB's BM25 was fused with the vectors through
+reciprocal rank fusion, and the bench of 2026-09-19 measured that fusion *lowering*
+MRR from 0.769 to 0.608 on a real corpus. It went with LanceDB, and
+`VectorStore::query` still takes the query text: `query_text` is accepted and
+ignored until a measurement says a lexical half earns its place. Do not read the
+older design as current — there is no hybrid search to tune.
 
-| | acierta en | falla en |
+What a vector store does well, and where it fails:
+
+| | gets it right | fails at |
 |---|---|---|
-| **Vectorial** | vocabulario distinto — "dispositivos físicos" encuentra un documento que dice "surfaces" | **tokens raros**: los comprime junto a todo lo demás |
-| **BM25** | nombres propios, formatos, identificadores | paráfrasis: no encuentra lo que no se nombra |
+| **Vectorial** | different vocabulary — "physical devices" finds a document that says "surfaces" | **rare tokens**: an identifier, a product name, a format; an embedding compresses it into everything else |
 
-Fallan en direcciones opuestas, y ese es el motivo de tenerlas juntas. Lo raro
-es lo que más señal lleva en documentación técnica, y es precisamente lo que un
-embedding tira. Medido sobre 4.269 chunks de un proyecto real:
+That is the honest trade. An identifier you already know is found faster with
+`grep`; this tool is for when you do not know what the project calls the thing.
 
-| consulta | sólo vectorial | híbrido |
-|---|---|---|
-| decompilación con `ILSpy` | 23 | **4** |
-| estado del importador de SimHub | fuera de los 200 | **3** |
-| presupuesto de memoria del volante | no aparecía | **2** |
+## On disk: segments and a manifest
 
-El tercero es el más ilustrativo: ese chunk **estaba indexado todo el tiempo**.
-La respuesta era una tabla de presupuesto, y las tablas pierden contra la prosa
-cuando la pregunta está parafraseada.
+One directory per index (`<root>/segstore/<table>/`):
 
-Hay un test que lo verifica contra un embedder real
-(`crates/blazer-rag/tests/real_embedder.rs`); se salta solo si no se le dan
-`BLAZER_RAG_E2E_URL` y `BLAZER_RAG_E2E_DOCS`.
+```text
+manifest.json     ← which segments exist and which sources are dead. Writing it IS the commit
+seg-000001.bin    ← written once, never touched again
+seg-000002.bin
+```
 
-**Degrada, no rompe.** Sin índice BM25, con consulta vacía, o si la consulta
-híbrida falla, cae a vectorial pura. Un store creado antes de este cambio sigue
-funcionando sin tocarlo.
+- A write **adds a segment**, then commits a new manifest (temp file + rename,
+  atomic on POSIX: a power cut leaves the old manifest, never half of one).
+- Replacing or deleting a source writes a **tombstone** in the manifest: that
+  source's chunks in every earlier segment are dead. Segments are never rewritten,
+  so a re-ingest costs an append, not a rewrite.
+- The vector dimension is fixed by the first write and checked on every write and
+  query after it, so changing the embedding model fails loudly instead of silently
+  comparing incompatible vectors.
 
-## Qué no esperar
+Search is two-stage: a sweep over the **1-bit signs of the leading 256 dimensions**
+(XOR + popcount, all in RAM) keeps 1,000 candidates, and exact distances rank those.
+An index of 1,000 chunks or fewer skips the sweep and is scanned exactly.
 
-- **Los resúmenes puntúan por debajo de los pasajes concretos.** Un párrafo de
-  introducción o una tabla comparativa son abstractos; la consulta hace match
-  con lo concreto. Por eso una pregunta amplia ("qué tipos de X hay") necesita
-  más `top_k` que una estrecha, y por eso el defecto es 12 y no 5.
-- **No encontrar algo no prueba que no esté.** Es la forma en que una búsqueda
-  engaña, y la descripción de la tool lo dice explícitamente.
-- **Un identificador que ya conoces se encuentra antes con `grep`.** Esta
-  herramienta es para cuando no sabes cómo lo llama el proyecto.
+## Isolation: `IndexKey(project, scope)`
 
-## Aislamiento: `IndexKey(proyecto, scope)`
+One index per key, and the name carries a **stable FNV-1a hash of the exact
+inputs**.
 
-Una tabla por clave, y el nombre lleva un **hash FNV-1a estable de las entradas
-exactas**.
+The raw slug is not an identity: `slugify` folds `"Fenix Mixer"`, `"Fénix-Mixer"`
+and `"fenix.mixer"` onto the same `fenix-mixer`, and a host that is not the server
+(a local one, keying by directory name) has no uniqueness guarantee at all. Two
+projects sharing an index is the worst failure available: nothing raises, search
+keeps working, and it answers with the other repository's documents.
 
-El slug crudo no vale como identidad: `slugify` pliega `"Fenix Mixer"`,
-`"Fénix-Mixer"` y `"fenix.mixer"` sobre el mismo `fenix-mixer`, y un host que no
-sea el servidor (uno local, indexando por nombre de carpeta) no garantiza
-unicidad ninguna. Dos proyectos compartiendo tabla es el peor fallo disponible:
-no salta nada, la búsqueda sigue funcionando y contesta con los documentos del
-otro repositorio.
+FNV and not `DefaultHasher`, **on purpose**: the value ends up as a directory name
+on disk, and `DefaultHasher`'s output is not stable across Rust versions — a
+toolchain upgrade would orphan every index. A test pins the digit, so changing the
+algorithm has to be deliberate.
 
-FNV y no `DefaultHasher` **a propósito**: ese valor acaba siendo un nombre de
-directorio en disco, y la salida de `DefaultHasher` no es estable entre
-versiones de Rust — una actualización de toolchain dejaría huérfano cada índice.
-Un test fija el dígito para que cambiar el algoritmo tenga que ser deliberado.
+**Scopes:** `knowledge` (the project's documentation) and `memory` (the agent's own
+notes and decisions). They are separate because they answer different questions and
+a loose note must never answer a question about the code. `knowledge_search` queries
+**both in one call** — making the model guess which one to look at would cost it a
+turn — but returns them in labelled sections, because what the model needs is
+**provenance**. Memory gets a quarter of the batch (capped at 5): it should inform
+the answer, not bury it.
 
-**Scopes:** `knowledge` (documentación del proyecto) y `memory` (notas y
-decisiones del agente). Van separados porque responden a preguntas distintas y
-una nota suelta nunca debe contestar una pregunta sobre el código.
-`knowledge_search` consulta **ambos en una sola llamada** —hacer que el agente
-adivine cuál mirar le costaría un turno— pero los devuelve en secciones
-etiquetadas: lo que el modelo necesita es **procedencia**, no dos herramientas.
-La memoria se lleva un cuarto del lote (tope 5): debe informar la respuesta, no
-taparla.
+`knowledge_search` returns 12 chunks unless the caller asks for another count
+(at most 50). Deliberately generous: narrow questions are answered within the first
+5 hits, but broad ones ("what kinds of X are planned") put the answering chunk at
+rank 7-11, because overview tables and intros are abstract and lose to concrete
+passages.
 
-## Troceado
+## Chunking
 
-Cortar por presupuesto de bytes parte palabras: `"hola"` llega como `"ho"`. El
-corte baja una escalera de fronteras — **párrafo → línea → frase → cláusula →
-palabra** — y sólo entonces corta duro (base64, una línea minificada, una URL).
+Cutting by byte budget splits words: `"hola"` arrives as `"ho"`. The cut walks down
+a ladder of boundaries — **paragraph → line → sentence → clause → word** — and only
+then cuts hard (base64, a minified line, a URL).
 
-Cada nivel tiene su relleno mínimo propio, porque un trozo corto sólo compensa
-si la frontera aporta algo: un salto de párrafo es una unidad semántica real y
-merece tomarse al 25% del presupuesto; una frontera de palabra no aporta nada
-extra y tiene que caer cerca del final.
+Each level has its own minimum fill, because a short chunk only pays if the boundary
+buys something: a paragraph break is a real semantic unit and is worth taking at 25%
+of the budget; a word boundary adds nothing and has to fall near the end.
 
-Detalles que importan:
+Details that matter:
 
-- **Fin de frase exige espacio detrás**, o `v1.2` y `main.rs` se leen como final
-  de frase y el corte cae dentro del número de versión.
-- **Cada ventana repite su cabecera**, salvo que la cabecera se coma el
-  presupuesto que debe etiquetar. Antes sólo la primera la llevaba, así que un
-  chunk recuperado de la mitad de una sección llegaba sin decir de dónde era.
-- **Una cabecera sin cuerpo se fusiona con la sección siguiente** como miga de
-  pan. Sola se convertía en un chunk que puntuaba alto en cualquier consulta del
-  tema (es *todo* título) sin contestar nada: una plaza del lote desperdiciada.
+- **A sentence end needs a space after it**, or `v1.2` and `main.rs` read as the end
+  of a sentence and the cut lands inside a version number.
+- **Every window repeats its heading**, unless the heading would eat the budget it
+  is meant to label. Otherwise a chunk recovered from the middle of a section
+  arrives without saying where it came from.
+- **A heading with no body merges into the section after it**, as a breadcrumb. On
+  its own it became a chunk that scored high on any query about the topic (it is
+  *all* title) and answered nothing: one retrieval slot wasted.
 
-`truncate_on_boundary` aplica la misma escalera a cualquier texto que se recorte
-antes de llegar al modelo. Ahí la regla se invierte: truncar ocurre **una vez y
-no se reanuda**, así que un corte corto y limpio siempre gana a uno largo y
-roto, y cuando la escalera se agota retrocede a la última palabra entera.
+`truncate_on_boundary` applies the same ladder to any text trimmed before it reaches
+the model. There the rule inverts: truncation happens **once and does not resume**,
+so a short clean cut always beats a long broken one, and when the ladder runs out it
+falls back to the last whole word.
 
-## El techo del embedder
+## The embedder's ceiling
 
-**Lo que limita el tamaño de chunk es el batch físico, no el contexto.**
-llama.cpp recorta `n_ubatch` a `n_batch`, y `-b` vale **2048** por defecto.
-Subir `--ctx-size` (o `-ub` a solas) no cambia nada:
+**What limits chunk size is the physical batch, not the context.** llama.cpp clamps
+`n_ubatch` to `n_batch`, and `-b` defaults to **2048**:
 
 ```
 input (7503 tokens) is too large to process.
 increase the physical batch size (current batch size: 2048)
 ```
 
-Medido contra granite-embed: 2003 tokens pasan, 2600 falla. De ahí que
-`DEFAULT_MAX_CHUNK_TOKENS` sea 1024 — la mitad del batch de un servidor sin
-tocar. Se sube con `BLAZER_RAG_MAX_CHUNK_TOKENS` cuando el servidor arranque con
-un `-b`/`-ub` acorde, pero **con cuidado**: un modelo de embeddings
-bidireccional reserva un buffer de atención cuadrático en `-ub`.
+Measured against granite-embed: 2003 tokens pass, 2600 fail. Hence
+`DEFAULT_MAX_CHUNK_TOKENS = 1024` — half the batch of an untouched server. Raise it
+with `BLAZER_RAG_MAX_CHUNK_TOKENS` once the server runs with a matching `-b`/`-ub`,
+but **carefully**: a bidirectional embedding model reserves a quadratic attention
+buffer at `-ub`.
 
-**Un chunk denso ya no tira el documento entero.** `CHARS_PER_TOKEN` es una
-estimación y las estimaciones fallan en la cola — una tabla de números puede ser
-el doble de densa que la prosa. Antes ese error se propagaba y el documento
-desaparecía del índice **en silencio**, porque seguía listado por nombre. Ahora
-el rechazo se acota: se reintenta de uno en uno para localizar al culpable y
-sólo a ése se le recorta. Si el embedder rechaza hasta un trozo pequeño, sigue
-fallando alto — eso ya no es un problema de tamaño.
+**A dense chunk no longer drops its whole document.** `CHARS_PER_TOKEN` is an
+estimate and estimates fail at the tail — a table of numbers can be twice as dense as
+prose. That error used to propagate and the document disappeared from the index
+**silently**, because it stayed listed by name. Now the rejection is narrowed: chunks
+are retried one at a time to find the offender, and only that one is trimmed. If the
+embedder rejects even a small chunk, it still fails loudly — that is no longer a size
+problem.
 
-## Coste de ingesta
+## Ingest cost
 
-**Es lineal en el número de documentos, y no lo era.** Cada upsert borra las
-filas de la fuente que reemplaza, y ese borrado escanea la tabla entera: con N
-documentos, cada uno pagaba por todos los anteriores. Medido con un embedder de
-juguete, para cronometrar sólo el almacenamiento:
+**It is linear in the number of documents, and it was not.** Every upsert deletes the
+replaced source's rows, and a deletion scanned the whole table: with N documents, each
+one paid for all the ones before it.
 
-| documentos | antes | ahora |
-|---|---|---|
-| 200 | 97 ms/doc | ~6 ms/doc |
-| 400 | 120 ms/doc | ~6 ms/doc |
+The manifest carries which sources each segment holds — seeded from the segment
+itself the first time it is touched, so a freshly started process is never wrong — and
+the delete is skipped when the source is not there. A scalar index over `source` was
+tried first and did not help: rows added after the index exists do not enter it until
+an `optimize`.
 
-Que el coste **por documento** se doblara al doblar el corpus es la señal de que
-era cuadrático. El store lleva ahora qué fuentes contiene cada tabla —sembrado
-de la propia tabla la primera vez que se toca, así que un proceso recién
-arrancado nunca se equivoca— y se salta el borrado cuando la fuente no está. Un
-índice escalar sobre `source` se probó primero y **no sirvió**: las filas
-añadidas después de crear el índice no entran en él hasta un `optimize`.
+The store assumes **one writer per store**, which is what Blazer does. If that ever
+stops being true, the price is duplicate rows of one source, which the next re-ingest
+of that source clears.
 
-Asume **un solo escritor por store**, que es lo que hace Blazer. Si dejara de
-serlo, el precio de equivocarse son filas duplicadas de una fuente, que la
-siguiente reingesta de esa fuente limpia.
+## Tests
 
-En un backfill real la ganancia es menor de lo que sugiere ese banco —217
-documentos pasaron de 206s a 186s— porque **el cuello es el embedder**, no el
-disco. Lo que importa es la forma: lo cuadrático ya no acecha con un corpus
-varias veces mayor.
+- `crates/blazer-rag/tests/retrieval_baseline.rs` — quality and cost of whatever
+  store sits behind `VectorStore`, written to a report so two stores can be compared
+  line by line.
+- `crates/blazer-rag/tests/real_embedder.rs` — end-to-end against a real embedding
+  server and a real corpus: the queries that are hard for embeddings (a rare tool
+  name, a product name the corpus mentions once, a budget table).
+  Both skip unless `BLAZER_RAG_E2E_URL` and `BLAZER_RAG_E2E_DOCS` are set.
 
-## Referencias
+## Where it lives
 
-- `crates/blazer-rag/src/chunk.rs` — escalera de corte y truncado
-- `crates/blazer-rag/src/store.rs` — `IndexKey`, híbrido, índice BM25
-- `crates/blazer-rag/src/engine.rs` — presupuesto de chunk e ingesta tolerante
-- `crates/blazer-server/src/knowledge_search_impl.rs` — secciones etiquetadas
-- `crates/blazer-server/src/agentes.rs` — backfills de conocimiento y memoria
+- `crates/blazer-rag/src/chunk.rs` — the cut ladder and truncation
+- `crates/blazer-rag/src/segment_store.rs` — segments, manifest, tombstones, search
+- `crates/blazer-rag/src/store.rs` — `IndexKey` and the FNV hash
+- `crates/blazer-rag/src/engine.rs` — chunk budget, ingest, tolerant re-ingest
+- `crates/blazer-rag/src/embed.rs` — the HTTP embedder
+- `crates/blazer-server/src/knowledge_search_impl.rs` — the labelled sections
+- `crates/blazer-server/src/agentes.rs` — knowledge and memory backfills
