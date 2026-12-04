@@ -22,6 +22,16 @@
   import { APP_HOST } from '$lib/runtime';
   import type { ChatMode } from '$lib/chat/chatModes';
   import { applySlashPick, moveSlashIndex, slashMenuItems, type SlashMenuItem } from '$lib/chat/slashMenu';
+  import LibraryPicker from '$lib/components/chat/LibraryPicker.svelte';
+  import { adoptLibraryItem } from '$lib/stores/library.svelte';
+  import {
+    MAX_LIBRARY_ATTACHMENTS,
+    applyMentionPick,
+    attachmentFromItem,
+    canAddMore,
+    mentionQuery,
+  } from '$lib/chat/mentionMenu';
+  import type { LibraryChat, LibraryItem } from '$lib/artifactLibrary';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
 
@@ -116,6 +126,78 @@
     slashDismissed = false;
     slashIndex = 0;
     autoGrow();
+    openMentionFromCursor();
+  }
+
+  // The @ selector. `null` is closed; a string is the filter it opened with,
+  // taken from whatever had been typed after the `@`.
+  let mentionFilter = $state<string | null>(null);
+
+  /**
+   * `@` at the start of a word opens the library selector. Nothing is taken
+   * out of the sentence yet: the `@…` stays where it was typed, the selector
+   * filters by it, and only picking something removes it, so a person who
+   * closes the selector keeps the words they wrote.
+   *
+   * A session that runs on somebody's computer has no pile on this server to
+   * adopt from, so the selector stays out of its way instead of failing later.
+   * A chat that has not been sent yet is not refused: the chip mints the chat's
+   * id when the item is picked, the way an upload does.
+   */
+  function openMentionFromCursor() {
+    if (!showAttachments) return;
+    if (!isServerConnectionMode(conn.config) || app.activeRemoteId) return;
+    const cursor = taEl?.selectionStart ?? text.length;
+    const mention = mentionQuery(text, cursor);
+    if (!mention) {
+      // The word is over — a space, or no `@` left — so there is nothing to
+      // filter by and the selector goes away.
+      mentionFilter = null;
+      return;
+    }
+    // Ten files a message, the same cap the core puts on citations. Said once,
+    // when the selector is asked for, not on every letter typed after it.
+    if (!canAddMore(pending.length)) {
+      if (mentionFilter === null) {
+        uploadError = copy.libraryMax.replace('{count}', String(MAX_LIBRARY_ATTACHMENTS));
+        setTimeout(() => { uploadError = null; }, 6000);
+      }
+      mentionFilter = null;
+      return;
+    }
+    mentionFilter = mention.query;
+  }
+
+  function closeMentionPicker() {
+    mentionFilter = null;
+    void tick().then(() => taEl?.focus());
+  }
+
+  /** Picking an item adopts it into this chat and shows its chip here; the
+   *  message is sent with the id the server just minted, like an upload. The
+   *  `@…` the selector opened on leaves the sentence now, and not before. */
+  async function pickFromLibrary(item: LibraryItem, _chat: LibraryChat) {
+    mentionFilter = null;
+    const mention = mentionQuery(text, taEl?.selectionStart ?? text.length);
+    if (mention) {
+      text = applyMentionPick(text, mention);
+      void tick().then(() => autoGrow());
+    }
+    const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
+    if (!sessionId) return;
+    try {
+      const adopted = await adoptLibraryItem(sessionId, item);
+      addAttachment(sessionId, {
+        id: adopted.id,
+        ...attachmentFromItem(item),
+        name: adopted.name,
+        kind: adopted.kind,
+        mimeType: adopted.mimeType,
+      });
+    } catch (error) {
+      uploadError = copy.libraryAddFailed.replace('{error}', String(error));
+      setTimeout(() => { uploadError = null; }, 6000);
+    }
   }
 
   let uploadError = $state<string | null>(null);
@@ -747,6 +829,14 @@
 
     {#if uploadError}
       <div class="upload-error">{uploadError}</div>
+    {/if}
+    {#if mentionFilter !== null}
+      <LibraryPicker
+        filter={mentionFilter}
+        takenIds={pending.map((att) => att.id).filter((id): id is string => Boolean(id))}
+        onpick={pickFromLibrary}
+        onclose={closeMentionPicker}
+      />
     {/if}
     {#if slashOpen}
       <div class="slash-menu" role="listbox" aria-label={copy.slashMenuLabel}>
