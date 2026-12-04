@@ -937,20 +937,11 @@ struct ClientToml {
     connection: Option<ConnectionToml>,
     /// Only the one switch: the rest of `[ui]` is the TUI's business.
     ui: Option<UiToml>,
-    /// `[notify] desktop = false` turns the agent-stop notices off.
-    notify: Option<NotifyToml>,
     /// `[agent_limits] local = 1, mistral = 2`: how many agents of one
     /// provider may run at once. Absent means what the environment says, and
     /// with neither, no ceiling.
     #[serde(default)]
     agent_limits: Option<BTreeMap<String, usize>>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-struct NotifyToml {
-    /// Whether a stop that waits for a person may reach the desktop. Absent
-    /// means yes; `BLAZER_NOTIFY=off` turns it off for every surface.
-    desktop: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1713,6 +1704,12 @@ pub struct HostState {
     /// Reading a stop again (a late `watch`, a repeated `agent_wait`) replays
     /// it from the queue; that is not a new stop and must not buzz twice.
     noticed_stops: HashMap<String, String>,
+    /// The desktop's receipt for the notice still on screen, by agent. One per
+    /// agent: the newest ask replaces the card of the one before. Taken out
+    /// and closed when the ask is answered, when the agent goes back to work
+    /// and when its turn ends — a host agent has no window whose next frame
+    /// would reconcile it (04-12).
+    notice_handles: HashMap<String, desktop_notice::NoticeHandle>,
 }
 
 /// One session a publisher says it has, as the host shows it.
@@ -1865,7 +1862,12 @@ pub struct Host {
     /// whether its own window is in front; a host agent has no window, so the
     /// default goes straight to the desktop's notifier. Tests swap it for a
     /// recorder.
-    notifier: Arc<dyn Fn(&DesktopNotice) + Send + Sync>,
+    ///
+    /// It is a whole [`DesktopNotifier`] and not a bare `show`, because a host
+    /// notice has to be taken back: the person who answered the permission, or
+    /// the agent that went on to finish, is the same one who still has its
+    /// card on screen (04-12).
+    notices: Mutex<Box<dyn desktop_notice::DesktopNotifier>>,
 }
 
 /// The blocks a headless session sends about itself, kept out of
@@ -1919,13 +1921,28 @@ fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
 /// nothing: a test host that stops on a permission must not pop a real
 /// notification on the desktop of whoever runs the suite (seen on 01-12:
 /// «Blazer · agente-1 · Espera tu permiso para bash: curl … | sh»). Tests
-/// that want to see the notices use `with_notifier`.
-fn default_notifier() -> fn(&DesktopNotice) {
+/// that want to see the notices use `with_notifier`, or `with_desktop_notifier`
+/// when they also want the receipt a notice is taken back by.
+fn default_notifier() -> Box<dyn desktop_notice::DesktopNotifier> {
     if cfg!(test) {
-        |_| {}
+        Box::new(SilentDesktop)
     } else {
-        desktop_notice::deliver_native
+        desktop_notice::system_notifier()
     }
+}
+
+/// A desktop that is not there: nothing shown, nothing to take back. What a
+/// test build gets, so a suite that parks an agent never rings the person's
+/// desktop — the machine barrier would stop it anyway, but a host is not the
+/// place to find that out.
+struct SilentDesktop;
+
+impl desktop_notice::DesktopNotifier for SilentDesktop {
+    fn show(&mut self, _notice: &DesktopNotice) -> Option<desktop_notice::NoticeHandle> {
+        None
+    }
+
+    fn close(&mut self, _handle: &desktop_notice::NoticeHandle) {}
 }
 
 impl Host {
@@ -1950,6 +1967,7 @@ impl Host {
                 slot_answers: BTreeMap::new(),
                 broadcast,
                 noticed_stops: HashMap::new(),
+                notice_handles: HashMap::new(),
             })),
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             sessions_root: None,
@@ -1958,17 +1976,45 @@ impl Host {
             peers,
             peer_wakes: Mutex::new(peer_wakes),
             peer_wake_tx,
-            notifier: Arc::new(default_notifier()),
+            notices: Mutex::new(default_notifier()),
         }
     }
 
     /// Tests only: watch the notices instead of showing them.
+    ///
+    /// The closure sees what would be shown and leaves nothing to take back,
+    /// which is all a test about the wording needs. A test that cares about the
+    /// notice being withdrawn reads [`Host::with_desktop_notifier`] instead.
     #[cfg(test)]
     pub fn with_notifier(
         mut self,
         notifier: impl Fn(&DesktopNotice) + Send + Sync + 'static,
     ) -> Self {
-        self.notifier = Arc::new(notifier);
+        /// A desktop that keeps no receipt: `show` is the test's own closure,
+        /// and there is never a handle to close.
+        struct Watch<F>(F);
+
+        impl<F: Fn(&DesktopNotice) + Send> desktop_notice::DesktopNotifier for Watch<F> {
+            fn show(&mut self, notice: &DesktopNotice) -> Option<desktop_notice::NoticeHandle> {
+                (self.0)(notice);
+                None
+            }
+
+            fn close(&mut self, _handle: &desktop_notice::NoticeHandle) {}
+        }
+
+        self.notices = Mutex::new(Box::new(Watch(notifier)));
+        self
+    }
+
+    /// Tests only: a desktop that can be asked to take a notice back, so a
+    /// test can watch the receipts the host keeps.
+    #[cfg(test)]
+    pub fn with_desktop_notifier(
+        mut self,
+        notifier: impl desktop_notice::DesktopNotifier + 'static,
+    ) -> Self {
+        self.notices = Mutex::new(Box::new(notifier));
         self
     }
 
@@ -3003,6 +3049,13 @@ impl Host {
             self.persist_slot(slot);
         }
         state.forget_notice_if_unqueued(name);
+        let withdrawn = state.notice_handles.remove(name);
+        drop(state);
+        // Answered: the card that asked is a lie from this instant, and a host
+        // agent has no frame that would notice (04-12).
+        if let Some(handle) = withdrawn {
+            self.close_notice(&handle);
+        }
         Ok(())
     }
 
@@ -3051,7 +3104,7 @@ impl Host {
     /// `run_agent_with_prompt` to run an internal turn instead of inventing a
     /// user message nobody wrote.
     fn resume_with(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
-        let spec = {
+        let (spec, withdrawn) = {
             let mut state = self.lock();
             let slot = state
                 .agents
@@ -3084,8 +3137,16 @@ impl Host {
             Self::forget_stops(slot, |_| false);
             slot.host_tx = None;
             slot.spec.prompt = message.to_string();
-            slot.spec.clone()
+            // The stop it was parked on is gone, so the card that announced
+            // it is worth nothing now (04-12).
+            (
+                slot.spec.clone(),
+                state.notice_handles.remove(name),
+            )
         };
+        if let Some(handle) = withdrawn {
+            self.close_notice(&handle);
+        }
         {
             let mut state = self.lock();
             state.live += 1;
@@ -3187,6 +3248,9 @@ impl Host {
             state.agents.insert(cleaned.clone(), slot);
             if let Some(noticed) = state.noticed_stops.remove(name) {
                 state.noticed_stops.insert(cleaned.clone(), noticed);
+            }
+            if let Some(handle) = state.notice_handles.remove(name) {
+                state.notice_handles.insert(cleaned.clone(), handle);
             }
             let _ = state.broadcast.send(HostEvent::State(persisted));
         }
@@ -4669,10 +4733,63 @@ impl Host {
             }
             state.noticed_stops.insert(name.to_string(), id);
         }
-        (self.notifier)(&notice);
+        self.show_notice(name, &notice);
+    }
+
+    /// Put `notice` on the desktop for `name`, through the host's notifier.
+    ///
+    /// The receipt the desktop answers with is kept per agent: a host may not
+    /// hold the desktop's lock while it asks, and that receipt is the only way
+    /// to take the notice back once the ask stops being true (04-12). A notice
+    /// replaces the one before it.
+    fn show_notice(&self, name: &str, notice: &DesktopNotice) {
+        let shown = self
+            .notices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .show(notice);
+        let replaced = {
+            let mut state = self.lock();
+            match shown {
+                Some(handle) => state.notice_handles.insert(name.to_string(), handle),
+                None => state.notice_handles.remove(name),
+            }
+        };
+        // One card per agent: the one the newest ask replaced goes first, so
+        // two asks of one session cannot both sit in the tray.
+        if let Some(replaced) = replaced {
+            self.close_notice(&replaced);
+        }
+    }
+
+    /// Take back the notice still on the desktop for `name`, if any.
+    ///
+    /// A host agent has no window whose next frame would reconcile its own
+    /// notice the way the TUI's does, so every door that ends the wait calls
+    /// this: the answer arriving, the agent sent back to work, and the turn
+    /// ending under the card (04-12).
+    fn withdraw_notice(&self, name: &str) {
+        let handle = self.lock().notice_handles.remove(name);
+        if let Some(handle) = handle {
+            self.close_notice(&handle);
+        }
+    }
+
+    /// Hand one receipt back to the desktop.
+    ///
+    /// Never while holding the host's lock: closing runs a child process on
+    /// Linux, and a turn that asks for its own state must not wait for that.
+    fn close_notice(&self, handle: &desktop_notice::NoticeHandle) {
+        self.notices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .close(handle);
     }
 
     fn finish_slot(&self, name: &str, body: StopKind) {
+        // The turn is over before anything is announced: a card still on the
+        // screen asks for an answer nobody is waiting for any more (04-12).
+        self.withdraw_notice(name);
         self.emit_stop(name, body.clone());
         let mut state = self.lock();
         if let Some(slot) = state.agents.get_mut(name) {
@@ -4695,6 +4812,9 @@ impl Host {
     }
 
     fn finish_turn(&self, name: &str, spec: &LaunchSpec) {
+        // The turn is over before its stop is announced: a card that asked for
+        // something nobody is waiting for any more goes now (04-12).
+        self.withdraw_notice(name);
         // The turn is over: what another session writes now waits in the
         // queue instead of landing nowhere, and the registry says so.
         if let Some(session_id) = self
@@ -4898,20 +5018,15 @@ fn notice_for_stop(name: &str, kind: &StopKind) -> Option<DesktopNotice> {
     })
 }
 
-/// Whether a notice may be shown. Either switch turns it off:
-/// `BLAZER_NOTIFY=off` (the variable the TUI already honoured) and
-/// `[notify] desktop = false` in the client config that governs this
-/// workspace. Absent means on.
+/// Whether a notice may be shown here. The one switch, read by the TUI and by
+/// this host from the same table (`[notify] desktop`), plus `BLAZER_NOTIFY=off`
+/// for one run — see `desktop_notice::enabled_at`, which owns the rule (04-12).
+///
+/// The file is the one that governs this agent's workspace, not the cwd of the
+/// process: an agent started from `agents serve` in another folder must obey
+/// the config beside its own project.
 fn desktop_notice_enabled(cwd: &Path) -> bool {
-    desktop_notice::enabled() && client_notice_switch(cwd).unwrap_or(true)
-}
-
-fn client_notice_switch(cwd: &Path) -> Option<bool> {
-    find_client_config_path(cwd)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| toml::from_str::<ClientToml>(&text).ok())
-        .and_then(|config| config.notify)
-        .and_then(|notify| notify.desktop)
+    desktop_notice::enabled_at(find_client_config_path(cwd).as_deref())
 }
 
 fn stop_status(kind: &StopKind) -> &'static str {
@@ -12441,6 +12556,150 @@ mod tests {
         Arc<Mutex<Vec<crate::tui::desktop_notice::DesktopNotice>>>,
         String,
     ) {
+        let desktop = RecordingDesktop::default();
+        let shown = desktop.shown.clone();
+        let (dir, host, name) = a_parked_agent_on(desktop).await;
+        (dir, host, shown, name)
+    }
+
+    /// The same parked agent, on a desktop that hands back a receipt for what
+    /// it shows — which is what a notice is taken back by.
+    async fn a_parked_agent_on_a_desktop() -> (
+        tempfile::TempDir,
+        Arc<Host>,
+        RecordingDesktop,
+        String,
+    ) {
+        let desktop = RecordingDesktop::default();
+        let (dir, host, name) = a_parked_agent_on(desktop.clone()).await;
+        (dir, host, desktop, name)
+    }
+
+    /// A desktop that keeps receipts: what it was asked to show, and what it
+    /// was later told to take back, in the words the handles print.
+    #[derive(Clone, Default)]
+    struct RecordingDesktop {
+        shown: Arc<Mutex<Vec<crate::tui::desktop_notice::DesktopNotice>>>,
+        closed: Arc<Mutex<Vec<String>>>,
+        next_id: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl RecordingDesktop {
+        fn shown(&self) -> Vec<crate::tui::desktop_notice::DesktopNotice> {
+            self.shown.lock().unwrap().clone()
+        }
+
+        fn closed(&self) -> Vec<String> {
+            self.closed.lock().unwrap().clone()
+        }
+    }
+
+    impl desktop_notice::DesktopNotifier for RecordingDesktop {
+        fn show(
+            &mut self,
+            notice: &DesktopNotice,
+        ) -> Option<desktop_notice::NoticeHandle> {
+            self.shown.lock().unwrap().push(notice.clone());
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Some(desktop_notice::NoticeHandle::NotificationId(Arc::new(
+                std::sync::atomic::AtomicU32::new(id),
+            )))
+        }
+
+        fn close(&mut self, handle: &desktop_notice::NoticeHandle) {
+            self.closed.lock().unwrap().push(handle.to_string());
+        }
+    }
+
+    /// Wait until the desktop was told to take `count` notices back.
+    async fn wait_closed(desktop: &RecordingDesktop, count: usize) -> Vec<String> {
+        wait_for(async {
+            loop {
+                if desktop.closed.lock().unwrap().len() >= count {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        desktop.closed()
+    }
+
+    /// A host agent has no window whose next frame would reconcile its notice
+    /// the way the TUI's does: the host has to take the card back itself. The
+    /// permission was answered, so «Espera tu permiso» is now a lie — and it
+    /// was the one left on screen for hours (04-12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answering_a_host_notice_takes_it_back() {
+        let (_dir, host, desktop, name) = a_parked_agent_on_a_desktop().await;
+        let _ = wait_notices(&desktop.shown, 1).await;
+        let id = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .and_then(|agent| agent.pending)
+            .map(|pending| pending.id)
+            .expect("the pending permission");
+
+        host.reply(&name, &id, "deny", Some("no".into()), None)
+            .unwrap();
+
+        assert_eq!(
+            wait_closed(&desktop, 1).await,
+            vec!["d-bus 1".to_string()],
+            "the answered ask has to leave the screen"
+        );
+        assert!(
+            host.lock().notice_handles.is_empty(),
+            "and its receipt goes with it"
+        );
+    }
+
+    /// The agent was sent back to work, so the ask its card announced is gone
+    /// (`resume_with` drops the stops of the turn before).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sending_an_agent_back_to_work_takes_its_notice_back() {
+        let (_dir, host, desktop, name) = a_parked_agent_on_a_desktop().await;
+        let _ = wait_notices(&desktop.shown, 1).await;
+        host.stop(&name).unwrap();
+        assert!(wait_status(&host, &name, "stopped").await);
+
+        host.send(&name, "sigue").unwrap();
+
+        assert_eq!(
+            wait_closed(&desktop, 1).await,
+            vec!["d-bus 1".to_string()],
+            "nobody is waiting for an answer any more"
+        );
+    }
+
+    /// An agent whose turn ends under a live notice — cancelled while it waited
+    /// — leaves no card behind either. A stopped turn is news to nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_that_ends_leaves_no_notice_behind() {
+        let (_dir, host, desktop, name) = a_parked_agent_on_a_desktop().await;
+        let _ = wait_notices(&desktop.shown, 1).await;
+
+        host.stop(&name).unwrap();
+        assert!(wait_status(&host, &name, "stopped").await);
+
+        assert_eq!(
+            wait_closed(&desktop, 1).await,
+            vec!["d-bus 1".to_string()],
+            "the agent ended, and its card went with it"
+        );
+    }
+
+    /// The parked agent every notice test starts from: a workspace whose own
+    /// config says the notices are on (so the person's `~/.blazer/client.toml`
+    /// cannot decide the test), a tool that always asks (`skill_write`), and a
+    /// desktop that records instead of showing.
+    async fn a_parked_agent_on(
+        desktop: RecordingDesktop,
+    ) -> (tempfile::TempDir, Arc<Host>, String) {
         let dir = tempfile::tempdir().unwrap();
         // The notice is on unless the workspace's own config says otherwise:
         // say it here so the person's own ~/.blazer/client.toml cannot decide
@@ -12452,15 +12711,11 @@ mod tests {
         .unwrap();
         let call = "<tool_call>{\"name\": \"skill_write\", \"arguments\": {\"name\": \"prueba\", \"description\": \"x\", \"body\": \"# prueba\"}}</tool_call>";
         let provider = ScriptedProvider::new(vec![text(call), text("no publico")]);
-        let notices = Arc::new(Mutex::new(Vec::new()));
-        let sink = notices.clone();
         let host = Arc::new(
             Host::new(3)
                 .with_sessions_root(dir.path().join("sessions"))
                 .with_mailbox_root(dir.path().join("swarm-runtime"))
-                .with_notifier(move |notice| {
-                    sink.lock().unwrap().push(notice.clone());
-                }),
+                .with_desktop_notifier(desktop),
         );
         let mut launch = spec(dir.path(), "publica");
         launch.wait_replies = true;
@@ -12468,7 +12723,7 @@ mod tests {
             .start_with_test_provider(launch, provider, "fake", "fake-model")
             .unwrap();
         assert!(wait_status(&host, &name, "waiting_permission").await);
-        (dir, host, notices, name)
+        (dir, host, name)
     }
 
     /// Only a stop that waits for a person is an interruption. An agent that
@@ -12612,35 +12867,24 @@ mod tests {
     }
 
     /// The config switch is one line in the file the client already reads;
-    /// absent means the notices are on.
+    /// absent means the notices are on. Read through the function the TUI and
+    /// the host both ask, so this is the one rule and not a second copy of it.
     #[test]
     fn the_notice_switch_is_read_from_the_client_config() {
         let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
         // A config with other sections and no [notify] leaves the notices on.
         // The file has to exist here: without one the lookup walks up to the
         // real ~/.blazer/client.toml and the test would read the machine.
-        std::fs::write(
-            dir.path().join("blazer-client.toml"),
-            "[ui]\nlang = \"en\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            client_notice_switch(dir.path()),
-            None,
-            "no [notify] section, no opinion: on"
+        std::fs::write(&path, "[ui]\nlang = \"en\"\n").unwrap();
+        assert!(
+            desktop_notice::enabled_at(Some(&path)),
+            "no [notify] table, no opinion: on"
         );
-        std::fs::write(
-            dir.path().join("blazer-client.toml"),
-            "[notify]\ndesktop = false\n",
-        )
-        .unwrap();
-        assert_eq!(client_notice_switch(dir.path()), Some(false));
-        std::fs::write(
-            dir.path().join("blazer-client.toml"),
-            "[notify]\ndesktop = true\n",
-        )
-        .unwrap();
-        assert_eq!(client_notice_switch(dir.path()), Some(true));
+        std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
+        assert!(!desktop_notice::enabled_at(Some(&path)), "off");
+        std::fs::write(&path, "[notify]\ndesktop = true\n").unwrap();
+        assert!(desktop_notice::enabled_at(Some(&path)), "on");
     }
 
     /// What the barrier promises, read in one go: where a build under test says

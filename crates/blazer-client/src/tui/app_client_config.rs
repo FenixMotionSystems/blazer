@@ -175,6 +175,9 @@ impl App {
                 // is off, and it is not written here for anyone to turn on by
                 // accident.
                 recap: None,
+                // Absent, not `desktop = true`: a config written by this
+                // version must not pin the switch that a newer one reads.
+                notify: None,
             }
         };
         Ok((path.to_path_buf(), config))

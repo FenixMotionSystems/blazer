@@ -111,6 +111,21 @@ theme = "default"
 # local = 1
 # mistral = 2
 
+# ─── desktop notices ────────────────────────────────────────────────────────
+# Whether Blazer may put notices on your desktop. Absent means yes. One switch
+# for every surface that shows one: the TUI, the agents a host runs without a
+# screen (`blazer agents serve`, the MCP server) and anything else that asks for
+# one here.
+#
+# A notice never takes the screen hostage. It asks the desktop for normal
+# urgency and expires by itself after 10 s, and it is withdrawn the moment what
+# it announced stops being true: the permission was answered, the agent went
+# back to work, or its turn ended. `BLAZER_NOTIFY=off` turns them off for one
+# run without touching this file, and `/status` says which way the switch
+# stands. See `docs/notifications.md`.
+# [notify]
+# desktop = false
+
 # ─── things that are NOT configured here ────────────────────────────────────
 # Tool permissions (deny / ask / allow rules) live in
 #   `~/.blazer/permissions.json`, and per project in `.blazer/permissions.json`

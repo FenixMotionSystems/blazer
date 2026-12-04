@@ -36,6 +36,9 @@ points at them: this tree is what is published.
 - `ocr-architecture.md` — local-only OCR subsystem handoff
 - `ocr-endpoint.md` — OCR endpoint docs
 - `mcp-server.md` — MCP server integration
+- `notifications.md` — the desktop notices: when one appears, why none of them
+  stays on screen, and the one switch (`[notify] desktop`, `BLAZER_NOTIFY=off`)
+  that turns all of them off
 - `connectors.md` — the "Conector Blazer v1" contract, in English and Spanish:
   what a connector is, the card Blazer reads, permissions, how to register
   one, versioning, the licence of the examples and the curated list

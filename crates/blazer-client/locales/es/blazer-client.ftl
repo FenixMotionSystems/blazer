@@ -41,6 +41,9 @@ status-row-provider = Proveedor
 status-row-mode = Modo
 status-row-ws-chat = WS chat
 status-row-config = Config
+status-row-notices = Avisos
+status-notices-on = activados · [notify] desktop = false los apaga
+status-notices-off = apagados en [notify] desktop
 status-row-folder = Carpeta
 status-row-session = Sesión
 status-row-context = Contexto
