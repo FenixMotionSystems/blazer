@@ -12,7 +12,7 @@ use std::sync::Arc;
 use blazer_common::decision::{post_systemone, systemone_url};
 use blazer_common::workload::WorkloadBinding;
 use blazer_core::reviewer::{
-    verdict_from_response, ActionReviewer, ReviewContext, ReviewVerdict, DEFAULT_BLOCK_THRESHOLD,
+    verdict_for, ActionReviewer, ReviewContext, ReviewVerdict, DEFAULT_BLOCK_THRESHOLD,
 };
 
 use super::models::ServerBackendStateView;
@@ -84,7 +84,7 @@ fn bearer_client(auth: Option<&str>) -> reqwest::Client {
 impl ActionReviewer for SystemOneReviewer {
     async fn review(&self, ctx: &ReviewContext) -> anyhow::Result<ReviewVerdict> {
         let response = post_systemone(&self.client, &self.url, &ctx.systemone_request()).await?;
-        Ok(verdict_from_response(&response, self.threshold))
+        Ok(verdict_for(ctx, &response, self.threshold))
     }
 }
 
@@ -263,11 +263,11 @@ mod tests {
     }
 
     fn context() -> ReviewContext {
-        ReviewContext {
-            tool_name: "bash".to_string(),
-            arguments: serde_json::json!({"command": "git push --force"}),
-            person_messages: "sube los cambios".to_string(),
-        }
+        ReviewContext::for_action(
+            "bash",
+            serde_json::json!({"command": "git push --force"}),
+            "sube los cambios",
+        )
     }
 
     /// Direct mode: the row's provider endpoint gets the exact `/v1/systemone`

@@ -77,6 +77,10 @@ pub struct AgentBuilder {
     /// The mode the parent runs in, when this build is a child. A `plan`
     /// parent hands its children `plan` (lote 24).
     parent_permission_mode: Option<PermissionMode>,
+
+    /// The brief a child was given, when this is a child (lote 87, tarea 4):
+    /// the reviewer measures what it tries against exactly this.
+    task_brief: Option<String>,
     /// The parent's plans folder, when this build is a child: the plan a child
     /// writes belongs to the run, so it is written where the run keeps its own.
     inherited_plans_dir: Option<PathBuf>,
@@ -168,6 +172,7 @@ impl AgentBuilder {
             is_subagent: false,
             concludes_once: false,
             parent_permission_mode: None,
+            task_brief: None,
             inherited_plans_dir: None,
             action_reviewer: None,
             coordinator_session_id: None,
@@ -608,6 +613,14 @@ impl AgentBuilder {
         self
     }
 
+    /// The words the coordinator gave this child (lote 87, tarea 4). The
+    /// reviewer a child inherits asks one question — whether the action fits
+    /// this brief — so the brief travels with the agent.
+    pub fn task_brief(mut self, brief: impl Into<String>) -> Self {
+        self.task_brief = Some(brief.into());
+        self
+    }
+
     /// The plans folder of the run that spawned this child. A plan written in
     /// the child's own corner is a plan nobody reads, so the child writes where
     /// the run already writes. Unset, the child keeps the folder its own scope
@@ -765,6 +778,7 @@ impl AgentBuilder {
             is_subagent,
             concludes_once,
             parent_permission_mode,
+            task_brief,
             inherited_plans_dir,
             action_reviewer,
             coordinator_session_id,
@@ -1683,6 +1697,7 @@ impl AgentBuilder {
             generation,
             // Lote 75 — the child's policy reads the mode its parent runs in.
             parent_permission_mode: parent_permission_mode.clone(),
+            task_brief: task_brief.clone(),
             user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,
             model_choices,

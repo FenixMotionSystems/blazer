@@ -64,9 +64,6 @@ pub enum Refusal {
     AsksThePerson,
     /// Launching another sub-agent or swarm.
     SpawnsChildren,
-    /// Not on the list of what a child may do without asking, and its parent
-    /// is not in `auto` — so no reviewer judges it either.
-    OffTheList,
     /// The `auto` reviewer did not answer, or it escalated after too many
     /// blocks in a row. A child has nobody to escalate to, so it fails closed
     /// on the child instead of on the person.
@@ -96,13 +93,6 @@ impl Refusal {
                 "Rechazado: un subagente no puede lanzar otros subagentes. Plantea al \
                  coordinador el reparto que propones y sigue con tu parte."
             }
-            Refusal::OffTheList => {
-                "Rechazado: no está en la lista de lo que un subagente puede hacer sin \
-                 preguntar (leer, buscar, escribir dentro de tu carpeta de trabajo, comandos \
-                 que no destruyan nada, tus notas y hablar con tu coordinador). Dile al \
-                 coordinador qué necesitas y por qué: él es quien puede pedírselo a la \
-                 persona. Sigue con lo demás."
-            }
             Refusal::ReviewerUnavailable => {
                 "Rechazado: el revisor del modo auto no aprobó esta acción o no respondió a \
                  tiempo, y un subagente no puede preguntarle a la persona. Cuéntale al \
@@ -119,7 +109,6 @@ impl Refusal {
             Refusal::NeedsThePerson => "necesita el sí de una persona",
             Refusal::AsksThePerson => "preguntar a la persona",
             Refusal::SpawnsChildren => "lanzar otros subagentes",
-            Refusal::OffTheList => "fuera de la lista de un subagente",
             Refusal::ReviewerUnavailable => "el revisor no lo aprobó",
         }
     }
@@ -130,7 +119,6 @@ impl Refusal {
             Refusal::NeedsThePerson => "needs the person's yes",
             Refusal::AsksThePerson => "asking the person",
             Refusal::SpawnsChildren => "spawning more children",
-            Refusal::OffTheList => "outside a child's list",
             Refusal::ReviewerUnavailable => "the reviewer did not approve it",
         }
     }
@@ -328,10 +316,10 @@ pub fn allowed_without_asking(
 pub enum Verdict {
     /// Run it: it is on the list.
     Pass,
-    /// The parent's turn is in `auto`, so the call is left to that mode and its
-    /// reviewer: the matrix answers `Review` for a `High` action, and what the
-    /// reviewer approves runs. A reviewer that escalates is refused on the
-    /// child, never turned into a question.
+    /// Left to the reviewer the child inherited, with the brief as the
+    /// measure (lote 87). What it approves runs; what it refuses comes back as
+    /// the tool's result. A reviewer that does not answer is refused on the
+    /// child, never turned into a question for the person.
     Review,
     /// Not run, with this reason as the tool's result.
     Refuse(Refusal),
@@ -339,12 +327,10 @@ pub enum Verdict {
 
 /// The child's call, decided in one place.
 ///
-/// `parent_mode` is the mode the coordinator's turn runs in, which is what the
-/// task means by «if the parent is in auto»: a child of an `auto` parent — or
-/// of a `swarm` one, the mode whose turn never turns an action into a question
-/// either — leans on the reviewer, and a child of any other mode has only the
-/// list. A surface that does not say (`None`) is read as `auto` — today's
-/// behaviour, and never less safe than refusing.
+/// `parent_mode` is the mode the coordinator's turn runs in. Since lote 87 it
+/// only separates `plan` (a read-only turn, whose children are how it looks
+/// around) from the rest: in every other mode what is off the list goes to the
+/// reviewer the child inherited, with the brief as the measure.
 pub fn verdict(
     tool_type: &ToolType,
     level: Option<&RiskLevel>,
@@ -362,15 +348,14 @@ pub fn verdict(
     if matches!(parent_mode, Some(PermissionMode::Plan)) {
         return Verdict::Pass;
     }
-    match parent_mode {
-        // `auto`, and `swarm` — the mode a coordinator orchestrates in, whose
-        // own matrix answers `Pass` for a High action and therefore never turns
-        // one into a question. Both lean on the reviewer the child inherits.
-        None | Some(PermissionMode::BypassPermissions) | Some(PermissionMode::Swarm) => {
-            Verdict::Review
-        }
-        Some(_) => Verdict::Refuse(Refusal::OffTheList),
-    }
+    // Lote 87, tarea 4 — what is off the list is judged by the reviewer the
+    // child inherited, in every mode. A child's work is a bounded brief, so
+    // «is this needed and coherent with what I was asked to do?» is a question
+    // a cheap model can answer; the modes only used to refuse because there
+    // was nobody to ask. The reviewer still speaks for `auto` and `swarm` (and
+    // for a surface that does not say), and now for `default`, `ask`,
+    // `acceptedits` and `yolo` too.
+    Verdict::Review
 }
 
 /// The list a child reads in its own instructions: what it cannot do, and
@@ -402,7 +387,9 @@ pub fn child_instructions(has_coordinator: bool, plans_dir: Option<&Path>) -> St
         "## What you may do without asking\n\
          \n\
          Nobody approves a sub-agent's calls, so these are the calls that run on their own.\n\
-         Anything else is refused with a reason — nobody is asked on your behalf.\n\
+         Anything else is measured against the brief you were given by the reviewer your\n\
+         coordinator has: what does not fit is refused with a reason — nobody is asked on\n\
+         your behalf.\n\
          \n\
          {allowances}\n\
          \n\
@@ -469,9 +456,10 @@ fn plan_child_section(plans_dir: &Path, has_coordinator: bool) -> String {
 pub fn parent_instructions(plan_children: Option<&Path>) -> String {
     let list =
         "A child never asks the person: it runs on a short list (read, search, write inside \
-     its work folder, non-destructive commands, its own notes, talking to you) when your \
-     turn is not in `auto`, and under the `auto` reviewer when it is. Anything else comes \
-     back to you as a refusal with its reason.\n\
+     its work folder, non-destructive commands, its own notes, talking to you). Anything off \
+     that list goes to the reviewer your turn inherited, which measures it against the brief \
+     you gave the child — it approves what fits, and refuses the rest with its reason. A \
+     child of a `plan` turn is read-only and answers by that mode's rules instead.\n\
      \n\
      Children cannot do these — nobody approves their calls, and the critical ones are \
      refused outright:\n\
@@ -610,11 +598,11 @@ mod tests {
         }
     }
 
-    /// Lote 75, tarea 4 — the split the task asks for: `auto` leaves a `High`
-    /// action to the inherited reviewer; any other mode refuses it with a
-    /// reason the child can act on.
+    /// Lote 87, tarea 4 — a `High` action that is not on the list goes to the
+    /// reviewer the child inherited, whatever mode the coordinator's turn runs
+    /// in. `plan` is the one exception: that mode answers with its own rules.
     #[test]
-    fn a_high_action_is_reviewed_in_auto_and_refused_everywhere_else() {
+    fn an_off_the_list_action_is_reviewed_in_every_parent_mode() {
         let outside = verdict(
             &ToolType::WriteFile,
             Some(&RiskLevel::High),
@@ -639,18 +627,32 @@ mod tests {
             PermissionMode::AcceptEdits,
             PermissionMode::Yolo,
         ] {
-            let refused = verdict(
+            let reviewed = verdict(
                 &ToolType::WriteFile,
                 Some(&RiskLevel::High),
                 true,
                 Some(&mode),
             );
             assert_eq!(
-                refused,
-                Verdict::Refuse(Refusal::OffTheList),
-                "outside auto a child only has the list ({mode:?})"
+                reviewed,
+                Verdict::Review,
+                "off the list, but a brief can vouch for it ({mode:?})"
             );
         }
+        // A tool with no risk level at all — git, a connector — is off
+        // the list the same way, and the reviewer is what decides it.
+        let no_level = verdict(&ToolType::Git, None, false, Some(&PermissionMode::Ask));
+        assert_eq!(no_level, Verdict::Review);
+        // The fixed refusals are still refusals: nobody reviews those.
+        let asks = verdict(&ToolType::AskUser, None, false, Some(&PermissionMode::Ask));
+        assert_eq!(asks, Verdict::Refuse(Refusal::AsksThePerson));
+        let always = verdict(
+            &ToolType::GenerateImage,
+            None,
+            false,
+            Some(&PermissionMode::Ask),
+        );
+        assert_eq!(always, Verdict::Refuse(Refusal::NeedsThePerson));
         // Critical is never reviewed, in any mode.
         let critical = verdict(
             &ToolType::Bash,
