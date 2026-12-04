@@ -6072,7 +6072,6 @@ mod tests {
     fn the_designers_reading_tools_roundtrip_and_take_no_args() {
         for (tool, name) in [
             (ToolType::ListAgentTools, "list_tools"),
-            (ToolType::ListModels, "list_models"),
             (ToolType::ListProjectKnowledge, "list_knowledge"),
             (ToolType::ListProjectAgents, "list_project_agents"),
         ] {
@@ -6091,6 +6090,23 @@ mod tests {
                 "{name} is missing from all()"
             );
         }
+        // Lote 75 — `list_models` is the one that takes a question now, and both
+        // of its arguments are optional, so a caller that passes none still
+        // works exactly as before.
+        let models = ToolType::ListModels;
+        assert_eq!(models.name(), "list_models");
+        assert_eq!(ToolType::from_name("list_models"), Some(models.clone()));
+        let schema = models.parameters_schema();
+        assert!(schema["properties"]["query"].is_object());
+        assert!(schema["properties"]["limit"].is_object());
+        assert!(
+            schema["required"]
+                .as_array()
+                .is_some_and(|required| required.is_empty()),
+            "list_models asks for nothing"
+        );
+        assert!(models.is_read_only(), "list_models only reads");
+        assert!(ToolType::all().contains(&models));
     }
 
     #[test]
