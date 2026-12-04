@@ -859,7 +859,7 @@ mod tests {
     async fn the_servers_account_is_not_visible_to_the_tui() {
         // Same namespacing rule the store enforces, checked at the level that
         // actually spends the subscription: a TUI must never quietly bill a
-        // token that was linked for Aura.
+        // token that was linked for the server.
         let (path, _guard) = scratch_store("chatgpt-namespaced");
         let mut store = crate::auth::AuthStore::default();
         store.set_oauth_token(

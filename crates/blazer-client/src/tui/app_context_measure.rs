@@ -137,7 +137,7 @@ mod tests {
         cell.corpus_len = Some(corpus_len);
     }
 
-    // aura, 2026-11-30: a fresh session read `29.4k` from the provider and
+    // Live, 2026-11-30: a fresh session read `29.4k` from the provider and
     // `17.2k` from the estimate of the same system prompt. When the provider
     // itself counted the prompt, that is the figure the row must publish —
     // and the row must say it was counted.

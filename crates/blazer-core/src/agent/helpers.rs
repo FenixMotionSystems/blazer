@@ -318,7 +318,7 @@ pub(super) fn filter_native_calls_detailed(
         }
         // The provider parsed the model's own tool tokens and left the
         // closing markup glued to the name ("web_search</parameter>\n
-        // </invoke", aura 2026-11-02). A tool name never holds `<` or
+        // </invoke", live 2026-11-02). A tool name never holds `<` or
         // whitespace, so the part before them is the name the model wrote.
         let head = name
             .split(|c: char| c == '<' || c.is_whitespace())
@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn a_native_call_name_with_markup_glued_on_is_repaired() {
-        // aura, 2026-11-02 (MiMo on PrimaLabs, web): the provider parsed the
+        // Live, 2026-11-02 (MiMo on PrimaLabs, web): the provider parsed the
         // model's tokens into a call named "web_search</parameter>\n</invoke"
         // and it was dropped, so the search never ran.
         let calls = vec![blazer_common::llm::NativeToolCall {

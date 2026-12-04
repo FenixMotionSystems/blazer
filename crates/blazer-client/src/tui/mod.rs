@@ -780,7 +780,7 @@ pub struct App {
     /// Whether this outage took something with it: a turn cut mid-answer, or a
     /// message parked in the queue. Only then is «the server is back» news —
     /// a blip that lost nobody anything is not (03-12: three notices in three
-    /// minutes while aura was compiling).
+    /// minutes while the server was compiling).
     server_outage_cost_something: bool,
 
     // Shared-memory index entries fetched from the server's /api/memory

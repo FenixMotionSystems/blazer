@@ -93,7 +93,7 @@ impl LoginLimiter {
 /// hop — the one the proxy itself appended, which the client cannot forge.
 /// The same holds for a proxy on a private network: a tunnel or proxy in a
 /// sibling Docker container reaches the server through the bridge gateway
-/// (aura's cloudflared does), not loopback.
+/// (a cloudflared tunnel does), not loopback.
 /// A public peer's header is ignored: nothing in front of it is trusted.
 pub(crate) fn client_address(peer: SocketAddr, forwarded_for: Option<&str>) -> IpAddr {
     if !is_local_proxy(peer.ip()) {
@@ -215,7 +215,7 @@ mod tests {
         );
     }
 
-    /// The deployment on aura: cloudflared reaches the server through Docker's
+    /// A typical deployment: cloudflared reaches the server through Docker's
     /// bridge, so the peer is a private gateway address, not loopback. If its
     /// header were ignored, every visitor would share one bucket and five
     /// wrong passwords from anyone would lock the owner out.

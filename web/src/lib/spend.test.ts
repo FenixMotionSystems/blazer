@@ -136,12 +136,12 @@ describe('sessions by title', () => {
 
   test('a conversation this surface never listed says so instead of showing an id', () => {
     const rows = summarizeSessions(
-      [entry({ session_id: '0c2cde4a-44ee-4b80-89d3-4ae87fe03c4e', cost_usd: 0.3 })],
+      [entry({ session_id: '11111111-2222-4333-8444-555555555555', cost_usd: 0.3 })],
       () => undefined,
       'Sesión de otra superficie',
     );
     expect(rows[0].title).toBe('Sesión de otra superficie');
-    expect(rows[0].title).not.toContain('0c2cde4a');
+    expect(rows[0].title).not.toContain('11111111');
   });
 
   test('a blank title falls back to the sentence, and the period total still adds up', () => {

@@ -748,7 +748,7 @@ mod tests {
 mod route_tests {
     //! Which model a recap asks. Live, 03-12: a ChatGPT session reopened in
     //! server mode was recapped by the server's own provider (Inkling, heard on
-    //! aura's GPU) while the person believed they were in ChatGPT.
+    //! the server's GPU) while the person believed they were in ChatGPT.
     use super::*;
     use crate::tui::models::BlazerClientTomlConnection;
     use std::sync::{Arc, Mutex};

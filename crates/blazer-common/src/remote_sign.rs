@@ -1,7 +1,7 @@
 //! Signing of the commits Blazer makes for a person on a remote machine.
 //!
 //! Local (the TUI, `blazer run`, MCP) the person is the author — their own git —
-//! and Blazer signs as co-author. Remotely (an aura coder job, web chat with a
+//! and Blazer signs as co-author. Remotely (a coder job on the server, web chat with a
 //! cloned repo) the commits are Blazer's: Blazer signs as author, and the person
 //! who launched the job is the co-author, which is the only one of the two
 //! GitHub lists under Contributors.

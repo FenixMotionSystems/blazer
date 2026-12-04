@@ -52,7 +52,7 @@ pub struct LinkTiming {
     pub probe_timeout: Duration,
     /// How many unanswered probes in a row it takes to call the server away.
     ///
-    /// One is not enough: a server busy compiling aura, or a probe that lost
+    /// One is not enough: a server busy compiling, or a probe that lost
     /// its five seconds behind a loaded machine, answers the next one and lost
     /// nobody anything. Declaring the outage on the first miss painted a
     /// «reiniciándose» bar and, worse, cut turns that would have finished
@@ -211,7 +211,7 @@ async fn run_watch(
         }
         misses = misses.saturating_add(1);
         // A miss on its own is not an outage (03-12): a server busy compiling
-        // aura, or a probe that lost its five seconds, answers the next one and
+        // the box, or a probe that lost its five seconds, answers the next one and
         // nobody lost anything. Ask again soon — the wait still grows, so a
         // genuinely dead server costs one extra round trip, not one per probe.
         if misses < timing.misses_before_down.max(1) {
@@ -411,7 +411,7 @@ mod tests {
     }
 
     /// Un servidor con hipo: los primeros sondeos contestan el estado que diga
-    /// la lista, y a partir de ahí un 200. Sirve para el caso de la 03-12 —aura
+    /// la lista, y a partir de ahí un 200. Sirve para el caso de la 03-12 —el servidor
     /// compilando, un sondeo perdido— sin inventar una caída.
     async fn serve_script(port: u16, statuses: Vec<u16>) -> FakeServer {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -448,7 +448,7 @@ mod tests {
     }
 
     /// 03-12: tres «El servidor ha vuelto tras 1 s / 5 s / 9 s» en pocos
-    /// minutos, con un despliegue de aura de por medio. Un solo sondeo perdido
+    /// minutos, con un despliegue de por medio. Un solo sondeo perdido
     /// con el servidor cargado no es una caída: el siguiente contesta y nadie
     /// perdió nada. Dos seguidos sí.
     #[tokio::test]

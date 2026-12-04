@@ -408,7 +408,7 @@ mod oauth_store_tests {
     #[test]
     fn a_token_stored_for_the_server_is_invisible_to_the_tui() {
         // The namespaces are the whole point: in server mode the credential
-        // lives on Aura and Aura spends that subscription, while a TUI in
+        // lives on the server and the server spends that subscription, while a TUI in
         // direct mode holds its own. One leaking into the other's lookup would
         // mean a machine spending a subscription nobody pointed at it.
         let mut store = AuthStore::default();

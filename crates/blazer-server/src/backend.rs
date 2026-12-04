@@ -6163,7 +6163,7 @@ pub(crate) mod tests {
         assert_eq!(parsed.slot_cache_max_gb, Some(10));
     }
 
-    /// The exact JSON a person writes for aura's `local` provider, parsed the
+    /// The exact JSON a person writes for the server's `local` provider, parsed the
     /// way the server parses providers.json. The names are camelCase because
     /// that file is edited by hand.
     #[test]

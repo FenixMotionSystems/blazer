@@ -6494,7 +6494,7 @@ pub(crate) mod native_loop_tests {
 
     /// The research reviewer's critique is not the user talking.
     ///
-    /// Verified on Aura: entry 18 of a real session was
+    /// Verified live: entry 18 of a real session was
     /// `{"type":"user","content":"[Injected] [feedback del revisor]…"}` — the
     /// same shape a typed message has, so the web painted it with the user's
     /// name and avatar. It still rides the user role, because that is the
@@ -7636,7 +7636,7 @@ pub(crate) mod native_loop_tests {
             .await;
     }
 
-    /// aura, 2026-11-02: a web message without pictures entered through
+    /// Live, 2026-11-02: a web message without pictures entered through
     /// `run_autonomous_loop_with_display`, which wrote no `TurnStart` and no
     /// `WireTurn`. The server rebuilds the agent from disk every turn, so
     /// MiMo got its own earlier native calls back as `<tool_call>` text, and
@@ -15669,7 +15669,7 @@ mod swarm_skill_gate_tests {
             "cat",
             "short-one",
             "Empuja la imagen del servidor.",
-            "## Steps\n1. push to aura\n",
+            "## Steps\n1. push to the server\n",
         )
         .unwrap();
         let mut agent = coordinator_with(
@@ -15691,7 +15691,7 @@ mod swarm_skill_gate_tests {
 
         let summary_message = &agent.history[0].content;
         assert!(
-            summary_message.contains("push to aura"),
+            summary_message.contains("push to the server"),
             "the short skill is still there whole: {summary_message}"
         );
         assert!(

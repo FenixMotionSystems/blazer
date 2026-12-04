@@ -1,6 +1,6 @@
 ## Storage / NAS Connector (`storage_read`, `storage_write`)
 
-Use the Storage connector to browse, search, read, stage, and manage files across the user's configured storage remotes (local/mounted NAS such as Aura/Samba/NFS, WebDAV servers such as Nextcloud/Synology/Copyparty, or `rclone` remotes such as Google Drive, OneDrive, Dropbox, S3, SFTP).
+Use the Storage connector to browse, search, read, stage, and manage files across the user's configured storage remotes (local/mounted NAS such as Samba/NFS, WebDAV servers such as Nextcloud/Synology/Copyparty, or `rclone` remotes such as Google Drive, OneDrive, Dropbox, S3, SFTP).
 
 ### Read-Only Workflow (`storage_read` — auto-approved)
 1. **Discover remotes (`action="remotes"`)**: If you do not know which storage remotes exist, call `storage_read(action="remotes")` first. If only one default remote exists, you can omit `remote`.

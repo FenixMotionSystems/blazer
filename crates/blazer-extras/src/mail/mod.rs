@@ -1094,7 +1094,7 @@ mod tests {
             messages: vec![MailMessage {
                 id: "msg-1".to_string(),
                 folder: "INBOX".to_string(),
-                from: "ana@example.com".to_string(),
+                from: "ada@example.com".to_string(),
                 to: vec!["user@blazer.local".to_string()],
                 cc: vec![],
                 subject: "Revisión PCB ESP32-P4".to_string(),
@@ -1128,14 +1128,14 @@ mod tests {
         )
         .unwrap();
         assert!(reply.output.contains("Re: Revisión PCB ESP32-P4"));
-        assert!(reply.output.contains("ana@example.com"));
+        assert!(reply.output.contains("ada@example.com"));
         // The local store cannot send. Saying "sent" made the model tell the
         // person a mail had gone out when nothing left the machine.
         assert!(reply.output.contains("NOT sent"), "{}", reply.output);
         assert!(!reply.output.to_lowercase().contains("queued/sent"));
 
         let sent = mail_write_local(
-            &json!({"action": "send", "to": "ana@example.com", "subject": "Hola", "body": "x"}),
+            &json!({"action": "send", "to": "ada@example.com", "subject": "Hola", "body": "x"}),
             &store_path,
             "user@blazer.local",
         )
@@ -1165,7 +1165,7 @@ mod tests {
                 let (status, body) = if first_line.starts_with("GET /api/accounts") {
                     (
                         "200 OK",
-                        r#"{"data":[{"id":"acc-work","label":"Example Gmail","provider":"gmail","role":"work","mode":"oauth","oauthStatus":"ready","stats24h":{"processed":42,"important":5,"unread":2}}]}"#,
+                        r#"{"data":[{"id":"acc-work","label":"Work Gmail","provider":"gmail","role":"work","mode":"oauth","oauthStatus":"ready","stats24h":{"processed":42,"important":5,"unread":2}}]}"#,
                     )
                 } else if first_line.starts_with("GET /api/priority-inbox") {
                     (
@@ -1204,7 +1204,7 @@ mod tests {
         let acc_res = mail_read_with_accounts(&json!({"action": "accounts"}), &accounts)
             .await
             .unwrap();
-        assert!(acc_res.output.contains("Example Gmail"));
+        assert!(acc_res.output.contains("Work Gmail"));
         assert!(acc_res.output.contains("acc-work"));
 
         // 2. priority inbox

@@ -3343,7 +3343,7 @@ impl Agent {
         // a message without pictures through here, and the server rebuilds
         // the agent from disk every turn. Without the `WireTurn` a native
         // model got its earlier calls back as `<tool_call>` text and copied
-        // that shape (MiMo on aura, 2026-11-02).
+        // that shape (MiMo on the server, 2026-11-02).
         let _ = self.append_session_entry(&SessionEntry::TurnStart { ts: ts.clone() });
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
@@ -10083,7 +10083,7 @@ mod host_reminder_tests {
             .add(
                 "deploy-server",
                 "ops",
-                "Push the server to aura.",
+                "Push the server to the deploy box.",
                 "## Steps\n1. git push",
             )
             .unwrap();

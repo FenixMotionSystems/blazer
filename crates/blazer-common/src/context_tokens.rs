@@ -5,7 +5,7 @@
 //! workspace prompt. Until now that row was an estimate (`chars / 4`-ish),
 //! while the total next to it was the provider's real count — which is how a
 //! fresh session could show 29.4k real against 17.2k of estimated parts
-//! (aura, 2026-11-30). The parts did not add up to the whole, and the person
+//! (live, 2026-11-30). The parts did not add up to the whole, and the person
 //! reading had no way to tell which figure to believe.
 //!
 //! A llama.cpp server answers two endpoints that close that gap:

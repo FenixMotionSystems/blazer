@@ -470,8 +470,8 @@ mod pair_tests {
     use super::{complete_session_pair, server_default_pair};
     use crate::tui::models::ServerBackendStateView;
 
-    /// aura on 2026-11-27: server default `local`/inkling; OpenCode also there.
-    fn aura(active: &str, active_model: &str) -> ServerBackendStateView {
+    /// Live on 2026-11-27: server default `local`/inkling; OpenCode also there.
+    fn deployed(active: &str, active_model: &str) -> ServerBackendStateView {
         serde_json::from_value(serde_json::json!({
             "activeProviderId": active,
             "activeProviderLabel": active,
@@ -498,7 +498,7 @@ mod pair_tests {
         let mut app = App::default();
         app.connection_snapshot.mode = Some("server".into());
         app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
-        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.server_backend_state = Some(deployed("local", "inkling-2-mini"));
         app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
             .expect("the session takes the pair");
 
@@ -519,7 +519,7 @@ mod pair_tests {
         let mut app = App::default();
         app.connection_snapshot.mode = Some("server".into());
         app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
-        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.server_backend_state = Some(deployed("local", "inkling-2-mini"));
         app.set_focused_session_pair(None, None)
             .expect("the session takes the empty pair");
 
@@ -566,7 +566,7 @@ mod pair_tests {
         let mut app = App::default();
         app.connection_snapshot.mode = Some("server".into());
         app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
-        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.server_backend_state = Some(deployed("local", "inkling-2-mini"));
         app.set_focused_session_pair(None, Some("gpt-6.2-sol".into()))
             .expect("the session takes the pair");
 
@@ -593,7 +593,7 @@ mod pair_tests {
         app.connection_snapshot.mode = Some("server".into());
         // Unreachable on purpose: the question must come before any request.
         app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
-        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.server_backend_state = Some(deployed("local", "inkling-2-mini"));
         app.set_focused_session_pair(None, Some("gpt-6.2-sol".into()))
             .expect("the session takes the pair");
         app.active_session_mut().unwrap().input = "hola".into();
@@ -747,7 +747,7 @@ mod pair_tests {
     fn the_default_pair_never_mixes_client_toml_with_the_server_state() {
         // client.toml remembers inkling, the server says OpenCode: the pair is
         // OpenCode's own model, not inkling on OpenCode.
-        let state = aura("opencode-go", "deepseek-v4.1-flash");
+        let state = deployed("opencode-go", "deepseek-v4.1-flash");
         assert_eq!(
             server_default_pair(Some(&state), Some("opencode-go"), Some("inkling-2-mini")),
             pair("deepseek-v4.1-flash", "opencode-go")
@@ -764,7 +764,7 @@ mod pair_tests {
 
     #[test]
     fn a_stored_model_without_provider_gets_the_provider_that_serves_it() {
-        let state = aura("opencode-go", "deepseek-v4.1-flash");
+        let state = deployed("opencode-go", "deepseek-v4.1-flash");
         let default = pair("deepseek-v4.1-flash", "opencode-go");
         assert_eq!(
             complete_session_pair(Some("inkling-2-mini"), None, Some(&state), default),
@@ -774,7 +774,7 @@ mod pair_tests {
 
     #[test]
     fn a_stored_provider_without_model_gets_that_providers_model() {
-        let state = aura("opencode-go", "deepseek-v4.1-flash");
+        let state = deployed("opencode-go", "deepseek-v4.1-flash");
         let default = pair("deepseek-v4.1-flash", "opencode-go");
         assert_eq!(
             complete_session_pair(None, Some("local"), Some(&state), default),
@@ -797,7 +797,7 @@ mod pair_tests {
 
     #[test]
     fn whole_and_empty_pairs_behave_as_before() {
-        let state = aura("local", "inkling-2-mini");
+        let state = deployed("local", "inkling-2-mini");
         let default = pair("inkling-2-mini", "local");
         assert_eq!(
             complete_session_pair(

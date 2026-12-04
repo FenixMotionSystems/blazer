@@ -3,7 +3,7 @@
 //! Choosing a provider in `/provider`, listing its models, adding or removing
 //! one, all of it used to run inside `block_in_place` + `block_on` on the
 //! thread that draws the screen: pressing Enter froze the whole TUI until the
-//! server answered, which on aura was a couple of seconds (reported 30-11).
+//! server answered, which on the deploy machine was a couple of seconds (reported 30-11).
 //! Same shape as the hand-over (`/take`), fixed in lote 1.
 //!
 //! The request now runs on the runtime and leaves a [`SelectorOutcome`] here.
@@ -384,7 +384,7 @@ mod tests {
 
     /// [ACTIVO] is the provider the session is on. It used to be the server's
     /// default, so a session live on another provider saw the wrong row marked
-    /// (reported 30-11, session on opencode-go while the server ran aura).
+    /// (reported 30-11, session on opencode-go while the server ran the box).
     #[test]
     fn the_provider_list_marks_the_sessions_provider_not_the_servers_default() {
         let mut app = App::default();

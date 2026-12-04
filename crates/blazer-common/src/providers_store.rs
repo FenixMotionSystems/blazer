@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn an_old_providers_json_with_filled_flat_maps_loads_as_manual_overrides() {
-        // The shape aura's file has today: per-model data in the flat maps,
+        // The shape the server's file has today: per-model data in the flat maps,
         // written before `modelOverrides` existed. It must read exactly as
         // before, now through the override map.
         let dir = tempfile::tempdir().unwrap();

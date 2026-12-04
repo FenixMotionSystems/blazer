@@ -1182,7 +1182,7 @@ impl App {
                 // included) back to that TUI's preference. A session's model
                 // belongs to the session pair; the server default is changed
                 // only by an explicit choice (live, 2026-11-27: a Windows TUI
-                // kept putting OpenCode back while aura was meant to run local).
+                // kept putting OpenCode back while the box was meant to run local).
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
                         Self::fetch_server_backend_state(&server_url)
@@ -1841,7 +1841,7 @@ mod server_tool_mode_tests {
     async fn a_server_that_never_answers_does_not_freeze_the_turn() {
         // The refresh runs with the keyboard blocked (`block_in_place` on the
         // UI loop). A server that accepts the connection and then says nothing
-        // (aura asleep behind Tailscale, a black-holed address) must cost a
+        // (the box asleep behind Tailscale, a black-holed address) must cost a
         // short wait, never the whole TCP timeout.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

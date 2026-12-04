@@ -5,7 +5,7 @@
 // `http://localhost:8080` default only ever made sense in local dev (where
 // vite's `/api` + `/ws` proxy forwards same-origin calls to :8080 anyway) —
 // baked into a server-served bundle it broke every non-localhost access
-// (Tailscale, LAN IP, aura), silently pointing the browser at its OWN
+// (Tailscale, LAN IP, a host name), silently pointing the browser at its OWN
 // localhost instead of the server it loaded from. Reported live 2026-07-12.
 
 /** The old hardcoded default that predates same-origin resolution. Persisted

@@ -2946,7 +2946,7 @@ mod tests {
     /// list was filtered on the process flag before this agent's backend set
     /// it, so the first turn after every restart went out without them, the
     /// second with them, and the changed tool list threw away the whole
-    /// prompt cache (aura, 30-11: 20k tokens re-read on turn 2).
+    /// prompt cache (live, 30-11: 20k tokens re-read on turn 2).
     #[test]
     fn the_first_agent_with_a_knowledge_backend_offers_the_knowledge_tools() {
         struct NoDocs;

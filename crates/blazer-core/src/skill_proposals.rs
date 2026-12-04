@@ -298,7 +298,7 @@ mod tests {
             .add(
                 "deploy-server",
                 "ops",
-                "Push the server to aura.",
+                "Push the server to the deploy box.",
                 "## Steps\n1. git push",
             )
             .unwrap();
@@ -354,7 +354,7 @@ mod tests {
         let library = tempfile::tempdir().unwrap();
         let store = SkillProposals::in_state_dir(state.path());
         store
-            .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
+            .add("deploy-server", "ops", "Push the server to the deploy box.", "## Steps")
             .unwrap();
         store.set_status("P1", ProposalStatus::Rejected).unwrap();
 
@@ -372,7 +372,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let store = SkillProposals::in_state_dir(state.path());
         store
-            .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
+            .add("deploy-server", "ops", "Push the server to the deploy box.", "## Steps")
             .unwrap();
         store.set_status("P1", ProposalStatus::Rejected).unwrap();
 
@@ -395,7 +395,7 @@ mod tests {
         let library = tempfile::tempdir().unwrap();
         let store = SkillProposals::in_state_dir(state.path());
         store
-            .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
+            .add("deploy-server", "ops", "Push the server to the deploy box.", "## Steps")
             .unwrap();
         store.take_pending();
         assert_eq!(store.all()[0].status, ProposalStatus::Offered);

@@ -822,10 +822,10 @@ mod tests {
         let r1 = contacts_write_at(
             &json!({
                 "action": "upsert",
-                "name": "Ana García",
+                "name": "Ada Lovelace",
                 "aliases": ["Ana", "anag"],
-                "email": "ana@example.com",
-                "organization": "Example",
+                "email": "ada@example.com",
+                "organization": "Example Corp",
                 "role": "Hardware Lead",
                 "tags": ["pcb", "esp32"],
                 "notes": "Responsable de revisión de esquemáticos ESP32-P4"
@@ -834,38 +834,38 @@ mod tests {
         )
         .unwrap();
         assert!(r1.success);
-        assert!(r1.output.contains("Ana García"));
+        assert!(r1.output.contains("Ada Lovelace"));
 
         // Upsert by alias/name adds a second email without duplicating the contact
         let r2 = contacts_write_at(
             &json!({
                 "action": "upsert",
-                "name": "Ana García",
-                "email": "ana.personal@proton.me"
+                "name": "Ada Lovelace",
+                "email": "ada.personal@example.com"
             }),
             &store_path,
         )
         .unwrap();
-        assert!(r2.output.contains("ana@example.com"));
-        assert!(r2.output.contains("ana.personal@proton.me"));
+        assert!(r2.output.contains("ada@example.com"));
+        assert!(r2.output.contains("ada.personal@example.com"));
 
         // Lookup by alias or email or role resolves nombre <-> correo
         let search_by_alias =
             contacts_read_at(&json!({"action": "search", "query": "anag"}), &store_path).unwrap();
-        assert!(search_by_alias.output.contains("Ana García"));
-        assert!(search_by_alias.output.contains("ana@example.com"));
+        assert!(search_by_alias.output.contains("Ada Lovelace"));
+        assert!(search_by_alias.output.contains("ada@example.com"));
 
         let search_by_email = contacts_read_at(
-            &json!({"action": "search", "query": "ana@example.com"}),
+            &json!({"action": "search", "query": "ada@example.com"}),
             &store_path,
         )
         .unwrap();
-        assert!(search_by_email.output.contains("Hardware Lead @ Example"));
+        assert!(search_by_email.output.contains("Hardware Lead @ Example Corp"));
 
         // Export vCard and import into a second store
         let exported = contacts_read_at(&json!({"action": "export_vcf"}), &store_path).unwrap();
         assert!(exported.output.contains("BEGIN:VCARD"));
-        assert!(exported.output.contains("FN:Ana García"));
+        assert!(exported.output.contains("FN:Ada Lovelace"));
 
         let store_path_2 = dir.path().join("contacts2.json");
         let vcf_block = exported
