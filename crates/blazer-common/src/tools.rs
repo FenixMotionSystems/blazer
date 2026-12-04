@@ -4827,6 +4827,20 @@ pub fn process_cap_error_message(tool: &str, cap: u64) -> String {
     )
 }
 
+/// Error message for a command the runner's OOM watchdog killed: the machine
+/// was short of memory and this was the biggest command in the jail. It is not
+/// a cap the command hit, so the message says who killed it, what survived, and
+/// what to do differently — a bare SIGKILL would look like a crash (lote 80).
+pub fn oom_watchdog_error_message(tool: &str) -> String {
+    format!(
+        "{tool} was killed by the runner's out-of-memory watchdog: the machine was \
+         short of memory and this command was using the most in the jail. The jail, \
+         the agent and every other process kept running. Run it in smaller pieces or \
+         with less parallelism (a lower `-j`, fewer workers), and do not retry it \
+         as is."
+    )
+}
+
 /// Default cap on how many PDF pages a single `render_pdf_pages` call may render,
 /// so a request can't dump a 100-page PDF as images.
 pub const MAX_RENDER_PDF_PAGES: usize = 20;
@@ -5515,6 +5529,20 @@ mod tests {
         assert!(msg.contains("512 processes"), "the cap is stated: {msg}");
         assert!(msg.contains("still alive"), "{msg}");
         assert!(msg.contains("workers"), "says how to fit: {msg}");
+    }
+
+    /// The watchdog kill is not a cap the command hit: the machine ran out of
+    /// memory and this was the biggest command in the jail. The model has to
+    /// hear both halves — why it died and that nothing else did — or it will
+    /// retry the same allocation.
+    #[test]
+    fn the_watchdog_error_says_who_killed_it_and_what_to_do() {
+        let msg = oom_watchdog_error_message("workspace_exec");
+        assert!(msg.contains("workspace_exec"), "{msg}");
+        assert!(msg.contains("watchdog"), "names the watchdog: {msg}");
+        assert!(msg.contains("kept running"), "says what survived: {msg}");
+        assert!(msg.contains("smaller pieces"), "says how to fit: {msg}");
+        assert!(!msg.contains("MiB"), "no cap to quote here: {msg}");
     }
 
     #[test]

@@ -3699,6 +3699,30 @@ mod workspace_guide_flow_tests {
             "the request carried no cwd, got: {sent}"
         );
     }
+
+    /// The runner's OOM watchdog kills the biggest command when the machine is
+    /// short of memory. A bare SIGKILL would read as "the command failed on its
+    /// own" and the model would retry the same allocation, so the answer turns
+    /// into the words that say who killed it and what survived.
+    #[tokio::test]
+    async fn a_command_killed_by_the_oom_watchdog_says_so_and_what_to_do() {
+        let (base, _seen) = mock_http(vec![(
+            "/exec",
+            r#"{"stdout":"","stderr":"","exit_code":null,"killed_by_watchdog":true}"#.to_string(),
+        )])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = runner_manifest(&base, tmp.path(), "ws-watchdog");
+        let runner = workspace::parse_runner(Some(&manifest)).expect("a runner block");
+
+        let err = workspace::execute_via_runner(&runner, "general", "cargo build", None, 5_000)
+            .await
+            .expect_err("a watchdog kill is an error the model has to read");
+        let msg = err.to_string();
+        assert!(msg.contains("watchdog"), "{msg}");
+        assert!(msg.contains("kept running"), "says what survived: {msg}");
+        assert!(msg.contains("smaller pieces"), "says how to fit: {msg}");
+    }
 }
 
 #[cfg(test)]

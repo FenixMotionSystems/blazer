@@ -261,6 +261,19 @@ pub(crate) async fn execute_via_runner(
             blazer_common::tools::timeout_error_message("workspace_exec", timeout_ms)
         );
     }
+    // The runner's OOM watchdog killed the command because the machine was
+    // short of memory. It is not a cap the command hit, and a bare SIGKILL
+    // would read as a crash, so it gets its own words (lote 80).
+    if payload
+        .get("killed_by_watchdog")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!(
+            "{}",
+            blazer_common::tools::oom_watchdog_error_message("workspace_exec")
+        );
+    }
     // The runner puts every command in a capped cgroup; when one of those caps
     // stopped it, the answer says which. A bare exit code would read as "the
     // command failed on its own" and the model would retry it as is (F1, 30-11).
