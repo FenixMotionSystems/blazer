@@ -600,6 +600,12 @@ impl App {
         if !matches!(self.modal, Some(AppModal::Cost(_))) {
             return false;
         }
+        // The repaint chord belongs to the screen, and this one owns every key
+        // while it is open: declining it here is what lets Ctrl+L through. It
+        // used to be read as the plain `l` that steps the period forward.
+        if crate::tui::run_loop::is_repaint_shortcut(&key) {
+            return false;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(AppModal::Cost(mut modal)) = self.modal.take() else {
             return false;
@@ -1705,5 +1711,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Ctrl+L is the chord every terminal program answers for "repaint", and
+    /// this screen owns every key while it is open. It used to take it as the
+    /// plain `l` that steps the period forward: pressing it to fix a garbled
+    /// screen changed the figures being read and repainted nothing (03-12).
+    #[test]
+    fn the_repaint_chord_is_not_this_screens_period_key() {
+        for chord in [
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            KeyEvent::new(
+                KeyCode::Char('L'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(KeyCode::Char('\u{c}'), KeyModifiers::NONE),
+        ] {
+            let mut app = app_with(sample());
+            let before = open(&app).period;
+            let consumed = app.handle_cost_modal_key(chord);
+            assert!(
+                !consumed,
+                "the repaint chord has to reach the run loop, not the period"
+            );
+            assert_eq!(
+                open(&app).period,
+                before,
+                "the repaint chord stepped the period"
+            );
+        }
+    }
+
+    /// And the plain letter still walks the periods: what the chord must not
+    /// take away is this screen's own key.
+    #[test]
+    fn the_plain_l_still_walks_the_periods() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(open(&app).period, Period::Quarter);
     }
 }

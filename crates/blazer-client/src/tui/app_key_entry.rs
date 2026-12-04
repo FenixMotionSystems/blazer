@@ -125,6 +125,12 @@ impl App {
         let Some(AppModal::KeyEntry(modal)) = self.modal.as_mut() else {
             return false;
         };
+        // The field owns every other key, so it is the one that has to let the
+        // repaint chord through: swallowing it left a screen that had gone out
+        // of step with no way back.
+        if crate::tui::run_loop::is_repaint_shortcut(&key) {
+            return false;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
@@ -380,5 +386,18 @@ mod tests {
         app.handle_key_entry_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(modal(&app).input, "");
         assert_eq!(modal(&app).cursor, 0);
+    }
+
+    /// The repaint chord belongs to the screen, not to the field: with the key
+    /// field open Ctrl+L was swallowed, so a screen that had gone out of step
+    /// had no way back.
+    #[test]
+    fn the_key_field_leaves_the_repaint_chord_alone() {
+        let mut app = open("fal");
+        type_text(&mut app, "sk-abc");
+        let consumed =
+            app.handle_key_entry_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(!consumed, "the repaint chord has to reach the run loop");
+        assert_eq!(modal(&app).input, "sk-abc", "and type nothing");
     }
 }
