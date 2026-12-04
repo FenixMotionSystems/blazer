@@ -360,9 +360,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&worktrees);
     }
 
-    /// The route has to be the one every other surface already believes in:
-    /// `Workload::Decision.server_path()` is what the TUI's client and the
-    /// workload table name, and the handler is mounted at exactly that path.
+    /// The route has to be the one every other surface already believes in: the
+    /// literal `/api/decision` is what `main.rs` mounts and what the TUI's
+    /// client dials. The route map that used to name it is gone (04-12), so the
+    /// literal is the contract and this test pins it.
     #[tokio::test]
     async fn the_endpoint_is_mounted_where_the_workload_table_says() {
         let _guard = env_lock().lock().unwrap();
@@ -376,8 +377,7 @@ mod tests {
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let state = Arc::new(test_state(decision_config(&base_url), &worktrees));
-        let path = blazer_common::workload::Workload::Decision.server_path();
-        assert_eq!(path, "/api/decision");
+        let path = "/api/decision";
         let app = axum::Router::new().route(
             path,
             axum::routing::post(crate::decision_handlers::decision_handler).with_state(state),
