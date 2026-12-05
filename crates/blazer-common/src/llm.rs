@@ -1987,9 +1987,7 @@ fn entry_has_available_key(entry: &DirectProviderCatalogEntry) -> bool {
 /// real `Mistral`, so clicking it offered to add what already existed. The
 /// configured provider keeps its row in "Mis providers"; here it is not a
 /// template.
-pub fn load_provider_catalog_templates(
-    anchor: Option<&Path>,
-) -> Vec<DirectProviderCatalogEntry> {
+pub fn load_provider_catalog_templates(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let declared = declared_provider_ids(anchor);
     load_direct_provider_catalog(anchor)
         .into_iter()
@@ -2006,9 +2004,7 @@ pub fn load_provider_catalog_templates(
 /// One answer for both the agents form and the per-task model modal; the
 /// source marker (`"cloud"`) cannot tell them apart, which is what the old
 /// `source == "models.dev"` filter got wrong.
-pub fn load_configured_provider_catalog(
-    anchor: Option<&Path>,
-) -> Vec<DirectProviderCatalogEntry> {
+pub fn load_configured_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let declared = declared_provider_ids(anchor);
     load_direct_provider_catalog(anchor)
         .into_iter()
@@ -2806,7 +2802,9 @@ pub struct OpenAiCompatModelsResponse {
     pub models: Vec<ChatGptModelEntry>,
 }
 
-fn chatgpt_entries_only<'de, D>(deserializer: D) -> std::result::Result<Vec<ChatGptModelEntry>, D::Error>
+fn chatgpt_entries_only<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ChatGptModelEntry>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -3284,8 +3282,7 @@ pub struct OpenAiCompatClient {
 /// the TUI built 333 of them (4 s with the screen frozen on Enter), which is
 /// what this counter exists to catch. The TUI reports the per-turn delta in its
 /// `turn build timings` line, and the tests assert on it.
-static HTTP_CLIENTS_BUILT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static HTTP_CLIENTS_BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many TLS clients this process has built so far.
 pub fn http_clients_built() -> usize {
@@ -3728,7 +3725,9 @@ pub(crate) fn prepared_image_bytes(
                 .to_string()
         })?;
         let bytes = B64.decode(data.trim()).map_err(|e| {
-            format!("[Inline image was discarded: invalid base64 ({e}). It was not sent to the model.]")
+            format!(
+                "[Inline image was discarded: invalid base64 ({e}). It was not sent to the model.]"
+            )
         })?;
         let mime = sniff_image_mime(&bytes).map_err(|reason| {
             format!("[Inline image was discarded: {reason}. It was not sent to the model.]")
@@ -4964,6 +4963,19 @@ pub fn valid_efforts_with_caps_and_entry(
     caps: &crate::reasoning::ReasoningCaps,
     entry: Option<&DirectProviderCatalogEntry>,
 ) -> (Vec<String>, String) {
+    // A model whose own card names its rungs answers for itself, and it answers
+    // first: `manual` is the person's word (handled by the caller), this is the
+    // model's, and both beat what a probe or a catalogue guess says. A failed
+    // `/props` — or an image serving the compatibility template — used to paint
+    // a local model the generic five tiers, and on Qwen4 a tier its template
+    // does not know is a rejected request, not a setting it ignores.
+    if let Some(card) = crate::reasoning::reasoning_card_for(model) {
+        if !card.tiers.is_empty() {
+            let mut efforts = vec!["none".to_string()];
+            efforts.extend(card.tiers.iter().map(|tier| tier.to_string()));
+            return (efforts, "Local (escalera del modelo)".to_string());
+        }
+    }
     if caps.is_llamacpp {
         // The model names its own tiers, so we offer those and not a table
         // written here — a level this template does not know is a template
@@ -5029,13 +5041,20 @@ pub fn catalog_entry_for(provider_id: &str) -> Option<DirectProviderCatalogEntry
 /// [`catalog_effort_ladder`] for a catalogue entry the caller already has, so
 /// a screen that gathered its providers once does not reload the catalogue per
 /// model. Same rule, same values.
-pub fn effort_ladder_of(
-    entry: &DirectProviderCatalogEntry,
-    model: &str,
-) -> Option<Vec<String>> {
+pub fn effort_ladder_of(entry: &DirectProviderCatalogEntry, model: &str) -> Option<Vec<String>> {
     let model = model.trim();
     if model.is_empty() {
         return None;
+    }
+    // The model's own card first, for the same reason as
+    // `valid_efforts_with_caps_and_entry`: the TUI in direct mode has no
+    // endpoint to ask, and one model must not answer two ladders.
+    if let Some(card) = crate::reasoning::reasoning_card_for(model) {
+        if !card.tiers.is_empty() {
+            let mut values = vec!["none".to_string()];
+            values.extend(card.tiers.iter().map(|tier| tier.to_string()));
+            return Some(values);
+        }
     }
     let mut values = entry
         .model_effort_values
@@ -5117,10 +5136,7 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
             // 5.6 and every GPT-6 id: the full ladder, `max` included. The
             // label stays the family's, because which generation an id is
             // names no user-facing concept.
-            Some(v) if v >= 6 => (
-                &["none", "low", "medium", "high", "xhigh", "max"],
-                "OpenAI",
-            ),
+            Some(v) if v >= 6 => (&["none", "low", "medium", "high", "xhigh", "max"], "OpenAI"),
             Some(1) => (&["none", "low", "medium", "high"], "OpenAI GPT-5.1"),
             Some(_) => (
                 &["none", "low", "medium", "high", "xhigh"],
@@ -5335,6 +5351,57 @@ mod openai_compat_tests {
         );
     }
 
+    /// Qwen4's four rungs are the model's own, not a table's. The day the local
+    /// model is Qwen4, `/effort` has to offer exactly what its template takes —
+    /// `off`, `low`, `high`, `xhigh`, and no `medium` — with the probe silent
+    /// (a `/props` that failed, or an image serving the compatibility template)
+    /// and with the endpoint announcing something else.
+    #[test]
+    fn a_qwen4_model_offers_its_own_four_rungs() {
+        use crate::reasoning::ReasoningCaps;
+
+        let silent = ReasoningCaps::default();
+        assert_eq!(
+            valid_efforts_with_caps_and_entry("local", "qwen4-35b-a3b", &silent, None).0,
+            ["none", "low", "high", "xhigh"],
+            "off/low/high/xhigh, and no medium"
+        );
+
+        // A compatibility template that still announces the old five rungs does
+        // not get to widen it: `medium` is a failed request on this family.
+        let announced = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: false,
+            effort_ladder: vec!["low".into(), "medium".into(), "high".into()],
+        };
+        assert_eq!(
+            valid_efforts_with_caps("local", "qwen4-35b-a3b", &announced).0,
+            ["none", "low", "high", "xhigh"]
+        );
+    }
+
+    /// The TUI in direct mode asks `effort_ladder_of`, not the endpoint: one
+    /// model has to answer the same one ladder whichever question was asked
+    /// (lote 66's rule). A model nobody wrote down still answers `None` here.
+    #[test]
+    fn the_qwen4_ladder_reaches_the_catalogue_reader() {
+        let entry = DirectProviderCatalogEntry {
+            id: "local".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            effort_ladder_of(&entry, "qwen4-35b-a3b"),
+            Some(
+                ["none", "low", "high", "xhigh"]
+                    .iter()
+                    .map(|rung| rung.to_string())
+                    .collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(effort_ladder_of(&entry, "inkling-2-mini"), None);
+    }
+
     /// An "off" that does nothing is worse than none: the option was there and
     /// the model kept thinking. No known way, no option.
     #[test]
@@ -5447,10 +5514,7 @@ mod openai_compat_tests {
         // Providers are configured with the `/v1` base, but `/props` is served
         // from the server root. Probing `/v1/props` 404s, which left the caps
         // empty and made reasoning control a no-op on local models.
-        for base in [
-            "http://192.0.2.10:11434/v1",
-            "http://192.0.2.10:11434/v1/",
-        ] {
+        for base in ["http://192.0.2.10:11434/v1", "http://192.0.2.10:11434/v1/"] {
             let client = OpenAiCompatClient::new(ProviderConfig {
                 base_url: base.into(),
                 ..ProviderConfig::default()
@@ -6771,10 +6835,18 @@ mod native_tool_tests {
         // fell back to the text protocol, and DeepSeek answered with its own
         // DSML markup that nobody parsed: the run "finished" on its first turn.
         let mut entry = catalog_with_tool_modes(&[]);
-        entry.model_tool_call.insert("deepseek-v4.1-flash".into(), true);
+        entry
+            .model_tool_call
+            .insert("deepseek-v4.1-flash".into(), true);
         let catalog = vec![entry];
         assert_eq!(
-            direct_connection_tool_mode(None, Some("provider"), "openai", "deepseek-v4.1-flash", &catalog),
+            direct_connection_tool_mode(
+                None,
+                Some("provider"),
+                "openai",
+                "deepseek-v4.1-flash",
+                &catalog
+            ),
             ToolMode::Native
         );
     }
@@ -6785,7 +6857,13 @@ mod native_tool_tests {
         entry.model_tool_call.insert("m".into(), true);
         let catalog = vec![entry];
         assert_eq!(
-            direct_connection_tool_mode(Some(ToolMode::Text), Some("provider"), "openai", "m", &catalog),
+            direct_connection_tool_mode(
+                Some(ToolMode::Text),
+                Some("provider"),
+                "openai",
+                "m",
+                &catalog
+            ),
             ToolMode::Text
         );
     }
@@ -7003,10 +7081,8 @@ mod native_tool_tests {
         assert_eq!(config.max_request_image_bytes, Some(1_048_576));
 
         // Absent means the built-in default, not zero.
-        let without: DirectProviderCatalogEntry = serde_json::from_str(
-            r#"{"id":"x","baseUrl":"https://example.invalid/v1"}"#,
-        )
-        .unwrap();
+        let without: DirectProviderCatalogEntry =
+            serde_json::from_str(r#"{"id":"x","baseUrl":"https://example.invalid/v1"}"#).unwrap();
         assert_eq!(without.max_request_image_bytes, None);
         assert_eq!(
             provider_config_for_entry(&without, None, None).max_request_image_bytes,
@@ -7310,7 +7386,10 @@ mod native_tool_tests {
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["type"], "base64");
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[1]["source"]["data"], B64.encode(b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82"));
+        assert_eq!(
+            blocks[1]["source"]["data"],
+            B64.encode(b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82")
+        );
     }
 
     #[test]
@@ -8470,7 +8549,10 @@ mod native_tool_tests {
                 {"type": "text", "text": "one "},
                 {"type": "text", "text": "two"}
             ])),
-            vec![ContentPart::Text("one ".into()), ContentPart::Text("two".into())]
+            vec![
+                ContentPart::Text("one ".into()),
+                ContentPart::Text("two".into())
+            ]
         );
     }
 
@@ -9208,7 +9290,10 @@ mod native_tool_tests {
 
         assert_eq!(parsed.data.len(), 1);
         assert_eq!(parsed.data[0].id, "ornith-1.5-35b");
-        assert!(parsed.models.is_empty(), "entries without a slug are skipped, not fatal");
+        assert!(
+            parsed.models.is_empty(),
+            "entries without a slug are skipped, not fatal"
+        );
     }
 
     #[test]
@@ -9999,7 +10084,9 @@ mod direct_provider_config_tests {
     fn an_undecodable_image_is_told_apart_from_no_vision() {
         let litellm = r#"{"error":{"message":"OpenAIException - Failed to load image: cannot identify image file <_io.BytesIO object>","type":"BadRequestError","param":null,"code":"400"}}"#;
         assert!(OpenAiCompatClient::is_bad_image_error(400, litellm));
-        assert!(!OpenAiCompatClient::is_vision_not_supported_error(400, litellm));
+        assert!(!OpenAiCompatClient::is_vision_not_supported_error(
+            400, litellm
+        ));
         let openai = r#"{"error":{"message":"The image data you provided does not represent a valid image."}}"#;
         assert!(OpenAiCompatClient::is_bad_image_error(400, openai));
         assert!(!OpenAiCompatClient::is_bad_image_error(500, litellm));
@@ -10139,7 +10226,8 @@ mod media_input_tests {
 
     /// The user message's content parts, as the provider will receive them.
     fn sent_parts(input: &ChatInput, media: MediaInputs) -> Vec<serde_json::Value> {
-        let (messages, media_parts) = OpenAiCompatClient::build_messages(input, media, &Default::default());
+        let (messages, media_parts) =
+            OpenAiCompatClient::build_messages(input, media, &Default::default());
         let mut body = serde_json::json!({ "messages": messages });
         splice_media_parts(&mut body, &media_parts);
         body["messages"][0]["content"]
@@ -10278,9 +10366,9 @@ mod media_input_tests {
         let body = serde_json::to_value(&messages).unwrap();
         let parts = body[0]["content"].as_array().unwrap();
         assert!(!parts.iter().any(|p| p["type"] == "image_url"));
-        assert!(parts
-            .iter()
-            .any(|p| p["text"].as_str().is_some_and(|t| t.contains("could not decode"))));
+        assert!(parts.iter().any(|p| p["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("could not decode"))));
 
         // A different image is still sent.
         let other = input_with(attachment(&dir, "otra.jpg", b"\xFF\xD8\xFF\xE0x"));

@@ -285,6 +285,64 @@ pub fn openai_top_effort(model: &str) -> &'static str {
     }
 }
 
+/// What a model's own card says about its reasoning, for the models Blazer has
+/// been told about.
+///
+/// The endpoint is still asked first (`/props`) and the catalogue is still
+/// consulted; this is the layer under both, and the only one that survives a
+/// probe that never answered. It exists because a family that ships a
+/// four-rung ladder of its own — Qwen4's `off|low|high|xhigh` — does not
+/// degrade gracefully on a level it does not know: its template RAISES, so the
+/// generic five-tier list is a wrong request, not a setting it ignores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReasoningCard {
+    /// The rungs, in the model's own words, cheapest first, WITHOUT its word
+    /// for «off» — that one is [`Self::off_tier`], and it is not a rung of the
+    /// "think harder" scale.
+    pub tiers: &'static [&'static str],
+    /// The model's own word for «stop thinking», when switching off is a rung of
+    /// the ladder itself rather than an `enable_thinking` toggle. Qwen4 calls it
+    /// `off`, and its template accepts it where it accepts `high`.
+    pub off_tier: Option<&'static str>,
+}
+
+/// Qwen4's four rungs: `off`, `low`, `high`, `xhigh`. There is no `medium`.
+const QWEN4_TIERS: &[&str] = &["low", "high", "xhigh"];
+const QWEN4_CARD: ReasoningCard = ReasoningCard {
+    tiers: QWEN4_TIERS,
+    off_tier: Some("off"),
+};
+
+/// True when `model` is a Qwen4 id — `qwen4-35b-a3b`, `Qwen/Qwen4-27B`, `qwen4`
+/// — the family whose template carries its own four-rung effort ladder.
+///
+/// Read from the id, the way the GPT-5/GPT-6 generation is
+/// ([`openai_family_version`]): on 04-12 the model that replaces Inkling on the
+/// MI50 was published and nobody's catalogue had it yet, so a lookup by
+/// catalogue entry would have missed it and painted it the generic ladder.
+pub fn is_qwen4_family(model: &str) -> bool {
+    let id = model.trim().to_ascii_lowercase();
+    let Some(seg) = id.rsplit('/').next() else {
+        return false;
+    };
+    let Some(rest) = seg.strip_prefix("qwen4") else {
+        return false;
+    };
+    // `qwen40` and `qwen4.1`-style neighbours: a version is a new family, and a
+    // digit is not a separator.
+    rest.is_empty() || rest.starts_with(['.', '-', '_'])
+}
+
+/// The card of the model with this id, if its family is one we were told about.
+/// `None` means «nobody described this model», never «it has no rungs»: the
+/// caller falls through to the endpoint, the catalogue and the table.
+pub fn reasoning_card_for(model: &str) -> Option<ReasoningCard> {
+    if is_qwen4_family(model) {
+        return Some(QWEN4_CARD);
+    }
+    None
+}
+
 /// opencode legacy Anthropic budget anchors.
 pub const ANTHROPIC_BUDGET_HIGH: u32 = 16_000;
 pub const ANTHROPIC_BUDGET_MAX: u32 = 31_999;
@@ -346,18 +404,21 @@ impl ReasoningCaps {
     /// ladder is low/medium/xhigh — and passing it through is a template error,
     /// not a no-op.
     pub fn nearest_tier(&self, wanted: &str) -> Option<&str> {
-        let want = effort_rank(wanted);
-        // On a tie the cheaper rung wins, deliberately: `high` sits exactly
-        // between `medium` and `xhigh`, and rounding up would silently buy the
-        // most expensive thinking the model has for someone who asked for less.
-        self.effort_ladder
-            .iter()
-            .min_by_key(|tier| {
-                let rank = effort_rank(tier);
-                (rank.abs_diff(want), rank)
-            })
-            .map(String::as_str)
+        nearest_tier_in(self.effort_ladder.iter().map(String::as_str), wanted)
     }
+}
+
+/// [`ReasoningCaps::nearest_tier`] over any ladder, so a card's rungs (the
+/// model's own words, kept as `&'static str`) are matched by the same rule.
+fn nearest_tier_in<'a>(tiers: impl Iterator<Item = &'a str>, wanted: &str) -> Option<&'a str> {
+    let want = effort_rank(wanted);
+    // On a tie the cheaper rung wins, deliberately: `high` sits exactly
+    // between `medium` and `xhigh`, and rounding up would silently buy the
+    // most expensive thinking the model has for someone who asked for less.
+    tiers.min_by_key(|tier| {
+        let rank = effort_rank(tier);
+        (rank.abs_diff(want), rank)
+    })
 }
 
 /// Pull the accepted tiers out of the template's own validation.
@@ -536,8 +597,16 @@ pub fn apply_reasoning(
 ) {
     match style {
         ReasoningStyle::Llamacpp => {
-            // Only act if the model's template actually has the toggle.
-            if !caps.supports_enable_thinking {
+            // Act if the template has the toggle, or if the model's own card
+            // says where a level goes — the same answer for a family we were
+            // told about, and the only one there when `/props` stayed silent.
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let card = reasoning_card_for(model);
+            let has_toggle = caps.supports_enable_thinking;
+            if !has_toggle && card.is_none() {
                 return;
             }
             // Distinguish "unset" (leave the server/template default — so a
@@ -552,20 +621,33 @@ pub fn apply_reasoning(
             if !body["chat_template_kwargs"].is_object() {
                 body["chat_template_kwargs"] = json!({});
             }
-            body["chat_template_kwargs"]["enable_thinking"] = json!(enable);
+            if has_toggle {
+                body["chat_template_kwargs"]["enable_thinking"] = json!(enable);
+            }
             // A template with a real ladder gets the tier as well. Without this
             // every level above "off" collapsed to the model's own default,
             // which on Qwen3.8 is `xhigh` — the most expensive one, reached by
             // choosing anything at all.
-            if enable {
-                if let Some(level) = effort
+            //
+            // A card's rungs are the model's own words and they beat whatever
+            // the endpoint announced: an image serving the compatibility
+            // template, or a `/props` that reports the old five, must not hand
+            // Qwen4 a `medium` its template raises on.
+            let tier = if enable {
+                effort
                     .map(str::trim)
-                    .filter(|l| !matches!(*l, "" | "auto" | "default" | "none" | "on"))
-                {
-                    if let Some(tier) = caps.nearest_tier(level) {
-                        body["chat_template_kwargs"]["reasoning_effort"] = json!(tier);
-                    }
-                }
+                    .filter(|level| !matches!(*level, "" | "auto" | "default" | "none" | "on"))
+                    .and_then(|level| match card.filter(|card| !card.tiers.is_empty()) {
+                        Some(card) => nearest_tier_in(card.tiers.iter().copied(), level),
+                        None => caps.nearest_tier(level),
+                    })
+            } else {
+                // «Desactivado» is a rung of its own where the family says so;
+                // the toggle alone would leave the level at the server's.
+                card.and_then(|card| card.off_tier)
+            };
+            if let Some(tier) = tier {
+                body["chat_template_kwargs"]["reasoning_effort"] = json!(tier);
             }
         }
         ReasoningStyle::OpenAi => {
@@ -1028,6 +1110,111 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
     }
 
+    /// Qwen4's card names four rungs — `off`, `low`, `high`, `xhigh` — and none
+    /// of them is `medium`. They travel in `chat_template_kwargs.reasoning_effort`,
+    /// which is the field its template reads: the generic on/off switch alone
+    /// would collapse every level into the model's own default. Sent even when
+    /// `/props` did not answer — a probe that fails must not take the ladder
+    /// away, or every level above «Desactivado» becomes the same request.
+    #[test]
+    fn a_qwen4_model_takes_its_effort_in_chat_template_kwargs() {
+        let mut body = json!({"model": "qwen4-35b-a3b"});
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("high"),
+            &ReasoningCaps::default(),
+            Some(131_072),
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"],
+            json!("high")
+        );
+    }
+
+    /// «Desactivado» is a rung of its own on this family and the template's word
+    /// for it is `off`. Staying silent with the toggle off would leave the level
+    /// at whatever the server was started with.
+    #[test]
+    fn a_qwen4_model_says_off_with_the_word_its_template_takes() {
+        let mut body = json!({"model": "Qwen/Qwen4-27B"});
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("none"),
+            &ReasoningCaps::default(),
+            None,
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"],
+            json!("off")
+        );
+    }
+
+    /// A level left over from another model has to land on a rung this one
+    /// really has: on Qwen4 a tier its template does not know is a failed
+    /// request, not a level it ignores. On a tie the cheaper rung wins, as
+    /// everywhere else in this file.
+    #[test]
+    fn a_leftover_level_lands_on_a_rung_qwen4_has() {
+        let landed = |wanted: &str| {
+            let mut body = json!({"model": "qwen4-35b-a3b"});
+            apply_reasoning(
+                &mut body,
+                ReasoningStyle::Llamacpp,
+                Some(wanted),
+                &ReasoningCaps::default(),
+                None,
+            );
+            body["chat_template_kwargs"]["reasoning_effort"].clone()
+        };
+        assert_eq!(landed("medium"), json!("low"), "no medium: the cheaper tie");
+        assert_eq!(landed("minimal"), json!("low"));
+        assert_eq!(
+            landed("max"),
+            json!("xhigh"),
+            "its ceiling, not a word it rejects"
+        );
+        assert_eq!(landed("xhigh"), json!("xhigh"));
+    }
+
+    /// The family is read from the id and from nowhere else: another case, a
+    /// provider prefix, and the bare family name are the same model; a
+    /// neighbouring generation (`qwen3.8`, `qwen40`) is not.
+    #[test]
+    fn the_qwen4_family_is_read_from_the_id() {
+        for model in ["qwen4-35b-a3b", "Qwen4-27B", "local/Qwen4-35B-A3B", "qwen4"] {
+            assert!(is_qwen4_family(model), "{model} belongs to the family");
+        }
+        for model in [
+            "qwen3.8-27b",
+            "qwen40",
+            "ornith-1.0-35b",
+            "inkling-2-mini",
+            "",
+        ] {
+            assert!(!is_qwen4_family(model), "{model} does not");
+        }
+    }
+
+    /// A model the table does not know keeps exactly the switch it had: one
+    /// `enable_thinking` and no invented tier.
+    #[test]
+    fn a_model_the_table_does_not_know_keeps_its_toggle() {
+        let mut body = json!({"model": "inkling-2-mini"});
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("high"),
+            &caps_llamacpp(),
+            None,
+        );
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
+        assert!(body["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .is_none());
+    }
+
     fn caps_preserve(yes: bool) -> ReasoningCaps {
         ReasoningCaps {
             is_llamacpp: true,
@@ -1220,7 +1407,10 @@ mod tests {
     #[test]
     fn mistral_hosting_deepseek_gets_no_thinking_field() {
         let mut body = turned_off("deepseek-v4-1-flash-1017", &ReasoningCaps::default());
-        assert!(body.get("thinking").is_some(), "precondition: the DeepSeek rule fired");
+        assert!(
+            body.get("thinking").is_some(),
+            "precondition: the DeepSeek rule fired"
+        );
         drop_fields_the_endpoint_rejects(&mut body, "https://api.mistral.ai/v1");
         assert!(body.get("thinking").is_none());
 
