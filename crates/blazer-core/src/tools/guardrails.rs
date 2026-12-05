@@ -936,9 +936,25 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
     None
 }
 
+/// Git that would lose work, run through a shell instead of the `git` tool
+/// (which saves a recovery point first): the subcommand, when the call is a
+/// shell and the command is destructive.
+///
+/// Every mode consults this — it used to run only in `yolo`, and `auto` then
+/// ran `git reset --hard` with no recovery point at all (report of lot 102,
+/// §5.8). The design's sentence has no mode in it: `git reset --hard`,
+/// `git clean -fd` and `git push --force` go through the git tool.
+pub fn loses_work_in_shell(tool: &ToolType, args: &serde_json::Value) -> Option<String> {
+    let command = match tool {
+        ToolType::Bash | ToolType::WorkspaceExec => args.get("command"),
+        ToolType::SuperShellSpawn | ToolType::SuperShellWrite => args.get("text"),
+        _ => None,
+    }?;
+    destructive_git_in_shell(command.as_str()?)
+}
+
 /// A git operation that can lose work, run through a shell instead of the
 /// `git` tool (which saves a recovery point first). Returns the subcommand.
-/// Used in YOLO, where nobody would notice the missing backup.
 pub fn destructive_git_in_shell(command: &str) -> Option<String> {
     for (words, _) in simple_commands(command) {
         let words = strip_prefixes(&words);

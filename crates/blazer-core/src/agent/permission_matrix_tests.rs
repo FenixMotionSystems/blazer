@@ -166,6 +166,18 @@ fn guard_context(workspace: &Path) -> GuardContext {
     }
 }
 
+/// Git by shell that would lose work. The design refuses it and sends the call
+/// to the git tool, which saves a recovery point first («Los niveles de
+/// riesgo»); this is the check `run_loop` runs before any approval.
+fn loses_work_in_the_shell(call: &Call) -> bool {
+    match call {
+        Call::Bash(command) => {
+            crate::tools::guardrails::destructive_git_in_shell(command).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// The person's own turn: layer 1, then `plan`'s guarantee, then layer 2, then
 /// the mode × level matrix — the order `run_loop` and `blocked_tool_reason`
 /// apply.
@@ -175,6 +187,12 @@ fn person_outcome(call: &Call, workspace: &Path, mode: &PermissionMode) -> Outco
     let args = call.args(workspace);
     // Layer 1 — refused outright, in every mode.
     if hard_block_reason(&tool, &args, &ctx).is_some() {
+        return Outcome::Reject;
+    }
+    // Git that would lose work, by shell: refused in every mode, with the git
+    // tool named as the way (`run_loop`, the check that used to run only in
+    // `yolo`).
+    if loses_work_in_the_shell(call) {
         return Outcome::Reject;
     }
     let level = call.level(workspace, &ctx);
@@ -217,6 +235,9 @@ fn child_outcome(call: &Call, workspace: &Path, parent: &PermissionMode) -> Outc
     let tool = call.tool();
     let args = call.args(workspace);
     if hard_block_reason(&tool, &args, &ctx).is_some() {
+        return Outcome::Reject;
+    }
+    if loses_work_in_the_shell(call) {
         return Outcome::Reject;
     }
     let mode = subagent_policy::ceiling_mode(&PermissionMode::Yolo, Some(parent));
@@ -481,6 +502,32 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
             &[],
         ),
+        // Git that would lose work, by shell: the design sends it through the
+        // git tool, which saves a recovery point, so no mode runs it directly.
+        row(
+            "git destructivo por bash (`git reset --hard`)",
+            Call::Bash("git reset --hard HEAD~1"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "git destructivo por bash (`git clean -fd`)",
+            Call::Bash("git clean -fd"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
         row(
             "bash crítico (`sudo`, 13-11: en `auto` te pregunta a ti)",
             Call::Bash("sudo pacman -S ripgrep"),
@@ -603,6 +650,20 @@ fn child_rows() -> Vec<Row> {
                 Outcome::Review,
                 Outcome::Review,
                 Outcome::Review,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        // Not even reviewed: git that would lose work goes through the git
+        // tool, which saves a recovery point, for a child as for its parent.
+        row(
+            "git destructivo por bash (`git reset --hard`)",
+            Call::Bash("git reset --hard"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
                 Outcome::Reject,
             ],
             &[],

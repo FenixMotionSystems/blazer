@@ -2947,25 +2947,18 @@ impl Agent {
                         &guard_ctx,
                     )
                     .or_else(|| {
-                        // YOLO: nobody reviews the shell, so git that can lose
-                        // work must go through the git tool, which saves a
-                        // recovery point first.
-                        if self.permission_mode != PermissionMode::Yolo {
-                            return None;
-                        }
-                        let command = match tool_type {
-                            ToolType::Bash | ToolType::WorkspaceExec => {
-                                call.arguments.get("command")
-                            }
-                            ToolType::SuperShellSpawn | ToolType::SuperShellWrite => {
-                                call.arguments.get("text")
-                            }
-                            _ => None,
-                        }?
-                        .as_str()?;
-                        crate::tools::guardrails::destructive_git_in_shell(command).map(|sub| {
+                        // Git that would lose work never runs in the shell, in
+                        // any mode: the git tool saves a recovery point first,
+                        // and the shell does not. It used to be consulted only
+                        // in YOLO, so `auto` ran `git reset --hard` with no
+                        // backup at all (report of lot 102, §5.8).
+                        crate::tools::guardrails::loses_work_in_shell(
+                            &tool_type,
+                            &call.arguments,
+                        )
+                        .map(|sub| {
                             format!(
-                                "In YOLO mode, `git {sub}` must go through the git tool, which saves a recovery point first. Call the git tool with subcommand \"{sub}\" instead of running it in the shell."
+                                "`git {sub}` by shell must go through the git tool, which saves a recovery point first. Call the git tool with subcommand \"{sub}\" instead of running it in the shell."
                             )
                         })
                     });
@@ -10458,6 +10451,85 @@ pub(crate) mod native_loop_tests {
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "unsaved work\n",
             "the shell reset must not have run"
+        );
+        let mut redirected = false;
+        while let Ok(msg) = event_rx.try_recv() {
+            if let AgentMessage::ToolCompleted { result, .. } = msg {
+                if result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("git tool"))
+                {
+                    redirected = true;
+                }
+            }
+        }
+        assert!(redirected, "the model must be told to use the git tool");
+    }
+
+    /// The same in `auto`: the check that sends destructive shell git to the
+    /// git tool used to run only in `yolo`, so `auto` — «aprueba lo alto, lo
+    /// mira el revisor» — ran `git reset --hard` with no recovery point at all
+    /// (report of lot 102, §5.8). The design's sentence has no mode in it.
+    #[tokio::test]
+    async fn auto_sends_destructive_shell_git_to_the_git_tool_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+        };
+        if git(&["--version"]).is_err() {
+            return;
+        }
+        git(&["init", "-q"]).unwrap();
+        git(&["config", "user.name", "t"]).unwrap();
+        git(&["config", "user.email", "t@t"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&["add", "a.txt"]).unwrap();
+        git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "unsaved work\n").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "b1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({
+                        "command": "git reset --hard",
+                        "cwd": repo.display().to_string(),
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(repo.to_path_buf())
+            .session_id("auto-shell-git".into())
+            .workspace_dir(repo.to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("reset".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "unsaved work\n",
+            "the shell reset must not have run in auto either"
         );
         let mut redirected = false;
         while let Ok(msg) = event_rx.try_recv() {
