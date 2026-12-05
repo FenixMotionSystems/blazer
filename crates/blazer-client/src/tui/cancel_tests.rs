@@ -99,8 +99,12 @@ async fn a_stop_in_direct_mode_closes_the_connection_to_the_model() {
     tokio::time::timeout(PATIENCE, app.start_pending_turn())
         .await
         .expect("arming the turn must not hang");
+    // Per session, not `is_agent_busy`: that one reads the app's status, which
+    // `handle_submit` sets and this entry point does not.
     assert!(
-        app.is_agent_busy(),
+        app.active_session()
+            .map(|session| session.is_agent_running)
+            .unwrap_or(false),
         "the turn must be running: {:?}",
         app.status
     );
@@ -152,7 +156,9 @@ async fn a_stop_in_server_mode_closes_the_connection_to_the_relay() {
         .await
         .expect("arming the turn must not hang");
     assert!(
-        app.is_agent_busy(),
+        app.active_session()
+            .map(|session| session.is_agent_running)
+            .unwrap_or(false),
         "the turn must be running: {:?}",
         app.status
     );

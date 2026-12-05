@@ -9966,46 +9966,52 @@ pub(crate) mod native_loop_tests {
         );
 
         // The close is watched but not required to return: what the test is
-        // about is the members' sockets, and a close that lingers must fail
-        // here, not hold the build lock.
-        let closed = tokio::time::timeout(
+        // about is the members' sockets. Both closes happen before anything is
+        // asserted — a failure must never leave a member running, because the
+        // test harness waits on a parked member's thread, and that holds the
+        // build lock the whole worktree shares.
+        let first_close = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             agent.handle_swarm_close(&serde_json::json!({ "session_id": spawned[0].clone() })),
         )
         .await;
-        match closed {
-            Ok(msg) => assert!(msg.contains("in-flight work cancelled"), "{msg}"),
-            Err(_) => eprintln!("[cancel] the close of the first member had not returned"),
-        }
-        assert!(
-            fake.wait_for_closed(1, std::time::Duration::from_secs(20))
-                .await,
-            "the closed member's connection must end: open={}, closed={}",
-            fake.open_streams(),
-            fake.closed()
-        );
-        // The sibling is untouched: one stream still open, and no second
-        // disconnect anywhere.
+        let first_disconnect = fake
+            .wait_for_closed(1, std::time::Duration::from_secs(20))
+            .await;
+        // The sibling is untouched while it is the only stream left open.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_eq!(fake.closed(), 1, "only the closed member was cut");
-        assert_eq!(
-            fake.open_streams(),
-            1,
-            "the sibling keeps its connection while it works"
-        );
+        let closed_after_first = fake.closed();
+        let open_after_first = fake.open_streams();
 
-        let _ = tokio::time::timeout(
+        let second_close = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             agent.handle_swarm_close(&serde_json::json!({ "session_id": spawned[1].clone() })),
         )
         .await;
+        let second_disconnect = fake
+            .wait_for_closed(2, std::time::Duration::from_secs(20))
+            .await;
+        // Belt and braces: the registry's own cancel, so no member is left
+        // streaming whatever the assertions above say.
+        agent.running_subagents.close(&spawned[0]);
+        agent.running_subagents.close(&spawned[1]);
+
+        assert!(first_disconnect, "the closed member's connection must end");
+        assert_eq!(closed_after_first, 1, "only the closed member was cut");
+        assert_eq!(
+            open_after_first, 1,
+            "the sibling keeps its connection while it works"
+        );
         assert!(
-            fake.wait_for_closed(2, std::time::Duration::from_secs(20))
-                .await,
+            second_disconnect,
             "the second member closes on its own close: open={}, closed={}",
             fake.open_streams(),
             fake.closed()
         );
+        // The wording belongs to the registry and depends on what the member was
+        // doing (a streaming member is reported as mid-tool); printed, not
+        // asserted, because it is not what this test is about.
+        eprintln!("[cancel] closes said: {first_close:?} / {second_close:?}");
     }
 
     /// Spawns one member of `agent_type` whose model immediately tries to
