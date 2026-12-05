@@ -2482,13 +2482,18 @@ async fn a_reasoning_item_that_only_arrives_with_the_end_of_the_stream_still_com
 
 /// Read one whole HTTP request off a socket: the head as it arrived, and the
 /// body once `content-length` bytes are in.
-async fn read_one_request(socket: &mut tokio::net::TcpStream) -> Captured {
+///
+/// `None` when the connection closed without carrying a whole request. That is
+/// not a call: the client opened a socket and gave up on it (a pooled
+/// connection the pool threw away), and counting it as one would spend an
+/// answer that belongs to the call after it.
+async fn read_one_request(socket: &mut tokio::net::TcpStream) -> Option<Captured> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let read = socket.read(&mut chunk).await.unwrap_or(0);
+        let read = socket.read(&mut chunk).await.ok()?;
         if read == 0 {
-            break;
+            return None;
         }
         raw.extend_from_slice(&chunk[..read]);
         let text = String::from_utf8_lossy(&raw).to_string();
@@ -2502,16 +2507,12 @@ async fn read_one_request(socket: &mut tokio::net::TcpStream) -> Captured {
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .unwrap_or(0);
             if text.len() >= head_end + 4 + len {
-                return Captured {
+                return Some(Captured {
                     head: text[..head_end].to_string(),
                     body: text[head_end + 4..].to_string(),
-                };
+                });
             }
         }
-    }
-    Captured {
-        head: String::new(),
-        body: String::new(),
     }
 }
 
@@ -2546,18 +2547,40 @@ impl Reply {
 /// captured request back as it arrives. Several calls of one conversation need
 /// several requests, and the interesting half of this lote is what the second
 /// one carries.
+///
+/// Every answer says `Connection: close`, and a connection that carries no
+/// request does not spend an answer. Both are the same defence: the client pools
+/// connections and this server drops each one after answering it, so a request
+/// can be written to a connection that is already gone and retried by hyper. The
+/// retry is invisible, but the connection it was first written to is not — the
+/// old server counted it and answered it, which shifted every answer one place
+/// and made the "third request is the retry" assert read somebody else's body.
+/// That is the intermittent red of 04-12 (`comparison_response_id == "resp-1"`
+/// on a call that never asked): with the answers shifted, the first call was
+/// answered with the 400, so nothing was remembered to compare against.
 async fn spawn_replies(replies: Vec<Reply>) -> (String, tokio::sync::mpsc::Receiver<Captured>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
-        for reply in replies {
-            let Ok((mut socket, _)) = listener.accept().await else {
+        let mut replies = replies.into_iter();
+        loop {
+            // A request first, an answer after: a socket the client opened and
+            // abandoned must not consume the answer of the call behind it.
+            let (mut socket, captured) = loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                if let Some(captured) = read_one_request(&mut socket).await {
+                    break (socket, captured);
+                }
+            };
+            let Some(reply) = replies.next() else {
                 return;
             };
-            let captured = read_one_request(&mut socket).await;
             let response = format!(
-                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
                 reply.status,
                 reply.content_type,
                 reply.body.len(),
@@ -2673,10 +2696,13 @@ fn the_diagnosis_is_only_asked_of_openais_endpoints() {
 /// The lock every test that cares whether `prompt_cache_options` is on the wire
 /// takes.
 ///
-/// The endpoint's refusal is remembered for the whole process (a restricted
-/// variant refuses the field once and must not be asked again), so a test that
-/// provokes that refusal would silently disarm any other test running beside
-/// it in the same binary.
+/// Two memories decide that answer, and both outlive a test: which endpoints
+/// have refused the field, and the last response id of each conversation. They
+/// are keyed by endpoint and conversation, and every test here talks to its own
+/// fake server on its own port, so in principle no test can steer another. The
+/// lock is the door all the same — the contract is "one test reads or writes
+/// these at a time", and a test that forgets to hold it is the one that turns
+/// somebody else's green into a red at three in the morning.
 fn diagnostics_gate() -> std::sync::MutexGuard<'static, ()> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2693,8 +2719,8 @@ fn diagnostics_gate() -> std::sync::MutexGuard<'static, ()> {
 
 const REFUSED_DIAGNOSTICS: &str = "{\"detail\":\"Unsupported parameter: prompt_cache_options\"}";
 
-/// Puts the process-wide refusal back to "nobody has refused" on drop, so a
-/// failing assertion cannot leave every other test in this binary disarmed.
+/// Clears every remembered refusal on drop, so a failing assertion cannot leave
+/// the next test in this binary starting from somebody else's state.
 struct RefusalForgotten;
 
 impl Drop for RefusalForgotten {
@@ -2764,6 +2790,58 @@ async fn a_refused_diagnostics_field_is_dropped_from_that_call_and_the_rest_of_t
     assert!(
         after.get("prompt_cache_options").is_none(),
         "the process remembers the refusal: {after}"
+    );
+}
+
+/// A refusal belongs to the endpoint that made it, and to no other.
+///
+/// The subscription is a restricted variant of the Responses API while
+/// `api.openai.com` answers the whole thing, and one process can hold both: a
+/// TUI relays through one while the server talks to the other. A single flag for
+/// the whole process let the first refusal silence every other endpoint's
+/// account of the cache — and it is also what made two tests that never shared a
+/// server interfere, because a refusal provoked by one disarmed the other's
+/// request.
+#[tokio::test]
+async fn a_refusal_belongs_to_the_endpoint_that_made_it() {
+    let _gate = diagnostics_gate();
+    let _forgotten = RefusalForgotten;
+    forget_refused_diagnostics();
+
+    // The endpoint that refuses, in the documented shape: the call that asks is
+    // answered with a 400 that names the field, and its retry goes out without
+    // it.
+    let (refusing, mut refused_calls) = spawn_replies(vec![
+        Reply::sse(SSE_WITH_AN_ID),
+        Reply::json("400 Bad Request", REFUSED_DIAGNOSTICS),
+        Reply::sse(SSE_WITH_AN_ID),
+    ])
+    .await;
+    // A different endpoint, on its own port, that answers the field.
+    let (accepting, mut accepted_calls) = spawn_replies(vec![
+        Reply::sse(SSE_WITH_AN_ID),
+        Reply::sse(SSE_WITH_AN_ID),
+    ])
+    .await;
+
+    let refusing = OpenAiResponsesClient::new(subscription_config(&refusing));
+    let (_, first) = call_and_capture(&refusing, "conv-90-refused", "hola", &mut refused_calls).await;
+    assert!(first.iter().any(|event| matches!(event, StreamEvent::Done { .. })));
+    let (asked, _) = call_and_capture(&refusing, "conv-90-refused", "sigue", &mut refused_calls).await;
+    assert!(
+        asked.get("prompt_cache_options").is_some(),
+        "the first endpoint asked and was refused: {asked}"
+    );
+
+    // The other one was never refused, so its second call must still ask.
+    let accepting = OpenAiResponsesClient::new(subscription_config(&accepting));
+    let (_, first) = call_and_capture(&accepting, "conv-90-accepted", "hola", &mut accepted_calls).await;
+    assert!(first.iter().any(|event| matches!(event, StreamEvent::Done { .. })));
+    let (asked, _) =
+        call_and_capture(&accepting, "conv-90-accepted", "sigue", &mut accepted_calls).await;
+    assert_eq!(
+        asked["prompt_cache_options"]["comparison_response_id"], "resp-1",
+        "one endpoint's refusal must not disarm another endpoint's diagnosis: {asked}"
     );
 }
 
