@@ -140,7 +140,9 @@ fn switched_on(mgr: McpConnectionManager) -> SwitchedOn {
     }
     let dir = tempfile::TempDir::new().expect("a test can have a directory of its own");
     let path = dir.path().join("connectors.json");
-    config.save_to(&path).expect("a test can write its switches");
+    config
+        .save_to(&path)
+        .expect("a test can write its switches");
     mgr.set_connectors_path(Some(path.clone()));
     SwitchedOn {
         manager: Arc::new(mgr),
@@ -187,7 +189,6 @@ async fn read_pids(pid_file: &std::path::Path) -> Vec<i32> {
     assert_eq!(pids.len(), 2, "{pids:?}");
     pids
 }
-
 
 fn manager(servers: Vec<(String, McpServerConfig)>) -> SwitchedOn {
     switched_on(McpConnectionManager::new(servers.into_iter().collect()))

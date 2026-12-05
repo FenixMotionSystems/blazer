@@ -24,8 +24,7 @@ pub fn write_atomically(path: &std::path::Path, text: &str) -> std::io::Result<(
         std::fs::create_dir_all(parent)?;
     }
     let partial = partial_path(path);
-    let written = std::fs::write(&partial, text)
-        .and_then(|()| std::fs::rename(&partial, path));
+    let written = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }

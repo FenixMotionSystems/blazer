@@ -92,17 +92,21 @@ pub fn blazer_config_dir() -> Option<PathBuf> {
 /// of the first and 2.000 of the third were sitting there on 05-12).
 pub fn temp_dir(name: &str) -> PathBuf {
     static DIRS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
-    if let Ok(dirs) = DIRS.lock() {
-        if let Some((_, path)) = dirs.iter().find(|(kept, _)| kept == name) {
-            return path.clone();
-        }
+    // The list is held across the creation on purpose: two threads that both
+    // looked before the entry was written used to wipe and create the
+    // directory twice, and the second wipe took the first one's files with it.
+    let mut dirs = match DIRS.lock() {
+        Ok(dirs) => dirs,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some((_, path)) = dirs.iter().find(|(kept, _)| kept == name) {
+        return path.clone();
     }
     let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     let _ = std::fs::create_dir_all(&path);
-    if let Ok(mut dirs) = DIRS.lock() {
-        dirs.push((name.to_string(), path.clone()));
-    }
+    dirs.push((name.to_string(), path.clone()));
+    drop(dirs);
     remove_when_the_process_ends(&path);
     path
 }
@@ -118,7 +122,10 @@ pub fn temp_dir(name: &str) -> PathBuf {
 /// those were sitting in `/tmp` on 05-12.
 pub fn unique_temp_path(prefix: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    temp_dir(prefix).join(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string())
+    temp_dir(prefix).join(
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string(),
+    )
 }
 
 /// `unique_temp_path`, created: a directory of this process's own, one per call.
@@ -233,6 +240,37 @@ pub fn scratch_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One name is one directory even when the first readers arrive together:
+    /// the directory used to be created outside the registry's lock, so two
+    /// threads that both missed the entry wiped and created it twice, and the
+    /// second wipe took the first one's files with it.
+    #[test]
+    fn one_name_is_one_directory_even_from_many_threads() {
+        let name = format!("racing-{}", std::process::id());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let mut threads = Vec::new();
+        for writer in 0..16 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let name = name.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                let dir = temp_dir(&name);
+                let marker = dir.join(format!("marker-{writer}"));
+                std::fs::write(&marker, b"here").expect("a test can write its marker");
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let dir = temp_dir(&name);
+        let markers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .count();
+        assert_eq!(markers, 16, "a marker went missing in {}", dir.display());
+    }
+
     use std::sync::{Mutex, MutexGuard};
 
     /// The recorder is one list for the whole process, so the tests that clear
@@ -241,7 +279,9 @@ mod tests {
     static RECORDER: Mutex<()> = Mutex::new(());
 
     fn recorder() -> MutexGuard<'static, ()> {
-        RECORDER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        RECORDER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The barrier's own promise: a test build never lands in the real
@@ -250,9 +290,7 @@ mod tests {
     fn a_test_build_keeps_its_blazer_dir_out_of_the_real_home() {
         assert!(active(), "the crate's own tests are a test build");
         let dir = temp_blazer_dir();
-        let real = dirs::home_dir()
-            .expect("a home directory")
-            .join(".blazer");
+        let real = dirs::home_dir().expect("a home directory").join(".blazer");
         assert_ne!(dir, real, "the real ~/.blazer is never the test home");
         assert!(
             dir.starts_with(std::env::temp_dir()),
@@ -276,7 +314,11 @@ mod tests {
             dirs::config_dir().map(|base| base.join("blazer")),
             "never the person's own"
         );
-        assert_eq!(dir, blazer_config_dir().expect("still there"), "one per process");
+        assert_eq!(
+            dir,
+            blazer_config_dir().expect("still there"),
+            "one per process"
+        );
     }
 
     #[test]
@@ -294,10 +336,7 @@ mod tests {
         let recorded = attempts();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], MachineExit::CopyToClipboard);
-        assert_eq!(
-            recorded[1],
-            MachineExit::Open("https://example.com".into())
-        );
+        assert_eq!(recorded[1], MachineExit::Open("https://example.com".into()));
         forget_attempts();
         assert!(attempts().is_empty());
     }
@@ -347,11 +386,7 @@ mod tests {
                 Some("BLAZER_LEDGER_DIR"),
                 crate::ledger::default_dir(),
             ),
-            (
-                "models.json",
-                None,
-                crate::models_dev::cache_path(),
-            ),
+            ("models.json", None, crate::models_dev::cache_path()),
             (
                 "permissions.json",
                 Some("BLAZER_PERMISSIONS_FILE"),

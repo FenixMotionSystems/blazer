@@ -104,8 +104,8 @@ mod tests {
     #[test]
     fn asking_for_a_diagnostic_by_name_turns_it_on() {
         let directives = format!("{},blazer::keys=debug", default_directives());
-        let path = blazer_common::machine_guard::unique_temp_path("blazer-log-keys")
-            .with_extension("log");
+        let path =
+            blazer_common::machine_guard::unique_temp_path("blazer-log-keys").with_extension("log");
         {
             let file = std::fs::File::create(&path).expect("create capture file");
             let subscriber = tracing_subscriber::registry()
