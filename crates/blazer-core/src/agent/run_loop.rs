@@ -14082,6 +14082,52 @@ mod swarm_ask_tests {
         }
     }
 
+    /// The member's question, claimed off the coordinator's mailbox.
+    ///
+    /// Waits for the QUESTION rather than for the first event of any kind: the
+    /// same mailbox receives the member's terminal event when its turn ends
+    /// (`Completion`, `Failure`), and neither carries a request id. Waiting for
+    /// a count and then claiming whatever is there read one of those instead of
+    /// the question under load (the intermittent red of 04-12) and then asked it
+    /// for a request id it never carries.
+    ///
+    /// An event of another kind is left claimed and looked past. If the question
+    /// never arrives, the test fails naming what it did find — which means the
+    /// member's ask never reached the coordinator, and that is worth a red.
+    async fn wait_for_question(
+        hub: &MailboxHub,
+        coordinator: &AgentSessionId,
+    ) -> crate::swarm_mailbox::MailboxClaim {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            while let Some(claim) = hub.claim_next(coordinator).unwrap() {
+                if claim.event().kind == AgentEventKind::CoordinatorQuestion {
+                    return claim;
+                }
+                seen.push(format!("{:?}", claim.event().kind));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the member's question never reached the coordinator's mailbox; it held {seen:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Wait until no member is running, so a mailbox read is a picture instead
+    /// of a race with the member's own drain.
+    async fn wait_until_no_member_runs(agent: &Agent) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while agent.running_subagents.has_running() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a member stays running past the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// A member's ask is persisted, wakes the coordinator with a typed
     /// `CoordinatorQuestion`, and the member's turn blocks until the exact
     /// request is answered with a typed `CoordinatorReply`.
@@ -14610,9 +14656,16 @@ mod swarm_ask_tests {
             done(),
         ]);
         let sid = spawn_one(&mut agent, "asker").await;
-        wait_for_pending(&hub, &coordinator_sid, 1).await;
-        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
-        let request_id = question.event().correlation_id.clone().expect("request id");
+        // The QUESTION, not "some event": a member's terminal event lands in
+        // the same mailbox, and waiting for a count cannot tell the two apart.
+        // The intermittent red of 04-12 claimed a `Completion` here and then
+        // asked it for a request id it never carries.
+        let question = wait_for_question(&hub, &coordinator_sid).await;
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("the question names the request it opens");
         hub.ack(&coordinator_sid, &question).unwrap();
 
         // Unknown request.
@@ -14682,38 +14735,47 @@ mod swarm_ask_tests {
         // Only ONE reply event was ever delivered to the member.
         //
         // Counted as "still queued PLUS already taken", because the member is a
-        // live agent draining its own mailbox: asserting on the pending count
-        // alone races that drain, and under load the member wins and the count
-        // reads zero. What must hold is that a duplicate reply never enqueued a
-        // second event, whoever got there first.
+        // live agent draining its own mailbox. The two reads are taken only
+        // once the member has stopped: reading the count and the transcript at
+        // two different instants let a drain land between them and count the
+        // same event twice — "queued 1, taken 1" for one reply, the other shape
+        // of the intermittent red of 04-12. What must hold is that a duplicate
+        // reply never enqueued a second event.
+        wait_until_no_member_runs(&agent).await;
         let member: AgentSessionId = sid.parse().unwrap();
         let still_queued = hub.pending_for_session(&member).unwrap();
         let subagent_dir = crate::session::blazer_dir()
             .join("sessions")
             .join("subagent");
-        let already_taken = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid)
+        let replies_in_session = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid)
             .map(|store| {
                 store
                     .load()
                     .map(|entries| {
                         entries
                             .iter()
-                            .filter(|entry| {
-                                matches!(
-                                    entry,
-                                    crate::session::SessionEntry::AgentEvent { event, .. }
-                                        if event.kind == AgentEventKind::CoordinatorReply
-                                )
+                            .filter_map(|entry| match entry {
+                                crate::session::SessionEntry::AgentEvent { event, .. }
+                                    if event.kind == AgentEventKind::CoordinatorReply =>
+                                {
+                                    Some(format!(
+                                        "{} (request {:?}): {}",
+                                        event.event_id, event.correlation_id, event.body
+                                    ))
+                                }
+                                _ => None,
                             })
-                            .count()
+                            .collect::<Vec<_>>()
                     })
-                    .unwrap_or(0)
+                    .unwrap_or_default()
             })
-            .unwrap_or(0);
+            .unwrap_or_default();
+        let already_taken = replies_in_session.len();
         assert_eq!(
             still_queued + already_taken,
             1,
-            "exactly one reply reached the member (queued {still_queued}, taken {already_taken})"
+            "exactly one reply reached the member (queued {still_queued}, \
+             taken {already_taken}: {replies_in_session:?})"
         );
 
         agent.running_subagents.close(&sid);
