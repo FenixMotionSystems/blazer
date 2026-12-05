@@ -27,6 +27,11 @@ pub struct LspClient {
 }
 
 impl LspClient {
+    /// Start a server for `workspace_root` and initialize it.
+    ///
+    /// `workspace_root` must be absolute: it becomes the server's `rootUri`,
+    /// and a relative one would name the folder this process was started in.
+    /// The registry canonicalizes the folder before it gets here.
     pub fn spawn(binary: &str, args: &[&str], workspace_root: &Path) -> Result<Arc<Self>> {
         let mut cmd = std::process::Command::new(binary);
         cmd.args(args)
@@ -73,6 +78,29 @@ impl LspClient {
         Ok(client)
     }
 
+    /// The folder this server indexes. Its project, not this process's: the
+    /// server was started for that folder, and every path a turn hands to this
+    /// client belongs to it.
+    pub fn root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// Has this server been closed — by the registry's eviction, or by a drop?
+    pub fn is_shut_down(&self) -> bool {
+        self.shutdown_called.load(Ordering::SeqCst)
+    }
+
+    /// `path` as an absolute path inside THIS server's project.
+    ///
+    /// A tool reports what the model wrote («src/main.rs»), and only the folder
+    /// this client serves can say which file that is. Resolving it against the
+    /// process's folder — as the URI helper here used to — sent a second
+    /// project's `src/main.rs`, contents included, to a server that had never
+    /// seen it (107 report §6.2).
+    fn absolute(&self, path: &Path) -> PathBuf {
+        absolute_in(&self.workspace_root, path)
+    }
+
     fn next_id(&self) -> u64 {
         let mut id = self.next_id.lock().unwrap();
         let current = *id;
@@ -114,6 +142,8 @@ impl LspClient {
 
     /// Send textDocument/didOpen. Must be called before didSave for a given file.
     pub fn did_open(&self, path: &Path, content: &str) -> Result<()> {
+        let path = self.absolute(path);
+        let path = path.as_path();
         let uri = path_to_uri(path);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
         let lang_id = ext_to_language_id(ext);
@@ -139,6 +169,11 @@ impl LspClient {
 
     /// Notify the LSP server that a file was saved. Sends didOpen first if needed.
     pub fn did_save(&self, path: &Path) -> Result<()> {
+        // One resolution for the whole method: the URI, the bytes read from
+        // disk and the bookkeeping keys must all name the same file, or the
+        // server's answer is filed under a path nobody asks about.
+        let path = self.absolute(path);
+        let path = path.as_path();
         let uri = path_to_uri(path);
         let content = std::fs::read_to_string(path).unwrap_or_default();
 
@@ -176,10 +211,11 @@ impl LspClient {
     }
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
+        let path = self.absolute(path);
         self.diagnostics
             .lock()
             .unwrap()
-            .get(path)
+            .get(&path)
             .cloned()
             .unwrap_or_default()
     }
@@ -187,13 +223,14 @@ impl LspClient {
     /// Wait up to `timeout_ms` for a fresh publishDiagnostics response for `path`.
     /// Exits as soon as the LSP responds — even if the response is empty (no errors).
     pub fn wait_for_diagnostics(&self, path: &Path, timeout_ms: u64) -> Vec<Diagnostic> {
+        let path = self.absolute(path);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         loop {
-            if self.diagnostics_received.lock().unwrap().contains(path) {
-                return self.diagnostics_for(path);
+            if self.diagnostics_received.lock().unwrap().contains(&path) {
+                return self.diagnostics_for(&path);
             }
             if std::time::Instant::now() >= deadline {
-                return self.diagnostics_for(path);
+                return self.diagnostics_for(&path);
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -336,13 +373,21 @@ fn parse_diagnostic(d: &Value, path: &Path, file_content: &str) -> Option<Diagno
 // URI helpers — percent-encode spaces and special chars for valid file:// URIs
 // =============================================================================
 
-fn path_to_uri(path: &Path) -> String {
-    let abs = if path.is_absolute() {
+/// `path` as an absolute path inside `root`.
+///
+/// The one place a relative path becomes absolute, and the reason it is not the
+/// process's folder: the only folder a language server owns is the one it was
+/// started on.
+fn absolute_in(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
-    };
-    let s = abs.display().to_string();
+        root.join(path)
+    }
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let s = path.display().to_string();
     let encoded: String = s
         .chars()
         .flat_map(|c| match c {
@@ -377,5 +422,45 @@ fn ext_to_language_id(ext: &str) -> &'static str {
         "go" => "go",
         "lua" => "lua",
         _ => "plaintext",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rule that fixes «a server in one folder serves another project»: a
+    /// relative path belongs to the folder the server was started on. Resolving
+    /// it against the process's folder put one project's file in another's URI.
+    #[test]
+    fn a_relative_path_is_placed_in_the_servers_folder_not_the_processes() {
+        let root = Path::new("/home/someone/projects/zorro");
+        let resolved = absolute_in(root, Path::new("src/main.rs"));
+        assert_eq!(resolved, root.join("src/main.rs"));
+
+        let cwd = std::env::current_dir().expect("the test process has a folder");
+        let uri = path_to_uri(&absolute_in(root, Path::new("src/main.rs")));
+        assert!(
+            !uri.contains(&cwd.display().to_string()),
+            "the URI fell back to the process's folder: {uri}"
+        );
+        assert_eq!(uri, "file:///home/someone/projects/zorro/src/main.rs");
+    }
+
+    #[test]
+    fn an_absolute_path_is_left_alone() {
+        let root = Path::new("/home/someone/projects/zorro");
+        let absolute = Path::new("/elsewhere/notes.md");
+        assert_eq!(absolute_in(root, absolute), absolute);
+    }
+
+    #[test]
+    fn a_uri_keeps_spaces_and_special_characters_quoted() {
+        let uri = path_to_uri(Path::new("/home/a folder/with#hash.rs"));
+        assert_eq!(uri, "file:///home/a%20folder/with%23hash.rs");
+        assert_eq!(
+            uri_to_path(&uri),
+            PathBuf::from("/home/a folder/with#hash.rs")
+        );
     }
 }

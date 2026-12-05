@@ -7685,13 +7685,16 @@ mod the_server_never_guesses_a_project {
         );
 
         // The web says it in the reader's language: the code is mapped, and the
-        // sentence exists twice (Spanish and English).
-        let map = include_str!("../../../web/src/lib/serverText.ts");
+        // sentence exists twice (Spanish and English). Read at run time, not
+        // `include_str!`: a build without `web/` must still compile.
+        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/src/lib");
+        let map = std::fs::read_to_string(web.join("serverText.ts"))
+            .expect("the web's server-text map");
         assert!(
             map.contains(&format!("{CODER_NO_PROJECT}:")),
             "the web does not know the key {CODER_NO_PROJECT}"
         );
-        let words = include_str!("../../../web/src/lib/i18n.ts");
+        let words = std::fs::read_to_string(web.join("i18n.ts")).expect("the web's words");
         assert_eq!(
             words.matches("serverCoderNoProject:").count(),
             2,
