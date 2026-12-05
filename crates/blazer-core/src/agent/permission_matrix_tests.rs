@@ -804,6 +804,43 @@ fn the_modes_outside_the_design_say_what_they_do() {
 
 /// A statement of the table's own coverage: adding a mode to `PermissionMode`
 /// has to be a decision here, not something that happens.
+/// The column the jail adds (P5, lote 105). It does not sit in `Row::design`
+/// because the jail is not an answer: it is *where* the answer lands. Every
+/// `yolo` command runs inside it whatever its level, and no other mode has one
+/// at all — so it is one value per mode, not one per cell, and writing it into
+/// 200 cells would suggest it can differ between them.
+///
+/// The design's row for it: `intern/diseno/2026-09-28-permisos-auto-yolo.md`,
+/// step 4 («bwrap para bash y supershell en YOLO (Linux)»), and P5 of
+/// `2026-11-13-tabla-de-permisos-y-modos.md`.
+const JAILED: [bool; 5] = [false, false, false, true, false];
+
+#[test]
+fn the_jail_column_says_yolo_and_only_yolo() {
+    let dir = workspace();
+    let proyecto = dir.path().join("proyecto");
+    std::fs::create_dir_all(&proyecto).unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    for (column, mode) in MODES.iter().enumerate() {
+        let jail = crate::tools::jail::plan(
+            mode,
+            &crate::tools::jail::JailStatus::Ready,
+            true,
+            Some(&proyecto),
+            None,
+            Some(&home),
+        );
+        assert_eq!(
+            jail.is_some(),
+            JAILED[column],
+            "the jail column for {} — a mode change that hands the jail to another mode has to \
+             come through the table first",
+            COLUMNS[column]
+        );
+    }
+}
+
 #[test]
 fn the_table_speaks_about_every_mode() {
     fn name(mode: &PermissionMode) -> &'static str {

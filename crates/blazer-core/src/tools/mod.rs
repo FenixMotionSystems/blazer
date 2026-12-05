@@ -165,6 +165,7 @@ pub mod generate;
 pub(crate) mod git_backup;
 pub mod guardrails;
 pub mod image;
+pub mod jail;
 pub(crate) mod local_capabilities;
 pub(crate) mod mcp_job;
 pub mod memory;
@@ -378,6 +379,15 @@ pub struct ToolExecutor {
     /// Where the current list of MCP tools comes from, when it can change.
     mcp_live: Option<Arc<dyn crate::agent::McpToolExecutor>>,
     pub browser_session: BrowserSlot,
+    /// The permission mode of the turn that is running. Only the YOLO jail
+    /// reads it (P5): `bash` and `supershell_spawn` are wrapped in bubblewrap
+    /// when the mode is `yolo` on Linux, and run as outside everywhere else.
+    /// The agent loop stamps it before each call, because the person can change
+    /// modes mid-session.
+    permission_mode: std::sync::Mutex<crate::PermissionMode>,
+    /// The home the jail mounts read-only. `None` is the person's own (`$HOME`);
+    /// tests point it at a fixture so nothing they run can touch the real one.
+    jail_home: std::sync::Mutex<Option<PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1221,6 +1231,8 @@ impl ToolExecutor {
             mcp_tools: Vec::new(),
             mcp_live: None,
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
+            jail_home: std::sync::Mutex::new(None),
         }
     }
 
@@ -1258,6 +1270,8 @@ impl ToolExecutor {
             mcp_tools: Vec::new(),
             mcp_live: None,
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
+            jail_home: std::sync::Mutex::new(None),
         }
     }
 
@@ -1425,6 +1439,61 @@ impl ToolExecutor {
     pub fn set_probe_mode(&self, on: bool) {
         self.probe_mode
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The mode of the turn that is about to call a tool. The agent loop sets
+    /// it before every call: the jail depends on it and the person can change
+    /// modes without the agent being rebuilt.
+    pub fn set_permission_mode(&self, mode: crate::PermissionMode) {
+        *self.permission_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// The home the YOLO jail mounts read-only. `None` is the person's own.
+    /// A test points this at a fixture, so a command it runs can never reach
+    /// the real home even if the jail were not doing its job.
+    pub fn set_jail_home(&mut self, home: Option<PathBuf>) {
+        *self.jail_home.lock().unwrap_or_else(|e| e.into_inner()) = home;
+    }
+
+    /// The jail this call runs in, if any (P5, lote 105).
+    ///
+    /// `None` in every mode but `yolo`, off Linux, when there is no working
+    /// `bwrap`, and when the call has no folder to work in. The decision is
+    /// `jail::plan`'s, so what runs here and what the tests pin are the same
+    /// function.
+    fn jail_for(
+        &self,
+        cwd: Option<&std::path::Path>,
+        workspace: Option<&std::path::Path>,
+    ) -> Option<blazer_common::sandbox::AgentJail> {
+        let mode = self
+            .permission_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let home = self.jail_home_path();
+        crate::tools::jail::plan(
+            &mode,
+            &crate::tools::jail::status(),
+            cfg!(target_os = "linux"),
+            workspace,
+            cwd,
+            home.as_deref(),
+        )
+    }
+
+    /// The home the jail mounts: the person's own unless a test pointed it
+    /// somewhere else.
+    fn jail_home_path(&self) -> Option<PathBuf> {
+        self.jail_home
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+            })
     }
 
     fn is_probe(&self) -> bool {
@@ -1849,10 +1918,15 @@ impl ToolExecutor {
                         // of their business.
                         bash_args.cwd = workspace_dir.clone();
                     }
+                    // P5: in `yolo` on Linux this is the jail, and the
+                    // command cannot leave the folder. Every other mode gets
+                    // `None` and runs exactly as it always did.
+                    let jail = self.jail_for(bash_args.cwd.as_deref(), workspace_dir.as_deref());
                     bash::execute_bash_with_log_and_notify(
                         &bash_args,
                         self.injection_tx.clone(),
                         cancel.clone(),
+                        jail.as_ref(),
                     )
                     .await
                 }
@@ -2517,11 +2591,13 @@ impl ToolExecutor {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let cwd = workspace_dir.clone();
-                supershell::spawn_supershell_in_dir(
+                let jail = self.jail_for(cwd.as_deref(), cwd.as_deref());
+                supershell::spawn_supershell_in_jail(
                     name,
                     self.injection_tx.clone(),
                     cwd.as_deref(),
                     self.owner_session_id(),
+                    jail.as_ref(),
                 )
                 .await
                 .map(|handle| format!(
