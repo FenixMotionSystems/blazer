@@ -1335,6 +1335,21 @@ impl App {
         Self::workspace_dir_of(self.state_holding_disk_id(session_id))
     }
 
+    /// The folder a tool this window runs for the server belongs to: the one
+    /// the asking session works in, and `None` when no panel here holds that
+    /// session.
+    ///
+    /// Not the folder the panel was opened from, and never the one the process
+    /// was started in: one process carries several sessions, and a tool that
+    /// guessed has written in the wrong project. `None` is the honest answer,
+    /// and the executor refuses relative paths it cannot place (see
+    /// `path_that_needs_a_folder`).
+    pub(super) fn tool_workspace_dir_of_disk_id(&self, session_id: &str) -> Option<PathBuf> {
+        self.state_holding_disk_id(session_id)
+            .and_then(|state| state.workspace_dir.clone())
+            .filter(|dir| dir.is_dir())
+    }
+
     fn state_holding_disk_id(
         &self,
         session_id: &str,

@@ -27,6 +27,24 @@ pub(crate) const PROVIDER_CUT_MARK: &str = "_[Turno cortado: el proveedor falló
 /// nothing rather than one that was cut.
 pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
 
+/// Why a `/goal` check could not run: a goal is judged on a project's files
+/// and its own diff, and this session has no folder.
+///
+/// One process carries several sessions in several folders, so the folder the
+/// process was started in is not this session's project: judged against it, a
+/// goal could pass on another project's work or run its commands there. The
+/// goal stays set and waits for a folder.
+pub(crate) const GOAL_WITHOUT_A_FOLDER: &str = "esta sesión no tiene carpeta, así que el \
+     objetivo no se puede comprobar contra un proyecto / this session has no folder, so the goal \
+     cannot be checked against a project";
+
+/// What the person reads when that happens: the goal was not dropped.
+const GOAL_PAUSED_WITHOUT_A_FOLDER: &str = "Objetivo en pausa: esta sesión no tiene carpeta, \
+     así que el objetivo no se puede comprobar contra un proyecto. El objetivo sigue puesto; \
+     abre la sesión en una carpeta y tu siguiente mensaje lo retoma. / Goal paused: this session \
+     has no folder, so the goal cannot be checked against a project. The goal is still set; open \
+     the session in a folder and your next message resumes it.";
+
 /// How much of a reply the loop detector cut is kept in the transcript. The
 /// first lines are the evidence (they are what repeats); the rest is the same
 /// line again, and copying thousands of them is what the brake exists to avoid.
@@ -2580,21 +2598,43 @@ impl Agent {
                         .clone()
                         .filter(|_| !self.has_running_subagents())
                     {
-                        let workspace_dir = self
-                            .workspace_dir
-                            .clone()
-                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                        let evidence = super::goal::evidence_text(&self.goal_evidence);
-                        let verdict = super::goal::check_goal_completion(
-                            &goal,
-                            &workspace_dir,
-                            &self.goal_judge(),
-                            &evidence,
-                            &visible_response,
-                            self.cancel.clone(),
-                        )
-                        .await;
+                        let verdict = match self.workspace_dir.clone() {
+                            Some(workspace_dir) => {
+                                let evidence = super::goal::evidence_text(&self.goal_evidence);
+                                super::goal::check_goal_completion(
+                                    &goal,
+                                    &workspace_dir,
+                                    &self.goal_judge(),
+                                    &evidence,
+                                    &visible_response,
+                                    self.cancel.clone(),
+                                )
+                                .await
+                            }
+                            // Judged on this session's project, never on the one
+                            // the process runs in (see [`GOAL_WITHOUT_A_FOLDER`]).
+                            None => {
+                                super::goal::Verdict::NotYet(GOAL_WITHOUT_A_FOLDER.to_string())
+                            }
+                        };
                         match verdict {
+                            // Nothing this agent does can change the answer:
+                            // the folder is missing. Said once, and the goal
+                            // waits where the person left it.
+                            super::goal::Verdict::NotYet(reason)
+                                if reason == GOAL_WITHOUT_A_FOLDER =>
+                            {
+                                let mut goal = goal;
+                                goal.last_reason = Some(reason);
+                                self.goal_store().save(&goal);
+                                self.active_goal = Some(goal);
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::Error {
+                                        message: GOAL_PAUSED_WITHOUT_A_FOLDER.to_string(),
+                                    })
+                                    .await;
+                            }
                             super::goal::Verdict::NotYet(reason) => {
                                 let mut goal = goal;
                                 goal.checks += 1;
@@ -4238,11 +4278,14 @@ impl Agent {
                             self.cancel.clone(),
                         )));
                     }
-                    let workspace_dir = self
-                        .workspace_dir
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    let diff = super::goal::current_git_diff(&workspace_dir).await;
+                    // The diff this session's work shows, and none when the
+                    // session has no folder: the process's folder is another
+                    // project's (one process, several sessions), and reading
+                    // its diff here would watch someone else's work.
+                    let diff = match self.workspace_dir.clone() {
+                        Some(workspace_dir) => super::goal::current_git_diff(&workspace_dir).await,
+                        None => String::new(),
+                    };
                     push_signature(&mut self.recent_goal_diffs, diff);
                     // A naive substring check is enough here since this only
                     // feeds a stop condition, not a hard gate; false
@@ -5300,6 +5343,10 @@ pub(crate) mod native_loop_tests {
             .main_provider(provider)
             .session_store_dir(dir.path().to_path_buf())
             .session_id("goal-resume".into())
+            // A goal is judged on the session's own project, so the session
+            // needs one: a judge with no folder now waits instead of reading
+            // the process's.
+            .workspace_dir(dir.path().to_path_buf())
             .permission_mode(PermissionMode::BypassPermissions)
             .build(event_tx)
             .expect("agent builds");
@@ -5325,6 +5372,71 @@ pub(crate) mod native_loop_tests {
         assert!(super::super::goal::GoalStore::in_state_dir(&state)
             .load()
             .is_none());
+    }
+
+    /// The judge of a `/goal` reads a project: its files, its git diff, and the
+    /// hard conditions' commands in it. A session with no folder used to be
+    /// judged against the folder the process was started in — another project's,
+    /// since one process carries several sessions — so the goal could pass on
+    /// work this agent never did. It now waits, set, and says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_goal_without_a_folder_is_not_judged_against_the_process_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("done, I think"),
+            answer("PASS: the process's project shows the work"),
+        ]));
+        let state = crate::session::session_state_dir(dir.path(), "goal-sin-carpeta");
+        super::super::goal::GoalStore::in_state_dir(&state).save(&super::super::goal::Goal {
+            objective: "the server answers on :8080".into(),
+            ..Default::default()
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("goal-sin-carpeta".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("go on".into(), vec![]).await.unwrap();
+
+        let mut finished = None;
+        let mut said = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                AgentMessage::GoalFinished { achieved, .. } => finished = Some(achieved),
+                AgentMessage::Error { message } => said.push(message),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            finished, None,
+            "a goal the judge never checked must not come back met"
+        );
+        assert!(
+            said.iter()
+                .any(|message| message.contains("no folder") && message.contains("still set")),
+            "the person has to read why the goal is waiting: {said:?}"
+        );
+        let saved = super::super::goal::GoalStore::in_state_dir(&state)
+            .load()
+            .expect("the goal is still set");
+        assert!(
+            saved
+                .last_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no folder")),
+            "the goal remembers why it could not be checked: {saved:?}"
+        );
     }
 
     /// Compaction used to send its own system prompt and the history pasted
