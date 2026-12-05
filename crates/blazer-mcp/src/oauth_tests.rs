@@ -1163,6 +1163,396 @@ async fn a_callback_that_carries_an_error_is_refused_and_says_why() {
 }
 
 // ---------------------------------------------------------------------------
+// A connector that asks the person to sign in
+// ---------------------------------------------------------------------------
+
+/// An MCP server that answers only with its token and publishes where its
+/// authorization server lives, the way the remote connectors Blazer aims at do.
+/// It keeps what it was sent, so a test can see which token arrived and whether
+/// a refused door was hammered.
+#[derive(Clone)]
+struct FakeLoginMcp {
+    /// The authorization server it names in its resource document.
+    auth_base: String,
+    /// Its own origin, once the operating system has given it a port.
+    base: Arc<Mutex<String>>,
+    /// Every bearer it was sent, in order.
+    seen: Arc<Mutex<Vec<Option<String>>>>,
+    /// Every request, as `POST <method>`, in order.
+    asked: Arc<Mutex<Vec<String>>>,
+    /// The tokens that open it. Empty until a login has minted one.
+    accepted: Arc<Mutex<Vec<String>>>,
+    /// Tool calls that answer 401 even with a good token, as one whose token was
+    /// revoked under a live connection does.
+    reject_calls: Arc<Mutex<usize>>,
+}
+
+impl FakeLoginMcp {
+    fn accepts(&self, token: &str) {
+        self.accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(token.to_string());
+    }
+
+    fn asks(&self, what: &str) -> usize {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|asked| asked.as_str() == what)
+            .count()
+    }
+}
+
+/// The resource document (RFC 9728): who authorizes this server.
+async fn login_mcp_document(State(fake): State<FakeLoginMcp>) -> Response {
+    Json(json!({ "authorization_servers": [fake.auth_base] })).into_response()
+}
+
+/// The MCP endpoint: 401 without the token it takes, and the JSON-RPC answers
+/// otherwise.
+async fn login_mcp(
+    State(fake): State<FakeLoginMcp>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let sent = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    fake.seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(sent.clone());
+    let method = body["method"].as_str().unwrap_or("").to_string();
+    fake.asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(format!("POST {method}"));
+
+    let good = sent.as_deref().is_some_and(|bearer| {
+        fake.accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|token| token == bearer)
+    });
+    if !good {
+        let base = fake
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::WWW_AUTHENTICATE,
+                format!(
+                    "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\""
+                ),
+            )],
+            "",
+        )
+            .into_response();
+    }
+
+    let id = body["id"].clone();
+    let answer = match method.as_str() {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": crate::PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fake", "version": "1.0" },
+            },
+        }),
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } }),
+        "tools/call" => {
+            let mut reject = fake
+                .reject_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *reject > 0 {
+                *reject -= 1;
+                return (StatusCode::UNAUTHORIZED, "").into_response();
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "content": [{ "type": "text", "text": "read ok" }] },
+            })
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("no {other} here") },
+        }),
+    };
+    Json(answer).into_response()
+}
+
+async fn spawn_login_mcp(auth_base: &str) -> (String, FakeLoginMcp) {
+    let fake = FakeLoginMcp {
+        auth_base: auth_base.to_string(),
+        base: Arc::default(),
+        seen: Arc::default(),
+        asked: Arc::default(),
+        accepted: Arc::default(),
+        reject_calls: Arc::default(),
+    };
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(login_mcp_document),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(login_mcp_document),
+        )
+        .route("/mcp", post(login_mcp))
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("no local port");
+    let address = listener.local_addr().expect("no address").to_string();
+    *fake
+        .base
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = format!("http://{address}");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/mcp"), fake)
+}
+
+/// Where the switches live for a test: the manager reads them on every call, so
+/// a connector that must be called needs its own file with the name on.
+fn switched_on_for(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let mut config = blazer_common::connectors::ConnectorsConfig::default();
+    config.set_mcp_enabled(name, true);
+    let dir = tempfile::TempDir::new().expect("a test can have a directory of its own");
+    let path = dir.path().join("connectors.json");
+    config
+        .save_to(&path)
+        .expect("a test can write its switches");
+    (dir, path)
+}
+
+async fn next_event(
+    events: &mut tokio::sync::broadcast::Receiver<crate::McpEvent>,
+) -> crate::McpEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("no event came")
+        .expect("the event channel closed")
+}
+
+/// A remote connector that answers 401 is not one that crashed: it is waiting
+/// for the person. The surface is told once, and nothing keeps knocking while
+/// nobody signs in.
+#[tokio::test]
+async fn a_401_says_the_person_has_to_sign_in_and_stops_asking() {
+    let (auth_base, _auth) = spawn_auth_server().await;
+    let (url, fake) = spawn_login_mcp(&auth_base).await;
+    let name = unique("sign-in");
+    let configs = HashMap::from([(name.clone(), remote_config(&name, &url))]);
+    let manager = crate::McpConnectionManager::new(configs);
+    let mut events = manager.subscribe();
+
+    manager.connect_all().await.expect("connect_all");
+
+    assert_eq!(
+        next_event(&mut events).await,
+        crate::McpEvent::AuthRequired {
+            server: name.clone()
+        }
+    );
+    assert!(
+        matches!(
+            manager.server_status(&name),
+            Some(crate::McpServerStatus::Dead { .. })
+        ),
+        "a server waiting for a sign-in is retried as if it were down: {:?}",
+        manager.server_status(&name)
+    );
+
+    // One attempt, then quiet: a 401 does not get better by asking again.
+    assert_eq!(fake.asks("POST initialize"), 1, "the handshake was tried twice");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(
+        fake.asks("POST initialize"),
+        1,
+        "a connector that wants a sign-in was retried on its own"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), events.recv())
+            .await
+            .is_err(),
+        "the surface was told again and again"
+    );
+}
+
+/// The login a 401 started ends with the connector connected again, and the
+/// surface hears it: that is what lets the TUI carry on by itself when the
+/// browser comes back.
+#[tokio::test]
+async fn a_login_ends_with_the_connector_back_and_the_event_that_says_so() {
+    let _turns = store_lock();
+    let (auth_base, _auth) = spawn_auth_server().await;
+    let (url, fake) = spawn_login_mcp(&auth_base).await;
+    let name = unique("sign-in-ok");
+    let configs = HashMap::from([(name.clone(), remote_config(&name, &url))]);
+    let manager = crate::McpConnectionManager::new(configs);
+    let mut events = manager.subscribe();
+    manager.connect_all().await.expect("connect_all");
+    assert_eq!(
+        next_event(&mut events).await,
+        crate::McpEvent::AuthRequired {
+            server: name.clone()
+        }
+    );
+
+    let start = manager
+        .start_login(&name, "http://127.0.0.1:9/callback")
+        .await
+        .expect("the login did not start");
+    // The browser came back and the authorization server minted the token this
+    // connector accepts.
+    fake.accepts("Bearer access-from-the-fake-server");
+    let signed_in = manager
+        .finish_login("the-code-the-server-gave", &start.state)
+        .await
+        .expect("the code was not exchanged");
+    assert_eq!(signed_in, name);
+    assert!(
+        matches!(
+            manager.server_status(&name),
+            Some(crate::McpServerStatus::Connected { .. })
+        ),
+        "the connector was not connected after the login: {:?}",
+        manager.server_status(&name)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        crate::McpEvent::Authenticated {
+            server: name.clone()
+        }
+    );
+    let seen: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert!(
+        seen.iter()
+            .any(|bearer| bearer == "Bearer access-from-the-fake-server"),
+        "the handshake after the login did not carry the token it minted: {seen:?}"
+    );
+}
+
+/// A token the server rejects in the middle of a session — revoked, or dead
+/// before its written expiry — is renewed once and the call tried again on the
+/// new one, with nobody in front of the screen.
+#[tokio::test]
+async fn a_call_refused_with_401_renews_once_and_retries() {
+    use blazer_core::agent::McpToolExecutor;
+
+    let _turns = store_lock();
+    let (auth_base, auth) = spawn_auth_server().await;
+    let (url, fake) = spawn_login_mcp(&auth_base).await;
+    let name = unique("renewed-call");
+    fake.accepts("Bearer the-old-access");
+    fake.accepts("Bearer access-from-the-fake-server");
+    *fake
+        .reject_calls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = 1;
+    oauth::store_mcp_token(&oauth::McpToken {
+        access_token: "the-old-access".to_string(),
+        refresh_token: Some("the-old-refresh".to_string()),
+        expires_at: Some(oauth::now() + 3600),
+        server_name: name.clone(),
+    })
+    .expect("the old token was not stored");
+    oauth::store_client(
+        &name,
+        &oauth::ClientRegistration {
+            client_id: "client-from-the-fake-server".to_string(),
+            client_secret: None,
+            authorization_endpoint: format!("{auth_base}/authorize"),
+            token_endpoint: format!("{auth_base}/token"),
+        },
+    )
+    .expect("the client was not stored");
+
+    let manager = crate::McpConnectionManager::new(HashMap::from([(
+        name.clone(),
+        remote_config(&name, &url),
+    )]));
+    let (_dir, switches) = switched_on_for(&name);
+    manager.set_connectors_path(Some(switches));
+    manager.connect(&name).await.expect("the handshake failed");
+
+    let answer = manager
+        .call_mcp_tool(&name, "read", json!({}))
+        .await
+        .expect("a refused token was not renewed and the call retried");
+    assert!(answer.contains("read ok"), "the retried call answered {answer:?}");
+
+    let exchanges = auth
+        .exchanges
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(exchanges.len(), 1, "the token was renewed {} times", exchanges.len());
+    assert_eq!(exchanges[0]["grant_type"], "refresh_token");
+    assert_eq!(exchanges[0]["refresh_token"], "the-old-refresh");
+    let seen: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some("Bearer access-from-the-fake-server"),
+        "the retried call did not carry the renewed token: {seen:?}"
+    );
+    assert!(
+        matches!(
+            manager.server_status(&name),
+            Some(crate::McpServerStatus::Connected { .. })
+        ),
+        "the connector was left down after renewing: {:?}",
+        manager.server_status(&name)
+    );
+}
+
+/// Only a 401 opens the OAuth road. A 403 is a key that is wrong or a server
+/// that takes no token, and a 500 is a server having a bad day: neither is a
+/// sign-in, and offering one would be a dead end.
+#[test]
+fn only_a_401_is_a_sign_in() {
+    assert!(oauth::is_token_challenge(
+        "MCP server at http://127.0.0.1:1/mcp answered 'initialize' with 401 Unauthorized: "
+    ));
+    assert!(!oauth::is_token_challenge(
+        "MCP server at http://127.0.0.1:1/mcp answered 'initialize' with 403 Forbidden: "
+    ));
+    assert!(!oauth::is_token_challenge(
+        "MCP server at http://127.0.0.1:1/mcp answered 'initialize' with 500 Internal Server Error"
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // The live one
 // ---------------------------------------------------------------------------
 

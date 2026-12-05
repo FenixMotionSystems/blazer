@@ -69,6 +69,12 @@ pub enum McpEvent {
     Recovered { server: String, tool_count: usize },
     /// Recovery ran out or cannot work. Nothing more happens on its own.
     Dead { server: String, error: String },
+    /// A remote server answered 401: it wants a token and nobody has one that
+    /// works. This is not a server that is down, it is the person's turn, so
+    /// nothing retries until a login comes back.
+    AuthRequired { server: String },
+    /// The login worked and the server is connected again.
+    Authenticated { server: String },
 }
 
 /// The times the manager works to.
@@ -404,6 +410,13 @@ impl Inner {
                     if is_permanent(&attempt_error) {
                         break;
                     }
+                    // The token was good enough once and is not now: retrying
+                    // it gets the same 401 five times and then a "down" that
+                    // hides the real answer. The person signs in instead.
+                    if crate::oauth::is_token_challenge(&error) {
+                        self.needs_a_login(&name, error);
+                        return;
+                    }
                 }
             }
         }
@@ -424,6 +437,18 @@ impl Inner {
         });
     }
 
+    /// A 401 is not a server that is down: it is a server waiting for the
+    /// person to sign in. Nothing retries it — asking again gets the same
+    /// answer — and the surface is told once, by the event that carries the
+    /// name the login will need.
+    fn needs_a_login(&self, name: &str, error: String) {
+        info!(server = %name, "MCP server wants a sign-in");
+        self.set_status(name, McpServerStatus::Dead { error });
+        self.emit(McpEvent::AuthRequired {
+            server: name.to_string(),
+        });
+    }
+
     /// A first connection under supervision: on failure it recovers or gives
     /// up by itself, and whoever started it is not kept waiting for that.
     async fn connect_supervised(self: Arc<Self>, name: String) {
@@ -436,14 +461,19 @@ impl Inner {
                 let tools = self.install(&name, client);
                 info!(server = %name, tools, "MCP server connected");
             }
-            Err(failure) if is_permanent(&failure) => self.give_up(&name, failure.to_string()),
             Err(failure) => {
                 let error = failure.to_string();
-                self.emit(McpEvent::Lost {
-                    server: name.clone(),
-                    error: error.clone(),
-                });
-                self.start_recovery(&name, error);
+                if is_permanent(&failure) {
+                    self.give_up(&name, error);
+                } else if crate::oauth::is_token_challenge(&error) {
+                    self.needs_a_login(&name, error);
+                } else {
+                    self.emit(McpEvent::Lost {
+                        server: name.clone(),
+                        error: error.clone(),
+                    });
+                    self.start_recovery(&name, error);
+                }
             }
         }
     }
@@ -603,12 +633,19 @@ impl McpConnectionManager {
             }
             Err(e) => {
                 let msg = e.to_string();
-                self.inner.set_status(
-                    name,
-                    McpServerStatus::Disconnected {
-                        last_error: Some(msg.clone()),
-                    },
-                );
+                // A 401 here is the person's turn too, not a broken server:
+                // the same event the supervised path raises, so the screen
+                // offers the browser however the connection was tried.
+                if crate::oauth::is_token_challenge(&msg) {
+                    self.inner.needs_a_login(name, msg.clone());
+                } else {
+                    self.inner.set_status(
+                        name,
+                        McpServerStatus::Disconnected {
+                            last_error: Some(msg.clone()),
+                        },
+                    );
+                }
                 Err(anyhow::anyhow!(
                     "MCP server '{}' connection failed: {}",
                     name,
@@ -691,7 +728,23 @@ impl McpConnectionManager {
         // token is on disk. A failure lands in its status, not in this answer:
         // the login itself did work.
         if self.server_status(&name).is_some() {
-            let _ = self.connect(&name).await;
+            match self.connect(&name).await {
+                // The surface is waiting on this one: the notice above its
+                // input goes away when the connector is back, and nothing has
+                // to be pressed for that.
+                Ok(()) => {
+                    self.inner.emit(McpEvent::Authenticated {
+                        server: name.clone(),
+                    });
+                }
+                Err(error) => {
+                    warn!(
+                        server = %name,
+                        error = %error,
+                        "the login worked and the connection did not"
+                    );
+                }
+            }
         }
         Ok(name)
     }
@@ -699,6 +752,53 @@ impl McpConnectionManager {
     /// Forgets the token of a server. The way back is a new login.
     pub fn forget_login(&self, name: &str) -> anyhow::Result<()> {
         crate::oauth::remove_mcp_token(name)
+    }
+
+    /// Renews a token a server has just refused and leaves a connection with
+    /// the new one in place. `None` means there is nothing to renew with — no
+    /// refresh token, no client on record, or a server that revoked the login —
+    /// and the person has to sign in again.
+    async fn renew_after_rejection(&self, name: &str) -> Option<Arc<McpClient>> {
+        match crate::oauth::refresh_mcp_token(name).await {
+            Ok(token) => debug!(
+                server = %name,
+                expires_at = ?token.expires_at,
+                "MCP token renewed after a 401"
+            ),
+            Err(error) => {
+                warn!(
+                    server = %name,
+                    error = %error,
+                    "the MCP token could not be renewed after a 401"
+                );
+                return None;
+            }
+        }
+        let config = self.inner.config_of(name)?;
+        self.disconnect(name).await;
+        self.inner.set_status(name, McpServerStatus::Connecting);
+        match self.inner.open_connection(&config).await {
+            Ok(client) => {
+                self.inner.install(name, client);
+                // The new connection carries the new token: this is the one the
+                // call is tried on.
+                self.client(name)
+            }
+            Err(error) => {
+                warn!(
+                    server = %name,
+                    error = %error,
+                    "the renewed MCP token did not open the connection"
+                );
+                self.inner.set_status(
+                    name,
+                    McpServerStatus::Disconnected {
+                        last_error: Some(error.to_string()),
+                    },
+                );
+                None
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1013,8 +1113,37 @@ impl McpToolExecutor for McpConnectionManager {
             .map(Duration::from_secs)
             .unwrap_or(self.inner.limits.tool_call);
 
-        let outcome = tokio::time::timeout(limit, client.call_tool(tool_name, Some(arguments)));
-        match outcome.await {
+        let mut client = client;
+        let mut outcome =
+            tokio::time::timeout(limit, client.call_tool(tool_name, Some(arguments.clone()))).await;
+        // A token the server refuses in the middle of a session — revoked, or
+        // dead before its written expiry — is renewed once and the call tried
+        // again on a fresh connection. Only a 401 goes this way: anything else
+        // is the call's own failure.
+        let refused = match &outcome {
+            Ok(Err(error)) => Some(error.to_string()),
+            _ => None,
+        };
+        if let Some(why) = refused.filter(|why| crate::oauth::is_token_challenge(why)) {
+            match self.renew_after_rejection(server_name).await {
+                Some(fresh) => {
+                    debug!(
+                        server = %server_name,
+                        "the MCP token was renewed after a 401; the call is tried once more"
+                    );
+                    client = fresh;
+                    outcome =
+                        tokio::time::timeout(limit, client.call_tool(tool_name, Some(arguments)))
+                            .await;
+                }
+                None => {
+                    // Nothing left to renew with: the person has to sign in,
+                    // and saying it is the whole point of this branch.
+                    self.inner.needs_a_login(server_name, why);
+                }
+            }
+        }
+        match outcome {
             Err(_) => {
                 let why = format!("'{tool_name}' got no answer in {} s", limit.as_secs());
                 self.inner.check_health(server_name, client, why.clone());
@@ -1028,8 +1157,16 @@ impl McpToolExecutor for McpConnectionManager {
             }
             Ok(Err(e)) => {
                 // The server may have refused this call and be perfectly fine.
-                self.inner.check_health(server_name, client, e.to_string());
-                Err(self.failed(server_name, tool_name, e.to_string()))
+                let why = e.to_string();
+                // A 401 that got this far means there was nothing to renew
+                // with, or the renewed token was refused too. Only a person
+                // can change that, and the line above the input is where it
+                // gets said.
+                if crate::oauth::is_token_challenge(&why) {
+                    self.inner.needs_a_login(server_name, why.clone());
+                }
+                self.inner.check_health(server_name, client, why.clone());
+                Err(self.failed(server_name, tool_name, why))
             }
             Ok(Ok(res)) if res.is_error => {
                 // Keep what the tool said: a CAD validate → repair loop
