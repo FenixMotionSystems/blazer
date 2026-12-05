@@ -837,6 +837,44 @@ fn resolve_local_args(
     sanitized
 }
 
+/// Why a local call cannot be resolved without a folder.
+enum NeedsAFolder {
+    /// The call names a relative path.
+    Path(String),
+    /// The call asks for the folder itself: `list_dir`, `glob` and `grep`
+    /// default to the working folder when they are given no path.
+    TheFolder,
+}
+
+/// The argument that needs a folder the runtime does not have.
+///
+/// A local runtime resolves relative paths against the agent's folder (see
+/// [`resolve_local_args`]). With none, the only folder left is the process's,
+/// and that one belongs to no agent: one process carries several sessions in
+/// several projects. The call is refused with the path in the message instead
+/// of quietly landing in the wrong project.
+fn path_that_needs_a_folder(tool: &ToolType, args: &serde_json::Value) -> Option<NeedsAFolder> {
+    let relative = |key: &str| -> Option<NeedsAFolder> {
+        let raw = args.get(key)?.as_str()?.trim();
+        (!raw.is_empty() && !Path::new(raw).is_absolute())
+            .then(|| NeedsAFolder::Path(raw.to_string()))
+    };
+    match tool {
+        ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile => relative("path"),
+        ToolType::ListDir | ToolType::Grep | ToolType::Search | ToolType::Glob => {
+            match args.get("path").and_then(|value| value.as_str()) {
+                Some(raw) if !raw.trim().is_empty() => relative("path"),
+                _ => Some(NeedsAFolder::TheFolder),
+            }
+        }
+        ToolType::CopyFile => relative("from").or_else(|| relative("to")),
+        ToolType::MoveFile => ["from", "to", "src", "dst"]
+            .iter()
+            .find_map(|key| relative(key)),
+        _ => None,
+    }
+}
+
 fn sanitize_args_for_host_policy(
     tool: &ToolType,
     args: &serde_json::Value,
@@ -854,7 +892,30 @@ fn sanitize_args_for_host_policy(
         .and_then(|policy| policy.workspace_root.clone())
         .or_else(|| agent_dir.map(Path::to_path_buf));
     let Some(policy) = policy.filter(|policy| policy.is_web_surface()) else {
-        return Ok(resolve_local_args(tool, args, local_root.as_deref()));
+        let Some(local_root) = local_root else {
+            return match path_that_needs_a_folder(tool, args) {
+                Some(NeedsAFolder::Path(path)) => Err(anyhow::anyhow!(
+                    "esta sesión no tiene carpeta, así que la ruta relativa «{path}» de `{}` no \
+                     se puede resolver: manda una ruta absoluta o abre la sesión en una carpeta. \
+                     No se tocó nada. / this session has no folder, so the relative path \
+                     \"{path}\" of `{}` cannot be resolved: send an absolute path or open the \
+                     session in a folder. Nothing was touched.",
+                    tool.name(),
+                    tool.name()
+                )),
+                Some(NeedsAFolder::TheFolder) => Err(anyhow::anyhow!(
+                    "esta sesión no tiene carpeta y `{}` trabaja sobre ella cuando no le das \
+                     ruta: manda una ruta absoluta o abre la sesión en una carpeta. No se tocó \
+                     nada. / this session has no folder, and `{}` works on it when no path is \
+                     given: send an absolute path or open the session in a folder. Nothing was \
+                     touched.",
+                    tool.name(),
+                    tool.name()
+                )),
+                None => Ok(args_as_object(args)),
+            };
+        };
+        return Ok(resolve_local_args(tool, args, Some(&local_root)));
     };
 
     let mut sanitized = args_as_object(args);
@@ -1143,7 +1204,12 @@ impl ToolExecutor {
     /// The folder this agent's tools run in (see the field's comment). Read on
     /// every call, from the same snapshot as the manifest, so a folder change
     /// is picked up by the next call instead of being frozen at build time.
-    pub fn set_workspace_dir(&mut self, dir: Option<PathBuf>) {
+    ///
+    /// `&self`, not `&mut self`: the folder already lives behind a lock, and a
+    /// host that shares one executor among the sessions of a window (the TUI in
+    /// server mode) has only an `Arc` in hand when it learns which session a
+    /// tool belongs to.
+    pub fn set_workspace_dir(&self, dir: Option<PathBuf>) {
         *self.workspace_dir.lock().unwrap() = dir;
     }
 
@@ -4274,7 +4340,7 @@ mod agent_folder_tests {
     /// What the host builds for `blazer run`: no host manifest, just the
     /// folder the agent was given.
     fn host_agent(dir: &std::path::Path) -> ToolExecutor {
-        let mut executor = ToolExecutor::new_with_host_capabilities(None, None);
+        let executor = ToolExecutor::new_with_host_capabilities(None, None);
         executor.set_workspace_dir(Some(dir.to_path_buf()));
         executor
     }
@@ -4385,6 +4451,87 @@ mod agent_folder_tests {
                 "git ran outside the agent's folder: {toplevel:?}"
             );
         }
+    }
+
+    /// A name a red run would leave in the crate it ran from.
+    struct Litter(&'static str);
+
+    impl Drop for Litter {
+        fn drop(&mut self) {
+            if let Ok(cwd) = std::env::current_dir() {
+                let _ = std::fs::remove_file(cwd.join(self.0));
+            }
+        }
+    }
+
+    /// A local runtime that knows no folder has nothing to resolve a relative
+    /// path against except the process's folder, and that one belongs to no
+    /// agent: one process carries several sessions in several projects. The
+    /// call is refused with the path in the message instead of landing in the
+    /// wrong project.
+    #[tokio::test]
+    async fn a_relative_path_without_a_folder_is_refused_not_put_in_the_process_folder() {
+        const WRITTEN: &str = "sin-carpeta-del-lote-107.txt";
+        let process_cwd = std::env::current_dir().unwrap();
+        let _litter = Litter(WRITTEN);
+        let exec = host_agent_without_a_folder();
+
+        let error = exec
+            .execute(
+                ToolType::WriteFile,
+                serde_json::json!({"path": WRITTEN, "content": "hola\n"}),
+            )
+            .await
+            .expect_err("a relative path with no folder cannot be resolved")
+            .to_string();
+        assert!(error.contains(WRITTEN), "the refusal names the path: {error}");
+        assert!(
+            error.contains("carpeta") && error.contains("folder"),
+            "and says the folder is missing, in both languages: {error}"
+        );
+        assert!(
+            !process_cwd.join(WRITTEN).exists(),
+            "nothing may be written in the folder the process runs in"
+        );
+
+        // The three that default to the working folder are the same defect
+        // with no path at all: they are refused too, not answered with the
+        // process's folder.
+        for tool in [ToolType::ListDir, ToolType::Glob, ToolType::Grep] {
+            let name = tool.name().to_string();
+            let error = exec
+                .execute(tool, serde_json::json!({"pattern": "*"}))
+                .await
+                .expect_err("no folder means nothing to list or search")
+                .to_string();
+            assert!(
+                error.contains("carpeta") && error.contains("folder"),
+                "`{name}` must say the folder is missing: {error}"
+            );
+        }
+    }
+
+    /// The other half: an absolute path needs no folder, so it still runs. A
+    /// refusal everywhere would break the sessions that work with full paths.
+    #[tokio::test]
+    async fn an_absolute_path_runs_without_a_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("absoluta.txt");
+        let exec = host_agent_without_a_folder();
+
+        exec.execute(
+            ToolType::WriteFile,
+            serde_json::json!({"path": target.display().to_string(), "content": "hola\n"}),
+        )
+        .await
+        .expect("an absolute path is resolved on its own");
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hola\n");
+    }
+
+    /// What a host builds when it knows no folder: no manifest, nothing.
+    fn host_agent_without_a_folder() -> ToolExecutor {
+        ToolExecutor::new_with_host_capabilities(None, None)
     }
 }
 
