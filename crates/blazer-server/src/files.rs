@@ -570,7 +570,7 @@ pub async fn collect_project_chat_assets(
 /// to. The `@` picker asks for the project the conversation is in (or
 /// `Scope::Loose` when it is in none), because a mention is about the work in
 /// front of you and what the other harnesses offer is exactly the project you
-/// are in — «other projects» were a door nobody asked for (Javiju, 04-12).
+/// are in — «other projects» were a door nobody asked for (the maintainer, 04-12).
 /// Reading is the only thing `Scope::All` crosses; picking something still
 /// adopts it into the chat's own scope (see [`adopt_asset_as_attachment`]).
 pub async fn collect_library_chats(

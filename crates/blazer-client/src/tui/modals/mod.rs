@@ -3707,7 +3707,7 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .unwrap_or(false);
     // The legend tells the truth about the row highlighted RIGHT NOW: Enter
     // reads its sheet, Ctrl+E runs the order it names, and only the rows that
-    // hold an order offer to run it (Javiju, 03-12). The words come from the
+    // hold an order offer to run it (the maintainer, 03-12). The words come from the
     // catalogue, so both languages say the same thing.
     let legend = if launchable {
         hints::Legend::new(

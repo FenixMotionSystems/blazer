@@ -112,11 +112,11 @@ async fn check_the_contract(client: &McpClient) {
 
     // And it works: a call goes through and answers.
     let answer = client
-        .call_tool("hello", Some(json!({ "name": "Javiju" })))
+        .call_tool("hello", Some(json!({ "name": "Ada" })))
         .await
         .expect("the tool answers");
     let text = blazer_mcp::mcp_result_to_string(&answer);
-    assert!(text.contains("Javiju"), "{text}");
+    assert!(text.contains("Ada"), "{text}");
 }
 
 // The example in Python, by stdio: the transport of a local connector.
@@ -229,12 +229,12 @@ async fn the_python_example_answers_over_http() {
     // 4. A call, and the answer.
     let called = post_to_example(
         port,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hello","arguments":{"name":"Javiju"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hello","arguments":{"name":"Ada"}}}"#,
     );
     assert!(
         called["result"]["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("Javiju")),
+            .is_some_and(|text| text.contains("Ada")),
         "{called}"
     );
 
@@ -274,11 +274,11 @@ async fn the_rust_example_answers_over_stdio() {
     assert_eq!(card.id.as_deref(), Some("dev.blazer.hello-rs"));
     assert_eq!(card.display_name("es", "hello"), "Hola (Rust)");
     let answer = client
-        .call_tool("hello", Some(json!({ "name": "Javiju" })))
+        .call_tool("hello", Some(json!({ "name": "Ada" })))
         .await
         .expect("the tool answers");
     assert!(
-        blazer_mcp::mcp_result_to_string(&answer).contains("Javiju"),
+        blazer_mcp::mcp_result_to_string(&answer).contains("Ada"),
         "{answer:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);

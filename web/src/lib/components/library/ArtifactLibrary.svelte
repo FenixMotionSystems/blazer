@@ -2,7 +2,7 @@
   /**
    * The artifact library: two tabs, and inside each one the conversations that
    * hold something, folded and unfolded like the Fenix Deck's action selector
-   * (Javiju, 03-12): a filter that folds accents, groups you can close, and a
+   * (the maintainer, 03-12): a filter that folds accents, groups you can close, and a
    * session header that stays stuck to the top while its files scroll under it.
    *
    * One component for both places it appears — the `@` picker above the

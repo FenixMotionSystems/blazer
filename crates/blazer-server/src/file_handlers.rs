@@ -520,7 +520,7 @@ mod project_chat_assets_tests {
 
     /// Lote 87, tarea 2 — the `@` picker offers the project the conversation is
     /// in and nothing else: «otros proyectos» disappear from the selector, as
-    /// Javiju decided on 04-12. The library page keeps asking for everything,
+    /// The maintainer decided on 04-12. The library page keeps asking for everything,
     /// because browsing the whole server is what a page is for.
     #[tokio::test]
     async fn the_picker_asks_for_one_project_and_gets_only_that_one() {

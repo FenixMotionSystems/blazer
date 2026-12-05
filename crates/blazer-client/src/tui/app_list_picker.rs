@@ -13,7 +13,7 @@
 //! Before this, the model, session, provider and `/help` lists had the mouse
 //! and the rest did not: the `/effort` selector — and the four orders that
 //! borrow it, `/toolmode`, `/apiformat`, `/extras`, `/permisos` — ignored the
-//! click, and the theme and MCP pickers too (seen by Javiju, 03-12).
+//! click, and the theme and MCP pickers too (seen by the maintainer, 03-12).
 
 use super::app_rewind_picker::RewindScope;
 use super::models::ClickAction;

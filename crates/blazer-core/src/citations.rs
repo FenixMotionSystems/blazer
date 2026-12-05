@@ -1,6 +1,6 @@
 //! What the model receives when the person cites a file with `@`.
 //!
-//! The decision (Javiju, 03-12, bloque B punto 10) is that `@` means «the user
+//! The decision (the maintainer, 03-12, bloque B punto 10) is that `@` means «the user
 //! attaches this: read it with priority», so the file's **content** travels in
 //! the message instead of a bare path the model may or may not open. This is
 //! the same bargain the attachment note already makes on the server — text up

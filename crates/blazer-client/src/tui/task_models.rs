@@ -1213,7 +1213,7 @@ mod tests {
     }
 
     /// No `[recap]`, no pinned slot: nothing. This is the default every
-    /// install gets (Javiju, 03-12, block A, point 5), and the reason the file
+    /// install gets (the maintainer, 03-12, block A, point 5), and the reason the file
     /// is never stamped with the table.
     #[test]
     fn with_no_config_and_no_slot_the_recap_says_nothing() {

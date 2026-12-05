@@ -6949,7 +6949,7 @@ pub(crate) mod native_loop_tests {
         assert!(!inbox.is_empty(), "the edited one is still waiting");
     }
 
-    /// Design of 2026-12-03 (B), decided by Javiju: a «ya» carries no
+    /// Design of 2026-12-03 (B), decided by the maintainer: a «ya» carries no
     /// explanation for the model. It is read at the next safe step, beside the
     /// tool result, as the person's own message — the `[Injected mid-session]`
     /// marker in front of it made it read like a note from the runtime.

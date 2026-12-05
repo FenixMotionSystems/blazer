@@ -8,7 +8,7 @@
 //! relay is the one that owns the real provider's limits. Behind a tunnel, or
 //! any front that keeps the client socket open when the origin dies, that POST
 //! does not fail: it waits, and the turn stays "Generando…" with everything
-//! typed after it parked in the queue (Javiju, 02-12: after the 19:37 deploy
+//! typed after it parked in the queue (the maintainer, 02-12: after the 19:37 deploy
 //! not one request reached the relay until the TUI was closed and reopened).
 //!
 //! This is the watch that notices. One cheap GET against a route the server

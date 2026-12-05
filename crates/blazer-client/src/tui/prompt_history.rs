@@ -262,7 +262,7 @@ mod tests {
         for secret in [
             "/key fal sk-live-1234567890abcdef",
             "/provider api-key openai sk-proj-abcdefghijklmnop",
-            "/login javiju mi-contraseña",
+            "/login usuario mi-contraseña",
             "usa sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 para esto",
             "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
         ] {

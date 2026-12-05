@@ -860,7 +860,7 @@ mod tests {
     }
 
     /// The effort prompt follows the model in server mode too, on the
-    /// subscription that Javiju saw it fail on (audit of 03-12).
+    /// subscription that the maintainer saw it fail on (audit of 03-12).
     ///
     /// 22-09 (223b1dff) `/model` still moved the server's active model, so the
     /// gate — «the server confirmed the switch» — was true one line later and

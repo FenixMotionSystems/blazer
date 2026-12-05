@@ -438,7 +438,7 @@ mod tests {
         assert!(m.filtered_indices.is_empty());
     }
 
-    // `/help` reads; it does not run (Javiju, 03-12). Enter opens the ficha of
+    // `/help` reads; it does not run (the maintainer, 03-12). Enter opens the ficha of
     // the highlighted row, Ctrl+E runs it, and an order that throws something
     // away asks for a second press first.
 
@@ -771,7 +771,7 @@ mod tests {
         }
     }
 
-    /// Enter reads; `Ctrl+E` runs. Javiju's decision (03-12): the sheet first,
+    /// Enter reads; `Ctrl+E` runs. The maintainer's decision (03-12): the sheet first,
     /// the order only when asked for by name.
     #[test]
     fn enter_on_a_command_row_reads_the_sheet_instead_of_running_it() {

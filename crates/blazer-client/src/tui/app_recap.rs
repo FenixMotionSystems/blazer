@@ -916,7 +916,7 @@ mod route_tests {
 
     // ---- the switch, 03-12 -------------------------------------------------
     //
-    // Javiju, 03-12 (block A, point 5): the recap that fires on coming back to
+    // The maintainer, 03-12 (block A, point 5): the recap that fires on coming back to
     // a session is OFF unless somebody asked for it. A recap is a model call
     // nobody requested, and no provider's safety or quota is knowable from
     // here, so the default spends nothing and says nothing.

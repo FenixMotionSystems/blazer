@@ -3,7 +3,7 @@
 //!
 //! A review is a side call: the surface that owns the conversation collects
 //! what changed, asks a model once, and puts the answer in the chat. Codex and
-//! opencode spell this order `/review`; Javiju asked for it on 03-12 (block A,
+//! opencode spell this order `/review`; the maintainer asked for it on 03-12 (block A,
 //! point 4) and explicitly *not* for `/init`.
 //!
 //! What is collected is the uncommitted work — the staged half, the unstaged

@@ -531,7 +531,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         // `/review`, and the name they use is the name it takes here. It is a
         // loose order — it fits as a subcommand of nothing — and a side call,
         // so a turn in flight is no reason to make the person wait (03-12,
-        // block A). Javiju asked for this one and explicitly NOT for `/init`.
+        // block A). The maintainer asked for this one and explicitly NOT for `/init`.
         name: "review",
         short: "review",
         aliases: &[],

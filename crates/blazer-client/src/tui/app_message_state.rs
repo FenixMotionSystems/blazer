@@ -919,7 +919,7 @@ mod queue_kind_tests {
         );
     }
 
-    /// Design of 2026-12-03 (B), decided by Javiju: Alt+↑ over a message left
+    /// Design of 2026-12-03 (B), decided by the maintainer: Alt+↑ over a message left
     /// «at the end» moves it to «ya» without the person writing it again, and
     /// its pictures go with it.
     #[test]

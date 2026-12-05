@@ -2,7 +2,7 @@
 //!
 //! In server mode the `@` menu also lists what the server keeps — the uploads
 //! and artifacts of the person and of the project — so the two surfaces offer
-//! the same things (Javiju, 03-12). What arrives over the wire is only ever a
+//! the same things (the maintainer, 03-12). What arrives over the wire is only ever a
 //! *reference*: the bytes are fetched when a row is picked and written into this
 //! session's own assets, because the turn runs here and the model reads files on
 //! this machine (see `main/AGENTS.md`: the TUI executes its own tools).
@@ -124,7 +124,7 @@ pub(crate) fn safe_name(name: &str) -> String {
 ///
 /// `@` offers what is in front of the person — the project they are working in
 /// and its bindings — and the server does the narrowing, so the names of other
-/// projects never reach this machine (Javiju, 04-12: «solo el proyecto actual»,
+/// projects never reach this machine (the maintainer, 04-12: «solo el proyecto actual»,
 /// which is what every other harness does). A slug is already a single path
 /// segment (`folder_link::is_linkable_slug`), so it needs no escaping.
 pub(crate) fn library_url(base: &str, project: &str) -> String {

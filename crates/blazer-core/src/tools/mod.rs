@@ -1694,8 +1694,8 @@ impl ToolExecutor {
     /// here. A tool that panics unwinds the task that awaited it — the agent
     /// loop's and, with a remote surface, the task that owes the server a
     /// `ToolResult` — and nothing ever answers the call: the transcript keeps
-    /// «glob (running)» and the turn stays in «Generando…» for ever (03-12,
-    /// Javiju). A tool's failure is the model's business, not the process's, so
+    /// «glob (running)» and the turn stays in «Generando…» for ever (the maintainer,
+    /// 03-12). A tool's failure is the model's business, not the process's, so
     /// the panic comes back as an ordinary failed result and the agent reads it
     /// and goes on. The detail — the message, where it blew up, and a backtrace
     /// — is written to the log, which is `~/.blazer/tui.log` in the TUI.

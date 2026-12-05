@@ -1,6 +1,6 @@
 //! What `@` offers, and how it is ranked.
 //!
-//! Three kinds of thing, one list (Javiju, 03-12): the files of the project the
+//! Three kinds of thing, one list (the maintainer, 03-12): the files of the project the
 //! session is for, the documents this machine keeps for the agent under
 //! `~/.blazer`, and — in server mode — what the server's library holds. They are
 //! shown together and chosen the same way, each row saying where it comes from,

@@ -1522,7 +1522,7 @@ mod context_keys_tests {
         assert!(hint.to_lowercase().contains("cancel"), "{hint:?}");
     }
 
-    /// Javiju asked for this one by name (audit #28): Shift+Tab does not change
+    /// The maintainer asked for this one by name (audit #28): Shift+Tab does not change
     /// the permission mode here, it walks the sub-agents — the bar has to say
     /// so when there are any.
     #[test]

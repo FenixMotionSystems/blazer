@@ -99,7 +99,7 @@ impl SignInMethod {
 /// else [`DEFAULT_SIGN_IN`].
 ///
 /// The credential wins over the default on purpose. `signin` defaulting to
-/// `codex` while a Codex token sits in `auth.json` is the whole reason Javiju's
+/// `codex` while a Codex token sits in `auth.json` is the whole reason the maintainer's
 /// daily session does not notice this lot; the inverse (a default of
 /// `official` over a working Codex token) would ask him to sign in again for
 /// nothing. When the repository opens and the default flips, this same rule
@@ -2299,7 +2299,7 @@ mod tests {
 
     #[test]
     fn a_credential_written_before_the_field_existed_reads_as_codex() {
-        // Every `auth.json` in the wild, Javiju's included, has no `signin`.
+        // Every `auth.json` in the wild, the maintainer's included, has no `signin`.
         // Reading that as anything but the Codex path would ask him to sign in
         // again for nothing.
         let stored: crate::auth::StoredCredential = serde_json::from_str(

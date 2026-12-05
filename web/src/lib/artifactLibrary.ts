@@ -7,7 +7,7 @@
  * asked twice: "what do I already have, in this chat or in this project?".
  * The shape comes from `GET /api/library` (crates/blazer-server/src/files.rs).
  *
- * The behaviour is the Fenix Deck's action selector, copied on purpose (Javiju,
+ * The behaviour is the Fenix Deck's action selector, copied on purpose (the maintainer,
  * 03-12): a text filter that folds accents, groups that fold and unfold, and a
  * group header that stays stuck to the top while its rows scroll under it. The
  * header itself is CSS (`position: sticky`), which is also what pushes the next
@@ -66,7 +66,7 @@ export type LibraryTabId = 'user' | 'agent';
  *
  * The narrowing happens on the server (`?project=`), so the names of other
  * projects never travel to this machine: «solo el proyecto actual y sus
- * bindings» was Javiju's answer on 04-12, and it is what the other harnesses
+ * bindings» was the maintainer's answer on 04-12, and it is what the other harnesses
  * do with `@`.
  */
 export function libraryPath(project: string | null): string {
