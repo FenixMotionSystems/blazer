@@ -14,6 +14,7 @@ mod clone;
 mod exec;
 mod profiles;
 mod recipes;
+mod rlimits;
 mod snippets;
 mod watchdog;
 mod workspace;

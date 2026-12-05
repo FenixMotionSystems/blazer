@@ -241,6 +241,9 @@ fn exec_payload(o: exec::ExecOutput) -> Value {
         "process_cap": o.process_cap,
         // The OOM watchdog killed it: not a cap of its own, a different fact.
         "killed_by_watchdog": o.killed_by_watchdog,
+        // "cgroup" / "rlimits": how those caps were enforced, so a machine that
+        // delegates no cgroup is visible instead of silently weaker (lote 92).
+        "caps_enforced_by": o.enforced_by,
     })
 }
 
@@ -533,6 +536,7 @@ mod tests {
             memory_cap_bytes: Some(2 * 1024 * 1024 * 1024),
             process_cap: Some(512),
             killed_by_watchdog: false,
+            enforced_by: Some("cgroup"),
         });
         assert_eq!(answer["stdout"], "ok");
         assert_eq!(answer["exit_code"], 0);
@@ -554,10 +558,33 @@ mod tests {
             memory_cap_bytes: Some(64 * 1024 * 1024),
             process_cap: Some(24),
             killed_by_watchdog: false,
+            enforced_by: Some("cgroup"),
         });
         assert_eq!(answer["limit_exceeded"], "memory");
         assert_eq!(answer["memory_cap_bytes"], 64 * 1024 * 1024);
         assert_eq!(answer["process_cap"], 24);
+        assert_eq!(answer["caps_enforced_by"], "cgroup");
+    }
+
+    /// A machine that delegates no cgroup caps by rlimit instead of leaving the
+    /// run uncapped. The answer says which, because the two are not equally
+    /// strong and the operator has to be able to see it (lote 92).
+    #[test]
+    fn the_exec_answer_says_how_the_caps_were_enforced() {
+        let answer = exec_payload(ExecOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: Some(1),
+            timed_out: false,
+            nested_scratch: false,
+            limit_hit: None,
+            memory_cap_bytes: Some(256 * 1024 * 1024),
+            process_cap: Some(24),
+            killed_by_watchdog: false,
+            enforced_by: Some("rlimits"),
+        });
+        assert_eq!(answer["caps_enforced_by"], "rlimits");
+        assert_eq!(answer["memory_cap_bytes"], 256 * 1024 * 1024);
     }
 
     /// A command the OOM watchdog killed looks like a bare SIGKILL (exit
@@ -575,6 +602,7 @@ mod tests {
             memory_cap_bytes: Some(2 * 1024 * 1024 * 1024),
             process_cap: Some(512),
             killed_by_watchdog: true,
+            enforced_by: Some("cgroup"),
         });
         assert_eq!(answer["killed_by_watchdog"], true);
         // Not a cap of its own: the watchdog kill is a different fact.

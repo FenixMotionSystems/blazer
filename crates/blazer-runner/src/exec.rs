@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::cgroup::{Caps, RunCgroup};
+use crate::rlimits;
 
 pub struct ExecOutput {
     pub stdout: String,
@@ -27,6 +28,10 @@ pub struct ExecOutput {
     /// True when the OOM watchdog killed this run because the machine was short
     /// of memory: the answer has to say so, or the kill reads as a crash.
     pub killed_by_watchdog: bool,
+    /// Where the caps above came from: `"cgroup"` when the kernel counts a tree
+    /// and kills it, `"rlimits"` when this machine delegates no cgroup and the
+    /// ceiling is per process. None when nothing could be applied.
+    pub enforced_by: Option<&'static str>,
 }
 
 /// Which cap a command ran into.
@@ -227,9 +232,19 @@ pub fn run_with_timeout(
     )
 }
 
+/// Where a run's caps come from. `Auto` is the product path: a cgroup when this
+/// machine delegates one, rlimits when it does not. Tests name the mechanism
+/// they mean, because a machine cannot be asked to stop delegating cgroups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enforcement {
+    Auto,
+    Rlimits,
+}
+
 /// Same as `run_with_timeout`, with the caps spelled out. One command, one
 /// capped cgroup: the card the snippet profile always had, now on every
-/// command of the agent's jail (F1, 30-11).
+/// command of the agent's jail (F1, 30-11). On a machine that delegates no
+/// cgroup the same ceilings are set as rlimits instead (lote 92).
 pub fn run_with_limits(
     manifest: &WorkspaceManifest,
     profile: &str,
@@ -237,6 +252,26 @@ pub fn run_with_limits(
     cwd: &Path,
     timeout_secs: u64,
     limits: ExecLimits,
+) -> Result<ExecOutput> {
+    run_with_enforcement(
+        manifest,
+        profile,
+        command,
+        cwd,
+        timeout_secs,
+        limits,
+        Enforcement::Auto,
+    )
+}
+
+fn run_with_enforcement(
+    manifest: &WorkspaceManifest,
+    profile: &str,
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+    limits: ExecLimits,
+    enforcement: Enforcement,
 ) -> Result<ExecOutput> {
     let scratch_home = manifest.scratch_dir.clone();
     let scratch_tmp = manifest.scratch_dir.join("tmp");
@@ -256,21 +291,39 @@ pub fn run_with_limits(
     cmd.stderr(std::process::Stdio::piped());
     // The run's cgroup, created before anything is forked so the command is
     // inside its cap from the first instruction. Where the machine does not
-    // let us create one, the run goes ahead uncapped — and says so.
+    // let us create one, the same ceilings go on as rlimits — weaker (memory is
+    // per process, not per tree) but no longer "uncapped and a line in the log".
     let run_id = format!(
         "exec-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     );
-    let cgroup = RunCgroup::create(
-        "exec",
-        &run_id,
-        Caps {
-            memory_bytes: limits.memory_bytes,
-            pids: limits.pids,
-            cpu_max: None,
-        },
-    );
+    let cgroup = match enforcement {
+        Enforcement::Rlimits => None,
+        Enforcement::Auto => RunCgroup::create(
+            "exec",
+            &run_id,
+            Caps {
+                memory_bytes: limits.memory_bytes,
+                pids: limits.pids,
+                cpu_max: None,
+            },
+        ),
+    };
+    let fallback = match (enforcement, cgroup.is_some()) {
+        (Enforcement::Rlimits, _) | (Enforcement::Auto, false) => {
+            Some(rlimits::plan(limits.memory_bytes, limits.pids))
+        }
+        _ => None,
+    };
+    if fallback.is_some() {
+        rlimits::warn_fallback_once();
+    }
+    let enforced_by = match (cgroup.is_some(), fallback) {
+        (true, _) => Some("cgroup"),
+        (false, Some(_)) => Some("rlimits"),
+        (false, None) => None,
+    };
     // `0` written into cgroup.procs means "this very process", which is the
     // only race-free way to get the leader in: whatever it forks afterwards
     // inherits the cgroup, and nothing it forked before the write can escape.
@@ -280,16 +333,22 @@ pub fn run_with_limits(
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        if let Some(fd) = procs_file.as_ref().map(AsRawFd::as_raw_fd) {
-            // SAFETY: pre_exec runs between fork and exec; `write` is
-            // async-signal-safe and the fd was opened in the parent. A failure
-            // is not worth failing the command for: the parent's own
-            // `apply` below is the backstop. The File stays alive until this
-            // function returns, so the fd is open for the whole spawn.
+        let fd = procs_file.as_ref().map(AsRawFd::as_raw_fd);
+        if fd.is_some() || fallback.is_some() {
+            // SAFETY: pre_exec runs between fork and exec; `write` and
+            // `setrlimit` are async-signal-safe and the fd was opened in the
+            // parent. A failure is not worth failing the command for: the
+            // parent's own `apply` below is the backstop. The File stays alive
+            // until this function returns, so the fd is open for the spawn.
             unsafe {
                 cmd.pre_exec(move || {
-                    let byte = b"0";
-                    libc::write(fd, byte.as_ptr().cast(), 1);
+                    if let Some(plan) = fallback {
+                        rlimits::apply(plan);
+                    }
+                    if let Some(fd) = fd {
+                        let byte = b"0";
+                        libc::write(fd, byte.as_ptr().cast(), 1);
+                    }
                     Ok(())
                 });
             }
@@ -331,7 +390,14 @@ pub fn run_with_limits(
     } else {
         None
     };
-    let applied = cgroup.as_ref().map(|_| limits);
+    // What the run really had, told apart from what it asked for: the cgroup
+    // counts a tree, an rlimit counts one process, and a process ceiling that
+    // could not be worked out is not reported as if it were in force.
+    let (memory_cap_bytes, process_cap) = match (cgroup.is_some(), fallback) {
+        (true, _) => (limits.memory_bytes, limits.pids),
+        (false, Some(plan)) => (plan.memory_bytes, plan.pids_cap),
+        (false, None) => (None, None),
+    };
 
     let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     if stdout_truncated {
@@ -354,9 +420,10 @@ pub fn run_with_limits(
         // Checked after the run: a command can create the nested folder.
         nested_scratch: nested_scratch_present(manifest),
         limit_hit,
-        memory_cap_bytes: applied.and_then(|limits| limits.memory_bytes),
-        process_cap: applied.and_then(|limits| limits.pids),
+        memory_cap_bytes,
+        process_cap,
         killed_by_watchdog: watchdog_slot.was_killed(),
+        enforced_by,
     })
 }
 
@@ -691,6 +758,150 @@ mod tests {
             .unwrap();
         assert_eq!(again.exit_code, Some(0), "stderr: {}", again.stderr);
         assert!(again.stdout.contains("la jaula vive"));
+    }
+
+    /// The assignment's test, from the outside: a command that asks for memory
+    /// without end dies on its own — with a delegated cgroup AND on a machine
+    /// without one, where the ceiling has to come from rlimits. Either way the
+    /// jail survives, which is the point: one command must not take the agent
+    /// or the host with it.
+    ///
+    /// 256 MiB allowed, 512 MiB asked. Large enough that bwrap and the shell
+    /// fit under an address-space limit, small enough that a loaded machine
+    /// cannot be blamed.
+    #[test]
+    fn a_memory_bomb_dies_on_any_machine_and_the_jail_keeps_working() {
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
+        let (dir, m) = jail_fixture();
+        let scratch = dir.path().join("scratch");
+        let cap = 256 * 1024 * 1024;
+        let limits = ExecLimits {
+            memory_bytes: Some(cap),
+            pids: Some(64),
+        };
+        let bomb = "python3 -c \"x = bytearray(512 * 1024 * 1024); x[0] = 1\"";
+        let out = run_with_limits(&m, "general", bomb, &scratch, 60, limits).unwrap();
+        assert_eq!(
+            out.memory_cap_bytes,
+            Some(cap),
+            "a memory ceiling must be in force on every machine, cgroup or not; \
+             exit {:?}, stderr: {}",
+            out.exit_code,
+            out.stderr
+        );
+        assert_ne!(out.exit_code, Some(0), "the bomb must not finish: {}", out.stdout);
+        // With a cgroup the kernel counted the kill; with rlimits the
+        // allocation itself fails, and the interpreter says so.
+        assert!(
+            out.limit_hit == Some(LimitHit::Memory) || out.stderr.contains("MemoryError"),
+            "the caller has to be able to tell memory from any other failure; \
+             exit {:?}, stderr: {}",
+            out.exit_code,
+            out.stderr
+        );
+        assert!(out.memory_cap_bytes.is_some());
+        assert!(
+            out.enforced_by.is_some(),
+            "the answer says how the cap was enforced, never a silent maybe"
+        );
+        // The jail outlives the bomb.
+        let again =
+            run_with_limits(&m, "general", "echo la jaula vive", &scratch, 30, limits).unwrap();
+        assert_eq!(again.exit_code, Some(0), "stderr: {}", again.stderr);
+        assert!(again.stdout.contains("la jaula vive"));
+    }
+
+    /// The same promise for processes: a fork bomb is cut, with a cgroup's
+    /// `pids.max` or with `RLIMIT_NPROC`, and the jail keeps working.
+    #[test]
+    fn a_process_bomb_is_cut_on_any_machine_and_the_jail_keeps_working() {
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
+        let (dir, m) = jail_fixture();
+        let scratch = dir.path().join("scratch");
+        let limits = ExecLimits {
+            memory_bytes: Some(256 * 1024 * 1024),
+            // 96, not 24: the fallback gives the kernel `account threads + cap`,
+            // and a tighter number leaves bwrap itself no room to fork on a
+            // desktop whose count moves. 300 sleeps still do not fit.
+            pids: Some(96),
+        };
+        // 300 sleeps at once, 96 allowed.
+        let bomb = "for i in $(seq 1 300); do sleep 5 & done; wait";
+        let out = run_with_limits(&m, "general", bomb, &scratch, 60, limits).unwrap();
+        assert_eq!(
+            out.process_cap,
+            Some(96),
+            "a process ceiling must be in force on every machine, cgroup or not; \
+             stderr: {}",
+            out.stderr
+        );
+        // A cgroup counts the refused forks; an rlimit makes the shell itself
+        // report them ("fork: retry: Resource temporarily unavailable").
+        assert!(
+            out.limit_hit == Some(LimitHit::Processes) || out.stderr.contains("fork:"),
+            "the cut has to be visible, not silent; stderr: {}",
+            out.stderr
+        );
+        let again =
+            run_with_limits(&m, "general", "echo la jaula vive", &scratch, 30, limits).unwrap();
+        assert_eq!(again.exit_code, Some(0), "stderr: {}", again.stderr);
+        assert!(again.stdout.contains("la jaula vive"));
+    }
+
+    /// The fallback is exercised by name, not by luck: a machine that delegates
+    /// a cgroup never takes this path, so without this test the ceiling that
+    /// laptops get would be the only untested one.
+    #[test]
+    fn rlimits_are_the_ceiling_where_a_cgroup_cannot_be_made() {
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
+        let (dir, m) = jail_fixture();
+        let scratch = dir.path().join("scratch");
+        let cap = 256 * 1024 * 1024;
+        let limits = ExecLimits {
+            memory_bytes: Some(cap),
+            pids: Some(96),
+        };
+        let out = run_with_enforcement(
+            &m,
+            "general",
+            "python3 -c \"x = bytearray(512 * 1024 * 1024); x[0] = 1\"",
+            &scratch,
+            60,
+            limits,
+            Enforcement::Rlimits,
+        )
+        .unwrap();
+        assert_eq!(out.enforced_by, Some("rlimits"), "stderr: {}", out.stderr);
+        assert_eq!(out.memory_cap_bytes, Some(cap));
+        assert_eq!(out.process_cap, Some(96));
+        assert_ne!(out.exit_code, Some(0), "the bomb must not finish");
+        // The ceiling reached the child, not just the answer: ask it.
+        let asked = run_with_enforcement(
+            &m,
+            "general",
+            "ulimit -v",
+            &scratch,
+            30,
+            limits,
+            Enforcement::Rlimits,
+        )
+        .unwrap();
+        let kib: u64 = asked.stdout.trim().parse().expect("ulimit -v answers in KiB");
+        assert_eq!(
+            kib * 1024,
+            cap,
+            "the child has to be the one that is capped, got {:?}",
+            asked.stdout
+        );
     }
 
     /// The operator's knobs: unset keeps a prudent default, `0` lifts a cap on
