@@ -37,11 +37,11 @@ is here:
 
 | On screen | `switch_mode` / config | What it decides |
 |---|---|---|
-| `chat` | `default` | asks before it acts |
-| `ask` | `ask` | the same: every action above the safe ones is a question |
-| `edit` | `accept_edits` | edits and other low-risk actions pass; the rest asks |
-| `auto` | `bypass_permissions` | high-risk actions go to the reviewer; critical ones still ask |
-| `plan` | `plan` | read-only: only commands that cannot change anything pass, the rest is refused instead of asked |
+| `chat` | `default` | reading passes; anything that changes something asks |
+| `ask` | `ask` | everything asks, reading included — the mode for a conversation you want to watch call by call |
+| `edit` | `accept_edits` | reading, edits, moves and its own notes pass; the rest asks |
+| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer, a `Critical` one still asks |
+| `plan` | `plan` | read-only: reading and the plan file pass, everything else is refused instead of asked |
 | `swarm` | `swarm` | nobody is there to answer: critical actions are refused, the rest passes |
 | `yolo` | `yolo` | asks nothing; only the hard refusals and the always-ask tools stop a call. User-chosen only: the model cannot switch into it |
 
