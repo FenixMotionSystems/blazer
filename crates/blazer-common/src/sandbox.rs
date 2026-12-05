@@ -218,6 +218,121 @@ impl Default for SandboxOptions {
     }
 }
 
+/// A `bwrap` invocation, ready to run.
+///
+/// The jail sets the command's environment itself (`--clearenv` and
+/// `--setenv`), so there is nothing to carry beside the program and its
+/// arguments. That pair is what both callers need: a `std::process::Command`
+/// for the runner and the web, and a `portable_pty::CommandBuilder` for an
+/// interactive supershell, which is a different type for the same argv.
+#[derive(Debug, Clone)]
+pub struct JailInvocation {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl JailInvocation {
+    pub fn into_std_command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args);
+        cmd
+    }
+}
+
+/// Everything both jails share: which namespaces, the network, `/proc`,
+/// `/dev`, a private and sized `/tmp`, and an environment cleared down to the
+/// few variables the command is meant to have.
+///
+/// In one place on purpose. The workspace jail and the agent's YOLO jail are
+/// two mount sets, not two sandboxes: a flag that matters for containment
+/// (capabilities dropped, environment cleared, no inherited secrets) must
+/// never be present in one and missing from the other.
+fn jail_preamble(options: &SandboxOptions) -> Vec<String> {
+    let mut args: Vec<String> = [
+        // Unshare selectively rather than `--unshare-all`. Inside a Docker
+        // container, `--unshare-pid` makes mounting a fresh /proc fail ("Can't
+        // mount proc on /newroot/proc: Operation not permitted") even with
+        // CAP_SYS_ADMIN, because a new PID namespace can't get a usable procfs
+        // without more privilege than we grant. We keep every other namespace
+        // (user/mount/ipc/uts/cgroup) for isolation and skip only the PID
+        // namespace — the runner container runs nothing but the daemon, so
+        // sharing its PID view is an acceptable trade.
+        "--die-with-parent",
+        "--new-session",
+        // Drop ALL capabilities unconditionally. `--unshare-user-try` only
+        // *tries* the user namespace; if it fails (some Docker configs) caps
+        // would NOT be dropped. `--cap-drop ALL` guarantees the jailed process
+        // has none.
+        "--cap-drop",
+        "ALL",
+        "--unshare-user-try",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    if options.no_net {
+        args.push("--unshare-net".into());
+    } else {
+        // allow npm/pip/cargo to fetch packages
+        args.push("--share-net".into());
+    }
+    args.extend(["--proc", "/proc", "--dev", "/dev"].map(str::to_string));
+    // bwrap hands the jailed process a copy of ITS OWN environment unless it is
+    // told to clear it, so without this line every secret the caller holds —
+    // the runner's own API token, a provider key, the person's `SSH_AUTH_SOCK`
+    // — was readable by a command the model wrote (lote 92). The variables the
+    // jail is supposed to have are set explicitly afterwards, so clearing takes
+    // nothing away.
+    args.push("--clearenv".into());
+    if let Some(bytes) = options.tmpfs_bytes {
+        // `--size` applies to the tmpfs mounted right after it.
+        args.push("--size".into());
+        args.push(bytes.to_string());
+    }
+    args.extend(["--tmpfs", "/tmp", "--dir", "/run"].map(str::to_string));
+    args
+}
+
+/// The read-only system tree a jail needs to be useful at all: binaries,
+/// libraries, certificates, the loader's config and the DNS files.
+fn bind_system_dirs(args: &mut Vec<String>) {
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+        if Path::new(path).exists() {
+            args.extend(["--ro-bind", path, path].map(str::to_string));
+        }
+    }
+    if let Ok(path_value) = std::env::var("PATH") {
+        for entry in path_value
+            .split(':')
+            .filter(|value| !value.trim().is_empty())
+        {
+            let entry_path = Path::new(entry);
+            if entry_path.exists() {
+                args.extend(["--ro-bind", entry, entry].map(str::to_string));
+            }
+        }
+    }
+}
+
+/// Cap the argv with the platform shell and the arguments it was given.
+fn shell_invocation(mut args: Vec<String>, shell_args: &[String]) -> JailInvocation {
+    let shell = match ShellKind::detect() {
+        ShellKind::Bash => "bash",
+        ShellKind::Pwsh => "pwsh",
+        ShellKind::PowerShell => "powershell",
+        ShellKind::Cmd => "cmd",
+    };
+    args.push(shell.to_string());
+    args.extend(shell_args.iter().cloned());
+    JailInvocation {
+        program: "bwrap".into(),
+        args,
+    }
+}
+
 pub fn build_bwrap_command(
     command: &str,
     cwd: &Path,
@@ -237,6 +352,113 @@ pub fn build_bwrap_command(
     )
 }
 
+/// P5 (lote 105): what the agent's own jail mounts when the session runs in
+/// `yolo`.
+///
+/// - `workspace`: the agent's folder, read-write. It is the only place a
+///   command may leave a file.
+/// - `home`: the person's home, mounted read-only: the toolchains
+///   (`~/.cargo`, `~/.rustup`, `~/.bun`), `~/.config/git` and everything else
+///   a build reads. `~/.blazer` is inside it, so it is read-only too.
+/// - `hidden`: the places `guardrails` already protects — `~/.ssh`,
+///   `~/.gnupg`, the credential stores. **Not mounted**: a directory is
+///   covered with an empty tmpfs and a file with `/dev/null`.
+/// - `extra_rw`: the folder a call explicitly asked to start in, when it is
+///   not inside the workspace (`bash` takes a `cwd`).
+///
+/// The network stays shared: yolo installs dependencies.
+#[derive(Debug, Clone, Default)]
+pub struct AgentJail {
+    pub home: PathBuf,
+    pub workspace: PathBuf,
+    pub hidden: Vec<PathBuf>,
+    pub extra_rw: Vec<PathBuf>,
+}
+
+/// The agent's YOLO jail: the same preamble as the workspace jail, then the
+/// home read-only, the hidden places left out, and the workspace writable.
+///
+/// `shell_args` are the arguments for the shell binary (`-lc <command>` for
+/// the bash tool, `--norc --noprofile` for an interactive supershell).
+/// `cwd` is where it starts; it has to be inside something mounted.
+pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> JailInvocation {
+    let options = SandboxOptions::default();
+    let mut args = jail_preamble(&options);
+    bind_system_dirs(&mut args);
+    // The person's home, read-only. Binding it as a whole (instead of binding
+    // each entry) is what makes `~` read-only: an entry-by-entry bind leaves
+    // `~` itself in the jail's writable root tmpfs, where a command could
+    // create `~/fuera.txt` and never notice it was writing to nothing.
+    if jail.home.is_dir() {
+        let home = jail.home.to_string_lossy().into_owned();
+        args.extend(["--ro-bind", &home, &home].map(str::to_string));
+        // What the guardrails protect is not visible: `~/.ssh` and `~/.gnupg`
+        // become empty directories, `~/.blazer/auth.json` becomes /dev/null.
+        for path in &jail.hidden {
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            let path = path.to_string_lossy().into_owned();
+            if meta.is_dir() {
+                args.extend(["--tmpfs".to_string(), path]);
+            } else {
+                args.extend(["--ro-bind".to_string(), "/dev/null".into(), path]);
+            }
+        }
+    }
+    if jail.workspace.is_dir() {
+        let workspace = jail.workspace.to_string_lossy().into_owned();
+        args.extend(["--bind", &workspace, &workspace].map(str::to_string));
+    }
+    for path in &jail.extra_rw {
+        if path.is_dir() {
+            let path = path.to_string_lossy().into_owned();
+            args.extend(["--bind", &path, &path].map(str::to_string));
+        }
+    }
+    let mut env: Vec<(String, String)> = vec![
+        ("PATH".into(), sanitized_path_value()),
+        ("HOME".into(), jail.home.to_string_lossy().into_owned()),
+        (
+            "LANG".into(),
+            std::env::var("LANG")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "C.UTF-8".into()),
+        ),
+        ("TMPDIR".into(), "/tmp".into()),
+        ("TMP".into(), "/tmp".into()),
+        ("TEMP".into(), "/tmp".into()),
+    ];
+    // Carried through because a build reads them and nothing else would tell
+    // the command where its toolchain lives. Only when they point at something
+    // the jail actually mounts, or the command would chase a path that is not
+    // there. Deliberately NOT carried: `SSH_AUTH_SOCK` (a socket to the
+    // person's keys), `DISPLAY`/`WAYLAND_DISPLAY` (a way to type into another
+    // window), `DBUS_SESSION_BUS_ADDRESS` and every `BLAZER_*` variable (the
+    // caller's own tokens).
+    for name in ["LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "SHELL"] {
+        if let Ok(value) = std::env::var(name) {
+            if !value.trim().is_empty() {
+                env.push((name.to_string(), value));
+            }
+        }
+    }
+    for name in ["CARGO_HOME", "RUSTUP_HOME"] {
+        if let Ok(value) = std::env::var(name) {
+            if Path::new(&value).starts_with(&jail.home) || Path::new(&value).starts_with(&jail.workspace) {
+                env.push((name.to_string(), value));
+            }
+        }
+    }
+    for (name, value) in env {
+        args.extend(["--setenv".to_string(), name, value]);
+    }
+    args.push("--chdir".into());
+    args.push(cwd.to_string_lossy().into_owned());
+    shell_invocation(args, shell_args)
+}
+
 pub fn build_bwrap_command_with_options(
     command: &str,
     cwd: &Path,
@@ -246,62 +468,8 @@ pub fn build_bwrap_command_with_options(
     profile: &str,
     options: SandboxOptions,
 ) -> std::process::Command {
-    let shell = ShellKind::detect();
-    let mut cmd = std::process::Command::new("bwrap");
-    // Unshare selectively rather than `--unshare-all`. Inside a Docker container,
-    // `--unshare-pid` makes mounting a fresh /proc fail ("Can't mount proc on
-    // /newroot/proc: Operation not permitted") even with CAP_SYS_ADMIN, because a
-    // new PID namespace can't get a usable procfs without more privilege than we
-    // grant. We keep every other namespace (user/mount/ipc/uts/cgroup) for
-    // isolation and skip only the PID namespace — the runner container runs nothing
-    // but the daemon, so sharing its PID view is an acceptable trade.
-    cmd.arg("--die-with-parent")
-        .arg("--new-session")
-        // Drop ALL capabilities unconditionally. `--unshare-user-try` only *tries*
-        // the user namespace; if it fails (some Docker configs) caps would NOT be
-        // dropped. `--cap-drop ALL` guarantees the jailed process has none.
-        .arg("--cap-drop")
-        .arg("ALL")
-        .arg("--unshare-user-try")
-        .arg("--unshare-ipc")
-        .arg("--unshare-uts")
-        .arg("--unshare-cgroup-try");
-    if options.no_net {
-        cmd.arg("--unshare-net");
-    } else {
-        cmd.arg("--share-net"); // allow npm/pip/cargo to fetch packages
-    }
-    cmd.arg("--proc").arg("/proc").arg("--dev").arg("/dev");
-    // bwrap hands the jailed process a copy of ITS OWN environment unless it is
-    // told to clear it, so without this line every secret the runner holds — its
-    // own API token, any provider key in its environment — was readable by a
-    // command the model wrote, and the runner's own API was one `curl` away from
-    // the jail meant to contain it (lote 92). The variables the jail is supposed
-    // to have are set explicitly below, so clearing takes nothing away.
-    cmd.arg("--clearenv");
-    if let Some(bytes) = options.tmpfs_bytes {
-        // `--size` applies to the tmpfs mounted right after it.
-        cmd.arg("--size").arg(bytes.to_string());
-    }
-    cmd.arg("--tmpfs").arg("/tmp").arg("--dir").arg("/run");
-
-    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
-        if Path::new(path).exists() {
-            cmd.arg("--ro-bind").arg(path).arg(path);
-        }
-    }
-
-    if let Ok(path_value) = std::env::var("PATH") {
-        for entry in path_value
-            .split(':')
-            .filter(|value| !value.trim().is_empty())
-        {
-            let entry_path = Path::new(entry);
-            if entry_path.exists() {
-                cmd.arg("--ro-bind").arg(entry).arg(entry);
-            }
-        }
-    }
+    let mut args = jail_preamble(&options);
+    bind_system_dirs(&mut args);
 
     // repo/ holds git clones (rw). It is a first-class workspace dir per the
     // web-workspaces design, and the runner's clone target — without this bind
@@ -311,65 +479,41 @@ pub fn build_bwrap_command_with_options(
     // not), exactly like the optional system dirs above.
     if let Some(repo_dir) = &manifest.repo_dir {
         if repo_dir.exists() {
-            cmd.arg("--bind").arg(repo_dir).arg(repo_dir);
+            args.extend(["--bind".to_string(), pair(&repo_dir), pair(&repo_dir)]);
         }
     }
 
-    cmd.arg("--ro-bind")
-        .arg(&manifest.attachments_dir)
-        .arg(&manifest.attachments_dir)
-        .arg("--bind")
-        .arg(&manifest.artifacts_dir)
-        .arg(&manifest.artifacts_dir)
-        .arg("--bind")
-        .arg(&manifest.scratch_dir)
-        .arg(&manifest.scratch_dir)
-        .arg("--bind")
-        .arg(&manifest.logs_dir)
-        .arg(&manifest.logs_dir)
-        .arg("--chdir")
-        .arg(cwd)
-        .arg("--setenv")
-        .arg("PATH")
-        .arg(sanitized_path_value())
-        .arg("--setenv")
-        .arg("LANG")
-        .arg(
+    let mut bind = |flag: &str, dir: &Path| {
+        args.extend([flag.to_string(), pair(dir), pair(dir)]);
+    };
+    bind("--ro-bind", &manifest.attachments_dir);
+    bind("--bind", &manifest.artifacts_dir);
+    bind("--bind", &manifest.scratch_dir);
+    bind("--bind", &manifest.logs_dir);
+    args.extend(["--chdir".to_string(), pair(cwd)]);
+    let envs: Vec<(&str, String)> = vec![
+        ("PATH", sanitized_path_value()),
+        (
+            "LANG",
             std::env::var("LANG")
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "C.UTF-8".into()),
-        )
-        .arg("--setenv")
-        .arg("HOME")
-        .arg(scratch_home)
-        .arg("--setenv")
-        .arg("TMPDIR")
-        .arg(scratch_tmp)
-        .arg("--setenv")
-        .arg("TMP")
-        .arg(scratch_tmp)
-        .arg("--setenv")
-        .arg("TEMP")
-        .arg(scratch_tmp)
-        .arg("--setenv")
-        .arg("BLAZER_WORKSPACE_ROOT")
-        .arg(&manifest.workspace_root)
-        .arg("--setenv")
-        .arg("BLAZER_ATTACHMENTS_DIR")
-        .arg(&manifest.attachments_dir)
-        .arg("--setenv")
-        .arg("BLAZER_ARTIFACTS_DIR")
-        .arg(&manifest.artifacts_dir)
-        .arg("--setenv")
-        .arg("BLAZER_SCRATCH_DIR")
-        .arg(&manifest.scratch_dir)
-        .arg("--setenv")
-        .arg("BLAZER_LOGS_DIR")
-        .arg(&manifest.logs_dir)
-        .arg("--setenv")
-        .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
-        .arg(profile);
+        ),
+        ("HOME", pair(scratch_home)),
+        ("TMPDIR", pair(scratch_tmp)),
+        ("TMP", pair(scratch_tmp)),
+        ("TEMP", pair(scratch_tmp)),
+        ("BLAZER_WORKSPACE_ROOT", pair(&manifest.workspace_root)),
+        ("BLAZER_ATTACHMENTS_DIR", pair(&manifest.attachments_dir)),
+        ("BLAZER_ARTIFACTS_DIR", pair(&manifest.artifacts_dir)),
+        ("BLAZER_SCRATCH_DIR", pair(&manifest.scratch_dir)),
+        ("BLAZER_LOGS_DIR", pair(&manifest.logs_dir)),
+        ("BLAZER_WORKSPACE_EXEC_PROFILE", profile.to_string()),
+    ];
+    for (name, value) in envs {
+        args.extend(["--setenv".to_string(), name.to_string(), value]);
+    }
 
     // seccomp filter: best-effort; on unless BLAZER_RUNNER_SECCOMP says no,
     // and forced by the snippet profile whatever the env says.
@@ -381,34 +525,32 @@ pub fn build_bwrap_command_with_options(
             create_seccomp_fd()
         };
         if let Some(fd) = fd {
-            cmd.arg("--seccomp").arg(fd.to_string());
+            args.extend(["--seccomp".to_string(), fd.to_string()]);
         }
     }
 
-    match shell {
-        ShellKind::Pwsh => {
-            cmd.arg("pwsh")
-                .arg("-NoProfile")
-                .arg("-NonInteractive")
-                .arg("-Command")
-                .arg(command);
-        }
-        ShellKind::PowerShell => {
-            cmd.arg("powershell")
-                .arg("-NoProfile")
-                .arg("-NonInteractive")
-                .arg("-Command")
-                .arg(command);
-        }
-        ShellKind::Bash => {
-            cmd.arg("bash").arg("-lc").arg(command);
-        }
-        ShellKind::Cmd => {
-            cmd.arg("cmd").arg("/C").arg(command);
-        }
-    }
+    let shell_args = match ShellKind::detect() {
+        ShellKind::Pwsh => vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            command.to_string(),
+        ],
+        ShellKind::PowerShell => vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            command.to_string(),
+        ],
+        ShellKind::Bash => vec!["-lc".to_string(), command.to_string()],
+        ShellKind::Cmd => vec!["/C".to_string(), command.to_string()],
+    };
+    shell_invocation(args, &shell_args).into_std_command()
+}
 
-    cmd
+/// A path as a bwrap argument.
+fn pair(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 pub fn sanitized_path_value() -> String {
@@ -864,5 +1006,221 @@ mod tests {
             out
         }
         assert_eq!(without_seccomp(legacy), without_seccomp(via_options));
+    }
+
+    // --- P5 (lote 105): the agent's own jail, the one `yolo` runs in ------ //
+    //
+    // The person's home is read-only, the agent's folder is read-write, `/tmp`
+    // belongs to the jail, the keys are not there, and the network stays open.
+
+    /// A home + workspace on disk, with the few things the jail has to tell
+    /// apart: a readable toolchain, a key folder and a credential store.
+    fn agent_fixture(root: &Path) -> AgentJail {
+        let home = root.join("home");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::write(home.join(".cargo/env"), b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_rsa"), b"PRIVATE").unwrap();
+        std::fs::create_dir_all(home.join(".blazer")).unwrap();
+        std::fs::write(home.join(".blazer/auth.json"), b"{\"key\":\"x\"}").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        AgentJail {
+            hidden: vec![home.join(".ssh"), home.join(".blazer/auth.json")],
+            home,
+            workspace,
+            extra_rw: Vec::new(),
+        }
+    }
+
+    fn agent_args(jail: &AgentJail) -> Vec<String> {
+        let shell = vec!["-lc".to_string(), "echo hi".to_string()];
+        build_agent_jail(&shell, &jail.workspace, jail).args
+    }
+
+    fn pairs_of<'a>(args: &'a [String], flag: &str) -> Vec<(&'a str, &'a str)> {
+        args.windows(3)
+            .filter(|w| w[0] == flag)
+            .map(|w| (w[1].as_str(), w[2].as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_agent_jail_reads_the_home_and_writes_only_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let args = agent_args(&jail);
+        let home = jail.home.to_string_lossy().into_owned();
+        let workspace = jail.workspace.to_string_lossy().into_owned();
+
+        assert!(
+            pairs_of(&args, "--ro-bind").contains(&(home.as_str(), home.as_str())),
+            "the home must be mounted read-only; args: {args:?}"
+        );
+        assert!(
+            pairs_of(&args, "--bind").contains(&(workspace.as_str(), workspace.as_str())),
+            "the agent's folder must be mounted read-write; args: {args:?}"
+        );
+        // Nothing else is writable: every `--bind` is the folder or an explicit
+        // extra, never a parent that would open the whole home.
+        for (source, _) in pairs_of(&args, "--bind") {
+            assert!(
+                source == workspace || jail.extra_rw.iter().any(|p| p.to_str() == Some(source)),
+                "{source} must not be writable in the jail; args: {args:?}"
+            );
+        }
+        assert!(
+            args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/tmp"),
+            "the jail gets its own /tmp; args: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--chdir" && w[1] == workspace),
+            "the command starts in the folder; args: {args:?}"
+        );
+    }
+
+    #[test]
+    fn the_agent_jail_does_not_mount_the_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let args = agent_args(&jail);
+        let ssh = jail.home.join(".ssh").to_string_lossy().into_owned();
+        let store = jail.home.join(".blazer/auth.json").to_string_lossy().into_owned();
+
+        // `~/.ssh` is covered with an empty tmpfs: no key is reachable through
+        // any bind, and the folder itself is not a source of anything.
+        assert!(
+            args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh),
+            "~/.ssh must be masked with an empty tmpfs; args: {args:?}"
+        );
+        assert!(
+            !pairs_of(&args, "--ro-bind").iter().any(|(_, dest)| *dest == ssh),
+            "~/.ssh must never be a bind destination; args: {args:?}"
+        );
+        // The credential store is a file: /dev/null in its place.
+        assert!(
+            pairs_of(&args, "--ro-bind").contains(&("/dev/null", store.as_str())),
+            "the credential store must be masked with /dev/null; args: {args:?}"
+        );
+    }
+
+    #[test]
+    fn the_agent_jail_keeps_the_network_and_clears_the_rest_of_the_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let args = agent_args(&jail);
+
+        assert!(
+            args.iter().any(|a| a == "--share-net"),
+            "yolo installs dependencies, so the jail keeps the network; args: {args:?}"
+        );
+        assert!(!args.iter().any(|a| a == "--unshare-net"));
+        let clear = args
+            .iter()
+            .position(|a| a == "--clearenv")
+            .unwrap_or_else(|| panic!("the jail must clear the environment; args: {args:?}"));
+        let first_setenv = args
+            .iter()
+            .position(|a| a == "--setenv")
+            .expect("the jail sets its own variables");
+        assert!(clear < first_setenv, "--clearenv must come first");
+
+        let set: Vec<(&str, &str)> = args
+            .windows(3)
+            .filter(|w| w[0] == "--setenv")
+            .map(|w| (w[1].as_str(), w[2].as_str()))
+            .collect();
+        let value_of = |name: &str| set.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        assert_eq!(
+            value_of("HOME"),
+            Some(jail.home.to_string_lossy().as_ref()),
+            "HOME is the person's home, not a scratch one: the toolchains live there"
+        );
+        assert_eq!(value_of("PATH"), Some(sanitized_path_value().as_str()));
+        assert_eq!(value_of("TMPDIR"), Some("/tmp"));
+        // The caller's own secrets are not handed to a command the model wrote.
+        assert!(
+            !set.iter().any(|(name, _)| name.starts_with("BLAZER_")
+                || name.ends_with("_API_KEY")
+                || *name == "SSH_AUTH_SOCK"
+                || *name == "DISPLAY"),
+            "no caller secret may reach the jail; set: {set:?}"
+        );
+    }
+
+    #[test]
+    fn the_agent_jail_runs_the_same_shell_as_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let shell = vec!["-lc".to_string(), "cargo --version".to_string()];
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail);
+        assert_eq!(invocation.program, "bwrap");
+        let expected = match ShellKind::detect() {
+            ShellKind::Bash => "bash",
+            ShellKind::Pwsh => "pwsh",
+            ShellKind::PowerShell => "powershell",
+            ShellKind::Cmd => "cmd",
+        };
+        let tail: Vec<&String> = invocation.args.iter().rev().take(3).collect();
+        assert!(
+            tail.iter().any(|arg| arg.as_str() == expected),
+            "the jail must end in {expected} with its arguments; args: {:?}",
+            invocation.args
+        );
+        assert_eq!(invocation.args.last().map(String::as_str), Some("cargo --version"));
+    }
+
+    /// The one test that asks the kernel instead of the argv: a real jail, a
+    /// real command, and the four things the person asked to be true.
+    #[test]
+    fn a_real_jail_refuses_a_write_outside_the_folder() {
+        if !bubblewrap_supported() {
+            eprintln!(
+                "skipped: no bwrap on this machine, so there is no jail to test. \
+                 Install bubblewrap to run this one."
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let script = [
+            // Outside the folder: refused by the kernel, and nothing appears.
+            "echo x > \"$HOME/fuera.txt\" 2>&1 || echo NOFUERA",
+            // Inside the folder: fine.
+            "touch dentro.txt && echo DENTRO",
+            // Readable: the toolchain the agent has to be able to use.
+            "cat \"$HOME/.cargo/env\" >/dev/null && echo CARGO",
+            // Not there: the keys.
+            "cat \"$HOME/.ssh/id_rsa\" 2>/dev/null || echo SINSSH",
+            // Not there either: the credential store.
+            "cat \"$HOME/.blazer/auth.json\" 2>/dev/null | wc -c",
+            // Its own /tmp.
+            "touch /tmp/scratch.jail && echo TMP",
+        ]
+        .join("\n");
+        let shell = vec!["-lc".to_string(), script];
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail);
+        let output = invocation
+            .into_std_command()
+            .output()
+            .expect("bwrap runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(stdout.contains("NOFUERA"), "writing the home must fail: {stdout}{stderr}");
+        assert!(
+            !jail.home.join("fuera.txt").exists(),
+            "no file may appear in the home"
+        );
+        assert!(stdout.contains("DENTRO"), "writing the folder must work: {stdout}{stderr}");
+        assert!(jail.workspace.join("dentro.txt").exists());
+        assert!(stdout.contains("CARGO"), "~/.cargo must be readable: {stdout}{stderr}");
+        assert!(stdout.contains("SINSSH"), "~/.ssh must not be there: {stdout}{stderr}");
+        assert!(
+            stdout.contains("\n0") || stdout.trim_end().ends_with("\n0"),
+            "the credential store must read as empty: {stdout}{stderr}"
+        );
+        assert!(stdout.contains("TMP"), "the jail has a /tmp: {stdout}{stderr}");
     }
 }
