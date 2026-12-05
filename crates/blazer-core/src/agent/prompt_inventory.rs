@@ -78,6 +78,16 @@ fn tui_memory_prompt(workspace: &std::path::Path, claude_memory: bool) -> String
 /// tool block. This is the shape the double copy of `AGENTS.md` lives in, so
 /// the tests below read it whole instead of reading either half.
 fn tui_agent_prompt(workspace: &std::path::Path, claude_memory: bool) -> String {
+    tui_agent(workspace, claude_memory).combined_system_prompt()
+}
+
+/// The same agent, still alive, for the tests that have to cut its prompt into
+/// pieces (`prompt_breakdown`): the whole only exists once it is built.
+///
+/// The temp dir the session lives in dies with this function. Nothing calls
+/// back into the session — the prompt was built inside — so a test that only
+/// reads `combined_system_prompt` is safe.
+pub(super) fn tui_agent(workspace: &std::path::Path, claude_memory: bool) -> Agent {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (event_tx, _event_rx) = mpsc::channel(8);
     let builder = AgentBuilder::new()
@@ -88,11 +98,21 @@ fn tui_agent_prompt(workspace: &std::path::Path, claude_memory: bool) -> String 
         .session_id("prompt-inventory".into())
         .system_prompt(tui_base_prompt(Some(workspace)))
         .memory_prompt(tui_memory_prompt(workspace, claude_memory))
+        .tool_runtime_hint(tui_runtime_hint(workspace))
         .host_capabilities_manifest(tui_manifest());
-    builder
-        .build(event_tx)
-        .expect("agent builds")
-        .combined_system_prompt()
+    builder.build(event_tx).expect("agent builds")
+}
+
+/// The host hint the TUI hands `.tool_runtime_hint(..)`: the direct-mode
+/// variant, because server mode only adds a sentence about where the two web
+/// tools run and this file measures the prompt both modes share.
+fn tui_runtime_hint(workspace: &std::path::Path) -> String {
+    format!(
+        "Current local TUI workspace/project root: {}. Treat this as the default \
+         directory for file, bash, git, memory, and sub-agent work unless the user \
+         explicitly gives another path.",
+        workspace.display()
+    )
 }
 
 /// The base the TUI hands every agent it builds, before the core adds tools,
@@ -131,6 +151,34 @@ fn assembled(configure: impl FnOnce(AgentBuilder) -> AgentBuilder) -> String {
         .host_capabilities_manifest(tui_manifest());
     let agent = configure(builder).build(event_tx).expect("agent builds");
     agent.combined_system_prompt()
+}
+
+/// The TUI prompt with a chosen permission mode, for the report that says what
+/// each mode adds to the same prompt.
+pub(super) fn assembled_for_mode(
+    workspace: Option<&std::path::Path>,
+    mode: PermissionMode,
+) -> String {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let mut builder = AgentBuilder::new()
+        .main_provider(Arc::new(crate::test_support::RecordingProvider::new(
+            "prompt-inventory",
+        )))
+        .session_store_dir(dir.path().to_path_buf())
+        .session_id("prompt-inventory".into())
+        .system_prompt(tui_base_prompt(workspace))
+        .host_capabilities_manifest(tui_manifest());
+    if let Some(workspace) = workspace {
+        builder = builder
+            .memory_prompt(tui_memory_prompt(workspace, true))
+            .tool_runtime_hint(tui_runtime_hint(workspace));
+    }
+    builder
+        .permission_mode(mode)
+        .build(event_tx)
+        .expect("agent builds")
+        .combined_system_prompt()
 }
 
 fn section(out: &mut String, title: &str, where_: &str, body: &str) {
