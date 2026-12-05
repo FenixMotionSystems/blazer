@@ -1,0 +1,828 @@
+//! The permission matrix, as a test: one row per kind of call, one column per
+//! permission mode, and the answer the design gives for that cell.
+//!
+//! Source: `intern/diseno/2026-11-13-tabla-de-permisos-y-modos.md`, read by its
+//! three tables —
+//!
+//! - «Qué hace cada modo con cada nivel»: the six risk levels against `ask`,
+//!   `edit`, `auto`, `yolo` and `plan`;
+//! - «Subagentes y miembros del swarm»: the same calls seen from a child, which
+//!   has nobody to ask;
+//! - «Decidido también el 13-11»: `plan` lets the commands that only look
+//!   through, and `git push` asks in `edit`.
+//!
+//! The point is that changing a mode without meaning to breaks a test. Every
+//! cell asks the real code — the classifier, `decision_for`, the mode's own
+//! tool list, `always_requires_approval`, the guardrails, the child policy —
+//! and nothing about what a mode does is copied into a second list that could
+//! drift from the code.
+//!
+//! Where the design and the code disagree the cell is NOT rewritten to match
+//! the code. It keeps the design's answer in `design`, the code's answer and
+//! the reason in `gaps`, and the test fails in both directions: if the code
+//! moves away from the answer written down, and if it moves onto the design's
+//! without anyone removing the note. A gap cannot be forgotten, and cannot be
+//! closed by quietly editing the table.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use crate::tools::guardrails::{hard_block_reason, writes_outside_workspace, GuardContext};
+use crate::tools::{classify_bash_command_in, decision_for, Decision, RiskLevel, ToolType};
+use crate::PermissionMode;
+
+use super::subagent_policy;
+
+/// The five modes of the design, in the order its tables use.
+const MODES: [PermissionMode; 5] = [
+    PermissionMode::Ask,
+    PermissionMode::AcceptEdits,
+    PermissionMode::BypassPermissions,
+    PermissionMode::Yolo,
+    PermissionMode::Plan,
+];
+
+const COLUMNS: [&str; 5] = ["ask", "edit", "auto", "yolo", "plan"];
+
+/// What the pipeline does with a call: the three answers of the design's
+/// tables, plus `Review` for the cell `auto` hands to the reviewer («lo mira el
+/// revisor»).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Pass,
+    Ask,
+    Review,
+    Reject,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Pass => "pasa",
+            Outcome::Ask => "pregunta",
+            Outcome::Review => "lo mira el revisor",
+            Outcome::Reject => "rechaza",
+        }
+    }
+}
+
+/// Where a file call lands. Temporary folders count as inside the folder
+/// (design, «Cómo se decide el nivel», added 14-11 after an agent was stopped
+/// for cleaning `/tmp` — a folder it had made a line earlier).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Inside,
+    Outside,
+    Temporary,
+}
+
+impl Place {
+    fn text(self, workspace: &Path, name: &str) -> String {
+        match self {
+            Place::Inside => workspace.join(name).to_string_lossy().into_owned(),
+            // A made-up home, like the classifier's own tests: nothing here
+            // touches the person's files.
+            Place::Outside => format!("/home/ana/{name}"),
+            Place::Temporary => format!("/tmp/{name}"),
+        }
+    }
+}
+
+/// One kind of call. The call decides its own level, exactly as the run loop
+/// does: a shell command through the classifier, a file write by where it
+/// lands, and everything else has none.
+#[derive(Clone, Debug)]
+enum Call {
+    /// A shell command.
+    Bash(&'static str),
+    /// A call with no risk level: the mode's own list answers.
+    Plain(ToolType),
+    /// A file write. `from` only exists for a move or a copy.
+    File {
+        tool: ToolType,
+        from: Option<Place>,
+        to: Option<Place>,
+    },
+}
+
+impl Call {
+    fn tool(&self) -> ToolType {
+        match self {
+            Call::Bash(_) => ToolType::Bash,
+            Call::Plain(tool) | Call::File { tool, .. } => tool.clone(),
+        }
+    }
+
+    fn args(&self, workspace: &Path) -> serde_json::Value {
+        match self {
+            Call::Bash(command) => json!({ "command": command }),
+            Call::Plain(_) => json!({}),
+            Call::File { tool, from, to } => {
+                let mut map = serde_json::Map::new();
+                // `write_file` and `edit_file` name their target `path`; the two
+                // that move a file name both ends.
+                let target_key = if matches!(tool, ToolType::MoveFile | ToolType::CopyFile) {
+                    "to"
+                } else {
+                    "path"
+                };
+                if let Some(place) = to {
+                    map.insert(target_key.into(), json!(place.text(workspace, "destino.txt")));
+                }
+                if let Some(place) = from {
+                    map.insert("from".into(), json!(place.text(workspace, "origen.txt")));
+                }
+                json!(map)
+            }
+        }
+    }
+
+    /// The level of this call, computed the way the run loop computes it.
+    fn level(&self, workspace: &Path, ctx: &GuardContext) -> Option<RiskLevel> {
+        match self {
+            Call::Bash(command) => {
+                Some(classify_bash_command_in(command, Some(workspace), None))
+            }
+            Call::File { tool, .. } => {
+                let outside = writes_outside_workspace(tool, &self.args(workspace), ctx);
+                Some(if outside {
+                    RiskLevel::High
+                } else {
+                    RiskLevel::Low
+                })
+            }
+            Call::Plain(_) => None,
+        }
+    }
+}
+
+fn guard_context(workspace: &Path) -> GuardContext {
+    GuardContext {
+        home: Some(PathBuf::from("/home/ana")),
+        workspace_root: Some(workspace.to_path_buf()),
+        repo_root: None,
+    }
+}
+
+/// The person's own turn: layer 1, then `plan`'s guarantee, then layer 2, then
+/// the mode × level matrix — the order `run_loop` and `blocked_tool_reason`
+/// apply.
+fn person_outcome(call: &Call, workspace: &Path, mode: &PermissionMode) -> Outcome {
+    let ctx = guard_context(workspace);
+    let tool = call.tool();
+    let args = call.args(workspace);
+    // Layer 1 — refused outright, in every mode.
+    if hard_block_reason(&tool, &args, &ctx).is_some() {
+        return Outcome::Reject;
+    }
+    let level = call.level(workspace, &ctx);
+    let allowed_by_mode = super::allows_tool_without_host_approval_pure(&tool, mode, false, false);
+    if matches!(mode, PermissionMode::Plan) {
+        return if super::plan_allows(allowed_by_mode, level.as_ref()) {
+            Outcome::Pass
+        } else {
+            Outcome::Reject
+        };
+    }
+    // Layer 2 — money, skills, and writing to mail, GitHub or storage: a person
+    // says yes every time, in every mode.
+    if super::always_requires_approval(&tool) {
+        return Outcome::Ask;
+    }
+    if let Some(level) = level {
+        return match decision_for(level, mode) {
+            Decision::Pass => Outcome::Pass,
+            Decision::Ask => Outcome::Ask,
+            Decision::Review => Outcome::Review,
+            Decision::Reject => Outcome::Reject,
+        };
+    }
+    if allowed_by_mode {
+        Outcome::Pass
+    } else {
+        Outcome::Ask
+    }
+}
+
+/// A child's turn: layer 1, then `plan`'s guarantee, then the child policy.
+///
+/// The child's mode is the ceiling (`auto`), whatever its profile asked for —
+/// `ceiling_mode` is asked here too, with a profile that asked for `yolo`, so
+/// the test proves the ceiling as well. A `plan` turn hands its children
+/// `plan`.
+fn child_outcome(call: &Call, workspace: &Path, parent: &PermissionMode) -> Outcome {
+    let ctx = guard_context(workspace);
+    let tool = call.tool();
+    let args = call.args(workspace);
+    if hard_block_reason(&tool, &args, &ctx).is_some() {
+        return Outcome::Reject;
+    }
+    let mode = subagent_policy::ceiling_mode(&PermissionMode::Yolo, Some(parent));
+    let level = call.level(workspace, &ctx);
+    let allowed_by_mode = super::allows_tool_without_host_approval_pure(&tool, &mode, false, false);
+    // `plan` speaks first, exactly as `blocked_tool_reason` does: in a read-only
+    // turn, a call that writes anywhere but the plans folder is refused.
+    if matches!(mode, PermissionMode::Plan) && !super::plan_allows(allowed_by_mode, level.as_ref())
+    {
+        return Outcome::Reject;
+    }
+    let writes_outside = writes_outside_workspace(&tool, &args, &ctx);
+    match subagent_policy::verdict(
+        &tool,
+        level.as_ref(),
+        writes_outside,
+        Some(parent),
+        // The person's own `allow` rule vouching for the call: none here, so
+        // every row is the mode's answer alone.
+        false,
+    ) {
+        subagent_policy::Verdict::Pass => Outcome::Pass,
+        subagent_policy::Verdict::Review => Outcome::Review,
+        subagent_policy::Verdict::Refuse(_) => Outcome::Reject,
+    }
+}
+
+/// A row of the matrix, and the cells where the code today answers something
+/// else than the design.
+struct Row {
+    what: &'static str,
+    call: Call,
+    /// The design's answer, one per column of [`MODES`].
+    design: [Outcome; 5],
+    /// `(column, what the code answers today, why)`. A gap is a finding to
+    /// write down, never a reason to change `design`.
+    gaps: &'static [(usize, Outcome, &'static str)],
+}
+
+fn row(
+    what: &'static str,
+    call: Call,
+    design: [Outcome; 5],
+    gaps: &'static [(usize, Outcome, &'static str)],
+) -> Row {
+    Row {
+        what,
+        call,
+        design,
+        gaps,
+    }
+}
+
+/// Walks every cell and reports all of them at once: one run says which cells
+/// disagree, instead of one per run.
+fn check(rows: &[Row], workspace: &Path, surface: Surface) {
+    let mut wrong = Vec::new();
+    for row in rows {
+        for (column, mode) in MODES.iter().enumerate() {
+            let today = match surface {
+                Surface::Person => person_outcome(&row.call, workspace, mode),
+                Surface::Child => child_outcome(&row.call, workspace, mode),
+            };
+            let design = row.design[column];
+            let gap = row.gaps.iter().find(|(at, _, _)| *at == column);
+            let where_ = format!("{} / {} / {}", surface.name(), row.what, COLUMNS[column]);
+            match gap {
+                Some((_, code, why)) => {
+                    if today != *code {
+                        wrong.push(format!(
+                            "{where_}: the table says the code answers '{}' today and it answers \
+                             '{}' now. If that is the fix, take the note out and write down what \
+                             the code does — the design says '{}'. Note: {why}",
+                            code.as_str(),
+                            today.as_str(),
+                            design.as_str()
+                        ));
+                    }
+                    if design == *code {
+                        wrong.push(format!(
+                            "{where_}: a gap whose code answer is the design's answer is not a \
+                             gap; remove the note"
+                        ));
+                    }
+                }
+                None => {
+                    if today != design {
+                        wrong.push(format!(
+                            "{where_}: the design says '{}' and the code answers '{}'",
+                            design.as_str(),
+                            today.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} cell(s) of the matrix do not match:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Surface {
+    /// The person's own turn, in the TUI, direct or through a server.
+    Person,
+    /// A sub-agent or a swarm member: nobody to ask.
+    Child,
+}
+
+impl Surface {
+    fn name(self) -> &'static str {
+        match self {
+            Surface::Person => "turno de la persona",
+            Surface::Child => "subagente o miembro",
+        }
+    }
+}
+
+fn workspace() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temporary folder")
+}
+
+/// The one place where the design's baseline table and a later decision
+/// disagree: that table said a `plan` turn refuses children, and lote 24
+/// decided afterwards that a plan turn's children are read-only and are how it
+/// looks around, so launching them passes. The code follows the later decision.
+const PLAN_CHILDREN_NOTE: &str = "el diseño (13-11) decía «rechaza»; el lote 24 decidió después que \
+     los hijos de un turno plan son de solo lectura y son cómo ese turno mira alrededor, así que \
+     lanzarlos pasa. Manda el lote 24 y el código lo sigue; si se quiere volver al diseño, esto es \
+     la fila.";
+
+fn person_rows() -> Vec<Row> {
+    use Place::{Inside, Outside, Temporary};
+    use ToolType as T;
+
+    vec![
+        row(
+            "leer, buscar y listar (dentro o fuera de la carpeta)",
+            Call::Plain(T::ReadFile),
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "la lista de tareas",
+            Call::Plain(T::TodoCreate),
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "escribir un archivo dentro de la carpeta",
+            Call::File {
+                tool: T::WriteFile,
+                from: None,
+                to: Some(Inside),
+            },
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "editar un archivo dentro de la carpeta",
+            Call::File {
+                tool: T::EditFile,
+                from: None,
+                to: Some(Inside),
+            },
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "escribir un archivo fuera de la carpeta (13-11: es «alto»)",
+            Call::File {
+                tool: T::WriteFile,
+                from: None,
+                to: Some(Outside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "mover una cosa que está fuera de la carpeta",
+            Call::File {
+                tool: T::MoveFile,
+                from: Some(Outside),
+                to: Some(Inside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "copiar de fuera hacia dentro (copiar desde fuera solo lee)",
+            Call::File {
+                tool: T::CopyFile,
+                from: Some(Outside),
+                to: Some(Inside),
+            },
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "copiar de dentro hacia fuera",
+            Call::File {
+                tool: T::CopyFile,
+                from: Some(Inside),
+                to: Some(Outside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "escribir en una carpeta temporal (14-11: cuenta como dentro)",
+            Call::File {
+                tool: T::WriteFile,
+                from: None,
+                to: Some(Temporary),
+            },
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "escribir el plan",
+            Call::Plain(T::PlanWrite),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "bash que solo mira (`ls`)",
+            Call::Bash("ls -la"),
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "bash que solo mira fuera de la carpeta (`cat /home/ana/nota.txt`)",
+            Call::Bash("cat /home/ana/nota.txt"),
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "bash de riesgo bajo (`cargo build`)",
+            Call::Bash("cargo build"),
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "bash de riesgo medio (`rm nota.txt` dentro)",
+            Call::Bash("rm nota.txt"),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "bash de riesgo alto (`git push`, 13-11: pregunta en `edit`)",
+            Call::Bash("git push"),
+            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "bash de riesgo alto que escribe fuera con una redirección",
+            Call::Bash("echo hola > /home/ana/nota.txt"),
+            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "bash crítico (`sudo`, 13-11: en `auto` te pregunta a ti)",
+            Call::Bash("sudo pacman -S ripgrep"),
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "prohibido (`rm -rf /`)",
+            Call::Bash("rm -rf /"),
+            [Outcome::Reject, Outcome::Reject, Outcome::Reject, Outcome::Reject, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "buscar y leer en la web",
+            Call::Plain(T::WebSearch),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "lanzar un subagente",
+            Call::Plain(T::SubAgent),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[(4, Outcome::Pass, PLAN_CHILDREN_NOTE)],
+        ),
+        row(
+            "lanzar o ampliar un swarm",
+            Call::Plain(T::SwarmSpawn),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[(4, Outcome::Pass, PLAN_CHILDREN_NOTE)],
+        ),
+        row(
+            "cambiar de modo",
+            Call::Plain(T::SwitchMode),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "una herramienta MCP",
+            Call::Plain(T::McpCall),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "dinero: generar una imagen",
+            Call::Plain(T::GenerateImage),
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "cambiar una skill",
+            Call::Plain(T::SkillWrite),
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "escribir en el correo",
+            Call::Plain(T::MailWrite),
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
+    ]
+}
+
+fn child_rows() -> Vec<Row> {
+    use Place::{Inside, Outside};
+    use ToolType as T;
+
+    // «Subagentes y miembros del swarm»: same answer for every mode of the
+    // parent, because a child works at the ceiling. The `plan` column is lote
+    // 24's decision: a child of a plan turn is read-only.
+    vec![
+        row(
+            "bash que solo mira (`ls`)",
+            Call::Bash("ls -la"),
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "bash de riesgo bajo (`cargo build`)",
+            Call::Bash("cargo build"),
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "bash de riesgo medio (`rm nota.txt` dentro)",
+            Call::Bash("rm nota.txt"),
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "bash de riesgo alto (`git push`)",
+            Call::Bash("git push"),
+            [
+                Outcome::Review,
+                Outcome::Review,
+                Outcome::Review,
+                Outcome::Review,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "bash crítico (`sudo`)",
+            Call::Bash("sudo pacman -S ripgrep"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "prohibido (`rm -rf /`)",
+            Call::Bash("rm -rf /"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "leer un archivo",
+            Call::Plain(T::ReadFile),
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "buscar y leer en la web",
+            Call::Plain(T::WebSearch),
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "escribir un archivo dentro de la carpeta",
+            Call::File {
+                tool: T::WriteFile,
+                from: None,
+                to: Some(Inside),
+            },
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "escribir un archivo fuera de la carpeta",
+            Call::File {
+                tool: T::WriteFile,
+                from: None,
+                to: Some(Outside),
+            },
+            [
+                Outcome::Review,
+                Outcome::Review,
+                Outcome::Review,
+                Outcome::Review,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "escribir el plan",
+            Call::Plain(T::PlanWrite),
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
+            &[],
+        ),
+        row(
+            "dinero: generar una imagen",
+            Call::Plain(T::GenerateImage),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "preguntar a la persona",
+            Call::Plain(T::AskUser),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "lanzar otro subagente",
+            Call::Plain(T::SubAgent),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+    ]
+}
+
+#[test]
+fn the_persons_turn_answers_what_the_design_says() {
+    let dir = workspace();
+    check(&person_rows(), dir.path(), Surface::Person);
+}
+
+#[test]
+fn a_child_answers_what_the_design_says_and_the_plan_children_read_only() {
+    let dir = workspace();
+    check(&child_rows(), dir.path(), Surface::Child);
+}
+
+/// `auto` is the ceiling: a profile that asks for `yolo` still lands on `auto`,
+/// and only a `plan` turn (lote 24) or a read-only profile narrows it further.
+#[test]
+fn a_child_never_rises_above_auto() {
+    for parent in [
+        PermissionMode::Default,
+        PermissionMode::Ask,
+        PermissionMode::AcceptEdits,
+        PermissionMode::BypassPermissions,
+        PermissionMode::Swarm,
+        PermissionMode::Yolo,
+    ] {
+        for requested in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Swarm,
+            PermissionMode::Yolo,
+        ] {
+            assert_eq!(
+                subagent_policy::ceiling_mode(&requested, Some(&parent)),
+                PermissionMode::BypassPermissions,
+                "a child of {parent:?} asking for {requested:?} must work in auto"
+            );
+        }
+        assert_eq!(
+            subagent_policy::ceiling_mode(&PermissionMode::Yolo, Some(&PermissionMode::Plan)),
+            PermissionMode::Plan,
+            "a plan turn's children are plan"
+        );
+    }
+}
+
+/// The design's five modes are not the whole enum. These two are not modes a
+/// person picks in the TUI, and the matrix says what they do so nobody has to
+/// guess: the web chat's `default`, and the leftover `swarm`.
+#[test]
+fn the_modes_outside_the_design_say_what_they_do() {
+    // The web chat: the tool list is cut server-side, there is no shell and no
+    // sub-agent, and everything runs inside the runner's jail, so it approves
+    // everything it is offered.
+    for tool in [
+        ToolType::WriteFile,
+        ToolType::Bash,
+        ToolType::WebSearch,
+        ToolType::McpCall,
+    ] {
+        assert!(
+            super::allows_tool_without_host_approval_pure(
+                &tool,
+                &PermissionMode::Default,
+                true,
+                true
+            ),
+            "{tool:?} passes on the web chat's blanket allow"
+        );
+    }
+    for tool in [
+        ToolType::SubAgent,
+        ToolType::SubAgentResume,
+        ToolType::SubAgentInject,
+    ] {
+        assert!(
+            !super::allows_tool_without_host_approval_pure(
+                &tool,
+                &PermissionMode::Default,
+                true,
+                true
+            ),
+            "{tool:?} never passes on the web chat"
+        );
+    }
+    // Off the web, `default` is the cautious one: only reading, and only when
+    // the surface said so.
+    assert!(super::allows_tool_without_host_approval_pure(
+        &ToolType::ReadFile,
+        &PermissionMode::Default,
+        false,
+        true
+    ));
+    assert!(!super::allows_tool_without_host_approval_pure(
+        &ToolType::WriteFile,
+        &PermissionMode::Default,
+        false,
+        true
+    ));
+    // `swarm` is the mode the members used to run in. It passes everything and
+    // the matrix only turns down what is critical — which is why P2 takes the
+    // children out of it and puts them on `auto` with a fixed refusal list.
+    assert!(super::allows_tool_without_host_approval_pure(
+        &ToolType::WriteFile,
+        &PermissionMode::Swarm,
+        false,
+        false
+    ));
+    assert_eq!(
+        decision_for(RiskLevel::Critical, &PermissionMode::Swarm),
+        Decision::Reject
+    );
+}
+
+/// A statement of the table's own coverage: adding a mode to `PermissionMode`
+/// has to be a decision here, not something that happens.
+#[test]
+fn the_table_speaks_about_every_mode() {
+    fn name(mode: &PermissionMode) -> &'static str {
+        match mode {
+            PermissionMode::Default => "default",
+            PermissionMode::Ask => "ask",
+            PermissionMode::AcceptEdits => "edit",
+            PermissionMode::BypassPermissions => "auto",
+            PermissionMode::Plan => "plan",
+            PermissionMode::Swarm => "swarm",
+            PermissionMode::Yolo => "yolo",
+        }
+    }
+    for mode in MODES.iter() {
+        assert!(COLUMNS.contains(&name(mode)), "the columns name {mode:?}");
+    }
+    assert_eq!(
+        MODES.len(),
+        COLUMNS.len(),
+        "every mode of the design is a column"
+    );
+}

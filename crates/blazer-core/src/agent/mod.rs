@@ -63,6 +63,8 @@ pub mod config_draft;
 mod prompt_breakdown;
 #[cfg(test)]
 mod prompt_inventory;
+#[cfg(test)]
+mod permission_matrix_tests;
 use helpers::{
     canonical_text_response, elapsed_ms_u64, filter_native_calls_detailed, fold_subagent_result,
     is_model_internal_only_response, looks_like_malformed_tool_call,
@@ -564,6 +566,24 @@ pub fn approval_with_rules(
     }
 }
 
+/// What `plan` lets through: what the mode's own list allows (reading, the plan
+/// itself, and the children that make a read-only turn), plus the shell
+/// commands that only look — the `Safe` row of the risk table. Everything else
+/// is refused instead of prompted: read-only is that mode's guarantee.
+///
+/// The matrix test (`permission_matrix_tests`) calls this, so the rule cannot
+/// drift from the mode it describes.
+pub(crate) fn plan_allows(
+    allowed_by_mode: bool,
+    bash_level: Option<&crate::tools::RiskLevel>,
+) -> bool {
+    allowed_by_mode
+        || bash_level.is_some_and(|level| {
+            crate::tools::decision_for(level.clone(), &PermissionMode::Plan)
+                == crate::tools::Decision::Pass
+        })
+}
+
 fn allows_tool_without_host_approval_pure(
     tool_type: &ToolType,
     permission_mode: &PermissionMode,
@@ -682,6 +702,17 @@ fn allows_tool_without_host_approval_for(
                     // The plan IS the deliverable of this mode, so writing it is
                     // the one state change it exists to make.
                     ToolType::PlanWrite | ToolType::PlanEdit
+                    // The todo list is session state, not the disk, and a plan
+                    // turn keeps one: the design's own table says this mode
+                    // passes it, and losing it left a planning turn with no way
+                    // to write down what it was planning (matrix, 05-12).
+                    | ToolType::TodoCreate
+                    | ToolType::TodoEdit
+                    | ToolType::TodoDelete
+                    | ToolType::TodoComplete
+                    | ToolType::TodoReorder
+                    | ToolType::TodoTake
+                    | ToolType::TodoRelease
                     // Peer-to-peer messaging has no filesystem/execution side
                     // effects — explorer-type swarm members need it to report
                     // findings back without losing their read-only guarantee.
@@ -2053,12 +2084,11 @@ impl Agent {
                             .map(std::path::Path::new),
                     )
                 });
-                let levels_pass = bash_level.as_ref().is_some_and(|level| {
-                    crate::tools::decision_for(level.clone(), &self.permission_mode)
-                        == crate::tools::Decision::Pass
-                });
                 let mcp = self.mcp_call_kind(tool_type, args);
-                if self.allows_tool_without_host_approval_with(tool_type, mcp) || levels_pass {
+                if plan_allows(
+                    self.allows_tool_without_host_approval_with(tool_type, mcp),
+                    bash_level.as_ref(),
+                ) {
                     return None;
                 }
                 // Lote 24 — a child of a plan turn has one place it may write,

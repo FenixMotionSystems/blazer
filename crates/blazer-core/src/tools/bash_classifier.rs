@@ -233,11 +233,19 @@ fn lex(input: &str) -> Vec<Tok> {
                 while let Some(q) = chars.next() {
                     match q {
                         '"' => break,
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                word.push(n);
+                        // Inside double quotes a backslash only escapes these
+                        // five; anywhere else it is the Windows separator
+                        // (`"C:\Users\ana\.ssh"`) and has to survive, or the
+                        // path stops being the protected place it names.
+                        '\\' => match chars.peek().copied() {
+                            Some(n) if matches!(n, '"' | '\\' | '$' | '`') || n == '\n' => {
+                                chars.next();
+                                if n != '\n' {
+                                    word.push(n);
+                                }
                             }
-                        }
+                            _ => word.push('\\'),
+                        },
                         _ => word.push(q),
                     }
                 }
@@ -733,7 +741,18 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
             }
         }
         "kill" => RiskLevel::Medium,
-        "stop-process" | "spps" => RiskLevel::Medium,
+        // By name this stops every process with that name — the same reach as
+        // `pkill` and `taskkill /IM`, which the design puts in High. An id
+        // names one process, and stays Medium.
+        "stop-process" | "spps" => {
+            if args.iter().any(|a| {
+                a.eq_ignore_ascii_case("-name") || a.eq_ignore_ascii_case("-processname")
+            }) {
+                RiskLevel::High
+            } else {
+                RiskLevel::Medium
+            }
+        }
         "pkill" | "killall" | "taskkill" => RiskLevel::High,
 
         // ---- build / install ----------------------------------------------
@@ -1369,11 +1388,17 @@ fn is_protected_path(path: &str) -> bool {
         }
     }
 
-    // Windows system places, including `C:\` and the user's profile root.
+    // Windows system places, including `C:\` and the user's profile root. The
+    // list is the guardrails' own (`WINDOWS_SUBTREES`), spelled the same.
     if lower == "c:" || lower == "c:/" || lower == "c:/users" {
         return true;
     }
-    for prefix in ["c:/windows", "c:/program files", "c:/programdata"] {
+    for prefix in [
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+    ] {
         if lower == prefix || lower.starts_with(&format!("{prefix}/")) {
             return true;
         }
@@ -1988,6 +2013,10 @@ mod tests {
         assert_eq!(level("Move-Item a.txt b.txt"), RiskLevel::Low);
         assert_eq!(level("Remove-Item .\\dist"), RiskLevel::Medium);
         assert_eq!(level("Stop-Process -Id 1234"), RiskLevel::Medium);
+        // By name it reaches every process with that name, like `pkill` and
+        // `taskkill /IM` (the design's High row); an id names one.
+        assert_eq!(level("Stop-Process -Name Code"), RiskLevel::High);
+        assert_eq!(level("spps -Name Code"), RiskLevel::High);
         assert_eq!(level("winget install something"), RiskLevel::High);
         assert_eq!(level("choco install something"), RiskLevel::High);
         assert_eq!(level("Stop-Service Spooler"), RiskLevel::High);
@@ -2058,6 +2087,33 @@ mod tests {
             );
         }
         assert!(forbidden_command_reason("Get-ChildItem C:\\", &ctx()).is_none());
+    }
+
+    /// A Windows path in quotes is the same place as one without quotes.
+    ///
+    /// The lexer used to swallow any backslash inside double quotes, so
+    /// `"C:\Users\ana\.ssh"` became `C:Usersana.ssh`: a `Remove-Item -Recurse
+    /// -Force` over the person's keys came out **Critical** instead of
+    /// **Forbidden**, and `yolo` would have run it.
+    #[test]
+    fn a_quoted_windows_path_is_still_a_protected_place() {
+        for cmd in [
+            r#"Remove-Item -Recurse -Force "C:\Users\ana\.ssh""#,
+            r#"Remove-Item -Recurse -Force "C:\Windows""#,
+            r#"Remove-Item -Recurse -Force "C:\Program Files (x86)\Blazer""#,
+            r#"rd /s /q "C:\Users\ana""#,
+        ] {
+            assert!(
+                forbidden_command_reason(cmd, &ctx()).is_some(),
+                "expected forbidden: {cmd} -> {:?}",
+                classify_bash_command_with(cmd, &ctx())
+            );
+        }
+        // Reading the same place is not a write, and stays allowed.
+        assert_eq!(
+            level(r#"Get-ChildItem "C:\Users\ana\.ssh""#),
+            RiskLevel::Safe
+        );
     }
 
     #[test]

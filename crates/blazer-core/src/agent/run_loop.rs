@@ -21123,3 +21123,151 @@ mod failed_turn_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod plan_mode_tests {
+    use super::native_loop_tests::{done, ScriptedProvider};
+    use super::*;
+    use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::{NativeToolCall, StreamEvent};
+
+    /// `plan` refuses instead of asking. `permission_matrix_tests` checks that
+    /// rule on its own; this walks the real loop, where `blocked_tool_reason`
+    /// and the approval path have to agree — a write that turned into a
+    /// question would let a person approve it and break the mode's promise.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_in_plan_comes_back_refused_and_not_as_a_question() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let target = dir.path().join("escrito.md");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "w1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target.to_string_lossy(),
+                        "content": "hola",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "no escribo nada: aquí se mira y se informa".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id(format!("plan-write-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Plan)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("escribe lo que has entendido".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert!(!target.exists(), "a plan turn wrote into the workspace");
+        let mut asked = false;
+        let mut reasons = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            match msg {
+                // A `ToolRequest` is every call the turn offers; what would stop
+                // the turn for a person's yes is `requires_approval`.
+                AgentMessage::ToolRequest {
+                    requires_approval, ..
+                } => {
+                    if requires_approval {
+                        asked = true;
+                    }
+                }
+                AgentMessage::ToolCompleted { result, .. } => {
+                    if let Some(error) = result.error {
+                        reasons.push(error);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !asked,
+            "a plan turn offered the person a question for a write"
+        );
+        assert!(
+            !reasons.is_empty(),
+            "the write must come back with a reason the model can use"
+        );
+    }
+
+    /// The matrix found this one: the design's table says `plan` passes the
+    /// todo list, and the code refused it, so a planning turn could not write
+    /// down what it was planning. The list is session state, not the disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_turn_keeps_its_todo_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "t1".into(),
+                    name: "todo_create".into(),
+                    arguments: serde_json::json!({
+                        "items": [{"title": "leer el módulo"}, {"title": "escribir el plan"}],
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("plan-todo-{}", uuid::Uuid::new_v4()))
+            .permission_mode(PermissionMode::Plan)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("planea esto".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let mut asked = false;
+        let mut reasons = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            match msg {
+                AgentMessage::ToolRequest {
+                    requires_approval, ..
+                } => {
+                    if requires_approval {
+                        asked = true;
+                    }
+                }
+                AgentMessage::ToolCompleted { result, .. } => {
+                    if let Some(error) = result.error {
+                        reasons.push(error);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(!asked, "a plan turn asked about its own todo list");
+        assert!(
+            reasons.is_empty(),
+            "the todo list is session state and must run: {reasons:?}"
+        );
+    }
+}
