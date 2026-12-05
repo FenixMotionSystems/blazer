@@ -272,6 +272,13 @@ pub fn build_bwrap_command_with_options(
         cmd.arg("--share-net"); // allow npm/pip/cargo to fetch packages
     }
     cmd.arg("--proc").arg("/proc").arg("--dev").arg("/dev");
+    // bwrap hands the jailed process a copy of ITS OWN environment unless it is
+    // told to clear it, so without this line every secret the runner holds — its
+    // own API token, any provider key in its environment — was readable by a
+    // command the model wrote, and the runner's own API was one `curl` away from
+    // the jail meant to contain it (lote 92). The variables the jail is supposed
+    // to have are set explicitly below, so clearing takes nothing away.
+    cmd.arg("--clearenv");
     if let Some(bytes) = options.tmpfs_bytes {
         // `--size` applies to the tmpfs mounted right after it.
         cmd.arg("--size").arg(bytes.to_string());
@@ -581,6 +588,53 @@ mod tests {
         assert!(!args
             .windows(2)
             .any(|w| w[0] == "--bind" && w[1] == "/workspaces"));
+    }
+
+    /// bwrap hands its own environment to the jailed process unless the jail
+    /// clears it. The runner's environment carries `BLAZER_RUNNER_TOKEN` and,
+    /// depending on the deployment, provider keys — none of which a command the
+    /// model wrote may read (lote 92). `--clearenv` has to come BEFORE the
+    /// first `--setenv`: bwrap applies its options in order, so a later clear
+    /// would wipe the very variables the jail needs.
+    #[test]
+    fn the_jail_clears_the_environment_before_setting_its_own() {
+        let root = PathBuf::from("/workspaces/abc");
+        let m = manifest(&root);
+        let cmd = build_bwrap_command(
+            "env",
+            &root.join("scratch"),
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "general",
+        );
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
+        let clear = args
+            .iter()
+            .position(|a| a == "--clearenv")
+            .unwrap_or_else(|| panic!("the jail must clear the environment; args: {args:?}"));
+        let first_setenv = args
+            .iter()
+            .position(|a| a == "--setenv")
+            .unwrap_or_else(|| panic!("the jail sets its own variables; args: {args:?}"));
+        assert!(
+            clear < first_setenv,
+            "--clearenv must precede the first --setenv; args: {args:?}"
+        );
+        // Everything the jail is supposed to have is set explicitly, so a
+        // cleared environment takes nothing away that a command needs.
+        for name in [
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "BLAZER_WORKSPACE_ROOT",
+            "BLAZER_SCRATCH_DIR",
+        ] {
+            assert!(
+                args.windows(2).any(|w| w[0] == "--setenv" && w[1] == name),
+                "{name} must be set by the jail, not inherited; args: {args:?}"
+            );
+        }
     }
 
     #[test]
