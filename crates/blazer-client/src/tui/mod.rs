@@ -464,6 +464,11 @@ pub struct App {
     /// session of this TUI. Started on the first session that wants them.
     pub(crate) local_mcp: Option<Arc<blazer_mcp::McpConnectionManager>>,
     pub(crate) local_mcp_events: Option<tokio::sync::broadcast::Receiver<blazer_mcp::McpEvent>>,
+    /// The remote connectors that answered 401 and are waiting for the person
+    /// to sign in, in the order they asked. A line above the input says who,
+    /// and a bare Enter opens the browser: the login finishes on its own when
+    /// it comes back, so nothing else has to happen here.
+    pub(crate) mcp_sign_ins: Vec<String>,
 
     /// The connectors the server owns, whose keys and address live there: the
     /// one exception in AGENTS.md. `server_mcp_key` is the address and
@@ -1054,6 +1059,7 @@ impl Default for App {
             connection_snapshot: BlazerClientTomlConnection::default(),
             local_mcp: None,
             local_mcp_events: None,
+            mcp_sign_ins: Vec::new(),
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),
@@ -1815,6 +1821,20 @@ impl App {
     }
 
     async fn handle_submit(&mut self) {
+        // A bare Enter while a connector waits for a sign-in is the answer to
+        // the line above the input ("Pulsa Enter para abrir el navegador").
+        // Text in the box is a message and goes the normal way: nobody loses
+        // what they were typing because a connector asked for a login.
+        let blank = self
+            .active_session()
+            .map_or(true, |session| session.input.trim().is_empty());
+        if blank {
+            if let Some(name) = self.mcp_sign_ins.first().cloned() {
+                let started = self.local_mcp_login(&name).await;
+                self.push_system_message(started);
+                return;
+            }
+        }
         self.handle_submit_kind(SubmitKind::Typed).await;
     }
 
