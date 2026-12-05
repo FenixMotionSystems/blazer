@@ -81,7 +81,9 @@ web-push = { version = "0.11", default-features = false }
 # crate's tests cannot write the real `~/.blazer` or leave the process
 # (browser, desktop notices, clipboard). See
 # `blazer_common::machine_guard`; a normal build leaves the feature off.
-blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
+# `test-support` is the fake llama.cpp-style provider the relay's cancellation
+# tests count open streams with (`blazer_common::fake_llama`).
+blazer-common = { path = "../blazer-common", features = ["test-barrier", "test-support"] }
 # Router-level API tests need `ServiceExt::oneshot`.
 tower = { version = "0.5", features = ["util"] }
 # The remote-control endpoints are WebSockets: the only honest way to test

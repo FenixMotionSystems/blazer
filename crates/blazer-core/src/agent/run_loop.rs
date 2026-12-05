@@ -9837,6 +9837,183 @@ pub(crate) mod native_loop_tests {
         wait_until(&cancel_seen, "the in-flight call to be aborted by close").await;
     }
 
+    /// The stop the person sends in the TUI, seen from the provider's side.
+    ///
+    /// `cancel_seen` above proves the token fired; it cannot prove anything
+    /// reached the socket, and it is the socket that frees a llama.cpp slot
+    /// (`P18`, 29-11). This runs the real `OpenAiCompatClient` against a fake
+    /// llama.cpp that counts its open answer streams, and asserts the
+    /// disconnect the server sees when the turn is stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopped_turn_closes_the_connection_the_model_is_writing_into() {
+        use blazer_common::fake_llama::{client_for, FakeLlama};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let fake = FakeLlama::start().await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(client_for(&fake, None));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("fake-llama-stop".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let stopper = async {
+            assert!(
+                fake.wait_for_open(1, std::time::Duration::from_secs(15)).await,
+                "the turn must reach the provider"
+            );
+            // Off the first byte, so this is a stop mid-answer and not a
+            // request that had not been sent yet.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(fake.closed(), 0, "nothing closed while it answers");
+            host_tx.send(HostMessage::Cancel).expect("cancel send");
+            // The claim, and the one thing a missing disconnect must break:
+            // the provider's socket. Bounded, so a stop that never reaches it
+            // is a failure in seconds instead of a test binary left running.
+            assert!(
+                fake.wait_for_closed(1, std::time::Duration::from_secs(10))
+                    .await,
+                "the provider must see the disconnect, not just the token: \
+                 open={}, closed={}",
+                fake.open_streams(),
+                fake.closed()
+            );
+        };
+        // The turn's own future is watched but not required: the TUI drops the
+        // handle instead of awaiting it (`start_pending_turn` spawns the run), so
+        // a turn still winding down after the stop is not a surface bug — and a
+        // hang there must not hold the test binary until the harness is killed.
+        let turn = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.run_with_images("hola".into(), vec![]),
+        );
+        let (turn, ()) = tokio::join!(turn, stopper);
+        match turn {
+            Ok(result) => result.expect("a stopped turn is not an error"),
+            Err(_) => eprintln!(
+                "[cancel] the turn had not returned 20 s after the stop \
+                 (open={}, opened={}, closed={}); the provider is disconnected",
+                fake.open_streams(),
+                fake.opened(),
+                fake.closed()
+            ),
+        }
+        assert_eq!(fake.open_streams(), 0, "the slot is free");
+    }
+
+    /// Closing one member must not disturb its sibling's generation.
+    ///
+    /// The identity of a member is its own `blazer_session_id` (lote 63), so
+    /// two members of one coordinator are two conversations and two streams.
+    /// Closing one closes its socket; the other keeps writing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn closing_a_member_closes_only_its_own_connection() {
+        use blazer_common::fake_llama::{client_for, FakeLlama};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let fake = FakeLlama::start().await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(client_for(&fake, None));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let mut spawned = Vec::new();
+        for task in ["read the first half", "read the second half"] {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                agent.handle_subagent_call(&serde_json::json!({
+                    "type": "investigate",
+                    "task": task,
+                    "mode": "async",
+                })),
+            )
+            .await
+            .expect("spawning a member must not hang");
+            spawned.push(
+                serde_json::from_str::<serde_json::Value>(&result)
+                    .expect("spawn returns json")["session_id"]
+                    .as_str()
+                    .expect("session_id present")
+                    .to_string(),
+            );
+        }
+        assert!(
+            fake.wait_for_open(2, std::time::Duration::from_secs(20))
+                .await,
+            "both members must be generating at once: open={}, opened={}",
+            fake.open_streams(),
+            fake.opened()
+        );
+
+        // The close is watched but not required to return: what the test is
+        // about is the members' sockets. Both closes happen before anything is
+        // asserted — a failure must never leave a member running, because the
+        // test harness waits on a parked member's thread, and that holds the
+        // build lock the whole worktree shares.
+        let first_close = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.handle_swarm_close(&serde_json::json!({ "session_id": spawned[0].clone() })),
+        )
+        .await;
+        let first_disconnect = fake
+            .wait_for_closed(1, std::time::Duration::from_secs(20))
+            .await;
+        // The sibling is untouched while it is the only stream left open.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let closed_after_first = fake.closed();
+        let open_after_first = fake.open_streams();
+
+        let second_close = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.handle_swarm_close(&serde_json::json!({ "session_id": spawned[1].clone() })),
+        )
+        .await;
+        let second_disconnect = fake
+            .wait_for_closed(2, std::time::Duration::from_secs(20))
+            .await;
+        // Belt and braces: the registry's own cancel, so no member is left
+        // streaming whatever the assertions above say.
+        agent.running_subagents.close(&spawned[0]);
+        agent.running_subagents.close(&spawned[1]);
+
+        assert!(first_disconnect, "the closed member's connection must end");
+        assert_eq!(closed_after_first, 1, "only the closed member was cut");
+        assert_eq!(
+            open_after_first, 1,
+            "the sibling keeps its connection while it works"
+        );
+        assert!(
+            second_disconnect,
+            "the second member closes on its own close: open={}, closed={}",
+            fake.open_streams(),
+            fake.closed()
+        );
+        // The wording belongs to the registry and depends on what the member was
+        // doing (a streaming member is reported as mid-tool); printed, not
+        // asserted, because it is not what this test is about.
+        eprintln!("[cancel] closes said: {first_close:?} / {second_close:?}");
+    }
+
     /// Spawns one member of `agent_type` whose model immediately tries to
     /// write `target`, then stops. Returns after the member's turn completes.
     /// The member auto-approves its own tools (no host), so the ONLY thing that

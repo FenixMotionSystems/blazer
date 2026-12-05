@@ -509,9 +509,12 @@ mod omen_alpha_tests {
     /// `update_client_connection_at`, one test's env-var write can land
     /// mid-assertion in another, unrelated to anything the omen-alpha fix
     /// itself gets wrong. Each such test holds this for its full body.
-    fn env_llm_test_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    ///
+    /// The lock is `tui::test_env`'s because the cancellation tests resolve a
+    /// direct connection through the same variables, and two locks would not
+    /// mutual-exclude.
+    fn env_llm_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::tui::test_env::env_llm_lock()
     }
 
     /// Two `App`s that both started on the same file, one in server mode on
@@ -519,9 +522,7 @@ mod omen_alpha_tests {
     /// the omen-alpha scenario. B's switch must not reach A.
     #[test]
     fn a_sibling_processs_mode_switch_does_not_reach_this_processs_next_send() {
-        let _guard = env_llm_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = env_llm_test_lock();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
         write_connection_toml(
@@ -575,9 +576,7 @@ mod omen_alpha_tests {
     /// restart) — and still land on disk for a TUI opened later.
     #[test]
     fn a_change_made_in_this_process_is_immediate_and_still_persists() {
-        let _guard = env_llm_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = env_llm_test_lock();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
         write_connection_toml(&path, "mode = \"server\"\n");
@@ -664,9 +663,7 @@ mod omen_alpha_tests {
 
     #[test]
     fn the_status_bars_displayed_model_is_this_processs_own_after_a_sibling_rewrites_the_file() {
-        let _guard = env_llm_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = env_llm_test_lock();
         clear_env_llm_overrides();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
