@@ -60,6 +60,8 @@ pub mod draft;
 pub mod config_designer;
 pub mod config_draft;
 #[cfg(test)]
+mod prompt_breakdown;
+#[cfg(test)]
 mod prompt_inventory;
 use helpers::{
     canonical_text_response, elapsed_ms_u64, filter_native_calls_detailed, fold_subagent_result,

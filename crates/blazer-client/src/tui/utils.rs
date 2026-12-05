@@ -1977,6 +1977,28 @@ mod command_prompt_tests {
         "help", "agents", "mcp", "rewind",
     ];
 
+    /// The slash-command list is the one piece of the TUI's prompt that
+    /// `prompt_breakdown` (blazer-core) cannot see: the client appends it to the
+    /// base prompt before handing it to the builder, so it is missing from the
+    /// table that weighs the rest. It is paid on every conversation, so it gets
+    /// the same kind of ceiling.
+    ///
+    /// Measured 2026-12-05: 2.842 bytes. Raise the number on purpose, with the
+    /// reason in the same commit.
+    #[test]
+    fn the_command_section_stays_under_its_ceiling() {
+        const CEILING_BYTES: usize = 3_000;
+        for lang in [lang_es(), lang_en()] {
+            let section = commands_prompt_section(&lang);
+            assert!(
+                section.len() <= CEILING_BYTES,
+                "the command section is {} bytes, ceiling {CEILING_BYTES}: every \
+                 conversation pays it",
+                section.len()
+            );
+        }
+    }
+
     /// Grouping is for the rare ones. What the person types every day is listed
     /// by its own name — the name the other harnesses use — and is not buried in
     /// a family's parentheses (journal of 03-12: «una cosa es agrupar y otra
