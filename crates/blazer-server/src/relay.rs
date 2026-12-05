@@ -2411,15 +2411,22 @@ mod tests {
         let provider: Arc<dyn LlmProvider> = Arc::new(client_for(&fake, None));
         let turns = Arc::new(RelayTurns::new());
         let turn = turns.begin(Some("conv-1"), CallKind::Session);
-        let rx = stream_with_retry(
-            provider,
-            endless_input(),
-            relay_limits(),
-            turn.cancel_token(),
+        let rx = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_retry(
+                provider,
+                endless_input(),
+                relay_limits(),
+                turn.cancel_token(),
+            ),
         )
-        .await;
+        .await
+        .expect("the relay must reach the provider");
         let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
-        sse.next().await.expect("the first frame arrives");
+        tokio::time::timeout(Duration::from_secs(15), sse.next())
+            .await
+            .expect("a frame must arrive")
+            .expect("the first frame arrives");
         assert_eq!(fake.open_streams(), 1, "the provider is being read");
         assert_eq!(fake.closed(), 0, "nothing closed while it answers");
 
@@ -2449,15 +2456,22 @@ mod tests {
         let turns = Arc::new(RelayTurns::new());
 
         let first = turns.begin(Some("conv-1"), CallKind::Session);
-        let rx = stream_with_retry(
-            provider.clone(),
-            endless_input(),
-            relay_limits(),
-            first.cancel_token(),
+        let rx = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_retry(
+                provider.clone(),
+                endless_input(),
+                relay_limits(),
+                first.cancel_token(),
+            ),
         )
-        .await;
+        .await
+        .expect("the relay must reach the provider");
         let mut first_frames = Box::pin(sse_stream(rx, first, blazer_common::llm::TurnState::new()));
-        first_frames.next().await.expect("the first frame arrives");
+        tokio::time::timeout(Duration::from_secs(15), first_frames.next())
+            .await
+            .expect("a frame must arrive")
+            .expect("the first frame arrives");
         assert!(
             fake.wait_for_open(1, Duration::from_secs(10)).await,
             "the first answer is being generated"
@@ -2465,15 +2479,22 @@ mod tests {
 
         // The same conversation answers again — a steer, a new turn, a resend.
         let second = turns.begin(Some("conv-1"), CallKind::Session);
-        let rx = stream_with_retry(
-            provider,
-            endless_input(),
-            relay_limits(),
-            second.cancel_token(),
+        let rx = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_retry(
+                provider,
+                endless_input(),
+                relay_limits(),
+                second.cancel_token(),
+            ),
         )
-        .await;
+        .await
+        .expect("the relay must reach the provider again");
         let mut second_frames = Box::pin(sse_stream(rx, second, blazer_common::llm::TurnState::new()));
-        second_frames.next().await.expect("the second frame arrives");
+        tokio::time::timeout(Duration::from_secs(15), second_frames.next())
+            .await
+            .expect("a frame must arrive")
+            .expect("the second frame arrives");
 
         assert!(
             fake.wait_for_closed(1, Duration::from_secs(10)).await,
@@ -2511,21 +2532,35 @@ mod tests {
         let turns = Arc::new(RelayTurns::new());
 
         let session = turns.begin(Some("conv-1"), CallKind::Session);
-        let rx = stream_with_retry(
-            provider.clone(),
-            endless_input(),
-            relay_limits(),
-            session.cancel_token(),
+        let rx = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_retry(
+                provider.clone(),
+                endless_input(),
+                relay_limits(),
+                session.cancel_token(),
+            ),
         )
-        .await;
+        .await
+        .expect("the relay must reach the provider");
         let mut turn_frames = Box::pin(sse_stream(rx, session, blazer_common::llm::TurnState::new()));
-        turn_frames.next().await.expect("the turn answers");
+        tokio::time::timeout(Duration::from_secs(15), turn_frames.next())
+            .await
+            .expect("a frame must arrive")
+            .expect("the turn answers");
 
         let aux = turns.begin(Some("conv-1"), CallKind::Aux);
-        let rx = stream_with_retry(provider, endless_input(), relay_limits(), aux.cancel_token())
-            .await;
+        let rx = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_with_retry(provider, endless_input(), relay_limits(), aux.cancel_token()),
+        )
+        .await
+        .expect("the relay must reach the provider for the one-shot");
         let mut aux_frames = Box::pin(sse_stream(rx, aux, blazer_common::llm::TurnState::new()));
-        aux_frames.next().await.expect("the title answers");
+        tokio::time::timeout(Duration::from_secs(15), aux_frames.next())
+            .await
+            .expect("a frame must arrive")
+            .expect("the title answers");
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(

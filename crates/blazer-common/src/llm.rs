@@ -4009,6 +4009,23 @@ impl LlmProvider for OpenAiCompatClient {
             let start = Instant::now();
             let mut tok_pred: usize = 0;
             let mut tok_eval: usize = 0;
+            // A surface that stops reading has hung up, and that has to end the
+            // request: draining the answer into a channel nobody reads keeps the
+            // provider generating into a socket nobody holds, which on llama.cpp
+            // is a slot busy until the prompt finishes (`P18`, 29-11). The
+            // caller's token covers the surfaces that fire it; this covers any
+            // caller that only drops the receiver, so a forgotten cancel cannot
+            // hold the slot. `hang_up` is a child, so the caller's own
+            // cancellation still ends the call exactly as before.
+            let hang_up = cancel.child_token();
+            {
+                let watch = tx.clone();
+                let hang_up = hang_up.clone();
+                tokio::spawn(async move {
+                    watch.closed().await;
+                    hang_up.cancel();
+                });
+            }
             // When the server provides usage counts we trust those and stop counting manually.
             let mut got_server_usage = false;
             // The cache split of `tok_eval`, when the provider reports one.
@@ -4364,7 +4381,7 @@ impl LlmProvider for OpenAiCompatClient {
                         let clock = crate::stream_guard::StreamClock::start(stream_limits);
                         let sent = tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => return Ok(None),
+                            _ = hang_up.cancelled() => return Ok(None),
                             sent = tokio::time::timeout_at(clock.deadline(), req.send()) => sent,
                         };
                         let sent = match sent {
@@ -4510,7 +4527,7 @@ impl LlmProvider for OpenAiCompatClient {
                 loop {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => {
+                        _ = hang_up.cancelled() => {
                             debug!("openai-compat: cancelled");
                             break;
                         }

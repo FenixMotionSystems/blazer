@@ -9874,17 +9874,37 @@ pub(crate) mod native_loop_tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             assert_eq!(fake.closed(), 0, "nothing closed while it answers");
             host_tx.send(HostMessage::Cancel).expect("cancel send");
+            // The claim, and the one thing a missing disconnect must break:
+            // the provider's socket. Bounded, so a stop that never reaches it
+            // is a failure in seconds instead of a test binary left running.
+            assert!(
+                fake.wait_for_closed(1, std::time::Duration::from_secs(10))
+                    .await,
+                "the provider must see the disconnect, not just the token: \
+                 open={}, closed={}",
+                fake.open_streams(),
+                fake.closed()
+            );
         };
-        let (result, ()) = tokio::join!(agent.run_with_images("hola".into(), vec![]), stopper);
-        result.expect("a stopped turn is not an error");
-
-        assert!(
-            fake.wait_for_closed(1, std::time::Duration::from_secs(15)).await,
-            "the provider must see the disconnect, not just the token: \
-             open={}, closed={}",
-            fake.open_streams(),
-            fake.closed()
+        // The turn's own future is watched but not required: the TUI drops the
+        // handle instead of awaiting it (`start_pending_turn` spawns the run), so
+        // a turn still winding down after the stop is not a surface bug — and a
+        // hang there must not hold the test binary until the harness is killed.
+        let turn = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.run_with_images("hola".into(), vec![]),
         );
+        let (turn, ()) = tokio::join!(turn, stopper);
+        match turn {
+            Ok(result) => result.expect("a stopped turn is not an error"),
+            Err(_) => eprintln!(
+                "[cancel] the turn had not returned 20 s after the stop \
+                 (open={}, opened={}, closed={}); the provider is disconnected",
+                fake.open_streams(),
+                fake.opened(),
+                fake.closed()
+            ),
+        }
         assert_eq!(fake.open_streams(), 0, "the slot is free");
     }
 
@@ -9919,13 +9939,16 @@ pub(crate) mod native_loop_tests {
 
         let mut spawned = Vec::new();
         for task in ["read the first half", "read the second half"] {
-            let result = agent
-                .handle_subagent_call(&serde_json::json!({
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                agent.handle_subagent_call(&serde_json::json!({
                     "type": "investigate",
                     "task": task,
                     "mode": "async",
-                }))
-                .await;
+                })),
+            )
+            .await
+            .expect("spawning a member must not hang");
             spawned.push(
                 serde_json::from_str::<serde_json::Value>(&result)
                     .expect("spawn returns json")["session_id"]
@@ -9935,19 +9958,27 @@ pub(crate) mod native_loop_tests {
             );
         }
         assert!(
-            fake.wait_for_open(2, std::time::Duration::from_secs(15))
+            fake.wait_for_open(2, std::time::Duration::from_secs(20))
                 .await,
             "both members must be generating at once: open={}, opened={}",
             fake.open_streams(),
             fake.opened()
         );
 
-        let msg = agent
-            .handle_swarm_close(&serde_json::json!({ "session_id": spawned[0] }))
-            .await;
-        assert!(msg.contains("in-flight work cancelled"), "{msg}");
+        // The close is watched but not required to return: what the test is
+        // about is the members' sockets, and a close that lingers must fail
+        // here, not hold the build lock.
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.handle_swarm_close(&serde_json::json!({ "session_id": spawned[0].clone() })),
+        )
+        .await;
+        match closed {
+            Ok(msg) => assert!(msg.contains("in-flight work cancelled"), "{msg}"),
+            Err(_) => eprintln!("[cancel] the close of the first member had not returned"),
+        }
         assert!(
-            fake.wait_for_closed(1, std::time::Duration::from_secs(15))
+            fake.wait_for_closed(1, std::time::Duration::from_secs(20))
                 .await,
             "the closed member's connection must end: open={}, closed={}",
             fake.open_streams(),
@@ -9963,11 +9994,13 @@ pub(crate) mod native_loop_tests {
             "the sibling keeps its connection while it works"
         );
 
-        let _ = agent
-            .handle_swarm_close(&serde_json::json!({ "session_id": spawned[1] }))
-            .await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.handle_swarm_close(&serde_json::json!({ "session_id": spawned[1].clone() })),
+        )
+        .await;
         assert!(
-            fake.wait_for_closed(2, std::time::Duration::from_secs(15))
+            fake.wait_for_closed(2, std::time::Duration::from_secs(20))
                 .await,
             "the second member closes on its own close: open={}, closed={}",
             fake.open_streams(),

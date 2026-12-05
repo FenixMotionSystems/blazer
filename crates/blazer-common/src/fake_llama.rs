@@ -134,6 +134,12 @@ impl FakeLlama {
         wait_until(within, || self.open_streams() == expected).await
     }
 
+    /// Wait until at least one answer stream is open, up to `within`. What a
+    /// surface's test needs before it cancels: that the request arrived at all.
+    pub async fn wait_for_a_stream(&self, within: Duration) -> bool {
+        wait_until(within, || self.open_streams() >= 1).await
+    }
+
     /// Wait until `closed() >= expected`, up to `within`. The timeout is the
     /// assertion's own clock: a returned `false` is "the provider never saw the
     /// disconnect", which is exactly the failure this fake exists to catch.

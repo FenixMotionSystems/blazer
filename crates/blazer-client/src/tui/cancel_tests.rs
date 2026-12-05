@@ -50,13 +50,17 @@ fn server_state() -> ServerBackendStateView {
 /// connection go away.
 async fn stop_and_expect_the_disconnect(app: &mut App, fake: &FakeLlama, surface: &str) {
     assert!(
-        fake.wait_for_open(1, PATIENCE).await,
+        fake.wait_for_a_stream(PATIENCE).await,
         "{surface}: the turn never reached the model"
     );
     // Off the first token, so this is a stop mid-answer and not a request
     // that had not been sent.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    assert_eq!(fake.closed(), 0, "{surface}: nothing closed while it answers");
+    assert_eq!(
+        fake.closed(),
+        0,
+        "{surface}: nothing closed while it answers"
+    );
 
     app.abandon_active_turn();
 
@@ -90,7 +94,11 @@ async fn a_stop_in_direct_mode_closes_the_connection_to_the_model() {
     app.connection_snapshot.auth_namespace = Some("cancel-tests".into());
     stage_a_turn(&mut app, "direct");
 
-    app.start_pending_turn().await;
+    // Bounded: an agent build that never answers must fail here, not hold the
+    // test binary (and the build lock) until the harness is killed.
+    tokio::time::timeout(PATIENCE, app.start_pending_turn())
+        .await
+        .expect("arming the turn must not hang");
     assert!(
         app.is_agent_busy(),
         "the turn must be running: {:?}",
@@ -114,8 +122,14 @@ async fn a_stop_in_server_mode_closes_the_connection_to_the_relay() {
                 "/api/backend/model-metadata".to_string(),
                 r#"{"toolMode":"native"}"#.to_string(),
             ),
-            ("/api/backend".to_string(), super::turn_setup_tests::backend_payload(1)),
-            ("/api/mcp/tools".to_string(), r#"{"servers":[]}"#.to_string()),
+            (
+                "/api/backend".to_string(),
+                super::turn_setup_tests::backend_payload(1),
+            ),
+            (
+                "/api/mcp/tools".to_string(),
+                r#"{"servers":[]}"#.to_string(),
+            ),
         ],
     )
     .await;
@@ -134,7 +148,9 @@ async fn a_stop_in_server_mode_closes_the_connection_to_the_relay() {
     app.update_server_backend_cache(server_state());
     stage_a_turn(&mut app, "server");
 
-    app.start_pending_turn().await;
+    tokio::time::timeout(PATIENCE, app.start_pending_turn())
+        .await
+        .expect("arming the turn must not hang");
     assert!(
         app.is_agent_busy(),
         "the turn must be running: {:?}",
