@@ -1927,6 +1927,19 @@ impl Agent {
                         self.push_turn_message(said);
                     }
 
+                    // A cancelled CHILD says nothing. Its `ResponseComplete`
+                    // is read by the monitor as "the turn finished", and the
+                    // coordinator gets a `Completion` for work nobody did.
+                    // Codex draws the same line: a turn that was aborted ends
+                    // as `EventMsg::TurnAborted`, never as a finished turn
+                    // (`codex-rs/core/src/tasks/mod.rs:1400`). The main agent
+                    // still announces it: its host asked for the stop and has
+                    // to see the turn closed.
+                    if self.is_subagent {
+                        let _ = self.set_state(AgentState::Idle).await;
+                        return Ok(());
+                    }
+
                     let estimated_context_tokens = self.estimated_context_tokens_now(None);
                     let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                     let _ = self
@@ -4154,6 +4167,38 @@ impl Agent {
                         native_call_id.as_deref(),
                     )
                     .await;
+                }
+
+                // A lifetime cancel (a close, or the host going away) that
+                // landed while a tool was running could not interrupt that
+                // tool: the token a tool obeys is the turn's, not the
+                // lifetime's. The tool has now returned, so this is the first
+                // moment the loop can obey it — and obeying it means ending the
+                // turn HERE, with no next generation and no `ResponseComplete`.
+                //
+                // A CHILD in particular must not report one: the monitor that
+                // wakes the coordinator reads its `ResponseComplete` as "the
+                // turn finished" and puts a `Completion` in the coordinator's
+                // mailbox, so a member closed inside a tool looked like one
+                // that had done its work. opencode records the interrupted
+                // step as failed instead (`STEP_INTERRUPTED`,
+                // `session/runner/step.ts:296`) and codex ends the turn with
+                // `EventMsg::TurnAborted`, never `TurnComplete`
+                // (`codex-rs/core/src/tasks/mod.rs:1400`): an interruption is
+                // not a result.
+                //
+                // The main agent keeps its own door below (the
+                // `self.cancel.is_cancelled()` arm after the stream): its host
+                // asked for the stop and is the one told the turn is over.
+                if self.is_subagent && self.cancel.is_cancelled() {
+                    // The close resolved any open ask with a typed `Closed`,
+                    // and the member's transcript is where that resolution
+                    // belongs. This is the turn's LAST boundary, so it is the
+                    // one that has to hand it over. Nothing starts here: the
+                    // turn ends on the next line.
+                    self.drain_durable_events();
+                    let _ = self.set_state(AgentState::Idle).await;
+                    return Ok(());
                 }
 
                 if self.active_goal.is_some() && self.goal_store().load().is_none() {
@@ -6650,7 +6695,7 @@ pub(crate) mod native_loop_tests {
     /// `wait_until(&streaming)` does not imply the channel is already there —
     /// under a loaded test suite the two orders swap and a bare `.expect()`
     /// panics. Wait for the thing we actually need instead.
-    async fn wait_for<T>(mut f: impl FnMut() -> Option<T>, what: &str) -> T {
+    pub(crate) async fn wait_for<T>(mut f: impl FnMut() -> Option<T>, what: &str) -> T {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             if let Some(v) = f() {
@@ -15316,7 +15361,7 @@ mod swarm_ask_tests {
 mod swarm_lifecycle_tests {
     use super::*;
     use crate::agent::run_loop::native_loop_tests::{
-        done, wait_until, ScriptedProvider, StallingProvider,
+        done, wait_for, wait_until, ScriptedProvider, StallingProvider,
     };
     use crate::swarm_event::{AgentEventKind, AgentLifecycleStatus, AgentSessionId};
     use crate::swarm_store::SwarmStore;
@@ -15602,55 +15647,196 @@ mod swarm_lifecycle_tests {
         );
     }
 
+    /// A `bash` command that holds the member inside a tool until the TEST
+    /// releases it, and says from inside the tool that it started.
+    ///
+    /// The FIFO is the release and the marker file is the start: the three
+    /// moments of these tests — the tool started, the close landed, the tool
+    /// ended — are ordered by marks the member itself leaves, never by a
+    /// clock. The old 120 ms timer was (a) of lote 90: on a loaded machine the
+    /// tool finished BEFORE the close and the turn ended with its `Completion`.
+    ///
+    /// Returns (the command, the start marker, the FIFO).
+    fn a_tool_that_waits_for_the_test(
+        dir: &std::path::Path,
+    ) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        let started = dir.join("tool-started");
+        let release = dir.join("tool-release");
+        let command = format!(
+            "mkfifo {release}\ntouch {started}\ncat {release} > /dev/null",
+            release = release.display(),
+            started = started.display()
+        );
+        (command, started, release)
+    }
+
+    /// Wait (bounded) for the member's run task to leave.
+    ///
+    /// A member that ends its turn WITHOUT a report closes its event channel,
+    /// and the monitor turns that into the exit notice this waits for. A
+    /// member that reports a finished turn (the bug these tests pin) never
+    /// sends it, so the wait is bounded and the assertions after it are the
+    /// ones that say what actually happened.
+    async fn wait_for_the_run_to_leave(agent: &mut Agent) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            receive_background_completion(agent),
+        )
+        .await;
+    }
+
+    /// Nothing was reported for the coordinator by a member it closed.
+    ///
+    /// When something was, the failing message names it — a `Completion` is
+    /// the coordinator reading "the work is done", a `Failure` is it reading
+    /// "the work died" — instead of only counting one report.
+    fn assert_nothing_was_reported(hub: &MailboxHub, coordinator: &AgentSessionId, what: &str) {
+        let pending = hub.pending_for_session(coordinator).unwrap();
+        if pending == 0 {
+            return;
+        }
+        let claimed = hub.claim_next(coordinator).ok().flatten();
+        let arrived = claimed.map(|claim| {
+            let event = claim.event();
+            format!("{:?} saying {:?}", event.kind, event.body)
+        });
+        panic!("{what}: {pending} report(s) left for the coordinator — {arrived:?}");
+    }
+
     /// Close during a tool execution: the tool's result is discarded, the turn
     /// ends without a completion, and the member is recorded `Closed` — the
     /// bounded wait makes a running tool a clean close, not a force one.
+    ///
+    /// Ordered by marks, not by a timer (see `a_tool_that_waits_for_the_test`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn close_during_tool_execution_is_clean() {
         let sessions = tempfile::TempDir::new().unwrap();
         let runtime = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
 
+        let (command, started, release) = a_tool_that_waits_for_the_test(sessions.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "bash",
+                        "arguments": { "command": command, "timeout": 30 }
+                    })
+                ),
+            },
+            done(),
+        ]]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "run the waiting tool").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        // 1. The tool has started. Nothing but the member says so, and it is
+        //    still inside it.
+        wait_for(
+            || started.exists().then_some(()),
+            "the member's tool to start",
+        )
+        .await;
+
+        // 2. The close lands while the tool is still blocked in it.
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "clean close: {result}");
+        assert!(
+            result.contains("mid-tool"),
+            "the close landed inside the tool, not after it: {result}"
+        );
+
+        // 3. The tool ends, released by the test.
+        std::fs::write(&release, b"go").expect("release the tool");
+        wait_for_the_run_to_leave(&mut agent).await;
+        assert_eq!(agent.running_subagents.status(&sid), None);
+        assert_nothing_was_reported(
+            &hub,
+            &coordinator_sid,
+            "a member closed inside a tool reported",
+        );
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Closed);
+    }
+
+    /// The same close, with the member answering next: a closed member must
+    /// never be asked for another generation, and never report a finished
+    /// turn.
+    ///
+    /// That second generation is (b) of lote 90. The tool returns, nothing
+    /// looks at the lifetime token, the loop asks the model again — and its
+    /// `ResponseComplete` becomes a `Completion` in the coordinator's mailbox,
+    /// so the coordinator believes the closed member finished the work and
+    /// stops waiting for it. Fails on every run before the fix.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_inside_a_tool_never_reports_a_finished_turn() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let (command, started, release) = a_tool_that_waits_for_the_test(sessions.path());
         let provider = Arc::new(ScriptedProvider::new(vec![
-            // Turn 1: a slow bash call.
             vec![
                 StreamEvent::Token {
                     content: format!(
                         "<tool_call>{}</tool_call>",
                         serde_json::json!({
                             "name": "bash",
-                            "arguments": {
-                                "command": "sleep 0.3",
-                                "timeout": 30
-                            }
+                            "arguments": { "command": command, "timeout": 30 }
                         })
                     ),
+                },
+                done(),
+            ],
+            // The answer a closed member must never get to give.
+            vec![
+                StreamEvent::Token {
+                    content: "the tool finished, here is my report".into(),
                 },
                 done(),
             ],
         ]));
         let (mut agent, hub, coordinator_sid) =
             coordinator(sessions.path(), runtime.path(), provider.clone());
-        let sid = spawn_one(&mut agent, "run the slow tool").await;
+        let sid = spawn_one(&mut agent, "run the waiting tool").await;
         let member: AgentSessionId = sid.parse().unwrap();
 
-        // Let the member reach the tool, then close it mid-tool.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // 1. The tool has started, said by the tool itself.
+        wait_for(
+            || started.exists().then_some(()),
+            "the member's tool to start",
+        )
+        .await;
+        // 2. The close lands inside it.
         let result = agent
             .handle_swarm_close(&serde_json::json!({"session_id": sid}))
             .await;
-        assert!(result.contains("Closed"), "clean close: {result}");
-        assert_eq!(agent.running_subagents.status(&sid), None);
+        assert!(
+            result.contains("mid-tool"),
+            "the close landed inside the tool, not after it: {result}"
+        );
+        // 3. The tool ends.
+        std::fs::write(&release, b"go").expect("release the tool");
+        wait_for_the_run_to_leave(&mut agent).await;
+
+        assert_nothing_was_reported(
+            &hub,
+            &coordinator_sid,
+            "a member closed inside a tool reported a finished turn",
+        );
         assert_eq!(
-            hub.pending_for_session(&coordinator_sid).unwrap(),
-            0,
-            "no completion from a closed member"
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a closed member is not asked for another generation"
         );
         let store = SwarmStore::new(runtime.path()).unwrap();
         let record = store.get_member(&member).unwrap().expect("member record");
         assert_eq!(record.state, AgentLifecycleStatus::Closed);
-        // Wait for the member's run task to end so the runtime drops cleanly.
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// A non-cooperating runtime becomes a FORCE close after the bounded grace
