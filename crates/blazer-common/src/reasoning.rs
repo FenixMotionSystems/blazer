@@ -767,7 +767,13 @@ pub fn apply_reasoning(
                 .unwrap_or_default();
             let card = reasoning_card_for(model);
             let has_toggle = caps.supports_enable_thinking;
-            if !has_toggle && card.is_none() {
+            // Three ways to have something to say: the on/off toggle, a ladder
+            // the endpoint announced (`reasoning_effort_levels` — the guard that
+            // validates the tier is the template's own statement that it reads
+            // the field), or a card. Requiring the toggle sent nothing to a
+            // template that takes rungs but has no `enable_thinking`, so the
+            // picker offered levels the request then dropped.
+            if !has_toggle && !caps.supports_reasoning_effort() && card.is_none() {
                 return;
             }
             // Distinguish "unset" (leave the server/template default — so a

@@ -10330,11 +10330,12 @@ mod native_tool_tests {
         assert_eq!(body["chat_template_kwargs"]["preserve_thinking"], true);
     }
 
-    /// The guard: a model whose card says nothing keeps today's behaviour. On a
-    /// silent endpoint its trace is NOT replayed, and no template flag appears —
-    /// that is Inkling, and it must not change.
+    /// The guard: a model whose card says nothing keeps today's behaviour. On an
+    /// endpoint that advertises no preserve support its trace is NOT replayed and
+    /// no flag of ours appears — that is Inkling, and it must not change. Its rung
+    /// still travels, because this template announced a ladder.
     #[tokio::test]
-    async fn a_model_without_a_card_keeps_the_silent_endpoints_answer() {
+    async fn a_model_without_a_card_keeps_the_announced_rung_and_no_flags() {
         let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
         let mut traced = ChatMessage::text("assistant", "hello");
         traced.reasoning_trace = Some(ReasoningTrace::Plain {
