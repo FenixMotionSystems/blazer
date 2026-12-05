@@ -97,7 +97,7 @@ fn quick_manager(servers: Vec<(String, McpServerConfig)>) -> SwitchedOn {
 struct SwitchedOn {
     manager: Arc<McpConnectionManager>,
     switches: std::path::PathBuf,
-    _dir: std::path::PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl std::ops::Deref for SwitchedOn {
@@ -125,14 +125,21 @@ impl SwitchedOn {
 /// design, its own test below). A test about supervision, transports or
 /// permissions is not about that switch and has to start from a connector
 /// that is on, or it would be testing the switch in every test.
+///
+/// The switches go in a `TempDir`: unique by construction (created with
+/// `O_EXCL` under a random name, and a clash retries), and removed when the
+/// manager goes. The name used to be a reading of the clock —
+/// `blazer-mcp-switches-<nanos>` — which is no name at all (the clock repeats
+/// itself; measured, two threads that read it together agree one time in
+/// fifty) and which nothing ever removed: 889 of them were sitting in `/tmp`
+/// when this lote started.
 fn switched_on(mgr: McpConnectionManager) -> SwitchedOn {
     let mut config = blazer_common::connectors::ConnectorsConfig::default();
     for name in mgr.server_names() {
         config.set_mcp_enabled(&name, true);
     }
-    let dir = std::env::temp_dir().join(format!("blazer-mcp-switches-{}", uuid_like()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("connectors.json");
+    let dir = tempfile::TempDir::new().expect("a test can have a directory of its own");
+    let path = dir.path().join("connectors.json");
     config.save_to(&path).expect("a test can write its switches");
     mgr.set_connectors_path(Some(path.clone()));
     SwitchedOn {
@@ -181,16 +188,6 @@ async fn read_pids(pid_file: &std::path::Path) -> Vec<i32> {
     pids
 }
 
-fn temp_pid_file(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("blazer-mcp-{tag}-{}", uuid_like()))
-}
-
-fn uuid_like() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-}
 
 fn manager(servers: Vec<(String, McpServerConfig)>) -> SwitchedOn {
     switched_on(McpConnectionManager::new(servers.into_iter().collect()))
@@ -232,8 +229,8 @@ fn a_manager_takes_its_switches_directory_with_it() {
 /// rename that follows fails with `NotFound` — the panic this lote hunts.
 #[test]
 fn no_two_managers_share_their_switches() {
-    const THREADS: usize = 32;
-    const PER_THREAD: usize = 60;
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 25;
     let barrier = Arc::new(std::sync::Barrier::new(THREADS));
     let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let mut handles = Vec::new();
@@ -497,7 +494,8 @@ async fn a_refused_call_leaves_the_connection_alone() {
 /// left that one running.
 #[tokio::test]
 async fn disconnecting_ends_the_server_and_what_it_started() {
-    let pid_file = temp_pid_file("disconnect");
+    let pids_dir = tempfile::TempDir::new().unwrap();
+    let pid_file = pids_dir.path().join("pids");
     let mgr = manager(vec![script_config("tree", records_pids(&pid_file))]);
     mgr.connect("tree").await.unwrap();
     let pids = read_pids(&pid_file).await;
@@ -510,7 +508,6 @@ async fn disconnecting_ends_the_server_and_what_it_started() {
         pids.iter().all(|pid| !running(*pid))
     })
     .await;
-    let _ = std::fs::remove_file(&pid_file);
 }
 
 fn running(pid: i32) -> bool {

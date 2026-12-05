@@ -85,7 +85,11 @@ pub fn blazer_config_dir() -> Option<PathBuf> {
 }
 
 /// One directory of this process under the system temp directory, emptied on
-/// first use. Stable per name for the life of the process.
+/// first use. Stable per name for the life of the process, and removed when the
+/// process ends: a suite that has finished leaves nothing behind in `/tmp`
+/// (before this, one `blazer-tests-<pid>`, one `blazer-config-<pid>`, one
+/// `blazer-tmp-<pid>` and one `blazer-supershell-<pid>` stayed per run — 3.000
+/// of the first and 2.000 of the third were sitting there on 05-12).
 pub fn temp_dir(name: &str) -> PathBuf {
     static DIRS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
     if let Ok(dirs) = DIRS.lock() {
@@ -99,7 +103,45 @@ pub fn temp_dir(name: &str) -> PathBuf {
     if let Ok(mut dirs) = DIRS.lock() {
         dirs.push((name.to_string(), path.clone()));
     }
+    remove_when_the_process_ends(&path);
     path
+}
+
+/// The directories of this process that have to go when it does.
+static MADE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Registers `path` to be removed when the process ends.
+///
+/// A `TempDir` cannot do this job: these folders are the fake `~/.blazer` and
+/// the fake lock-free scratch of the whole test process, so they live as long
+/// as it does, and a static is never dropped. `atexit` is the one hook Rust
+/// gives a test binary for "the process is ending"; the handler only walks the
+/// list this file writes.
+fn remove_when_the_process_ends(path: &PathBuf) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Once;
+        static REGISTERED: Once = Once::new();
+        REGISTERED.call_once(|| {
+            // SAFETY: the handler takes the mutex below with `try_lock` and only
+            // removes directories this file created, so it cannot deadlock and
+            // cannot touch a path it was not given.
+            unsafe { libc::atexit(remove_the_directories_this_process_made) };
+        });
+    }
+    if let Ok(mut made) = MADE.lock() {
+        made.push(path.clone());
+    }
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn remove_the_directories_this_process_made() {
+    let Ok(made) = MADE.try_lock() else {
+        return;
+    };
+    for path in made.iter() {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
 
 /// The `~/.blazer` a test build gets instead of the real one: a directory of
