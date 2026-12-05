@@ -436,7 +436,7 @@ pub(super) fn complete_session_pair(
                 // local model answered a ChatGPT conversation. No provider is
                 // invented — the pair goes to the person's selector instead.
                 2.. => {
-                    if provider == blazer_core::session::MODEL_AGNOSTIC_PROVIDER_ID {
+                    if blazer_core::session::is_model_agnostic_provider(&provider) {
                         None
                     } else {
                         Some(provider)
@@ -718,6 +718,34 @@ mod pair_tests {
                 pair("inkling-2-mini", "local")
             ),
             pair("modelo-nuevo", "local")
+        );
+    }
+
+    /// A session written before the rename names the box where these say
+    /// `local`. It is the same provider under another spelling, so the same
+    /// rule applies: several providers answer to the model, and keeping a name
+    /// that says nothing about who ran is how the local model answered a
+    /// ChatGPT conversation. The pair goes to the selector.
+    #[test]
+    fn an_ambiguous_pair_naming_the_old_provider_id_goes_to_the_selector_too() {
+        let mut state = with_chatgpt();
+        state.providers.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "openai", "label": "OpenAI", "provider": "openai", "baseUrl": "u",
+                "activeModel": "gpt-6.2-sol", "models": ["gpt-6.2-sol"]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            complete_session_pair(
+                Some("gpt-6.2-sol"),
+                // blazer-lint: private-name: the id an older install wrote
+                Some("aura"),
+                Some(&state),
+                pair("inkling-2-mini", "local")
+            ),
+            (Some("gpt-6.2-sol".to_string()), None),
+            "the old name is the model-agnostic provider, not a provider of its own"
         );
     }
 

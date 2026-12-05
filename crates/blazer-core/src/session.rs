@@ -1184,20 +1184,42 @@ pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModel
 /// names another one keeps what it says.
 pub const MODEL_AGNOSTIC_PROVIDER_ID: &str = "local";
 
+/// The other names this installation has given the provider above.
+///
+/// The box this repository was born on used to write its own name here, and a
+/// transcript, a `client.toml` or a `providers.json` from before lote 96 still
+/// says it. Those are the person's files and nobody is rewriting them, so the
+/// name keeps meaning what it meant: the provider that answers to any model,
+/// and therefore a pair naming it says nothing about who ran.
+pub const LEGACY_PROVIDER_IDS: &[&str] = &["aura"]; // blazer-lint: private-name: an old id
+
+/// Whether `provider_id` is a name the model-agnostic provider answers to —
+/// today's, or one an older installation wrote.
+pub fn is_model_agnostic_provider(provider_id: &str) -> bool {
+    provider_id == MODEL_AGNOSTIC_PROVIDER_ID
+        || LEGACY_PROVIDER_IDS.contains(&provider_id.trim())
+}
+
 /// Repair a pair whose provider provably did not run that model.
 ///
 /// The row of an answer carries both halves of the pair that PRODUCED it, so a
 /// transcript that says `(gpt-6.2-sol, chatgpt)` somewhere says who really ran
 /// it — and that is worth more than the pair a broken writer left in the
-/// metadata. Only `local` is treated as broken, and only when the transcript
-/// names another provider for the same model: anything else keeps what was
-/// recorded, because a pair nobody can check is still the pair that was
-/// chosen.
+/// metadata. Only the model-agnostic provider — `local`, under the name this
+/// installation gives it and the one it used to write
+/// (`is_model_agnostic_provider`) — is treated as broken, and only when the
+/// transcript names another provider for the same model: anything else keeps
+/// what was recorded, because a pair nobody can check is still the pair that
+/// was chosen.
 fn repaired_pair(entries: &[SessionEntry], mut pair: SessionModelPair) -> SessionModelPair {
     let Some(model) = pair.model.clone() else {
         return pair;
     };
-    if pair.provider_id.as_deref() != Some(MODEL_AGNOSTIC_PROVIDER_ID) {
+    if !pair
+        .provider_id
+        .as_deref()
+        .is_some_and(is_model_agnostic_provider)
+    {
         return pair;
     }
     let repaired = entries.iter().rev().find_map(|entry| {
@@ -1213,7 +1235,7 @@ fn repaired_pair(entries: &[SessionEntry], mut pair: SessionModelPair) -> Sessio
             return None;
         }
         non_empty_owned(provider.as_deref())
-            .filter(|provider| provider != MODEL_AGNOSTIC_PROVIDER_ID)
+            .filter(|provider| !is_model_agnostic_provider(provider))
     });
     if let Some(provider) = repaired {
         pair.provider_id = Some(provider);
@@ -5152,6 +5174,44 @@ mod session_model_pair_tests {
             "the last provider that really answered with that model, not the one \
              a broken writer stamped"
         );
+    }
+
+    /// The same repair for a transcript written before the box had a neutral
+    /// name: the metadata carries the id an older installation wrote, and the
+    /// transcript still says who really answered with that model.
+    #[test]
+    fn a_pair_naming_the_old_provider_id_is_repaired_like_the_local_one() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "de-antes",
+            &[
+                // blazer-lint: private-name: the id an older install wrote
+                r#"{"type":"session_meta","model":"gpt-6.2-sol","provider_id":"aura","ts":"2026-11-20T10:02:01Z"}"#,
+                r#"{"type":"user","content":"sigues?","ts":"2026-11-20T11:07:32Z"}"#,
+                r#"{"type":"assistant","content":"claro","ts":"2026-11-20T11:07:40Z","model":"gpt-6.2-sol","provider":"chatgpt"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "de-antes");
+        assert_eq!(pair.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(
+            pair.provider_id.as_deref(),
+            Some("chatgpt"),
+            "a pair naming the box says as little about who ran as one naming `local`"
+        );
+    }
+
+    /// The old name is a whole id, not a prefix: `localhost` is a provider
+    /// somewhere, and treating it as this one would rewrite a pair nobody
+    /// asked about.
+    #[test]
+    fn only_the_whole_old_id_is_the_model_agnostic_provider() {
+        assert!(is_model_agnostic_provider(MODEL_AGNOSTIC_PROVIDER_ID));
+        assert!(is_model_agnostic_provider("aura")); // blazer-lint: private-name: the old id
+        assert!(!is_model_agnostic_provider("localhost"));
+        assert!(!is_model_agnostic_provider("chatgpt"));
+        assert!(!is_model_agnostic_provider(""));
     }
 
     /// Nothing in the transcript says who ran it: the pair stays as recorded.

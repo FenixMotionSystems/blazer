@@ -5664,6 +5664,18 @@ mod openai_compat_tests {
         );
     }
 
+    /// The `server_url` of a `client.toml` written before the rename points at
+    /// the machine's old DNS entry. It is a URL and nothing rewrites it: the
+    /// relay dials the address the person's file has, whatever it is called.
+    #[test]
+    fn a_server_url_naming_the_old_host_still_resolves_to_itself() {
+        let host = "server"; // blazer-lint: private-name: the host an older client.toml carries
+        assert_eq!(
+            server_relay_base_url(&format!("http://{host}:8181")).unwrap(),
+            format!("http://{host}:8181/v1")
+        );
+    }
+
     #[test]
     fn server_relay_provider_config_is_keyless_openai_compat() {
         let config = server_relay_provider_config("http://server:8181", "qwen3.6-35b").unwrap();
@@ -11110,20 +11122,35 @@ mod stream_limit_tests {
         assert_eq!(limits.silence, Duration::from_secs(600));
     }
 
+    /// A `providers.json` written by an older installation: the fields it did
+    /// not have read as absent, and the `id` it chose reads back exactly as it
+    /// was written.
+    ///
+    /// The ids in those files are the person's, not this repository's: renaming
+    /// the machine (lote 96) renames no provider, which is the half of the
+    /// compatibility that no code has to write. The two literals below keep the
+    /// old name on purpose, for that reason and no other.
     #[test]
-    fn an_old_providers_json_without_the_new_fields_still_loads() {
+    fn an_old_providers_json_still_loads_with_the_id_it_was_written_with() {
         let entry: DirectProviderCatalogEntry = serde_json::from_str(
+            // blazer-lint: private-name: the id an older install wrote
             r#"{"id":"aura","baseUrl":"http://server:8080/v1","source":"lan"}"#,
         )
         .unwrap();
         assert_eq!(entry.first_byte_timeout_secs, None);
         assert_eq!(entry.silence_timeout_secs, None);
         let tuned: DirectProviderCatalogEntry = serde_json::from_str(
+            // blazer-lint: private-name: the same file, after a later upgrade
             r#"{"id":"aura","baseUrl":"http://server:8080/v1","firstByteTimeoutSecs":900,"silenceTimeoutSecs":240}"#,
         )
         .unwrap();
         assert_eq!(tuned.first_byte_timeout_secs, Some(900));
         assert_eq!(tuned.silence_timeout_secs, Some(240));
+        assert_eq!(
+            (entry.id.as_str(), tuned.id.as_str()),
+            ("aura", "aura"), // blazer-lint: private-name: read back as written, never renamed
+            "an id belongs to the file it came from"
+        );
     }
 }
 
