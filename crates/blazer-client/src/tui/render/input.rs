@@ -16,6 +16,28 @@ use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
+    // A connector that answered 401 is waiting for the person, and this is the
+    // row that says so: above the box, always visible, and what the bare Enter
+    // acts on (`handle_submit`). The box itself keeps its own rows.
+    let area = match app.mcp_sign_in_notice() {
+        Some(notice) if area.height > 3 => {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(3)])
+                .split(area);
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" {notice}"),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                split[0],
+            );
+            split[1]
+        }
+        _ => area,
+    };
     let mode_str = app
         .active_session()
         .map(|s| s.mode.as_str().to_string())

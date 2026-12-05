@@ -96,6 +96,23 @@ impl App {
 
     fn raise_mcp_toast(&mut self, event: McpEvent) {
         let (kind, server, message) = match event {
+            // A connector that wants a sign-in is not news that scrolls away:
+            // it waits on the line above the input, and that line is the
+            // notice. A toast on top would be the same news twice.
+            McpEvent::AuthRequired { server } => {
+                if !self.mcp_sign_ins.iter().any(|waiting| waiting == &server) {
+                    self.mcp_sign_ins.push(server);
+                }
+                return;
+            }
+            McpEvent::Authenticated { server } => {
+                self.mcp_sign_ins.retain(|waiting| waiting != &server);
+                (
+                    ToastKind::Success,
+                    server,
+                    i18n::t_simple(&self.lang, "mcp-toast-recovered").into_owned(),
+                )
+            }
             McpEvent::Lost { server, error } => (
                 ToastKind::Warning,
                 server,
@@ -121,6 +138,13 @@ impl App {
             ),
         };
         self.toasts.push(kind, format!("MCP · {server}"), message);
+    }
+
+    /// What the line above the input says: the first connector waiting for a
+    /// sign-in, by name, and what the person can do about it.
+    pub(super) fn mcp_sign_in_notice(&self) -> Option<String> {
+        let name = self.mcp_sign_ins.first()?;
+        Some(i18n::t(&self.lang, "mcp-sign-in-notice", &[("name", &name)]).into_owned())
     }
 
     pub(super) fn format_local_mcp_status(&self) -> String {
@@ -235,6 +259,11 @@ impl App {
             }
         });
 
+        // The browser is open, so the notice above the input has done its job:
+        // the login finishes on its own when it comes back, and the manager
+        // says so with an `Authenticated` event. A login that could not start
+        // keeps its name on the list, so Enter is still the way to try again.
+        self.mcp_sign_ins.retain(|waiting| waiting != &name);
         i18n::t(
             &lang,
             "mcp-login-local-started",
@@ -334,5 +363,146 @@ mod project_scope_tests {
         let (nowhere, _) = local_mcp_servers(None);
         assert!(!nowhere.contains_key("kicad"));
         assert!(!nowhere.contains_key("correo"));
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    /// A connector that answered 401 waits on the line above the input, with
+    /// the sentence the person reads, until the login comes back. It is the
+    /// manager's `AuthRequired` and `Authenticated` that move it, and nothing
+    /// else: the TUI never guesses that a server wants a sign-in.
+    #[test]
+    fn a_connector_that_wants_a_sign_in_waits_on_the_line_and_leaves_when_it_is_in() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.raise_mcp_toast(McpEvent::AuthRequired {
+            server: "linear".to_string(),
+        });
+        assert_eq!(app.mcp_sign_ins, vec!["linear".to_string()]);
+        assert_eq!(
+            app.mcp_sign_in_notice().as_deref(),
+            Some("El conector linear pide iniciar sesión. Pulsa Enter para abrir el navegador.")
+        );
+
+        app.lang = i18n::lang_en();
+        assert_eq!(
+            app.mcp_sign_in_notice().as_deref(),
+            Some("Connector linear needs you to sign in. Press Enter to open your browser.")
+        );
+
+        app.raise_mcp_toast(McpEvent::Authenticated {
+            server: "linear".to_string(),
+        });
+        assert!(
+            app.mcp_sign_ins.is_empty(),
+            "the notice outlived the login: {:?}",
+            app.mcp_sign_ins
+        );
+        assert!(app.mcp_sign_in_notice().is_none());
+    }
+
+    /// The same server saying it twice is one line, not two: a recovery loop
+    /// that hits a 401 every attempt must not stack notices.
+    #[test]
+    fn the_same_connector_asking_again_waits_once() {
+        let mut app = App::default();
+        for _ in 0..3 {
+            app.raise_mcp_toast(McpEvent::AuthRequired {
+                server: "linear".to_string(),
+            });
+        }
+        assert_eq!(app.mcp_sign_ins, vec!["linear".to_string()]);
+    }
+
+    /// Two connectors waiting: the line names the first, and a login for one
+    /// leaves the other waiting.
+    #[test]
+    fn two_connectors_waiting_are_two_and_one_leaves_the_other() {
+        let mut app = App::default();
+        app.raise_mcp_toast(McpEvent::AuthRequired {
+            server: "linear".to_string(),
+        });
+        app.raise_mcp_toast(McpEvent::AuthRequired {
+            server: "cloudflare".to_string(),
+        });
+        assert_eq!(
+            app.mcp_sign_ins,
+            vec!["linear".to_string(), "cloudflare".to_string()]
+        );
+        assert!(
+            app.mcp_sign_in_notice()
+                .is_some_and(|notice| notice.contains("linear")),
+            "the line does not name the first connector waiting"
+        );
+        app.raise_mcp_toast(McpEvent::Authenticated {
+            server: "linear".to_string(),
+        });
+        assert_eq!(app.mcp_sign_ins, vec!["cloudflare".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod sign_in_enter_tests {
+    use super::*;
+
+    /// Enter has two jobs on that line: with the box empty it opens the
+    /// browser, and with text in it the text is a message. Nobody loses a
+    /// question because a connector asked for a login.
+    #[tokio::test]
+    async fn a_bare_enter_is_the_notice_and_typed_text_is_still_a_message() {
+        let mut app = App::default();
+        app.mcp_sign_ins = vec!["linear".to_string()];
+
+        {
+            let session = app.active_session_mut().expect("a session");
+            session.input = "una pregunta".into();
+            session.input_cursor = session.input.len();
+        }
+        app.handle_submit().await;
+        assert_eq!(
+            app.mcp_sign_ins,
+            vec!["linear".to_string()],
+            "typing a message was taken as a login"
+        );
+        let queued = app.command_queue().drain().iter().any(|command| match command {
+            blazer_core::command_queue::QueuedCommand::UserMessage(text)
+            | blazer_core::command_queue::QueuedCommand::UserTurn { text, .. } => {
+                text.contains("una pregunta")
+            }
+            _ => false,
+        });
+        let in_the_chat = app
+            .active_session()
+            .expect("a session")
+            .messages
+            .iter()
+            .any(|message| message.content.contains("una pregunta"));
+        assert!(queued || in_the_chat, "the typed text went nowhere");
+
+        // A bare Enter is the notice's key. There is no manager here, so the
+        // login cannot start and what the person gets is the state of this
+        // machine's MCP — but a turn is not started, which is the point.
+        let before = app
+            .active_session()
+            .expect("a session")
+            .messages
+            .len();
+        app.handle_submit().await;
+        let messages = &app.active_session().expect("a session").messages;
+        assert_eq!(
+            messages.len(),
+            before + 1,
+            "a bare Enter did not answer the notice"
+        );
+        assert!(
+            messages
+                .last()
+                .is_some_and(|message| message.content.contains("MCP")),
+            "the answer is not about the connector: {:?}",
+            messages.last().map(|message| &message.content)
+        );
     }
 }
