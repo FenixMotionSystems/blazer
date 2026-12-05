@@ -87,6 +87,12 @@ const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
     // problem — the 2026-11-13 case, where the real cause was a 463,7 k-token
     // history against a 262 k window (see encargo 35).
     "range of input length should be",
+    // llama-server, a slot that is too small: "request (140025 tokens) exceeds
+    // the available context size (100096 tokens), try increasing it", type
+    // `exceed_context_size_error`. With fixed slots (05-12) it is the answer a
+    // turn that outgrew its slot gets.
+    "exceeds the available context",
+    "exceed_context_size_error",
 ];
 
 const RATE_LIMIT_PATTERNS: &[&str] = &[
@@ -657,6 +663,24 @@ pub fn is_retryable(kind: ProviderErrorKind) -> bool {
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
+
+    /// llama-server's own wording for a slot that is too small, copied from the
+    /// local Qwen4 server on 05-12 (`--ctx-per-slot 450000,450000,100000`). With
+    /// fixed slots this is what a turn that outgrew its slot gets back, and it
+    /// has to read as an overflow so the turn compacts and replays instead of
+    /// failing. The message alone must be enough: a client may keep only the
+    /// `message` field and drop the `n_ctx` that happens to match today.
+    #[test]
+    fn llama_server_saying_the_request_exceeds_the_available_context_is_an_overflow() {
+        let message =
+            "request (140025 tokens) exceeds the available context size (100096 tokens), try increasing it";
+        assert_eq!(
+            classify(Some(400), message),
+            ProviderErrorKind::ContextOverflow
+        );
+        let body = r#"HTTP 400: {"error":{"code":400,"message":"request (140025 tokens) exceeds the available context size (100096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":140025,"n_ctx":100096}}"#;
+        assert_eq!(classify(Some(400), body), ProviderErrorKind::ContextOverflow);
+    }
 
     /// Un 402 es saldo agotado, no un límite de ritmo ni una clave mala: esperar
     /// no lo arregla, y el mensaje que llega a la persona tiene que decir qué
