@@ -1,31 +1,15 @@
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+// The browser session's `closing` flag is the only user, and the session
+// itself is feature-gated.
+#[cfg(feature = "browser")]
+use std::sync::atomic::Ordering;
 
 #[cfg(feature = "browser")]
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 #[cfg(feature = "browser")]
 use chromiumoxide::page::ScreenshotParams;
-
-static BROWSER_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// Serializes tests that mutate the process-global browser flag, so parallel test
-/// threads (within one test binary) don't observe each other's transient state.
-/// Test-only; the product never needs it.
-#[cfg(test)]
-pub(crate) static BROWSER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub fn enable_browser() {
-    BROWSER_ENABLED.store(true, Ordering::Relaxed);
-}
-
-pub fn disable_browser() {
-    BROWSER_ENABLED.store(false, Ordering::Relaxed);
-}
-
-pub fn is_browser_enabled() -> bool {
-    BROWSER_ENABLED.load(Ordering::Relaxed)
-}
 
 // ─── Input types ──────────────────────────────────────────────────────────────
 
@@ -508,17 +492,6 @@ pub fn prepare_profile_dir(dir: &std::path::Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn enable_disable_toggle() {
-        let _g = BROWSER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        disable_browser();
-        assert!(!is_browser_enabled());
-        enable_browser();
-        assert!(is_browser_enabled());
-        disable_browser();
-        assert!(!is_browser_enabled());
-    }
 
     /// One process carries several sessions; two browsers must not launch into
     /// the same Chromium profile, or the second refuses to start and the first

@@ -1,7 +1,6 @@
 use super::bash::environment_info;
-use super::browser::is_browser_enabled;
-use super::computer_use::is_computer_use_enabled;
 use super::is_knowledge_search_available;
+use super::SessionTools;
 use blazer_common::llm::ToolMode;
 use blazer_common::{PromptWorkload, ToolType};
 
@@ -108,11 +107,16 @@ const MAIL_SKILL: &str = blazer_extras::mail::GUIDE;
 #[cfg(not(feature = "extras"))]
 const MAIL_SKILL: &str = "";
 
-fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
+fn default_prompt_tools(
+    surface: Option<&str>,
+    workload: Option<PromptWorkload>,
+    switches: SessionTools,
+) -> Vec<ToolType> {
     default_prompt_tools_for(
         surface,
         workload,
         &blazer_common::connectors::ConnectorsConfig::load(),
+        switches,
     )
 }
 
@@ -127,13 +131,14 @@ fn default_prompt_tools_for(
     surface: Option<&str>,
     workload: Option<PromptWorkload>,
     connectors: &blazer_common::connectors::ConnectorsConfig,
+    switches: SessionTools,
 ) -> Vec<ToolType> {
     ToolType::all()
         .iter()
         .filter(|tool| should_expose_in_prompt(tool, surface, workload, false))
         .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
-        .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
-        .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
+        .filter(|tool| !is_computer_use_tool(tool) || switches.computer_use)
+        .filter(|tool| !is_browser_tool(tool) || switches.browser)
         // Offering a tool that can only answer "this runtime has no RAG" wastes
         // a turn; the TUI in direct mode has none at all.
         .filter(|tool| !is_knowledge_tool(tool) || is_knowledge_search_available())
@@ -302,6 +307,15 @@ fn should_expose_in_prompt(
             | ToolType::Glob
             | ToolType::Bash
             | ToolType::Git
+            // Desktop automation, offered only when the session turned it on
+            // (filtered below). It was missing from this list, so `/computer-use`
+            // turned on a switch that changed nothing (lote 110).
+            | ToolType::Screenshot
+            | ToolType::MouseMove
+            | ToolType::MouseClick
+            | ToolType::KeyPress
+            | ToolType::TypeText
+            | ToolType::DesktopUi
             | ToolType::ReadTaskOutput
             | ToolType::WaitTask
             | ToolType::KillTask
@@ -452,10 +466,14 @@ fn research_from_host_manifest(manifest: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> {
+pub fn prompt_tools_from_host_manifest(
+    manifest: Option<&str>,
+    switches: SessionTools,
+) -> Vec<ToolType> {
     prompt_tools_from_host_manifest_for(
         manifest,
         &blazer_common::connectors::ConnectorsConfig::load(),
+        switches,
     )
 }
 
@@ -465,9 +483,10 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
 pub(crate) fn prompt_tools_from_host_manifest_for(
     manifest: Option<&str>,
     connectors: &blazer_common::connectors::ConnectorsConfig,
+    switches: SessionTools,
 ) -> Vec<ToolType> {
     let Some(manifest) = manifest else {
-        return default_prompt_tools_for(None, None, connectors);
+        return default_prompt_tools_for(None, None, connectors, switches);
     };
 
     let surface = surface_from_host_manifest(manifest);
@@ -502,15 +521,15 @@ pub(crate) fn prompt_tools_from_host_manifest_for(
         })
         .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn))
         .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
-        .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
-        .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
+        .filter(|tool| !is_computer_use_tool(tool) || switches.computer_use)
+        .filter(|tool| !is_browser_tool(tool) || switches.browser)
         // Offering a tool that can only answer "this runtime has no RAG" wastes
         // a turn; the TUI in direct mode has none at all.
         .filter(|tool| !is_knowledge_tool(tool) || is_knowledge_search_available())
         .collect::<Vec<_>>();
 
     if tools.is_empty() {
-        tools = default_prompt_tools_for(surface.as_deref(), workload, connectors);
+        tools = default_prompt_tools_for(surface.as_deref(), workload, connectors, switches);
     }
 
     tools
@@ -571,7 +590,10 @@ pub fn build_tool_definitions_for_mode_on(
 ) -> String {
     let env = environment_info();
     let tool_list = if available_tools.is_empty() {
-        default_prompt_tools(None, None)
+        // Nothing was offered: the fallback list is every tool this build has,
+        // with the two session doors closed, because no session here said
+        // otherwise.
+        default_prompt_tools(None, None, SessionTools::CLOSED)
     } else {
         available_tools.to_vec()
     };
@@ -1075,7 +1097,7 @@ mod tests {
             "tools": { "available": available },
         })
         .to_string();
-        let tools = prompt_tools_from_host_manifest(Some(&manifest));
+        let tools = prompt_tools_from_host_manifest(Some(&manifest), SessionTools::CLOSED);
         assert!(tools.contains(&ToolType::GenerateImage), "{tools:?}");
         assert!(tools.contains(&ToolType::GenerateVideo), "{tools:?}");
         let prompt = build_tool_definitions(None, &tools);
@@ -1095,7 +1117,7 @@ mod tests {
     #[test]
     fn the_designer_gets_its_two_tools_and_none_of_the_working_agents_rules() {
         let manifest = crate::agent::designer::manifest().to_string();
-        let tools = prompt_tools_from_host_manifest(Some(&manifest));
+        let tools = prompt_tools_from_host_manifest(Some(&manifest), SessionTools::CLOSED);
         assert_eq!(tools, crate::agent::designer::TOOLS.to_vec(), "{tools:?}");
 
         let prompt = build_tool_definitions_for_mode_on(
@@ -1233,7 +1255,7 @@ mod tests {
                 {"id": "skill_refine"}, {"id": "knowledge_search"}
             ] }
         }"#;
-        let tools = prompt_tools_from_host_manifest(Some(manifest));
+        let tools = prompt_tools_from_host_manifest(Some(manifest), SessionTools::CLOSED);
         for expected in [
             ToolType::WorkspaceExec,
             ToolType::WorkspacePersist,
@@ -1268,7 +1290,7 @@ mod tests {
             "runtime": { "surface": "web", "workload": "chat" },
             "tools": { "available": [ {"id": "workspace_exec"} ] }
         }"#;
-        let tools = prompt_tools_from_host_manifest(Some(manifest));
+        let tools = prompt_tools_from_host_manifest(Some(manifest), SessionTools::CLOSED);
         assert!(!tools.contains(&ToolType::Bash));
         assert!(!tools.contains(&ToolType::OracleCall));
         assert!(!tools.contains(&ToolType::SubAgent));
@@ -1276,7 +1298,7 @@ mod tests {
 
     #[test]
     fn default_direct_tools_include_ask_user() {
-        let tools = default_prompt_tools(None, Some(PromptWorkload::Coding));
+        let tools = default_prompt_tools(None, Some(PromptWorkload::Coding), SessionTools::CLOSED);
         assert!(tools.contains(&ToolType::AskUser));
     }
 
@@ -1288,7 +1310,11 @@ mod tests {
         // was drift from before the web ask-user flow existed — the mismatch
         // meant the parser allowlist silently dropped a tool the model was
         // told it has.
-        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        let tools = default_prompt_tools(
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            SessionTools::CLOSED,
+        );
         assert!(tools.contains(&ToolType::AskUser));
     }
 
@@ -1302,7 +1328,11 @@ mod tests {
         // Forced for this test's thread only, so no other test sees it.
         let previous = super::super::set_knowledge_available_for_test(false);
 
-        let without = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        let without = default_prompt_tools(
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            SessionTools::CLOSED,
+        );
         assert!(!without.contains(&ToolType::KnowledgeSearch));
         assert!(!without.contains(&ToolType::KnowledgeRead));
         // Only the knowledge tools go away; the rest of the toolset is intact.
@@ -1311,7 +1341,11 @@ mod tests {
         assert!(without.contains(&ToolType::AskUser));
 
         super::super::set_knowledge_available_for_test(true);
-        let with = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        let with = default_prompt_tools(
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            SessionTools::CLOSED,
+        );
         assert!(with.contains(&ToolType::KnowledgeSearch));
         assert!(with.contains(&ToolType::KnowledgeRead));
 
@@ -1359,7 +1393,7 @@ mod tests {
                 {"id": "plan_write"}, {"id": "plan_edit"}, {"id": "web_search"}, {"id": "read_file"}
             ] }
         }"#;
-        let tools = prompt_tools_from_host_manifest(Some(research_manifest));
+        let tools = prompt_tools_from_host_manifest(Some(research_manifest), SessionTools::CLOSED);
         assert!(tools.contains(&ToolType::PlanWrite), "{tools:?}");
         assert!(tools.contains(&ToolType::PlanEdit), "{tools:?}");
         assert!(tools.contains(&ToolType::WebSearch), "{tools:?}");
@@ -1370,7 +1404,7 @@ mod tests {
                 {"id": "plan_write"}, {"id": "web_search"}
             ] }
         }"#;
-        let plain = prompt_tools_from_host_manifest(Some(plain_manifest));
+        let plain = prompt_tools_from_host_manifest(Some(plain_manifest), SessionTools::CLOSED);
         assert!(!plain.contains(&ToolType::PlanWrite), "{plain:?}");
         assert!(plain.contains(&ToolType::WebSearch), "{plain:?}");
     }
@@ -1403,7 +1437,7 @@ mod tests {
                 {"id": "propose_plan"}, {"id": "plan_write"}, {"id": "ask_user"}
             ] }
         }"#;
-        let tools = prompt_tools_from_host_manifest(Some(research_manifest));
+        let tools = prompt_tools_from_host_manifest(Some(research_manifest), SessionTools::CLOSED);
         assert!(tools.contains(&ToolType::ProposePlan), "{tools:?}");
         // ask_user stays: a genuine clarification is still its job. What it no
         // longer does is approve anything.
@@ -1449,31 +1483,51 @@ mod tests {
 
     #[test]
     fn autonomous_tools_exclude_ask_user() {
-        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Autonomous));
+        let tools = default_prompt_tools(
+            Some("tui"),
+            Some(PromptWorkload::Autonomous),
+            SessionTools::CLOSED,
+        );
         assert!(!tools.contains(&ToolType::AskUser));
     }
 
     #[test]
     fn tui_tools_include_activate_goal() {
-        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
+        let tools = default_prompt_tools(
+            Some("tui"),
+            Some(PromptWorkload::Coding),
+            SessionTools::CLOSED,
+        );
         assert!(tools.contains(&ToolType::ActivateGoal));
     }
 
     #[test]
     fn web_chat_tools_exclude_activate_goal() {
-        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        let tools = default_prompt_tools(
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            SessionTools::CLOSED,
+        );
         assert!(!tools.contains(&ToolType::ActivateGoal));
     }
 
     #[test]
     fn autonomous_tools_exclude_activate_goal() {
-        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Autonomous));
+        let tools = default_prompt_tools(
+            Some("tui"),
+            Some(PromptWorkload::Autonomous),
+            SessionTools::CLOSED,
+        );
         assert!(!tools.contains(&ToolType::ActivateGoal));
     }
 
     #[test]
     fn tui_tools_exclude_canvas() {
-        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
+        let tools = default_prompt_tools(
+            Some("tui"),
+            Some(PromptWorkload::Coding),
+            SessionTools::CLOSED,
+        );
         assert!(!tools.contains(&ToolType::Canvas));
         assert!(!tools.contains(&ToolType::CanvasEdit));
     }
@@ -1676,38 +1730,55 @@ mod tests {
 
     #[test]
     fn browser_tools_hidden_when_disabled() {
-        let _g = crate::tools::browser::BROWSER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::tools::browser::disable_browser();
-        let tools = default_prompt_tools(None, Some(PromptWorkload::Coding));
+        let tools = default_prompt_tools(None, Some(PromptWorkload::Coding), SessionTools::CLOSED);
         assert!(!tools.contains(&ToolType::BrowserOpen));
         assert!(!tools.contains(&ToolType::BrowserClose));
     }
 
     #[test]
     fn browser_tools_hidden_from_web_even_if_enabled() {
-        let _g = crate::tools::browser::BROWSER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::tools::browser::enable_browser();
-        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        let on = SessionTools {
+            browser: true,
+            ..SessionTools::CLOSED
+        };
+        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat), on);
         assert!(!tools.contains(&ToolType::BrowserOpen));
-        crate::tools::browser::disable_browser();
     }
 
     #[test]
     fn browser_tools_exposed_when_enabled_on_tui() {
-        let _g = crate::tools::browser::BROWSER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::tools::browser::enable_browser();
-        let tools = default_prompt_tools(Some("tui"), None);
+        let on = SessionTools {
+            browser: true,
+            ..SessionTools::CLOSED
+        };
+        let tools = default_prompt_tools(Some("tui"), None, on);
         assert!(tools.contains(&ToolType::BrowserOpen));
         assert!(tools.contains(&ToolType::BrowserScreenshot));
         assert!(tools.contains(&ToolType::BrowserSnapshot));
         assert!(tools.contains(&ToolType::BrowserClickAx));
-        crate::tools::browser::disable_browser();
+    }
+
+    /// Computer use is the session's other door, and it had no way into the
+    /// prompt at all: the working agent's allowlist never named the desktop
+    /// tools (lote 110).
+    #[test]
+    fn computer_use_tools_ride_with_the_switch_that_opens_them() {
+        let on = SessionTools {
+            computer_use: true,
+            ..SessionTools::CLOSED
+        };
+        let with = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding), on);
+        assert!(with.contains(&ToolType::Screenshot), "{with:?}");
+        assert!(with.contains(&ToolType::DesktopUi), "{with:?}");
+        let without = default_prompt_tools(
+            Some("tui"),
+            Some(PromptWorkload::Coding),
+            SessionTools::CLOSED,
+        );
+        assert!(!without.contains(&ToolType::Screenshot), "{without:?}");
+        // The web chat has no desktop to drive, switch or no switch.
+        let web = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat), on);
+        assert!(!web.contains(&ToolType::Screenshot), "{web:?}");
     }
 
     #[test]
@@ -1784,9 +1855,19 @@ mod tests {
     #[test]
     fn youtube_tools_exposed_across_surfaces_when_switched_on_and_inject_guide() {
         let web_tools =
-            default_prompt_tools_for(Some("web"), Some(PromptWorkload::Chat), &youtube_on());
+            default_prompt_tools_for(
+                Some("web"),
+                Some(PromptWorkload::Chat),
+                &youtube_on(),
+                SessionTools::CLOSED,
+            );
         let tui_tools =
-            default_prompt_tools_for(Some("tui"), Some(PromptWorkload::Coding), &youtube_on());
+            default_prompt_tools_for(
+                Some("tui"),
+                Some(PromptWorkload::Coding),
+                &youtube_on(),
+                SessionTools::CLOSED,
+            );
         for expected in [
             ToolType::YoutubeSearch,
             ToolType::YoutubeInspect,
@@ -1806,7 +1887,12 @@ mod tests {
     #[test]
     fn without_extras_a_switched_on_connector_is_not_offered() {
         let tools =
-            default_prompt_tools_for(Some("web"), Some(PromptWorkload::Chat), &youtube_on());
+            default_prompt_tools_for(
+                Some("web"),
+                Some(PromptWorkload::Chat),
+                &youtube_on(),
+                SessionTools::CLOSED,
+            );
         assert!(!tools.contains(&ToolType::YoutubeSearch));
         assert!(tools.contains(&ToolType::WebSearch));
     }
@@ -1819,7 +1905,7 @@ mod tests {
             (Some("tui"), Some(PromptWorkload::Coding)),
             (None, None),
         ] {
-            let tools = default_prompt_tools_for(surface, workload, &off);
+            let tools = default_prompt_tools_for(surface, workload, &off, SessionTools::CLOSED);
             assert!(
                 !tools
                     .iter()
@@ -1831,10 +1917,12 @@ mod tests {
         }
         // The server's manifest lists it as available; the switch still wins.
         let manifest = r#"{"surface":"web","tools":{"available":[{"id":"web_search"},{"id":"youtube_search"}]}}"#;
-        let from_manifest = prompt_tools_from_host_manifest_for(Some(manifest), &off);
+        let from_manifest =
+            prompt_tools_from_host_manifest_for(Some(manifest), &off, SessionTools::CLOSED);
         assert!(from_manifest.contains(&ToolType::WebSearch));
         assert!(!from_manifest.contains(&ToolType::YoutubeSearch));
-        let on = prompt_tools_from_host_manifest_for(Some(manifest), &youtube_on());
+        let on =
+            prompt_tools_from_host_manifest_for(Some(manifest), &youtube_on(), SessionTools::CLOSED);
         assert_eq!(
             on.contains(&ToolType::YoutubeSearch),
             crate::EXTRAS_COMPILED

@@ -1,12 +1,9 @@
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-// Only the cursor trackers below need this, and they are feature-gated — so the
-// import has to carry the same gate or it is either unused or missing.
+// Only the cursor trackers below need these, and they are feature-gated — so
+// the imports have to carry the same gate or they are either unused or missing.
 #[cfg(feature = "computer-use")]
-use std::sync::atomic::AtomicI32;
-
-static COMPUTER_USE_ENABLED: AtomicBool = AtomicBool::new(false);
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 // Last cursor position WE commanded. Wayland omits the real cursor from
 // screenshots (and does not expose its position to clients), but mk positions
@@ -73,18 +70,6 @@ fn draw_crosshair(img: &mut image::RgbaImage, cx: i32, cy: i32) {
             cy + (r * a.sin()).round() as i32,
         );
     }
-}
-
-pub fn enable_computer_use() {
-    COMPUTER_USE_ENABLED.store(true, Ordering::Relaxed);
-}
-
-pub fn disable_computer_use() {
-    COMPUTER_USE_ENABLED.store(false, Ordering::Relaxed);
-}
-
-pub fn is_computer_use_enabled() -> bool {
-    COMPUTER_USE_ENABLED.load(Ordering::Relaxed)
 }
 
 // ─── Input types ───────────────────────────────────────────────────────────
