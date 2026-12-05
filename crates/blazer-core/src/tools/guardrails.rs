@@ -491,21 +491,42 @@ fn lex(input: &str) -> Vec<Tok> {
                 while let Some(q) = chars.next() {
                     match q {
                         '"' => break,
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                word.push(n);
+                        // Inside double quotes a backslash only escapes these
+                        // five; anywhere else it is the Windows separator
+                        // (`"C:\Users\ana"`) and has to survive, or the path
+                        // stops naming the place it protects. Same rule as
+                        // `bash_classifier::lex`.
+                        '\\' => match chars.peek().copied() {
+                            Some(n) if matches!(n, '"' | '\\' | '$' | '`') || n == '\n' => {
+                                chars.next();
+                                if n != '\n' {
+                                    word.push(n);
+                                }
                             }
-                        }
+                            _ => word.push('\\'),
+                        },
                         _ => word.push(q),
                     }
                 }
             }
             '\\' => {
                 in_word = true;
-                if let Some(n) = chars.next() {
-                    if n != '\n' {
-                        word.push(n);
+                // A Windows separator (`C:\Users`) must survive. A backslash
+                // before a space or a shell metacharacter still escapes it.
+                match chars.peek().copied() {
+                    Some(n)
+                        if n.is_whitespace()
+                            || matches!(
+                                n,
+                                '\'' | '"' | '\\' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`'
+                            ) =>
+                    {
+                        chars.next();
+                        if n != '\n' {
+                            word.push(n);
+                        }
                     }
+                    _ => word.push('\\'),
                 }
             }
             ';' | '\n' | '|' | '&' | '(' | ')' | '`' => {
@@ -945,6 +966,50 @@ mod tests {
             workspace_root: Some(PathBuf::from("/home/ana/proyectos/app")),
             repo_root: Some(PathBuf::from("/home/ana/proyectos/app")),
         }
+    }
+
+    /// The lexer used to drop every backslash inside double quotes — and, out
+    /// of them, swallow the character after it — so `"C:\Users\ana"` named
+    /// `C:Usersana`. On Windows that is a different place, and `yolo` asks
+    /// nobody before it writes or deletes. The classifier's own lexer keeps the
+    /// separator, so the two halves of a call named different places.
+    #[test]
+    fn a_windows_path_is_one_word_with_its_backslashes() {
+        for (line, expected) in [
+            (
+                r#"Remove-Item -Recurse -Force "C:\Users\ana""#,
+                r"C:\Users\ana",
+            ),
+            (
+                r#"Remove-Item -Recurse -Force C:\Users\ana"#,
+                r"C:\Users\ana",
+            ),
+            (
+                r#"Remove-Item -Recurse -Force "C:\Program Files (x86)\Blazer""#,
+                r"C:\Program Files (x86)\Blazer",
+            ),
+        ] {
+            let words: Vec<String> = lex(line)
+                .into_iter()
+                .filter_map(|tok| match tok {
+                    Tok::Word(word) => Some(word),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                words.last().map(String::as_str),
+                Some(expected),
+                "the path in {line} must be one word: {words:?}"
+            );
+        }
+        // A backslash before a space or a metacharacter still escapes it: the
+        // rule that made `rm\ -rf` work has to keep working.
+        let words: Vec<String> = lex(r"rm foo\ bar").into_iter().filter_map(|tok| match tok {
+            Tok::Word(word) => Some(word),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(words, vec!["rm".to_string(), "foo bar".to_string()]);
     }
 
     fn bash(cmd: &str) -> Option<String> {
