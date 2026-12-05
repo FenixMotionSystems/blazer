@@ -84,12 +84,9 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 # crate's tests cannot write the real `~/.blazer` or leave the process
 # (browser, desktop notices, clipboard). See
 # `blazer_common::machine_guard`; a normal build leaves the feature off.
-blazer-common = { path = "../blazer-common", features = [
-    "test-barrier",
-    # The fake llama.cpp-style provider the cancellation tests count streams
-    # with (`blazer_common::fake_llama`).
-    "test-support",
-] }
+# `test-support` is the fake llama.cpp-style provider the cancellation tests
+# count open streams with (`blazer_common::fake_llama`).
+blazer-common = { path = "../blazer-common", features = ["test-barrier", "test-support"] }
 tempfile = "3"
 # A real TLS server in the remote-link test, with a certificate of its own.
 rustls = "0.23"
