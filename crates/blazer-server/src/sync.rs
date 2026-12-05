@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn push_then_pull_roundtrip_with_assets_and_selective() {
-        let tmp = std::env::temp_dir().join(format!("blazer-sync-{}", uuid::Uuid::new_v4()));
+        let tmp = blazer_common::machine_guard::unique_temp_path("blazer-sync");
         let dest = tmp.join("slug");
         std::fs::create_dir_all(&dest).unwrap();
 
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn push_conflict_newest_wins_and_identical_is_noop() {
-        let tmp = std::env::temp_dir().join(format!("blazer-sync-{}", uuid::Uuid::new_v4()));
+        let tmp = blazer_common::machine_guard::unique_temp_path("blazer-sync");
         let dest = tmp.join("slug");
         std::fs::create_dir_all(&dest).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn extract_rejects_zip_slip_entry() {
-        let tmp = std::env::temp_dir().join(format!("blazer-sync-{}", uuid::Uuid::new_v4()));
+        let tmp = blazer_common::machine_guard::unique_temp_path("blazer-sync");
         std::fs::create_dir_all(&tmp).unwrap();
         // The tar *writer* refuses `..` paths, but a first segment that is not a
         // valid session id is just as unsafe (it is not rooted at a known id) and

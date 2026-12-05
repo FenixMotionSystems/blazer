@@ -1463,7 +1463,7 @@ mod tests {
     }
 
     fn temp_root() -> PathBuf {
-        std::env::temp_dir().join(format!("blazer-research-test-{}", uuid::Uuid::new_v4()))
+        blazer_common::machine_guard::unique_temp_path("blazer-research-test")
     }
 
     #[test]

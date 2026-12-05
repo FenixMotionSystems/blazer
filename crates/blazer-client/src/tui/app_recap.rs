@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn the_stored_recap_survives_a_round_trip_on_disk() {
-        let dir = std::env::temp_dir().join(format!("blazer-recap-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-recap");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("abc.recap");
         assert!(load_stored_recap(&path).is_none(), "nothing stored yet");

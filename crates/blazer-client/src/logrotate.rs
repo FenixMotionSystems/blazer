@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     fn tmp_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("blazer-logrotate-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-logrotate");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

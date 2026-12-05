@@ -3533,7 +3533,7 @@ mod session_switch_tests {
         let _home = HomeGuard::new();
         // A project that is not the one this test process was started in.
         let other_workspace =
-            std::env::temp_dir().join(format!("blazer-otro-proyecto-{}", uuid::Uuid::new_v4()));
+            blazer_common::machine_guard::unique_temp_path("blazer-otro-proyecto");
         std::fs::create_dir_all(&other_workspace).expect("the other project");
         let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
         std::fs::create_dir_all(&other_sessions).expect("its sessions dir");
@@ -3583,7 +3583,7 @@ mod session_switch_tests {
     fn a_session_from_another_folder_keeps_its_metadata_there_too() {
         let _home = HomeGuard::new();
         let other_workspace =
-            std::env::temp_dir().join(format!("blazer-otro-meta-{}", uuid::Uuid::new_v4()));
+            blazer_common::machine_guard::unique_temp_path("blazer-otro-meta");
         std::fs::create_dir_all(&other_workspace).expect("the other project");
         let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
         std::fs::create_dir_all(&other_sessions).expect("its sessions dir");
@@ -3633,7 +3633,7 @@ mod session_switch_tests {
 
         let _home = HomeGuard::new();
         let other_workspace =
-            std::env::temp_dir().join(format!("blazer-otro-cerrojo-{}", uuid::Uuid::new_v4()));
+            blazer_common::machine_guard::unique_temp_path("blazer-otro-cerrojo");
         std::fs::create_dir_all(&other_workspace).expect("the other project");
         let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
         std::fs::create_dir_all(&other_sessions).expect("its sessions dir");

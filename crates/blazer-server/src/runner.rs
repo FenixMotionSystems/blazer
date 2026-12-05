@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn durable_binding_home_active_attach_reset_and_forget() {
-        let dir = std::env::temp_dir().join(format!("blazer-bind-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-bind");
         std::fs::create_dir_all(&dir).unwrap();
         let path = bindings_file(&dir);
 
@@ -1160,7 +1160,7 @@ mod tests {
     #[test]
     fn load_bindings_migrates_legacy_flat_shape() {
         // A pre-existing flat {session: "id"} file must still load (home==active).
-        let dir = std::env::temp_dir().join(format!("blazer-bind-legacy-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-bind-legacy");
         std::fs::create_dir_all(&dir).unwrap();
         let path = bindings_file(&dir);
         std::fs::write(&path, r#"{"old-sess":"ws-legacy"}"#).unwrap();

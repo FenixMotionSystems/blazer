@@ -5698,14 +5698,7 @@ mod openai_compat_tests {
         // snapshot (which carries the xiaomi origin) and this providers file.
         // Same lock and guard as the other tests that redirect HOME.
         let _home_lock = crate::env::test_env::home_lock();
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-catalog-test-primalabs-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = crate::machine_guard::unique_temp_dir("blazer-catalog-test-primalabs");
         let _home = crate::env::test_env::HomeGuard::with_home(&dir);
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
@@ -5754,14 +5747,7 @@ mod openai_compat_tests {
     #[test]
     fn only_providers_declared_on_this_machine_are_configured() {
         let _env = lock_catalog_env();
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-configured-providers-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = crate::machine_guard::unique_temp_dir("blazer-configured-providers");
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
         std::fs::write(
@@ -5820,14 +5806,7 @@ mod openai_compat_tests {
     #[test]
     fn the_template_catalog_does_not_offer_the_users_own_ids() {
         let _env = lock_catalog_env();
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-catalog-templates-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = crate::machine_guard::unique_temp_dir("blazer-catalog-templates");
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
         std::fs::write(

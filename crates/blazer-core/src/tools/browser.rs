@@ -451,10 +451,7 @@ fn select_browser() -> anyhow::Result<DetectedBrowser> {
 /// several sessions, and a profile is single-writer: two browsers started on
 /// the same one fight over its `SingletonLock` and the second refuses to run.
 pub fn new_profile_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "blazer-browser-session-{}",
-        uuid::Uuid::new_v4()
-    ))
+    blazer_common::machine_guard::unique_temp_path("blazer-browser-session")
 }
 
 /// Whether the `SingletonLock` at `lock` was left by a Chromium that is gone.

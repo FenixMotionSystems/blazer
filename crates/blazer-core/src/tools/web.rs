@@ -2681,7 +2681,7 @@ mod tests {
     #[test]
     fn save_page_to_file_uuid_name_and_head_summary() {
         let dir =
-            std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
+            blazer_common::machine_guard::unique_temp_path("blazer-webfetch-test");
         let page = page(
             "https://example.com/docs/hello-world.html",
             "line1\nline2\nline3",
@@ -2705,7 +2705,7 @@ mod tests {
     #[test]
     fn save_page_to_file_explicit_name_and_collision_safety() {
         let dir =
-            std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
+            blazer_common::machine_guard::unique_temp_path("blazer-webfetch-test");
         let page = page("https://example.com/x", "text");
         let first = save_page_to_file(&dir, Some("003-article"), &page, None).unwrap();
         assert_eq!(

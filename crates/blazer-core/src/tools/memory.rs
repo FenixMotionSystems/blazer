@@ -2010,14 +2010,7 @@ mod project_scope_tests {
         /// test is a few hundredths of a second.
         const READINGS: usize = 2_000;
 
-        let pinned = std::env::temp_dir().join(format!(
-            "blazer-memory-pinned-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let pinned = blazer_common::machine_guard::unique_temp_path("blazer-memory-pinned");
         let root = Path::new("/tmp/p/projects/amp");
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {

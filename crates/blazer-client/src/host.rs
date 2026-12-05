@@ -12951,14 +12951,7 @@ mod tests {
     /// picture has to be the barrier's — waited out — and never the pinned one.
     #[test]
     fn the_barrier_picture_is_never_taken_while_another_test_pins_the_home() {
-        let pinned = std::env::temp_dir().join(format!(
-            "blazer-barrier-pinned-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let pinned = blazer_common::machine_guard::unique_temp_path("blazer-barrier-pinned");
         let (announce, waiting) = std::sync::mpsc::channel();
         let sibling_pin = pinned.clone();
         let sibling = std::thread::spawn(move || {

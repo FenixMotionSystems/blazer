@@ -107,6 +107,27 @@ pub fn temp_dir(name: &str) -> PathBuf {
     path
 }
 
+/// A path of this process's own under the system temp directory, one per call:
+/// `blazer-backend-test-<pid>/<n>`. It is not created; what a test puts there
+/// goes when the process does, with the directory that holds it, so a suite that
+/// has finished leaves nothing in `/tmp`.
+///
+/// This is what a test that used to spell
+/// `temp_dir().join(format!("blazer-thing-{}-{}", pid, uuid))` wants: it only
+/// ever needed a name nobody else had, and it never removed it — thousands of
+/// those were sitting in `/tmp` on 05-12.
+pub fn unique_temp_path(prefix: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    temp_dir(prefix).join(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string())
+}
+
+/// `unique_temp_path`, created: a directory of this process's own, one per call.
+pub fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let path = unique_temp_path(prefix);
+    let _ = std::fs::create_dir_all(&path);
+    path
+}
+
 /// The directories of this process that have to go when it does.
 static MADE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 

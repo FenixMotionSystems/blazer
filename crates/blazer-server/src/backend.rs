@@ -4075,7 +4075,6 @@ pub(crate) mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// One lock for the crate, not for this module.
     ///
@@ -4123,16 +4122,8 @@ pub(crate) mod tests {
     }
 
     fn unique_temp_path(name: &str) -> PathBuf {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "blazer-backend-test-{}-{}-{}",
-            std::process::id(),
-            now,
-            name
-        ))
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-backend-test");
+        dir.join(name)
     }
 
     fn local_provider(label: &str, model: &str) -> LlmConfig {

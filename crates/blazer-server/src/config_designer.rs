@@ -414,14 +414,7 @@ mod tests {
     /// entry lands in `providers.json` the reader can load, one provider richer.
     #[tokio::test]
     async fn saving_a_provider_writes_the_entry_and_a_second_save_keeps_it() {
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-config-apply-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-config-apply");
         std::fs::create_dir_all(&dir).unwrap();
         let providers = dir.join("providers.json");
         std::fs::write(
@@ -472,14 +465,7 @@ mod tests {
     /// file is exactly as it was.
     #[tokio::test]
     async fn an_invalid_draft_is_not_written() {
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-config-apply-bad-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-config-apply-bad");
         std::fs::create_dir_all(&dir).unwrap();
         let providers = dir.join("providers.json");
         std::fs::write(&providers, r#"{"providers":[]}"#).unwrap();
@@ -517,14 +503,7 @@ mod tests {
     /// which is how the panel says «esto es nuevo».
     #[test]
     fn the_draft_answer_carries_the_entry_the_file_has_now() {
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-config-envelope-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-config-envelope");
         std::fs::create_dir_all(&dir).unwrap();
         let providers = dir.join("providers.json");
         std::fs::write(

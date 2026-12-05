@@ -1048,7 +1048,7 @@ mod tests {
             archive.len()
         );
 
-        let tmp = std::env::temp_dir().join(format!("blazer-import-test-{}", uuid::Uuid::new_v4()));
+        let tmp = blazer_common::machine_guard::unique_temp_path("blazer-import-test");
         std::fs::create_dir_all(&tmp).unwrap();
         let res = extract_session_archive_capped(&archive, &tmp, 64 * 1024).await;
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1073,7 +1073,7 @@ mod tests {
             tar.finish().unwrap();
         }
         let archive = enc.finish().unwrap();
-        let tmp = std::env::temp_dir().join(format!("blazer-import-test-{}", uuid::Uuid::new_v4()));
+        let tmp = blazer_common::machine_guard::unique_temp_path("blazer-import-test");
         std::fs::create_dir_all(&tmp).unwrap();
         let id = extract_session_archive_capped(&archive, &tmp, 64 * 1024)
             .await

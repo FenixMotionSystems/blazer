@@ -2588,7 +2588,7 @@ mod truncate_tests {
 
     #[test]
     fn truncate_user_assistant_keeps_first_n_user_assistant_pairs() {
-        let dir = std::env::temp_dir().join(format!("blazer-truncate-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-truncate");
         std::fs::create_dir_all(&dir).unwrap();
         let session_id = "sess-truncate";
 
@@ -2671,7 +2671,7 @@ mod truncate_tests {
 
     #[test]
     fn truncate_user_assistant_with_keep_zero_drops_all_chat_messages() {
-        let dir = std::env::temp_dir().join(format!("blazer-truncate2-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-truncate2");
         std::fs::create_dir_all(&dir).unwrap();
         let session_id = "sess-truncate2";
         let mut store = SessionStore::new_in_dir(&dir, session_id).unwrap();
@@ -3899,7 +3899,7 @@ mod index_title_reconcile_tests {
     use super::*;
 
     fn tmp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blazer-reconcile-{}", uuid::Uuid::new_v4()));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-reconcile");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -4530,14 +4530,7 @@ mod blazer_dir_tests {
         /// hundredths of a second when the picture takes the lock.
         const PICTURES: usize = 2_000;
 
-        let pinned = std::env::temp_dir().join(format!(
-            "blazer-barrier-pinned-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let pinned = blazer_common::machine_guard::unique_temp_path("blazer-barrier-pinned");
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let siblings: Vec<_> = (0..SIBLINGS)

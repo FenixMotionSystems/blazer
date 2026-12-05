@@ -1118,14 +1118,7 @@ mod tests {
     #[test]
     fn the_create_form_offers_only_the_providers_configured_here() {
         let _home_lock = crate::tui::test_env::home_lock();
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-agent-form-providers-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-agent-form-providers");
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
         std::fs::write(

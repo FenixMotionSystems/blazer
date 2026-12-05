@@ -193,10 +193,7 @@ impl FakeOcr {
         let addr = listener.local_addr().expect("fake glmocr address");
         let base_url = format!("http://{addr}");
 
-        let staging = std::env::temp_dir().join(format!("blazer-fake-ocr-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&staging)
-            .await
-            .expect("create the OCR staging dir");
+        let staging = blazer_common::machine_guard::unique_temp_dir("blazer-fake-ocr");
 
         let calls: Arc<Mutex<Vec<OcrCall>>> = Arc::new(Mutex::new(Vec::new()));
         let in_flight = Arc::new(AtomicUsize::new(0));

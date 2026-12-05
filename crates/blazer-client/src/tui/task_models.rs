@@ -1090,14 +1090,7 @@ mod tests {
         // Same answer as the agents form: the configured subset, not the
         // world catalogue. `302ai` is a models.dev row with no endpoint here.
         let _home_lock = crate::tui::test_env::home_lock();
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-task-models-configured-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-task-models-configured");
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
         std::fs::write(
@@ -1164,14 +1157,7 @@ mod tests {
     /// blazer-common's `load_direct_provider_catalog`.
     #[test]
     fn primalabs_models_resolve_their_vision_capability_through_the_shared_catalog_loader() {
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-tui-task-models-primalabs-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-tui-task-models-primalabs");
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
         std::fs::write(

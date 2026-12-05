@@ -2959,12 +2959,8 @@ apiKey = "sk-from-options"
         let guard = crate::backend::tests::env_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let path = std::env::temp_dir().join(format!(
-            "blazer-cfg-auth-{}-{}-{name}.json",
-            std::process::id(),
-// Removed from this history: it came from another project and was rewritten later.
-        ));
-        let _ = std::fs::remove_file(&path);
+        let path = blazer_common::machine_guard::unique_temp_dir("blazer-cfg-auth")
+            .join(format!("{name}.json"));
         let override_guard = crate::backend::tests::EnvOverride::set("BLAZER_AUTH_FILE", &path);
         let mut store = blazer_common::auth::AuthStore::default();
         store.set_oauth_token(

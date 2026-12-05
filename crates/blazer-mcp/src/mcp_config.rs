@@ -145,9 +145,8 @@ mod tests {
 
     #[test]
     fn test_load_from_valid_json() {
-        let dir = std::env::temp_dir().join("cc_mcp_config_test");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("mcp.json");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("mcp.json");
 
         // Canonical on-disk shape: `mcpServers` wrapper (camelCase) with
         // snake_case inner fields, exactly what blazer-server save_default writes.
@@ -159,8 +158,6 @@ mod tests {
         let config = McpConfig::load_from(&path).unwrap();
         assert_eq!(config.mcp_servers.len(), 1);
         assert!(config.mcp_servers.contains_key("myserver"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn write_servers(path: &std::path::Path, names: &[&str]) {
@@ -182,8 +179,8 @@ mod tests {
 
     #[test]
     fn repo_configs_add_to_the_global_set_and_win_on_collision() {
-        let root = std::env::temp_dir().join("blazer_mcp_cascade_test");
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
 
         // The cross-tool `.mcp.json` contributes, and `.blazer/mcp.json` overrides
         // the same name — without either wiping servers the other declared.
@@ -204,8 +201,6 @@ mod tests {
             Some(Some("shared")),
             ".blazer/mcp.json must win the collision"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Lote 4 of the 01-12 design, task 2: the single list says where each
@@ -214,8 +209,8 @@ mod tests {
     /// given to a session of that project without dragging the global set.
     #[test]
     fn the_cascade_says_which_servers_are_the_projects() {
-        let root = std::env::temp_dir().join("blazer_mcp_origins_test");
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
         write_servers(&root.join(".mcp.json"), &["from_repo"]);
 
         let (merged, origins) = McpConfig::load_cascade_with_origins(Some(&root));
@@ -231,14 +226,12 @@ mod tests {
         let (none, none_origins) = McpConfig::load_project_only(&root.join("nowhere"));
         assert!(none.mcp_servers.is_empty());
         assert!(none_origins.is_empty());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_malformed_file_does_not_take_down_the_rest() {
-        let root = std::env::temp_dir().join("blazer_mcp_cascade_bad_test");
-        let _ = std::fs::remove_dir_all(&root);
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
 
         write_servers(&root.join(".mcp.json"), &["good"]);
         std::fs::create_dir_all(root.join(".blazer")).unwrap();
@@ -246,8 +239,6 @@ mod tests {
 
         let merged = McpConfig::load_cascade(Some(&root));
         assert!(merged.mcp_servers.contains_key("good"));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -265,9 +256,8 @@ mod tests {
 
     #[test]
     fn test_load_from_invalid_json() {
-        let dir = std::env::temp_dir().join("cc_mcp_config_test2");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("mcp.json");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("mcp.json");
 
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(b"not json").unwrap();
@@ -275,7 +265,5 @@ mod tests {
 
         let result = McpConfig::load_from(&path);
         assert!(result.is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
