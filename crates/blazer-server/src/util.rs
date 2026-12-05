@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-use blazer_core::{find_project_root, run_git, sanitize_session_preview, sanitize_session_title};
+use blazer_core::{run_git, sanitize_session_preview, sanitize_session_title};
 
 pub(crate) fn normalize_inline_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -211,15 +211,15 @@ pub(crate) fn move_dir_with_fallback(from: &std::path::Path, to: &std::path::Pat
     }
 }
 
-pub(crate) fn current_project_root() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    find_project_root(Some(&cwd))
-}
-
 /// Resolve a chat turn's project root from its slug (`agentes-phase3-knowledge-rag`:
 /// knowledge_search resolves from "the session's current project"). Returns the
 /// project dir under `projects_root` when the slug is safe and the dir exists,
 /// else None. Pure (no `AppState`) so it is unit-testable.
+///
+/// There is no second answer. A turn with no project has none: the server's own
+/// folder is where its configuration lives, not a conversation's, and a coder
+/// job that guessed it would clone and push in somebody else's repository
+/// (107 report §6.4).
 pub(crate) fn project_root_for_slug(
     projects_root: &std::path::Path,
     project: Option<&str>,

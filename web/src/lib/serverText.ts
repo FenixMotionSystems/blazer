@@ -22,6 +22,8 @@ const SERVER_TEXT_KEYS = {
   coder_server_restarted: 'serverCoderServerRestarted',
   coder_unknown_provider: 'serverCoderUnknownProvider',
   coder_stopped: 'serverCoderStopped',
+  // A coder job with no project: it clones and pushes, so it cannot guess one.
+  coder_no_project: 'serverCoderNoProject',
   // `/compact`: the two refusals the server words, and the "nothing to shrink".
   compact_needs_session: 'serverCompactNeedsSession',
   compact_busy: 'serverCompactBusy',
