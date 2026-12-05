@@ -722,13 +722,22 @@ mod pair_tests {
     }
 
     /// A session written before the rename names the box where these say
-    /// `local`. It is the same provider under another spelling, so the same
-    /// rule applies: several providers answer to the model, and keeping a name
-    /// that says nothing about who ran is how the local model answered a
-    /// ChatGPT conversation. The pair goes to the selector.
+    /// `local`: the server of an older install gave its own provider that id.
+    /// It is the same provider under another spelling, so the same rule
+    /// applies: two providers answer to the model, and keeping a name that says
+    /// nothing about who ran is how the local model answered a ChatGPT
+    /// conversation. The pair goes to the selector.
     #[test]
     fn an_ambiguous_pair_naming_the_old_provider_id_goes_to_the_selector_too() {
         let mut state = with_chatgpt();
+        let server_provider = state
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "local")
+            .expect("the server's own provider");
+        // blazer-lint: private-name: the id an older install wrote
+        server_provider.id = "aura".into();
+        state.active_provider_id = server_provider.id.clone();
         state.providers.push(
             serde_json::from_value(serde_json::json!({
                 "id": "openai", "label": "OpenAI", "provider": "openai", "baseUrl": "u",
@@ -739,7 +748,7 @@ mod pair_tests {
         assert_eq!(
             complete_session_pair(
                 Some("gpt-6.2-sol"),
-                // blazer-lint: private-name: the id an older install wrote
+                // blazer-lint: private-name: the id an older session carries
                 Some("aura"),
                 Some(&state),
                 pair("inkling-2-mini", "local")
