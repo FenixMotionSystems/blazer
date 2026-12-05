@@ -3670,7 +3670,7 @@ mod session_switch_tests {
     /// launched somewhere else.
     fn a_session_from_another_folder(id: &str) -> (std::path::PathBuf, SessionIndexEntry) {
         let other_workspace =
-            std::env::temp_dir().join(format!("blazer-otro-{}-{}", id, uuid::Uuid::new_v4()));
+            blazer_common::machine_guard::unique_temp_path(&format!("blazer-otro-{id}"));
         std::fs::create_dir_all(&other_workspace).expect("the other project");
         let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
         std::fs::create_dir_all(&other_sessions).expect("its sessions dir");

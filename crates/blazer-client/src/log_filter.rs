@@ -49,11 +49,8 @@ mod tests {
 
     /// Run `emit` with the default filter installed and return what was logged.
     fn capture(emit: impl FnOnce()) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "blazer-log-filter-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let path = blazer_common::machine_guard::unique_temp_path("blazer-log-filter")
+            .with_extension("log");
         {
             let file = std::fs::File::create(&path).expect("create capture file");
             let subscriber = tracing_subscriber::registry()
@@ -107,11 +104,8 @@ mod tests {
     #[test]
     fn asking_for_a_diagnostic_by_name_turns_it_on() {
         let directives = format!("{},blazer::keys=debug", default_directives());
-        let path = std::env::temp_dir().join(format!(
-            "blazer-log-keys-{}-{}.log",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
+        let path = blazer_common::machine_guard::unique_temp_path("blazer-log-keys")
+            .with_extension("log");
         {
             let file = std::fs::File::create(&path).expect("create capture file");
             let subscriber = tracing_subscriber::registry()

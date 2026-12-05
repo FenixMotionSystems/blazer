@@ -234,9 +234,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("blazer-doctor-{name}-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        blazer_common::machine_guard::unique_temp_dir(&format!("blazer-doctor-{name}"))
     }
 
     #[test]

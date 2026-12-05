@@ -381,17 +381,7 @@ mod tests {
     const BASE: &str = "You are Blazer. Answer in the person's language.";
 
     fn tempdir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "blazer-probe-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        blazer_common::machine_guard::unique_temp_dir(&format!("blazer-probe-{tag}"))
     }
 
     fn draft() -> Draft {

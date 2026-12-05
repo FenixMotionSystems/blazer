@@ -663,10 +663,8 @@ done
 
     /// Write a script somewhere and answer with the target that runs it.
     fn script(name: &str, body: &str) -> String {
-        let path = std::env::temp_dir().join(format!(
-            "connector-check-{}-{name}.sh",
-            std::process::id()
-        ));
+        let path = blazer_common::machine_guard::unique_temp_path(&format!("connector-check-{name}"))
+            .with_extension("sh");
         std::fs::write(&path, body).expect("the stand-in is written");
         format!("sh {}", path.display())
     }

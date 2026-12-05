@@ -393,8 +393,7 @@ mod theme_toml_tests {
     #[test]
     fn catalog_dir_entries_override_embedded_by_name() {
         // A user theme with the same name as a shipped one must WIN.
-        let dir = std::env::temp_dir().join(format!("blazer-theme-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = blazer_common::machine_guard::unique_temp_dir("blazer-theme-test");
         let toml_src = "[base]\nbg = \"#010203\"\n";
         std::fs::write(dir.join("default.toml"), toml_src).unwrap();
         std::fs::write(dir.join("mi-tema.toml"), toml_src).unwrap();
