@@ -12,6 +12,14 @@ pub mod context_tokens;
 pub mod cost;
 pub mod decision;
 pub mod env;
+/// A fake llama.cpp-style provider that counts open answer streams and records
+/// the disconnects, for the tests of every surface that cancels a turn.
+///
+/// Compiled for this crate's own tests, and for another crate's tests only when
+/// it asks for the `test-support` feature from its `[dev-dependencies]` — the
+/// same shape as `test-barrier`. A normal build never compiles it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_llama;
 pub mod generation;
 pub mod image_limits;
 pub mod ledger;

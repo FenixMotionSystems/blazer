@@ -2394,6 +2394,148 @@ mod tests {
         );
     }
 
+    /// The same stop, seen by the provider's own socket.
+    ///
+    /// The test above reads the token a fake provider exposes; that is the
+    /// relay's intention, not the disconnect. On llama.cpp only the disconnect
+    /// frees the slot (`P18`, 29-11), so this runs the real
+    /// `OpenAiCompatClient` against a fake llama.cpp that counts its open
+    /// answer streams, and drops the SSE body the surface was reading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_surface_hanging_up_closes_the_connection_to_the_provider() {
+        use blazer_common::fake_llama::{client_for, FakeLlama};
+        use blazer_common::llm::LlmProvider;
+        use futures::StreamExt;
+
+        let fake = FakeLlama::start().await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(client_for(&fake, None));
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
+        let rx = stream_with_retry(
+            provider,
+            endless_input(),
+            relay_limits(),
+            turn.cancel_token(),
+        )
+        .await;
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
+        sse.next().await.expect("the first frame arrives");
+        assert_eq!(fake.open_streams(), 1, "the provider is being read");
+        assert_eq!(fake.closed(), 0, "nothing closed while it answers");
+
+        // The surface stopped, or the tab went away: the body is dropped.
+        drop(sse);
+
+        assert!(
+            fake.wait_for_closed(1, Duration::from_secs(10)).await,
+            "the provider must see the disconnect, not just the token: open={}, closed={}",
+            fake.open_streams(),
+            fake.closed()
+        );
+        assert_eq!(fake.open_streams(), 0, "the llama.cpp slot is free");
+    }
+
+    /// Two answers in one conversation: the second must close the first's
+    /// connection *at the provider*, and never leave two generations filling
+    /// two slots — the expensive failure this exists for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_answer_in_the_same_conversation_closes_the_first_connection() {
+        use blazer_common::fake_llama::{client_for, FakeLlama};
+        use blazer_common::llm::LlmProvider;
+        use futures::StreamExt;
+
+        let fake = FakeLlama::start().await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(client_for(&fake, None));
+        let turns = Arc::new(RelayTurns::new());
+
+        let first = turns.begin(Some("conv-1"), CallKind::Session);
+        let rx = stream_with_retry(
+            provider.clone(),
+            endless_input(),
+            relay_limits(),
+            first.cancel_token(),
+        )
+        .await;
+        let mut first_frames = Box::pin(sse_stream(rx, first, blazer_common::llm::TurnState::new()));
+        first_frames.next().await.expect("the first frame arrives");
+        assert!(
+            fake.wait_for_open(1, Duration::from_secs(10)).await,
+            "the first answer is being generated"
+        );
+
+        // The same conversation answers again — a steer, a new turn, a resend.
+        let second = turns.begin(Some("conv-1"), CallKind::Session);
+        let rx = stream_with_retry(
+            provider,
+            endless_input(),
+            relay_limits(),
+            second.cancel_token(),
+        )
+        .await;
+        let mut second_frames = Box::pin(sse_stream(rx, second, blazer_common::llm::TurnState::new()));
+        second_frames.next().await.expect("the second frame arrives");
+
+        assert!(
+            fake.wait_for_closed(1, Duration::from_secs(10)).await,
+            "the answer the second one displaced must be cut at the provider: \
+             open={}, opened={}, closed={}",
+            fake.open_streams(),
+            fake.opened(),
+            fake.closed()
+        );
+        // One generation live, not two: the new answer keeps its own stream.
+        assert_eq!(fake.opened(), 2, "both answers reached the provider");
+        assert_eq!(
+            fake.open_streams(),
+            1,
+            "only the new answer is still holding a slot"
+        );
+        drop(first_frames);
+        drop(second_frames);
+    }
+
+    /// A one-shot that names the conversation is not a second answer: at the
+    /// provider's socket, neither call closes the other.
+    ///
+    /// 03-12 cut a live turn because the title and the recap travel with the
+    /// conversation's own `blazer_session_id`. The token-level test above reads
+    /// the relay's map; this reads the two sockets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_auxiliary_call_and_a_turn_keep_both_connections_open() {
+        use blazer_common::fake_llama::{client_for, FakeLlama};
+        use blazer_common::llm::LlmProvider;
+        use futures::StreamExt;
+
+        let fake = FakeLlama::start().await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(client_for(&fake, None));
+        let turns = Arc::new(RelayTurns::new());
+
+        let session = turns.begin(Some("conv-1"), CallKind::Session);
+        let rx = stream_with_retry(
+            provider.clone(),
+            endless_input(),
+            relay_limits(),
+            session.cancel_token(),
+        )
+        .await;
+        let mut turn_frames = Box::pin(sse_stream(rx, session, blazer_common::llm::TurnState::new()));
+        turn_frames.next().await.expect("the turn answers");
+
+        let aux = turns.begin(Some("conv-1"), CallKind::Aux);
+        let rx = stream_with_retry(provider, endless_input(), relay_limits(), aux.cancel_token())
+            .await;
+        let mut aux_frames = Box::pin(sse_stream(rx, aux, blazer_common::llm::TurnState::new()));
+        aux_frames.next().await.expect("the title answers");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fake.open_streams(),
+            2,
+            "both calls are still generating, neither displaced the other"
+        );
+        assert_eq!(fake.closed(), 0, "nothing was cut");
+    }
+
     /// A one-shot that names the conversation is not a second answer to it.
     ///
     /// 03-12: the title and the recap travel to the relay with the

@@ -88,7 +88,12 @@ windows-sys = { version = "0.61", features = [
 # crate's tests cannot write the real `~/.blazer` or leave the process
 # (browser, desktop notices, clipboard). See
 # `blazer_common::machine_guard`; a normal build leaves the feature off.
-blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
+blazer-common = { path = "../blazer-common", features = [
+    "test-barrier",
+    # The fake llama.cpp-style provider the cancellation tests count streams
+    # with (`blazer_common::fake_llama`).
+    "test-support",
+] }
 tokio-test = "0.4"
 tempfile = "3"
 toml.workspace = true
