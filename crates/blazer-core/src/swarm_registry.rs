@@ -406,6 +406,13 @@ impl SwarmRegistry {
         self.lock().contains_key(session_id)
     }
 
+    /// No member at all: nobody in this swarm can be reached through here any
+    /// more, so the coordinator's map entry is dead weight.
+    pub fn is_empty(&self) -> bool {
+        self.reports_in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self.lock().is_empty()
+    }
+
     /// True while at least one member is actively working (`Running`). `Idle`
     /// members are reachable but NOT working — callers must not treat them as
     /// in-flight background work.
@@ -484,22 +491,97 @@ impl SwarmRegistry {
     }
 }
 
-/// Process-global store of per-session registries. Keyed by the COORDINATOR
-/// session id, which is stable across turns on every surface.
-static SESSION_REGISTRIES: OnceLock<Mutex<HashMap<String, Arc<SwarmRegistry>>>> = OnceLock::new();
+/// The process-global map from a COORDINATOR session id to its live registry.
+///
+/// A coordinator's id is stable across turns on every surface, which is why the
+/// map is keyed by it and not by the per-turn `Agent`. A struct instead of a
+/// bare `HashMap` so the lifecycle of an entry is decided in one place: an
+/// entry is born with the session's first turn and dies when the session closes
+/// and nobody is left inside it (see [`Self::forget_if_empty`]).
+#[derive(Default)]
+pub struct SessionRegistries {
+    entries: HashMap<String, Arc<SwarmRegistry>>,
+}
+
+impl SessionRegistries {
+    /// The registry of a coordinator session, created on first use. The same
+    /// `Arc` comes back for every agent built for that session, so members stay
+    /// reachable across coordinator turns.
+    pub fn registry_for(&mut self, session_id: &str) -> Arc<SwarmRegistry> {
+        self.entries
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(SwarmRegistry::new()))
+            .clone()
+    }
+
+    /// Drop a coordinator's entry, but only once it holds no member: a swarm
+    /// that still has one is reachable only through this map, so dropping it
+    /// would strand the member. Returns whether the entry went away.
+    pub fn forget_if_empty(&mut self, session_id: &str) -> bool {
+        match self.entries.get(session_id) {
+            Some(registry) if !registry.is_empty() => false,
+            Some(_) => {
+                self.entries.remove(session_id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn contains(&self, session_id: &str) -> bool {
+        self.entries.contains_key(session_id)
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<&Arc<SwarmRegistry>> {
+        self.entries.get(session_id)
+    }
+
+    /// Every registry this process knows about.
+    pub fn values(&self) -> impl Iterator<Item = &Arc<SwarmRegistry>> {
+        self.entries.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Process-global store of per-session registries.
+static SESSION_REGISTRIES: OnceLock<Mutex<SessionRegistries>> = OnceLock::new();
+
+fn session_registries() -> &'static Mutex<SessionRegistries> {
+    SESSION_REGISTRIES.get_or_init(|| Mutex::new(SessionRegistries::default()))
+}
 
 /// Shared registry for a coordinator session. Created on first use; the same
 /// `Arc` is returned for every agent built for that session, so members stay
-/// reachable across coordinator turns. Empty entries for finished sessions are
-/// tiny (an empty map + empty outbox) and bounded by the number of sessions.
+/// reachable across coordinator turns.
 pub fn registry_for_session(session_id: &str) -> Arc<SwarmRegistry> {
-    SESSION_REGISTRIES
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    session_registries()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(session_id.to_string())
-        .or_insert_with(|| Arc::new(SwarmRegistry::new()))
-        .clone()
+        .registry_for(session_id)
+}
+
+/// Forget a coordinator session that has closed: its entry goes away as soon as
+/// no member is left in it, and stays if one is still alive.
+///
+/// The host calls this when a conversation ends (the picker's delete, the TUI
+/// closing a session). Without it the map keeps one entry per conversation the
+/// process ever answered — the leak the 109 batch fixes.
+pub fn forget_session(session_id: &str) -> bool {
+    session_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forget_if_empty(session_id)
 }
 
 /// Store-backed discovery helper for hosts that do not yet have a live
@@ -521,17 +603,33 @@ pub fn discover_persisted_swarms(
 /// injection channel, and a multi-thread tokio runtime WAITS for those blocking
 /// threads when it drops. Without closing them first, exiting the TUI hangs
 /// after printing the resume line (the double-Ctrl+C "no vuelve al prompt" bug).
-/// Registry ENTRIES are kept (Arc identity preserved); only their members are
-/// closed. Returns how many members were closed.
+/// Every entry this process holds is forgotten too: the members are gone, and
+/// the process is on its way out, so no coordinator has anything left to reach.
+/// Returns how many members were closed.
 pub fn close_all_sessions() -> usize {
     let Some(lock) = SESSION_REGISTRIES.get() else {
         return 0;
     };
-    let registries = lock.lock().unwrap_or_else(|e| e.into_inner());
-    registries
+    let mut registries = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let closed: usize = registries
         .values()
         .map(|registry| registry.shutdown_all())
-        .sum()
+        .sum();
+    registries.clear();
+    closed
+}
+
+/// Read-only peek: does this coordinator session still hold a registry in this
+/// process? Never creates an entry, so a session that never spawned anything
+/// stays absent.
+pub fn session_has_registry(session_id: &str) -> bool {
+    SESSION_REGISTRIES
+        .get()
+        .map(|lock| {
+            let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+            map.contains(session_id)
+        })
+        .unwrap_or(false)
 }
 
 /// Read-only peek: does this coordinator session currently have any RUNNING
@@ -551,14 +649,18 @@ pub fn session_has_running_members(session_id: &str) -> bool {
 /// map), returning how many were closed (0 if the session has no registry).
 /// Powers the TUI's "ESC on an already-idle coordinator" gesture: tear this one
 /// swarm down without touching other sessions or killing the app.
+///
+/// The entry goes with the members: a coordinator that closed is not a session
+/// this process has to keep a place for.
 pub fn close_session_members(session_id: &str) -> usize {
-    SESSION_REGISTRIES
-        .get()
-        .map(|lock| {
-            let map = lock.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(session_id).map_or(0, |reg| reg.close_all())
-        })
-        .unwrap_or(0)
+    let mut registries = session_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let closed = registries
+        .get(session_id)
+        .map_or(0, |reg| reg.close_all());
+    registries.forget_if_empty(session_id);
+    closed
 }
 
 #[cfg(test)]
@@ -874,11 +976,13 @@ mod tests {
         assert!(ta.is_cancelled(), "member of registry A must be cancelled");
         assert!(tb.is_cancelled(), "member of registry B must be cancelled");
         assert!(!a.is_reachable("ma") && !b.is_reachable("mb"));
-        // Registry entries survive (only their members were closed).
-        assert!(Arc::ptr_eq(
-            &a,
-            &registry_for_session("close-all-sessions-A-unique")
-        ));
+        // The Arcs the caller already holds keep working; what the process map
+        // drops is its own claim on them. Nobody is left to reach through it.
+        assert!(a.is_empty() && b.is_empty());
+        assert!(
+            !session_has_registry("close-all-sessions-A-unique"),
+            "app shutdown forgets the coordinators it closed"
+        );
     }
 
     #[test]
@@ -1141,5 +1245,116 @@ mod tests {
         let result = reg.resolve_member_id("zzz-99999");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("no reachable"));
+    }
+
+    /// The leak: one map entry per conversation the process ever answered, and
+    /// nothing ever took them out. A host that runs for weeks grows without
+    /// bound. Closing a coordinator leaves nothing behind.
+    #[test]
+    fn closing_one_hundred_coordinators_leaves_no_entries() {
+        let mut registries = SessionRegistries::default();
+        for index in 0..100 {
+            let session = format!("lote109-closed-{index}");
+            let registry = registries.registry_for(&session);
+            registry.insert(MemberHandle::new_swarm(
+                &format!("lote109-member-{index}"),
+                "execute",
+                "task",
+                dummy_tx(),
+                CancellationToken::new(),
+                None,
+            ));
+            assert_eq!(registry.close_all(), 1);
+            assert!(
+                registries.forget_if_empty(&session),
+                "a coordinator with no members left must be forgotten"
+            );
+        }
+        assert!(
+            registries.is_empty(),
+            "the map must be empty once every coordinator closed: {} entries left",
+            registries.len()
+        );
+    }
+
+    /// The other half: an entry whose swarm is still alive is not garbage. Its
+    /// members answer on a channel the map's `Arc` is what keeps reachable.
+    #[test]
+    fn a_coordinator_with_a_live_member_keeps_its_entry() {
+        let mut registries = SessionRegistries::default();
+        let session = "lote109-live-coordinator";
+        let registry = registries.registry_for(session);
+        registry.insert(MemberHandle::new_swarm(
+            "lote109-live-member",
+            "execute",
+            "task",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
+        assert!(
+            !registries.forget_if_empty(session),
+            "a live member keeps its coordinator's entry"
+        );
+        assert_eq!(registries.len(), 1);
+
+        // Idle is alive too: the member waits for its next order.
+        registry.mark_idle("lote109-live-member");
+        assert!(!registries.forget_if_empty(session));
+        assert_eq!(registries.len(), 1);
+
+        registry.close("lote109-live-member");
+        assert!(registries.forget_if_empty(session));
+        assert!(registries.is_empty());
+    }
+
+    /// The same two cases through the process-global map, which is what the
+    /// hosts actually call.
+    #[test]
+    fn the_global_map_forgets_closed_coordinators_and_keeps_live_ones() {
+        let _guard = crate::test_support::blazer_home_guard();
+        for index in 0..100 {
+            let session = format!("lote109-global-{index}");
+            let registry = registry_for_session(&session);
+            registry.insert(MemberHandle::new_swarm(
+                &format!("lote109-global-member-{index}"),
+                "execute",
+                "task",
+                dummy_tx(),
+                CancellationToken::new(),
+                None,
+            ));
+        }
+        for index in 0..100 {
+            let session = format!("lote109-global-{index}");
+            assert_eq!(
+                close_session_members(&session),
+                1,
+                "the hand stop closes the member"
+            );
+            assert!(
+                !session_has_registry(&session),
+                "a coordinator that closed is gone from the process map"
+            );
+        }
+
+        // A coordinator with a member alive survives the hand stop of another.
+        let live = registry_for_session("lote109-global-live");
+        live.insert(MemberHandle::new_swarm(
+            "lote109-global-live-member",
+            "execute",
+            "task",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
+        assert_eq!(close_session_members("lote109-global-closed"), 0);
+        assert!(
+            session_has_registry("lote109-global-live"),
+            "closing one coordinator must not drop another one's entry"
+        );
+        live.close_all();
+        assert!(forget_session("lote109-global-live"));
+        assert!(!session_has_registry("lote109-global-live"));
     }
 }

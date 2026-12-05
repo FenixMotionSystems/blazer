@@ -58,6 +58,15 @@ impl LspDiagnosticsHook {
             return;
         }
         let path = PathBuf::from(path_str);
+        // What the model writes is often relative («src/main.rs»): it belongs to
+        // the folder this session works in, which is the only one that can say
+        // which file that is. Dropping it (as this did) meant the language
+        // server was never told about the edit at all.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.workspace_root.join(path)
+        };
         // Only track files inside the workspace
         if !path.starts_with(&self.workspace_root) {
             return;
@@ -270,5 +279,24 @@ mod tests {
         );
         let files = hook.files_touched_this_turn.lock().unwrap();
         assert!(files.is_empty());
+    }
+
+    /// The model writes «src/main.rs»; the session's folder is the one that can
+    /// say which file that is. Dropping relative paths, as this did, meant the
+    /// language server was never told about the edit: no diagnostics at all.
+    #[test]
+    fn hook_places_a_relative_path_in_the_workspace() {
+        let hook = LspDiagnosticsHook::new(PathBuf::from("/workspace"), 3, 3000);
+        hook.record_file_if_mutating(
+            "write_file",
+            &serde_json::json!({ "path": "src/main.rs" }),
+        );
+        let files = hook.files_touched_this_turn.lock().unwrap();
+        assert_eq!(
+            files.len(),
+            1,
+            "a relative path was dropped, so nothing about the edit reached the language server"
+        );
+        assert_eq!(files[0], PathBuf::from("/workspace/src/main.rs"));
     }
 }
