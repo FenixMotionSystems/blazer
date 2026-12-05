@@ -162,6 +162,7 @@ of that source clears.
 - `crates/blazer-rag/src/chunk.rs` — the cut ladder and truncation
 - `crates/blazer-rag/src/segment_store.rs` — segments, manifest, tombstones, search
 - `crates/blazer-rag/src/store.rs` — `IndexKey` and the FNV hash
+- `crates/blazer-rag/src/vector_store.rs` — the `VectorStore` trait every store speaks
 - `crates/blazer-rag/src/engine.rs` — chunk budget, ingest, tolerant re-ingest
 - `crates/blazer-rag/src/embed.rs` — the HTTP embedder
 - `crates/blazer-server/src/knowledge_search_impl.rs` — the labelled sections

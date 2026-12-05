@@ -57,4 +57,6 @@ its skill set becomes — and every step of that is an auditable file on your di
 
 The engine is in `crates/blazer-core/src/agent/skill_reflection.rs` (when to reflect,
 what to keep) and `crates/blazer-core/src/skill_proposals.rs` (the proposals you accept
-or reject); the tools the model calls are in `crates/blazer-core/src/tools/skills.rs`.
+or reject); the tools the model calls are in `crates/blazer-core/src/tools/skills.rs`,
+and the prune rule — five uses, under a quarter of them successful — is in
+`crates/blazer-core/src/tools/skills_audit.rs`.

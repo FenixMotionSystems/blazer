@@ -146,7 +146,7 @@ Rule of thumb:
   host, it can live in `blazer-server`;
 - if the MCP depends on large software installed on the person's machine, or on
   a local graphical session, it belongs in the **core embedded in the client**
-  (TUI/Tauri/Hypr-Link), not in the remote server.
+  (TUI/Tauri), not in the remote server.
 
 Today both sides are covered:
 

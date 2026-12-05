@@ -1,137 +1,140 @@
-# Formatos de API de LLM en Blazer
+# LLM wire formats in Blazer
 
-**Estado:** implementado 2026-08-01
+**Status:** implemented 2026-08-01
 
-Blazer habla **tres formatos de cable**. No son variantes de uno solo: se
-eligen por nombre en `ProviderKind::from_str`, y cada uno tiene su cliente.
+Blazer speaks **three wire formats**. They are not variants of one: the name
+picks the client, in `ProviderKind::from_str`, and each has one.
 
-| Formato | `provider` en config | Cliente | Endpoint |
+| Format | `provider` in the config | Client | Endpoint |
 |---|---|---|---|
-| OpenAI Chat Completions | (por defecto) | `OpenAiCompatClient` | `{base}/chat/completions` |
+| OpenAI Chat Completions | (the default) | `OpenAiCompatClient` | `{base}/chat/completions` |
 | Anthropic Messages | `anthropic`, `anthropic_compat` | `AnthropicCompatClient` | `{base}/v1/messages` |
 | OpenAI Responses | `responses`, `openai_responses`, `codex` | `OpenAiResponsesClient` | `{base}/responses` |
 
-## Por qué los tres, y no uno
+## Why three, and not one
 
-Chat Completions **no está deprecado**. OpenAI recomienda Responses para
-proyectos nuevos, pero lo que sí muere es la Assistants API (26-ago-2026). Y es
-el único formato que hablan *todos* los runtimes locales: llama.cpp, vLLM,
-SGLang y cualquier relay compatible.
+Chat Completions **is not deprecated**. OpenAI recommends Responses for new
+projects, but what is actually dying is the Assistants API (2026-08-26). And
+Chat Completions is the only format every local runtime speaks: llama.cpp, vLLM,
+SGLang and any OpenAI-compatible relay.
 
-Anthropic Messages va en dirección contraria a lo que suele suponerse:
-**llama.cpp lo implementó en enero de 2026** (PR #17570) precisamente para que
-Claude Code y clientes compatibles funcionen contra modelos locales. SGLang
-también lo tiene, aunque con fallos conocidos (se traga los bloques de
-razonamiento; emite `text_delta` sobre un `tool_use` abierto y rompe el SDK).
+Anthropic Messages goes against what is usually assumed: **llama.cpp implemented
+it in January 2026** (PR #17570) precisely so that Claude Code and compatible
+clients work against local models. SGLang has it too, with known bugs (it
+swallows the reasoning blocks; it emits `text_delta` over an open `tool_use` and
+breaks the SDK).
 
-Responses es obligatorio para GPT-5 y para llegar a modelos vía suscripción de
-ChatGPT. vLLM lo soporta; **llama.cpp no** (issue #19138 abierta).
+Responses is required for GPT-5 and for reaching models through a ChatGPT
+subscription. vLLM supports it; **llama.cpp does not** (issue #19138 is open).
 
-Conclusión: ninguno de los tres cubre a los otros dos.
+The conclusion: none of the three covers the other two.
 
-## Lo que cambia de verdad entre ellos
+## What actually differs
 
-### Turnos y sistema
+### Turns and the system prompt
 
-- **Chat Completions**: todo en `messages`, el sistema como un mensaje más.
-- **Anthropic**: `messages` + `system` como campo aparte.
-- **Responses**: `input` para los turnos, `instructions` para el sistema. Los
-  turnos de asistente usan `output_text` y el resto `input_text`; mandar el tipo
-  equivocado para el rol es un error.
+- **Chat Completions**: everything in `messages`, the system prompt as one more
+  message.
+- **Anthropic**: `messages` plus `system` as a field of its own.
+- **Responses**: `input` for the turns, `instructions` for the system prompt.
+  Assistant turns use `output_text` and the rest `input_text`; sending the wrong
+  type for the role is an error.
 
-### Fin de turno
+### The end of a turn
 
-- **Chat Completions**: se infiere de `[DONE]` más un `finish_reason`.
-- **Responses**: evento terminal explícito. `response.completed` trae el `usage`,
-  y `response.incomplete` **dice por qué** en `incomplete_details.reason`. Es la
-  única de las tres que distingue "terminó" de "lo cortaron y por esto".
+- **Chat Completions**: inferred from `[DONE]` plus a `finish_reason`.
+- **Responses**: an explicit terminal event. `response.completed` carries the
+  `usage`, and `response.incomplete` **says why** in `incomplete_details.reason`.
+  It is the only one of the three that tells "it finished" from "it was cut, and
+  here is the reason".
 
-### Razonamiento
+### Reasoning
 
-Aquí está el patrón más importante, y es común a los tres proveedores:
+This is the most important pattern, and it is the same in all three providers:
 
-> **Si no pides explícitamente el resumen, el razonamiento se factura y no se
-> devuelve.**
+> **If you do not ask for the summary explicitly, reasoning is billed and not
+> returned.**
 
-- **Anthropic**: `thinking: {type: "adaptive", display: "summarized"}`. El
-  `display` es opt-in y por defecto viene **omitido** en la familia 5, así que
-  sin él los bloques llegan vacíos. La cadena cruda no se devuelve nunca.
-- **OpenAI Responses**: `reasoning: {effort, summary: "auto"}`. Sin `summary`,
-  igual.
-- **Google Gemini**: `thinkingConfig: {includeThoughts: true, ...}`. Sin
-  `includeThoughts`, igual.
+- **Anthropic**: `thinking: {type: "adaptive", display: "summarized"}`. The
+  `display` is opt-in and omitted by default in the 5 family, so without it the
+  blocks arrive empty. The raw chain of thought is never returned.
+- **OpenAI Responses**: `reasoning: {effort, summary: "auto"}`. Without
+  `summary`, the same.
+- **Google Gemini**: `thinkingConfig: {includeThoughts: true, ...}`. Without
+  `includeThoughts`, the same.
 
-Tres proveedores independientes, el mismo default hostil. Blazer los pide
-siempre (`crates/blazer-common/src/reasoning.rs`).
+Three independent providers, the same hostile default. Blazer asks for it always
+(`crates/blazer-common/src/reasoning.rs`).
 
-### Niveles de esfuerzo
+### Effort levels
 
-Un nivel abstracto (`none|minimal|low|medium|high|xhigh|max`) se traduce por
-proveedor. Detalles que muerden:
+An abstract level (`none|minimal|low|medium|high|xhigh|max`) is translated per
+provider. The details that bite:
 
-- **Anthropic**: `budget_tokens` está deprecado desde 4.6 y **devuelve 400 desde
-  4.7**. Los modelos adaptativos llevan el nivel en `output_config.effort`, que
-  es un campo *separado* de `thinking` — `adaptive` decide **si** pensar, el
-  effort dice **cuánto**. Desactivar debe ser explícito (`{type: "disabled"}`),
-  porque omitir `thinking` ejecuta adaptive; y `disabled` solo se acepta con
-  effort `high` o menor. Fable 5 siempre piensa y rechaza la forma explícita.
-- **OpenAI**: `xhigh` existe desde GPT-5.2; 5.1 cambió `minimal` por `none`.
-  DeepSeek-v4 devuelve **400** ante un `"none"` literal, así que "desactivar"
-  se implementa **omitiendo** el campo.
-- **Gemini**: Gemini 3 usa `thinkingLevel` (nombres), anteriores
-  `thinkingBudget` (tokens). Los niveles varían por variante: flash llega a
-  `minimal`, pro empieza en `low`, pro-image solo acepta `high`.
-- **llama.cpp local**: no hay escalera, es on/off vía
-  `chat_template_kwargs.enable_thinking`, y solo si la plantilla lo soporta.
-- **MiniMax m2.x**: es *thinking-only*. No expone ningún control.
+- **Anthropic**: `budget_tokens` is deprecated since 4.6 and **returns 400 from
+  4.7 on**. Adaptive models carry the level in `output_config.effort`, which is
+  a field *separate* from `thinking` — `adaptive` decides **whether** to think,
+  the effort says **how much**. Turning it off has to be explicit
+  (`{type: "disabled"}`), because omitting `thinking` runs adaptive; and
+  `disabled` is only accepted with effort `high` or lower. Fable 5 always thinks
+  and refuses the explicit form.
+- **OpenAI**: `xhigh` exists since GPT-5.2; 5.1 replaced `minimal` with `none`.
+  DeepSeek-v4 returns **400** for a literal `"none"`, so "turn it off" is
+  implemented by **omitting** the field.
+- **Gemini**: Gemini 3 uses `thinkingLevel` (names), earlier ones
+  `thinkingBudget` (tokens). The levels vary per variant: flash reaches
+  `minimal`, pro starts at `low`, pro-image only takes `high`.
+- **Local llama.cpp**: there is no ladder, it is on/off through
+  `chat_template_kwargs.enable_thinking`, and only if the template supports it.
+- **MiniMax m2.x**: it is *thinking-only*. It exposes no control at all.
 
-Los niveles que se ofrecen en la UI salen de `valid_efforts_with_caps`, que
-**consulta al endpoint antes que a la tabla escrita a mano**: un servidor
-llama.cpp responde a `/props` diciendo si su plantilla tiene el toggle.
+The levels offered in the interface come from `valid_efforts_with_caps`, which
+**asks the endpoint before the hand-written table**: a llama.cpp server answers
+on `/props` whether its template has the toggle.
 
-### Caché de prompt
+### Prompt cache
 
-- **Anthropic**: explícita. `cache_control: {type: "ephemeral"}` en bloques, máx.
-  4 puntos, y cachea por prefijo exacto en orden de render (tools → system →
-  messages). Blazer pone 2 puntos (fin de tools, fin de system) y deja 2 libres.
-  Leer de caché cuesta ~1/10; **escribir cuesta más que leer fresco**, así que
-  una caché que nunca se lee es una pérdida neta. Por eso se reportan
-  `cache_read_input_tokens` y `cache_creation_input_tokens`, que vienen aparte
-  de `input_tokens`.
-- **OpenAI**: automática por prefijo. **Es independiente de `store`** — guarda
-  tensores KV cifrados en GPU con expiración de 24h, sin texto crudo, y por eso
-  es compatible con retención cero.
+- **Anthropic**: explicit. `cache_control: {type: "ephemeral"}` on blocks, at
+  most 4 points, and it caches by exact prefix in render order (tools → system →
+  messages). Blazer sets 2 points (end of tools, end of system) and leaves 2
+  free. Reading from the cache costs ~1/10; **writing costs more than reading
+  fresh**, so a cache nobody reads is a net loss. That is why
+  `cache_read_input_tokens` and `cache_creation_input_tokens` are reported, and
+  they come apart from `input_tokens`.
+- **OpenAI**: automatic, by prefix. **It is independent of `store`** — it keeps
+  encrypted KV tensors on the GPU for 24 h, with no raw text, which is why it is
+  compatible with zero retention.
 
-### Estado de la conversación
+### Conversation state
 
-Responses guarda la conversación en el servidor por defecto (`store: true`, 30
-días de retención) para poder encadenar con `previous_response_id`. **Blazer
-manda `store: false`**: la transcripción ya es nuestra, y activar las dos cosas
-partiría la fuente de verdad. No afecta a la caché.
+Responses keeps the conversation on the server by default (`store: true`, 30
+days of retention) so that turns can be chained with `previous_response_id`.
+**Blazer sends `store: false`**: the transcript is already ours, and turning both
+on would split the source of truth. It does not affect the cache.
 
-## Autenticación
+## Authentication
 
-- **API key** en los tres, por cabecera.
-- **ChatGPT (suscripción)**, **experimental y pendiente de permiso de OpenAI**:
-  el código se queda, pero no se anuncia como disponible ni se presenta como
-  ruta soportada hasta que OpenAI dé permiso. Es OAuth 2.0 + PKCE, adaptado de
-  `codex-rs/login` (Apache-2.0). Callback en
-  `http://localhost:1455/auth/callback` — el puerto es fijo porque la
-  allow-list del emisor solo acepta ese. Para hosts sin navegador hay
-  device-code, que **no es RFC 8628**: usa endpoints propios
-  (`/deviceauth/usercode`, `/deviceauth/token`) y señala "aún no aprobado" con
-  **403/404** en vez de un cuerpo `authorization_pending`. Una implementación del
-  estándar abortaría el login en el primer sondeo.
-- **Anthropic**: solo API key. El login por suscripción no se implementa; sus
-  políticas no lo permiten.
-- **Google**: AI Studio usa API key (`AIza…`); Vertex **no acepta API keys** —
-  requiere service account, ADC u OAuth de Google Cloud. Blazer implementa AI
-  Studio.
+- **API key** in all three, in a header.
+- **ChatGPT (subscription)**, **experimental and pending OpenAI's permission**:
+  the code stays, but it is neither announced as available nor presented as a
+  supported path until OpenAI gives permission. It is OAuth 2.0 + PKCE, adapted
+  from `codex-rs/login` (Apache-2.0). The callback is
+  `http://localhost:1455/auth/callback` — the port is fixed because the issuer's
+  allow-list only accepts that one. For hosts with no browser there is
+  device-code, which **is not RFC 8628**: it uses its own endpoints
+  (`/deviceauth/usercode`, `/deviceauth/token`) and says "not approved yet" with
+  **403/404** instead of an `authorization_pending` body. An implementation of
+  the standard would abort the login on the first poll.
+- **Anthropic**: API key only. Subscription login is not implemented; its
+  policies do not allow it.
+- **Google**: AI Studio uses an API key (`AIza…`); Vertex **does not accept API
+  keys** — it needs a service account, ADC or Google Cloud OAuth. Blazer
+  implements AI Studio.
 
-## Dónde vive cada cosa
+## Where each piece lives
 
-- Traducción de razonamiento y caché: `crates/blazer-common/src/reasoning.rs`
-- Clientes Chat Completions y Anthropic: `crates/blazer-common/src/llm.rs`
-- Cliente Responses: `crates/blazer-common/src/responses.rs`
-- Login de ChatGPT: `crates/blazer-common/src/chatgpt_oauth.rs`
-- Niveles válidos por modelo: `valid_efforts_with_caps` en `llm.rs`
+- Reasoning and cache translation: `crates/blazer-common/src/reasoning.rs`
+- Chat Completions and Anthropic clients: `crates/blazer-common/src/llm.rs`
+- Responses client: `crates/blazer-common/src/responses.rs`
+- ChatGPT login: `crates/blazer-common/src/chatgpt_oauth.rs`
+- Valid levels per model: `valid_efforts_with_caps` in `llm.rs`

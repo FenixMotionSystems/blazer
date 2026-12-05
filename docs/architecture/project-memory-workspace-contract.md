@@ -1,129 +1,124 @@
-# Project, memoria, sesiones y workspaces
+# Project, memory, sessions and workspaces
 
-**Estado:** contrato de producto aceptado 2026-08-01
+**Status:** product contract accepted 2026-08-01
 
-Este documento es la referencia pública para distinguir las entidades que
-Blazer relaciona. `project` y `workspace` no son sinónimos.
+This is the public reference for telling apart the things Blazer relates.
+`project` and `workspace` are not synonyms.
 
-## Entidades
+## The entities
 
 ### Project
 
-Un proyecto es una entidad durable y aislada. Puede contener:
+A project is a durable, isolated entity. It can contain:
 
-- memoria de proyecto;
-- sesiones y su historial operativo;
-- knowledge y agentes vinculados;
-- uno o más jobs de Coder vinculados.
+- project memory;
+- sessions and their operational history;
+- the knowledge and the agents bound to it;
+- one or more Coder jobs bound to it.
 
-El proyecto es el contexto lógico que comparten la web, la TUI y el Coder
-cuando están enlazados explícitamente al mismo proyecto.
+The project is the logical context that the web, the TUI and the Coder share
+when they are explicitly bound to the same project.
 
 ### Workspace
 
-Un workspace es exclusivamente un recurso de ejecución de `blazer-runner`.
-Tiene un id del runner, un perfil, un `WORKSPACE.md`, archivos de trabajo y un
-ciclo de vida:
+A workspace is only a `blazer-runner` execution resource. It has a runner id, a
+profile, a `WORKSPACE.md`, working files and a lifecycle:
 
-- **efímero:** se crea para una necesidad concreta y puede ser recolectado;
-- **persistente:** deja de ser recolectado automáticamente y puede reutilizarse.
+- **ephemeral:** created for one concrete need, and it can be reaped;
+- **persistent:** no longer reaped automatically, and it can be reused.
 
-Un workspace persistente no se convierte en proyecto. Si se promociona desde
-una sesión vinculada a un proyecto, debe heredar el binding a ese proyecto.
-Un workspace creado fuera de un proyecto conserva su ámbito independiente y no
-aparece como workspace disponible dentro de otros proyectos.
+A persistent workspace does not become a project. If it is promoted from a
+session bound to a project, it must inherit the binding to that project. A
+workspace created outside a project keeps its own scope and does not appear as
+an available workspace inside other projects.
 
-El binding debe viajar con el workspace, no depender de un prompt o de una
-convención de nombres. Para conservar la autonomía del runner, su metadata
-solo contiene un `owner_scope` opcional: una cadena opaca que el runner
-almacena y devuelve sin interpretar. El runner no conoce proyectos, sesiones
-ni permisos.
+The binding must travel with the workspace, not depend on a prompt or on a
+naming convention. To keep the runner autonomous, its metadata carries only an
+optional `owner_scope`: an opaque string the runner stores and returns without
+interpreting it. The runner knows nothing about projects, sessions or
+permissions.
 
-El server es quien asigna el significado de `owner_scope` —actualmente puede
-representar el slug de un proyecto— y quien aplica la autorización. Listar o
-adjuntar un workspace por id debe comprobar que el contexto solicitante tiene
-el mismo ámbito y registrar el acceso.
+The server is what gives `owner_scope` meaning — today it can stand for a
+project slug — and what applies authorization. Listing or attaching a workspace
+by id must check that the requesting context has the same scope, and must record
+the access.
 
 ### Session
 
-Una sesión es historial operativo append-only, normalmente almacenado como
-JSONL. No es memoria curada y no debe sustituirla.
+A session is append-only operational history, usually stored as JSONL. It is not
+curated memory, and it must not replace it.
 
-Las sesiones pueden pertenecer a un proyecto, pero su sincronización es
-independiente de la sincronización de memoria.
+Sessions can belong to a project, but their sync is independent of memory sync.
 
 ### Coder
 
-Un job de Coder puede bindearse a un proyecto. Ese binding le permite usar la
-memoria de proyecto y mantiene su ejecución dentro de un workspace del runner
-aislado para ese proyecto/job.
+A Coder job can be bound to a project. That binding lets it use the project's
+memory and keeps its execution inside a runner workspace isolated for that
+project/job.
 
-## Memoria
+## Memory
 
-Blazer distingue tres ámbitos de memoria:
+Blazer distinguishes three memory scopes:
 
-1. **Proyecto:** conocimiento y decisiones compartidos por las superficies
-   vinculadas al proyecto.
-2. **Surface:** memoria propia de una superficie concreta (por ejemplo, web,
-   TUI, Coder o FenixPad), no ligada necesariamente a un proyecto.
-3. **Global:** memoria transversal que solo debe usarse cuando se quiere
-   compartir algo entre proyectos y superficies.
+1. **Project:** knowledge and decisions shared by the surfaces bound to the
+   project.
+2. **Surface:** memory owned by one surface (the web, the TUI, the Coder, the
+   editor), not necessarily tied to a project.
+3. **Global:** cross-cutting memory, used only when something is meant to be
+   shared across projects and surfaces.
 
-La vinculación es explícita y no se resuelve haciendo coincidir nombres.
-Proyectos con nombres parecidos siguen siendo proyectos distintos hasta que el
-usuario los enlaza de forma deliberada.
+The binding is explicit and is never resolved by matching names. Projects with
+similar names stay different projects until the person links them deliberately.
 
-## Sync estilo Git
+## Git-style sync
 
-El servidor puede actuar como remoto para memoria y sesiones:
+The server can act as a remote for memory and sessions:
 
-- la memoria de proyecto de una TUI puede sincronizarse con la memoria del
-  proyecto web correspondiente;
-- se puede sincronizar una sesión individual o un conjunto de sesiones;
-- memoria y sesiones se seleccionan y sincronizan por separado;
-- sincronizar memoria no arrastra sesiones, y sincronizar sesiones no arrastra
-  memoria.
+- a TUI's project memory can be synced with the web project's memory;
+- one session, or a set of sessions, can be synced;
+- memory and sessions are selected and synced separately;
+- syncing memory does not drag sessions along, and syncing sessions does not
+  drag memory along.
 
-El vínculo remoto debe usar una identidad estable o un binding elegido por el
-usuario, nunca el nombre visible de una carpeta como clave implícita.
+The remote link must use a stable identity or a binding the person chose, never
+the visible name of a folder as an implicit key.
 
-## Aislamiento
+## Isolation
 
-El aislamiento se aplica en dos capas:
+Isolation applies in two layers:
 
-- el proyecto limita memoria, sesiones, knowledge, Coder y workspaces
-  persistentes vinculados;
-- el workspace limita la ejecución, el filesystem disponible y los artefactos
-  del runner.
+- the project bounds memory, sessions, knowledge, Coder and the persistent
+  workspaces bound to it;
+- the workspace bounds execution, the filesystem available and the runner's
+  artifacts.
 
-El runner transporta el `owner_scope` sin interpretarlo; el server mantiene la
-relación entre ese valor y el proyecto y concentra el filtrado y la
-autorización.
+The runner transports `owner_scope` without interpreting it; the server keeps
+the relation between that value and the project and is where filtering and
+authorization live.
 
-Un workspace efímero sigue teniendo el comportamiento normal del runner. La
-promoción a persistente debe conservar el proyecto de origen cuando exista y
-debe hacer explícito el ámbito cuando no exista.
+An ephemeral workspace still behaves like any other runner workspace. Promoting
+it to persistent must keep the project it came from when there is one, and must
+make the scope explicit when there is not.
 
-La ausencia de este filtro no es una simple carencia de ergonomía: un workspace
-persistente puede contener repositorios privados, toolchains, artefactos y
-variables de entorno. Listarlo o adjuntarlo desde otro proyecto sería una fuga
-de datos entre contextos. El binding persistido también es necesario para poder
-auditar qué proyecto y qué sesiones han accedido a ese workspace.
+The absence of this filter is not a missing convenience: a persistent workspace
+can hold private repositories, toolchains, artifacts and environment variables.
+Listing it or attaching it from another project would be a data leak between
+contexts. The stored binding is also what makes it possible to audit which
+project and which sessions have accessed that workspace.
 
-## Estado de implementación
+## State of implementation
 
-La memoria de proyecto, sus bindings y el sync multifichero ya tienen piezas
-implementadas. El runner conserva ahora `owner_scope` como valor opaco; el
-server lo asigna al crear/promocionar workspaces, filtra listar/adjuntar por
-sesión y registra las decisiones de acceso. Los persistentes antiguos sin
-ámbito no se migran ni se exponen a sesiones vinculadas.
+Project memory, its bindings and multi-file sync already have pieces in place.
+The runner now keeps `owner_scope` as an opaque value; the server assigns it
+when creating or promoting workspaces, filters listing and attaching by session,
+and records the access decisions. Old persistent workspaces with no scope are
+neither migrated nor exposed to bound sessions.
 
-Los jobs de Coder heredan el proyecto de la sesión que los lanza: su workspace
-del runner recibe el mismo ámbito y sus herramientas de memoria/knowledge
-apuntan a la memoria del proyecto. La UX de selección y diagnóstico de drivers
-CDP/BiDi está implementada; el transporte BiDi queda separado como trabajo de
-backend.
+Coder jobs inherit the project of the session that launches them: their runner
+workspace receives the same scope and their memory and knowledge tools point at
+the project's memory. The UI for selecting and diagnosing CDP/BiDi drivers is
+implemented; the BiDi transport stays separate as backend work.
 
-Fuentes de implementación: `crates/blazer-runner/src/workspace.rs`,
+Implementation sources: `crates/blazer-runner/src/workspace.rs`,
 `crates/blazer-server/src/runner.rs`, `crates/blazer-core/src/tools/workspace.rs`
-y `crates/blazer-server/src/agentes.rs`.
+and `crates/blazer-server/src/agentes.rs`.

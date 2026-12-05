@@ -19,7 +19,8 @@ Each surface registers only the workloads it needs. The server resolves each wor
 
 Deploy ships **code only**. Providers and routes are registered by surfaces at runtime:
 
-1. **Providers** — added/removed via `POST /api/backend/add-provider` and `DELETE /api/backend/:id`. Persisted to the writable `providers.json` store.
+1. **Providers** — added/removed via `POST /api/backend/add-provider` and
+   `POST /api/backend/remove-provider`. Persisted to the writable `providers.json` store.
 2. **Routes** — each workload's provider + model is set via `POST /api/backend/routes`. Persisted to the writable `routes.json` store.
 
 The config directory (`/opt/blazer/config`) is mounted **read-only** in deploy. Both `providers.json` and `routes.json` live in a writable volume (same directory as the auth store).
@@ -49,7 +50,10 @@ API keys for external providers (e.g., Exa) are stored separately via `PUT /api/
 
 The server exposes a shared-memory index at `GET /api/memory`. Entries are scoped as `workspace`, `platform`, or `global`. Each entry has a scope, name, and optional title.
 
-TUI surfaces fetch this index on startup and include it in the system prompt via `build_memory_prompt_with_roots`. The memory index is non-blocking — fetch failures are silently ignored.
+TUI surfaces fetch this index on startup and include it in the system prompt
+(`build_memory_prompt_with_options` in `crates/blazer-common/src/agentsmd.rs`,
+reached from `crates/blazer-client/src/memory_dirs.rs`). The memory index is
+non-blocking — fetch failures are silently ignored.
 
 ### Session Sync
 
