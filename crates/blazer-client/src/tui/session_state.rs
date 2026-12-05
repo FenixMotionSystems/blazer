@@ -108,6 +108,10 @@ pub struct TuiSessionState {
     /// flash on the ✓ icon (render/animation). Pruned on insert.
     pub tool_completed_at: HashMap<String, Instant>,
     pub session_approved: HashSet<String>,
+    /// This session has already been told that `yolo` has no jail on this
+    /// machine (`jail_notice`). Per session because it is a property of the
+    /// mode, not of one switch: heard once, and `/status` remembers the rest.
+    pub yolo_jail_notice_shown: bool,
     pub pending_images: Vec<ImageAttachment>,
     /// Documents the person attached with `@`: their text travels inside the
     /// message (see `blazer_core::citations`), and the `[File N]` marker in the
@@ -256,6 +260,7 @@ impl TuiSessionState {
             tool_start_times: HashMap::new(),
             tool_completed_at: HashMap::new(),
             session_approved: HashSet::new(),
+            yolo_jail_notice_shown: false,
             pending_images: vec![],
             pending_citations: vec![],
             injection_box: std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default()),

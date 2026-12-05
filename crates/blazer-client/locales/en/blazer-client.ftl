@@ -33,6 +33,12 @@ status-offline = Offline mode active
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
 status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
+# YOLO on Windows: there is no jail, and the person hears it once per session
+# when they switch into the mode (jail_notice.rs). The /status row says the same
+# for as long as the mode lasts.
+yolo-no-jail-title = YOLO without a sandbox
+yolo-no-jail = On Windows, YOLO doesn't sandbox commands: they run with your permissions.
+status-yolo-no-jail = yolo · no sandbox on Windows: commands run with your permissions
 # The /status portrait (app_status_modal.rs). The column padding
 # ({s:<11}, {label:<16}) is layout and lives in the code, not here.
 status-modal-title = /status — session detail

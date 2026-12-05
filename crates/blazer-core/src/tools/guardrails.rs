@@ -319,6 +319,10 @@ fn is_temporary_path(raw: &str, path: &Path) -> bool {
 /// Does this call write outside the workspace? P3: writing outside asks in
 /// `ask` and `edit`; reading outside does not. Temporaries count as inside.
 /// Protected places are refused earlier by `hard_block_reason`.
+///
+/// The answer is about where the bytes land, not about how the path is spelled:
+/// a symlink inside the folder that points out of it is a way out, and the file
+/// tools follow it (report of lot 102, §5.4).
 pub fn writes_outside_workspace(
     tool: &ToolType,
     args: &serde_json::Value,
@@ -327,16 +331,34 @@ pub fn writes_outside_workspace(
     let Some(workspace) = ctx.workspace_root.as_deref() else {
         return false;
     };
+    let real_workspace = real_path(workspace);
     let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str());
     let cwd = str_arg("cwd")
         .map(|c| resolve(c, ctx, None))
         .or_else(|| ctx.workspace_root.clone());
     let outside = |raw: &str| -> bool {
         let path = resolve(raw, ctx, cwd.as_deref());
-        if is_temporary_path(raw, &path) {
+        let named_inside = path == workspace || path.starts_with(workspace);
+        // A temporary folder the command names itself counts as inside (design,
+        // 14-11): cleaning up a scratch file the agent made is not leaving the
+        // project. It does not cover a path that claims to be inside the
+        // project and lands in a temporary folder through a link — that is the
+        // door this rule would otherwise open.
+        if !named_inside && is_temporary_path(raw, &path) {
             return false;
         }
-        !(path == workspace || path.starts_with(workspace))
+        // A file that does not exist yet is decided by its parent, which is
+        // what `real_path` walks. Either spelling being outside is enough: the
+        // text is the place the model named, and the real path is where the
+        // bytes land.
+        let real = real_path(&path);
+        let inside = |p: &Path| {
+            p == workspace
+                || p.starts_with(workspace)
+                || p == real_workspace
+                || p.starts_with(&real_workspace)
+        };
+        !inside(&path) || !inside(&real)
     };
     match tool {
         ToolType::WriteFile | ToolType::EditFile => str_arg("path").is_some_and(outside),
@@ -346,8 +368,43 @@ pub fn writes_outside_workspace(
             str_arg("from").is_some_and(outside) || str_arg("to").is_some_and(outside)
         }
         ToolType::CopyFile => str_arg("to").is_some_and(outside),
+        // A generated file is a file written where `output_path` says, so it
+        // leaves the folder exactly as `write_file` does (report of lot 102,
+        // §5.5).
+        ToolType::GenerateImage | ToolType::GenerateVideo => {
+            str_arg("output_path").is_some_and(outside)
+        }
         _ => false,
     }
+}
+
+/// The risk level of a tool that writes a file, from where the write lands: the
+/// four file tools and the two that generate media onto a path, because writing
+/// a generated image outside the folder is the write `write_file` outside it
+/// (§5.5 of lot 102's report). `None` for anything else: the mode's own list
+/// answers those, and the level of a shell command comes from the classifier.
+pub fn file_write_risk(
+    tool: &ToolType,
+    args: &serde_json::Value,
+    ctx: &GuardContext,
+) -> Option<crate::tools::bash_classifier::RiskLevel> {
+    use crate::tools::bash_classifier::RiskLevel;
+    if !matches!(
+        tool,
+        ToolType::WriteFile
+            | ToolType::EditFile
+            | ToolType::MoveFile
+            | ToolType::CopyFile
+            | ToolType::GenerateImage
+            | ToolType::GenerateVideo
+    ) {
+        return None;
+    }
+    Some(if writes_outside_workspace(tool, args, ctx) {
+        RiskLevel::High
+    } else {
+        RiskLevel::Low
+    })
 }
 
 /// The path as the OS will actually reach it: follow symlinks in the part that
@@ -879,9 +936,25 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
     None
 }
 
+/// Git that would lose work, run through a shell instead of the `git` tool
+/// (which saves a recovery point first): the subcommand, when the call is a
+/// shell and the command is destructive.
+///
+/// Every mode consults this — it used to run only in `yolo`, and `auto` then
+/// ran `git reset --hard` with no recovery point at all (report of lot 102,
+/// §5.8). The design's sentence has no mode in it: `git reset --hard`,
+/// `git clean -fd` and `git push --force` go through the git tool.
+pub fn loses_work_in_shell(tool: &ToolType, args: &serde_json::Value) -> Option<String> {
+    let command = match tool {
+        ToolType::Bash | ToolType::WorkspaceExec => args.get("command"),
+        ToolType::SuperShellSpawn | ToolType::SuperShellWrite => args.get("text"),
+        _ => None,
+    }?;
+    destructive_git_in_shell(command.as_str()?)
+}
+
 /// A git operation that can lose work, run through a shell instead of the
 /// `git` tool (which saves a recovery point first). Returns the subcommand.
-/// Used in YOLO, where nobody would notice the missing backup.
 pub fn destructive_git_in_shell(command: &str) -> Option<String> {
     for (words, _) in simple_commands(command) {
         let words = strip_prefixes(&words);
@@ -1398,5 +1471,72 @@ mod tests {
             ToolType::CopyFile,
             json!({ "from": "/home/ana/notes.txt", "to": "copy.txt" })
         ));
+    }
+
+    /// A symlink planted inside the folder that points somewhere else counted
+    /// as «inside», because this question compared the text of the path: a
+    /// link named `app/escape` reads as inside the folder while the write
+    /// lands in somebody else's. `edit` would walk through it without asking
+    /// (report of lot 102, §5.4). The guardrails already resolve links for the
+    /// protected places (`real_path`); this question asks the same way now.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_workspace_that_points_outside_is_a_write_outside() {
+        use crate::tools::{decision_for, Decision, RiskLevel};
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let workspace = root.path().join("app");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        // A real link, inside the folder, to a real folder that is not in it.
+        std::os::unix::fs::symlink(&elsewhere, workspace.join("escape")).unwrap();
+        // And one that stays in, which is not a way out.
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("src"), workspace.join("src-link")).unwrap();
+        let c = GuardContext {
+            home: Some(PathBuf::from("/home/ana")),
+            workspace_root: Some(std::fs::canonicalize(&workspace).unwrap()),
+            repo_root: None,
+        };
+        let level = |tool: ToolType, args: serde_json::Value| {
+            if crate::tools::guardrails::writes_outside_workspace(&tool, &args, &c) {
+                RiskLevel::High
+            } else {
+                RiskLevel::Low
+            }
+        };
+        // The file does not exist yet: the parent is what decides, and the
+        // parent is the link.
+        let through = workspace
+            .join("escape/nota.txt")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            level(ToolType::EditFile, json!({ "path": through })),
+            RiskLevel::High,
+            "editing {through} goes out of the folder through a symlink"
+        );
+        // And `edit` asks for it, which is what the level is for.
+        assert_eq!(
+            decision_for(RiskLevel::High, &crate::PermissionMode::AcceptEdits),
+            Decision::Ask,
+            "a write outside the folder asks in `edit`"
+        );
+        // A link that stays inside is not a way out.
+        let staying = workspace
+            .join("src-link/main.rs")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            level(ToolType::WriteFile, json!({ "path": staying })),
+            RiskLevel::Low,
+            "{staying} stays in the folder"
+        );
+        // The same path, with the file already there, is caught too.
+        std::fs::write(elsewhere.join("nota.txt"), "x").unwrap();
+        assert_eq!(
+            level(ToolType::WriteFile, json!({ "path": through })),
+            RiskLevel::High
+        );
     }
 }

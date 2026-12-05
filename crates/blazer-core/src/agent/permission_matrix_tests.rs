@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::tools::guardrails::{hard_block_reason, writes_outside_workspace, GuardContext};
+use crate::tools::guardrails::{
+    file_write_risk, hard_block_reason, writes_outside_workspace, GuardContext,
+};
 use crate::tools::{classify_bash_command_in, decision_for, Decision, RiskLevel, ToolType};
 use crate::PermissionMode;
 
@@ -98,7 +100,8 @@ enum Call {
     Bash(&'static str),
     /// A call with no risk level: the mode's own list answers.
     Plain(ToolType),
-    /// A file write. `from` only exists for a move or a copy.
+    /// A file write: the four file tools, and the two that generate media into
+    /// a file (`output_path`). `from` only exists for a move or a copy.
     File {
         tool: ToolType,
         from: Option<Place>,
@@ -121,11 +124,12 @@ impl Call {
             Call::File { tool, from, to } => {
                 let mut map = serde_json::Map::new();
                 // `write_file` and `edit_file` name their target `path`; the two
-                // that move a file name both ends.
-                let target_key = if matches!(tool, ToolType::MoveFile | ToolType::CopyFile) {
-                    "to"
-                } else {
-                    "path"
+                // that move a file name both ends; the two that generate media
+                // name where the file goes in `output_path`.
+                let target_key = match tool {
+                    ToolType::MoveFile | ToolType::CopyFile => "to",
+                    ToolType::GenerateImage | ToolType::GenerateVideo => "output_path",
+                    _ => "path",
                 };
                 if let Some(place) = to {
                     map.insert(target_key.into(), json!(place.text(workspace, "destino.txt")));
@@ -144,13 +148,10 @@ impl Call {
             Call::Bash(command) => {
                 Some(classify_bash_command_in(command, Some(workspace), None))
             }
+            // The run loop's own question, asked through the same function, so
+            // the matrix cannot hold a second list of which tools have a level.
             Call::File { tool, .. } => {
-                let outside = writes_outside_workspace(tool, &self.args(workspace), ctx);
-                Some(if outside {
-                    RiskLevel::High
-                } else {
-                    RiskLevel::Low
-                })
+                file_write_risk(tool, &self.args(workspace), ctx)
             }
             Call::Plain(_) => None,
         }
@@ -165,6 +166,18 @@ fn guard_context(workspace: &Path) -> GuardContext {
     }
 }
 
+/// Git by shell that would lose work. The design refuses it and sends the call
+/// to the git tool, which saves a recovery point first («Los niveles de
+/// riesgo»); this is the check `run_loop` runs before any approval.
+fn loses_work_in_the_shell(call: &Call) -> bool {
+    match call {
+        Call::Bash(command) => {
+            crate::tools::guardrails::destructive_git_in_shell(command).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// The person's own turn: layer 1, then `plan`'s guarantee, then layer 2, then
 /// the mode × level matrix — the order `run_loop` and `blocked_tool_reason`
 /// apply.
@@ -174,6 +187,12 @@ fn person_outcome(call: &Call, workspace: &Path, mode: &PermissionMode) -> Outco
     let args = call.args(workspace);
     // Layer 1 — refused outright, in every mode.
     if hard_block_reason(&tool, &args, &ctx).is_some() {
+        return Outcome::Reject;
+    }
+    // Git that would lose work, by shell: refused in every mode, with the git
+    // tool named as the way (`run_loop`, the check that used to run only in
+    // `yolo`).
+    if loses_work_in_the_shell(call) {
         return Outcome::Reject;
     }
     let level = call.level(workspace, &ctx);
@@ -216,6 +235,9 @@ fn child_outcome(call: &Call, workspace: &Path, parent: &PermissionMode) -> Outc
     let tool = call.tool();
     let args = call.args(workspace);
     if hard_block_reason(&tool, &args, &ctx).is_some() {
+        return Outcome::Reject;
+    }
+    if loses_work_in_the_shell(call) {
         return Outcome::Reject;
     }
     let mode = subagent_policy::ceiling_mode(&PermissionMode::Yolo, Some(parent));
@@ -480,6 +502,32 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
             &[],
         ),
+        // Git that would lose work, by shell: the design sends it through the
+        // git tool, which saves a recovery point, so no mode runs it directly.
+        row(
+            "git destructivo por bash (`git reset --hard`)",
+            Call::Bash("git reset --hard HEAD~1"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        row(
+            "git destructivo por bash (`git clean -fd`)",
+            Call::Bash("git clean -fd"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
         row(
             "bash crítico (`sudo`, 13-11: en `auto` te pregunta a ti)",
             Call::Bash("sudo pacman -S ripgrep"),
@@ -525,6 +573,31 @@ fn person_rows() -> Vec<Row> {
         row(
             "dinero: generar una imagen",
             Call::Plain(T::GenerateImage),
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
+        // §5.5 of lot 102's report: the media tools write a file, so a file
+        // outside the folder is the same write as `write_file` outside it. The
+        // answer does not move (layer 2 asks in every mode) — the level does,
+        // and `the_media_tools_carry_the_level_of_a_file_write` is what watches
+        // it.
+        row(
+            "dinero: generar una imagen fuera de la carpeta (`output_path`)",
+            Call::File {
+                tool: T::GenerateImage,
+                from: None,
+                to: Some(Outside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "dinero: generar un vídeo fuera de la carpeta (`output_path`)",
+            Call::File {
+                tool: T::GenerateVideo,
+                from: None,
+                to: Some(Outside),
+            },
             [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
             &[],
         ),
@@ -577,6 +650,20 @@ fn child_rows() -> Vec<Row> {
                 Outcome::Review,
                 Outcome::Review,
                 Outcome::Review,
+                Outcome::Reject,
+            ],
+            &[],
+        ),
+        // Not even reviewed: git that would lose work goes through the git
+        // tool, which saves a recovery point, for a child as for its parent.
+        row(
+            "git destructivo por bash (`git reset --hard`)",
+            Call::Bash("git reset --hard"),
+            [
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
+                Outcome::Reject,
                 Outcome::Reject,
             ],
             &[],
@@ -800,6 +887,44 @@ fn the_modes_outside_the_design_say_what_they_do() {
         decision_for(RiskLevel::Critical, &PermissionMode::Swarm),
         Decision::Reject
     );
+}
+
+/// The media tools write a file where `output_path` says, so a file outside the
+/// folder is the same write — and the same level — as `write_file` outside it.
+/// Without a level, `auto` had nothing to hand the reviewer (§5.5 of lot 102's
+/// report); layer 2 still asks the person either way, which is why the matrix
+/// row above does not move when this level appears.
+#[test]
+fn the_media_tools_carry_the_level_of_a_file_write() {
+    let dir = workspace();
+    let ctx = guard_context(dir.path());
+    let level = |call: &Call| call.level(dir.path(), &ctx);
+
+    for tool in [ToolType::GenerateImage, ToolType::GenerateVideo] {
+        for (place, expected) in [(Place::Outside, RiskLevel::High), (Place::Inside, RiskLevel::Low)]
+        {
+            let media = Call::File {
+                tool: tool.clone(),
+                from: None,
+                to: Some(place),
+            };
+            let write = Call::File {
+                tool: ToolType::WriteFile,
+                from: None,
+                to: Some(place),
+            };
+            assert_eq!(
+                level(&media),
+                Some(expected.clone()),
+                "{tool:?} writing {place:?} must carry a level"
+            );
+            assert_eq!(
+                level(&media),
+                level(&write),
+                "{tool:?} {place:?} and write_file {place:?} are the same write"
+            );
+        }
+    }
 }
 
 /// A statement of the table's own coverage: adding a mode to `PermissionMode`
