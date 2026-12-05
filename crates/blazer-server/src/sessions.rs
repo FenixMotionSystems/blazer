@@ -539,6 +539,10 @@ pub async fn delete_session_files(
     // Forget the durable runner-workspace binding so the map doesn't keep stale ids.
     crate::runner::forget_session_binding(&PathBuf::from(&state.config.storage.worktrees_dir), id);
 
+    // And the live swarm entry, for the same reason: a deleted conversation is
+    // not a coordinator anything can reach any more.
+    blazer_core::swarm_registry::forget_session(id);
+
     Ok(())
 }
 

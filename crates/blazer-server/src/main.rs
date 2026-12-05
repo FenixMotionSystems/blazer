@@ -3290,6 +3290,9 @@ async fn handle_client_message(
             }
             let _ = blazer_core::remove_from_session_index_in_dir(&dir, &id);
             let _ = blazer_core::cleanup_tool_output_session(&id);
+            // The conversation is gone, so its swarm entry is too (unless a
+            // member is still alive): the process map is not a session index.
+            blazer_core::swarm_registry::forget_session(&id);
             let _ = tx.send(WsMessage::Text(
                 serde_json::to_string(&ServerMessage::SessionDeleted { id })?.into(),
             ));
