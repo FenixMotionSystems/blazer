@@ -5838,6 +5838,16 @@ impl Agent {
         Ok(())
     }
 
+    /// The two doors a child is born with: the ones this agent has at the
+    /// moment of the spawn (lote 110).
+    ///
+    /// The switch belongs to the session, so a child is a session of its own
+    /// that starts where its parent is and moves on its own afterwards: closing
+    /// the browser in the parent does not close it under the child.
+    fn inherited_session_tools(&self) -> crate::tools::SessionTools {
+        self.tool_executor.session_tools()
+    }
+
     /// The folder a child works in: the parent's, and nothing else.
     ///
     /// A child inherits where its parent works, because that is the project
@@ -5994,6 +6004,10 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // Lote 110 — the browser and computer-use doors travel with the
+            // child: what this session has is what it hands over, and nothing
+            // else opens them.
+            .session_tools(self.inherited_session_tools())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             // One result and done: this child's single answer is what the
@@ -6621,6 +6635,9 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // Lote 110 — a resumed member is rebuilt, and the session it is
+            // rebuilt into is the one that has the parent's doors now.
+            .session_tools(self.inherited_session_tools())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
             .resolved_runtime(&runtime)
@@ -7785,6 +7802,10 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // Lote 110 — the browser and computer-use doors travel with the
+            // child: what this session has is what it hands over, and nothing
+            // else opens them.
+            .session_tools(self.inherited_session_tools())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
@@ -15126,6 +15147,65 @@ mod subagent_relay_identity_tests {
             .expect("the parent agent builds");
         let events = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
         (agent, events)
+    }
+
+    /// Lote 110 — a child is born with the two doors its parent has at that
+    /// moment, and its own prompt is what carries them to the model.
+    ///
+    /// The parent's browser is on and its desktop is not; the child's first
+    /// call to the relay is read here, and the tool block in it must say
+    /// exactly that. Reading the body is the point: a switch that only lives
+    /// in the executor would leave the model blind, and one that only lives in
+    /// the prompt would refuse the call it was taught.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_is_born_with_the_switches_its_parent_had() {
+        let (base_url, bodies) = relay_socket().await;
+        let store = tempfile::TempDir::new().unwrap();
+        let _home = crate::test_support::blazer_home_guard();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let parent = AgentBuilder::new()
+            .main_provider(Arc::new(blazer_common::llm::OpenAiCompatClient::new(
+                relay_config(base_url, serde_json::json!({})),
+            )))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id(PARENT.into())
+            .workspace_dir(store.path().to_path_buf())
+            .provider_id("local".into())
+            .model_name(MODEL.into())
+            .session_tools(crate::tools::SessionTools {
+                browser: true,
+                computer_use: false,
+            })
+            .build(event_tx)
+            .expect("the parent agent builds");
+
+        let _ = parent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "blocking",
+            }))
+            .await;
+
+        let bodies = bodies.lock().unwrap();
+        let body = bodies
+            .first()
+            .expect("the child's first turn reached the relay");
+        let system = body
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+            .and_then(|messages| messages.first())
+            .and_then(|message| message.get("content"))
+            .and_then(|content| content.as_str())
+            .unwrap_or_else(|| panic!("no system prompt in the child's call: {body}"));
+        assert!(
+            system.contains("browser_open"),
+            "the child inherits the browser its parent had on"
+        );
+        assert!(
+            !system.contains("desktop_ui"),
+            "and not the door its parent kept shut"
+        );
     }
 
     /// The child `handle_subagent_call` builds: its own session id, the
