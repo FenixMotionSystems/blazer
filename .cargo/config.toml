@@ -1,0 +1,50 @@
+# Cargo configuration for this workspace.
+#
+# Nothing in here is active yet. Every key that changes resolution stays
+# commented until Rust 1.100 is the toolchain everywhere this tree is built
+# (both desktops and the server's image). With 1.99 Cargo warns "ignoring
+# `registry.global-min-publish-age` without `-Zmin-publish-age`" and resolves as
+# if the window did not exist, so an active key would let a 1.99 `cargo update`
+# pull a fresh version into Cargo.lock that 1.100 then has to keep. See the
+# lot-101 report, "El día del cambio".
+
+# A minimum age for registry dependencies (RFC 3923, stable in Cargo 1.100).
+#
+# Cargo will not pick a crates.io version whose pubtime is newer than this
+# unless it is already in Cargo.lock. A compromised release has to survive the
+# window before it can reach us, and a bad release gets time to be yanked
+# before it spreads. It covers registry dependencies only: not git, not path,
+# not a vendored directory, and not a registry that publishes no pubtime.
+#
+# Reference:
+# https://doc.rust-lang.org/cargo/reference/config.html#registryglobal-min-publish-age
+#
+# 14 days is the value the RFC itself writes down as its example
+# ("[registry] global-min-publish-age = \"14 days\"", RFC 3923, Summary). The
+# report has the numbers for our lock: the newest version we ship is 24 days
+# old, so the window never refuses anything we already have.
+#
+# [registry]
+# global-min-publish-age = "14 days"
+
+# The resolver side of the same switch. It already defaults to "deny" — that is
+# what makes the age bite — so this line only documents it.
+#
+# [resolver]
+# incompatible-publish-age = "deny"
+
+# Turning it on, from narrowest to widest:
+#
+#   # one command, no edit:
+#   cargo --config 'registry.global-min-publish-age="14 days"' check
+#   # one shell:
+#   export CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="14 days"
+#   # for good: uncomment the two lines above.
+#
+# Letting one resolution through the window (an urgent fix published an hour
+# ago):
+#
+#   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p the-crate --precise 1.2.3
+#
+# Once the version is in Cargo.lock, later resolves keep it: the lock is always
+# allowed.

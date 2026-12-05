@@ -76,9 +76,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Config directory
 dirs = "6.0"
 
-# Clipboard (Windows: Win32 API directly, no PowerShell subprocess)
-arboard = { version = "3", default-features = false, features = ["image-data"] }
-
 [dev-dependencies]
 # `cargo test` builds `blazer-common` with the machine barrier on, so this
 # crate's tests cannot write the real `~/.blazer` or leave the process
@@ -94,3 +91,11 @@ tokio-rustls = "0.26"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Clipboard on Windows: the Win32 API through `arboard` (text and images, no
+# PowerShell subprocess). macOS shells out to `pbpaste`/`pbcopy` and Linux to
+# `wl-copy`/`xclip`/`xsel`, so nothing else needs it. Windows only, because
+# Cargo 1.100 reports a dependency with no use in the target as unused — and
+# the other platforms were compiling arboard for nothing.
+[target.'cfg(target_os = "windows")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
