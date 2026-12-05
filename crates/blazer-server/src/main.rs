@@ -2384,6 +2384,11 @@ fn forward_mcp_status(
                     state: "down".to_string(),
                     detail: error,
                 },
+                // A connector asking for a sign-in is a TUI's news for now: the
+                // browser comes back to a loopback port of the person's machine,
+                // and the web has no route of its own to return to yet (the
+                // plan is written down in the lote's report).
+                Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
