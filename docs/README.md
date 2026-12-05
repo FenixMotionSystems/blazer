@@ -35,6 +35,10 @@ in the project's private repository, and nothing below points at them.
 - `notifications.md` — the desktop notices: when one appears, why none stays on
   screen, and the one switch (`[notify] desktop`, `BLAZER_NOTIFY=off`) that
   turns all of them off
+- `local-model-reasoning.md` — the card Blazer keeps for a local model: its
+  effort ladder, whether its thinking is replayed, the two token budgets, and
+  the sampling each mode uses. Which answer wins, why a card is declared whole
+  or not at all, and how the replay interacts with compaction
 - `mcp-server.md` — the local MCP server that exposes the safe tools
 - `ocr-endpoint.md` — `POST /api/ocr` for images and PDFs, with no agent loop
 - `terminal-keyboard-support.md` — what Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V,

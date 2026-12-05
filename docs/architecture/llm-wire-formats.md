@@ -81,8 +81,11 @@ proveedor. Detalles que muerden:
 - **Gemini**: Gemini 3 usa `thinkingLevel` (nombres), anteriores
   `thinkingBudget` (tokens). Los niveles varían por variante: flash llega a
   `minimal`, pro empieza en `low`, pro-image solo acepta `high`.
-- **llama.cpp local**: no hay escalera, es on/off vía
-  `chat_template_kwargs.enable_thinking`, y solo si la plantilla lo soporta.
+- **llama.cpp local**: on/off vía `chat_template_kwargs.enable_thinking` y, si
+  la plantilla lo soporta, una escalera propia en
+  `chat_template_kwargs.reasoning_effort` — la que anuncia `/props`, o la de la
+  ficha del modelo cuando la conocemos (Qwen4: `off`, `low`, `high`, `xhigh`, y
+  no hay `medium`). Ver `docs/local-model-reasoning.md` (en inglés).
 - **MiniMax m2.x**: es *thinking-only*. No expone ningún control.
 
 Los niveles que se ofrecen en la UI salen de `valid_efforts_with_caps`, que
