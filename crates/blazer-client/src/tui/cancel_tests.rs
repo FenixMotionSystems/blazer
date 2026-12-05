@@ -46,6 +46,37 @@ fn server_state() -> ServerBackendStateView {
         .expect("the payload the server writes")
 }
 
+/// Start the staged turn and drive its build to the point where the agent runs.
+///
+/// `start_pending_turn` only hands the agent build to a blocking worker and
+/// returns; the event loop arms the turn on one of its next passes, through
+/// `finish_pending_build`. Both halves are bounded here, so a build that never
+/// answers fails in seconds instead of holding the test binary — and with it the
+/// build lock the whole worktree shares.
+async fn arm_the_turn(app: &mut App) {
+    tokio::time::timeout(PATIENCE, app.start_pending_turn())
+        .await
+        .expect("starting the turn must not hang");
+    let arming = async {
+        while app.has_pending_build() {
+            app.finish_pending_build().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, arming)
+        .await
+        .expect("the agent build must land");
+    // Per session, not `is_agent_busy`: that one reads the app's status, which
+    // `handle_submit` sets and this entry point does not.
+    assert!(
+        app.active_session()
+            .map(|session| session.is_agent_running)
+            .unwrap_or(false),
+        "the turn must be running: {:?}",
+        app.status
+    );
+}
+
 /// Stop the turn while the model is answering, and assert the model saw the
 /// connection go away.
 async fn stop_and_expect_the_disconnect(app: &mut App, fake: &FakeLlama, surface: &str) {
@@ -94,20 +125,7 @@ async fn a_stop_in_direct_mode_closes_the_connection_to_the_model() {
     app.connection_snapshot.auth_namespace = Some("cancel-tests".into());
     stage_a_turn(&mut app, "direct");
 
-    // Bounded: an agent build that never answers must fail here, not hold the
-    // test binary (and the build lock) until the harness is killed.
-    tokio::time::timeout(PATIENCE, app.start_pending_turn())
-        .await
-        .expect("arming the turn must not hang");
-    // Per session, not `is_agent_busy`: that one reads the app's status, which
-    // `handle_submit` sets and this entry point does not.
-    assert!(
-        app.active_session()
-            .map(|session| session.is_agent_running)
-            .unwrap_or(false),
-        "the turn must be running: {:?}",
-        app.status
-    );
+    arm_the_turn(&mut app).await;
 
     stop_and_expect_the_disconnect(&mut app, &fake, "direct mode").await;
 }
@@ -152,16 +170,7 @@ async fn a_stop_in_server_mode_closes_the_connection_to_the_relay() {
     app.update_server_backend_cache(server_state());
     stage_a_turn(&mut app, "server");
 
-    tokio::time::timeout(PATIENCE, app.start_pending_turn())
-        .await
-        .expect("arming the turn must not hang");
-    assert!(
-        app.active_session()
-            .map(|session| session.is_agent_running)
-            .unwrap_or(false),
-        "the turn must be running: {:?}",
-        app.status
-    );
+    arm_the_turn(&mut app).await;
 
     stop_and_expect_the_disconnect(&mut app, &fake, "server mode").await;
 
