@@ -162,13 +162,11 @@ jobs:
             # why a public repository gets a better Linux binary than we do.
             runs_on_self: '["self-hosted","linux-pc"]'
             runs_on_github: '["ubuntu-22.04"]'
-            shell: bash
           - platform: windows
             asset: blazer-windows-x86_64.exe
             binary: target/release/blazer.exe
             runs_on_self: '["self-hosted","windows-pc"]'
             runs_on_github: '["windows-2022"]'
-            shell: powershell
     runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && matrix.runs_on_github || matrix.runs_on_self) }}
     steps:
       - name: Checkout
@@ -181,8 +179,21 @@ jobs:
       # fitting in a runner's memory, override it here instead of weakening
       # everyone's release build:
       #   CARGO_PROFILE_RELEASE_LTO: thin
+      #
+      # Two steps instead of one, for one reason: `shell` takes no expression at
+      # all. `shell: ${{ matrix.shell }}` is not a context GitHub allows there,
+      # and it does not fail this job — it fails the FILE, so every push made
+      # the whole release workflow appear in red without ever running. The shell
+      # of each platform is written here instead, next to the `if` that picks it,
+      # like the two packaging steps below already do.
       - name: Build the TUI (release profile)
-        shell: ${{ matrix.shell }}
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: cargo build --release --locked -p blazer-client
+
+      - name: Build the TUI (release profile)
+        if: matrix.platform == 'windows'
+        shell: powershell
         run: cargo build --release --locked -p blazer-client
 
       - name: Package, checksum and measure
