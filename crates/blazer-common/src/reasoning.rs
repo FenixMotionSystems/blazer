@@ -294,7 +294,7 @@ pub fn openai_top_effort(model: &str) -> &'static str {
 /// four-rung ladder of its own — Qwen4's `off|low|high|xhigh` — does not
 /// degrade gracefully on a level it does not know: its template RAISES, so the
 /// generic five-tier list is a wrong request, not a setting it ignores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReasoningCard {
     /// The rungs, in the model's own words, cheapest first, WITHOUT its word
     /// for «off» — that one is [`Self::off_tier`], and it is not a rung of the
@@ -317,6 +317,31 @@ pub struct ReasoningCard {
     /// request nor the provider declared one: a title or a summary keeps its
     /// own small cap.
     pub answer_tokens: Option<u32>,
+    /// How the card says to sample while the model is thinking.
+    pub thinking: ModeSampling,
+    /// How it says to sample when it is not. The two differ, and that is the
+    /// point: Qwen4 wants 1.0/0.95/20 while thinking and 0.7/0.8/20 with a
+    /// presence penalty of 1.5 once it answers without thinking.
+    pub plain: ModeSampling,
+}
+
+/// Sampling for one mode of one model. Every field is optional so a card can
+/// state only what differs from the provider's own numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ModeSampling {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+}
+
+impl ModeSampling {
+    /// True when the card says nothing about this mode, so a caller can skip it
+    /// without thinking about which fields it left empty.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Qwen4's four rungs: `off`, `low`, `high`, `xhigh`. There is no `medium`.
@@ -330,6 +355,23 @@ const QWEN4_CARD: ReasoningCard = ReasoningCard {
     // two budgets are separate, and neither is the other's leftover.
     reasoning_tokens: Some(262_144),
     answer_tokens: Some(131_072),
+    // Its own numbers, not Inkling's: thinking 1.0/0.95/20, answering without
+    // thinking 0.7/0.8/20 with presence 1.5. The local server was started with
+    // one temperature for the model it used to serve.
+    thinking: ModeSampling {
+        temperature: Some(1.0),
+        top_p: Some(0.95),
+        top_k: Some(20),
+        min_p: Some(0.0),
+        presence_penalty: Some(0.0),
+    },
+    plain: ModeSampling {
+        temperature: Some(0.7),
+        top_p: Some(0.8),
+        top_k: Some(20),
+        min_p: Some(0.0),
+        presence_penalty: Some(1.5),
+    },
 };
 
 /// True when `model` is a Qwen4 id — `qwen4-35b-a3b`, `Qwen/Qwen4-27B`, `qwen4`
@@ -538,6 +580,21 @@ pub fn plain_replay_allowed(
         return false;
     }
     true
+}
+
+/// How this model's card says to sample in this mode, or `None` when it says
+/// nothing (every model whose card we do not have, and both modes of a card
+/// that only speaks of one).
+///
+/// The mode is the turn's, not the provider's: a member of the family that
+/// thinks differently when asked not to think needs the two sets kept apart.
+/// The caller applies a request-level value first and this next — a
+/// provider-wide temperature written for another model (the MI50 ran
+/// everything at 0.2 for Inkling) is exactly what this exists to beat.
+pub fn sampling_for_mode(model: &str, thinking: bool) -> Option<ModeSampling> {
+    let card = reasoning_card_for(model)?;
+    let sampling = if thinking { card.thinking } else { card.plain };
+    (!sampling.is_empty()).then_some(sampling)
 }
 
 /// Keep thinking and answering inside two separate budgets, for a model whose
@@ -1367,6 +1424,33 @@ mod tests {
         );
         assert!(hosted.get("reasoning_budget_tokens").is_none());
         assert!(hosted.get("max_tokens").is_none());
+    }
+
+    /// One family, two modes: Qwen4 samples at 1.0/0.95/20 while it thinks and
+    /// at 0.7/0.8/20 with presence 1.5 once it answers without thinking. A model
+    /// nobody described answers `None` and keeps the provider's numbers.
+    #[test]
+    fn the_card_samples_differently_in_each_mode() {
+        let thinking = sampling_for_mode("qwen4-35b-a3b", true).expect("the card speaks");
+        assert_eq!(thinking.temperature, Some(1.0));
+        assert_eq!(thinking.top_p, Some(0.95));
+        assert_eq!(thinking.top_k, Some(20));
+        assert_eq!(thinking.min_p, Some(0.0));
+        assert_eq!(thinking.presence_penalty, Some(0.0));
+
+        let plain = sampling_for_mode("qwen4-35b-a3b", false).expect("the card speaks");
+        assert_eq!(plain.temperature, Some(0.7));
+        assert_eq!(plain.top_p, Some(0.8));
+        assert_eq!(plain.top_k, Some(20));
+        assert_eq!(plain.presence_penalty, Some(1.5));
+
+        // The two are not the same answer, which is the whole point.
+        assert_ne!(thinking.temperature, plain.temperature);
+        assert_ne!(thinking.presence_penalty, plain.presence_penalty);
+
+        assert_eq!(sampling_for_mode("inkling-2-mini", true), None);
+        assert_eq!(sampling_for_mode("inkling-2-mini", false), None);
+        assert_eq!(sampling_for_mode("", false), None);
     }
 
     /// A model the table does not know keeps exactly the switch it had: one

@@ -3955,13 +3955,44 @@ impl LlmProvider for OpenAiCompatClient {
         // Bound the body before anything is encoded: images that do not fit
         // become notes, and the text conversation is never touched.
         input.apply_image_request_limits();
-        // Per-request wins, then the resolved provider/model/family value;
-        // `None` all the way down means the key is omitted from the request
-        // and the upstream API applies its own default (see
-        // `blazer_common::llm::resolve_sampling`).
-        let temperature = input.temperature.or(self.config.temperature);
-        let top_p = input.top_p.or(self.config.top_p);
-        let top_k = input.top_k.or(self.config.top_k);
+        // Per-turn wins over the model-wide setting, so a sub-agent or a
+        // compaction pass can think less than the user's turn without changing
+        // the model's configuration for everyone.
+        let reasoning_effort = input
+            .reasoning_effort
+            .clone()
+            .filter(|effort| !effort.trim().is_empty())
+            .or_else(|| self.reasoning_effort_for_model(&model));
+        // The mode this turn runs in, which decides both the sampling the
+        // model's card recommends and whether there is any thinking to cap.
+        let thinking = !matches!(
+            reasoning_effort.as_deref().map(str::trim),
+            Some("none") | Some("off")
+        );
+        // A card's numbers beat the provider-wide ones: a temperature written
+        // for the model this endpoint used to serve is exactly what made Qwen4
+        // loop (Qwen's own docs warn about low temperatures on this family).
+        // A request-level value still wins, and a model without a card keeps
+        // `resolve_sampling`'s answer untouched.
+        let card_sampling = crate::reasoning::sampling_for_mode(&model, thinking);
+        let temperature = input
+            .temperature
+            .or(card_sampling.and_then(|sampling| sampling.temperature))
+            .or(self.config.temperature);
+        let top_p = input
+            .top_p
+            .or(card_sampling.and_then(|sampling| sampling.top_p))
+            .or(self.config.top_p);
+        let top_k = input
+            .top_k
+            .or(card_sampling.and_then(|sampling| sampling.top_k))
+            .or(self.config.top_k);
+        let presence_penalty = input
+            .presence_penalty
+            .or(card_sampling.and_then(|sampling| sampling.presence_penalty));
+        let min_p = input
+            .min_p
+            .or(card_sampling.and_then(|sampling| sampling.min_p));
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let stop = self.config.stop_sequences.clone();
         let vision_flag = Arc::clone(&self.vision_supported);
@@ -3972,14 +4003,6 @@ impl LlmProvider for OpenAiCompatClient {
         let url = self.chat_completions_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
-        // Per-turn wins over the model-wide setting, so a sub-agent or a
-        // compaction pass can think less than the user's turn without changing
-        // the model's configuration for everyone.
-        let reasoning_effort = input
-            .reasoning_effort
-            .clone()
-            .filter(|effort| !effort.trim().is_empty())
-            .or_else(|| self.reasoning_effort_for_model(&model));
         let catalog_lists_none = reasoning_effort.as_deref().map(str::trim) == Some("none")
             && catalog_lists_none_for_endpoint(&self.config.base_url, &model);
         let endpoint_base = self.config.base_url.clone();
@@ -4153,10 +4176,10 @@ impl LlmProvider for OpenAiCompatClient {
                     if let Some(top_k) = top_k {
                         body["top_k"] = serde_json::Value::from(top_k);
                     }
-                    if let Some(pp) = input.presence_penalty {
+                    if let Some(pp) = presence_penalty {
                         body["presence_penalty"] = serde_json::Value::from(pp);
                     }
-                    if let Some(min_p) = input.min_p {
+                    if let Some(min_p) = min_p {
                         body["min_p"] = serde_json::Value::from(min_p);
                     }
                     if let Some(ref kwargs) = input.chat_template_kwargs {
@@ -10170,6 +10193,87 @@ mod native_tool_tests {
         let body = captured_body(server).await;
         assert!(body.get("reasoning_budget_tokens").is_none(), "{body}");
         assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
+    /// The local server was started with one temperature for the model it used to
+    /// serve (Inkling's 0.2, which Qwen's own docs warn loops on this family). The
+    /// model that replaces it brings its own numbers, and they differ per mode.
+    #[tokio::test]
+    async fn a_qwen4_turn_takes_its_own_sampling_while_thinking() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "piensa")],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            temperature: Some(0.2),
+            top_p: Some(0.95),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["temperature"].as_f64(), Some(1.0_f32 as f64), "{body}");
+        assert_eq!(
+            body["top_p"].as_f64(),
+            Some(0.95_f32 as f64),
+            "the card's top_p, not the server's: {body}"
+        );
+        assert_eq!(body["top_k"], 20, "{body}");
+    }
+
+    /// The same model, asked not to think, samples the other way -- presence
+    /// penalty included. One set of numbers for both modes is what makes a model
+    /// that answers with `off` degenerate.
+    #[tokio::test]
+    async fn the_same_model_samples_its_own_way_without_thinking() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "contesta")],
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            temperature: Some(0.2),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["temperature"].as_f64(), Some(0.7_f32 as f64), "{body}");
+        assert_eq!(body["top_p"].as_f64(), Some(0.8_f32 as f64), "{body}");
+        assert_eq!(body["top_k"], 20, "{body}");
+        assert_eq!(
+            body["presence_penalty"].as_f64(),
+            Some(1.5_f32 as f64),
+            "{body}"
+        );
+    }
+
+    /// The guard: a model with no card keeps exactly what the provider declares,
+    /// which is what Inkling runs on today.
+    #[tokio::test]
+    async fn a_model_without_a_card_keeps_the_providers_sampling() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hola")],
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("inkling-2-mini".into()),
+            temperature: Some(0.2),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["temperature"].as_f64(), Some(0.2_f32 as f64), "{body}");
+        assert!(body.get("top_k").is_none(), "{body}");
+        assert!(body.get("presence_penalty").is_none(), "{body}");
     }
 
     /// The guard: a model whose card says nothing keeps today's behaviour. On a
