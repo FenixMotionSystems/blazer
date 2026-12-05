@@ -1587,7 +1587,7 @@ task-slot-default = Por defecto
 task-slot-decision = Revisor del modo auto
 # El modal de /models (app_task_models_modal.rs): la cabecera, los títulos de
 # los selectores que presta y el aviso de guardado.
-task-models-header-server = pidiendo a Aura · { $url }
+task-models-header-server = pidiendo al servidor · { $url }
 task-models-header-direct = configuración local de esta TUI
 task-models-picker-provider = Proveedor · { $row }
 task-models-picker-model = Modelo · { $row }
@@ -1598,7 +1598,7 @@ task-models-inherited = (hereda)
 # La entrada «apagado» de la fila Recap: el valor guardado es «(apagado)»,
 # esto es lo que se ve cuando el recap automático está apagado.
 task-models-off = Apagado
-task-models-footnote-server = { $inherit } = lo que decida Aura
+task-models-footnote-server = { $inherit } = lo que decida el servidor
 task-models-footnote-direct = { $inherit } = el modelo principal
 # Las columnas de una fila de la lista de perfiles de agente.
 agent-form-list-provider = proveedor={ $provider }

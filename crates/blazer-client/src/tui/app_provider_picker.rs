@@ -1663,12 +1663,12 @@ mod tests {
         };
         app.update_server_backend_cache(
             serde_json::from_value(serde_json::json!({
-                "activeProviderId": "aura",
-                "activeProviderLabel": "Aura",
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local model",
                 "activeModel": "inkling-2-mini",
                 "providers": [
                     {
-                        "id": "aura", "label": "Aura", "provider": "custom",
+                        "id": "local", "label": "Local model", "provider": "custom",
                         "baseUrl": "http://server:8181",
                         "activeModel": "inkling-2-mini",
                         "models": ["inkling-2-mini"],

@@ -1587,7 +1587,7 @@ task-slot-default = Default
 task-slot-decision = auto-mode reviewer
 # The /models modal (app_task_models_modal.rs): its header, the titles of the
 # pickers it borrows and the saved notice.
-task-models-header-server = asking Aura · { $url }
+task-models-header-server = asking the server · { $url }
 task-models-header-direct = local configuration of this TUI
 task-models-picker-provider = Provider · { $row }
 task-models-picker-model = Model · { $row }
@@ -1598,7 +1598,7 @@ task-models-inherited = (inherited)
 # The recap row's «off» entry: the stored value is «(apagado)», this is
 # what is shown while the automatic recap is off.
 task-models-off = Off
-task-models-footnote-server = { $inherit } = whatever Aura decides
+task-models-footnote-server = { $inherit } = whatever the server decides
 task-models-footnote-direct = { $inherit } = the main model
 # The columns of a row in the agent profile list.
 agent-form-list-provider = provider={ $provider }

@@ -407,7 +407,7 @@
         id="new-provider-label"
         class="finput"
         bind:value={newProviderLabel}
-        placeholder="Aura local / My provider"
+        placeholder="Local model / My provider"
       />
     </div>
 

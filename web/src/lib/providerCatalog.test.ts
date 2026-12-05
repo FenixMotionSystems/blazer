@@ -79,13 +79,13 @@ describe('browseCatalog', () => {
   });
 
   test('the search also names the configured providers it matched', () => {
-    const view = browseCatalog(TEMPLATES, [configured('mistral-1'), configured('aura')], 'mistral');
+    const view = browseCatalog(TEMPLATES, [configured('mistral-1'), configured('local')], 'mistral');
     expect(rowIds(view.rows)).toEqual(['mistral']);
     expect(rowIds(view.alreadyAdded)).toEqual(['mistral-1']);
   });
 
   test('a configured provider the search does not match is not named', () => {
-    const view = browseCatalog(TEMPLATES, [configured('aura')], 'ollama');
+    const view = browseCatalog(TEMPLATES, [configured('local')], 'ollama');
     expect(rowIds(view.rows)).toEqual(['ollama']);
     expect(view.alreadyAdded).toEqual([]);
   });

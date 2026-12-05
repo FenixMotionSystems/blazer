@@ -7,7 +7,7 @@ import { newProviderProblem } from './providerForm';
  * "add a provider now, pick its model later" flow unreachable from the web.
  */
 describe('newProviderProblem', () => {
-  const EXISTING = ['aura', 'opencode-go'];
+  const EXISTING = ['local', 'opencode-go'];
 
   test('an empty model does not block the save: it can be picked later', () => {
     expect(newProviderProblem({ id: 'fresh', baseUrl: 'http://localhost:8081/v1', model: '' }, EXISTING)).toBeNull();
@@ -32,9 +32,9 @@ describe('newProviderProblem', () => {
 
   test('a provider that is already configured is refused, whatever the model', () => {
     expect(
-      newProviderProblem({ id: 'aura', baseUrl: 'http://localhost:8081/v1', model: 'qwen3.6-35b' }, EXISTING),
+      newProviderProblem({ id: 'local', baseUrl: 'http://localhost:8081/v1', model: 'qwen3.6-35b' }, EXISTING),
     ).toBe('providerIdExists');
-    expect(newProviderProblem({ id: 'AURA', baseUrl: 'http://localhost:8081/v1' }, EXISTING)).toBe(
+    expect(newProviderProblem({ id: 'LOCAL', baseUrl: 'http://localhost:8081/v1' }, EXISTING)).toBe(
       'providerIdExists',
     );
   });

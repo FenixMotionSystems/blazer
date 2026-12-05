@@ -1494,9 +1494,9 @@ mod tests {
     #[test]
     fn chatgpt_push_login_takes_the_server_and_the_language() {
         assert_eq!(
-            parse(&["chatgpt", "push-login", "https://aura.example"]),
+            parse(&["chatgpt", "push-login", "https://server.example"]),
             Ok(Cli::Chatgpt(ChatgptCommand::PushLogin {
-                server: Some("https://aura.example".into()),
+                server: Some("https://server.example".into()),
                 lang: None,
             }))
         );

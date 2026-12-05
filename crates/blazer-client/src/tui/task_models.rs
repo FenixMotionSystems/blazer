@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn server_mode_asks_aura_for_the_model_and_carries_the_server_credentials() {
+    fn server_mode_asks_the_server_for_the_model_and_carries_the_server_credentials() {
         let w = workloads("server", "title", "local", "qwen3.6-4b");
         let binding = resolve_task_binding(
             Some(&w),
@@ -1373,7 +1373,7 @@ mod tests {
     fn clearing_a_row_returns_it_to_inherited() {
         let mut modal = super::super::modals::TaskModelsModal::new(
             true,
-            "pidiendo a Aura".into(),
+            "pidiendo al servidor".into(),
             fixture_options(),
         );
         modal.selected = 0;

@@ -109,13 +109,13 @@ describe('filterProviders', () => {
   test('the configured list filters the same way as the catalogue', () => {
     // The two lists carry different shapes, so the filter takes what both have.
     const configured: ProviderSearchEntry[] = [
-      { id: 'aura', label: 'Aura local', baseUrl: 'http://192.0.2.9:11434/v1', models: ['qwen3.6-35b'] },
+      { id: 'local', label: 'Local model', baseUrl: 'http://192.0.2.9:11434/v1', models: ['qwen3.6-35b'] },
       { id: 'nube', label: 'Nube', baseUrl: 'https://api.kimi.com/v1', models: ['k2'] },
     ];
     expect(filterProviders(configured, 'susbcription').matches).toEqual([]);
     expect(filterProviders(configured, 'kimi').matches.map((p) => p.id)).toEqual(['nube']);
-    expect(filterProviders(configured, '192.0').matches.map((p) => p.id)).toEqual(['aura']);
-    expect(filterProviders(configured, 'aura qwen').matches.map((p) => p.id)).toEqual(['aura']);
+    expect(filterProviders(configured, '192.0').matches.map((p) => p.id)).toEqual(['local']);
+    expect(filterProviders(configured, 'local qwen').matches.map((p) => p.id)).toEqual(['local']);
   });
 });
 

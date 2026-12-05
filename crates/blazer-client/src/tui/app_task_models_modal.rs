@@ -842,7 +842,7 @@ mod tests {
     fn the_server_default_row_is_prepared_without_writing_to_the_server() {
         let mut modal = TaskModelsModal::new(
             true,
-            "pidiendo a Aura".into(),
+            "pidiendo al servidor".into(),
             fixture_options(),
         );
         let row = modal
@@ -869,7 +869,11 @@ mod tests {
     fn saving_writes_only_the_rows_that_were_set_and_only_for_this_mode() {
         // The modal must not stamp every task into the file the first time it is
         // opened and closed — an untouched row is an absent key, not an empty one.
-        let mut modal = TaskModelsModal::new(true, "pidiendo a Aura".into(), fixture_options());
+        let mut modal = TaskModelsModal::new(
+            true,
+            "pidiendo al servidor".into(),
+            fixture_options(),
+        );
         modal.selected = 0; // Título
         modal.provider_index[0] = 1;
         modal.model_text[0] = "qwen3.6-4b".into();
@@ -890,7 +894,11 @@ mod tests {
     fn an_inherited_row_removes_a_previously_saved_preference() {
         // Backspace must actually delete the key, not leave a stale one behind
         // that the resolver keeps honouring.
-        let mut modal = TaskModelsModal::new(true, "pidiendo a Aura".into(), fixture_options());
+        let mut modal = TaskModelsModal::new(
+            true,
+            "pidiendo al servidor".into(),
+            fixture_options(),
+        );
         modal.provider_index[0] = 1;
         modal.model_text[0] = "qwen3.6-4b".into();
         modal.clear_selected_row();
@@ -986,7 +994,11 @@ mod tests {
     /// `(heredado)` means here.
     #[test]
     fn the_decision_row_clears_the_route_when_it_inherits() {
-        let mut modal = TaskModelsModal::new(true, "pidiendo a Aura".into(), fixture_options());
+        let mut modal = TaskModelsModal::new(
+            true,
+            "pidiendo al servidor".into(),
+            fixture_options(),
+        );
         assert_eq!(App::decision_route_from_modal(&modal), (None, None));
 
         let row = modal
@@ -1666,7 +1678,7 @@ mod default_row_tests {
         TaskModelsModal::new(
             is_server,
             if is_server {
-                "pidiendo a Aura".into()
+                "pidiendo al servidor".into()
             } else {
                 "configuración local de esta TUI".into()
             },

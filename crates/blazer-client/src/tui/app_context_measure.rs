@@ -114,12 +114,12 @@ mod tests {
         app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
         app.server_backend_state = Some(
             serde_json::from_value(serde_json::json!({
-                "activeProviderId": "aura",
-                "activeProviderLabel": "aura",
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local model",
                 "activeModel": "inkling-2-mini",
                 "providers": [{
-                    "id": "aura",
-                    "label": "aura",
+                    "id": "local",
+                    "label": "Local model",
                     "provider": "openai_compat",
                     "baseUrl": base_url,
                     "activeModel": "inkling-2-mini",

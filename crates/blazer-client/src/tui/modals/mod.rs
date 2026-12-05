@@ -5752,7 +5752,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     }
 
     // The header and footnote are the only mode-dependent strings: server mode
-    // asks Aura, direct mode edits what this TUI dials itself.
+    // asks the server, direct mode edits what this TUI dials itself.
     let footnote = i18n::t(
         &lang,
         if modal.is_server {

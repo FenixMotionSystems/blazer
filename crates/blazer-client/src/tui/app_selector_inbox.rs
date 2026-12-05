@@ -241,12 +241,12 @@ mod tests {
 
     fn state() -> ServerBackendStateView {
         serde_json::from_value(serde_json::json!({
-            "activeProviderId": "aura",
-            "activeProviderLabel": "Aura",
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local model",
             "activeModel": "inkling-2-mini",
             "providers": [
                 {
-                    "id": "aura", "label": "Aura", "provider": "custom",
+                    "id": "local", "label": "Local model", "provider": "custom",
                     "baseUrl": "http://server:8181",
                     "activeModel": "inkling-2-mini",
                     "models": ["inkling-2-mini", "inkling-2-large"],
@@ -269,12 +269,12 @@ mod tests {
     /// this is only reachable by picking it — which the picker offers.
     fn state_with_a_model_less_provider() -> ServerBackendStateView {
         serde_json::from_value(serde_json::json!({
-            "activeProviderId": "aura",
-            "activeProviderLabel": "Aura",
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local model",
             "activeModel": "inkling-2-mini",
             "providers": [
                 {
-                    "id": "aura", "label": "Aura", "provider": "custom",
+                    "id": "local", "label": "Local model", "provider": "custom",
                     "baseUrl": "http://server:8181",
                     "activeModel": "inkling-2-mini",
                     "models": ["inkling-2-mini"],
@@ -411,7 +411,7 @@ mod tests {
             "the session's provider carries [ACTIVO]: {marked:?}"
         );
         assert!(
-            marked.contains(&("aura", false)),
+            marked.contains(&("local", false)),
             "the server's default does not: {marked:?}"
         );
     }

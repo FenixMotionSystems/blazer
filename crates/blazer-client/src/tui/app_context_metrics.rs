@@ -1281,12 +1281,12 @@ mod server_mode_truth_tests {
             sizes.insert("inkling-2-mini".into(), serde_json::json!(350_000));
         }
         serde_json::from_value(serde_json::json!({
-            "activeProviderId": "aura",
-            "activeProviderLabel": "Aura",
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local model",
             "activeModel": "inkling-2-mini",
             "providers": [{
-                "id": "aura",
-                "label": "Aura",
+                "id": "local",
+                "label": "Local model",
                 "provider": "custom",
                 "baseUrl": "http://server:8181",
                 "activeModel": "inkling-2-mini",
@@ -1312,7 +1312,7 @@ mod server_mode_truth_tests {
     #[test]
     fn the_status_portrait_names_the_pair_the_relay_request_carries() {
         let mut app = app();
-        connected(&mut app, "inkling-2-mini", "aura");
+        connected(&mut app, "inkling-2-mini", "local");
         let relay = app
             .llm_for_server_relay()
             .expect("the relay target resolves");
@@ -1320,7 +1320,7 @@ mod server_mode_truth_tests {
         let report = app.build_status_report_in(&std::env::temp_dir());
         assert_eq!(report.model, relay.model, "one truth for model and request");
         assert_eq!(report.model, "inkling-2-mini");
-        assert_eq!(report.provider, "aura");
+        assert_eq!(report.provider, "local");
         assert_eq!(report.mode, "server");
         assert_eq!(
             app.active_model_provider_label(),
@@ -1359,7 +1359,7 @@ mod server_mode_truth_tests {
         let mut app = app();
         app.update_server_backend_cache(deployed_server_state(false, true));
         app.active_session_mut().unwrap().model = Some("inkling-2-mini".into());
-        app.active_session_mut().unwrap().provider_id = Some("aura".into());
+        app.active_session_mut().unwrap().provider_id = Some("local".into());
         assert_eq!(app.resolved_max_context_tokens(), 350_000);
     }
 
@@ -1372,7 +1372,7 @@ mod server_mode_truth_tests {
         let mut app = app();
         app.update_server_backend_cache(deployed_server_state(true, false));
         app.active_session_mut().unwrap().model = Some("inkling-2-mini".into());
-        app.active_session_mut().unwrap().provider_id = Some("aura".into());
+        app.active_session_mut().unwrap().provider_id = Some("local".into());
         // No `backend_refresh_tx`: the background refresh has nowhere to go,
         // exactly like a TUI whose first frame comes before the server answers.
         app.add_welcome_message();
