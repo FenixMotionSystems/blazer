@@ -4093,6 +4093,16 @@ impl LlmProvider for OpenAiCompatClient {
                     let mut body = serde_json::to_value(&request)
                         .map_err(|e| format!("request serialization error: {e}"))?;
                     splice_media_parts(&mut body, &media_parts);
+                    // Whether a prior turn's plain reasoning may ride back on
+                    // this request: the provider's toggle AND the endpoint's
+                    // own answer (or, for a model whose card says it keeps its
+                    // thinking, the card).
+                    let plain_replay = crate::reasoning::plain_replay_allowed(
+                        preserve_reasoning,
+                        reasoning_style,
+                        &reasoning_caps,
+                        &model,
+                    ) && !crate::reasoning::endpoint_rejects_unknown_fields(&endpoint_base);
                     if blazer_relay {
                         // The relay translates the level against the real
                         // endpoint's own capabilities; this client has none to
@@ -4108,6 +4118,16 @@ impl LlmProvider for OpenAiCompatClient {
                             reasoning_effort.as_deref(),
                             &reasoning_caps,
                             max_tokens,
+                        );
+                        // llama.cpp only renders the reasoning of a prior turn
+                        // when the template is told to keep it: the field
+                        // alone is not enough on every image. A model whose
+                        // card asks for it gets both names.
+                        crate::reasoning::apply_preserve_thinking(
+                            &mut body,
+                            reasoning_style,
+                            &model,
+                            plain_replay,
                         );
                         crate::reasoning::say_none_if_catalogue_vouches(
                             &mut body,
@@ -4176,12 +4196,7 @@ impl LlmProvider for OpenAiCompatClient {
                     // Mistral replays its trace inside `message.content` as
                     // ThinkChunks, and `reasoning_content` is not in its
                     // schema, so sending it would cost the whole call.
-                    if crate::reasoning::plain_replay_allowed(
-                        preserve_reasoning,
-                        reasoning_style,
-                        &reasoning_caps,
-                    ) && !crate::reasoning::endpoint_rejects_unknown_fields(&endpoint_base)
-                    {
+                    if plain_replay {
                         if let Some(messages) =
                             body.get_mut("messages").and_then(|m| m.as_array_mut())
                         {
@@ -6672,6 +6687,52 @@ mod native_tool_tests {
         let (base_url, full) = spawn_sse_server_full(sse).await;
         let handle = tokio::spawn(async move { full.await.expect("server task panicked").1 });
         (base_url, handle)
+    }
+
+    /// A llama.cpp-shaped endpoint: `/props` answers, so the client picks the
+    /// local reasoning style instead of the OpenAI one, and the POST is
+    /// captured as usual. Without an answer the probe 404s and every request
+    /// takes the `OpenAi` arm — which is why this exists.
+    async fn spawn_sse_server_with_props(
+        sse: &'static str,
+        props: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut captured = String::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (head, body) = read_http_request(&mut socket).await;
+                if head.starts_with("POST") {
+                    captured = body;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    let _ = socket.shutdown().await;
+                    break;
+                }
+                if head.contains("/props") {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{props}",
+                        props.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let _ = socket.shutdown().await;
+            }
+            captured
+        });
+        (format!("http://{addr}"), handle)
     }
 
     /// Same as `spawn_sse_server` but the handle resolves to (head, body), so
@@ -9960,6 +10021,93 @@ mod native_tool_tests {
             body["messages"][1].get("blazer_reasoning_items").is_none(),
             "the blob rides the body, not the message: {body}"
         );
+    }
+
+    /// Qwen4 on the MI50: its `/props` says nothing about preserving reasoning, and
+    /// its template has no `enable_thinking` toggle — the four rungs travel as
+    /// `reasoning_effort`. Both the round-trip and the flag that makes llama.cpp
+    /// render it come from the model's card, and the rung lands on one it takes.
+    #[tokio::test]
+    async fn a_qwen4_turn_replays_its_thinking_and_asks_the_template_to_keep_it() {
+        let props = r#"{"chat_template": "{{ messages }}", "chat_template_caps": {"supports_preserve_reasoning": false, "supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "high", "xhigh"], "reasoning_effort_rejected": []}}"#;
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, props).await;
+        let mut traced = ChatMessage::text("assistant", "hello");
+        traced.reasoning_trace = Some(ReasoningTrace::Plain {
+            text: "primero miro el fichero".into(),
+        });
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "mira /a"),
+                traced,
+                ChatMessage::text("user", "sigue"),
+            ],
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            ..test_config(base_url)
+        });
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["messages"][1]["reasoning_content"], "primero miro el fichero",
+            "the card keeps the trace: {body}"
+        );
+        assert_eq!(body["chat_template_kwargs"]["preserve_thinking"], true);
+        assert_eq!(body["chat_template_kwargs"]["preserve_reasoning"], true);
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"], "low",
+            "a leftover `medium` lands on a rung this family has: {body}"
+        );
+        assert!(
+            body["chat_template_kwargs"]
+                .get("enable_thinking")
+                .is_none(),
+            "this template has no toggle, so we do not invent one: {body}"
+        );
+    }
+
+    /// The guard: a model whose card says nothing keeps today's behaviour. On a
+    /// silent endpoint its trace is NOT replayed, and no template flag appears —
+    /// that is Inkling, and it must not change.
+    #[tokio::test]
+    async fn a_model_without_a_card_keeps_the_silent_endpoints_answer() {
+        let props = r#"{"chat_template": "{{ messages }}", "chat_template_caps": {"supports_preserve_reasoning": false, "supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "high", "xhigh"], "reasoning_effort_rejected": []}}"#;
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, props).await;
+        let mut traced = ChatMessage::text("assistant", "hello");
+        traced.reasoning_trace = Some(ReasoningTrace::Plain {
+            text: "primero miro el fichero".into(),
+        });
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "mira /a"),
+                traced,
+                ChatMessage::text("user", "sigue"),
+            ],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("inkling-2-mini".into()),
+            ..test_config(base_url)
+        });
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert!(
+            body["messages"][1].get("reasoning_content").is_none(),
+            "{body}"
+        );
+        assert!(body["chat_template_kwargs"]
+            .get("preserve_thinking")
+            .is_none());
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "high");
     }
 
     /// A direct call must not grow a Blazer-only key: it goes to the provider.

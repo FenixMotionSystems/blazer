@@ -304,6 +304,10 @@ pub struct ReasoningCard {
     /// the ladder itself rather than an `enable_thinking` toggle. Qwen4 calls it
     /// `off`, and its template accepts it where it accepts `high`.
     pub off_tier: Option<&'static str>,
+    /// The model wants its own prior-turn reasoning sent back (`reasoning_content`
+    /// on the assistant messages of the history) instead of dropped. Qwen4's
+    /// card says so; Inkling's does not, and it keeps whatever `/props` said.
+    pub preserve_thinking: bool,
 }
 
 /// Qwen4's four rungs: `off`, `low`, `high`, `xhigh`. There is no `medium`.
@@ -311,6 +315,7 @@ const QWEN4_TIERS: &[&str] = &["low", "high", "xhigh"];
 const QWEN4_CARD: ReasoningCard = ReasoningCard {
     tiers: QWEN4_TIERS,
     off_tier: Some("off"),
+    preserve_thinking: true,
 };
 
 /// True when `model` is a Qwen4 id — `qwen4-35b-a3b`, `Qwen/Qwen4-27B`, `qwen4`
@@ -485,7 +490,18 @@ fn parse_effort_ladder(template: &str) -> Vec<String> {
 /// Whether a prior turn's plain reasoning may be sent back as
 /// `reasoning_content` on this request.
 ///
-/// `preserve_reasoning` is the cost toggle: off means nothing travels. On
+/// `preserve_reasoning` is the cost toggle: off means nothing travels.
+///
+/// What the replay costs, and where compaction bounds it: every trace sent back
+/// is prompt again on every turn (the MI50 re-reads the whole prompt), and it
+/// also breaks no cache — it is the same prefix it was. A compaction replaces
+/// every summarised turn with one system message
+/// (`blazer_core::agent::compacted_history`), so the traces of those turns stop
+/// travelling and only the handful of recent turns that survive keep theirs.
+/// Nothing prunes them by hand: the summary is prose and carries no trace, and
+/// the model's declared reasoning cap bounds what one turn can spend.
+///
+/// On
 /// OpenAI-compatible servers the field is safe unconditionally — servers that
 /// do not know it ignore it. A llama.cpp endpoint is different: its template
 /// only consumes the field when it advertises `supports_preserve_reasoning`
@@ -496,14 +512,46 @@ pub fn plain_replay_allowed(
     preserve_reasoning: bool,
     style: ReasoningStyle,
     caps: &ReasoningCaps,
+    model: &str,
 ) -> bool {
     if !preserve_reasoning {
         return false;
     }
-    if style == ReasoningStyle::Llamacpp && !caps.supports_preserve_reasoning {
+    if style == ReasoningStyle::Llamacpp
+        && !caps.supports_preserve_reasoning
+        && !reasoning_card_for(model).is_some_and(|card| card.preserve_thinking)
+    {
         return false;
     }
     true
+}
+
+/// Tell a llama.cpp endpoint that this model keeps its own prior reasoning, in
+/// the two names that reach a template.
+///
+/// `preserve_reasoning` is llama.cpp's own switch: it sets `preserve_thinking`
+/// to true and `clear_thinking` / `truncate_history_thinking` /
+/// `drop_thinking` to false in the template's context
+/// (`common/jinja/caps.cpp`). `preserve_thinking` travels too because it is the
+/// name the model's card documents, and a template that reads it directly
+/// would otherwise get nothing.
+///
+/// Only for a model whose card asks for it, and only when the round-trip is
+/// actually happening: without `reasoning_content` in the history there is
+/// nothing to preserve, and the flag would only promise the template something
+/// the request does not carry.
+pub fn apply_preserve_thinking(body: &mut Value, style: ReasoningStyle, model: &str, replay: bool) {
+    if !replay || style != ReasoningStyle::Llamacpp {
+        return;
+    }
+    if !reasoning_card_for(model).is_some_and(|card| card.preserve_thinking) {
+        return;
+    }
+    if !body["chat_template_kwargs"].is_object() {
+        body["chat_template_kwargs"] = json!({});
+    }
+    body["chat_template_kwargs"]["preserve_thinking"] = json!(true);
+    body["chat_template_kwargs"]["preserve_reasoning"] = json!(true);
 }
 
 fn gpt5_accepts_none(model: &str) -> bool {
@@ -1231,12 +1279,14 @@ mod tests {
         assert!(!plain_replay_allowed(
             false,
             ReasoningStyle::OpenAi,
-            &ReasoningCaps::default()
+            &ReasoningCaps::default(),
+            ""
         ));
         assert!(!plain_replay_allowed(
             false,
             ReasoningStyle::Llamacpp,
-            &caps_preserve(true)
+            &caps_preserve(true),
+            ""
         ));
     }
 
@@ -1247,7 +1297,8 @@ mod tests {
         assert!(plain_replay_allowed(
             true,
             ReasoningStyle::OpenAi,
-            &ReasoningCaps::default()
+            &ReasoningCaps::default(),
+            ""
         ));
     }
 
@@ -1260,12 +1311,23 @@ mod tests {
         assert!(plain_replay_allowed(
             true,
             ReasoningStyle::Llamacpp,
-            &caps_preserve(true)
+            &caps_preserve(true),
+            ""
         ));
         assert!(!plain_replay_allowed(
             true,
             ReasoningStyle::Llamacpp,
-            &caps_preserve(false)
+            &caps_preserve(false),
+            "inkling-2-mini"
+        ));
+        // ... and a model whose card says it keeps its thinking needs no
+        // advertisement: the same silent `/props` no longer costs it the
+        // round-trip, which is what `preserve_thinking` means.
+        assert!(plain_replay_allowed(
+            true,
+            ReasoningStyle::Llamacpp,
+            &caps_preserve(false),
+            "qwen4-35b-a3b"
         ));
     }
 
@@ -1997,7 +2059,12 @@ mod tests {
             caps.supports_preserve_reasoning,
             "the template consumes the field, so sending it is not wasted"
         );
-        assert!(plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
+        assert!(plain_replay_allowed(
+            true,
+            ReasoningStyle::Llamacpp,
+            &caps,
+            ""
+        ));
     }
 
     #[test]
@@ -2009,7 +2076,12 @@ mod tests {
         let caps = parse_props_caps(props);
         assert!(caps.is_llamacpp);
         assert!(!caps.supports_preserve_reasoning);
-        assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
+        assert!(!plain_replay_allowed(
+            true,
+            ReasoningStyle::Llamacpp,
+            &caps,
+            ""
+        ));
     }
 
     #[test]

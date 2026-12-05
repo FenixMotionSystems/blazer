@@ -12160,6 +12160,43 @@ mod compacted_history_tests {
         );
     }
 
+    /// The interaction with `preserve_thinking` (lote 91): a compaction replaces
+    /// every summarised turn with one system message, so a model that replays its
+    /// own reasoning stops replaying the turns that went into the summary. Only
+    /// the ones that survive as `recent` keep their trace, and the summary itself
+    /// is prose with none. That is what bounds the cost of the round-trip: nothing
+    /// has to be pruned by hand, and the turns a person can still see are exactly
+    /// the turns that still pay for their reasoning.
+    #[test]
+    fn a_compaction_drops_the_traces_it_summarises_and_keeps_the_recent_ones() {
+        let mut summarised = ChatMessage::text("assistant", "lo hice");
+        summarised.reasoning_trace = Some(blazer_common::llm::ReasoningTrace::Plain {
+            text: "razonamiento viejo".into(),
+        });
+        let mut kept = ChatMessage::text("assistant", "y esto tambien");
+        kept.reasoning_trace = Some(blazer_common::llm::ReasoningTrace::Plain {
+            text: "razonamiento reciente".into(),
+        });
+        let h = compacted_history(&make_summary(), None, None, &[kept]);
+        assert_eq!(h[0].role, "system");
+        assert!(
+            h[0].reasoning_trace.is_none(),
+            "the summary is prose, not a turn"
+        );
+        assert_eq!(
+            h[1].reasoning_trace,
+            Some(blazer_common::llm::ReasoningTrace::Plain {
+                text: "razonamiento reciente".into()
+            }),
+            "a surviving turn keeps its own reasoning"
+        );
+        assert_eq!(h.iter().filter(|m| m.reasoning_trace.is_some()).count(), 1);
+        assert!(
+            summarised.reasoning_trace.is_some(),
+            "the summarised turn had one; it is simply not in the new history"
+        );
+    }
+
     #[test]
     fn compacted_history_is_summary_then_recent() {
         let summary = make_summary();
