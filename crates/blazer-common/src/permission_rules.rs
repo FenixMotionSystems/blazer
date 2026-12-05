@@ -118,13 +118,8 @@ impl PermissionRules {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let partial = path.with_extension("json.part");
-        std::fs::write(&partial, text)?;
-        std::fs::rename(&partial, path)
+        crate::atomic_write::write_atomically(path, &text)
     }
 
     pub fn save_user(&self) -> std::io::Result<()> {

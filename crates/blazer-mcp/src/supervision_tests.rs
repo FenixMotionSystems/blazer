@@ -80,11 +80,43 @@ fn quick_limits() -> McpLimits {
     }
 }
 
-fn quick_manager(servers: Vec<(String, McpServerConfig)>) -> McpConnectionManager {
+fn quick_manager(servers: Vec<(String, McpServerConfig)>) -> SwitchedOn {
     switched_on(McpConnectionManager::with_limits(
         servers.into_iter().collect(),
         quick_limits(),
     ))
+}
+
+/// A manager and the directory its switches live in, held together so the
+/// directory can go when the manager does.
+///
+/// Derefs to the manager: a test that only cares about supervision keeps
+/// calling `connect`, `client`, `subscribe` and so on. `shared` is the
+/// `Arc<McpConnectionManager>` a hook or a spawned task is given; the
+/// `SwitchedOn` has to outlive the work that reads the switches.
+struct SwitchedOn {
+    manager: Arc<McpConnectionManager>,
+    switches: std::path::PathBuf,
+    _dir: std::path::PathBuf,
+}
+
+impl std::ops::Deref for SwitchedOn {
+    type Target = McpConnectionManager;
+
+    fn deref(&self) -> &McpConnectionManager {
+        &self.manager
+    }
+}
+
+impl SwitchedOn {
+    /// The `connectors.json` this manager reads its switches from.
+    fn switches_path(&self) -> &std::path::Path {
+        &self.switches
+    }
+
+    fn shared(&self) -> Arc<McpConnectionManager> {
+        Arc::clone(&self.manager)
+    }
 }
 
 /// A manager whose servers the person has already switched on.
@@ -93,7 +125,7 @@ fn quick_manager(servers: Vec<(String, McpServerConfig)>) -> McpConnectionManage
 /// design, its own test below). A test about supervision, transports or
 /// permissions is not about that switch and has to start from a connector
 /// that is on, or it would be testing the switch in every test.
-fn switched_on(mgr: McpConnectionManager) -> McpConnectionManager {
+fn switched_on(mgr: McpConnectionManager) -> SwitchedOn {
     let mut config = blazer_common::connectors::ConnectorsConfig::default();
     for name in mgr.server_names() {
         config.set_mcp_enabled(&name, true);
@@ -102,8 +134,12 @@ fn switched_on(mgr: McpConnectionManager) -> McpConnectionManager {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("connectors.json");
     config.save_to(&path).expect("a test can write its switches");
-    mgr.set_connectors_path(Some(path));
-    mgr
+    mgr.set_connectors_path(Some(path.clone()));
+    SwitchedOn {
+        manager: Arc::new(mgr),
+        switches: path,
+        _dir: dir,
+    }
 }
 
 async fn next_event(events: &mut broadcast::Receiver<McpEvent>) -> McpEvent {
@@ -156,8 +192,72 @@ fn uuid_like() -> u128 {
         .as_nanos()
 }
 
-fn manager(servers: Vec<(String, McpServerConfig)>) -> McpConnectionManager {
+fn manager(servers: Vec<(String, McpServerConfig)>) -> SwitchedOn {
     switched_on(McpConnectionManager::new(servers.into_iter().collect()))
+}
+
+/// The switches a test writes belong to that manager and to no one else: the
+/// directory is gone when the manager is, so a run of the suite leaves nothing
+/// in the system's temp directory.
+#[test]
+fn a_manager_takes_its_switches_directory_with_it() {
+    let dir;
+    {
+        let mgr = manager(vec![script_config(
+            "solo",
+            stand_in_server(ANSWERS_THE_CALL),
+        )]);
+        let switches = mgr.switches_path().to_path_buf();
+        assert!(
+            switches.exists(),
+            "the test wrote its switches: {}",
+            switches.display()
+        );
+        assert_eq!(
+            switches.file_name().unwrap(),
+            "connectors.json",
+            "the manager reads one file"
+        );
+        dir = switches.parent().unwrap().to_path_buf();
+    }
+    assert!(
+        !dir.exists(),
+        "the switches directory stayed behind: {}",
+        dir.display()
+    );
+}
+
+/// Two managers made at the same moment never end up in one directory: two
+/// `save_to` on one path lose each other's `connectors.json.part`, and the
+/// rename that follows fails with `NotFound` — the panic this lote hunts.
+#[test]
+fn no_two_managers_share_their_switches() {
+    const THREADS: usize = 32;
+    const PER_THREAD: usize = 60;
+    let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut handles = Vec::new();
+    for _ in 0..THREADS {
+        let barrier = Arc::clone(&barrier);
+        let seen = Arc::clone(&seen);
+        handles.push(std::thread::spawn(move || {
+            let mut mine = Vec::new();
+            for _ in 0..PER_THREAD {
+                barrier.wait();
+                let mgr = switched_on(McpConnectionManager::new(HashMap::new()));
+                mine.push(mgr.switches_path().to_path_buf());
+            }
+            seen.lock().unwrap().extend(mine);
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        THREADS * PER_THREAD,
+        "two managers shared a switches directory"
+    );
 }
 
 async fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
@@ -197,13 +297,13 @@ async fn a_server_that_logs_a_lot_keeps_answering() {
 /// One server that never says hello must not keep the others from connecting.
 #[tokio::test]
 async fn a_server_that_never_answers_does_not_hold_up_the_others() {
-    let mgr = std::sync::Arc::new(manager(vec![
+    let mgr = manager(vec![
         script_config("mute-a", "sleep 600".to_string()),
         script_config("mute-b", "sleep 600".to_string()),
         script_config("mute-c", "sleep 600".to_string()),
         script_config("good", stand_in_server(ANSWERS_THE_CALL)),
-    ]));
-    let connecting = mgr.clone();
+    ]);
+    let connecting = mgr.shared();
     let task = tokio::spawn(async move { connecting.connect_all().await });
 
     wait_for(
@@ -471,11 +571,11 @@ async fn the_tool_list_follows_the_servers() {
 /// turn costs tokens and says nothing.
 #[tokio::test]
 async fn the_agent_is_told_of_changes_once() {
-    let mgr = Arc::new(quick_manager(vec![script_config(
+    let mgr = quick_manager(vec![script_config(
         "phoenix",
         stand_in_server(ANSWERS_THE_CALL),
-    )]));
-    let hook = crate::McpDetectionHook::new(mgr.clone());
+    )]);
+    let hook = crate::McpDetectionHook::new(mgr.shared());
     let mut events = mgr.subscribe();
     mgr.connect("phoenix").await.unwrap();
 
@@ -667,14 +767,14 @@ async fn remote_answer(
 // running must hear them in the notice, because its prompt cannot change.
 #[tokio::test]
 async fn a_servers_instructions_reach_the_prompt_and_the_notice() {
-    let mgr = Arc::new(manager(vec![
+    let mgr = manager(vec![
         script_config(
             "guiado",
             stand_in_server_with_instructions("Busca primero la cuenta."),
         ),
         script_config("mudo", stand_in_server(ANSWERS_THE_CALL)),
-    ]));
-    let hook = crate::hook::McpDetectionHook::new(mgr.clone());
+    ]);
+    let hook = crate::hook::McpDetectionHook::new(mgr.shared());
     mgr.connect("mudo").await.unwrap();
 
     // The conversation starts: its prompt reads them (that is what the agent
@@ -709,11 +809,11 @@ async fn a_servers_instructions_reach_the_prompt_and_the_notice() {
 
 #[tokio::test]
 async fn a_server_without_instructions_adds_nothing_to_the_notice() {
-    let mgr = Arc::new(manager(vec![
+    let mgr = manager(vec![
         script_config("mudo", stand_in_server(ANSWERS_THE_CALL)),
         script_config("otro", stand_in_server(ANSWERS_THE_CALL)),
-    ]));
-    let hook = crate::hook::McpDetectionHook::new(mgr.clone());
+    ]);
+    let hook = crate::hook::McpDetectionHook::new(mgr.shared());
     mgr.connect("mudo").await.unwrap();
     hook.pre_turn(None).unwrap().expect("the first notice");
     assert!(mgr.live_mcp_instructions().is_none());

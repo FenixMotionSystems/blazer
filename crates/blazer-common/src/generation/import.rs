@@ -318,13 +318,8 @@ pub fn save_family(path: &Path, family: &ModelFamily) -> Result<(), String> {
         }
     }
     let text = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
-    let partial = path.with_extension("json.part");
-    std::fs::write(&partial, text).map_err(|error| format!("{}: {error}", partial.display()))?;
-    std::fs::rename(&partial, path).map_err(|error| format!("{}: {error}", path.display()))
+    crate::atomic_write::write_atomically(path, &text)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Replace the family with the same id, or append it.

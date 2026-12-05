@@ -2,6 +2,7 @@ pub mod access;
 pub mod accounts;
 pub mod agent_bus;
 pub mod agentsmd;
+pub mod atomic_write;
 pub mod auth;
 pub mod balance;
 pub mod cache_diag;

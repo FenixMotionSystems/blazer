@@ -196,13 +196,8 @@ impl ConnectorsConfig {
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let partial = path.with_extension("json.part");
-        std::fs::write(&partial, text)?;
-        std::fs::rename(&partial, path)
+        crate::atomic_write::write_atomically(path, &text)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -623,5 +618,34 @@ mod tests {
             ConnectorsConfig::home_path(),
             Some(crate::machine_guard::blazer_dir().join("connectors.json"))
         );
+    }
+
+    /// Two writers, one file: the TUI and the server on the same host, or two
+    /// tests that landed in one directory. Both wrote through the same
+    /// `connectors.json.part`, so one rename took the other's file away and the
+    /// loser answered `NotFound` — the switch the person had just made, lost.
+    #[test]
+    fn a_save_does_not_lose_to_another_writer_of_the_same_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut config = ConnectorsConfig::default();
+                    for round in 0..200 {
+                        config.set_mcp_enabled(&format!("writer-{writer}-{round}"), true);
+                        config
+                            .save_to(&path)
+                            .expect("a save may not lose to another writer");
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        serde_json::from_str::<ConnectorsConfig>(&text).expect("the file is whole");
     }
 }
