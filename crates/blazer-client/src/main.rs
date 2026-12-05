@@ -271,16 +271,6 @@ async fn main() -> Result<()> {
         .find(|w| w[0] == "--resume")
         .map(|w| w[1].clone());
 
-    // --computer-use: enable computer-use tools at runtime
-    if args.iter().any(|a| a == "--computer-use") {
-        blazer_core::tools::computer_use::enable_computer_use();
-    }
-
-    // --browser: enable browser tools at runtime
-    if args.iter().any(|a| a == "--browser") {
-        blazer_core::tools::browser::enable_browser();
-    }
-
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();

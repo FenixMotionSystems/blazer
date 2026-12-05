@@ -155,7 +155,7 @@ pub struct ParseError {
 /// `wl-copy` and friends. None of those ever reach this function, which is why
 /// they are absent here and must stay absent: adding them would make
 /// `blazer --format json` look like a valid way to start the program.
-const TUI_FLAGS_WITHOUT_VALUE: &[&str] = &["--demo", "--computer-use", "--browser"];
+const TUI_FLAGS_WITHOUT_VALUE: &[&str] = &["--demo"];
 const TUI_FLAGS_WITH_VALUE: &[&str] = &["--resume", "--lang"];
 
 /// Read the command line.
@@ -803,8 +803,6 @@ pub fn help_text() -> String {
     for (flag, description) in [
         ("--resume <id>", "Reabre una sesión guardada."),
         ("--lang <es|en>", "Fuerza el idioma."),
-        ("--browser", "Habilita las herramientas de navegador."),
-        ("--computer-use", "Habilita ratón, teclado y capturas."),
         ("--demo", "Modo demostración."),
     ] {
         let _ = writeln!(out, "  {:<16} {}", paint.brand(flag), description);
@@ -1268,10 +1266,7 @@ mod tests {
         assert_eq!(parse(&["--demo"]), Ok(Cli::Tui));
         assert_eq!(parse(&["--resume", "abc-123"]), Ok(Cli::Tui));
         assert_eq!(parse(&["--lang", "es"]), Ok(Cli::Tui));
-        assert_eq!(
-            parse(&["--browser", "--computer-use", "--resume", "x"]),
-            Ok(Cli::Tui)
-        );
+        assert_eq!(parse(&["--demo", "--resume", "x"]), Ok(Cli::Tui));
     }
 
     #[test]

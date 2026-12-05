@@ -1587,27 +1587,21 @@ impl App {
                     self.push_system_message(message);
                 }
             },
+            // `/computer-use` and `/browser` are the same two switches the
+            // `/tools` panel flips, and they are the SESSION's: the order
+            // opens the door for the conversation in front, and it is
+            // forgotten when that conversation closes (lote 110).
             SyncCommand::ComputerUse => {
-                if blazer_core::tools::computer_use::is_computer_use_enabled() {
-                    blazer_core::tools::computer_use::disable_computer_use();
-                    let message = crate::tr!(self, "cmd-computer-use-disabled").to_string();
-                    self.push_system_message(message);
-                } else {
-                    blazer_core::tools::computer_use::enable_computer_use();
-                    let message = crate::tr!(self, "cmd-computer-use-enabled").to_string();
-                    self.push_system_message(message);
-                }
+                let dir = self.session_store_dir();
+                let on = !self.session_tools_setting().computer_use;
+                let message = self.toggle_tool_switch_in(&dir, "computer-use", on);
+                self.push_system_message(message);
             }
             SyncCommand::Browser => {
-                if blazer_core::tools::browser::is_browser_enabled() {
-                    blazer_core::tools::browser::disable_browser();
-                    let m = crate::tr!(self, "cmd-browser-disabled").to_string();
-                    self.push_system_message(m);
-                } else {
-                    blazer_core::tools::browser::enable_browser();
-                    let m = crate::tr!(self, "cmd-browser-enabled").to_string();
-                    self.push_system_message(m);
-                }
+                let dir = self.session_store_dir();
+                let on = !self.session_tools_setting().browser;
+                let message = self.toggle_tool_switch_in(&dir, "browser", on);
+                self.push_system_message(message);
             }
             // The master skills switch. OFF is not a filter: `build_skills_prompt`
             // is never called, so the index never reaches the system prompt and
