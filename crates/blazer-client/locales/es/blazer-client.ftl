@@ -30,6 +30,16 @@ status-subagent-failed = Subagente caído
 status-error = Error
 status-offline = Modo offline activo
 
+# P5: en `yolo` no hay nadie aprobando, así que bash y supershell corren dentro
+# de bwrap (Linux). Cuando no se puede, la sesión lo dice una vez y /status lo
+# recuerda. Las dos frases son las del encargo, palabra por palabra.
+yolo-jail-missing = No encuentro bwrap: en YOLO los comandos corren sin aislar.
+yolo-jail-cannot-start = bwrap no arranca en esta máquina: en YOLO los comandos corren sin aislar.
+status-yolo-jail = Jaula de YOLO: activa (bwrap) · la carpeta se escribe, el resto se lee, sin llaves y con red
+status-yolo-jail-missing = Jaula de YOLO: no — no encuentro bwrap: los comandos corren sin aislar
+status-yolo-jail-cannot-start = Jaula de YOLO: no — bwrap no arranca aquí: los comandos corren sin aislar
+status-yolo-jail-off = Jaula de YOLO: apagada a mano (BLAZER_YOLO_JAIL=off)
+
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
 status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }

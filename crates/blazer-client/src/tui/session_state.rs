@@ -45,6 +45,9 @@ pub struct TuiSessionState {
     /// that took the default). The first turn writes it.
     pub model_pair_pending: bool,
     pub mode: String,
+    /// Whether this session has already been told that `yolo` is running
+    /// without the jail (P5). The notice is worth one line, not one per turn.
+    pub yolo_jail_said: bool,
     pub messages: Vec<ChatMessage>,
     pub input: String,
     pub input_cursor: usize,
@@ -219,6 +222,7 @@ impl TuiSessionState {
             provider_id: None,
             model_pair_pending: false,
             mode: "chat".into(),
+            yolo_jail_said: false,
             messages: vec![],
             input: String::new(),
             input_cursor: 0,

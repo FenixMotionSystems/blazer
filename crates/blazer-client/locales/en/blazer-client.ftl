@@ -30,6 +30,16 @@ status-subagent-failed = Sub-agent crashed
 status-error = Error
 status-offline = Offline mode active
 
+# P5: in `yolo` nothing is approving, so bash and supershell run inside bwrap
+# (Linux). When that cannot happen the session says it once and /status keeps
+# it visible. The two sentences are the brief's, word for word.
+yolo-jail-missing = bwrap not found: in YOLO commands run unsandboxed.
+yolo-jail-cannot-start = bwrap does not start on this machine: in YOLO commands run unsandboxed.
+status-yolo-jail = YOLO jail: active (bwrap) · the folder is writable, the rest readable, no keys, network open
+status-yolo-jail-missing = YOLO jail: no — bwrap not found: commands run unsandboxed
+status-yolo-jail-cannot-start = YOLO jail: no — bwrap does not start here: commands run unsandboxed
+status-yolo-jail-off = YOLO jail: turned off by hand (BLAZER_YOLO_JAIL=off)
+
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
 status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }

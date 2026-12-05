@@ -83,6 +83,10 @@ pub struct StatusReport {
     // escalation to the person.
     pub reviewer: Option<String>,
     pub review_blocks: u32,
+    /// P5: the jail `yolo` runs its commands in. `None` when this session is in
+    /// another mode — the jail is `yolo`'s, and `/status` says nothing about a
+    /// jail that is not supposed to be there.
+    pub yolo_jail: Option<blazer_core::tools::jail::JailStatus>,
 }
 
 #[derive(Clone)]
@@ -116,6 +120,18 @@ impl App {
     /// point the reviewer counters at a tempdir instead of the person's real
     /// one — the same seam `/goal` uses.
     pub(super) fn build_status_report_in(&self, sessions_dir: &std::path::Path) -> StatusReport {
+        let jail = blazer_core::tools::jail::status();
+        self.build_status_report_with(sessions_dir, &jail)
+    }
+
+    /// [`build_status_report_in`] with the jail's answer as an argument: the
+    /// probe is cached process-wide, and a test has to be able to show the
+    /// portrait of a machine without bwrap.
+    pub(super) fn build_status_report_with(
+        &self,
+        sessions_dir: &std::path::Path,
+        jail_status: &blazer_core::tools::jail::JailStatus,
+    ) -> StatusReport {
         // The pair the turn is actually sent with — the same one the header
         // and the relay request use. This row used to read the local
         // `[connection]` in every mode, so in server mode it announced the
@@ -228,6 +244,14 @@ impl App {
             calls: self.recent_call_lines(6),
             reviewer,
             review_blocks,
+            yolo_jail: self
+                .active_session()
+                .map(|session| session.mode.clone())
+                .filter(|mode| {
+                    super::session_mode::permission_mode_for(mode)
+                        == blazer_core::PermissionMode::Yolo
+                })
+                .map(|_| jail_status.clone()),
         }
     }
 }
@@ -332,6 +356,18 @@ fn build_status_lines(
         key(&t("status-row-mode")),
         Span::raw(report.mode.clone()),
     ]));
+    // P5: yolo is the mode where nothing asks, so the jail is what contains a
+    // command. Its row reads as a sentence, in both languages.
+    if let Some(jail) = &report.yolo_jail {
+        use blazer_core::tools::jail::JailStatus;
+        let name = match jail {
+            JailStatus::Ready => "status-yolo-jail",
+            JailStatus::Missing => "status-yolo-jail-missing",
+            JailStatus::CannotStart(_) => "status-yolo-jail-cannot-start",
+            JailStatus::Disabled => "status-yolo-jail-off",
+        };
+        lines.push(Line::from(Span::styled(t(name), dim)));
+    }
     // P4: the reviewer takes High actions in `auto`, so `/status` says whether
     // there is one, which model judges them, and how many blocks the session
     // carries — the figure that sends the next High action to the person.
@@ -554,6 +590,55 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         (screen, area)
+    }
+
+    /// P5: `/status` has to say whether `yolo` is contained, in the person's
+    /// language — and say nothing about a jail that belongs to another mode.
+    #[test]
+    fn the_portrait_says_whether_yolo_is_jailed() {
+        use blazer_core::tools::jail::JailStatus;
+
+        let mut app = App::default();
+        let sessions = std::path::PathBuf::from("/tmp/blazer-no-such-sessions");
+        app.sessions.clear();
+        let mut yolo = crate::tui::session_state::TuiSessionState::new("k".into());
+        yolo.mode = "yolo".into();
+        app.sessions.insert("k".into(), yolo);
+        app.active_session_id = Some("k".into());
+
+        let text_of = |report: &StatusReport| -> String {
+            build_status_lines(report, 78, &app.lang, &Theme::default())
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<Vec<_>>()
+                .join("")
+        };
+
+        let ready = app.build_status_report_with(&sessions, &JailStatus::Ready);
+        assert_eq!(ready.yolo_jail, Some(JailStatus::Ready));
+        assert!(
+            text_of(&ready).contains("bwrap"),
+            "the jail's row names bwrap: {}",
+            text_of(&ready)
+        );
+
+        let missing = app.build_status_report_with(&sessions, &JailStatus::Missing);
+        let portrait = text_of(&missing);
+        let expected = i18n::t_simple(&app.lang, "status-yolo-jail-missing").to_string();
+        assert!(
+            portrait.contains(&expected),
+            "the row must be the locale's sentence, in both languages: {portrait}"
+        );
+
+        // Another mode: the jail is not its business and the row is not there.
+        app.sessions.get_mut("k").unwrap().mode = "auto".into();
+        let auto = app.build_status_report_with(&sessions, &JailStatus::Missing);
+        assert_eq!(auto.yolo_jail, None);
+        assert!(
+            !text_of(&auto).contains(&expected),
+            "an auto session must not talk about the yolo jail: {}",
+            text_of(&auto)
+        );
     }
 
     #[test]
