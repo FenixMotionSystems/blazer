@@ -3122,21 +3122,14 @@ impl Agent {
                         );
                     let level = match &bash_level {
                         Some(level) => Some(level.clone()),
-                        None if matches!(
-                            tool_type,
-                            ToolType::WriteFile
-                                | ToolType::EditFile
-                                | ToolType::MoveFile
-                                | ToolType::CopyFile
-                        ) =>
-                        {
-                            Some(if writes_outside_the_project {
-                                crate::tools::RiskLevel::High
-                            } else {
-                                crate::tools::RiskLevel::Low
-                            })
-                        }
-                        None => None,
+                        // One question, asked in one place: `file_write_risk`
+                        // is also what the permission matrix asks, so the two
+                        // can never disagree about which tools get a level.
+                        None => crate::tools::guardrails::file_write_risk(
+                            &tool_type,
+                            &tool_request_args,
+                            &guard_ctx,
+                        ),
                     };
                     // Lote 75, tarea 4, and lote 87 — a child never asks the
                     // person, and what it may do with nobody's permission is

@@ -368,8 +368,43 @@ pub fn writes_outside_workspace(
             str_arg("from").is_some_and(outside) || str_arg("to").is_some_and(outside)
         }
         ToolType::CopyFile => str_arg("to").is_some_and(outside),
+        // A generated file is a file written where `output_path` says, so it
+        // leaves the folder exactly as `write_file` does (report of lot 102,
+        // §5.5).
+        ToolType::GenerateImage | ToolType::GenerateVideo => {
+            str_arg("output_path").is_some_and(outside)
+        }
         _ => false,
     }
+}
+
+/// The risk level of a tool that writes a file, from where the write lands: the
+/// four file tools and the two that generate media onto a path, because writing
+/// a generated image outside the folder is the write `write_file` outside it
+/// (§5.5 of lot 102's report). `None` for anything else: the mode's own list
+/// answers those, and the level of a shell command comes from the classifier.
+pub fn file_write_risk(
+    tool: &ToolType,
+    args: &serde_json::Value,
+    ctx: &GuardContext,
+) -> Option<crate::tools::bash_classifier::RiskLevel> {
+    use crate::tools::bash_classifier::RiskLevel;
+    if !matches!(
+        tool,
+        ToolType::WriteFile
+            | ToolType::EditFile
+            | ToolType::MoveFile
+            | ToolType::CopyFile
+            | ToolType::GenerateImage
+            | ToolType::GenerateVideo
+    ) {
+        return None;
+    }
+    Some(if writes_outside_workspace(tool, args, ctx) {
+        RiskLevel::High
+    } else {
+        RiskLevel::Low
+    })
 }
 
 /// The path as the OS will actually reach it: follow symlinks in the part that

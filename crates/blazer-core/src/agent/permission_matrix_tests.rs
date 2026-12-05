@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::tools::guardrails::{hard_block_reason, writes_outside_workspace, GuardContext};
+use crate::tools::guardrails::{
+    file_write_risk, hard_block_reason, writes_outside_workspace, GuardContext,
+};
 use crate::tools::{classify_bash_command_in, decision_for, Decision, RiskLevel, ToolType};
 use crate::PermissionMode;
 
@@ -98,7 +100,8 @@ enum Call {
     Bash(&'static str),
     /// A call with no risk level: the mode's own list answers.
     Plain(ToolType),
-    /// A file write. `from` only exists for a move or a copy.
+    /// A file write: the four file tools, and the two that generate media into
+    /// a file (`output_path`). `from` only exists for a move or a copy.
     File {
         tool: ToolType,
         from: Option<Place>,
@@ -121,11 +124,12 @@ impl Call {
             Call::File { tool, from, to } => {
                 let mut map = serde_json::Map::new();
                 // `write_file` and `edit_file` name their target `path`; the two
-                // that move a file name both ends.
-                let target_key = if matches!(tool, ToolType::MoveFile | ToolType::CopyFile) {
-                    "to"
-                } else {
-                    "path"
+                // that move a file name both ends; the two that generate media
+                // name where the file goes in `output_path`.
+                let target_key = match tool {
+                    ToolType::MoveFile | ToolType::CopyFile => "to",
+                    ToolType::GenerateImage | ToolType::GenerateVideo => "output_path",
+                    _ => "path",
                 };
                 if let Some(place) = to {
                     map.insert(target_key.into(), json!(place.text(workspace, "destino.txt")));
@@ -144,13 +148,10 @@ impl Call {
             Call::Bash(command) => {
                 Some(classify_bash_command_in(command, Some(workspace), None))
             }
+            // The run loop's own question, asked through the same function, so
+            // the matrix cannot hold a second list of which tools have a level.
             Call::File { tool, .. } => {
-                let outside = writes_outside_workspace(tool, &self.args(workspace), ctx);
-                Some(if outside {
-                    RiskLevel::High
-                } else {
-                    RiskLevel::Low
-                })
+                file_write_risk(tool, &self.args(workspace), ctx)
             }
             Call::Plain(_) => None,
         }
@@ -528,6 +529,31 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
             &[],
         ),
+        // §5.5 of lot 102's report: the media tools write a file, so a file
+        // outside the folder is the same write as `write_file` outside it. The
+        // answer does not move (layer 2 asks in every mode) — the level does,
+        // and `the_media_tools_carry_the_level_of_a_file_write` is what watches
+        // it.
+        row(
+            "dinero: generar una imagen fuera de la carpeta (`output_path`)",
+            Call::File {
+                tool: T::GenerateImage,
+                from: None,
+                to: Some(Outside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "dinero: generar un vídeo fuera de la carpeta (`output_path`)",
+            Call::File {
+                tool: T::GenerateVideo,
+                from: None,
+                to: Some(Outside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
         row(
             "cambiar una skill",
             Call::Plain(T::SkillWrite),
@@ -800,6 +826,44 @@ fn the_modes_outside_the_design_say_what_they_do() {
         decision_for(RiskLevel::Critical, &PermissionMode::Swarm),
         Decision::Reject
     );
+}
+
+/// The media tools write a file where `output_path` says, so a file outside the
+/// folder is the same write — and the same level — as `write_file` outside it.
+/// Without a level, `auto` had nothing to hand the reviewer (§5.5 of lot 102's
+/// report); layer 2 still asks the person either way, which is why the matrix
+/// row above does not move when this level appears.
+#[test]
+fn the_media_tools_carry_the_level_of_a_file_write() {
+    let dir = workspace();
+    let ctx = guard_context(dir.path());
+    let level = |call: &Call| call.level(dir.path(), &ctx);
+
+    for tool in [ToolType::GenerateImage, ToolType::GenerateVideo] {
+        for (place, expected) in [(Place::Outside, RiskLevel::High), (Place::Inside, RiskLevel::Low)]
+        {
+            let media = Call::File {
+                tool: tool.clone(),
+                from: None,
+                to: Some(place),
+            };
+            let write = Call::File {
+                tool: ToolType::WriteFile,
+                from: None,
+                to: Some(place),
+            };
+            assert_eq!(
+                level(&media),
+                Some(expected.clone()),
+                "{tool:?} writing {place:?} must carry a level"
+            );
+            assert_eq!(
+                level(&media),
+                level(&write),
+                "{tool:?} {place:?} and write_file {place:?} are the same write"
+            );
+        }
+    }
 }
 
 /// A statement of the table's own coverage: adding a mode to `PermissionMode`
