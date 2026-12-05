@@ -308,6 +308,15 @@ pub struct ReasoningCard {
     /// on the assistant messages of the history) instead of dropped. Qwen4's
     /// card says so; Inkling's does not, and it keeps whatever `/props` said.
     pub preserve_thinking: bool,
+    /// What this model may spend THINKING, in tokens, kept apart from what it
+    /// may spend answering ([`Self::answer_tokens`]). llama.cpp takes it as
+    /// `reasoning_budget_tokens`, which ends the thinking phase on its own
+    /// counter — the answer cap does not have to pay for it.
+    pub reasoning_tokens: Option<u32>,
+    /// The answer budget the card recommends. Used only when neither the
+    /// request nor the provider declared one: a title or a summary keeps its
+    /// own small cap.
+    pub answer_tokens: Option<u32>,
 }
 
 /// Qwen4's four rungs: `off`, `low`, `high`, `xhigh`. There is no `medium`.
@@ -316,6 +325,11 @@ const QWEN4_CARD: ReasoningCard = ReasoningCard {
     tiers: QWEN4_TIERS,
     off_tier: Some("off"),
     preserve_thinking: true,
+    // The card's own recommendation, and the reason it thinks for a long time
+    // (205k output tokens per task on the index, 160k of them reasoning): the
+    // two budgets are separate, and neither is the other's leftover.
+    reasoning_tokens: Some(262_144),
+    answer_tokens: Some(131_072),
 };
 
 /// True when `model` is a Qwen4 id — `qwen4-35b-a3b`, `Qwen/Qwen4-27B`, `qwen4`
@@ -524,6 +538,48 @@ pub fn plain_replay_allowed(
         return false;
     }
     true
+}
+
+/// Keep thinking and answering inside two separate budgets, for a model whose
+/// card declares them.
+///
+/// llama.cpp's `reasoning_budget_tokens` ends the thinking phase on its own
+/// counter (the endpoint reads `thinking_budget_tokens` as an alias); the answer
+/// keeps `max_tokens`, which is the field every other provider already
+/// understands. Sending one budget for both is how a model that thinks for
+/// 160k tokens ends up cutting its answer, or a short answer truncates its
+/// thinking.
+///
+/// Only the answer cap is left alone when somebody already declared one — a
+/// title, a summary and a compaction all say how much they want back, and the
+/// card has no business overriding that. The reasoning budget is filled in
+/// when the turn is thinking and nothing named it yet.
+pub fn apply_reasoning_budget(
+    body: &mut Value,
+    style: ReasoningStyle,
+    model: &str,
+    effort: Option<&str>,
+    answer_declared: bool,
+) {
+    // llama.cpp is the only endpoint that takes either field; a hosted model
+    // would refuse `reasoning_budget_tokens` outright.
+    if style != ReasoningStyle::Llamacpp {
+        return;
+    }
+    let Some(card) = reasoning_card_for(model) else {
+        return;
+    };
+    if let Some(tokens) = card.answer_tokens {
+        if !answer_declared {
+            body["max_tokens"] = json!(tokens);
+        }
+    }
+    let thinking = !matches!(effort.map(str::trim), Some("none") | Some("off"));
+    if thinking && body.get("reasoning_budget_tokens").is_none() {
+        if let Some(tokens) = card.reasoning_tokens {
+            body["reasoning_budget_tokens"] = json!(tokens);
+        }
+    }
 }
 
 /// Tell a llama.cpp endpoint that this model keeps its own prior reasoning, in
@@ -1243,6 +1299,74 @@ mod tests {
         ] {
             assert!(!is_qwen4_family(model), "{model} does not");
         }
+    }
+
+    /// The two budgets are separate fields, and only the thinking one belongs
+    /// to the thinking phase. `reasoning_budget_tokens` is llama.cpp's own
+    /// counter; the answer keeps `max_tokens`, which everything understands.
+    #[test]
+    fn a_qwen4_request_keeps_the_two_budgets_apart() {
+        let mut body = json!({"model": "qwen4-35b-a3b"});
+        apply_reasoning_budget(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            "qwen4-35b-a3b",
+            Some("high"),
+            false,
+        );
+        assert_eq!(body["reasoning_budget_tokens"], json!(262_144));
+        assert_eq!(body["max_tokens"], json!(131_072));
+
+        // A caller that named its answer cap keeps it: titles and summaries
+        // asked for a few hundred tokens.
+        let mut named = json!({"model": "qwen4-35b-a3b", "max_tokens": 512});
+        apply_reasoning_budget(
+            &mut named,
+            ReasoningStyle::Llamacpp,
+            "qwen4-35b-a3b",
+            Some("low"),
+            true,
+        );
+        assert_eq!(named["max_tokens"], json!(512));
+        assert_eq!(named["reasoning_budget_tokens"], json!(262_144));
+
+        // Nothing to cap when it does not think.
+        let mut off = json!({"model": "qwen4-35b-a3b"});
+        apply_reasoning_budget(
+            &mut off,
+            ReasoningStyle::Llamacpp,
+            "qwen4-35b-a3b",
+            Some("none"),
+            false,
+        );
+        assert!(off.get("reasoning_budget_tokens").is_none());
+        assert_eq!(off["max_tokens"], json!(131_072));
+
+        // And nobody else grows these keys.
+        for model in ["inkling-2-mini", ""] {
+            let mut other = json!({"model": model});
+            apply_reasoning_budget(
+                &mut other,
+                ReasoningStyle::Llamacpp,
+                model,
+                Some("high"),
+                false,
+            );
+            assert!(other.get("reasoning_budget_tokens").is_none(), "{model}");
+            assert!(other.get("max_tokens").is_none(), "{model}");
+        }
+
+        // A hosted endpoint would refuse the field outright: never sent.
+        let mut hosted = json!({"model": "qwen4-35b-a3b"});
+        apply_reasoning_budget(
+            &mut hosted,
+            ReasoningStyle::OpenAi,
+            "qwen4-35b-a3b",
+            Some("high"),
+            false,
+        );
+        assert!(hosted.get("reasoning_budget_tokens").is_none());
+        assert!(hosted.get("max_tokens").is_none());
     }
 
     /// A model the table does not know keeps exactly the switch it had: one

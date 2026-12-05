@@ -4129,6 +4129,16 @@ impl LlmProvider for OpenAiCompatClient {
                             &model,
                             plain_replay,
                         );
+                        // Thinking and answering have their own budgets on a
+                        // model that declares them: one cap for both is what
+                        // truncates a 160k-token thought, or its answer.
+                        crate::reasoning::apply_reasoning_budget(
+                            &mut body,
+                            reasoning_style,
+                            &model,
+                            reasoning_effort.as_deref(),
+                            max_tokens.is_some(),
+                        );
                         crate::reasoning::say_none_if_catalogue_vouches(
                             &mut body,
                             reasoning_style,
@@ -6688,6 +6698,10 @@ mod native_tool_tests {
         let handle = tokio::spawn(async move { full.await.expect("server task panicked").1 });
         (base_url, handle)
     }
+
+    /// The `/props` of a Qwen4 image: an effort ladder and no reasoning-preserve
+    /// advertisement, which is what the MI50 will answer on the day of the switch.
+    const QWEN4_PROPS: &str = r#"{"chat_template": "{{ messages }}", "chat_template_caps": {"supports_preserve_reasoning": false, "supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "high", "xhigh"], "reasoning_effort_rejected": []}}"#;
 
     /// A llama.cpp-shaped endpoint: `/props` answers, so the client picks the
     /// local reasoning style instead of the OpenAI one, and the POST is
@@ -10029,8 +10043,7 @@ mod native_tool_tests {
     /// render it come from the model's card, and the rung lands on one it takes.
     #[tokio::test]
     async fn a_qwen4_turn_replays_its_thinking_and_asks_the_template_to_keep_it() {
-        let props = r#"{"chat_template": "{{ messages }}", "chat_template_caps": {"supports_preserve_reasoning": false, "supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "high", "xhigh"], "reasoning_effort_rejected": []}}"#;
-        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, props).await;
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
         let mut traced = ChatMessage::text("assistant", "hello");
         traced.reasoning_trace = Some(ReasoningTrace::Plain {
             text: "primero miro el fichero".into(),
@@ -10071,13 +10084,100 @@ mod native_tool_tests {
         );
     }
 
+    /// Two budgets, two counters: the card's thinking cap rides in
+    /// `reasoning_budget_tokens` and the answer keeps `max_tokens`. A model that
+    /// thinks for 160k tokens cannot share one number with its answer.
+    #[tokio::test]
+    async fn a_qwen4_turn_carries_both_budgets() {
+        let props = QWEN4_PROPS;
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, props).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "piensa")],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["reasoning_budget_tokens"], 262_144, "{body}");
+        assert_eq!(body["max_tokens"], 131_072, "{body}");
+    }
+
+    /// A caller that named its own cap keeps it: a title or a summary asked for
+    /// a few hundred tokens, and the card has no business overriding that. The
+    /// thinking budget is still its own.
+    #[tokio::test]
+    async fn a_declared_answer_cap_stays_and_the_thinking_budget_is_still_its_own() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "resume")],
+            reasoning_effort: Some("low".into()),
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["max_tokens"], 4096, "{body}");
+        assert_eq!(body["reasoning_budget_tokens"], 262_144, "{body}");
+    }
+
+    /// With thinking off there is nothing to cap, and the answer budget still
+    /// applies.
+    #[tokio::test]
+    async fn a_turn_without_thinking_sends_no_thinking_budget() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "contesta")],
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert!(body.get("reasoning_budget_tokens").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], 131_072, "{body}");
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "off");
+    }
+
+    /// The guard: nobody else grows these fields.
+    #[tokio::test]
+    async fn a_model_without_a_card_sends_no_budgets() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hola")],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("inkling-2-mini".into()),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert!(body.get("reasoning_budget_tokens").is_none(), "{body}");
+        assert!(body.get("max_tokens").is_none(), "{body}");
+    }
+
     /// The guard: a model whose card says nothing keeps today's behaviour. On a
     /// silent endpoint its trace is NOT replayed, and no template flag appears —
     /// that is Inkling, and it must not change.
     #[tokio::test]
     async fn a_model_without_a_card_keeps_the_silent_endpoints_answer() {
-        let props = r#"{"chat_template": "{{ messages }}", "chat_template_caps": {"supports_preserve_reasoning": false, "supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "high", "xhigh"], "reasoning_effort_rejected": []}}"#;
-        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, props).await;
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
         let mut traced = ChatMessage::text("assistant", "hello");
         traced.reasoning_trace = Some(ReasoningTrace::Plain {
             text: "primero miro el fichero".into(),
