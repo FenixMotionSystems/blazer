@@ -4,7 +4,7 @@
 //! working files: the pending-fixes notebook, the roadmap, the archive of old
 //! plans (119 copies), the editorial staging area, the design notes, the
 //! implementation specs, the autonomous night audits and the platform vision.
-//! Javiju decided on 03-12 and 04-12 that they belong to the private
+//! The maintainer decided on 03-12 and 04-12 that they belong to the private
 //! repository: what stays is what is written for someone who *uses* Blazer,
 //! not for someone who builds it.
 //!
@@ -90,7 +90,12 @@ mod tests {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             // Builds, dependencies and the repository's own history.
-            if name == "target" || name == "node_modules" || name == ".git" {
+            if name == "target"
+                || name == "node_modules"
+                || name == "build"
+                || name == ".svelte-kit"
+                || name == ".git"
+            {
                 continue;
             }
             if path.is_dir() {
@@ -151,7 +156,35 @@ mod tests {
     /// What the maintainer's machine is called, and the paths only it has. A
     /// published page is read by people who have none of it, and a host name or
     /// a home directory in a page is a small leak that survives every review.
-    const FORBIDDEN_WORDS: &[&str] = &["aura"];
+    ///
+    /// The sweep reads the source too (lote 96): a fixture, a comment or a
+    /// screen string says the name as plainly as a page does, and it is the
+    /// harder place to notice, because nobody reads a fixture.
+    const FORBIDDEN_WORDS: &[&str] = &["aura"]; // blazer-lint: private-name: the list itself
+
+    /// How a line that has to keep one of those names says so.
+    ///
+    /// The names this tree stopped using did not stop existing. A provider id
+    /// written by an older installation — and the fixtures that prove it still
+    /// loads — has to keep it, or the rename breaks the machines that are
+    /// already running. The marker lives in whatever comment the file already
+    /// has (`//`, `#`, `<!-- -->`), so it is one greppable string in Rust, in a
+    /// locale file and in a page alike.
+    ///
+    /// It covers its own line and the one after it: a fixture that has to
+    /// survive is usually explained on the line above (a comment inside a JSON
+    /// literal is not a thing), and the reason and the name belong together.
+    const ALLOWED_MARKER: &str = "blazer-lint: private-name";
+
+    /// Files that may carry one with no marker, and why. The list is meant to
+    /// stay empty or nearly so, and an entry that stops naming anything fails
+    /// the sweep: when the reason goes, the exception goes with it.
+    const ALLOWED_PATHS: &[(&str, &str)] = &[(
+        ".github/workflows/deploy.yml",
+        "the self-hosted runner's old label is registered on the machine itself, so the comment that \
+         explains it is true; renaming it is done with the maintainer, not from this repository \
+         (lote 87)",
+    )];
 
     /// The pages that ship: the root README and every Markdown file under
     /// `docs/`, in a stable order so a failure reads the same twice.
@@ -245,7 +278,7 @@ mod tests {
         );
     }
 
-    /// A word as a reader sees it: `restaurar` is not `aura`.
+    /// A word as a reader sees it: `restaurar` is not `aura`. // blazer-lint: private-name: the example is the point
     fn contains_word(line: &str, word: &str) -> bool {
         line.split(|c: char| !c.is_alphanumeric())
             .any(|candidate| candidate.eq_ignore_ascii_case(word))
@@ -351,6 +384,81 @@ mod tests {
             "docs/README.md is the index of this tree; {} page(s) are not in it:\n{}",
             unlisted.len(),
             unlisted.join("\n")
+        );
+    }
+
+    /// The same sweep over the code, which is where a name hides best.
+    ///
+    /// A published page is read by somebody who does not have this machine; a
+    /// fixture is read by nobody, so the machine's name sits in one for years.
+    /// `restaurar` and `laura` are not it — that is `contains_word`'s job — so
+    /// what is left has to say why it is still there, and the two ways it can
+    /// are written down above.
+    #[test]
+    fn the_source_tree_carries_no_private_machine_either() {
+        let root = repo_root();
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        files.sort();
+        let mut hits = Vec::new();
+        for path in files {
+            let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+            if ALLOWED_PATHS
+                .iter()
+                .any(|(allowed, _)| *allowed == shown.as_str())
+            {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut excused_here = false;
+            for (number, line) in text.lines().enumerate() {
+                let marked = line.contains(ALLOWED_MARKER);
+                if excused_here || marked {
+                    excused_here = marked;
+                    continue;
+                }
+                for word in FORBIDDEN_WORDS {
+                    if contains_word(line, word) {
+                        hits.push(format!(
+                            "{shown}:{}: {} — names `{word}`",
+                            number + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "the code ships beside the pages, and it names this machine the same way; {} line(s) do:\n{}",
+            hits.len(),
+            hits.join("\n")
+        );
+    }
+
+    /// An exception that stopped applying is a lie the next reader believes.
+    #[test]
+    fn every_allowed_path_still_names_something() {
+        let root = repo_root();
+        let mut stale = Vec::new();
+        for (relative, _) in ALLOWED_PATHS {
+            let Ok(text) = std::fs::read_to_string(root.join(relative)) else {
+                stale.push(format!("{relative}: gone, so its exception goes too"));
+                continue;
+            };
+            let names = text
+                .lines()
+                .any(|line| FORBIDDEN_WORDS.iter().any(|word| contains_word(line, word)));
+            if !names {
+                stale.push(format!("{relative}: names nothing any more, so its exception goes"));
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "repo_docs carries an exception it no longer needs:\n{}",
+            stale.join("\n")
         );
     }
 }
