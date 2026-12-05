@@ -502,17 +502,34 @@ static NEXT_RESPONSE_ID_SEQUENCE: std::sync::atomic::AtomicU64 =
 /// Bounded like every other per-conversation memory in the process.
 const LAST_RESPONSE_IDS_KEPT: usize = 256;
 
+/// The endpoint a call goes to: host and port, which is what identifies a
+/// server and what both process-wide memories are keyed by.
+///
+/// The host alone was not enough. A response id means nothing to a different
+/// server, and a port is part of which server answered — a local runtime, a
+/// stand-in for tests, a relay and the real API can all share `127.0.0.1`.
+/// Two calls that would be pooled together are two calls of the same endpoint,
+/// and nothing else is.
+fn endpoint_key(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return url.to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return url.to_string();
+    };
+    match parsed.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
 /// The key one conversation's last response is remembered under.
 ///
-/// The host is part of it: a response id means nothing to a different provider,
-/// and two of them can share a conversation id (the web's and a TUI's, a
-/// sub-agent's and its parent's).
+/// The endpoint is part of it: a response id means nothing to a different
+/// provider, and two of them can share a conversation id (the web's and a
+/// TUI's, a sub-agent's and its parent's).
 fn conversation_key(url: &str, conversation: &str) -> String {
-    let host = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_string))
-        .unwrap_or_else(|| url.to_string());
-    format!("{host}|{conversation}")
+    format!("{}|{conversation}", endpoint_key(url))
 }
 
 /// The response the conversation ended with last time, when one is known.
@@ -554,8 +571,8 @@ fn asks_for_cache_diagnostics(url: &str) -> bool {
     carries_codex_affinity(url)
 }
 
-/// Set once an endpoint has refused `prompt_cache_options`, for the rest of the
-/// process.
+/// The endpoints that have refused `prompt_cache_options`, by endpoint, for the
+/// rest of the process.
 ///
 /// The subscription may answer
 /// `400 {"detail":"Unsupported parameter: prompt_cache_options"}`, and that is
@@ -563,11 +580,23 @@ fn asks_for_cache_diagnostics(url: &str) -> bool {
 /// that it has no diagnostics. Asking again on every call would cost one
 /// refused request per call, so the answer is remembered here and the field is
 /// simply not sent again.
-static DIAGNOSTICS_REFUSED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+///
+/// **One endpoint, one entry.** The subscription (a restricted variant) may
+/// refuse the field while `api.openai.com` answers it, and a person can hold
+/// both in the same process — a TUI in server mode relays through one while the
+/// server talks to the other. A single flag for the whole process let the first
+/// refusal disarm everybody else's account of the cache, and it is also what
+/// made two tests that never talked to the same endpoint interfere (the
+/// intermittent red of 04-12). See [`endpoint_key`].
+static DIAGNOSTICS_REFUSED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
 
-fn diagnostics_refused() -> bool {
-    DIAGNOSTICS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+fn diagnostics_refused(url: &str) -> bool {
+    let Ok(refused) = DIAGNOSTICS_REFUSED.lock() else {
+        return false;
+    };
+    refused.contains(&endpoint_key(url))
 }
 
 /// Whether this refusal is the endpoint saying it has no diagnostics.
@@ -581,23 +610,32 @@ fn refuses_cache_diagnostics(status: u16, detail: &str) -> bool {
 }
 
 /// Remember that this endpoint refuses the field, and say so once, clearly.
-fn refuse_cache_diagnostics(detail: &str) {
-    let already = DIAGNOSTICS_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed);
-    if already {
+fn refuse_cache_diagnostics(url: &str, detail: &str) {
+    let endpoint = endpoint_key(url);
+    let first_time = match DIAGNOSTICS_REFUSED.lock() {
+        Ok(mut refused) => refused.insert(endpoint.clone()),
+        Err(_) => true,
+    };
+    if !first_time {
         return;
     }
     let body: String = detail.chars().take(300).collect();
     tracing::warn!(
         target: "blazer::cache",
+        endpoint = %endpoint,
         "the endpoint refused prompt_cache_options.comparison_response_id: the call is being \
-         repeated without it, and this process will not ask again. Provider's answer: {body}"
+         repeated without it, and this process will not ask this endpoint again. Provider's \
+         answer: {body}"
     );
 }
 
-/// Forget a refusal. Tests only: the memory is per process by design.
+/// Forget every refusal. Tests only: the memory is per endpoint and per process
+/// by design.
 #[cfg(test)]
 pub(crate) fn forget_refused_diagnostics() {
-    DIAGNOSTICS_REFUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut refused) = DIAGNOSTICS_REFUSED.lock() {
+        refused.clear();
+    }
 }
 
 /// The `id` of the response a frame is about, when it names one.
@@ -1102,7 +1140,7 @@ impl LlmProvider for OpenAiResponsesClient {
             // caching behaviour, so this is a measurement, not a lever.
             if let (Some(id), true) = (
                 comparison_response_id.as_deref(),
-                asks_for_cache_diagnostics(&url) && !diagnostics_refused(),
+                asks_for_cache_diagnostics(&url) && !diagnostics_refused(&url),
             ) {
                 body["prompt_cache_options"] = json!({ "comparison_response_id": id });
             }
@@ -1288,7 +1326,7 @@ impl LlmProvider for OpenAiResponsesClient {
                 // same call goes out again without it — and the answer is
                 // remembered for the rest of the process.
                 if asking_for_diagnostics && refuses_cache_diagnostics(status, &detail) {
-                    refuse_cache_diagnostics(&detail);
+                    refuse_cache_diagnostics(&url, &detail);
                     asking_for_diagnostics = false;
                     if let Some(body) = body.as_object_mut() {
                         body.remove("prompt_cache_options");

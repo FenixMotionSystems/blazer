@@ -1217,9 +1217,15 @@ mod tests {
     /// saves profiles in `~/.blazer/config.toml`, but a direct-mode TUI built
     /// its agent from `~/.blazer/client.toml` alone, so the profile just saved
     /// was invisible to the TUI that saved it.
+    ///
+    /// No `HomeGuard` here on purpose: both files are passed by path, and
+    /// nothing on this road reads `HOME` or `BLAZER_HOME`. The guard only bought
+    /// this test a place in the queue behind every sibling that pins the process
+    /// environment, plus a part in a `set_var` that is undefined behaviour while
+    /// other threads read it. It bought the assertions nothing.
     #[test]
     fn the_profiles_saved_by_the_agents_form_reach_the_agent() {
-        let home = crate::tui::test_env::HomeGuard::new();
+        let home = tempfile::TempDir::new().expect("temp home");
         let blazer = home.path().join(".blazer");
         std::fs::create_dir_all(&blazer).unwrap();
         let client = blazer.join("client.toml");
