@@ -3310,6 +3310,38 @@ mod session_switch_tests {
         );
     }
 
+    /// Lote 110 — the browser and computer-use doors belong to the session and
+    /// nothing is written down: the conversation that had them open comes back
+    /// shut, in the same process that had them open a moment ago.
+    #[test]
+    fn a_session_reopened_from_disk_starts_with_the_doors_shut() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let entry = seed_session(&dir, "con-navegador", "La del navegador", "hola", "qué tal");
+
+        let mut app = app_with_open_session(&entry, &dir);
+        app.active_session_mut()
+            .expect("the session is open")
+            .session_tools = blazer_core::tools::SessionTools {
+            browser: true,
+            computer_use: true,
+        };
+
+        // The panel closes (or the TUI restarts) and the conversation is
+        // opened again from its transcript.
+        app.sessions.clear();
+        app.active_session_id = None;
+        app.load_session_from_picker_entry_in_dir(&entry, &dir)
+            .expect("the saved session opens again");
+
+        assert_eq!(
+            app.active_session().expect("open").session_tools,
+            blazer_core::tools::SessionTools::CLOSED,
+            "the switch is not saved, so reopening starts with both doors shut"
+        );
+    }
+
     /// The reproduction in the encargo: `/sessions` → Enter on S1 → `/new` →
     /// `/sessions` → Enter on S1. The window kept the panel key of the session
     /// it came from, so the second visit found that key, believed S1 was

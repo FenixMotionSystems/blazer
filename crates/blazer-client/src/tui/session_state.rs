@@ -86,6 +86,12 @@ pub struct TuiSessionState {
     /// answer is saved with the session (`SessionEntry::Coauthor`), so a
     /// reopened session is signed the way it was left.
     pub coauthor: bool,
+    /// This session's browser and computer-use doors (lote 110). Born shut,
+    /// `/tools` flips them, and nothing is written down: closing the session
+    /// forgets them, and the next one — or the same one reopened — starts
+    /// shut. Deliberately not on disk: one process runs several sessions and
+    /// a switch belongs to the one you are in.
+    pub session_tools: blazer_core::tools::SessionTools,
     pub pending_approvals: Vec<PendingApproval>,
     pub pending_user_question: Option<PendingUserQuestion>,
     pub streaming_response: Option<StreamingResponse>,
@@ -246,6 +252,7 @@ impl TuiSessionState {
             last_max_scroll: 0,
             show_thinking: true,
             coauthor: true,
+            session_tools: blazer_core::tools::SessionTools::CLOSED,
             pending_approvals: vec![],
             pending_user_question: None,
             streaming_response: None,

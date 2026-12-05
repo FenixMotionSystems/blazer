@@ -2559,6 +2559,10 @@ impl App {
             // 44's per-agent setting), not the environment's, so two agents in
             // one process can differ.
             .coauthor(self.coauthor_setting())
+            // The browser and computer-use doors: this session's, born shut,
+            // and they travel to the prompt with the tool list they filter
+            // (lote 110).
+            .session_tools(self.session_tools_setting())
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

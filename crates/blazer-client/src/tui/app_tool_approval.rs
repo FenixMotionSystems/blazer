@@ -41,6 +41,14 @@ impl App {
         // the relative paths it cannot place instead of guessing.
         self.tool_executor
             .set_workspace_dir(self.tool_workspace_dir_of_disk_id(&session_id));
+        // The two session doors, for the same reason: this executor is the
+        // window's and the session that asked is the one whose switch counts
+        // (lote 110).
+        self.tool_executor.set_session_tools(
+            self.state_holding_disk_id(&session_id)
+                .map(|session| session.session_tools)
+                .unwrap_or(blazer_core::tools::SessionTools::CLOSED),
+        );
         let executor = Arc::clone(&self.tool_executor);
         tokio::spawn(async move {
             tracing::debug!(tool = %tool_name, id = %tool_id, "local tool execution starting");

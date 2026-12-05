@@ -825,7 +825,7 @@ fork-done = Sesión bifurcada: { $title } ({ $id }). La original sigue como esta
 fork-default-title = Copia de una sesión
 fork-failed = No se pudo bifurcar la sesión: { $error }
 tools-title = Interruptores de herramientas
-tools-subtitle = Enter enciende o apaga el resaltado · Esc cierra
+tools-subtitle = Enter enciende o apaga el resaltado · Esc cierra · el navegador y computer-use son de esta sesión y se olvidan al cerrarla
 tools-nav-hint = ↑↓ moverse · Enter cambiar · Esc cerrar
 tools-state-on = encendido
 tools-state-off = apagado
@@ -1052,8 +1052,8 @@ theme-picker-subtitle = ↑/↓ previsualiza en vivo · Enter aplicar · Esc res
 cmd-rename-set = Título fijado: { $title }
 cmd-rename-save-failed = No se pudo guardar el título: { $error }
 cmd-rename-open-failed = No se pudo abrir la sesión: { $error }
-cmd-browser-disabled = Browser tools DISABLED.
-cmd-browser-enabled = Browser tools ENABLED (browser_open, browser_screenshot, browser_click, …).
+cmd-browser-disabled = Navegador DESACTIVADO en esta sesión.
+cmd-browser-enabled = Navegador ACTIVADO en esta sesión (browser_open, browser_screenshot, browser_click, …). Se olvida al cerrarla.
 cmd-exa-key-deleted = Exa key borrada.
 cmd-exa-key-saved = Exa key guardada ({ $mask }). Aplica en el próximo turno.
 cmd-exa-key-save-failed = No se pudo guardar la Exa key: { $error }
@@ -1491,12 +1491,14 @@ help-cmd-tools-summary = Los interruptores de herramientas, en un panel.
 help-cmd-tools-detail =
     `/tools` junta los interruptores que estaban en órdenes sueltas:
     `/tools computer-use` (también `/computer-use`) enciende o apaga ratón,
-    teclado y capturas; `/tools browser` (también `/browser`) el navegador;
-    `/tools extras` (también `/extras`) los conectores (YouTube);
-    `/tools thinking` (también `/thinking`) el bloque de pensamiento; y
-    `/tools coauthor` (también `/coauthor`) la firma de commits como Blazer.
-    Sin argumentos abre el panel, donde se cambian con Enter; una `/tools` sola
-    no manda nada al modelo.
+    teclado y capturas; `/tools browser` (también `/browser`) el navegador.
+    Esos dos son de la sesión en la que estás: cada una arranca con ellos
+    apagados, se cambian solo para ella y al cerrarla se olvidan (no se guardan
+    en ningún sitio). `/tools extras` (también `/extras`) sigue con los
+    conectores (YouTube); `/tools thinking` (también `/thinking`) el bloque de
+    pensamiento; y `/tools coauthor` (también `/coauthor`) la firma de commits
+    como Blazer, que sí se guarda con la sesión. Sin argumentos abre el panel,
+    donde se cambian con Enter; una `/tools` sola no manda nada al modelo.
 
 help-cmd-coauthor-title = /coauthor
 help-cmd-coauthor-summary = Firmar los commits como Blazer (encendido por defecto).
@@ -1508,7 +1510,7 @@ help-cmd-ask-detail = Envía una pregunta al provider oráculo como una consulta
 
 help-cmd-computer-use-title = /computer-use, /cu
 help-cmd-computer-use-summary = Toggle de herramientas de computer-use (screenshot, mouse, keyboard).
-help-cmd-computer-use-detail = Habilita o deshabilita herramientas de automatización de escritorio. También disponible como flag --computer-use al iniciar.
+help-cmd-computer-use-detail = Enciende o apaga la automatización de escritorio en la sesión en la que estás. Cada sesión arranca apagada y nada se guarda: al cerrarla se olvida.
 
 help-cmd-goal-title = /goal, /g
 help-cmd-goal-summary = Fija un objetivo en el que el agente trabaja hasta cumplirlo de forma verificable.
@@ -1519,7 +1521,7 @@ help-cmd-extras-detail = Los conectores son grupos de herramientas de un servici
 
 help-cmd-browser-title = /browser, /br
 help-cmd-browser-summary = Toggle de herramientas de browser (automatización Chromium headed).
-help-cmd-browser-detail = Habilita o deshabilita herramientas de automatización de navegador. También disponible como flag --browser al iniciar.
+help-cmd-browser-detail = Enciende o apaga la automatización de navegador en la sesión en la que estás. Cada sesión arranca apagada y nada se guarda: al cerrarla se olvida.
 
 help-cmd-lang-title = /lang, /language
 help-cmd-lang-summary = Cambiar idioma entre español e inglés.
@@ -2300,8 +2302,8 @@ ask-usage = Uso: /ask <perfil> <pregunta>
 exa-status = Exa: { $state }.  Uso: /exa <api-key>  |  /exa clear
 exa-configured = configurada
 exa-not-configured = sin configurar
-cmd-computer-use-enabled = Herramientas de computer-use ACTIVADAS (captura de pantalla, ratón, teclado).
-cmd-computer-use-disabled = Herramientas de computer-use DESACTIVADAS (captura de pantalla, ratón, teclado).
+cmd-computer-use-enabled = Computer-use ACTIVADO en esta sesión (capturas, ratón, teclado). Se olvida al cerrarla.
+cmd-computer-use-disabled = Computer-use DESACTIVADO en esta sesión (capturas, ratón, teclado).
 provider-models-direct-header = Modelos disponibles en { $url }:\n{ $preview }{ $suffix }\n\nUsa /model <id> para cambiar.
 provider-models-direct-failed = No se pudieron consultar modelos: { $error }
 provider-not-configured-error = Configura primero el provider: { $error }
