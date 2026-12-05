@@ -125,6 +125,8 @@ async fn run_provider(
             // And neither is the cache split — this harness counts turns, not
             // money.
             StreamEvent::CacheUsage { .. } => {}
+            // Nor the provider's own account of why a prefix was not reused.
+            StreamEvent::CacheDiagnostics(_) => {}
             StreamEvent::ToolCallDelta { .. } => {}
             StreamEvent::Done { .. } => return Ok((text, tool_calls)),
             StreamEvent::Error { message } => return Err(message),
