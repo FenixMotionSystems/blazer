@@ -121,6 +121,9 @@ Your own config (models, keys, server addresses) never goes in the repo: it live
 - **`examples/blazer-providers.example.json`** — the provider catalog (copy and edit).
 
 See `examples/server.example.toml` / `examples/client.example.toml` for fully commented examples.
+The required fields, the order a key is looked up in and the per-workload routes are in
+**[docs/providers.md](docs/providers.md)**; the rules, the modes and what the sandbox covers, in
+**[docs/permissions.md](docs/permissions.md)**.
 
 ## Status — what's real vs in progress
 

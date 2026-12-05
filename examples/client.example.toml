@@ -11,7 +11,8 @@
 
 [connection]
 # `direct`  = the TUI embeds the core and talks to the provider itself
-# `server`  = the TUI sends chat requests to blazer-server over /ws/chat
+# `server`  = the TUI relays each model call through blazer-server
+#             (`POST /v1/chat/completions`) and still runs its tools here
 # `offline` = no LLM calls
 mode = "direct"
 
