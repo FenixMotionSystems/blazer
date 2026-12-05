@@ -7,6 +7,12 @@
 //! agent's folder read-write, a `/tmp` of its own, the keys not there at all,
 //! and the network open because yolo installs dependencies.
 //!
+//! The one exception inside the home is the toolchain caches
+//! (`blazer_common::sandbox::agent_jail_caches`, lote 105b): `cargo`,
+//! `bun`, `npm`, `pip`, `go` and `uv` write there on their own, and without
+//! them `yolo` cannot add a dependency. They are data a tool rebuilds, not the
+//! person's work, so they are mounted read-write and nothing else is.
+//!
 //! macOS and Windows have no bwrap. `yolo` keeps working there, unjailed, and
 //! the TUI says so once per session and in `/status`: the difference between
 //! "nothing is approving" and "nothing is containing" has to be visible.
@@ -414,6 +420,54 @@ mod tests {
                 result.output
             );
         }
+    }
+
+    /// Lote 105b: in `yolo` the toolchain caches are writable — that is what
+    /// `cargo` with a new dependency and `bun install` need — and the rest of
+    /// the home still is not. Through the tool the agent actually calls, so the
+    /// list has to reach the builder all the way from `plan`.
+    #[tokio::test]
+    async fn in_yolo_the_caches_are_writable_and_the_home_is_not() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        std::fs::create_dir_all(home.join(".cargo/registry")).unwrap();
+        std::fs::create_dir_all(home.join(".bun/install/cache")).unwrap();
+        let executor = executor(PermissionMode::Yolo, &home);
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": "touch \"$HOME/.cargo/registry/probe\" && echo CARGO_CACHE\n\
+                                touch \"$HOME/.bun/install/cache/probe\" && echo BUN_CACHE\n\
+                                touch \"$HOME/fuera.txt\" 2>/dev/null || echo FUERA_FALLA"
+                }),
+            )
+            .await
+            .expect("bash runs");
+
+        assert!(
+            result.output.contains("CARGO_CACHE"),
+            "~/.cargo/registry must be writable in yolo: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("BUN_CACHE"),
+            "~/.bun/install/cache must be writable in yolo: {}",
+            result.output
+        );
+        assert!(
+            home.join(".cargo/registry/probe").exists()
+                && home.join(".bun/install/cache/probe").exists(),
+            "the caches must have been written for real: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("FUERA_FALLA") && !home.join("fuera.txt").exists(),
+            "the rest of the home must stay read-only: {}",
+            result.output
+        );
     }
 
     /// The four commands the person asked for by hand, through the same code

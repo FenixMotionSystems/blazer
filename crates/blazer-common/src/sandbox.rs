@@ -1,6 +1,10 @@
 //! Bubblewrap jail builder shared by blazer-core's local workspace_exec and the
 //! blazer-runner exec daemon. One source of truth for how a workspace command is
 //! sandboxed: read-only system, read-write only the workspace dirs.
+//!
+//! The same file builds the agent's own jail for `yolo`: the home read-only, the
+//! folder writable, and on top of the read-only home the toolchain caches of
+//! `AGENT_JAIL_CACHES` — data a tool rebuilds, not the person's work (lote 105b).
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -375,8 +379,115 @@ pub struct AgentJail {
     pub extra_rw: Vec<PathBuf>,
 }
 
+/// Which store a cache entry hangs from. Three of them are folders the person
+/// may move (`CARGO_HOME`, `RUSTUP_HOME`, `GOMODCACHE`); the rest live straight
+/// under the home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheStore {
+    Home,
+    Cargo,
+    Rustup,
+    GoModCache,
+}
+
+/// The toolchain caches `yolo` may write, as one list (lote 105b).
+///
+/// The home is read-only by decision: it is the person's work, their settings
+/// and, next to it, their keys. A cache is not that. It is data a tool rebuilds
+/// with one command — `cargo` re-downloads, `bun` re-extracts — and without a
+/// writable one, a `yolo` turn cannot add a dependency at all:
+/// `cargo` failed with `Read-only file system` and `bun install` with
+/// `Unexpected accessing temporary directory`. So this list, and nothing else,
+/// is mounted read-write on top of the read-only home.
+///
+/// One list, in one place: what a command may write outside the folder is
+/// decided here and nowhere else. A cache that is not on this machine is not
+/// mounted and **not created** — a folder only a tool would make is the tool's
+/// business.
+const AGENT_JAIL_CACHES: &[(CacheStore, &str)] = &[
+    // cargo: downloaded sources, git dependencies, and the download lock, which
+    // is a file and is opened read-write on every build.
+    (CacheStore::Cargo, "registry"),
+    (CacheStore::Cargo, "git"),
+    (CacheStore::Cargo, ".package-cache"),
+    (CacheStore::Home, ".bun/install/cache"),
+    (CacheStore::Home, ".npm"),
+    (CacheStore::Home, ".cache/pip"),
+    (CacheStore::Home, ".cache/uv"),
+    (CacheStore::GoModCache, ""),
+    // rustup: the toolchain tarballs and the scratch space of an install.
+    (CacheStore::Rustup, "downloads"),
+    (CacheStore::Rustup, "tmp"),
+];
+
+/// The writable caches of this home, ready to mount.
+///
+/// Each entry is the path bwrap can mount: the real one, symlinks resolved,
+/// because bwrap refuses to mount on a symlink destination (`Can't mount on
+/// symlink destination`) and one such cache would take the whole jail down —
+/// the command would run with no jail at all. Resolving keeps a `~/.npm` that
+/// points at another disk working: the mount lands on the target, and the
+/// symlink inside the read-only home reaches it.
+///
+/// A cache that does not exist is dropped, not created.
+pub fn agent_jail_caches(home: &Path) -> Vec<PathBuf> {
+    let cargo = store_in_home(home, std::env::var("CARGO_HOME").ok().as_deref(), ".cargo");
+    let rustup = store_in_home(
+        home,
+        std::env::var("RUSTUP_HOME").ok().as_deref(),
+        ".rustup",
+    );
+    let go = store_in_home(
+        home,
+        std::env::var("GOMODCACHE").ok().as_deref(),
+        "go/pkg/mod",
+    );
+    agent_jail_caches_with(home, &cargo, &rustup, &go)
+}
+
+/// `agent_jail_caches` with the three stores given. Pure, so the test pins the
+/// list without touching the process environment.
+fn agent_jail_caches_with(
+    home: &Path,
+    cargo: &Path,
+    rustup: &Path,
+    go_mod_cache: &Path,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (store, rest) in AGENT_JAIL_CACHES {
+        let base = match store {
+            CacheStore::Home => home,
+            CacheStore::Cargo => cargo,
+            CacheStore::Rustup => rustup,
+            CacheStore::GoModCache => go_mod_cache,
+        };
+        let path = base.join(rest);
+        if !path.exists() {
+            continue;
+        }
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// A store the person moved (`CARGO_HOME`, `RUSTUP_HOME`, `GOMODCACHE`), but
+/// only when it stays inside the home: the jail mounts the home, so a store
+/// somewhere else is a folder the command would not see, and the variable that
+/// points at it is not passed either. Empty and missing both mean the default.
+fn store_in_home(home: &Path, raw: Option<&str>, fallback: &str) -> PathBuf {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.starts_with(home))
+        .unwrap_or_else(|| home.join(fallback))
+}
+
 /// The agent's YOLO jail: the same preamble as the workspace jail, then the
-/// home read-only, the hidden places left out, and the workspace writable.
+/// home read-only, the hidden places left out, the caches writable, and the
+/// workspace writable.
 ///
 /// `shell_args` are the arguments for the shell binary (`-lc <command>` for
 /// the bash tool, `--norc --noprofile` for an interactive supershell).
@@ -405,6 +516,14 @@ pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> 
                 args.extend(["--ro-bind".to_string(), "/dev/null".into(), path]);
             }
         }
+    }
+    // The toolchain caches, read-write on top of the read-only home (lote
+    // 105b): without them `cargo` cannot add a dependency and `bun install`
+    // cannot start. Before the workspace, so a folder that happens to live
+    // inside a cache is still the folder that wins.
+    for cache in agent_jail_caches(&jail.home) {
+        let cache = cache.to_string_lossy().into_owned();
+        args.extend(["--bind", &cache, &cache].map(str::to_string));
     }
     if jail.workspace.is_dir() {
         let workspace = jail.workspace.to_string_lossy().into_owned();
@@ -444,7 +563,7 @@ pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> 
             }
         }
     }
-    for name in ["CARGO_HOME", "RUSTUP_HOME"] {
+    for name in ["CARGO_HOME", "RUSTUP_HOME", "GOMODCACHE"] {
         if let Ok(value) = std::env::var(name) {
             if Path::new(&value).starts_with(&jail.home) || Path::new(&value).starts_with(&jail.workspace) {
                 env.push((name.to_string(), value));
@@ -1171,6 +1290,199 @@ mod tests {
         assert_eq!(invocation.args.last().map(String::as_str), Some("cargo --version"));
     }
 
+    /// Lote 105b: the ten toolchain caches of `AGENT_JAIL_CACHES`, made real in
+    /// a fixture home — nine directories and cargo's `.package-cache`, which is
+    /// a file.
+    fn create_caches(home: &Path) {
+        for rel in [
+            ".cargo/registry",
+            ".cargo/git",
+            ".bun/install/cache",
+            ".npm",
+            ".cache/pip",
+            ".cache/uv",
+            "go/pkg/mod",
+            ".rustup/downloads",
+            ".rustup/tmp",
+        ] {
+            std::fs::create_dir_all(home.join(rel)).unwrap();
+        }
+        std::fs::write(home.join(".cargo/.package-cache"), b"").unwrap();
+    }
+
+    /// A command needs to fill the caches of `cargo`, `bun`, `npm`, `pip`, `go`
+    /// and `uv` without being able to write the rest of the home: the caches are
+    /// data a tool rebuilds, the home is the person's (lote 105b).
+    #[test]
+    fn the_caches_are_the_only_writable_thing_in_the_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        create_caches(&jail.home);
+        let args = agent_args(&jail);
+        let caches = agent_jail_caches(&jail.home);
+
+        assert_eq!(
+            caches.len(),
+            AGENT_JAIL_CACHES.len(),
+            "this home has every cache on the list, so every row must be mounted: {caches:?}"
+        );
+        for cache in &caches {
+            let path = cache.to_string_lossy().into_owned();
+            assert!(
+                pairs_of(&args, "--bind").contains(&(path.as_str(), path.as_str())),
+                "{path} is a cache and must be writable in the jail; args: {args:?}"
+            );
+        }
+        // And nothing else is: every `--bind` that lands under the home is the
+        // folder or one of those caches, never the home itself.
+        for (source, dest) in pairs_of(&args, "--bind") {
+            let dest_path = Path::new(dest);
+            assert!(
+                dest_path == jail.workspace.as_path()
+                    || !dest_path.starts_with(&jail.home)
+                    || caches.iter().any(|cache| cache == dest_path),
+                "{source} must not be writable in the jail: only the folder and the caches are; \
+                 args: {args:?}"
+            );
+        }
+    }
+
+    /// A cache that is not there is not mounted, and the jail does not create it:
+    /// a folder that only a tool would make is the tool's business.
+    #[test]
+    fn a_cache_that_is_not_there_is_neither_mounted_nor_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        create_caches(&jail.home);
+        std::fs::remove_dir_all(jail.home.join(".cache/uv")).unwrap();
+        let args = agent_args(&jail);
+        let missing = jail.home.join(".cache/uv");
+        assert!(
+            !agent_jail_caches(&jail.home).contains(&missing),
+            "a cache that does not exist is not on the list"
+        );
+        assert!(
+            !pairs_of(&args, "--bind")
+                .iter()
+                .any(|(_, dest)| Path::new(dest) == missing),
+            "a cache that does not exist is not mounted; args: {args:?}"
+        );
+        assert!(
+            !missing.exists(),
+            "the jail must not create the caches it mounts"
+        );
+    }
+
+    /// One list, in one place, and the shape of it: the ten caches of lote
+    /// 105b, a missing one dropped (and not created), the two stores a person
+    /// can move followed inside the home, and a symlinked cache mounted where
+    /// it really is.
+    #[test]
+    fn the_cache_list_is_one_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(
+            agent_jail_caches(&home).is_empty(),
+            "a home with none of the caches mounts nothing"
+        );
+        create_caches(&home);
+        let resolved = |rel: &str| std::fs::canonicalize(home.join(rel)).unwrap();
+        let expected: Vec<PathBuf> = [
+            ".cargo/registry",
+            ".cargo/git",
+            ".cargo/.package-cache",
+            ".bun/install/cache",
+            ".npm",
+            ".cache/pip",
+            ".cache/uv",
+            "go/pkg/mod",
+            ".rustup/downloads",
+            ".rustup/tmp",
+        ]
+        .iter()
+        .map(|rel| resolved(rel))
+        .collect();
+        assert_eq!(
+            agent_jail_caches(&home),
+            expected,
+            "the list is these ten, in this order"
+        );
+
+        // A cache that is not there drops out of the list, and is not created.
+        std::fs::remove_dir_all(home.join(".cache/uv")).unwrap();
+        let without_uv = agent_jail_caches(&home);
+        assert!(
+            !without_uv.contains(&resolved(".cache/pip").parent().unwrap().join("uv"))
+                && without_uv.len() == expected.len() - 1,
+            "a missing cache drops out of the list: {without_uv:?}"
+        );
+        assert!(!home.join(".cache/uv").exists(), "and is not created");
+
+        // `CARGO_HOME` inside the home is the folder cargo will write, so it is
+        // the one mounted; the default registry is not, because cargo would
+        // never touch it.
+        let moved = home.join("discos/cargo");
+        std::fs::create_dir_all(moved.join("registry")).unwrap();
+        let with_moved = agent_jail_caches_with(
+            &home,
+            &moved,
+            &home.join(".rustup"),
+            &home.join("go/pkg/mod"),
+        );
+        assert!(
+            with_moved.contains(&std::fs::canonicalize(moved.join("registry")).unwrap()),
+            "cargo's registry follows CARGO_HOME when it stays in the home: {with_moved:?}"
+        );
+        assert!(
+            !with_moved.contains(&expected[0]),
+            "and not the default one, which cargo would not use: {with_moved:?}"
+        );
+
+        // A symlinked cache is mounted at its target: bwrap refuses a symlink
+        // destination, and one such cache would take the whole jail down.
+        #[cfg(unix)]
+        {
+            let elsewhere = home.join("discos/npm-cache");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::remove_dir_all(home.join(".npm")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, home.join(".npm")).unwrap();
+            let linked = agent_jail_caches(&home);
+            assert!(
+                linked.contains(&std::fs::canonicalize(&elsewhere).unwrap()),
+                "a symlinked cache is mounted at its target: {linked:?}"
+            );
+            assert!(
+                !linked
+                    .iter()
+                    .any(|path| path.file_name() == Some(std::ffi::OsStr::new(".npm"))),
+                "and never at the symlink itself: {linked:?}"
+            );
+        }
+    }
+
+    /// A store variable that points outside the home is not the folder the jail
+    /// mounts: the command would not see it, and the variable is not passed
+    /// either, so the two agree on the default.
+    #[test]
+    fn a_store_outside_the_home_falls_back_to_the_default() {
+        let home = Path::new("/home/someone");
+        assert_eq!(store_in_home(home, None, ".cargo"), home.join(".cargo"));
+        assert_eq!(
+            store_in_home(home, Some("   "), ".cargo"),
+            home.join(".cargo")
+        );
+        assert_eq!(
+            store_in_home(home, Some("/home/someone/otro-cargo"), ".cargo"),
+            home.join("otro-cargo")
+        );
+        assert_eq!(
+            store_in_home(home, Some("/opt/cargo"), ".cargo"),
+            home.join(".cargo"),
+            "a store outside the home is one the jail cannot mount"
+        );
+    }
+
     /// The one test that asks the kernel instead of the argv: a real jail, a
     /// real command, and the four things the person asked to be true.
     #[test]
@@ -1222,5 +1534,60 @@ mod tests {
             "the credential store must read as empty: {stdout}{stderr}"
         );
         assert!(stdout.contains("TMP"), "the jail has a /tmp: {stdout}{stderr}");
+    }
+
+    /// The same through the kernel, for the caches (lote 105b): a command can
+    /// write every cache on the list, including the one that is a file, and
+    /// still cannot write the rest of the home.
+    ///
+    /// A fake home on purpose: what it writes must never reach the real caches
+    /// of the person, and a fake one proves the mount is real write-back (the
+    /// file has to appear on disk, not in a private layer).
+    #[test]
+    fn a_real_jail_writes_the_caches_and_not_the_rest_of_the_home() {
+        if !bubblewrap_supported() {
+            eprintln!(
+                "skipped: no bwrap on this machine, so there is no jail to test. \
+                 Install bubblewrap to run this one."
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        create_caches(&jail.home);
+        let script = [
+            "touch \"$HOME/.cargo/registry/probe\" && echo CARGO_CACHE",
+            "touch \"$HOME/.npm/probe\" && echo NPM_CACHE",
+            "touch \"$HOME/.cache/uv/probe\" && echo UV_CACHE",
+            "printf x >> \"$HOME/.cargo/.package-cache\" && echo PACKAGE_CACHE",
+            "touch \"$HOME/fuera.txt\" 2>/dev/null || echo FUERA_RO",
+        ]
+        .join("\n");
+        let shell = vec!["-lc".to_string(), script];
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail);
+        let output = invocation.into_std_command().output().expect("bwrap runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        for marker in ["CARGO_CACHE", "NPM_CACHE", "UV_CACHE", "PACKAGE_CACHE"] {
+            assert!(
+                stdout.contains(marker),
+                "the caches must be writable in the jail ({marker}): {stdout}{stderr}"
+            );
+        }
+        for probe in [".cargo/registry/probe", ".npm/probe", ".cache/uv/probe"] {
+            assert!(
+                jail.home.join(probe).exists(),
+                "{probe} must have been written in the real cache, not in a layer"
+            );
+        }
+        assert!(
+            stdout.contains("FUERA_RO"),
+            "the rest of the home is still read-only: {stdout}{stderr}"
+        );
+        assert!(
+            !jail.home.join("fuera.txt").exists(),
+            "no file may appear outside the caches"
+        );
     }
 }
