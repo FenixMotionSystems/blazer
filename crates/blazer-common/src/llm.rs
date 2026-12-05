@@ -4183,7 +4183,29 @@ impl LlmProvider for OpenAiCompatClient {
                         body["min_p"] = serde_json::Value::from(min_p);
                     }
                     if let Some(ref kwargs) = input.chat_template_kwargs {
-                        body["chat_template_kwargs"] = kwargs.clone();
+                        // Merge, key by key, instead of replacing the object:
+                        // the reasoning translation above lives in the same
+                        // place (the model's own rung, its off word, the flag
+                        // that keeps its thinking), and replacing the object is
+                        // how a per-request `enable_thinking` silently dropped
+                        // all three. The request still wins on every key it
+                        // names.
+                        let merged_in_place =
+                            match (kwargs, body.get_mut("chat_template_kwargs")) {
+                                (
+                                    serde_json::Value::Object(extra),
+                                    Some(serde_json::Value::Object(existing)),
+                                ) => {
+                                    for (key, value) in extra {
+                                        existing.insert(key.clone(), value.clone());
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if !merged_in_place {
+                            body["chat_template_kwargs"] = kwargs.clone();
+                        }
                     }
                     if let Some(tools) = input.tools.as_ref().filter(|tools| !tools.is_empty()) {
                         body["tools"] = serde_json::json!(tools
@@ -10274,6 +10296,38 @@ mod native_tool_tests {
         assert_eq!(body["temperature"].as_f64(), Some(0.2_f32 as f64), "{body}");
         assert!(body.get("top_k").is_none(), "{body}");
         assert!(body.get("presence_penalty").is_none(), "{body}");
+    }
+
+    /// A per-request `chat_template_kwargs` -- the loop's own `enable_thinking`
+    /// switch -- used to replace the whole object AFTER the reasoning
+    /// translation had written into it, silently dropping the rung and the flag
+    /// that keeps the model's thinking. It merges now, and the request still wins
+    /// on every key it names.
+    #[tokio::test]
+    async fn a_requests_own_template_kwargs_do_not_drop_the_cards() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "piensa")],
+            reasoning_effort: Some("high".into()),
+            chat_template_kwargs: Some(serde_json::json!({"enable_thinking": true})),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"], true,
+            "{body}"
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"], "high",
+            "the request's own key must not take the card's rung with it: {body}"
+        );
+        assert_eq!(body["chat_template_kwargs"]["preserve_thinking"], true);
     }
 
     /// The guard: a model whose card says nothing keeps today's behaviour. On a
