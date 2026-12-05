@@ -60,10 +60,19 @@ stop_sequences = []
 vision_supported = true   # REQUIRED — without it the server drops the image
 ```
 
-`context_size` / `temperature` / `max_tokens` / `top_p` / `stop_sequences` are
-required by `LlmConfig` (no defaults); omitting any makes the whole config fail to
-parse and blazer silently falls back to defaults. `vision_supported = true` is
-what tells blazer to actually forward the image to the model.
+`base_url` and `context_size` are the only fields a provider block must carry.
+Everything else in that example has a default, and the sampling keys are
+optional on purpose: when `temperature`, `max_tokens`, `top_p` or
+`stop_sequences` are absent, the request omits them and the provider applies its
+own default.
+
+A file that exists but fails to parse is the trap: the server does not start
+with half of it. It logs `CONFIG PARSE FAILED` with the reason and runs on the
+built-in defaults, so every provider, model and OCR setting written in that file
+is ignored until the file parses again.
+
+`vision_supported = true` is what tells blazer to actually forward the image to
+the model.
 
 The endpoint is **engine-agnostic**: swapping GLM-OCR for another OCR model
 (Surya, etc.) is just a `base_url` change — clients never notice.

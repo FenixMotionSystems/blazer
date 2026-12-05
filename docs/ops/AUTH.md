@@ -33,7 +33,8 @@ That means:
 - TUI/direct lookups search `tui`, then `shared`
 
 If you want one token to work everywhere, store it under `shared`.
-If you want separate tokens, keep them under `server`, `tui`, `hypr_link`, or any other app-specific namespace.
+If you want separate tokens, keep them under `server`, `tui`, or any other
+app-specific namespace your client asks for.
 
 ## File Format
 
@@ -171,13 +172,14 @@ Use `shared`:
 - Prefer server-owned credentials for browser deployments
 - Prefer app-specific namespaces for native apps when you do not want them to share secrets
 
-## Where This Is Going
+## Surfaces that share it
 
-This setup is designed to scale to:
+The same store answers for every surface there is today:
 
 - `blazer-server`
-- `blazer-client` / TUI
-- Hypr-Link
-- Tauri/native shells
+- `blazer-client`, the TUI (direct mode and the headless agent host)
 
-without hard-coding provider presets or forcing every app to reinvent auth storage.
+A new surface adds a namespace; it does not add a second store. The one secret
+that is not here is the runner's: `BLAZER_RUNNER_TOKEN` is one shared value
+between the server and the sandbox daemon (`crates/blazer-common/src/runner_auth.rs`),
+not a provider credential.

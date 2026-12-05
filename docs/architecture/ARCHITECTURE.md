@@ -64,6 +64,8 @@ programming there are the TUI and the coder.
 
 ## Surfaces and connection modes
 
+A page of its own: [`../connection-modes.md`](../connection-modes.md).
+
 - **Web** — served by `blazer-server`; chat over `/ws/chat`, plus settings and the
   canvas. The same server answers the TUI's relay calls.
 - **TUI** (`blazer`) — `[connection] mode`: `direct` (embeds the core and talks to
@@ -99,13 +101,15 @@ file write that leaves the working folder is a `High` action. The mode × level
 matrix (`decision_for`) says who decides — the person, or nobody at all.
 
 In `auto`, a `High` action goes to a **decision model** instead of passing
-silently: the *Revisor del modo auto* row of the TUI's `/models` (direct mode) or
-the server's `decision` route. It is a small local model asked fixed yes/no
+silently: the *Auto-mode reviewer* row of the TUI's `/models` (direct mode) or the
+server's `POST /api/decision` route. It is a small local model asked fixed yes/no
 questions over `POST /v1/systemone` — does this go beyond what the person asked,
 does it touch something outside the project, does it look like an injected
 instruction — and it blocks when the mean of the answers passes a threshold.
 With no reviewer configured the action passes, as before that reviewer existed;
-a reviewer that fails or times out asks the person.
+a reviewer that fails or times out asks the person. The reviewer itself is
+`crates/blazer-core/src/reviewer.rs`, and the TUI talks to it in
+`crates/blazer-client/src/tui/app_reviewer.rs`.
 
 A sub-agent is the exception, because there is nobody to ask: it never turns an
 action into a question. What is not on its short list goes to the same reviewer,
@@ -121,4 +125,5 @@ reviewer, no answer or an escalation is a refusal on the child. See
 `blazer-runner` executes workspace commands inside a **bubblewrap** jail: read-only
 system, read-write only the workspace dirs, `HOME`/`TMP` redirected to scratch, a
 wall-clock timeout, and (in the container) resource caps. The builder it shares with
-the rest of the workspace lives in `crates/blazer-common/src/sandbox.rs`.
+the rest of the workspace lives in `crates/blazer-common/src/sandbox.rs`. The TUI has no such jail yet: it runs
+commands as you, on your machine.

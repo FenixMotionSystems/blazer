@@ -5,79 +5,108 @@ who runs Blazer or works on it needs to know. Design specs, implementation
 plans, night audits and the maintainer's own notebooks are not here — they live
 in the project's private repository, and nothing below points at them.
 
+## Start here
+
+- New to Blazer: [`install.md`](install.md) to install the terminal UI or the
+  server, then [`QUICKSTART.md`](QUICKSTART.md) to build both from source.
+- Choosing how to run it: [`connection-modes.md`](connection-modes.md) — direct,
+  server or offline, and what runs where.
+- Pointing it at a model: [`providers.md`](providers.md) — the required fields,
+  the key order and the routes per workload.
+- Deciding what it may do: [`permissions.md`](permissions.md) — your rules, the
+  modes, the reviewer, and what the jail covers.
+
 ## Architecture
 
-- `architecture/ARCHITECTURE.md` — how the pieces fit: the crates, the agent
-  loop, the surfaces, and where each tool runs
-- `architecture/knowledge-retrieval.md` — how `knowledge_search` indexes and
-  retrieves a project's documents and the agent's memory
-- `architecture/llm-wire-formats.md` — the wire shapes Blazer speaks (Chat
-  Completions, Anthropic Messages, OpenAI Responses), reasoning and auth
-- `architecture/project-memory-workspace-contract.md` — the accepted contract
-  between project, runner workspace, session and memory
-- `architecture/surface-integration-overview.md` — how the TUI, the editor and
-  the web reach the server: capabilities, auth, memory, `routes.json`
-
-## Operations
-
-- `ops/AUTH.md` — the credential store, separate from the provider config, and
-  its namespaces
-- `ops/MCP_AUTOCONFIG.md` — MCP setup: the config file, remote servers with a
-  key, the topologies and the commands
-
-## Features
-
-- `how-it-learns.md` — memory and the skills that write, score and prune
-  themselves
-- `connectors.md` — the "Conector Blazer v1" contract, in English and Spanish:
-  what a connector is, the card Blazer reads, permissions, versioning and the
-  licence of the examples
-- `notifications.md` — the desktop notices: when one appears, why none stays on
-  screen, and the one switch (`[notify] desktop`, `BLAZER_NOTIFY=off`) that
-  turns all of them off
-- `local-model-reasoning.md` — the card Blazer keeps for a local model: its
-  effort ladder, whether its thinking is replayed, the two token budgets, and
-  the sampling each mode uses. Which answer wins, why a card is declared whole
-  or not at all, and how the replay interacts with compaction
-- `mcp-server.md` — the local MCP server that exposes the safe tools
-- `ocr-endpoint.md` — `POST /api/ocr` for images and PDFs, with no agent loop
-- `terminal-keyboard-support.md` — what Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V,
-  text paste and image paste do in kitty, WezTerm, Windows Terminal, conhost,
-  VS Code, Warp, GNOME Terminal/VTE, Alacritty, iTerm2 and Ghostty
+- [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md) — how the pieces
+  fit: the crates, the agent loop, the surfaces, and where each tool runs
+- [`architecture/knowledge-retrieval.md`](architecture/knowledge-retrieval.md) —
+  how `knowledge_search` indexes and retrieves a project's documents and the
+  agent's memory
+- [`architecture/llm-wire-formats.md`](architecture/llm-wire-formats.md) — the
+  wire shapes Blazer speaks (Chat Completions, Anthropic Messages, OpenAI
+  Responses), reasoning, caching and auth
+- [`architecture/project-memory-workspace-contract.md`](architecture/project-memory-workspace-contract.md)
+  — the accepted contract between project, runner workspace, session and memory
+- [`architecture/surface-integration-overview.md`](architecture/surface-integration-overview.md)
+  — how the TUI, the editor and the web reach the server: capabilities, auth,
+  memory, `routes.json`
 
 ## Configuration
 
-- `configuration.md` — where `client.toml` lives, and the settings that are not
-  written for you: `[recap]`, the recap you get when you come back to a session
-  (off unless you ask for it), and `[chatgpt] signin`, which of the two ChatGPT
-  sign-in paths this machine uses
+- [`providers.md`](providers.md) — a provider block, the all-or-nothing parse,
+  where the key comes from, and the per-workload routes
+- [`configuration.md`](configuration.md) — where `client.toml` lives, and the
+  settings that are not written for you: `[recap]`, and `[chatgpt] signin`
+- [`permissions.md`](permissions.md) — `permissions.json`, the modes, the
+  `auto`-mode reviewer and the sandbox
+- [`connection-modes.md`](connection-modes.md) — `direct`, `server` and
+  `offline`, and the one set of tools the server runs for a TUI
+
+## Operations
+
+- [`ops/AUTH.md`](ops/AUTH.md) — the credential store, separate from the provider
+  config, and its namespaces
+- [`ops/MCP_AUTOCONFIG.md`](ops/MCP_AUTOCONFIG.md) — MCP setup: the config file,
+  remote servers with a key, the topologies and the commands
+
+## Features
+
+- [`how-it-learns.md`](how-it-learns.md) — memory and the skills that write,
+  score and prune themselves
+- [`connectors.md`](connectors.md) — the "Conector Blazer v1" contract, in
+  English and Spanish: what a connector is, the card Blazer reads, permissions,
+  versioning and the licence of the examples
+- [`notifications.md`](notifications.md) — the desktop notices: when one appears,
+  why none stays on screen, and the one switch (`[notify] desktop`,
+  `BLAZER_NOTIFY=off`) that turns all of them off
+- [`local-model-reasoning.md`](local-model-reasoning.md) — the card Blazer keeps
+  for a local model: its effort ladder, whether its thinking is replayed, the two
+  token budgets, and the sampling each mode uses
+- [`ocr-endpoint.md`](ocr-endpoint.md) — `POST /api/ocr` for images and PDFs,
+  with no agent loop
+- [`terminal-keyboard-support.md`](terminal-keyboard-support.md) — what
+  Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V, text paste and image paste do in
+  kitty, WezTerm, Windows Terminal, conhost, VS Code, Warp, GNOME Terminal/VTE,
+  Alacritty, iTerm2 and Ghostty
+
+## Guides
+
+- [`guides/chatgpt-subscription.md`](guides/chatgpt-subscription.md) — the
+  ChatGPT plan's two sign-in paths (official «Sign in with ChatGPT» and the
+  hidden Codex one), which is the default, and how a server gets a credential it
+  cannot obtain itself. Experimental: not announced as available
+- [`guides/subagents.md`](guides/subagents.md) — children of a turn: the brief,
+  the three kinds, and what one may do with nobody to ask
+- [`guides/local-swarm.md`](guides/local-swarm.md) — durable local swarm
+  lifecycle, delivery, reuse and per-member provider/model profiles
+- [`guides/power-users/browser-drivers.md`](guides/power-users/browser-drivers.md)
+  — browser selection and BiDi driver setup
 
 ## Reference
 
-- `install.md` — installing, updating and uninstalling the terminal UI, and the
-  server (compose and example configs)
-- `PROMPTING.md` — how the system prompt is assembled, layer by layer
-- `QUICKSTART.md` — from a config file to a running TUI, built from source
-- `contributions-welcome.md` — ideas we would welcome as contributions but do
-  not plan to build
-
-## Power users
-
-- `guides/chatgpt-subscription.md` — the ChatGPT plan's two sign-in paths
-  (official «Sign in with ChatGPT» and the hidden Codex one), which is the
-  default, and how a server gets a credential it cannot obtain itself
-- `guides/local-swarm.md` — durable local swarm lifecycle, delivery, reuse and
-  per-member provider/model profiles
-- `guides/power-users/browser-drivers.md` — browser selection and BiDi driver
-  setup
+- [`install.md`](install.md) — installing, updating and uninstalling the terminal
+  UI, and the server (compose and example configs)
+- [`PROMPTING.md`](PROMPTING.md) — how the system prompt is assembled, layer by
+  layer
+- [`QUICKSTART.md`](QUICKSTART.md) — from a config file to a running TUI, built
+  from source
+- [`contributions-welcome.md`](contributions-welcome.md) — ideas we would welcome
+  as contributions but do not plan to build
 
 ## Authority
 
 For current behavior, trust the code and tests first, then `architecture/`.
-Where a document and the code disagree, the code is right.
+Where a document and the code disagree, the code is right. Three tests keep this
+tree honest: every source path a page names has to exist, no page may carry a
+host name, a private address or a home directory, and this index has to list
+every page.
 
 ## Entry points
 
-- `README.md` (repo root)
-- `install.md`, `QUICKSTART.md`, `PROMPTING.md` (this folder)
-- `../examples/` — every example config (`server.example.toml`, `client.example.toml`, the `*.example.json` files)
+- [`../README.md`](../README.md) (repo root)
+- [`install.md`](install.md), [`QUICKSTART.md`](QUICKSTART.md),
+  [`providers.md`](providers.md) (this folder)
+- [`../examples/`](../examples/) — every example config
+  (`server.example.toml`, `client.example.toml`, `permissions.example.json`, the
+  `*.example.json` files)

@@ -11,6 +11,12 @@
 //! These tests are the sweep those decisions ask for: they fail if one of the
 //! paths comes back, and they fail if any file still names one. Compiled only
 //! under `cfg(test)`, like `test_support`.
+//!
+//! The second half is about the tree telling the truth: a published page that
+//! points at a file which no longer exists is the same lie as a page about a
+//! feature that was removed, and it is the one a reader cannot check. They also
+//! keep the maintainer's machine out of the published tree — a host name, a
+//! private address — and the index honest, one line per page.
 
 #[cfg(test)]
 mod tests {
@@ -139,6 +145,212 @@ mod tests {
             "nothing in this repository may point at the private documents; {} line(s) still do:\n{}",
             hits.len(),
             hits.join("\n")
+        );
+    }
+
+    /// What the maintainer's machine is called, and the paths only it has. A
+    /// published page is read by people who have none of it, and a host name or
+    /// a home directory in a page is a small leak that survives every review.
+    const FORBIDDEN_WORDS: &[&str] = &["aura"];
+
+    /// The pages that ship: the root README and every Markdown file under
+    /// `docs/`, in a stable order so a failure reads the same twice.
+    fn published_docs(root: &Path) -> Vec<PathBuf> {
+        let mut pages = vec![root.join("README.md")];
+        let mut under_docs = Vec::new();
+        walk(&root.join("docs"), &mut under_docs);
+        under_docs.retain(|path| path.extension().is_some_and(|e| e == "md"));
+        under_docs.sort();
+        pages.extend(under_docs);
+        pages
+    }
+
+    /// Every inline code span, which is how these pages name a file.
+    fn code_spans(text: &str) -> Vec<String> {
+        let mut spans = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('`') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('`') else { break };
+            spans.push(after[..close].trim().to_string());
+            rest = &after[close + 1..];
+        }
+        spans
+    }
+
+    /// A path written the way a reader would: from the repository root, or from
+    /// the `src/` of one of the crates.
+    fn resolves_to_a_file(root: &Path, span: &str) -> Option<PathBuf> {
+        if span.starts_with("crates/") {
+            let path = root.join(span);
+            return path.exists().then_some(path);
+        }
+        // `blazer-core/src/main.rs` is the same file as `crates/blazer-core/src/main.rs`.
+        if span.split('/').next().is_some_and(|first| first.starts_with("blazer-"))
+            && span.contains("/src/")
+        {
+            let path = root.join("crates").join(span);
+            return path.exists().then_some(path);
+        }
+        if !span.ends_with(".rs") || span.contains("://") || span.contains(' ') {
+            return None;
+        }
+        let relative = span.strip_prefix("src/").unwrap_or(span);
+        let mut roots = vec![root.join("web/src")];
+        let Ok(entries) = std::fs::read_dir(root.join("crates")) else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            roots.push(entry.path().join("src"));
+        }
+        for src in roots {
+            let path = src.join(relative);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// The spans a page offers as a source file, so a failure names only those.
+    fn looks_like_a_source_path(span: &str) -> bool {
+        if span.contains('#') || span.contains('<') || span.contains('>') || span.contains('*') {
+            return false;
+        }
+        span.starts_with("crates/")
+            || (span.ends_with(".rs") && !span.starts_with("http"))
+    }
+
+    #[test]
+    fn every_source_file_the_published_docs_name_exists() {
+        let root = repo_root();
+        let mut missing = Vec::new();
+        for page in published_docs(&root) {
+            let Ok(text) = std::fs::read_to_string(&page) else {
+                continue;
+            };
+            let shown = page.strip_prefix(&root).unwrap_or(&page).display().to_string();
+            for span in code_spans(&text) {
+                if !looks_like_a_source_path(&span) || resolves_to_a_file(&root, &span).is_some() {
+                    continue;
+                }
+                missing.push(format!("{shown}: `{span}`"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "the published docs name a source file this repository does not have; {} do:\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+    }
+
+    /// A word as a reader sees it: `restaurar` is not `aura`.
+    fn contains_word(line: &str, word: &str) -> bool {
+        line.split(|c: char| !c.is_alphanumeric())
+            .any(|candidate| candidate.eq_ignore_ascii_case(word))
+    }
+
+    /// Every four-octet address in the line that only a private network can
+    /// reach. Loopback is left alone: a server on `127.0.0.1` is every reader's.
+    fn private_addresses(line: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut token = String::new();
+        for ch in line.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_digit() || ch == '.' {
+                token.push(ch);
+                continue;
+            }
+            if !token.is_empty() {
+                if let Some(address) = private_address(&token) {
+                    found.push(address);
+                }
+                token.clear();
+            }
+        }
+        found
+    }
+
+    fn private_address(token: &str) -> Option<String> {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let mut octets = [0u16; 4];
+        for (slot, part) in octets.iter_mut().zip(&parts) {
+            if part.is_empty() || part.len() > 3 {
+                return None;
+            }
+            *slot = part.parse().ok().filter(|value| *value <= 255)?;
+        }
+        let private = octets[0] == 10
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168);
+        private.then(|| token.to_string())
+    }
+
+    #[test]
+    fn the_published_docs_carry_no_private_machine() {
+        let root = repo_root();
+        let mut hits = Vec::new();
+        for page in published_docs(&root) {
+            let Ok(text) = std::fs::read_to_string(&page) else {
+                continue;
+            };
+            let shown = page.strip_prefix(&root).unwrap_or(&page).display().to_string();
+            for (number, line) in text.lines().enumerate() {
+                let mut reasons: Vec<String> = FORBIDDEN_WORDS
+                    .iter()
+                    .filter(|word| contains_word(line, word))
+                    .map(|word| format!("the private name `{word}`"))
+                    .collect();
+                if line.contains("/home/") {
+                    reasons.push("a home directory".to_string());
+                }
+                reasons.extend(
+                    private_addresses(line)
+                        .into_iter()
+                        .map(|address| format!("the private address `{address}`")),
+                );
+                if !reasons.is_empty() {
+                    hits.push(format!(
+                        "{shown}:{}: {} — {}",
+                        number + 1,
+                        line.trim(),
+                        reasons.join(", ")
+                    ));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "the published docs are read by people who have none of this machine; {} line(s) carry it:\n{}",
+            hits.len(),
+            hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_index_names_every_published_page() {
+        let root = repo_root();
+        let index = std::fs::read_to_string(root.join("docs/README.md"))
+            .expect("docs/README.md is the index, and it is missing");
+        let mut unlisted = Vec::new();
+        for page in published_docs(&root) {
+            let Ok(relative) = page.strip_prefix(root.join("docs")) else {
+                continue;
+            };
+            let relative = relative.display().to_string();
+            if relative == "README.md" || index.contains(&relative) {
+                continue;
+            }
+            unlisted.push(relative);
+        }
+        assert!(
+            unlisted.is_empty(),
+            "docs/README.md is the index of this tree; {} page(s) are not in it:\n{}",
+            unlisted.len(),
+            unlisted.join("\n")
         );
     }
 }
