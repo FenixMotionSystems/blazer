@@ -4577,6 +4577,19 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut tool_calls_acc: BTreeMap<u64, PendingToolCall> = BTreeMap::new();
 
                 loop {
+                    // A surface that stops reading has hung up, and that has to
+                    // end the request: draining an answer into a channel nobody
+                    // reads keeps the provider generating into a socket nobody
+                    // holds, which on llama.cpp is a slot busy until the prompt
+                    // finishes (`P18`, 29-11). The caller's token covers the
+                    // surfaces that fire it; this covers a caller that only drops
+                    // the receiver. `is_closed` and not a watcher holding a
+                    // `Sender` clone: the clone would keep the channel open and
+                    // hang the drain the caller runs after cancelling.
+                    if tx.is_closed() {
+                        debug!("openai-compat: the surface hung up");
+                        break;
+                    }
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {

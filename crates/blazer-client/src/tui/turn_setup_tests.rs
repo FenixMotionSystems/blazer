@@ -78,7 +78,10 @@ async fn fake_server(providers: usize, metadata_delay_ms: u64) -> (String, Arc<S
 
 /// `/api/backend` as the server writes it: `providers` providers, the first one
 /// active, every provider with one model.
-fn backend_payload(providers: usize) -> String {
+///
+/// `pub(super)`: the cancellation tests drive a server-mode turn too, and the
+/// payload has to be one shape in this binary, not two that drift.
+pub(super) fn backend_payload(providers: usize) -> String {
     let list: Vec<serde_json::Value> = (0..providers)
         .map(|index| {
             serde_json::json!({

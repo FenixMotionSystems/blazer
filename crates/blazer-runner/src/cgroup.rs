@@ -12,10 +12,11 @@
 //! 2026-08-03). A cgroup counts the run's own tree, wherever it runs.
 //!
 //! Where the cgroupfs is not writable (a dev box without a delegated cgroup)
-//! the run proceeds WITHOUT the caps and logs a warning — the container's
-//! `--pids-limit`/`mem_limit` and the wall-clock `timeout` remain as backstops.
-//! The caps are verified after writing them, so "created the folder but the
-//! controller is not there" never counts as capped.
+//! the kernel has no per-run cap to offer: `exec.rs` sets the same ceilings as
+//! rlimits instead (see `rlimits.rs`) and says so once in the log, and the
+//! container's `--pids-limit`/`mem_limit` and the wall-clock `timeout` stay as
+//! the backstops. The caps are verified after writing them, so "created the
+//! folder but the controller is not there" never counts as capped.
 
 use std::path::{Path, PathBuf};
 
@@ -132,23 +133,33 @@ fn prepare_base(base: &Path) -> bool {
     ok
 }
 
+/// A machine that does not delegate a cgroup fails on every run, so its warning
+/// is said once: one line per command is one line too many to notice.
+fn warn_once(reason: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            "the runner cannot put a run in its own cgroup ({reason}); per-run caps are not \
+             available from the kernel here"
+        );
+    });
+}
+
 impl RunCgroup {
     /// Create `kind`'s (`"exec"`, `"snippets"`) run cgroup under the first
     /// base that can hold it, write the caps and check they stuck. `None`
-    /// means the run goes ahead without caps, with a warning.
+    /// means the run goes ahead without a cgroup.
     pub fn create(kind: &str, run_id: &str, caps: Caps) -> Option<Self> {
         let base = candidate_roots()
             .into_iter()
             .find(|base| prepare_base(base));
         let Some(base) = base else {
-            tracing::warn!(
-                "cgroupfs not writable for {kind}; the run goes ahead WITHOUT memory/pids/cpu caps"
-            );
+            warn_once(&format!("cgroupfs is not writable for {kind}"));
             return None;
         };
         let our_dir = base.join(format!("blazer-{kind}"));
         if std::fs::create_dir_all(&our_dir).is_err() {
-            tracing::warn!("cannot create {}; run WITHOUT caps", our_dir.display());
+            warn_once(&format!("cannot create {}", our_dir.display()));
             return None;
         }
         // The controllers must be enabled in OUR subtree_control before a
@@ -157,7 +168,7 @@ impl RunCgroup {
         let _ = std::fs::write(our_dir.join("cgroup.subtree_control"), "+pids +memory +cpu");
         let dir = our_dir.join(run_id);
         if std::fs::create_dir(&dir).is_err() {
-            tracing::warn!("cannot create per-run cgroup; run WITHOUT caps");
+            warn_once("cannot create a per-run cgroup");
             return None;
         }
         let mut wrote = true;
@@ -179,10 +190,10 @@ impl RunCgroup {
         // A controller the parent does not delegate leaves no file to write.
         // Without this check the run would look capped and would not be.
         if !wrote || !cgroup.holds_its_caps(caps) {
-            tracing::warn!(
-                "the cgroup at {} could not take its caps; run WITHOUT them",
-                cgroup.dir.display()
-            );
+            warn_once(&format!(
+                "the cgroup at {} could not take its caps",
+                cgroup.dir().display()
+            ));
             return None;
         }
         Some(cgroup)

@@ -120,6 +120,17 @@ pub(crate) mod test_env {
         HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The lock over the `CODEX_LLM_*` variables, which step one of the
+    /// `llm_from_env` ladder reads.
+    ///
+    /// Shared by every test that moves them: one module writing them while
+    /// another resolves a model/provider pair is exactly the cross-test race the
+    /// home lock exists for, on another set of process globals.
+    pub(crate) fn env_llm_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// `HOME` and `BLAZER_HOME` pointed at one tempdir for the test's lifetime.
     pub(crate) struct HomeGuard {
         _lock: MutexGuard<'static, ()>,
@@ -3384,6 +3395,8 @@ fn open_image_externally(path: &str) {
 
 #[cfg(test)]
 mod turn_setup_tests;
+#[cfg(test)]
+mod cancel_tests;
 
 #[cfg(test)]
 mod pending_build_tests {
