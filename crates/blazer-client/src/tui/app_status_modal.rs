@@ -83,6 +83,10 @@ pub struct StatusReport {
     // escalation to the person.
     pub reviewer: Option<String>,
     pub review_blocks: u32,
+    // `yolo` on a machine with no jail: the one sentence the mode owes there,
+    // for as long as it lasts. The card that said it once is gone
+    // (`jail_notice`, §5.2 of lot 102's report).
+    pub yolo_without_a_jail: bool,
 }
 
 #[derive(Clone)]
@@ -228,6 +232,7 @@ impl App {
             calls: self.recent_call_lines(6),
             reviewer,
             review_blocks,
+            yolo_without_a_jail: self.display_mode_name() == "yolo" && self.host.has_no_jail(),
         }
     }
 }
@@ -332,6 +337,15 @@ fn build_status_lines(
         key(&t("status-row-mode")),
         Span::raw(report.mode.clone()),
     ]));
+    // `yolo` on a machine with no jail: said here for as long as the mode
+    // lasts. It belongs with the reviewer line below — both are about what a
+    // permission mode does with a call, not about where the turn is sent.
+    if report.yolo_without_a_jail {
+        lines.push(Line::from(Span::styled(
+            i18n::t_simple(lang, "status-yolo-no-jail").to_string(),
+            Style::default().fg(theme.warning),
+        )));
+    }
     // P4: the reviewer takes High actions in `auto`, so `/status` says whether
     // there is one, which model judges them, and how many blocks the session
     // carries — the figure that sends the next High action to the person.
@@ -631,6 +645,53 @@ mod tests {
         assert!(
             screen.contains("off in [notify] desktop"),
             "the switch as it stands: {screen}"
+        );
+    }
+
+    /// `yolo` on a machine with no jail: `/status` says it for as long as the
+    /// mode lasts, in both languages — and says nothing on a machine where the
+    /// jail is the next step (design 2026-11-13, «En la TUI no hay jaula»;
+    /// §5.2 of lot 102's report).
+    #[test]
+    fn the_status_modal_says_yolo_has_no_jail_where_there_is_none() {
+        use crate::tui::jail_notice::Host;
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.host = Host::Windows;
+        app.set_active_session_mode("yolo");
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 120, 46);
+        assert!(
+            screen.contains("sin jaula en Windows"),
+            "the row must be there in Spanish: {screen:?}"
+        );
+
+        app.lang = crate::tui::i18n::lang_en();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 120, 46);
+        assert!(
+            screen.contains("no sandbox on Windows"),
+            "the same row in English: {screen:?}"
+        );
+
+        // A machine that is getting the jail is told nothing, and leaving the
+        // mode takes the row away with it.
+        app.host = Host::WithAPlan;
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 120, 46);
+        assert!(
+            !screen.contains("sandbox on Windows"),
+            "a machine with a plan for a jail is not told: {screen:?}"
+        );
+
+        app.host = Host::Windows;
+        app.set_active_session_mode("edit");
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 120, 46);
+        assert!(
+            !screen.contains("no sandbox on Windows"),
+            "out of yolo the row goes: {screen:?}"
         );
     }
 

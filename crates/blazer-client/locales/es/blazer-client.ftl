@@ -33,6 +33,12 @@ status-offline = Modo offline activo
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
 status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
+# YOLO en Windows: no hay jaula, y la persona lo sabe una vez por sesión al
+# entrar en el modo (jail_notice.rs). La fila de /status lo repite mientras el
+# modo dure.
+yolo-no-jail-title = YOLO sin jaula
+yolo-no-jail = En Windows, YOLO no aísla los comandos: corren con tus permisos.
+status-yolo-no-jail = yolo · sin jaula en Windows: los comandos corren con tus permisos
 # El retrato de /status (app_status_modal.rs). El relleno de las columnas
 # ({s:<11}, {label:<16}) es maquetación y vive en el código, no en el catálogo.
 status-modal-title = /status — detalle de la sesión

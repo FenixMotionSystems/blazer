@@ -231,6 +231,7 @@ mod list_view;
 #[cfg(test)]
 mod machine_guard_tests;
 mod machine_guard;
+pub(crate) mod jail_notice;
 pub mod messages;
 mod platform;
 pub(crate) mod session_mode;
@@ -478,6 +479,10 @@ pub struct App {
     /// conversation — persisted, re-rendered on every scroll, and uploaded by
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
+    /// The machine this process runs on, as far as a jail goes. A field and not
+    /// a `cfg!` read at the call site, so the Windows notice can be tested from
+    /// Linux (`jail_notice`).
+    pub(crate) host: crate::tui::jail_notice::Host,
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D (or Ctrl+R on a row that cannot be renamed) restates one
     /// message instead of stacking four.
@@ -1057,6 +1062,7 @@ impl Default for App {
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),
+            host: crate::tui::jail_notice::Host::here(),
             session_picker_toast: None,
             history_hint_toast: None,
             last_arrow_up: None,
