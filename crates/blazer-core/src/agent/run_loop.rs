@@ -21890,22 +21890,22 @@ mod plan_mode_tests {
 /// the tool executor is the run loop's job, and this is what proves the wiring:
 /// an `auto` turn's `bash` runs with the person's home read-only, and a `yolo`
 /// turn's does not, because `yolo` is everything approved with no cage.
-#[cfg(test)]
+// The jail is bwrap, which is Linux only: `bubblewrap_supported()` answers
+// false elsewhere and the probe below is a `sh` script about `$HOME`. On
+// Windows there is no jail to be inside or outside of (lote 130).
+#[cfg(all(test, target_os = "linux"))]
 mod auto_jail_tests {
     use super::native_loop_tests::{done, one_call, ScriptedProvider};
     use super::*;
-    #[cfg(target_os = "linux")]
     use crate::test_support::blazer_home_guard;
 
     /// Read-only probe: it says what `~` is and, if it ever manages to write
     /// (no jail), it takes its own file away, so a broken run leaves the
     /// person's home exactly as it found it.
-    #[cfg(target_os = "linux")]
     const PROBE: &str = "if touch \"$HOME/blazer-jaula-probe\" 2>/dev/null; then \
          echo HOME_WRITABLE; rm -f \"$HOME/blazer-jaula-probe\"; \
          else echo HOME_READ_ONLY; fi > respuesta.txt";
 
-    #[cfg(target_os = "linux")]
     async fn run_a_turn(mode: PermissionMode, session: &str) -> (tempfile::TempDir, String) {
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
@@ -21937,10 +21937,6 @@ mod auto_jail_tests {
         (ws, answer)
     }
 
-    // The jail is bwrap, which is Linux only: `bubblewrap_supported()` answers
-    // false elsewhere and the probe below is a `sh` script about `$HOME`. On
-    // Windows there is no jail to be inside or outside of (lote 130).
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_auto_turn_runs_its_command_inside_the_jail() {
         if !blazer_common::sandbox::bubblewrap_supported() {
@@ -21965,7 +21961,6 @@ mod auto_jail_tests {
     /// The other side of the same coin, and the decision of 06-12 in one
     /// assertion: the same turn in `yolo` runs as outside, so the probe can
     /// write and takes its file away.
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_yolo_turn_runs_its_command_outside_the_jail() {
         let _home = blazer_home_guard();
