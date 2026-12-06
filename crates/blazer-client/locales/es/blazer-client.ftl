@@ -30,15 +30,16 @@ status-subagent-failed = Subagente caído
 status-error = Error
 status-offline = Modo offline activo
 
-# P5: en `yolo` no hay nadie aprobando, así que bash y supershell corren dentro
-# de bwrap (Linux). Cuando no se puede, la sesión lo dice una vez y /status lo
+# P5 (lotes 105 y 105c): la jaula es de `auto`, el modo donde decide el revisor
+# y la persona apenas interviene; `yolo` va sin jaula, como en los demás
+# harnesses. Cuando la jaula no se puede, la sesión lo dice una vez y /status lo
 # recuerda. Las dos frases son las del encargo, palabra por palabra.
-yolo-jail-missing = No encuentro bwrap: en YOLO los comandos corren sin aislar.
-yolo-jail-cannot-start = bwrap no arranca en esta máquina: en YOLO los comandos corren sin aislar.
-status-yolo-jail = Jaula de YOLO: activa (bwrap) · la carpeta se escribe, el resto se lee, sin llaves y con red
-status-yolo-jail-missing = Jaula de YOLO: no — no encuentro bwrap: los comandos corren sin aislar
-status-yolo-jail-cannot-start = Jaula de YOLO: no — bwrap no arranca aquí: los comandos corren sin aislar
-status-yolo-jail-off = Jaula de YOLO: apagada a mano (BLAZER_YOLO_JAIL=off)
+auto-jail-missing = No encuentro bwrap: en AUTO los comandos corren sin aislar.
+auto-jail-cannot-start = bwrap no arranca en esta máquina: en AUTO los comandos corren sin aislar.
+status-auto-jail = Jaula de AUTO: activa (bwrap) · la carpeta se escribe, el resto se lee, sin llaves y con red; git y gh que hablan con el remoto corren fuera
+status-auto-jail-missing = Jaula de AUTO: no — no encuentro bwrap: los comandos corren sin aislar
+status-auto-jail-cannot-start = Jaula de AUTO: no — bwrap no arranca aquí: los comandos corren sin aislar
+status-auto-jail-off = Jaula de AUTO: apagada a mano (BLAZER_AUTO_JAIL=off)
 
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }

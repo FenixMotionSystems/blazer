@@ -149,11 +149,11 @@ impl App {
                 });
             }
         }
-        // P5: switching into `yolo` is the moment to say the jail is not
+        // P5: switching into `auto` is the moment to say the jail is not
         // there. Said once per session, so flipping back and forth is quiet.
         if let Some(key) = self.active_session_id.clone() {
             let status = blazer_core::tools::jail::status();
-            self.note_yolo_jail(&key, new_mode, &status);
+            self.note_auto_jail(&key, new_mode, &status);
         }
         // Saved with the session, or reopening it would show the creation-time
         // mode ("chat") instead of the one it was used in. In the session's own
@@ -166,20 +166,24 @@ impl App {
         }
     }
 
-    /// P5: `yolo` is the mode where nothing asks, so the jail is the net. When
-    /// it cannot be there, the person has to hear it — once per session, in the
-    /// language they are reading. The session remembers having said it, so the
-    /// next turn and `/status` agree and the transcript is not spammed.
+    /// P5 (lotes 105 and 105c): `auto` is the mode where the reviewer answers
+    /// and the person hardly intervenes, so the jail is the net. When it cannot
+    /// be there, the person has to hear it — once per session, in the language
+    /// they are reading. The session remembers having said it, so the next turn
+    /// and `/status` agree and the transcript is not spammed.
+    ///
+    /// `yolo` says nothing: it is everything approved and no cage, on purpose.
     ///
     /// `status` is an argument on purpose: the probe is cached process-wide,
     /// and a test has to be able to say "this machine has no bwrap".
-    pub(super) fn note_yolo_jail(
+    pub(super) fn note_auto_jail(
         &mut self,
         session_key: &str,
         mode: &str,
         status: &blazer_core::tools::jail::JailStatus,
     ) {
-        if super::session_mode::permission_mode_for(mode) != blazer_core::PermissionMode::Yolo {
+        if super::session_mode::permission_mode_for(mode) != blazer_core::PermissionMode::BypassPermissions
+        {
             return;
         }
         let Some(problem) = status.problem() else {
@@ -188,18 +192,18 @@ impl App {
         if self
             .sessions
             .get(session_key)
-            .is_none_or(|session| session.yolo_jail_said)
+            .is_none_or(|session| session.auto_jail_said)
         {
             return;
         }
         let key = match problem {
-            blazer_core::tools::jail::JailProblem::Missing => "yolo-jail-missing",
-            blazer_core::tools::jail::JailProblem::CannotStart => "yolo-jail-cannot-start",
+            blazer_core::tools::jail::JailProblem::Missing => "auto-jail-missing",
+            blazer_core::tools::jail::JailProblem::CannotStart => "auto-jail-cannot-start",
         };
         let text = i18n::t_simple(&self.lang, key).to_string();
         self.push_system_message_to(session_key, text);
         if let Some(session) = self.sessions.get_mut(session_key) {
-            session.yolo_jail_said = true;
+            session.auto_jail_said = true;
         }
     }
 
@@ -683,17 +687,18 @@ mod tests {
         }
     }
 
-    /// P5: `yolo` without a jail is the one case where "nothing asks" and
-    /// "nothing contains" meet. The session says it once, in its language.
+    /// P5 (105c): `auto` without a jail is the mode where the reviewer answers
+    /// and nothing contains. The session says it once, in its language, and
+    /// `yolo` says nothing at all — it has no cage on purpose.
     #[test]
-    fn a_yolo_session_says_once_that_its_commands_are_not_jailed() {
+    fn an_auto_session_says_once_that_its_commands_are_not_jailed() {
         use blazer_core::tools::jail::JailStatus;
 
         let mut app = App::default();
         app.sessions
             .insert("s1".into(), TuiSessionState::new("s1".into()));
         app.active_session_id = Some("s1".into());
-        app.sessions.get_mut("s1").unwrap().mode = "yolo".into();
+        app.sessions.get_mut("s1").unwrap().mode = "auto".into();
 
         let notices = |app: &App| -> Vec<String> {
             app.sessions["s1"]
@@ -707,47 +712,48 @@ mod tests {
         };
 
         // Said once, however many turns go by.
-        app.note_yolo_jail("s1", "yolo", &JailStatus::Missing);
-        app.note_yolo_jail("s1", "yolo", &JailStatus::Missing);
+        app.note_auto_jail("s1", "auto", &JailStatus::Missing);
+        app.note_auto_jail("s1", "auto", &JailStatus::Missing);
         let said = notices(&app);
         assert_eq!(said.len(), 1, "once per session, got: {said:?}");
         assert_eq!(
             said[0],
-            i18n::t_simple(&app.lang, "yolo-jail-missing"),
+            i18n::t_simple(&app.lang, "auto-jail-missing"),
             "the notice is the locale's sentence"
         );
 
-        // The exact sentences the brief asked for, in both languages.
+        // The exact sentences, in both languages.
         assert_eq!(
-            i18n::t_simple(&i18n::lang_es(), "yolo-jail-missing"),
-            "No encuentro bwrap: en YOLO los comandos corren sin aislar."
+            i18n::t_simple(&i18n::lang_es(), "auto-jail-missing"),
+            "No encuentro bwrap: en AUTO los comandos corren sin aislar."
         );
         assert_eq!(
-            i18n::t_simple(&i18n::lang_en(), "yolo-jail-missing"),
-            "bwrap not found: in YOLO commands run unsandboxed."
+            i18n::t_simple(&i18n::lang_en(), "auto-jail-missing"),
+            "bwrap not found: in AUTO commands run unsandboxed."
         );
 
         // A machine where the jail works says nothing, and neither does
-        // another mode: there is nothing to warn about.
+        // another mode — `yolo` included: it has no jail by decision.
         let mut other = App::default();
         other
             .sessions
             .insert("s2".into(), TuiSessionState::new("s2".into()));
-        other.note_yolo_jail("s2", "yolo", &JailStatus::Ready);
-        other.note_yolo_jail("s2", "auto", &JailStatus::Missing);
+        other.note_auto_jail("s2", "auto", &JailStatus::Ready);
+        other.note_auto_jail("s2", "yolo", &JailStatus::Missing);
+        other.note_auto_jail("s2", "ask", &JailStatus::Missing);
         assert!(
             other.sessions["s2"].messages.is_empty(),
             "nothing to say: {:?}",
             other.sessions["s2"].messages.len()
         );
 
-        // A second session in yolo gets its own line: the notice is per
+        // A second session in auto gets its own line: the notice is per
         // session, not per process.
         let mut two = App::default();
         for key in ["a", "b"] {
             two.sessions
                 .insert(key.into(), TuiSessionState::new(key.into()));
-            two.note_yolo_jail(key, "yolo", &JailStatus::Missing);
+            two.note_auto_jail(key, "auto", &JailStatus::Missing);
         }
         assert_eq!(notices_of(&two, "a"), 1);
         assert_eq!(notices_of(&two, "b"), 1);

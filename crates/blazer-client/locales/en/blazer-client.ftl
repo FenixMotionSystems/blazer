@@ -30,15 +30,16 @@ status-subagent-failed = Sub-agent crashed
 status-error = Error
 status-offline = Offline mode active
 
-# P5: in `yolo` nothing is approving, so bash and supershell run inside bwrap
-# (Linux). When that cannot happen the session says it once and /status keeps
-# it visible. The two sentences are the brief's, word for word.
-yolo-jail-missing = bwrap not found: in YOLO commands run unsandboxed.
-yolo-jail-cannot-start = bwrap does not start on this machine: in YOLO commands run unsandboxed.
-status-yolo-jail = YOLO jail: active (bwrap) · the folder is writable, the rest readable, no keys, network open
-status-yolo-jail-missing = YOLO jail: no — bwrap not found: commands run unsandboxed
-status-yolo-jail-cannot-start = YOLO jail: no — bwrap does not start here: commands run unsandboxed
-status-yolo-jail-off = YOLO jail: turned off by hand (BLAZER_YOLO_JAIL=off)
+# P5 (lotes 105 and 105c): the jail belongs to `auto`, the mode where the
+# reviewer decides and the person hardly intervenes; `yolo` runs without one, as
+# in the other harnesses. When the jail cannot be there the session says it once
+# and /status keeps it visible. The two sentences are the brief's, word for word.
+auto-jail-missing = bwrap not found: in AUTO commands run unsandboxed.
+auto-jail-cannot-start = bwrap does not start on this machine: in AUTO commands run unsandboxed.
+status-auto-jail = AUTO jail: active (bwrap) · the folder is writable, the rest readable, no keys, network open; git and gh talking to a remote run outside
+status-auto-jail-missing = AUTO jail: no — bwrap not found: commands run unsandboxed
+status-auto-jail-cannot-start = AUTO jail: no — bwrap does not start here: commands run unsandboxed
+status-auto-jail-off = AUTO jail: turned off by hand (BLAZER_AUTO_JAIL=off)
 
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }

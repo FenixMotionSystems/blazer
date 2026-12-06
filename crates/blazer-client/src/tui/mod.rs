@@ -2328,11 +2328,11 @@ impl App {
         } else {
             session_mode::permission_mode_for(mode_str.as_str())
         };
-        // P5: a session that was already `yolo` when it was reopened has never
+        // P5: a session that was already `auto` when it was reopened has never
         // heard that the jail is missing; the turn is the moment it does.
         if let Some(key) = self.active_session_id.clone() {
             let jail_status = blazer_core::tools::jail::status();
-            self.note_yolo_jail(&key, &mode_str, &jail_status);
+            self.note_auto_jail(&key, &mode_str, &jail_status);
         }
         // The same three folders every local surface uses, so a note saved by
         // `blazer run` or an MCP agent is in this prompt too.
