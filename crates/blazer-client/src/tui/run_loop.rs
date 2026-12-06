@@ -2841,189 +2841,32 @@ where
                                         app.set_input_cursor(new_cursor, false);
                                     }
                                 }
+                                // Alt+→ and Alt+← do what Ctrl+Tab does: walk
+                                // the sub-agent panels. Windows Terminal keeps
+                                // Ctrl+Tab for its own tabs and many terminals
+                                // never deliver it, so the panels need a chord
+                                // that always arrives (07-12).
+                                (KeyCode::Right, KeyModifiers::ALT)
+                                    if app.modal.is_none() && app.has_subagents() =>
+                                {
+                                    app.cycle_sub_agent_panels(false);
+                                }
+                                (KeyCode::Left, KeyModifiers::ALT)
+                                    if app.modal.is_none() && app.has_subagents() =>
+                                {
+                                    app.cycle_sub_agent_panels(true);
+                                }
+                                // Tab, Shift+Tab and Ctrl+Tab. The order they
+                                // are answered in — a picker, a form or a list
+                                // first, the mode wheel last — is the whole of
+                                // it, and it lives in `handle_tab_key` so it can
+                                // be read and tested in one place (07-12).
                                 (KeyCode::Tab | KeyCode::BackTab, modifiers) => {
                                     let shift_tab = modifiers.contains(KeyModifiers::SHIFT)
                                         || matches!(key.code, KeyCode::BackTab);
-                                    // Tab picks the highlighted @ row, the way it
-                                    // does in every other harness (12-11: it did
-                                    // nothing and the popup stayed open).
-                                    if !shift_tab && app.mention_popup_selected.is_some() {
-                                        app.accept_mention();
-                                        continue;
-                                    }
-                                    // Cycle agent form fields if AgentNew modal is open.
-                                    if app.provider_custom_cycle_field(shift_tab) {
-                                        continue;
-                                    }
-                                    if app.agent_new_cycle_field(shift_tab) {
-                                        continue;
-                                    }
-                                    if app.sync_cycle_category() {
-                                        continue;
-                                    }
-                                    if app.sync_toggle_list_focus() {
-                                        continue;
-                                    }
-                                    // Tab opens the help detail — Enter was
-                                    // taken by the launcher (2026-10-02).
-                                    if app.open_help_detail() {
-                                        continue;
-                                    }
-                                    // Toggle show/hide API key when in api_key_step
-                                    if app.toggle_api_key_visibility() {
-                                        continue;
-                                    }
-                                    if app.move_model_picker_selection(
-                                        if shift_tab {
-                                            -1
-                                        } else {
-                                            1
-                                        },
-                                    ) {
-                                        continue;
-                                    }
-                                    if app.move_effort_picker_selection(if shift_tab { -1 } else { 1 })
-                                    {
-                                        continue;
-                                    }
-                                    if app.move_provider_picker_selection(
-                                        if shift_tab {
-                                            -1
-                                        } else {
-                                            1
-                                        },
-                                    ) {
-                                        continue;
-                                    }
-                                    if app.move_session_picker_selection(
-                                        if shift_tab {
-                                            -1
-                                        } else {
-                                            1
-                                        },
-                                    ) {
-                                        continue;
-                                    }
-                                    if app.move_rewind_picker_selection(
-                                        if shift_tab {
-                                            -1
-                                        } else {
-                                            1
-                                        },
-                                    ) {
-                                        continue;
-                                    }
-                                    if app.move_tools_selection(if shift_tab { -1 } else { 1 }) {
-                                        continue;
-                                    }
-                                    if app.move_mcp_picker_selection(
-                                        if shift_tab {
-                                            -1
-                                        } else {
-                                            1
-                                        },
-                                    ) {
-                                        continue;
-                                    }
-                                    // Complete selected slash command into the input field (keeps args editable)
-                                    if let Some(sel) = app.command_menu_selected {
-                                        let filtered = app.filtered_commands();
-                                        if let Some(&cmd_idx) = filtered.get(sel) {
-                                            let cmd_name = COMMANDS[cmd_idx].name;
-                                            let spelling = app.command_menu_spelling(cmd_name);
-                                            if let Some(s) = app.active_session_mut() {
-                                                s.input = format!("{spelling} ");
-                                                s.input_cursor = s.input.len();
-                                            }
-                                            app.command_menu_selected = None;
-                                        }
-                                    }
-                                    if app.has_subagents() {
-                                        match &app.sub_agent_view.clone() {
-                                            SubAgentView::SubAgents => {
-                                                if shift_tab {
-                                                    // Shift+Tab in SubAgents → enter SubAgentFull cycling
-                                                    let ids = app.sub_agents_ordered();
-                                                    if let Some(first) = ids.into_iter().next() {
-                                                        app.sub_agent_focus = Some(first.clone());
-                                                        app.active_session_id = Some(first.clone());
-                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first.clone());
-                                                        app.reset_global_token_counters_for_session_switch();
-                                                        app.snap_session_to_end_if_fresh(&first);
-                                                    }
-                                                } else {
-                                                    // Tab → move focus to next panel in grid.
-                                                    // The grid renders only LIVE members, so
-                                                    // cycle the same set — focusing a hidden
-                                                    // (idle/finished) panel would highlight
-                                                    // nothing.
-                                                    let ids = app.live_sub_agents_ordered();
-                                                    if !ids.is_empty() {
-                                                        let current = app.sub_agent_focus.as_deref().unwrap_or("");
-                                                        let pos = ids.iter().position(|id| id == current).unwrap_or(0);
-                                                        let next = (pos + 1) % ids.len();
-                                                        if let Some(next_id) = ids.get(next).cloned() {
-                                                            app.sub_agent_focus = Some(next_id.clone());
-                                                            app.active_session_id = Some(next_id.clone());
-                                                            app.reset_global_token_counters_for_session_switch();
-                                                            app.snap_session_to_end_if_fresh(&next_id);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            SubAgentView::SubAgentFull(current_id) => {
-                                                if shift_tab {
-                                                    // Shift+Tab → cycle to next SubAgentFull, or back to SubAgents
-                                                    let ids = app.sub_agents_ordered();
-                                                    let current_id = current_id.clone();
-                                                    let pos = ids.iter().position(|id| *id == current_id).unwrap_or(0);
-                                                    let next = pos + 1;
-                                                    if next >= ids.len() {
-                                                        // wrapped past end → back to grid
-                                                        app.sub_agent_focus = Some(current_id);
-                                                        app.sub_agent_view = SubAgentView::SubAgents;
-                                                    } else {
-                                                        let next_id = ids[next].clone();
-                                                        app.sub_agent_focus = Some(next_id.clone());
-                                                        app.active_session_id = Some(next_id.clone());
-                                                        app.sub_agent_view = SubAgentView::SubAgentFull(next_id.clone());
-                                                        app.snap_session_to_end_if_fresh(&next_id);
-                                                    }
-                                                    app.reset_global_token_counters_for_session_switch();
-                                                }
-                                                // Tab without shift does nothing in SubAgentFull
-                                            }
-                                            SubAgentView::Coordinator => {
-                                                // Same ordered, swarm-scoped list as SubAgents/SubAgentFull
-                                                // (not every session in the app, and not HashMap order).
-                                                if shift_tab {
-                                                    let ids = app.sub_agents_ordered();
-                                                    if let Some(first) = ids.into_iter().next() {
-                                                        app.sub_agent_focus = Some(first.clone());
-                                                        app.active_session_id = Some(first.clone());
-                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first.clone());
-                                                        app.reset_global_token_counters_for_session_switch();
-                                                        app.snap_session_to_end_if_fresh(&first);
-                                                    }
-                                                } else {
-                                                    let ids = app.sub_agents_ordered();
-                                                    if !ids.is_empty() {
-                                                        let current =
-                                                            app.sub_agent_focus.as_deref().unwrap_or("");
-                                                        let pos =
-                                                            ids.iter().position(|id| id == current).unwrap_or(0);
-                                                        let next = (pos + 1) % ids.len();
-                                                        if let Some(next_id) = ids.get(next).cloned() {
-                                                            app.sub_agent_focus = Some(next_id.clone());
-                                                            app.active_session_id = Some(next_id.clone());
-                                                            app.reset_global_token_counters_for_session_switch();
-                                                            app.snap_session_to_end_if_fresh(&next_id);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    let ctrl_tab =
+                                        modifiers.contains(KeyModifiers::CONTROL) && !shift_tab;
+                                    app.handle_tab_key(shift_tab, ctrl_tab);
                                 }
                                 // P9 — Alt+digit shortcuts for direct
                                 // navigation between the Coordinator

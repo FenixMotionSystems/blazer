@@ -166,6 +166,19 @@ impl App {
         }
     }
 
+    /// The wheel `Shift+Tab` turns (07-12): `ask → edit → auto → yolo → plan →
+    /// ask…`. It takes the path `/mode` takes — `set_active_session_mode` — so
+    /// the agent of a running turn hears about it and the session keeps the
+    /// mode when it reopens, and it acts on the session that has the keyboard:
+    /// that is a focused sub-agent while one is on screen, exactly as `/mode`
+    /// has always done.
+    pub(super) fn cycle_session_mode(&mut self) {
+        let next = super::session_mode::next_mode(self.display_mode_name());
+        self.set_active_session_mode(next);
+        let msg = tr!(self, "mode-changed-to", mode = self.display_mode_name()).into_owned();
+        self.push_system_message(msg);
+    }
+
     /// P5 (lotes 105 and 105c) and 105d: `auto` is the mode where the reviewer
     /// answers and the person hardly intervenes, so the jail is the net. When it
     /// cannot be there, the person has to hear it — once per session, in the
@@ -1115,5 +1128,126 @@ mod tests {
         let (attempt, preview) = settle_title_task(inner).await;
         assert!(matches!(attempt, TitleAttempt::Failed(_)));
         assert_eq!(preview, None);
+    }
+
+    /// Shift+Tab's wheel (07-12): one step per press, from `ask` to `plan` and
+    /// back to `ask`. `yolo` is inside it, and reaching it is the point of the
+    /// change — it used to take the picker or `/mode yolo`.
+    #[test]
+    fn the_mode_wheel_turns_one_step_at_a_time_and_comes_back_to_ask() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.sessions
+            .insert("s".into(), TuiSessionState::new("s".into()));
+        app.active_session_id = Some("s".into());
+
+        let mut walked = Vec::new();
+        for _ in 0..5 {
+            app.cycle_session_mode();
+            walked.push(app.sessions["s"].mode.clone());
+        }
+        assert_eq!(walked, vec!["ask", "edit", "auto", "yolo", "plan"]);
+
+        app.cycle_session_mode();
+        assert_eq!(
+            app.sessions["s"].mode, "ask",
+            "the wheel closes on itself: {walked:?}"
+        );
+    }
+
+    /// The wheel lands on the permission each stop means, and it takes the same
+    /// path `/mode` takes (`set_active_session_mode`), which is what tells a
+    /// running turn.
+    #[test]
+    fn every_stop_of_the_wheel_means_its_own_permission() {
+        use blazer_core::PermissionMode;
+
+        let mut app = App::default();
+        app.sessions
+            .insert("s".into(), TuiSessionState::new("s".into()));
+        app.active_session_id = Some("s".into());
+
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            app.cycle_session_mode();
+            let mode = app.sessions["s"].mode.clone();
+            let permission = crate::tui::session_mode::permission_mode_for(&mode);
+            seen.push(permission);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                PermissionMode::Ask,
+                PermissionMode::AcceptEdits,
+                PermissionMode::BypassPermissions,
+                PermissionMode::Yolo,
+                PermissionMode::Plan,
+            ]
+        );
+    }
+
+    /// The change is said in the transcript, in the language in force, the way
+    /// the picker says it.
+    #[test]
+    fn the_wheel_says_which_mode_it_landed_on() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.sessions
+            .insert("s".into(), TuiSessionState::new("s".into()));
+        app.active_session_id = Some("s".into());
+
+        app.cycle_session_mode();
+
+        let said = notices_of_text(&app, "s");
+        assert_eq!(said.len(), 1, "one line, got: {said:?}");
+        assert!(
+            said[0].contains("ask") && said[0].starts_with("Modo cambiado a"),
+            "the transcript does not say where the wheel landed: {said:?}"
+        );
+    }
+
+    /// A focused sub-agent is a session of its own and has the keyboard, so the
+    /// wheel turns ITS mode and leaves the coordinator's alone — the same thing
+    /// `/mode` does.
+    #[test]
+    fn the_wheel_turns_the_focused_subagents_mode_not_the_coordinators() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions
+            .get_mut(&coordinator)
+            .expect("the coordinator is a session")
+            .mode = "plan".into();
+        let mut member = TuiSessionState::new("member".into());
+        member.is_subagent = true;
+        member.parent_session_id = Some(coordinator.clone());
+        app.sessions.insert("member".into(), member);
+        app.active_session_id = Some("member".into());
+
+        app.cycle_session_mode();
+
+        assert_eq!(app.sessions["member"].mode, "ask");
+        assert_eq!(
+            app.sessions[&coordinator].mode,
+            "plan",
+            "the coordinator keeps the mode it had"
+        );
+    }
+
+    /// A session that never picked a mode is on `chat`, which is not a stop of
+    /// the wheel: the first press lands on `ask`.
+    #[test]
+    fn a_session_on_chat_starts_the_wheel_at_ask() {
+        let mut app = App::default();
+        app.sessions
+            .insert("s".into(), TuiSessionState::new("s".into()));
+        app.active_session_id = Some("s".into());
+        assert_eq!(app.sessions["s"].mode, "chat");
+
+        app.cycle_session_mode();
+
+        assert_eq!(app.sessions["s"].mode, "ask");
     }
 }

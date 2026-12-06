@@ -2357,6 +2357,15 @@ pub fn help_entries() -> Vec<HelpEntry> {
             detail_key: "help-key-shift-tab-detail",
             command: None,
         },
+        // The panels' chord since 07-12: Shift+Tab rotates the mode now, and
+        // what it used to do for the sub-agents lives here.
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-tab-title",
+            summary_key: "help-key-ctrl-tab-summary",
+            detail_key: "help-key-ctrl-tab-detail",
+            command: None,
+        },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-alt-digit-title",
@@ -6765,6 +6774,8 @@ mod help_tests {
             "Ctrl+←",
             "Ctrl+→",
             "Shift+Tab",
+            "Ctrl+Tab",
+            "Alt+→",
         ];
         for (lang_tag, extra) in [("es", "Ctrl+Supr"), ("en", "Ctrl+Delete")] {
             let titles = help_titles(lang_tag);

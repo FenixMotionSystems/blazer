@@ -7,7 +7,9 @@ Blazer's terminal UI is one screen with four parts and a stack of modals on top:
   plan windows, and the context meter with its figures.
 - **The transcript** — the messages, the tool calls with their results, the
   thinking blocks and the compaction markers.
-- **The composer** — where you type, with a count of attached files above it.
+- **The composer** — where you type, with a count of attached files above it
+  and, just below it, one short line with the session's mode and the key that
+  turns it.
 - **The status bar** — what is happening, and the keys that matter in that
   state, most useful first.
 
@@ -64,7 +66,7 @@ that arrives in that window is yours, not an approval.
 | `Ctrl+Shift+T` | Brings every queued message of yours back into the box, in the order they would have left |
 | `Alt+W` | The sub-agent grid, and back to the coordinator |
 | `Alt+0`, `Alt+1` … `Alt+9` | Jump to the coordinator, or to that sub-agent |
-| `Tab`, `Shift+Tab` | Move focus between the sub-agent panes; `Shift+Tab` also walks them full screen |
+| `Tab`, `Ctrl+Tab` | Move focus between the sub-agent panes; `Ctrl+Tab` also walks them full screen. `Alt+→` and `Alt+←` do the same, for terminals that keep `Ctrl+Tab` for their own tabs |
 
 The queue keys are the ones the status bar names while something waits: a
 message or an order that arrived during a turn is not lost, it is shown as
@@ -78,6 +80,7 @@ message or an order that arrived during a turn is not lost, it is shown as
 | `Esc` twice on a written message | Cleans the box, leaving an undo behind: one press only arms it |
 | `Ctrl+C` | Copies the selection; with nothing selected, asks to leave — a second press within two seconds leaves |
 | `Ctrl+L` | Repaints the screen, the way every terminal program does |
+| `Shift+Tab` | Turns the wheel of the session's mode: `ask → edit → auto → yolo → plan → ask…`. In a modal, a list or a form it keeps its old job and goes back one row or one field |
 | `Ctrl+M` | The permission-mode picker |
 | `Ctrl+Shift+N` | A new session, next to the others |
 

@@ -51,7 +51,7 @@ and reports what it could not reach when there is none.
 | `/rewind` `/rv` `/revert` | Goes back to a message, and to the files if you want | |
 | `/fork` | Copies this conversation into a new session | `/fork ⟨title⟩` |
 | `/take` | Takes over a session this window only reads | `/take yes` |
-| `/mode` `/m` | Change the session's permission mode, or open the picker | `ask`, `edit`, `auto`, `yolo`, `plan`, `chat` |
+| `/mode` `/m` | Change the session's permission mode, or open the picker. `Shift+Tab` turns the same wheel without opening anything | `ask`, `edit`, `auto`, `yolo`, `plan`, `chat`; the wheel is `ask → edit → auto → yolo → plan` |
 | `/permisos` `/perm` `/permissions` | Your deny / ask / allow rules | below |
 | `/model` `/lm` | Change this session's model | `⟨model⟩`, next turn |
 | `/models` `/mods` | Pick a model per workload: main agent, subagents, titles, review… | |

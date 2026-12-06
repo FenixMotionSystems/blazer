@@ -103,16 +103,19 @@ fn spend_text_for_the_bar(app: &App) -> Option<String> {
     app.session_spend().header_text()
 }
 
-pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
-    let session_name: String = app
-        .visible_session_title()
-        .unwrap_or_else(|| tr!(app, "no-session").to_string());
-    let time_str = chrono::Local::now().format("%H:%M").to_string();
-
+/// The session's mode as the screen names it and the colour it gets. One
+/// mapping, because two places paint it: the top bar, and the short line under
+/// the composer that says how to change it (07-12). Written twice, they drift —
+/// the picker lists five modes plus `chat`, and the day a sixth arrives only one
+/// of the two would learn its colour.
+pub(super) fn mode_label_and_color(
+    app: &App,
+    theme: &Theme,
+) -> (std::borrow::Cow<'static, str>, ratatui::style::Color) {
     let mode = app
         .active_session()
         .map_or("chat".to_string(), |s| s.mode.clone());
-    let mode_label: std::borrow::Cow<'static, str> = match mode.as_str() {
+    let label = match mode.as_str() {
         "ask" => tr!(app, "mode-ask"),
         "edit" => tr!(app, "mode-edit"),
         "auto" => tr!(app, "mode-auto"),
@@ -121,7 +124,7 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         "chat" | "question" => tr!(app, "mode-chat"),
         _ => std::borrow::Cow::Owned(mode.clone()),
     };
-    let mode_color = match mode.as_str() {
+    let color = match mode.as_str() {
         "ask" => theme.warning,
         "edit" => theme.primary,
         "auto" => theme.success,
@@ -130,6 +133,16 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         "plan" => theme.accent,
         _ => theme.warning,
     };
+    (label, color)
+}
+
+pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
+    let session_name: String = app
+        .visible_session_title()
+        .unwrap_or_else(|| tr!(app, "no-session").to_string());
+    let time_str = chrono::Local::now().format("%H:%M").to_string();
+
+    let (mode_label, mode_color) = mode_label_and_color(app, theme);
 
     // Wide enough to name the model next to the figures? (How much of the name
     // survives is decided against the real room left, below.)
@@ -1649,14 +1662,19 @@ mod context_keys_tests {
         assert!(hint.to_lowercase().contains("cancel"), "{hint:?}");
     }
 
-    /// The maintainer asked for this one by name (audit #28): Shift+Tab does not change
-    /// the permission mode here, it walks the sub-agents — the bar has to say
-    /// so when there are any.
+    /// The maintainer asked for this one by name (audit #28): the bar says how
+    /// to reach the sub-agents when there are any. The chord moved from
+    /// Shift+Tab to Ctrl+Tab on 07-12, when Shift+Tab became the mode's key;
+    /// the bar has to say the one that works.
     #[test]
-    fn a_bar_with_subagents_names_shift_tab() {
+    fn a_bar_with_subagents_names_ctrl_tab() {
         let app = with_a_subagent();
         let hint = bar(&app);
-        assert!(hint.contains("Shift+Tab"), "{hint:?}");
+        assert!(hint.contains("Ctrl+Tab"), "{hint:?}");
+        assert!(
+            !hint.contains("Shift+Tab"),
+            "the bar still names the key that now changes the mode: {hint:?}"
+        );
         assert!(hint.contains("sub"), "{hint:?}");
     }
 

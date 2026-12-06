@@ -109,6 +109,7 @@ mod app_llm_config;
 mod app_local_take;
 mod app_reviewer;
 mod app_selector_inbox;
+mod app_tab_keys;
 #[cfg(test)]
 pub(crate) mod test_env {
     //! Process-global environment changes are serialized here. A test that
@@ -1667,6 +1668,103 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Walks the sub-agent panels: what `Shift+Tab` used to do before it became
+    /// the mode's key (07-12), now `Ctrl+Tab` (`backwards`) and `Alt+←`/`Alt+→`.
+    /// The motion is the one the run loop has always had — from the coordinator
+    /// or the grid, the first member full screen; full screen, the next one;
+    /// after the last, back to the grid — and `Tab` keeps the forward one.
+    ///
+    /// `true` when there were panels to walk, so the caller knows whether the
+    /// key did anything.
+    pub(crate) fn cycle_sub_agent_panels(&mut self, backwards: bool) -> bool {
+        if !self.has_subagents() {
+            return false;
+        }
+        match self.sub_agent_view.clone() {
+            SubAgentView::SubAgents => {
+                if backwards {
+                    // Ctrl+Tab in the grid → enter SubAgentFull cycling.
+                    self.open_first_sub_agent_full();
+                } else {
+                    // Tab → move focus to next panel in grid. The grid renders
+                    // only LIVE members, so cycle the same set — focusing a
+                    // hidden (idle/finished) panel would highlight nothing.
+                    let ids = self.live_sub_agents_ordered();
+                    if !ids.is_empty() {
+                        let current = self.sub_agent_focus.as_deref().unwrap_or("");
+                        let pos = ids.iter().position(|id| id == current).unwrap_or(0);
+                        let next = (pos + 1) % ids.len();
+                        if let Some(next_id) = ids.get(next).cloned() {
+                            self.focus_sub_agent_panel(next_id);
+                        }
+                    }
+                }
+            }
+            SubAgentView::SubAgentFull(current_id) => {
+                if backwards {
+                    // Ctrl+Tab full screen → next SubAgentFull, or back to the
+                    // grid once the last one is behind us.
+                    let ids = self.sub_agents_ordered();
+                    let pos = ids.iter().position(|id| *id == current_id).unwrap_or(0);
+                    let next = pos + 1;
+                    match ids.get(next).cloned() {
+                        Some(next_id) => {
+                            self.sub_agent_focus = Some(next_id.clone());
+                            self.active_session_id = Some(next_id.clone());
+                            self.sub_agent_view = SubAgentView::SubAgentFull(next_id.clone());
+                            self.snap_session_to_end_if_fresh(&next_id);
+                        }
+                        None => {
+                            self.sub_agent_focus = Some(current_id);
+                            self.sub_agent_view = SubAgentView::SubAgents;
+                        }
+                    }
+                    self.reset_global_token_counters_for_session_switch();
+                }
+                // Tab without shift does nothing in SubAgentFull.
+            }
+            SubAgentView::Coordinator => {
+                // Same ordered, swarm-scoped list as the grid and the full
+                // window (not every session in the app, and not HashMap order).
+                if backwards {
+                    self.open_first_sub_agent_full();
+                } else {
+                    let ids = self.sub_agents_ordered();
+                    if !ids.is_empty() {
+                        let current = self.sub_agent_focus.as_deref().unwrap_or("");
+                        let pos = ids.iter().position(|id| id == current).unwrap_or(0);
+                        let next = (pos + 1) % ids.len();
+                        if let Some(next_id) = ids.get(next).cloned() {
+                            self.focus_sub_agent_panel(next_id);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Gives the first member of the swarm the whole window — the entry the
+    /// coordinator and the grid share when a walk goes backwards.
+    fn open_first_sub_agent_full(&mut self) {
+        let ids = self.sub_agents_ordered();
+        if let Some(first) = ids.into_iter().next() {
+            self.sub_agent_focus = Some(first.clone());
+            self.active_session_id = Some(first.clone());
+            self.sub_agent_view = SubAgentView::SubAgentFull(first.clone());
+            self.reset_global_token_counters_for_session_switch();
+            self.snap_session_to_end_if_fresh(&first);
+        }
+    }
+
+    /// Points the keyboard at one panel and takes the counters with it.
+    fn focus_sub_agent_panel(&mut self, id: String) {
+        self.sub_agent_focus = Some(id.clone());
+        self.active_session_id = Some(id.clone());
+        self.reset_global_token_counters_for_session_switch();
+        self.snap_session_to_end_if_fresh(&id);
     }
 
     /// Returns sub-agent session IDs sorted by spawn time (earliest first).
@@ -4110,6 +4208,96 @@ mod sub_agent_rotation_tests {
         let active = app.active_session_id.clone().unwrap();
         let anchor_sid = app.selection_anchor.as_ref().unwrap().session_id.clone();
         assert_ne!(anchor_sid, active, "anchor belongs to a different session");
+    }
+
+    /// A swarm of `ids`, all live, spawned one after the other, over `App`.
+    fn swarm(ids: &[&str]) -> App {
+        let mut app = App::default();
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        for (i, id) in ids.iter().enumerate() {
+            let mut s = subagent(id, Some(&coord));
+            s.is_agent_running = true; // the grid draws only live members
+            app.sessions.insert((*id).to_string(), s);
+            app.sessions.get_mut(*id).unwrap().spawned_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(i as u64));
+        }
+        app
+    }
+
+    /// Ctrl+Tab does what Shift+Tab used to (07-12): from the coordinator, the
+    /// first member gets the whole window.
+    #[test]
+    fn ctrl_tab_from_the_coordinator_opens_the_first_member_full_screen() {
+        use crate::tui::SubAgentView;
+
+        let mut app = swarm(&["sub-a", "sub-b"]);
+        assert!(app.cycle_sub_agent_panels(true));
+
+        assert_eq!(app.active_session_id.as_deref(), Some("sub-a"));
+        assert!(matches!(
+            app.sub_agent_view,
+            SubAgentView::SubAgentFull(ref id) if id == "sub-a"
+        ));
+    }
+
+    /// Full screen, the walk goes to the next one, and after the last it comes
+    /// back to the grid — the three steps Shift+Tab had.
+    #[test]
+    fn ctrl_tab_walks_the_members_full_screen_and_returns_to_the_grid() {
+        use crate::tui::SubAgentView;
+
+        let mut app = swarm(&["sub-a", "sub-b"]);
+        app.sub_agent_view = SubAgentView::SubAgentFull("sub-a".into());
+        app.active_session_id = Some("sub-a".into());
+
+        app.cycle_sub_agent_panels(true);
+        assert!(matches!(
+            app.sub_agent_view,
+            SubAgentView::SubAgentFull(ref id) if id == "sub-b"
+        ));
+
+        app.cycle_sub_agent_panels(true);
+        assert!(
+            matches!(app.sub_agent_view, SubAgentView::SubAgents),
+            "past the last member the walk goes back to the grid"
+        );
+    }
+
+    /// From the grid, backwards opens the first member full screen; forwards
+    /// (what Tab does) just steps the highlight, as it always did.
+    #[test]
+    fn tab_still_steps_the_grid_and_ctrl_tab_opens_it() {
+        use crate::tui::SubAgentView;
+
+        let mut app = swarm(&["sub-a", "sub-b"]);
+        app.sub_agent_view = SubAgentView::SubAgents;
+        app.sub_agent_focus = Some("sub-a".into());
+
+        app.cycle_sub_agent_panels(false);
+        assert_eq!(
+            app.sub_agent_focus.as_deref(),
+            Some("sub-b"),
+            "Tab steps the highlight without leaving the grid"
+        );
+        assert!(matches!(app.sub_agent_view, SubAgentView::SubAgents));
+
+        app.cycle_sub_agent_panels(true);
+        assert!(matches!(
+            app.sub_agent_view,
+            SubAgentView::SubAgentFull(ref id) if id == "sub-a"
+        ));
+    }
+
+    /// No swarm, nothing to walk: the key is not consumed, and the mode wheel
+    /// (or anything else) may have it.
+    #[test]
+    fn with_no_subagents_the_panel_walk_says_so() {
+        let mut app = App::default();
+        assert!(!app.cycle_sub_agent_panels(true));
+        assert!(!app.cycle_sub_agent_panels(false));
     }
 }
 

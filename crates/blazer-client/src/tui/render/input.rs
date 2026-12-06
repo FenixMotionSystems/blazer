@@ -376,6 +376,56 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     f.render_widget(Paragraph::new(visible), input_area);
 }
 
+/// The session's mode and the key that turns it, in one short line under the
+/// composer: the «⏵⏵ bypass permissions on (shift+tab to cycle)» of Claude Code
+/// (07-12). `area` is a row of its own, given by the layout when the terminal
+/// can spare one.
+pub fn render_mode_line(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let row = Rect::new(
+        area.x + 1,
+        area.y,
+        area.width.saturating_sub(2),
+        area.height.min(1),
+    );
+    f.render_widget(Paragraph::new(mode_line(app, theme)), row);
+}
+
+/// The same line riding the composer's bottom border, for a terminal with no
+/// rows to spare: it costs nothing there, and the mode is the one thing that has
+/// to stay readable while you type. The corners are left alone.
+pub fn render_mode_line_on_the_border(f: &mut Frame, input_area: Rect, app: &App, theme: &Theme) {
+    if input_area.width < 14 || input_area.height < 3 {
+        return;
+    }
+    let row = Rect::new(
+        input_area.x + 1,
+        input_area.y + input_area.height - 1,
+        input_area.width.saturating_sub(2),
+        1,
+    );
+    f.render_widget(Paragraph::new(mode_line(app, theme)), row);
+}
+
+/// `✍ edit  (Shift+Tab para cambiar)` — the mode in the colour the top bar gives
+/// it, and the key that changes it. One line, both halves, always together: a
+/// mode nobody knows how to change is a mode you are stuck in.
+fn mode_line(app: &App, theme: &Theme) -> Line<'static> {
+    let (label, colour) = crate::tui::chrome::mode_label_and_color(app, theme);
+    Line::from(vec![
+        Span::styled(
+            label.into_owned(),
+            Style::default().fg(colour).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}", tr!(app, "mode-line-hint")),
+            Style::default().fg(theme.fg_dim),
+        ),
+    ])
+}
+
 /// Icon for an attachment chip, decided by MIME type: audio and video ride the
 /// same `/attach` path as images (commit dd9e36bc), and the chip has to say
 /// which is which.

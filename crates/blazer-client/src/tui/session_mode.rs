@@ -9,6 +9,21 @@ use blazer_core::PermissionMode;
 /// Picker order, top to bottom.
 pub(crate) const PICKER_MODES: &[&str] = &["ask", "edit", "auto", "yolo", "plan", "chat"];
 
+/// The wheel `Shift+Tab` turns, in order (07-12): the modes of a session that
+/// is working, `yolo` among them, and back to the first after the last. `chat`
+/// is not a step: it is what a session is before anybody picked a mode, and the
+/// wheel starts at `ask` from there.
+pub(crate) const MODE_WHEEL: &[&str] = &["ask", "edit", "auto", "yolo", "plan"];
+
+/// The next mode in the wheel. A session in `chat` — or in anything the wheel
+/// does not know — starts at the first step.
+pub(crate) fn next_mode(current: &str) -> &'static str {
+    match MODE_WHEEL.iter().position(|mode| *mode == current) {
+        Some(index) => MODE_WHEEL[(index + 1) % MODE_WHEEL.len()],
+        None => MODE_WHEEL[0],
+    }
+}
+
 /// The permission mode the agent runs with for a session mode string.
 /// Unknown strings fall back to the safe default.
 pub(crate) fn permission_mode_for(mode: &str) -> PermissionMode {
@@ -88,6 +103,47 @@ mod tests {
             assert!(!seen.contains(&p), "{m} shares a permission mode");
             seen.push(p);
         }
+    }
+
+    /// Shift+Tab's wheel (07-12): one step per press, in this order, and it
+    /// closes on itself. `yolo` is a step of its own — it used to be reachable
+    /// only from the picker or `/mode yolo`.
+    #[test]
+    fn the_wheel_runs_from_ask_to_plan_and_closes_on_itself() {
+        let mut mode = MODE_WHEEL[0];
+        let mut walked = vec![mode];
+        for _ in 0..MODE_WHEEL.len() - 1 {
+            mode = next_mode(mode);
+            walked.push(mode);
+        }
+        assert_eq!(walked, vec!["ask", "edit", "auto", "yolo", "plan"]);
+        assert_eq!(next_mode("plan"), "ask", "the wheel closes on itself");
+    }
+
+    #[test]
+    fn yolo_is_a_step_of_the_wheel_between_auto_and_plan() {
+        assert_eq!(next_mode("auto"), "yolo");
+        assert_eq!(next_mode("yolo"), "plan");
+    }
+
+    #[test]
+    fn a_session_with_no_mode_of_its_own_starts_the_wheel_at_ask() {
+        assert_eq!(next_mode("chat"), "ask");
+        assert_eq!(next_mode("question"), "ask");
+        assert_eq!(next_mode("anything-else"), "ask");
+    }
+
+    /// The wheel and the picker offer the same modes: a step the picker does
+    /// not know would be a mode nobody can name in `/help`.
+    #[test]
+    fn every_step_of_the_wheel_is_a_mode_the_picker_offers() {
+        for mode in MODE_WHEEL {
+            assert!(PICKER_MODES.contains(mode), "{mode} is not in the picker");
+        }
+        assert!(
+            !MODE_WHEEL.contains(&"chat"),
+            "chat is where a session starts, not a step of the wheel"
+        );
     }
 
     #[test]

@@ -11,6 +11,9 @@ mode-edit = ✍ edit
 mode-auto = ⚡ auto
 mode-yolo = 🔥 yolo
 mode-plan = 📋 plan
+# The short line under the composer: the mode in force and the key that turns it
+# (07-12). In brackets, the way Claude Code's hint reads.
+mode-line-hint = (Shift+Tab to cycle)
 exit-prompt = ⚠  Press Ctrl+C again to exit  ⚠
 cancel-hint = (Esc to cancel)
 esc-again-to-clear = Esc again to clear
@@ -1721,7 +1724,7 @@ help-mode-yolo-detail =
 
 # Shortcuts
 footer-keys-cancel = Esc cancel
-footer-keys-subagents = Shift+Tab sub-agents
+footer-keys-subagents = Ctrl+Tab sub-agents
 
 help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
@@ -1798,8 +1801,8 @@ help-key-tab-summary = Complete the menu's command, or move focus to the next su
 help-key-tab-detail = With the command menu open, completes the highlighted command; the right arrow does the same when the cursor is at the end of the line. In pickers it moves the selection, and in forms it moves to the next field. With sub-agents: in the grid it moves focus to the next live panel; from the coordinator it moves to the next sub-agent without changing view. Full-screen, it does nothing.
 
 help-key-shift-tab-title = Shift+Tab
-help-key-shift-tab-summary = Walk through the sub-agents full screen.
-help-key-shift-tab-detail = From the coordinator or the grid, opens the first sub-agent full screen. Full screen, it moves to the next one; after the last one it goes back to the grid. In pickers, it moves the selection up. It does not change the permission mode: that is /mode (/mode plan, /mode auto…).
+help-key-shift-tab-summary = Rotate the session's mode; in a list or a form, go back one.
+help-key-shift-tab-detail = Turns the wheel of the session's modes: ask → edit → auto → yolo → plan → ask… It changes at once, along the same path /mode takes, and it works for a focused sub-agent too, which is a session of its own. The line under the composer always says which mode is in force. In a modal, a list or a form the old meaning stands: it walks the selection or the field backwards, and the mode does not change behind a dialog. The mode picker is still Ctrl+M, and the mode can still be typed: /mode plan.
 
 help-key-alt-digit-title = Alt+0 … Alt+9
 help-key-alt-digit-summary = Go to the coordinator (Alt+0) or to sub-agent number N (Alt+1 to Alt+9).
@@ -1855,7 +1858,11 @@ help-key-shift-arrows-detail = With Shift, the left and right arrows, Home and E
 
 help-key-ctrl-m-title = Ctrl+M
 help-key-ctrl-m-summary = Open the mode picker.
-help-key-ctrl-m-detail = Opens the mode picker (chat, ask, edit, auto, plan), the same as /mode without arguments.
+help-key-ctrl-m-detail = Opens the mode picker (chat, ask, edit, auto, yolo, plan), the same as /mode without arguments. To turn the mode without opening anything, Shift+Tab.
+
+help-key-ctrl-tab-title = Ctrl+Tab / Alt+→
+help-key-ctrl-tab-summary = Walk the sub-agents, and open them full screen.
+help-key-ctrl-tab-detail = What Shift+Tab did with the sub-agents until 07-12: from the coordinator or the grid, opens the first sub-agent full screen; full screen, it moves to the next one, and after the last one it goes back to the grid. Tab still steps between panels and Alt+0…9 still goes where it says. Many terminals never deliver Ctrl+Tab (Windows Terminal keeps it for its own tabs): Alt+→ and Alt+← do exactly the same and always arrive.
 
 help-key-ctrl-k-title = Ctrl+K
 help-key-ctrl-k-summary = In the provider picker: edit the highlighted provider's key.
@@ -2017,7 +2024,7 @@ help-concept-mode-vs-goal-detail = /mode (chat/ask/edit/auto/plan) controls how 
 
 help-concept-swarm-title = Swarm / Sub-agents
 help-concept-swarm-summary = Multiple parallel agents coordinated, each with its own session.
-help-concept-swarm-detail = The agent can spawn sub-agents (or a coordinated swarm) that work in parallel, each with its own session and context. Alt+W shows the sub-agent grid; Tab/Shift+Tab cycles between panels. Useful for splitting large tasks or exploring multiple approaches simultaneously.
+help-concept-swarm-detail = The agent can spawn sub-agents (or a coordinated swarm) that work in parallel, each with its own session and context. Alt+W shows the sub-agent grid; Tab steps between panels and Ctrl+Tab (or Alt+→) walks them full screen. Useful for splitting large tasks or exploring multiple approaches simultaneously.
 
 help-concept-compaction-title = Session Compaction
 help-concept-compaction-summary = When context fills up, old messages are summarized and work continues.
