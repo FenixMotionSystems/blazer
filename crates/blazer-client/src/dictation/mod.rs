@@ -59,16 +59,6 @@ impl EarName {
             Self::Server => "server",
         }
     }
-
-    /// The ear `/dictation <word>` picks, if the word is one.
-    pub(crate) fn from_word(word: &str) -> Option<Self> {
-        match word.trim().to_ascii_lowercase().as_str() {
-            "local" => Some(Self::Local),
-            "api" => Some(Self::Api),
-            "server" | "servidor" => Some(Self::Server),
-            _ => None,
-        }
-    }
 }
 
 /// What the ear needs and does not have. Every variant carries what the footer
@@ -92,7 +82,10 @@ pub(crate) enum EarError {
     Timeout { secs: u64 },
     /// The request was cancelled.
     Cancelled,
-    /// This build has no microphone (the `mic` feature is off).
+    /// This build has no microphone (the `mic` feature is off). A build with
+    /// the feature cannot reach it, which is why it is allowed to go unused
+    /// there; the footer reads it in both.
+    #[cfg_attr(feature = "mic", allow(dead_code))]
     NoCapture,
 }
 

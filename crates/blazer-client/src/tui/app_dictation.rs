@@ -292,8 +292,19 @@ impl App {
         }
         let source = match crate::dictation::microphone::Microphone::open(None) {
             Ok(source) => source,
+            // The device said why in its own words: keep them.
+            #[cfg(feature = "mic")]
             Err(detail) => {
                 let body = crate::tr!(self, "dictation-no-microphone-why", why = detail).to_string();
+                self.toasts.push(ToastKind::Warning, "Blazer", body);
+                return;
+            }
+            // Without the feature there is no device to open, and this build
+            // already has the words for it in both languages.
+            #[cfg(not(feature = "mic"))]
+            Err(_no_device) => {
+                let reason = StopReason::Ear(EarError::NoCapture);
+                let body = self.dictation_reason_text(&reason);
                 self.toasts.push(ToastKind::Warning, "Blazer", body);
                 return;
             }
@@ -379,6 +390,12 @@ impl App {
             }
             DictationEvent::Finished(reason) => {
                 self.dictation.session = None;
+                if self.dictation.phase == Phase::Off {
+                    // Esc already took the dictation back; the worker's closing
+                    // line would be a stale «dictado: 0 palabras».
+                    self.dictation.ear_used_at = Some(Instant::now());
+                    return;
+                }
                 self.dictation.phase = Phase::Done;
                 self.dictation.level = 0;
                 self.dictation.partial = None;
@@ -413,7 +430,10 @@ impl App {
         }
         let needs_space = match self.active_session() {
             Some(session) => {
-                let before = &session.input[..session.input_cursor.min(session.input.len())];
+                let before = session
+                    .input
+                    .get(..session.input_cursor.min(session.input.len()))
+                    .unwrap_or(&session.input);
                 let last = before.chars().last();
                 let first = text.chars().next();
                 match (last, first) {
@@ -491,7 +511,12 @@ impl App {
             self.undo_dictation();
             return true;
         }
-        if self.dictation.notice_until.is_some() && !self.dictation.inserted.is_empty() {
+        let promising = self
+            .dictation
+            .notice_until
+            .map(|until| until > Instant::now())
+            .unwrap_or(false);
+        if promising && !self.dictation.inserted.is_empty() {
             self.undo_dictation();
             return true;
         }

@@ -195,7 +195,6 @@ mod tests {
     use super::*;
     use crate::dictation::test_support::{FakeEar, WavSource};
     use crate::dictation::vad::RATE;
-    use std::sync::mpsc::Receiver;
 
     fn limits() -> Limits {
         Limits {

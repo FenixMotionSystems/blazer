@@ -2323,15 +2323,6 @@ where
                                     // next press one step away from eating the
                                     // message (see `App::esc_on_a_draft`).
                                     let esc_doubled = app.take_esc_clear_arm();
-                                    // A dictation is what the footer is
-                                    // promising Esc will undo, so it reads this
-                                    // key before the turn, the menus and the
-                                    // draft do. It never eats what was written
-                                    // before it started.
-                                    if app.esc_takes_the_dictation() {
-                                        needs_redraw = true;
-                                        continue;
-                                    }
                                     // Writing «Otra respuesta» in the normal
                                     // box: Esc goes back to the options and
                                     // keeps the text for the next time. It
@@ -2357,6 +2348,17 @@ where
                                     if exit_warning_is_armed(app.exit_prompt_until, Instant::now())
                                     {
                                         app.exit_prompt_until = None;
+                                        continue;
+                                    }
+                                    // A dictation is what the footer is
+                                    // promising Esc will undo, so it reads this
+                                    // key before the turn, the menus and the
+                                    // draft do — and after the exit warning,
+                                    // which is the other thing on screen that
+                                    // says what Esc means right now. It never
+                                    // eats what was written before it started.
+                                    if app.esc_takes_the_dictation() {
+                                        needs_redraw = true;
                                         continue;
                                     }
 

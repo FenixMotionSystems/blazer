@@ -13,8 +13,14 @@
 //! `--no-default-features` has everything but the device, for machines where
 //! ALSA's headers are not installed.
 
+// The resampler and the capture thread below need the feature; a build without
+// it keeps them compiled for the tests, where they still run.
+#![cfg_attr(not(feature = "mic"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+#[cfg(feature = "mic")]
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 

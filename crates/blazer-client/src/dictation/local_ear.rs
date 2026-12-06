@@ -631,3 +631,53 @@ mod close_tests {
         assert!(ear.worker.lock().unwrap().is_none(), "and forgotten");
     }
 }
+
+#[cfg(test)]
+mod real_worker {
+    use super::*;
+    use crate::dictation::config::DictationBase;
+    use crate::dictation::microphone::AudioSource as _;
+
+    /// The real `speech worker`, the real model, one phrase: the handshake and
+    /// the protocol against speech.cpp itself, not against the fake.
+    ///
+    /// Ignored on purpose — it needs the binary and a 500 MB model installed, and
+    /// no suite may require that. It runs when somebody wants to check the wire
+    /// shape after upgrading speech.cpp:
+    ///
+    /// ```text
+    /// BLAZER_DICTATION_TEST_WAV=/ruta/a/una/frase.wav \
+    ///     cargo test -p blazer-client --bin blazer the_real_worker -- --ignored
+    /// ```
+    ///
+    /// The WAV has to be 16 kHz mono 16-bit (the tests' reader says so).
+    #[test]
+    #[ignore]
+    fn the_real_worker_answers_a_phrase() {
+        let path = match std::env::var("BLAZER_DICTATION_TEST_WAV") {
+            Ok(path) => PathBuf::from(path),
+            Err(_) => return,
+        };
+        let mut source = crate::dictation::test_support::WavSource::open(&path)
+            .expect("the WAV the environment points at");
+        let mut samples = Vec::new();
+        loop {
+            match source.read() {
+                crate::dictation::Reading::Samples(chunk) => samples.extend(chunk),
+                crate::dictation::Reading::End => break,
+                crate::dictation::Reading::Failed => panic!("the WAV failed"),
+            }
+        }
+        let settings = DictationSettings::resolve(&DictationBase::default());
+        let ear = LocalEar::new(settings);
+        ear.open().expect("speech worker comes up");
+        let mut partials = 0;
+        let text = ear
+            .transcribe(&samples, &mut |_| partials += 1)
+            .expect("the phrase");
+        ear.close();
+        assert_eq!(partials, 0, "speech.cpp answers the phrase whole");
+        assert!(!text.trim().is_empty(), "some text came back");
+        eprintln!("the worker said: {text}");
+    }
+}
