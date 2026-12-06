@@ -426,10 +426,17 @@ pub enum ServerMessage {
 
     // A new generation of the model starts inside the turn, so the surface
     // closes the message it is writing before the next `chunk` arrives —
-    // { "type": "new_generation", "session_id": "..." }. Two generations of one
-    // turn used to share a message and a reasoning block otherwise (29-11).
+    // { "type": "new_generation", "session_id": "...", "discards_previous": false }.
+    // Two generations of one turn used to share a message and a reasoning block
+    // otherwise (29-11).
+    //
+    // `discards_previous` says the reply on screen was thrown away and this one
+    // takes its place: clear it and keep the same bubble. A surface that does
+    // not know the key reads `false` and closes it, which is what it always did.
     NewGeneration {
         session_id: String,
+        #[serde(default)]
+        discards_previous: bool,
     },
 
     // Streaming response — { "type": "chunk", "content": "...", "session_id": "..." }

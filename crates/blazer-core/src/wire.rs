@@ -47,7 +47,12 @@ pub fn is_server_side_tool(name: &str) -> bool {
 pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<ServerMessage> {
     let sid = ctx.session_id.to_string();
     let one = match msg {
-        AgentMessage::NewGeneration { .. } => ServerMessage::NewGeneration { session_id: sid },
+        AgentMessage::NewGeneration {
+            discards_previous, ..
+        } => ServerMessage::NewGeneration {
+            session_id: sid,
+            discards_previous,
+        },
         AgentMessage::ResponseChunk(content) => ServerMessage::Chunk {
             content,
             session_id: sid,

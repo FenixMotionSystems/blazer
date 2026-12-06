@@ -588,6 +588,11 @@ impl Agent {
         // 8,192 tokens before anything noticed.
         const MAX_DEGENERATE_RETRIES: usize = 2;
         let mut degenerate_retries: usize = 0;
+        // The reply in flight is being thrown away, so the generation that comes
+        // next REPLACES it: the surfaces clear what they were showing and keep
+        // one answer in progress, instead of closing it and opening a second
+        // bubble for the retry (web chat, 2026-12-06 19:00).
+        let mut discards_previous = false;
         // Which call of this run this is, counted for the per-call log line.
         let mut call_index: usize = 0;
         // The closing todo note is worth one extra call, not a loop: a model
@@ -1067,8 +1072,10 @@ impl Agent {
                     .event_tx
                     .send(AgentMessage::NewGeneration {
                         round: call_index as u32,
+                        discards_previous,
                     })
                     .await;
+                discards_previous = false;
                 let call_cancel = self.turn_token.child_token();
                 let mut rx = self
                     .main_provider
@@ -2141,6 +2148,7 @@ impl Agent {
                         self.native_turn_tail
                             .push(ChatMessage::text("user", DEGENERATE_REPEAT_NOTE));
                     }
+                    discards_previous = true;
                     continue 'turn;
                 }
 
@@ -19997,7 +20005,7 @@ mod new_generation_tests {
         let mut steps = Vec::new();
         while let Some(msg) = event_rx.recv().await {
             match msg {
-                AgentMessage::NewGeneration { round } => steps.push(format!("G{round}")),
+                AgentMessage::NewGeneration { round, .. } => steps.push(format!("G{round}")),
                 AgentMessage::ResponseChunk(text) => steps.push(format!("T{}", text.trim())),
                 _ => {}
             }
@@ -21634,7 +21642,7 @@ mod failed_turn_tests {
     use super::*;
     use crate::session::SessionEntry;
     use crate::test_support::blazer_home_guard;
-    use blazer_common::llm::StreamEvent;
+    use blazer_common::llm::{LlmHealth, StreamEvent};
 
     /// Written out here as the transcript has it, not taken from the constant,
     /// which would test itself.
@@ -21752,6 +21760,204 @@ mod failed_turn_tests {
             last.contains("repitió"),
             "and the note says why the turn ended: {last:?}"
         );
+    }
+
+    /// A model that repeats itself is asked again. The retry must REPLACE the
+    /// attempt it discarded: the generation it cut is dead before the next one
+    /// starts, nothing of it is kept, and the surfaces are told that the next
+    /// generation takes the place of the reply they were showing instead of
+    /// opening a second answer. Two bubbles "thinking" at once was what the web
+    /// chat showed on 2026-12-06 19:00, with the notice between them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retried_reply_replaces_the_one_it_discarded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let paragraph = "La habitación seguía igual, el reloj de la pared marcaba las 3:39 y la \
+                         lluvia no paraba de golpear la ventana; Marta contó las baldosas otra vez.";
+        let mut repeated = String::new();
+        for minute in 39..42 {
+            repeated.push_str(&paragraph.replace("3:39", &format!("3:{minute}")));
+            repeated.push_str("\n\n");
+        }
+        let provider = Arc::new(RetriedProvider::new(vec![
+            vec![StreamEvent::Token { content: repeated }],
+            vec![
+                StreamEvent::Token {
+                    content: "El paquete tiene tres informes y un PDF.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let seen: Arc<std::sync::Mutex<Vec<AgentMessage>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let collector = tokio::spawn(async move {
+            while let Some(message) = event_rx.recv().await {
+                sink.lock().unwrap().push(message);
+            }
+        });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("discarded-retry".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("abre el paquete".into(), vec![])
+            .await
+            .expect("a retried turn is not an Err");
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        drop(agent);
+        let _ = collector.await;
+
+        // One answer in flight at a time: the generation the guard cut was
+        // stopped, and only then did the retry ask the model anything.
+        let log = provider.log();
+        assert_eq!(
+            &log[..3],
+            ["start 1", "cancelled 1", "start 2"],
+            "the discarded generation has to die before the next one starts: {log:?}"
+        );
+        assert_eq!(
+            provider
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one discarded attempt and one retry"
+        );
+
+        // The person is told what happened, and the generation that follows says
+        // it replaces the reply on screen.
+        let events = seen.lock().unwrap();
+        let notice = events
+            .iter()
+            .position(|message| {
+                matches!(message, AgentMessage::SkillNotice { text } if text.contains("se ha descartado"))
+            })
+            .expect("the discarded reply is announced");
+        let retry = events
+            .iter()
+            .position(|message| {
+                matches!(
+                    message,
+                    AgentMessage::NewGeneration { round: 2, .. }
+                )
+            })
+            .expect("the retry starts its own generation");
+        assert!(notice < retry, "the notice explains what the retry replaces");
+        let generations: Vec<(u32, bool)> = events
+            .iter()
+            .filter_map(|message| match message {
+                AgentMessage::NewGeneration {
+                    round,
+                    discards_previous,
+                } => Some((*round, *discards_previous)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            generations,
+            vec![(1, false), (2, true)],
+            "the first generation opens a reply, the retry takes its place"
+        );
+        drop(events);
+
+        // And nothing of the discarded reply reaches the transcript: it was
+        // discarded, not kept as an answer on disk that vanishes on reload.
+        assert!(
+            persisted.iter().all(|content| !content.contains("habitación")),
+            "nothing of the discarded reply is kept: {persisted:?}"
+        );
+        assert_eq!(
+            persisted.last().map(|content| content.trim()),
+            Some("El paquete tiene tres informes y un PDF.")
+        );
+    }
+
+    /// A provider that says when it was stopped.
+    ///
+    /// `ScriptedProvider` ignores its cancel token, so it cannot answer the one
+    /// question a retry has to: did the generation the guard cut die before the
+    /// next one started? This one streams its script and then keeps writing, the
+    /// way a local model does, until the token stops it — and writes down every
+    /// start and every stop, in order.
+    struct RetriedProvider {
+        scripts: std::sync::Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        calls: std::sync::atomic::AtomicUsize,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl RetriedProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                scripts: std::sync::Mutex::new(std::collections::VecDeque::from(scripts)),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                log: Arc::default(),
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl LlmProvider for RetriedProvider {
+        fn health(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<LlmHealth>> + Send + '_>,
+        > {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.log.lock().unwrap().push(format!("start {call}"));
+            let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+            let log = Arc::clone(&self.log);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    if cancel.is_cancelled() || tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+                // Still writing, like a local model that was told to keep going:
+                // a generation ends when someone stops it, not when the script
+                // runs out. Bounded so a call nobody stops fails the test
+                // instead of hanging it.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    if tx.send(StreamEvent::Token { content: " ".into() }).await.is_err() {
+                        break;
+                    }
+                }
+                let stopped = if cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "never stopped"
+                };
+                log.lock().unwrap().push(format!("{stopped} {call}"));
+            });
+            rx
+        }
     }
 
     /// All the output went into reasoning and the limit cut it: the turn left
