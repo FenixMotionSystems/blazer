@@ -13,6 +13,7 @@ pub mod context_tokens;
 pub mod cost;
 pub mod decision;
 pub mod env;
+pub mod file_stamp;
 /// A fake llama.cpp-style provider that counts open answer streams and records
 /// the disconnects, for the tests of every surface that cancels a turn.
 ///
