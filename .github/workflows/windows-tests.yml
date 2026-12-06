@@ -1,0 +1,74 @@
+name: Tests (Windows)
+
+# The suites run on Linux, on the machine that has the code. Windows is the
+# platform this repository ships a binary for and never tested: `release.yml`
+# builds `blazer-windows-x86_64.exe` when a tag is cut, and nothing runs a test
+# there, so a Windows-only mistake — the agents pipe, the toasts, the installer,
+# computer use — arrived in a release with nobody having executed it once.
+#
+# ## Which runner — the rule
+#
+# This repository is public, and **a public repository never runs a workflow on
+# our own machines**: a pull request from a fork would execute somebody else's
+# code on a personal computer. `windows-latest` is GitHub's, it costs nothing on
+# a public repository, and it is the only runner this file may name. Do not copy
+# the `BLAZER_RELEASE_RUNNERS` switch from `release.yml`: that one builds release
+# binaries and can still be private; this one only tests. A test in
+# `crates/blazer-client/src/update.rs` keeps the file to that rule.
+#
+# ## What it runs
+#
+# The suites that make up the terminal UI and the crates under it, plus the
+# PowerShell installer's own test, which until now only ran while cutting a
+# release.
+#
+# ## Not launched yet
+#
+# Nothing here has been seen green on Windows: the file is written and has never
+# run. The first run is expected to be red, and its output is the list of what
+# never worked there — that is the information this job exists to produce. Until
+# it is green, `docs/windows.md` keeps calling those features unverified.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+
+jobs:
+  tests:
+    name: Tests on Windows
+    timeout-minutes: 90
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Shared types, providers and the wire protocol
+        run: cargo test --locked -p blazer-common
+
+      - name: The agent loop and its tools
+        run: cargo test --locked -p blazer-core --lib
+
+      - name: The terminal UI
+        run: cargo test --locked -p blazer-client --bin blazer
+
+      - name: install.ps1 against a fake release server
+        # Windows PowerShell 5.1 on purpose: it is the one every Windows has,
+        # and the installer has to work there too, not only in PowerShell 7.
+        shell: powershell
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/tests/install-ps1.test.ps1

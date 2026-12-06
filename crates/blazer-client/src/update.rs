@@ -826,6 +826,37 @@ mod tests {
         }
     }
 
+    /// Windows is the platform this repository ships a binary for and never
+    /// tests: `release.yml` builds `blazer-windows-x86_64.exe` at tag time and
+    /// no suite runs there, so a Windows-only mistake reached a release with
+    /// nobody having run it. The job that fixes that has one rule to keep —
+    /// this repository is public, and a public repository never runs on our own
+    /// machines, because a pull request would execute somebody else's code on a
+    /// personal computer. GitHub's `windows-latest` only.
+    #[test]
+    fn the_windows_tests_run_on_githubs_runners_and_never_on_ours() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join(".github/workflows/windows-tests.yml");
+        let workflow = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("no hay pruebas de Windows en CI ({}): {error}", path.display())
+        });
+
+        assert!(
+            workflow.contains("windows-latest"),
+            "el workflow de Windows no pide windows-latest"
+        );
+        assert!(
+            !workflow.contains("self-hosted"),
+            "el workflow de Windows pide un runner propio; el repositorio es público y \
+             nunca corre en nuestras máquinas"
+        );
+        // A workflow that runs nothing is a green tick nobody earned.
+        assert!(
+            workflow.contains("cargo test"),
+            "el workflow de Windows no ejecuta ninguna suite"
+        );
+    }
+
     /// `asset_name_for` and `asset_name` are one rule: the platform pairs the
     /// release builds must give the names the release says it gives.
     #[test]

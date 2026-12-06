@@ -126,8 +126,11 @@ TUI keeps working without it ([`notifications.md`](notifications.md)).
 
 Said plainly, because a promise nobody tested is worse than a limit:
 
-- **The test suite does not run on Windows.** The release job builds the binary
-  there; the `cargo test` suites run on Linux.
+- **The `cargo test` suites have only ever run on Linux.** There is a workflow
+  for Windows now — `.github/workflows/windows-tests.yml`, on GitHub's
+  `windows-latest` — and it has never been launched: until its first run comes
+  back green, everything this page calls unverified is exactly that. The release
+  job still only builds the binary.
 - **The toasts** have never been thrown on a Windows desktop (see above).
 - **Computer use** on Windows (see above).
 - **Replacing a running `blazer.exe`** is the step Windows refuses, and neither
@@ -139,4 +142,5 @@ Said plainly, because a promise nobody tested is worse than a limit:
   `test -f`, `bash`); on Windows run the `cargo` lines it wraps.
 
 The PowerShell installer has a test of its own that runs on Windows:
-`scripts/tests/install-ps1.test.ps1`.
+`scripts/tests/install-ps1.test.ps1` — in the release workflow, and in the
+Windows one above.
