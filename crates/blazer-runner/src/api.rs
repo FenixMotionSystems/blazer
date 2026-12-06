@@ -12,6 +12,7 @@ use blazer_common::remote_sign::Coauthor;
 use blazer_common::sandbox::{path_is_within, WorkspaceManifest};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path as FsPath;
 
 #[derive(Deserialize)]
 pub struct CreateReq {
@@ -247,6 +248,29 @@ fn exec_payload(o: exec::ExecOutput) -> Value {
     })
 }
 
+/// How much of one stream the answer carries before the rest is left in a file.
+///
+/// The same number on both sides: blazer-core cuts its preview at 4 000
+/// characters, and anything longer than that is written to `logs/` here so the
+/// model can read it in chunks instead of running the command again (lote 148:
+/// five passes of the same script to see a 340-line dump, because the cut had
+/// nowhere to go).
+pub const PREVIEW_CHARS: usize = 4_000;
+
+/// Write `stream` into the workspace's `logs/` when it is longer than the
+/// preview, and answer its workspace-relative path (`logs/…`), which is what
+/// the other side can open.
+fn spill_if_long(logs_dir: &FsPath, name: &str, stream: &str) -> Option<String> {
+    if stream.chars().count() <= PREVIEW_CHARS {
+        return None;
+    }
+    std::fs::create_dir_all(logs_dir).ok()?;
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let file_name = format!("exec-{stamp}-{name}.log");
+    std::fs::write(logs_dir.join(&file_name), stream).ok()?;
+    Some(format!("logs/{file_name}"))
+}
+
 #[derive(Deserialize)]
 pub struct ExecReq {
     pub workspace_id: String,
@@ -287,6 +311,9 @@ pub async fn exec(
     };
     let store2 = store.clone();
     let id = req.workspace_id.clone();
+    // The logs folder outlives the closure that moves the manifest.
+    let logs_dir = manifest.logs_dir.clone();
+    let attachments_dir = manifest.attachments_dir.display().to_string();
     // Flag the workspace as executing for the duration of the command so other
     // sessions see a live "executing" status; cleared even if the task fails.
     store.mark_busy(&id);
@@ -324,7 +351,23 @@ pub async fn exec(
     store.mark_idle(&id);
     let _ = store2.touch(&id);
     match res {
-        Ok(o) => (StatusCode::OK, Json(exec_payload(o))),
+        Ok(o) => {
+            // What does not fit in the preview is kept in the workspace, where
+            // the model can read it in chunks (`read_file` with `offset` and
+            // `limit`) instead of re-running the command to page through a cut
+            // (lote 148).
+            let stdout_file = spill_if_long(&logs_dir, "stdout", &o.stdout);
+            let stderr_file = spill_if_long(&logs_dir, "stderr", &o.stderr);
+            let stdout_chars = o.stdout.chars().count();
+            let stderr_chars = o.stderr.chars().count();
+            let mut answer = exec_payload(o);
+            answer["stdout_file"] = json!(stdout_file);
+            answer["stderr_file"] = json!(stderr_file);
+            answer["stdout_chars"] = json!(stdout_chars);
+            answer["attachments_dir"] = json!(attachments_dir);
+            answer["stderr_chars"] = json!(stderr_chars);
+            (StatusCode::OK, Json(answer))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -517,9 +560,34 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exec_payload, resolve_within_workspace};
+    use super::{exec_payload, resolve_within_workspace, spill_if_long, PREVIEW_CHARS};
     use crate::exec::ExecOutput;
     use tempfile::tempdir;
+
+    /// 06-12 19:00: five passes of the same script to read a dump of 340 lines,
+    /// because the preview was cut and the cut had nowhere to point. Long output
+    /// is kept in `logs/` and the path comes back, relative, so the model can
+    /// open it with `read_file` (lote 148).
+    #[test]
+    fn long_output_is_kept_in_logs_and_the_answer_says_where() {
+        let dir = tempdir().unwrap();
+        let short = "una línea\n".repeat(50);
+        assert!(
+            spill_if_long(dir.path(), "stdout", &short).is_none(),
+            "what fits in the preview is not written twice"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let long = "una línea de la salida\n".repeat(PREVIEW_CHARS);
+        let relative = spill_if_long(dir.path(), "stdout", &long).expect("a long stream spills");
+        assert!(relative.starts_with("logs/"), "{relative}");
+        assert!(relative.ends_with("-stdout.log"), "{relative}");
+        let written = std::fs::read_to_string(dir.path().join(
+            relative.trim_start_matches("logs/"),
+        ))
+        .expect("the file is there, in the folder the model can read");
+        assert_eq!(written, long);
+    }
 
     /// The `/exec` answer carries the nested `scratch/scratch/` fact because
     /// blazer-core cannot see this disk. The client reads this exact key, so the

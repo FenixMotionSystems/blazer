@@ -4163,6 +4163,73 @@ mod workspace_guide_flow_tests {
         );
     }
 
+    /// 06-12 19:00: the model ran the same script five times because every
+    /// answer cut its output at ~3 500 characters and said nothing about the
+    /// rest. The cut has to name the file the whole text is in and how to read
+    /// it in chunks; and the first record of a session has to say where the
+    /// attachments are, because the command starts in `scratch/` (lote 148).
+    #[tokio::test]
+    async fn a_long_output_says_where_the_rest_is_and_where_the_attachments_are() {
+        let long_stdout = "línea de la salida\n".repeat(1_000); // 18 000 characters
+        let body = serde_json::json!({
+            "stdout": long_stdout,
+            "stderr": "",
+            "exit_code": 0,
+            "stdout_file": "logs/exec-20261206-190000-stdout.log",
+            "stderr_file": null,
+            "attachments_dir": "/workspaces/s1/attachments",
+        })
+        .to_string();
+        let (base, _seen) = mock_http(vec![("/exec", body)]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = runner_manifest(&base, tmp.path(), "ws-long");
+        let runner = workspace::parse_runner(Some(&manifest)).expect("a runner block");
+
+        let out = workspace::execute_via_runner(&runner, "general", "python3 dump.py", None, 5_000)
+            .await
+            .expect("the runner answers");
+        let record: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let preview = record["stdoutPreview"].as_str().unwrap();
+        assert!(
+            preview.chars().count() < 5_000,
+            "the preview is still a preview: {} characters",
+            preview.chars().count()
+        );
+        assert!(
+            preview.contains("logs/exec-20261206-190000-stdout.log"),
+            "the cut names the file with the whole output: {preview}"
+        );
+        assert!(
+            preview.contains("read_file") && preview.contains("offset"),
+            "and how to read it in chunks: {preview}"
+        );
+        assert!(
+            preview.contains("19000 characters"),
+            "and how much there was, so the model knows what is missing: {preview}"
+        );
+        assert_eq!(
+            record["stdoutFile"], "logs/exec-20261206-190000-stdout.log",
+            "the path stays in the record for a later call"
+        );
+
+        let notes = record["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .filter_map(|note| note.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            notes.contains("/workspaces/s1/attachments"),
+            "the first record says where the attachments are: {notes}"
+        );
+        assert!(
+            notes.contains("read_file"),
+            "and that read_file can read the workspace: {notes}"
+        );
+    }
+
     /// The runner's OOM watchdog kills the biggest command when the machine is
     /// short of memory. A bare SIGKILL would read as "the command failed on its
     /// own" and the model would retry the same allocation, so the answer turns

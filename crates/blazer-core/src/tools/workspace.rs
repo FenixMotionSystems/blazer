@@ -77,6 +77,12 @@ struct WorkspaceExecRecord {
     notes: Vec<String>,
 }
 
+/// How much of a stream a `workspace_exec` result carries.
+///
+/// The runner spills anything longer to `logs/` at the same number, so what the
+/// preview leaves out is always somewhere to read (lote 148).
+const PREVIEW_CHARS: usize = 4_000;
+
 /// Preview of a command's stdout/stderr for the model.
 ///
 /// Cut on a boundary like every other capped text: program output is often
@@ -98,6 +104,31 @@ fn preview_text(value: &str, max_chars: usize) -> String {
         "{}…",
         blazer_common::text::truncate_on_boundary(value, cap_bytes).trim_end()
     )
+}
+
+/// The preview, and a line inside it saying where the rest went and how to read
+/// it. A cut that does not say either leaves the model re-running the command
+/// to see the next screenful (five passes of the same script on 06-12, lote
+/// 148).
+fn preview_with_rest(value: &str, max_chars: usize, stream: &str, rest: Option<&str>) -> String {
+    let total = value.chars().count();
+    if total <= max_chars {
+        return value.to_string();
+    }
+    let head = preview_text(value, max_chars);
+    match rest {
+        Some(path) => format!(
+            "{head}\n…[{stream}: {total} characters; the first {max_chars} are above. The whole \
+             output is `{path}` — read it in chunks with read_file(path=\"{path}\", offset=N, \
+             limit=200), where offset is a 1-indexed line, or narrow it with workspace_exec \
+             (`sed -n '200,320p' {path}`).]"
+        ),
+        None => format!(
+            "{head}\n…[{stream}: {total} characters; the first {max_chars} are above and there is \
+             no file with the rest. Narrow the command (head/tail, grep, sed -n 'A,Bp') instead of \
+             re-running it whole.]"
+        ),
+    }
 }
 
 fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {
@@ -325,9 +356,33 @@ pub(crate) async fn execute_via_runner(
     let mut notes = vec![
         "Ran inside the blazer-runner sidecar's bubblewrap jail — isolated to this workspace, with network.".to_string(),
         "Write final user-facing files into artifacts/; use scratch/ for intermediate work; clone repos into repo/.".to_string(),
-        "To read or search the workspace, run workspace_exec with cat/ls/rg/bat/tree — read_file/list_dir only see uploaded attachments.".to_string(),
+        "read_file/list_dir/grep/glob see this workspace's repo/, attachments/, artifacts/, scratch/ and logs/ (read_file takes offset and limit, in lines); reach for workspace_exec to run things.".to_string(),
     ];
+    // Where the person's files are, in the first answer of a session: the
+    // command starts in `scratch/` and the attachments are NOT inside it, so
+    // the first three commands of 06-12 failed on paths (lote 148).
+    let attachments_dir = payload
+        .get("attachments_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !attachments_dir.is_empty() {
+        let relative = attachments_dir
+            .rsplit_once('/')
+            .map(|(_, last)| last)
+            .unwrap_or("attachments");
+        notes.push(format!(
+            "Uploaded attachments are not in `scratch/`: they are in `{relative}/` at the workspace root \
+             (absolute: `{attachments_dir}`). From the starting folder that is `../{relative}/`, so \
+             `unzip ../{relative}/file.zip` or first `cd ..`."
+        ));
+    }
     notes.extend(placement_notes(&cwd_display, nested_scratch));
+
+    // What a preview leaves out is kept in the workspace, and the cut says so:
+    // paging through a run by running it again cost five calls for one dump
+    // (lote 148).
+    let stdout_file = payload.get("stdout_file").and_then(|v| v.as_str());
+    let stderr_file = payload.get("stderr_file").and_then(|v| v.as_str());
 
     let record = serde_json::json!({
         "status": status_label,
@@ -337,8 +392,10 @@ pub(crate) async fn execute_via_runner(
         "cwd": cwd_display,
         "relativeCwd": cwd_display,
         "exitCode": exit_code,
-        "stdoutPreview": preview_text(stdout, 4000),
-        "stderrPreview": preview_text(stderr, 4000),
+        "stdoutPreview": preview_with_rest(stdout, PREVIEW_CHARS, "stdout", stdout_file),
+        "stderrPreview": preview_with_rest(stderr, PREVIEW_CHARS, "stderr", stderr_file),
+        "stdoutFile": stdout_file,
+        "stderrFile": stderr_file,
         "notes": notes,
     });
     Ok(serde_json::to_string_pretty(&record)?)
@@ -1295,8 +1352,18 @@ async fn run_workspace_exec(
         stdout_path: stdout_path.display().to_string(),
         stderr_path: stderr_path.display().to_string(),
         record_path: record_path.display().to_string(),
-        stdout_preview: preview_text(&stdout, 4000),
-        stderr_preview: preview_text(&stderr, 4000),
+        stdout_preview: preview_with_rest(
+            &stdout,
+            PREVIEW_CHARS,
+            "stdout",
+            Some(&stdout_path.display().to_string()),
+        ),
+        stderr_preview: preview_with_rest(
+            &stderr,
+            PREVIEW_CHARS,
+            "stderr",
+            Some(&stderr_path.display().to_string()),
+        ),
         notes,
     };
 

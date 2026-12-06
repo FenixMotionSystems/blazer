@@ -856,7 +856,10 @@ impl ToolType {
             Self::WorkspaceExec => {
                 "Execute a command inside the active workspace's sandbox (network on; no root, no apt) with profile-aware directories and persisted logs. \
                  Commands start in scratch/ (the working dir and $HOME), not in the workspace root: write `notes.md`, not `scratch/notes.md`, or it lands in scratch/scratch/. \
+                 The folders beside it are one level up: uploaded attachments are `../attachments/` (never inside scratch/), clones go in `../repo/`, \
+                 and final deliverables in `../artifacts/`. \
                  Other tools such as artifact_publish count paths from the workspace root, so that same file is `scratch/notes.md` for them; each result's relativeCwd says where you are. \
+                 A stream longer than ~4,000 characters comes back cut, with the path of the whole output in `logs/` (read it with read_file and its offset/limit, in lines). \
                  Workspace profiles and what each ships: repo_analysis: git, rg, fd, bat, tree, cloc, jq; docs: md2pdf, pandoc, typst, reportlab, vis_pdf (no LaTeX); \
                  node: bun, node, npm; python: python3, uv, pip; data: pandas, duckdb, matplotlib; go: go, gofmt; \
                  compile: gcc, g++, make, cmake, ninja, pkg-config, cargo, rustc. \

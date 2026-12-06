@@ -229,6 +229,38 @@ pub fn prefix_result(doc: &str, result: &str) -> String {
     format!("{}{result}", guide_block(doc))
 }
 
+/// The guide block `result` starts with, footer included; `None` when it starts
+/// with something else.
+pub fn guide_block_of(result: &str) -> Option<&str> {
+    if !result.starts_with(GUIDE_HEADER) {
+        return None;
+    }
+    let end = result.find(GUIDE_FOOTER)? + GUIDE_FOOTER.len();
+    Some(&result[..end])
+}
+
+/// Drop the guide block from `result` when the conversation already carries it.
+///
+/// The first-use marker lives in this process ([`claim_first_view`]), which is
+/// enough while one agent serves the whole conversation. The web chat rebuilds
+/// its agent every turn — and a restart, or a second server process, starts the
+/// map from nothing — so the same 5 KB guide rode in three results of one
+/// session on 06-12 (lote 148). The history is the one place that always knows
+/// whether the model has it: if the exact block is already there, sending it
+/// again adds nothing and costs the cached prefix a repeat.
+pub fn strip_repeated_guide(
+    result: String,
+    history_carries_it: impl FnOnce(&str) -> bool,
+) -> String {
+    let Some(block) = guide_block_of(&result) else {
+        return result;
+    };
+    if !history_carries_it(block) {
+        return result;
+    }
+    result[block.len()..].trim_start_matches('\n').to_string()
+}
+
 /// The first-use delivery: `result` unchanged unless this (session, workspace)
 /// has not been shown the workspace's current guide yet, in which case the guide
 /// goes first. Never fails a tool call — a guide that cannot be read is simply
@@ -891,6 +923,39 @@ mod tests {
         assert!(block.starts_with(GUIDE_HEADER) && block.contains("NEW WS GUIDE"));
         // The switch result carried it, so the first workspace_exec does not repeat it.
         assert_eq!(with_first_use_guide(Some(&m), "R".into()).await, "R");
+    }
+
+    /// 06-12: the guide rode in three `workspace_exec` results of one session,
+    /// 5 KB each. The in-process marker cannot see a rebuilt agent or a
+    /// restarted server; the history can, and that is what this decides on.
+    #[test]
+    fn a_guide_the_conversation_already_carries_is_not_pasted_again() {
+        let doc = "# Workspace: Docs & PDF\n\nwhat is installed\n";
+        let result = prefix_result(doc, "{\"status\":\"ok\"}");
+        let block = guide_block(doc);
+
+        // The conversation has it (an earlier result carries the same block).
+        let history = vec![format!("[Tool: workspace_exec]\n{block}")];
+        let second = strip_repeated_guide(result.clone(), |candidate| {
+            history.iter().any(|message| message.contains(candidate))
+        });
+        assert!(!second.contains(GUIDE_HEADER), "{second}");
+        assert!(second.starts_with('{'), "the result survives whole: {second}");
+
+        // The conversation does not have it: the block stays.
+        let first = strip_repeated_guide(result.clone(), |_| false);
+        assert_eq!(first, result);
+
+        // A guide that changed is different text, so it is not "already there".
+        let other = guide_block("# Workspace: Docs & PDF\n\nsomething else\n");
+        let changed = strip_repeated_guide(result, |candidate| candidate == other);
+        assert!(changed.starts_with(GUIDE_HEADER), "{changed}");
+
+        // A result that carries no guide is left alone.
+        assert_eq!(
+            strip_repeated_guide("plain".to_string(), |_| true),
+            "plain"
+        );
     }
 
     #[test]

@@ -4196,6 +4196,21 @@ impl Agent {
                         self.apply_host_messages_from_tool(received);
                     }
 
+                    // The workspace's guide rides in front of the first
+                    // `workspace_exec` result of a session. If this conversation
+                    // already carries that exact block — a rebuilt agent, a
+                    // restarted server — it adds nothing (lote 148: the same
+                    // 5 KB guide in three results of one session).
+                    let result_str = if tool_type == ToolType::WorkspaceExec {
+                        crate::tools::workspace_guide::strip_repeated_guide(result_str, |block| {
+                            self.history
+                                .iter()
+                                .any(|message| message.content.contains(block))
+                        })
+                    } else {
+                        result_str
+                    };
+
                     // Persist the full tool output to disk so the user can tail
                     // it from another terminal and the web UI can serve it. Best
                     // effort: never fail the tool call if the write breaks.
