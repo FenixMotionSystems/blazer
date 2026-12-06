@@ -608,6 +608,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::RemotePrompt(_)) => {
             crate::tui::modals::render_remote_prompt_modal(f, app, &theme);
         }
+        Some(AppModal::PeerHeld(_)) => {
+            crate::tui::app_peers::render_peer_held_modal(f, app, &theme);
+        }
         None => {}
     }
 }

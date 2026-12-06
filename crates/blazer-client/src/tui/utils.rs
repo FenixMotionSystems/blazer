@@ -108,6 +108,7 @@ pub enum SyncCommand {
     Lang,
     Remote,
     Take,
+    Peers,
     Deck,
 }
 
@@ -711,6 +712,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Take),
+    },
+    CommandSpec {
+        // The messages from other machines that `[peers] remote = "ask"` is
+        // holding: `/peers` opens the oldest one and its two answers are the
+        // rows. Loose, like `/take`, and never sent to the model.
+        name: "peers",
+        short: "peers",
+        aliases: &[],
+        desc: "cmddesc-peers",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Peers),
     },
 ];
 
@@ -1882,6 +1896,7 @@ mod command_wiring_tests {
                             | SyncCommand::Lang
                             | SyncCommand::Remote
                             | SyncCommand::Take
+                            | SyncCommand::Peers
                             | SyncCommand::Deck
                     ));
                 }
@@ -2166,8 +2181,11 @@ mod command_prompt_tests {
     fn the_section_stays_small() {
         let section = commands_prompt_section(&lang_es());
         eprintln!("command prompt section: {} bytes", section.len());
+        // 2_850 until the held messages of the peers carried an order of their
+        // own (`/peers`, lote 118): one loose order is one row of this section,
+        // and the ceiling moves with it rather than hiding the order.
         assert!(
-            section.len() < 2_850,
+            section.len() < 2_950,
             "the command section grew to {} bytes",
             section.len()
         );

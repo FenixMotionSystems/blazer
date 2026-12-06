@@ -875,6 +875,15 @@ pub struct App {
     peer_wake_tx: tokio::sync::mpsc::UnboundedSender<blazer_core::peer_sessions::PeerMessage>,
     pub(crate) peer_wake_rx:
         tokio::sync::mpsc::UnboundedReceiver<blazer_core::peer_sessions::PeerMessage>,
+    /// The card that says a message from another machine is held: kept so a
+    /// second arrival refreshes it, and dismissed when the person answers.
+    peer_held_notice: Option<u64>,
+    /// A held message answered with a no has to tell its sender: the answer
+    /// waits here for the next frame, and the request's outcome lands in the
+    /// inbox beside it (see `app_peers`).
+    peer_reply_out: Vec<app_peers::PeerReply>,
+    peer_reply_inbox:
+        std::sync::Arc<std::sync::Mutex<Vec<app_peers::PeerReplyOutcome>>>,
     /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
     /// The event loop drains this each frame instead of polling a single agent_rx.
     pub(crate) session_events_tx:
@@ -1237,6 +1246,9 @@ impl Default for App {
             session_peers,
             peer_wake_tx,
             peer_wake_rx,
+            peer_held_notice: None,
+            peer_reply_out: Vec::new(),
+            peer_reply_inbox: std::sync::Arc::default(),
         };
         app.sync_peer_sessions();
         app

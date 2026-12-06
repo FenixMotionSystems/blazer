@@ -1038,6 +1038,30 @@ remote-prompt-folder-here = Continue in { $folder }
 remote-prompt-folder-manual = Another folder, typed (`/remote folder <path>`)
 remote-prompt-keys = ↑↓ choose · Enter confirm · Esc close. The orders still work.
 remote-prompt-closed = Nothing changed. The same answer, typed: `/take yes` or `/remote folder <path>`.
+peer-held-notice-title = A message from another machine
+peer-held-notice-body = { $from } wants to talk to «{ $session }». `/peers` to see it and decide.
+peer-held-notice-more = { $count } messages from other machines are waiting for your yes. `/peers` shows them one by one.
+
+cmddesc-peers = Messages from other machines waiting for your yes (/peers)
+peer-held-title = A message from another machine
+peer-held-from = From { $from } · for «{ $session }»
+peer-held-accept = Accept and hand it over
+peer-held-reject = Reject and tell the sender
+peer-held-keys = ↑↓ choose · Enter confirm · PgUp/PgDn read · Esc close and leave it waiting
+peer-held-keys-more = ↑↓ choose · Enter confirm · PgUp/PgDn read · Esc close. And { $count } more waiting.
+peer-held-accepted = Handed to «{ $session }»: it will read it between two tools.
+peer-held-accepted-woken = Handed to «{ $session }», which was stopped: a turn starts.
+peer-held-refused = It did not enter: { $reason }
+peer-held-gone = That message was no longer waiting.
+peer-held-rejected = Rejected. Telling { $from } it did not enter.
+peer-held-reply = I rejected your message for «{ $session }»: nothing enters here without the person saying yes. Do not send it again.
+peer-held-told = { $from } now knows its message did not enter.
+peer-held-not-told = I could not tell { $from }: { $reason }. The message did not enter anyway.
+peer-held-no-server = there is no server to tell it through
+peer-held-closed = It is still waiting: `/peers` opens it again.
+peers-none = No message from another machine is waiting for your yes.
+peers-unknown = No waiting message has that id.
+peers-usage = Usage: `/peers` to see them, `/peers accept [id]` or `/peers reject [id]`.
 
 local-take-waiting = Asking the other window for the session… waiting for it to let go.
 local-take-taken = Session taken: this window continues it, reading from disk what was already done.
@@ -1498,6 +1522,9 @@ help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copy this session into a new one, leaving this one intact.
 help-cmd-fork-detail = Creates a new session with a new id, copies the history, title and settings (model, provider, mode, thinking) of the one you are looking at into it, and opens it. The original stays as it is, in the session list. With `/fork <name>` the copy is born with that title, locked so auto-titling cannot overwrite it. It is not `/rewind`: the starting point is where things are now, not an earlier message.
 
+help-cmd-peers-title = /peers
+help-cmd-peers-summary = The messages other machines want to leave here, waiting for your yes.
+help-cmd-peers-detail = With `[peers] remote = "ask"` in `client.toml` (the default), a message from another machine does not enter: it is held, and this screen shows it — which machine and session it comes from, and what it says. «Accept and hand it over» puts it into the conversation as that peer's message, marked as its own; the agent reads it between two tools, never mid-command, and it can approve no permission and change no mode. «Reject» drops it and answers the sender, so nobody is left waiting. Esc closes and leaves it waiting: `/peers` opens it again. With `remote = "allow"` they come in on their own; with `off` they are not even held. They can be answered typed, too: `/peers accept [id]` and `/peers reject [id]`.
 help-cmd-take-title = /take
 help-cmd-take-summary = Take this session over for this window or this computer.
 help-cmd-take-detail = Handing a session over is the session's business, not remote control's: it is asked for with `/take`. Between two windows of the same PC, the other one lets go and this one writes the session from then on; between two computers, the server asks the owner to let go and upload what it had, and this one brings that copy. When the owner is not connected there is nobody to ask: the first `/take` says who holds it and since when, and `/take yes` takes it with the last thing uploaded (work it never uploaded stays there, apart). Only the owner can offer a session remotely; asking for the hand-over is for whoever is looking at the copy.
