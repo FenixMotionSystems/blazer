@@ -212,9 +212,13 @@ mod tests {
 
     /// The half a unit test CAN put a real lock behind: another handle — which
     /// is exactly what another process looks like to the OS — keeps the
-    /// session, and the claim says so, with who holds it and since when. The
-    /// handover itself, with a second process that really takes it over, is
-    /// `tui::app_local_take`'s test.
+    /// session, and the claim says so. The handover itself, with a second
+    /// process that really takes it over, is `tui::app_local_take`'s test.
+    ///
+    /// Who holds it is only readable on Unix: a Windows lock is a lock on the
+    /// bytes, and another handle cannot read the region it locked, so
+    /// `owner.lock` is written for the holder's machine and nobody else's. The
+    /// refusal itself — `HeldElsewhere` — is the same on both.
     #[test]
     fn a_lock_another_handle_holds_is_reported_with_who_and_since_when() {
         let dir = tempfile::tempdir().unwrap();
@@ -229,9 +233,18 @@ mod tests {
         other.try_lock().expect("the other window holds it");
 
         match claim_session_owner(dir.path()).unwrap() {
-            SessionOwnerClaim::HeldElsewhere(Some(info)) => {
-                assert_eq!(info.pid, 4242);
-                assert_eq!(info.started_at, "2026-12-02T09:12:00+00:00");
+            SessionOwnerClaim::HeldElsewhere(info) => {
+                #[cfg(unix)]
+                {
+                    let info = info.expect("a foreign lock's pid and start time are readable");
+                    assert_eq!(info.pid, 4242);
+                    assert_eq!(info.started_at, "2026-12-02T09:12:00+00:00");
+                }
+                #[cfg(not(unix))]
+                assert!(
+                    info.is_none(),
+                    "the locked region cannot be read from another handle: {info:?}"
+                );
             }
             other => panic!("a foreign lock must be reported, got {other:?}"),
         }

@@ -56,6 +56,11 @@ mod held_elsewhere_tests {
     /// Review lote 35, point 2.9. When another window holds a session, the
     /// store refuses — and the error carries the facts (which session, which
     /// process, since when) instead of one sentence printed in both languages.
+    ///
+    /// The process and the start time are Unix's to read: a Windows lock is a
+    /// lock on the bytes, and another handle cannot read the region it locked,
+    /// so there the refusal names the session and nothing else
+    /// (`session_owner`'s `read_owner_info`).
     #[test]
     fn ensure_open_carries_who_holds_the_session_and_since_when() {
         let dir = tempfile::tempdir().unwrap();
@@ -82,14 +87,28 @@ mod held_elsewhere_tests {
             .downcast_ref::<SessionHeldElsewhere>()
             .expect("the error carries the facts the surface needs to word it");
         assert_eq!(held.session_id, id);
-        assert_eq!(held.pid, Some(4242));
-        assert_eq!(held.since.as_deref(), Some("09:12"));
+        #[cfg(unix)]
+        {
+            assert_eq!(held.pid, Some(4242));
+            assert_eq!(held.since.as_deref(), Some("09:12"));
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(held.pid, None, "a locked region cannot be read");
+            assert_eq!(held.since, None);
+        }
 
         let said = error.to_string();
         assert!(
             !said.contains("está abierta"),
             "the core speaks one language, not both: {said}"
         );
+        assert!(said.contains(id), "the refusal names the session: {said}");
+        assert!(
+            said.contains("another window"),
+            "and says where it is: {said}"
+        );
+        #[cfg(unix)]
         assert!(said.contains("4242") && said.contains("09:12"), "{said}");
 
         drop(holder);
