@@ -1771,6 +1771,10 @@ help-key-ctrl-up-down-title = Ctrl+flechas arriba/abajo
 help-key-ctrl-up-down-summary = Mover la pantalla línea a línea.
 help-key-ctrl-up-down-detail = Desplaza la conversación una línea cada vez, sin tocar el cursor ni el historial. Para saltos grandes usa Re Pág / Av Pág.
 
+help-key-ctrl-r-title = Ctrl+R
+help-key-ctrl-r-summary = Buscar hacia atrás en el historial del input.
+help-key-ctrl-r-detail = Abre una búsqueda sobre lo que ya has escrito. Escribe para filtrar; Ctrl+R o la flecha arriba van a una coincidencia más antigua, Enter lleva la línea al input y Esc devuelve el borrador que tenías. Cualquier otra tecla se queda con la coincidencia y hace allí lo que hace siempre. En /sessions esa misma tecla renombra la sesión resaltada, y el pie de ese selector lo dice.
+
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Aprobar / Aprobar sesión / Denegar tool, o elegir una opción de una pregunta.
 help-key-1-2-3-detail = Durante la aprobación de tools: 1 permite una vez, 2 permite para toda la sesión, 3 deniega y opcionalmente envía una explicación. Durante una pregunta del agente, el número de la opción la responde al instante; si la opción es texto libre, el número se escribe en el texto. Si estás escribiendo un mensaje, el número va al texto y no responde: un aviso que aparece mientras escribes espera a que pares dos segundos.

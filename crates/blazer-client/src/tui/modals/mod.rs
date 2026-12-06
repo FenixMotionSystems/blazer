@@ -2324,6 +2324,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-r-title",
+            summary_key: "help-key-ctrl-r-summary",
+            detail_key: "help-key-ctrl-r-detail",
+            command: None,
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
             title_key: "help-key-1-2-3-title",
             summary_key: "help-key-1-2-3-summary",
             detail_key: "help-key-1-2-3-detail",

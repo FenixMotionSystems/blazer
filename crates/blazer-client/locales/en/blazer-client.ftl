@@ -1773,6 +1773,10 @@ help-key-ctrl-up-down-title = Ctrl+Up/Down arrows
 help-key-ctrl-up-down-summary = Move the screen one line at a time.
 help-key-ctrl-up-down-detail = Scrolls the transcript a line at a time, leaving the cursor and the history alone. For bigger jumps use PageUp / PageDown.
 
+help-key-ctrl-r-title = Ctrl+R
+help-key-ctrl-r-summary = Search your input history backwards.
+help-key-ctrl-r-detail = Opens a search over what you have already typed. Type to filter; Ctrl+R or the up arrow go to an older match, Enter takes the line into the input, and Esc gives back the draft you had. Any other key keeps the match and does there what it always does. In /sessions the same key renames the highlighted session instead, and the picker's own footer says so.
+
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Approve / Approve session / Deny tool, or choose an option of a question.
 help-key-1-2-3-detail = During tool approval: 1 allows once, 2 allows for the entire session, 3 denies and optionally sends an explanation. During an agent question, the option's number answers at once; if the option is free text, the number is typed into the text. If you are typing a message, the number goes into the text and does not answer: a notice that appears while you type waits until you pause for two seconds.
