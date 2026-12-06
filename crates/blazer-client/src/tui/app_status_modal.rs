@@ -653,6 +653,62 @@ mod tests {
         );
     }
 
+    /// 105d: the row gives the reason that is true on this machine, not the one
+    /// that would be true on another. Linux is missing a package; Windows and
+    /// macOS never had a jail, and «no encuentro bwrap» there would send the
+    /// person looking for something that cannot help.
+    #[test]
+    fn the_portrait_gives_the_jail_reason_of_the_platform() {
+        use crate::tui::jail_notice::Host;
+        use blazer_core::tools::jail::JailStatus;
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let mut auto = crate::tui::session_state::TuiSessionState::new("k".into());
+        auto.mode = "auto".into();
+        app.sessions.insert("k".into(), auto);
+        app.active_session_id = Some("k".into());
+
+        let mut screen_of = |host: Host, jail: JailStatus| -> String {
+            app.host = host;
+            app.open_status_modal();
+            if let Some(AppModal::Status(modal)) = app.modal.as_mut() {
+                modal.report.auto_jail = Some(jail);
+            }
+            render_status(&mut app, 200, 50).0
+        };
+
+        // Linux without bwrap: the row names the package that is missing.
+        let linux = screen_of(Host::here(), JailStatus::Missing);
+        assert!(
+            linux.contains("no encuentro bwrap"),
+            "Linux's reason: {linux:?}"
+        );
+
+        // Windows: there is no jail on that platform, and the row says that
+        // instead of blaming a package nobody there was going to install.
+        let windows = screen_of(Host::Windows, JailStatus::Missing);
+        assert!(
+            windows.contains("no hay jaula en Windows"),
+            "Windows' own reason: {windows:?}"
+        );
+        assert!(
+            !windows.contains("bwrap"),
+            "no bwrap on Windows: {windows:?}"
+        );
+
+        // `yolo` shows no jail row at all, on any platform: the decision of
+        // 06-12 is that it has no cage.
+        app.sessions.get_mut("k").unwrap().mode = "yolo".into();
+        app.host = Host::Windows;
+        app.open_status_modal();
+        let yolo = render_status(&mut app, 200, 50).0;
+        assert!(
+            !yolo.contains("Jaula de AUTO"),
+            "yolo must not claim a jail: {yolo:?}"
+        );
+    }
+
     #[test]
     fn the_status_command_opens_the_modal() {
         let mut app = App::default();

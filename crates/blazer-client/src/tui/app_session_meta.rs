@@ -713,34 +713,26 @@ mod tests {
         }
     }
 
-    /// P5 (105c): `auto` without a jail is the mode where the reviewer answers
-    /// and nothing contains. The session says it once, in its language, and
-    /// `yolo` says nothing at all — it has no cage on purpose.
+    /// P5 (105c) and 105d: `auto` without a jail is the mode where the reviewer
+    /// answers and nothing contains. The session says it once, in its language,
+    /// and the reason it gives is the one that is true on this machine: Linux
+    /// has a jail to miss, Windows and macOS never had one.
     #[test]
-    fn an_auto_session_says_once_that_its_commands_are_not_jailed() {
+    fn an_auto_session_says_once_why_its_commands_are_not_jailed() {
+        use crate::tui::jail_notice::Host;
         use blazer_core::tools::jail::JailStatus;
 
         let mut app = App::default();
+        app.lang = i18n::lang_es();
         app.sessions
             .insert("s1".into(), TuiSessionState::new("s1".into()));
         app.active_session_id = Some("s1".into());
         app.sessions.get_mut("s1").unwrap().mode = "auto".into();
 
-        let notices = |app: &App| -> Vec<String> {
-            app.sessions["s1"]
-                .messages
-                .iter()
-                .filter(|message| {
-                    matches!(message.role, MessageRole::System) && message.content.contains("bwrap")
-                })
-                .map(|message| message.content.clone())
-                .collect()
-        };
-
         // Said once, however many turns go by.
         app.note_auto_jail("s1", "auto", &JailStatus::Missing);
         app.note_auto_jail("s1", "auto", &JailStatus::Missing);
-        let said = notices(&app);
+        let said = notices_of_text(&app, "s1");
         assert_eq!(said.len(), 1, "once per session, got: {said:?}");
         assert_eq!(
             said[0],
@@ -757,6 +749,49 @@ mod tests {
             i18n::t_simple(&i18n::lang_en(), "auto-jail-missing"),
             "bwrap not found: in AUTO commands run unsandboxed."
         );
+
+        // Windows: no jail exists on that platform, so «no encuentro bwrap»
+        // would send the person looking for a package that would not help. The
+        // note says what runs the commands and what still looks at them.
+        let mut windows = App::default();
+        windows.lang = i18n::lang_es();
+        windows.host = Host::Windows;
+        windows
+            .sessions
+            .insert("s3".into(), TuiSessionState::new("s3".into()));
+        windows.note_auto_jail("s3", "auto", &JailStatus::Missing);
+        windows.note_auto_jail("s3", "auto", &JailStatus::Missing);
+        let said = notices_of_text(&windows, "s3");
+        assert_eq!(said.len(), 1, "once per session, got: {said:?}");
+        assert!(
+            said[0].contains("En Windows")
+                && said[0].contains("tus permisos")
+                && said[0].contains("revisor"),
+            "the reason is the platform, and it says who is left watching: {}",
+            said[0]
+        );
+        assert!(
+            !said[0].contains("bwrap"),
+            "no bwrap on Windows: {}",
+            said[0]
+        );
+
+        // `yolo` owes nothing, on any platform: no note and no card. The 104
+        // lot's warning described a mode as if it were a fault; the decision of
+        // 06-12 is that `yolo` has no cage on purpose.
+        let mut yolo = App::default();
+        yolo.lang = i18n::lang_es();
+        yolo.host = Host::Windows;
+        yolo.sessions
+            .insert("s4".into(), TuiSessionState::new("s4".into()));
+        yolo.active_session_id = Some("s4".into());
+        yolo.set_active_session_mode("yolo");
+        assert!(
+            yolo.sessions["s4"].messages.is_empty(),
+            "yolo is told nothing: {:?}",
+            notices_of_text(&yolo, "s4")
+        );
+        assert_eq!(yolo.toasts.iter().count(), 0, "and no card either");
 
         // A machine where the jail works says nothing, and neither does
         // another mode — `yolo` included: it has no jail by decision.
@@ -791,6 +826,15 @@ mod tests {
             .iter()
             .filter(|message| matches!(message.role, MessageRole::System))
             .count()
+    }
+
+    fn notices_of_text(app: &App, key: &str) -> Vec<String> {
+        app.sessions[key]
+            .messages
+            .iter()
+            .filter(|message| matches!(message.role, MessageRole::System))
+            .map(|message| message.content.clone())
+            .collect()
     }
 
     /// An agentic turn often ends in a tool-only assistant message (empty
