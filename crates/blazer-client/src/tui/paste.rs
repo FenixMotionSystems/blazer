@@ -42,6 +42,92 @@ impl Clipboard for SystemClipboard {
     }
 }
 
+/// What a paste has to ask the clipboard for.
+///
+/// The read is the slow half of a paste — a `wl-paste` process on Linux, an OS
+/// round trip on Windows — so the run loop asks for it once, on a worker, and
+/// applies the answer through the same door as before. This says what to ask
+/// for, so a read never fetches an image nobody is going to look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteRead {
+    /// Ctrl+V: the text, and the image only when the text came back empty.
+    TextThenImage,
+    /// Alt+V, and a paste the terminal sent empty: the image alone.
+    Image,
+}
+
+/// The clipboard's answer to one paste, read before the loop applies it.
+///
+/// It is a [`Clipboard`] so the answer goes through `apply_input_action`
+/// untouched: text still wins, an empty text still tries the image, and a
+/// failure still says why. Nothing about where a paste lands changed (lote 138).
+pub(super) struct ClipboardRead {
+    text: Option<String>,
+    /// `None` when this paste never asked for an image (it found text), so the
+    /// worker did not spend a process on it.
+    image: Option<Result<String, String>>,
+}
+
+impl ClipboardRead {
+    /// Ask the machine's clipboard what this paste needs.
+    pub(super) fn read(kind: PasteRead) -> Self {
+        Self::read_with(kind, &mut SystemClipboard)
+    }
+
+    /// [`Self::read`] with the clipboard handed in, so a test never reads what
+    /// the person has copied.
+    pub(super) fn read_with(kind: PasteRead, clipboard: &mut dyn Clipboard) -> Self {
+        let text = match kind {
+            PasteRead::TextThenImage => clipboard.text(),
+            PasteRead::Image => None,
+        };
+        let image = if text.is_some() {
+            None
+        } else {
+            Some(clipboard.image())
+        };
+        Self { text, image }
+    }
+}
+
+impl Clipboard for ClipboardRead {
+    fn text(&mut self) -> Option<String> {
+        self.text.take()
+    }
+
+    fn image(&mut self) -> Result<String, String> {
+        // Never reached in a normal paste: the loop asks for exactly what the
+        // action needs, and the image is read whenever the text is empty.
+        self.image
+            .take()
+            .unwrap_or_else(|| Err("the clipboard was not asked for an image".to_string()))
+    }
+}
+
+/// How long a clipboard read may take before the composer says what it is doing.
+///
+/// The paste lands in a frame or two on a healthy machine; a big screenshot, a
+/// `wl-paste` that has to be started, or an X server busy with something else
+/// go past this, and silence then looks like a key that did nothing (lote 138).
+pub(super) const PASTE_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How long the loop waits for a read before it stops holding the keyboard.
+///
+/// A selection whose owner never answers would sit there for ever: the loop
+/// keeps drawing, but every key would be queued behind a paste that is not
+/// coming. Ten seconds is far past any real read and short enough to be a
+/// hiccup rather than a hang.
+pub(super) const PASTE_GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The clipboard read that is happening, if any.
+///
+/// What an Enter waits behind, and what the «pegando…» notice is about.
+#[derive(Debug, Default)]
+pub(super) struct PasteClock {
+    started_at: Option<std::time::Instant>,
+    notice: Option<u64>,
+}
+
 /// What one paste produced, so the caller can say something when it produced
 /// nothing: an empty paste on Windows is what a terminal that keeps Ctrl+V
 /// leaves behind, and the way out is Alt+V.
@@ -387,6 +473,74 @@ impl App {
         session.input_cursor = cursor.min(input.len());
         session.input = input;
         self.refresh_command_menu();
+    }
+}
+
+/// The clock of the clipboard read the loop has in flight.
+///
+/// A paste that needs the clipboard reads it off the loop (see `PasteRead`), and
+/// the frame keeps being drawn meanwhile. Two things are said about that wait:
+/// the keys go behind the paste instead of ahead of it, and past
+/// [`PASTE_NOTICE_AFTER`] the composer says «pegando…» so silence is not
+/// mistaken for a key that did nothing.
+impl App {
+    /// A read has started: from here until `paste_landed` (or `paste_gave_up`)
+    /// the composer knows a paste is on its way.
+    pub(super) fn paste_started(&mut self, now: std::time::Instant) {
+        self.paste_clock = PasteClock {
+            started_at: Some(now),
+            notice: None,
+        };
+    }
+
+    /// Whether a clipboard read is in flight.
+    pub(super) fn paste_in_flight(&self) -> bool {
+        self.paste_clock.started_at.is_some()
+    }
+
+    /// Say «pegando…» once the read is over the bar. Returns whether it was
+    /// said now, so the loop knows it has a frame to draw.
+    pub(super) fn announce_slow_paste(&mut self, now: std::time::Instant) -> bool {
+        let Some(started) = self.paste_clock.started_at else {
+            return false;
+        };
+        if self.paste_clock.notice.is_some() {
+            return false;
+        }
+        if now.saturating_duration_since(started) < PASTE_NOTICE_AFTER {
+            return false;
+        }
+        // A short life of its own: if the paste lands in a second, the notice
+        // is taken back with it, and if the frame after it is late the notice
+        // still does not outlive the wait by much.
+        let id = self.toasts.push_with_ttl(
+            crate::tui::toast::ToastKind::Info,
+            "Blazer",
+            crate::tui::i18n::t_simple(&self.lang, "paste-in-progress"),
+            std::time::Duration::from_secs(3),
+        );
+        self.paste_clock.notice = Some(id);
+        true
+    }
+
+    /// The read landed: the notice goes with it.
+    pub(super) fn paste_landed(&mut self) {
+        if let Some(id) = self.paste_clock.notice.take() {
+            self.toasts.dismiss(id);
+        }
+        self.paste_clock.started_at = None;
+    }
+
+    /// The read did not come back. Say so — a paste that never arrives is worse
+    /// than one that fails, because the keyboard waited behind it — and stop
+    /// waiting so the composer works again.
+    pub(super) fn paste_gave_up(&mut self) {
+        self.paste_landed();
+        self.toasts.push(
+            crate::tui::toast::ToastKind::Warning,
+            "Blazer",
+            crate::tui::i18n::t_simple(&self.lang, "paste-gave-up"),
+        );
     }
 }
 
@@ -1009,6 +1163,291 @@ mod paste_shortcut_tests {
                 .unwrap_or_else(|| panic!("{lang_tag}: no Alt+V help entry"));
             let detail = crate::tui::i18n::t_simple(&lang, alt_v.detail_key).to_string();
             assert!(detail.contains("Alt+V"), "{lang_tag}: {detail}");
+        }
+    }
+}
+
+/// The clipboard read happens off the loop (lote 138).
+///
+/// It used to happen inside the loop — one `wl-paste` process, 45 ms p50 and
+/// 69 ms p95 on this machine — so an Enter pressed meanwhile waited in the
+/// terminal's own queue and could never get ahead of the paste. Now the read is
+/// asked for on a worker and the answer is applied through the same door, so
+/// these tests pin what that door does with an answer that was read earlier:
+/// the paste lands the same, and nothing reads the clipboard twice.
+#[cfg(test)]
+mod clipboard_read_tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+    use crate::tui::keymap::InputAction;
+
+    /// A clipboard that says what a test wants and counts what was asked.
+    struct Fake {
+        text: Option<String>,
+        image: Option<String>,
+        text_reads: usize,
+        image_reads: usize,
+    }
+
+    impl Fake {
+        fn with_text(text: &str) -> Self {
+            Self {
+                text: Some(text.to_string()),
+                image: None,
+                text_reads: 0,
+                image_reads: 0,
+            }
+        }
+
+        fn with_nothing() -> Self {
+            Self {
+                text: None,
+                image: None,
+                text_reads: 0,
+                image_reads: 0,
+            }
+        }
+    }
+
+    impl Clipboard for Fake {
+        fn text(&mut self) -> Option<String> {
+            self.text_reads += 1;
+            self.text.clone()
+        }
+
+        fn image(&mut self) -> Result<String, String> {
+            self.image_reads += 1;
+            self.image.clone().ok_or_else(|| "no image".to_string())
+        }
+    }
+
+    fn app_ready() -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app
+    }
+
+    #[test]
+    fn ctrl_v_reads_the_text_and_never_asks_the_image_for_it() {
+        let mut fake = Fake::with_text("desde el portapapeles");
+
+        let read = ClipboardRead::read_with(PasteRead::TextThenImage, &mut fake);
+
+        assert_eq!(fake.text_reads, 1, "the text is what Ctrl+V is for");
+        assert_eq!(
+            fake.image_reads, 0,
+            "an image nobody is going to look at must not cost a process"
+        );
+        drop(read);
+    }
+
+    #[test]
+    fn the_answer_that_was_read_earlier_lands_exactly_like_the_live_one() {
+        let mut fake = Fake::with_text("una línea pegada");
+        let read = ClipboardRead::read_with(PasteRead::TextThenImage, &mut fake);
+
+        let mut app = app_ready();
+        let mut clipboard = read;
+        app.apply_input_action(InputAction::PasteClipboard, &mut clipboard);
+
+        assert_eq!(app.active_session().unwrap().input, "una línea pegada");
+        assert!(
+            app.active_session().unwrap().pending_images.is_empty(),
+            "text wins, still"
+        );
+        assert_eq!(
+            fake.text_reads, 1,
+            "applying the answer must not read the clipboard again"
+        );
+    }
+
+    #[test]
+    fn a_read_that_finds_no_text_brings_the_image_in_the_same_trip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("captura.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut fake = Fake::with_nothing();
+        fake.image = Some(path.to_string_lossy().into_owned());
+
+        let read = ClipboardRead::read_with(PasteRead::TextThenImage, &mut fake);
+
+        assert_eq!(fake.text_reads, 1);
+        assert_eq!(fake.image_reads, 1, "the image is read in the same trip");
+
+        let mut app = app_ready();
+        let mut clipboard = read;
+        app.apply_input_action(InputAction::PasteClipboard, &mut clipboard);
+        assert_eq!(app.active_session().unwrap().input, "[Image 1]");
+    }
+
+    #[test]
+    fn alt_v_reads_the_image_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("captura.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        let mut fake = Fake::with_text("texto que Alt+V ignora");
+        fake.image = Some(path.to_string_lossy().into_owned());
+
+        let read = ClipboardRead::read_with(PasteRead::Image, &mut fake);
+
+        assert_eq!(fake.text_reads, 0, "Alt+V never asks for the text");
+        assert_eq!(fake.image_reads, 1);
+
+        let mut app = app_ready();
+        let mut clipboard = read;
+        app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+        assert_eq!(app.active_session().unwrap().input, "[Image 1]");
+    }
+
+    /// A paste whose read failed says what the live one said: the failure is
+    /// carried through, not turned into silence.
+    #[test]
+    fn a_read_with_no_image_still_answers_with_the_reason() {
+        let mut fake = Fake::with_nothing();
+        let read = ClipboardRead::read_with(PasteRead::Image, &mut fake);
+
+        let mut app = app_ready();
+        let mut clipboard = read;
+        app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+
+        let bodies: Vec<String> = app.toasts.iter().map(|toast| toast.body.clone()).collect();
+        assert_eq!(bodies, vec!["no image".to_string()]);
+    }
+
+    /// The other half of the guard: the door a paste goes through is not a
+    /// future. If it became one, an Enter could be dispatched between the two —
+    /// the bug Claude Code has — and this stops compiling.
+    #[test]
+    fn the_door_a_paste_goes_through_is_applied_before_it_returns() {
+        let mut app = app_ready();
+        let mut clipboard = ClipboardRead::read_with(PasteRead::TextThenImage, &mut Fake::with_text("ya está"));
+        let applied: bool = app.apply_input_action(InputAction::PasteClipboard, &mut clipboard);
+        assert!(applied, "the paste is applied by the time the call returns");
+        assert_eq!(app.active_session().unwrap().input, "ya está");
+        let _ = KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    }
+}
+
+/// What the composer says while a clipboard read is in flight.
+#[cfg(test)]
+mod paste_clock_tests {
+    use super::*;
+    use crate::tui::i18n::{lang_en, lang_es, t_simple};
+    use std::time::{Duration, Instant};
+
+    fn app_ready() -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app
+    }
+
+    fn bodies(app: &App) -> Vec<String> {
+        app.toasts.iter().map(|toast| toast.body.clone()).collect()
+    }
+
+    #[test]
+    fn a_read_in_flight_is_what_an_enter_waits_behind() {
+        let mut app = app_ready();
+        let t0 = Instant::now();
+        assert!(!app.paste_in_flight(), "nothing is being read yet");
+
+        app.paste_started(t0);
+        assert!(app.paste_in_flight(), "the Enter waits from here");
+
+        app.paste_landed();
+        assert!(!app.paste_in_flight(), "and it is free again once the paste lands");
+    }
+
+    #[test]
+    fn nothing_is_said_before_the_bar() {
+        let mut app = app_ready();
+        let t0 = Instant::now();
+        app.paste_started(t0);
+
+        assert!(
+            !app.announce_slow_paste(t0 + Duration::from_millis(299)),
+            "a paste that is about to land needs no notice"
+        );
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn past_the_bar_the_composer_says_pegando_once_and_only_once() {
+        let mut app = app_ready();
+        let t0 = Instant::now();
+        app.paste_started(t0);
+
+        assert!(app.announce_slow_paste(t0 + Duration::from_millis(301)));
+        assert_eq!(
+            bodies(&app),
+            vec![t_simple(&app.lang, "paste-in-progress").to_string()]
+        );
+
+        assert!(
+            !app.announce_slow_paste(t0 + Duration::from_millis(900)),
+            "the same wait is said once"
+        );
+        assert_eq!(bodies(&app).len(), 1);
+    }
+
+    #[test]
+    fn the_notice_goes_with_the_paste_it_was_about() {
+        let mut app = app_ready();
+        let t0 = Instant::now();
+        app.paste_started(t0);
+        app.announce_slow_paste(t0 + Duration::from_millis(400));
+
+        app.paste_landed();
+
+        assert!(
+            app.toasts.is_empty(),
+            "«pegando…» must not outlive the paste: {:?}",
+            bodies(&app)
+        );
+    }
+
+    #[test]
+    fn a_paste_that_never_comes_back_says_so_and_frees_the_keyboard() {
+        let mut app = app_ready();
+        let t0 = Instant::now();
+        app.paste_started(t0);
+        app.announce_slow_paste(t0 + Duration::from_millis(400));
+
+        app.paste_gave_up();
+
+        assert!(!app.paste_in_flight(), "the loop stops holding the keys");
+        let said = bodies(&app);
+        assert_eq!(
+            said,
+            vec![t_simple(&app.lang, "paste-gave-up").to_string()],
+            "the notice about the wait is replaced by the one about the failure"
+        );
+    }
+
+    /// Both notices reach the person in the language of the session.
+    #[test]
+    fn the_two_notices_speak_the_language_of_the_session() {
+        for (lang, pasting, lost) in [
+            (lang_es(), "Pegando…", "no llegó"),
+            (lang_en(), "Pasting…", "never arrived"),
+        ] {
+            let mut app = app_ready();
+            app.lang = lang.clone();
+            let t0 = Instant::now();
+            app.paste_started(t0);
+            app.announce_slow_paste(t0 + Duration::from_millis(400));
+            let said = bodies(&app);
+            assert_eq!(said, vec![pasting.to_string()], "{lang}: {said:?}");
+
+            app.paste_landed();
+            app.paste_gave_up();
+            let said = bodies(&app);
+            assert_eq!(said.len(), 1, "{lang}: {said:?}");
+            assert!(said[0].contains(lost), "{lang}: {said:?}");
+            assert!(
+                !said[0].contains("{missing"),
+                "{lang}: the key exists in the locale file: {said:?}"
+            );
         }
     }
 }

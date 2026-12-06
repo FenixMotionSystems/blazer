@@ -14,7 +14,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::paste::{paste_shortcut, Clipboard, PasteShortcut};
+use super::paste::{paste_shortcut, Clipboard, PasteRead, PasteShortcut};
 
 /// What a key means to Blazer, once the terminal's shape is set aside.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,22 @@ pub(super) enum InputAction {
 }
 
 impl InputAction {
+    /// What this paste has to read from the clipboard, when it has to read at
+    /// all.
+    ///
+    /// The read is the slow half of a paste (a `wl-paste` process on Linux, an
+    /// OS round trip on Windows), so the run loop asks for exactly this once,
+    /// on a worker, and applies the answer when it lands. A terminal paste that
+    /// arrived with its text has nothing to read: the text is already here.
+    pub(super) fn paste_read(&self) -> Option<PasteRead> {
+        match self {
+            Self::PasteText(text) if text.is_empty() => Some(PasteRead::Image),
+            Self::PasteClipboard => Some(PasteRead::TextThenImage),
+            Self::PasteImage => Some(PasteRead::Image),
+            _ => None,
+        }
+    }
+
     /// The canonical key the existing dispatcher handles, for the actions
     /// that are a key in the end. Paste and newline are applied directly and
     /// never reach a modal.
@@ -292,6 +308,26 @@ mod translate_tests {
             translated(KeyCode::Char('a'), KeyModifiers::NONE),
             InputAction::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
         );
+    }
+
+    /// What a paste asks the clipboard for (lote 138): a text paste that
+    /// arrived with its text asks for nothing, and Ctrl+V asks for the text
+    /// first so an image costs nothing when there is text to paste.
+    #[test]
+    fn a_paste_asks_the_clipboard_only_for_what_it_is_going_to_use() {
+        assert_eq!(InputAction::PasteText("hola".into()).paste_read(), None);
+        assert_eq!(
+            InputAction::PasteClipboard.paste_read(),
+            Some(PasteRead::TextThenImage)
+        );
+        assert_eq!(InputAction::PasteImage.paste_read(), Some(PasteRead::Image));
+        assert_eq!(
+            InputAction::PasteText(String::new()).paste_read(),
+            Some(PasteRead::Image),
+            "an empty terminal paste is a paste that found no text"
+        );
+        assert_eq!(InputAction::Newline.paste_read(), None);
+        assert_eq!(InputAction::Cancel.paste_read(), None);
     }
 
     #[test]

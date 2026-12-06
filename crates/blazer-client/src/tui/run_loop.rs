@@ -1,4 +1,5 @@
 use super::input_trace::InputTrace;
+use super::keymap::InputAction;
 use super::*;
 use crate::tr;
 use crossterm::event::KeyEvent;
@@ -519,8 +520,7 @@ where
     async fn next(&mut self) -> Option<StampedEvent> {
         if let Some(stamped) = self.queued.pop_front() {
             return Some(stamped);
-        }
-        let event = self.stream.next().await?.ok()?;
+        }        let event = self.stream.next().await?.ok()?;
         let arrived_at = Instant::now();
         self.queued.push_back(StampedEvent { event, arrived_at });
         // Drain what else is already waiting, giving it the same instant: it
@@ -541,6 +541,18 @@ where
             self.queued.push_back(StampedEvent { event, arrived_at });
         }
         self.queued.pop_front()
+    }
+
+    /// Put events back in front of everything, keeping their arrival instant.
+    ///
+    /// What the loop holds behind a clipboard read comes back here (lote 138):
+    /// the keys were read, they just were not applied, and putting them in
+    /// front of the queue means the order the person typed is the order the
+    /// composer gets — the paste first, then the Enter that came behind it.
+    fn requeue_front(&mut self, events: impl Iterator<Item = StampedEvent>) {
+        for (at, event) in events.enumerate() {
+            self.queued.insert(at, event);
+        }
     }
 }
 
@@ -621,6 +633,36 @@ mod event_pump_tests {
         assert!(third.arrived_at > second.arrived_at);
     }
 
+    /// The other half of the guard for lote 138: the keys the loop held behind
+    /// a clipboard read go back in front, in their own order, before anything
+    /// that arrives later — the paste lands first and the Enter behind it is
+    /// the one that sends.
+    #[tokio::test]
+    async fn held_keys_come_back_in_order_and_ahead_of_what_arrived_later() {
+        // One look saw three events: the paste's own key, the Enter pressed
+        // while the clipboard was being read, and a letter typed after it.
+        let mut pump = EventPump::new(waiting(vec![ch('a'), enter(), ch('c')]));
+        let held: Vec<_> = vec![pump.next().await.unwrap(), pump.next().await.unwrap()];
+
+        pump.requeue_front(held.into_iter());
+
+        let first = pump.next().await.expect("the first held key");
+        let second = pump.next().await.expect("the Enter behind the paste");
+        let third = pump.next().await.expect("the letter typed after it");
+        assert_eq!(as_key(first.event).code, KeyCode::Char('a'));
+        assert_eq!(as_key(second.event).code, KeyCode::Enter);
+        assert_eq!(
+            as_key(third.event).code,
+            KeyCode::Char('c'),
+            "what arrived later keeps its place, behind the two that were held"
+        );
+        assert!(
+            first.arrived_at <= second.arrived_at,
+            "their own instants travel with them"
+        );
+        assert!(pump.next().await.is_none(), "nothing was duplicated");
+    }
+
     #[tokio::test]
     async fn without_load_enter_still_sends() {
         // Nothing changes on an idle machine: keys read one look apart keep
@@ -636,6 +678,194 @@ mod event_pump_tests {
         let stamped = pressed.next().await.expect("the enter key");
         let key = burst.classify(as_key(stamped.event), stamped.arrived_at);
         assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+}
+
+/// The clipboard reads the loop has asked for.
+///
+/// A paste that has to read the clipboard (Ctrl+V, Alt+V, an empty terminal
+/// paste) reads it on a blocking worker: the same read is 45 ms p50 and 69 ms
+/// p95 as a `wl-paste` process on this machine and 7 ms through `arboard`, and
+/// while it happens the frame keeps being drawn. What did not move is the
+/// meaning of a paste — the answer goes through `apply_input_action`, the same
+/// door as before — nor the order: the keyboard waits the read out (see the
+/// `held_events` queue in `run_app`), so an Enter pressed while the clipboard is
+/// being read is applied *after* the paste, never before it (lote 138).
+///
+/// One read at a time, in the order the person pasted: a second paste waits its
+/// turn rather than starting while the first is answering.
+struct PasteDesk {
+    tx: tokio::sync::mpsc::UnboundedSender<(u64, paste::ClipboardRead)>,
+    next_id: u64,
+    current: Option<PasteJob>,
+    queued: VecDeque<InputAction>,
+}
+
+/// The read in flight: which paste it is for, and when it started.
+struct PasteJob {
+    id: u64,
+    action: InputAction,
+    started_at: Instant,
+}
+
+impl PasteDesk {
+    fn new() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<(u64, paste::ClipboardRead)>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                next_id: 0,
+                current: None,
+                queued: VecDeque::new(),
+            },
+            rx,
+        )
+    }
+
+    /// Take this paste off the loop. Returns whether the loop must stop handling
+    /// it here: a paste that brought its own text has nothing to read and is
+    /// applied at once, and the second paste waits in line.
+    fn ask(&mut self, action: &InputAction, now: Instant) -> bool {
+        if action.paste_read().is_none() {
+            return false;
+        }
+        if self.current.is_some() {
+            self.queued.push_back(action.clone());
+            return true;
+        }
+        self.start(action.clone(), now);
+        true
+    }
+
+    fn start(&mut self, action: InputAction, now: Instant) {
+        let Some(read) = action.paste_read() else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            // A closed channel means the loop moved on: nobody to tell.
+            let _ = tx.send((id, paste::ClipboardRead::read(read)));
+        });
+        self.current = Some(PasteJob {
+            id,
+            action,
+            started_at: now,
+        });
+    }
+
+    fn in_flight(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// How long the read in flight has been going.
+    fn waited(&self, now: Instant) -> Duration {
+        self.current
+            .as_ref()
+            .map_or(Duration::ZERO, |job| now.saturating_duration_since(job.started_at))
+    }
+
+    /// The paste an answer belongs to, when it is the one being waited for.
+    ///
+    /// An answer with another id belongs to a read the loop gave up on; applying
+    /// it would paste something the person already saw fail.
+    fn land(&mut self, id: u64) -> Option<InputAction> {
+        match self.current.as_ref() {
+            Some(job) if job.id == id => self.current.take().map(|job| job.action),
+            _ => None,
+        }
+    }
+
+    /// Start the next paste in line, if any. Returns whether one started.
+    fn start_next(&mut self, now: Instant) -> bool {
+        let Some(action) = self.queued.pop_front() else {
+            return false;
+        };
+        self.start(action, now);
+        self.current.is_some()
+    }
+
+    /// Stop waiting: the read never came back (see `PASTE_GIVE_UP_AFTER`). What
+    /// still waits in line starts on the next turn.
+    fn give_up(&mut self) {
+        self.current = None;
+    }
+}
+
+#[cfg(test)]
+mod paste_desk_tests {
+    use super::{InputAction, PasteDesk};
+    use crate::tui::paste::{PASTE_GIVE_UP_AFTER, PASTE_NOTICE_AFTER};
+    use std::time::{Duration, Instant};
+
+    fn image() -> InputAction {
+        InputAction::PasteImage
+    }
+
+    fn text(text: &str) -> InputAction {
+        InputAction::PasteText(text.to_string())
+    }
+
+    /// A paste that brought its text reads nothing: it stays on the loop, where
+    /// it is applied at once.
+    #[tokio::test]
+    async fn a_paste_with_its_own_text_takes_no_worker() {
+        let (mut desk, _answers) = PasteDesk::new();
+        assert!(!desk.ask(&text("hola"), Instant::now()));
+        assert!(!desk.in_flight());
+    }
+
+    /// Two pastes keep the order they were made in: the second starts when the
+    /// first answers.
+    #[tokio::test]
+    async fn a_second_paste_waits_for_the_first() {
+        let (mut desk, _answers) = PasteDesk::new();
+        let t0 = Instant::now();
+        assert!(desk.ask(&image(), t0));
+        assert!(
+            desk.ask(&image(), t0),
+            "the second one is taken off the loop too"
+        );
+        let first = desk.current.as_ref().expect("a read in flight").id;
+
+        assert_eq!(desk.land(first), Some(image()));
+        assert!(!desk.in_flight(), "nothing starts until the loop asks");
+        assert!(desk.start_next(t0), "the paste that was waiting starts");
+        let second = desk.current.as_ref().expect("the second read").id;
+        assert_ne!(first, second);
+        assert_eq!(desk.land(second), Some(image()));
+    }
+
+    /// An answer to a read the loop gave up on is dropped: it is not the paste
+    /// the person is looking at.
+    #[tokio::test]
+    async fn an_answer_from_a_read_that_was_given_up_on_is_ignored() {
+        let (mut desk, _answers) = PasteDesk::new();
+        let t0 = Instant::now();
+        desk.ask(&image(), t0);
+        let abandoned = desk.current.as_ref().unwrap().id;
+        desk.give_up();
+        assert!(!desk.in_flight());
+
+        desk.ask(&image(), t0);
+        let current = desk.current.as_ref().unwrap().id;
+        assert_eq!(desk.land(abandoned), None, "the late answer is not a paste");
+        assert_eq!(desk.land(current), Some(image()));
+    }
+
+    #[tokio::test]
+    async fn the_wait_is_measured_from_the_moment_the_read_started() {
+        let (mut desk, _answers) = PasteDesk::new();
+        let t0 = Instant::now();
+        desk.ask(&image(), t0);
+
+        assert!(desk.waited(t0 + Duration::from_millis(10)) < PASTE_NOTICE_AFTER);
+        assert!(desk.waited(t0 + PASTE_NOTICE_AFTER + Duration::from_millis(1)) >= PASTE_NOTICE_AFTER);
+        assert!(desk.waited(t0 + PASTE_GIVE_UP_AFTER + Duration::from_millis(1)) > PASTE_GIVE_UP_AFTER);
     }
 }
 
@@ -939,6 +1169,13 @@ where
     // The box explains Ctrl+Enter only where that chord can arrive.
     app.keyboard_enhanced = keyboard_enhancement_enabled;
     let mut paste_burst = PasteBurst::default();
+    // The clipboard reads this loop has asked for, the keys that arrived while
+    // one was in flight, and the ones due back at the front of the queue (lote
+    // 138). The read is a process on Linux: it used to freeze the frame, and an
+    // Enter pressed meanwhile could only wait in the terminal's own buffer.
+    let (mut paste_desk, mut paste_answers) = PasteDesk::new();
+    let mut held_events: VecDeque<StampedEvent> = VecDeque::new();
+    let mut give_back: Vec<StampedEvent> = Vec::new();
 
     // Resume a previous session if requested via --resume <id>
     if let Some(ref id) = resume_session_id {
@@ -1049,6 +1286,27 @@ where
     loop {
         if trace_render {
             trace_ticks += 1;
+        }
+        // The keys held behind a paste go back in front of the queue, in their
+        // own order, now that the paste has landed: the order the person typed
+        // is the order the composer gets (lote 138).
+        if !give_back.is_empty() {
+            reader.requeue_front(give_back.drain(..));
+        }
+        if paste_desk.in_flight() {
+            let now = Instant::now();
+            // Past 300 ms silence reads as a key that did nothing.
+            if app.announce_slow_paste(now) {
+                needs_redraw = true;
+            }
+            // A selection whose owner never answers must not swallow the
+            // keyboard for ever: stop waiting, say so, and let the keys through.
+            if paste_desk.waited(now) >= paste::PASTE_GIVE_UP_AFTER {
+                paste_desk.give_up();
+                app.paste_gave_up();
+                give_back.extend(held_events.drain(..));
+                needs_redraw = true;
+            }
         }
         // Windows: ENABLE_PROCESSED_INPUT is a console-global flag, not per-process.
         // Spawning children (llama.cpp/SuperShell, bash, git, clipboard helpers) can
@@ -1609,6 +1867,11 @@ where
         if app.has_pending_build() {
             timeout_duration = timeout_duration.min(Duration::from_millis(25));
         }
+        // A paste being read needs a frame near its 300 ms bar, or the notice
+        // would arrive when the paste already has (lote 138).
+        if paste_desk.in_flight() {
+            timeout_duration = timeout_duration.min(Duration::from_millis(50));
+        }
         if hover_dirty && frame_need == animation::FrameNeed::Idle {
             timeout_duration = timeout_duration.min(
                 Duration::from_millis(animation::ANIM_FRAME_MS)
@@ -1694,8 +1957,39 @@ where
                             }
                         }
                     }
+                    answer = paste_answers.recv(), if paste_desk.in_flight() => {
+                        if let Some((id, read)) = answer {
+                            if let Some(action) = paste_desk.land(id) {
+                                // The paste lands here, before every key that
+                                // queued behind it: that is the whole rule of
+                                // lote 138.
+                                app.paste_landed();
+                                let mut clipboard = read;
+                                app.apply_input_action(action, &mut clipboard);
+                                give_back.extend(held_events.drain(..));
+                                needs_redraw = true;
+                                let now = Instant::now();
+                                if paste_desk.start_next(now) {
+                                    app.paste_started(now);
+                                }
+                            }
+                            // An answer with another id is one the loop gave up
+                            // on: the person has already been told it failed.
+                        }
+                    }
                     maybe_evt = reader.next() => {
                         if let Some(stamped) = maybe_evt {
+                            // A clipboard read is in flight: keys and pastes
+                            // wait behind it, in their own order, exactly as
+                            // they waited when the read blocked the loop (lote
+                            // 138). Nothing is dropped — they come back at the
+                            // front of the queue the moment the paste lands.
+                            if paste_desk.in_flight()
+                                && matches!(&stamped.event, Event::Key(_) | Event::Paste(_))
+                            {
+                                held_events.push_back(stamped);
+                                continue;
+                            }
                             let arrived_at = stamped.arrived_at;
                             let evt = stamped.event;
                             // Before normalize_altgr/paste_burst: the point of
@@ -1760,6 +2054,16 @@ where
                             // already knows.
                             let action = keymap::translate_key(key);
                             let Some(key) = action.as_key() else {
+                                // A paste that has to read the clipboard has
+                                // that read done on a worker (lote 138): the
+                                // answer comes back through this very door, so
+                                // where a paste lands did not change.
+                                if paste_desk.ask(&action, Instant::now()) {
+                                    if !app.paste_in_flight() {
+                                        app.paste_started(Instant::now());
+                                    }
+                                    continue;
+                                }
                                 let mut clipboard = paste::SystemClipboard;
                                 app.apply_input_action(action, &mut clipboard);
                                 continue;
@@ -3409,11 +3713,18 @@ where
                         Event::Paste(text) => {
                             // A paste is an action, not a key: it reaches the
                             // same door as Ctrl+V and never a modal directly.
-                            let mut clipboard = paste::SystemClipboard;
-                            app.apply_input_action(
-                                keymap::InputAction::PasteText(text),
-                                &mut clipboard,
-                            );
+                            // A paste that came with its text is applied right
+                            // here; one that came empty has an image to read,
+                            // and that read is the slow half (lote 138).
+                            let action = keymap::InputAction::PasteText(text);
+                            if paste_desk.ask(&action, Instant::now()) {
+                                if !app.paste_in_flight() {
+                                    app.paste_started(Instant::now());
+                                }
+                            } else {
+                                let mut clipboard = paste::SystemClipboard;
+                                app.apply_input_action(action, &mut clipboard);
+                            }
                         }
                         Event::Mouse(mouse) => match mouse.kind {
                             MouseEventKind::ScrollUp => {
