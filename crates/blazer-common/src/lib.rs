@@ -14,6 +14,10 @@ pub mod context_tokens;
 pub mod cost;
 pub mod decision;
 pub mod env;
+/// The names files are stored and downloaded under, and the
+/// `Content-Disposition` that carries them. Shared by the server's download
+/// endpoints and the core's wire attachments — see the module doc.
+pub mod file_names;
 pub mod file_stamp;
 /// A fake llama.cpp-style provider that counts open answer streams and records
 /// the disconnects, for the tests of every surface that cancels a turn.
@@ -64,6 +68,7 @@ pub mod workload;
 pub use agentsmd::*;
 pub use auth::*;
 pub use env::*;
+pub use file_names::*;
 pub use generation::*;
 pub use prompting::*;
 pub use protocol::*;
