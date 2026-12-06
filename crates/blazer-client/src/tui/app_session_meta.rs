@@ -164,41 +164,18 @@ impl App {
             let sessions_dir = self.session_store_dir();
             super::session_mode::persist_session_mode(&sessions_dir, &id, new_mode);
         }
-        self.announce_the_missing_jail(new_mode);
     }
 
-    /// Switching into `yolo` owes the person one sentence on a machine with no
-    /// jail: what `yolo` does not do there. It is said once per session — it is
-    /// a property of the mode, not of this switch, and a card on every switch
-    /// is noise — and `/status` carries it for as long as the mode lasts
-    /// (`jail_notice`, design 2026-11-13 «En la TUI no hay jaula», §5.2 of lot
-    /// 102's report).
-    fn announce_the_missing_jail(&mut self, new_mode: &str) {
-        if new_mode != "yolo" {
-            return;
-        }
-        let already_heard = self
-            .active_session()
-            .map_or(true, |session| session.yolo_jail_notice_shown);
-        if already_heard {
-            return;
-        }
-        let Some((title, body)) = jail_notice::yolo_notice(&self.lang, self.host) else {
-            return;
-        };
-        if let Some(session) = self.active_session_mut() {
-            session.yolo_jail_notice_shown = true;
-        }
-        self.toasts.push(toast::ToastKind::Warning, title, body);
-    }
-
-    /// P5 (lotes 105 and 105c): `auto` is the mode where the reviewer answers
-    /// and the person hardly intervenes, so the jail is the net. When it cannot
-    /// be there, the person has to hear it — once per session, in the language
-    /// they are reading. The session remembers having said it, so the next turn
-    /// and `/status` agree and the transcript is not spammed.
+    /// P5 (lotes 105 and 105c) and 105d: `auto` is the mode where the reviewer
+    /// answers and the person hardly intervenes, so the jail is the net. When it
+    /// cannot be there, the person has to hear it — once per session, in the
+    /// language they are reading, and with the reason that is true here (Linux
+    /// misses `bwrap`; Windows and macOS have no jail to miss, `jail_notice`).
+    /// The session remembers having said it, so the next turn and `/status`
+    /// agree and the transcript is not spammed.
     ///
-    /// `yolo` says nothing: it is everything approved and no cage, on purpose.
+    /// `yolo` says nothing: it is everything approved and no cage, on purpose,
+    /// and a warning there would describe the mode as a fault.
     ///
     /// `status` is an argument on purpose: the probe is cached process-wide,
     /// and a test has to be able to say "this machine has no bwrap".
@@ -222,11 +199,7 @@ impl App {
         {
             return;
         }
-        let key = match problem {
-            blazer_core::tools::jail::JailProblem::Missing => "auto-jail-missing",
-            blazer_core::tools::jail::JailProblem::CannotStart => "auto-jail-cannot-start",
-        };
-        let text = i18n::t_simple(&self.lang, key).to_string();
+        let text = jail_notice::auto_notice(&self.lang, self.host, problem);
         self.push_system_message_to(session_key, text);
         if let Some(session) = self.sessions.get_mut(session_key) {
             session.auto_jail_said = true;
@@ -724,6 +697,7 @@ mod tests {
 
         let mut app = App::default();
         app.lang = i18n::lang_es();
+        app.host = Host::Linux;
         app.sessions
             .insert("s1".into(), TuiSessionState::new("s1".into()));
         app.active_session_id = Some("s1".into());

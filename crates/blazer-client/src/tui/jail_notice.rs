@@ -1,15 +1,24 @@
-//! Where `yolo` stands, as far as the machine can help.
+//! What `auto` tells the person when its jail is not there.
 //!
-//! `yolo` is defined as «asks nothing»: its net is the forbidden row of the
-//! table and, where there is one, a jail around the commands. Linux gets one
-//! from P5, which is not built for the TUI's own shell yet; Windows gets none
-//! and P6 — the biggest piece of the plan — has not started (design
-//! `2026-11-13-tabla-de-permisos-y-modos.md`, «En la TUI no hay jaula»). So on
-//! Windows `yolo` runs commands with the person's own rights and nothing in
-//! between, and this module is the sentence that says so: once per session,
-//! when the mode is entered, and in `/status` for as long as it lasts (report
-//! of lot 102, §5.2).
+//! `auto` is the mode where the reviewer judges the High actions and the person
+//! hardly ever sees a question, so the jail is the net behind the reviewer: on
+//! Linux, `bash` and its supershell run inside the same bubblewrap jail the
+//! runner uses (`blazer_core::tools::jail`). When it cannot be there, the
+//! session says it once and `/status` carries the same news for as long as the
+//! mode lasts.
+//!
+//! `yolo` says nothing, on every platform: the decision of 06-12 is that it is
+//! «everything approved and no cage», the meaning it has in the other harnesses,
+//! and a warning there would describe the mode as if it were a fault.
+//!
+//! The reason is not the same everywhere, which is what [`Host`] is for. Linux
+//! has a jail to miss — install `bwrap`, or find out why it does not start.
+//! macOS and Windows never had one: «no encuentro bwrap» there would send the
+//! person looking for a package that cannot help, so the sentence says instead
+//! that the platform is what has no jail, and that the reviewer is still looking
+//! at the risky calls.
 
+use blazer_core::tools::jail::{JailProblem, JailStatus};
 use unic_langid::LanguageIdentifier;
 
 use super::i18n;
@@ -20,11 +29,11 @@ use super::i18n;
 /// from Linux: a test asks for a platform, it does not have to run on one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Host {
-    /// Linux and macOS: no jail for the TUI's shell today, and a plan that
-    /// adds one (P5).
-    WithAPlan,
-    /// Windows: no jail, no plan near, and — unlike Linux — not even the
-    /// guardrails' own list of Windows paths to lean on (P6).
+    /// The only platform with a jail, and the only one where a missing `bwrap`
+    /// is news the person can act on.
+    Linux,
+    MacOs,
+    /// Windows: no jail, and no plan near (P6 has not started).
     Windows,
 }
 
@@ -33,39 +42,71 @@ impl Host {
     pub(crate) fn here() -> Self {
         if cfg!(windows) {
             Host::Windows
+        } else if cfg!(target_os = "macos") {
+            Host::MacOs
         } else {
-            Host::WithAPlan
+            Host::Linux
         }
     }
 
-    /// Whether `yolo` here runs commands with the person's rights and nothing
-    /// in between.
-    pub(crate) fn has_no_jail(self) -> bool {
-        matches!(self, Host::Windows)
+    /// How the sentence names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Host::Linux => "Linux",
+            Host::MacOs => "macOS",
+            Host::Windows => "Windows",
+        }
+    }
+
+    /// Whether a jail can exist here at all. Where it cannot, the reason a
+    /// command runs with the person's own rights is the platform, not a package
+    /// that is missing.
+    pub(crate) fn has_a_jail(self) -> bool {
+        matches!(self, Host::Linux)
     }
 }
 
-/// What `yolo` owes the person on a machine with no jail: a title and a
-/// sentence, in the language they read. `None` where the plan's jail is the
-/// next step — a notice about a missing net, on a machine that is getting one,
-/// would be noise on every session.
-pub(crate) fn yolo_notice(
-    lang: &LanguageIdentifier,
-    host: Host,
-) -> Option<(String, String)> {
-    if !host.has_no_jail() {
-        return None;
+/// What `auto` owes the person when the jail is not there: one sentence, in the
+/// language they read, with the reason that is true on this machine.
+pub(crate) fn auto_notice(lang: &LanguageIdentifier, host: Host, problem: JailProblem) -> String {
+    if !host.has_a_jail() {
+        return i18n::t(
+            lang,
+            "auto-jail-no-platform",
+            &[("platform", &host.name())],
+        )
+        .to_string();
     }
-    Some((
-        i18n::t_simple(lang, "yolo-no-jail-title").to_string(),
-        i18n::t_simple(lang, "yolo-no-jail").to_string(),
-    ))
+    let key = match problem {
+        JailProblem::Missing => "auto-jail-missing",
+        JailProblem::CannotStart => "auto-jail-cannot-start",
+    };
+    i18n::t_simple(lang, key).to_string()
 }
 
 /// The `/status` row that says the same for as long as the mode lasts.
-pub(crate) fn status_line(lang: &LanguageIdentifier, host: Host) -> Option<String> {
-    host.has_no_jail()
-        .then(|| i18n::t_simple(lang, "status-yolo-no-jail").to_string())
+///
+/// The person's own switch comes first: a jail they turned off by hand is their
+/// decision, not a missing package, so it is named as such on every platform.
+pub(crate) fn status_row(lang: &LanguageIdentifier, host: Host, status: &JailStatus) -> String {
+    if *status == JailStatus::Disabled {
+        return i18n::t_simple(lang, "status-auto-jail-off").to_string();
+    }
+    if !host.has_a_jail() {
+        return i18n::t(
+            lang,
+            "status-auto-jail-no-platform",
+            &[("platform", &host.name())],
+        )
+        .to_string();
+    }
+    let key = match status {
+        JailStatus::Ready => "status-auto-jail",
+        JailStatus::Missing => "status-auto-jail-missing",
+        JailStatus::CannotStart(_) => "status-auto-jail-cannot-start",
+        JailStatus::Disabled => "status-auto-jail-off",
+    };
+    i18n::t_simple(lang, key).to_string()
 }
 
 #[cfg(test)]
@@ -73,95 +114,115 @@ mod tests {
     use super::*;
     use crate::tui::i18n::{lang_en, lang_es};
 
-    /// The sentence exists in both languages, it is about Windows, and it says
-    /// the one thing that matters: nothing separates the command from the
-    /// person's own rights.
+    /// The two reasons, in both languages: Linux names the package it cannot
+    /// find, and a platform that never had a jail says so instead of blaming
+    /// one — with who is left looking at the risky calls.
     #[test]
-    fn the_notice_says_it_in_both_languages_and_only_where_there_is_no_jail() {
-        let (title_es, body_es) =
-            yolo_notice(&lang_es(), Host::Windows).expect("Windows has no jail");
-        assert!(body_es.contains("Windows"), "the sentence names Windows: {body_es}");
+    fn the_notice_gives_the_reason_of_the_platform() {
+        // Linux: bwrap is the reason, and there are two ways for it to be gone.
+        let missing_es = auto_notice(&lang_es(), Host::Linux, JailProblem::Missing);
         assert!(
-            body_es.contains("no aísla los comandos"),
-            "the sentence says what yolo does not do: {body_es}"
+            missing_es.contains("No encuentro bwrap"),
+            "the Linux sentence names the package: {missing_es}"
         );
-        assert!(body_es.contains("tus permisos"), "with whose rights: {body_es}");
-        assert!(!title_es.is_empty() && !title_es.contains("missing"));
-
-        let (title_en, body_en) =
-            yolo_notice(&lang_en(), Host::Windows).expect("Windows has no jail");
+        let missing_en = auto_notice(&lang_en(), Host::Linux, JailProblem::Missing);
+        assert!(missing_en.contains("bwrap not found"), "{missing_en}");
+        let cannot_es = auto_notice(&lang_es(), Host::Linux, JailProblem::CannotStart);
         assert!(
-            body_en.contains("doesn't sandbox commands"),
-            "the English sentence says what yolo does not do: {body_en}"
+            cannot_es.contains("bwrap no arranca"),
+            "installed is not the same as working: {cannot_es}"
         );
-        assert!(body_en.contains("your permissions"), "with whose rights: {body_en}");
-        assert!(!title_en.is_empty() && !title_en.contains("missing"));
-        assert_ne!(body_es, body_en, "the two languages are not one sentence");
+        let cannot_en = auto_notice(&lang_en(), Host::Linux, JailProblem::CannotStart);
+        assert!(cannot_en.contains("does not start"), "{cannot_en}");
 
-        // Where the jail is the next step there is nothing to say.
-        assert!(yolo_notice(&lang_es(), Host::WithAPlan).is_none());
-        assert!(yolo_notice(&lang_en(), Host::WithAPlan).is_none());
-        assert!(status_line(&lang_es(), Host::WithAPlan).is_none());
-        assert!(status_line(&lang_en(), Host::WithAPlan).is_none());
+        // Windows: no jail on that platform, and the sentence says what runs
+        // the command and what still watches it.
+        let windows_es = auto_notice(&lang_es(), Host::Windows, JailProblem::Missing);
+        assert!(
+            windows_es.contains("En Windows"),
+            "the sentence names the platform: {windows_es}"
+        );
+        assert!(
+            windows_es.contains("tus permisos"),
+            "with whose rights: {windows_es}"
+        );
+        assert!(
+            windows_es.contains("revisor"),
+            "and who is still looking: {windows_es}"
+        );
+        assert!(
+            !windows_es.contains("bwrap"),
+            "no bwrap on Windows: {windows_es}"
+        );
+        let windows_en = auto_notice(&lang_en(), Host::Windows, JailProblem::Missing);
+        assert!(
+            windows_en.contains("On Windows")
+                && windows_en.contains("your permissions")
+                && windows_en.contains("reviewer"),
+            "the English sentence says the same: {windows_en}"
+        );
+
+        // macOS has no jail either, and it is not Windows: the platform the
+        // sentence names has to be the one the person is looking at.
+        let macos_es = auto_notice(&lang_es(), Host::MacOs, JailProblem::Missing);
+        assert!(macos_es.contains("macOS"), "{macos_es}");
+        assert!(!macos_es.contains("Windows"), "{macos_es}");
+
+        assert_ne!(windows_es, windows_en, "the two languages are not one sentence");
+        // `CannotStart` cannot happen where there is no bwrap to start, and the
+        // sentence does not depend on a probe that never ran.
+        assert_eq!(
+            windows_es,
+            auto_notice(&lang_es(), Host::Windows, JailProblem::CannotStart),
+            "Windows does not talk about a bwrap that was never there"
+        );
     }
 
-    /// `/status` carries the same news while the mode lasts, in both languages.
+    /// `/status` carries the same news while the mode lasts, in both languages,
+    /// and it does not blame a package the platform was never going to have.
     #[test]
-    fn the_status_row_says_it_too() {
-        let es = status_line(&lang_es(), Host::Windows).expect("Windows has no jail");
-        let en = status_line(&lang_en(), Host::Windows).expect("Windows has no jail");
-        assert!(es.contains("sin jaula") && es.contains("Windows"), "{es}");
-        assert!(en.contains("no sandbox") && en.contains("Windows"), "{en}");
+    fn the_status_row_gives_the_reason_of_the_platform() {
+        let linux = status_row(&lang_es(), Host::Linux, &JailStatus::Missing);
+        assert!(linux.contains("no encuentro bwrap"), "{linux}");
+        let ready = status_row(&lang_es(), Host::Linux, &JailStatus::Ready);
+        assert!(ready.contains("activa (bwrap)"), "{ready}");
+
+        let windows = status_row(&lang_es(), Host::Windows, &JailStatus::Missing);
+        assert!(
+            windows.contains("no hay jaula") && windows.contains("Windows"),
+            "the row says which platform has no jail: {windows}"
+        );
+        assert!(!windows.contains("bwrap"), "{windows}");
+        let windows_en = status_row(&lang_en(), Host::Windows, &JailStatus::Ready);
+        assert!(
+            windows_en.contains("no jail on Windows"),
+            "even a probe that claims a jail cannot make Windows have one: {windows_en}"
+        );
+
+        // The person's own switch is the reason wherever it is set: it is not a
+        // missing package, and it is not the platform either.
+        for host in [Host::Linux, Host::MacOs, Host::Windows] {
+            let off = status_row(&lang_es(), host, &JailStatus::Disabled);
+            assert!(
+                off.contains("apagada a mano"),
+                "a jail turned off by hand is named as such: {off}"
+            );
+        }
     }
 
-    /// `cfg!(windows)` is what a real build reads; asking `here()` must never
-    /// panic and must answer one of the two.
+    /// `cfg!` is what a real build reads; asking `here()` must never panic and
+    /// must answer the platform this test is compiled for.
     #[test]
     fn this_platform_answers_for_itself() {
         let here = Host::here();
-        assert_eq!(here.has_no_jail(), cfg!(windows));
-    }
-
-    /// What the person sees: switching into `yolo` says it once, and a second
-    /// switch in the same session says nothing. A machine that is getting the
-    /// jail is told nothing at all.
-    #[test]
-    fn entering_yolo_says_it_once_per_session_and_only_where_there_is_no_jail() {
-        use crate::tui::App;
-        let _home = crate::tui::test_env::HomeGuard::new();
-
-        let mut app = App::default();
-        app.lang = lang_es();
-        app.host = Host::Windows;
-        app.handle_command("/mode yolo");
-        let shown: Vec<String> = app
-            .toasts
-            .iter()
-            .map(|toast| format!("{} · {}", toast.title, toast.body))
-            .collect();
-        assert_eq!(shown.len(), 1, "one notice, not a wall of them: {shown:?}");
-        assert!(
-            shown[0].contains("no aísla los comandos") && shown[0].contains("tus permisos"),
-            "the notice says what yolo does not do, and with whose rights: {shown:?}"
-        );
-        // Out of yolo and back in: the session already heard it.
-        app.handle_command("/mode edit");
-        app.handle_command("/mode yolo");
-        assert_eq!(
-            app.toasts.iter().count(),
-            1,
-            "once per session, not once per switch"
-        );
-
-        // And where the jail is the next step, nothing is said.
-        let mut linux = App::default();
-        linux.lang = lang_en();
-        linux.host = Host::WithAPlan;
-        linux.handle_command("/mode yolo");
-        assert!(
-            linux.toasts.is_empty(),
-            "Linux is not told about Windows: {:?}",
-            linux.toasts.iter().map(|t| &t.body).collect::<Vec<_>>()
-        );
+        assert_eq!(here.has_a_jail(), cfg!(target_os = "linux"));
+        assert!(!here.name().is_empty());
+        if cfg!(windows) {
+            assert_eq!(here, Host::Windows);
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(here, Host::MacOs);
+        } else {
+            assert_eq!(here, Host::Linux);
+        }
     }
 }

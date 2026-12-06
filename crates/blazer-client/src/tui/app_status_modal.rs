@@ -333,6 +333,7 @@ fn build_status_lines(
     inner_width: u16,
     lang: &unic_langid::LanguageIdentifier,
     theme: &Theme,
+    host: crate::tui::jail_notice::Host,
 ) -> Vec<Line<'static>> {
     let dim = Style::default().fg(theme.fg_dim);
     let key = |s: &str| Span::styled(format!("{s:<11}"), dim);
@@ -359,16 +360,13 @@ fn build_status_lines(
     ]));
     // P5: `auto` is the mode where the reviewer answers and the person hardly
     // intervenes, so the jail is what contains a command. Its row reads as a
-    // sentence, in both languages.
+    // sentence, in both languages, and names the reason this machine has: no
+    // bwrap on Linux, no jail at all on macOS and Windows (`jail_notice`).
     if let Some(jail) = &report.auto_jail {
-        use blazer_core::tools::jail::JailStatus;
-        let name = match jail {
-            JailStatus::Ready => "status-auto-jail",
-            JailStatus::Missing => "status-auto-jail-missing",
-            JailStatus::CannotStart(_) => "status-auto-jail-cannot-start",
-            JailStatus::Disabled => "status-auto-jail-off",
-        };
-        lines.push(Line::from(Span::styled(t(name), dim)));
+        lines.push(Line::from(Span::styled(
+            super::jail_notice::status_row(lang, host, jail),
+            dim,
+        )));
     }
     // P4: the reviewer takes High actions in `auto`, so `/status` says whether
     // there is one, which model judges them, and how many blocks the session
@@ -553,7 +551,7 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
     let outer = centered_rect(80, 85, f.area());
     let inner_width = outer.width.saturating_sub(2); // the two borders
-    let lines = build_status_lines(&modal.report, inner_width, &app.lang, theme);
+    let lines = build_status_lines(&modal.report, inner_width, &app.lang, theme, app.host);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Rows after wrapping, not lines: a long path takes several.
     let rows = paragraph.line_count(inner_width);
@@ -609,7 +607,7 @@ mod tests {
         app.active_session_id = Some("k".into());
 
         let text_of = |report: &StatusReport| -> String {
-            build_status_lines(report, 78, &app.lang, &Theme::default())
+            build_status_lines(report, 78, &app.lang, &Theme::default(), app.host)
                 .iter()
                 .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
                 .collect::<Vec<_>>()
@@ -679,7 +677,7 @@ mod tests {
         };
 
         // Linux without bwrap: the row names the package that is missing.
-        let linux = screen_of(Host::here(), JailStatus::Missing);
+        let linux = screen_of(Host::Linux, JailStatus::Missing);
         assert!(
             linux.contains("no encuentro bwrap"),
             "Linux's reason: {linux:?}"
@@ -689,7 +687,7 @@ mod tests {
         // instead of blaming a package nobody there was going to install.
         let windows = screen_of(Host::Windows, JailStatus::Missing);
         assert!(
-            windows.contains("no hay jaula en Windows"),
+            windows.contains("en Windows no hay jaula"),
             "Windows' own reason: {windows:?}"
         );
         assert!(

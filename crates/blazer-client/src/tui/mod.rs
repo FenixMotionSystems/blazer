@@ -485,8 +485,8 @@ pub struct App {
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
     /// The machine this process runs on, as far as a jail goes. A field and not
-    /// a `cfg!` read at the call site, so the Windows notice can be tested from
-    /// Linux (`jail_notice`).
+    /// a `cfg!` read at the call site, so the reason `auto` has no jail can be
+    /// tested from Linux (`jail_notice`).
     pub(crate) host: crate::tui::jail_notice::Host,
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D (or Ctrl+R on a row that cannot be renamed) restates one
