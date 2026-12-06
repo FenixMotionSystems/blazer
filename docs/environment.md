@@ -7,7 +7,7 @@ the defaults in this table are the ones it uses.
 A value can come from three places, and the first one wins:
 
 1. **the process environment** — your shell, `docker compose`, a systemd unit;
-2. **`$BLAZER_HOME/blazer.env`**, read when the TUI or the host starts;
+2. **`$BLAZER_HOME/blazer.env`**, read when the TUI starts;
 3. **`.env.local` or `.env` beside a config file**, read when that file is
    loaded (`blazer-server.toml`, `client.toml`). The server's TOML also
    understands `${NAME}` and `${NAME:-default}` inside its values, so a name can
@@ -28,15 +28,15 @@ fallback — `CODEX_PROVIDERS_FILE` is still read, and it wins over
 | `BLAZER_ACCOUNTS_FILE` | `$BLAZER_HOME/accounts.json` | the server's local accounts (the people who log in to the web) | `blazer-common/src/accounts.rs` |
 | `BLAZER_PERMISSIONS_FILE` | `$BLAZER_HOME/permissions.json` | the permission rules; a project's `.blazer/permissions.json` is added on top of them | `blazer-common/src/permission_rules.rs` |
 | `BLAZER_PROVIDERS_FILE` | `$BLAZER_HOME/providers.json` | the provider catalog the pickers write and read | `blazer-common/src/llm.rs` |
-| `BLAZER_ROUTES_FILE` | `routes.json` beside it | which provider serves which workload | `blazer-common/src/llm.rs` |
-| `BLAZER_RESEARCH_SETTINGS_FILE` | `research-settings.json` beside it | the deep-research settings the web writes | `blazer-common/src/llm.rs` |
-| `BLAZER_SKILLS_SETTINGS_FILE` | `skills-settings.json` beside it | the skills on/off switch the web writes | `blazer-common/src/llm.rs` |
-| `BLAZER_COAUTHOR_SETTINGS_FILE` | `coauthor-settings.json` beside it | the commit co-author switch the web writes | `blazer-common/src/llm.rs` |
+| `BLAZER_ROUTES_FILE` | `routes.json` beside the providers file | which provider serves which workload | `blazer-common/src/llm.rs` |
+| `BLAZER_RESEARCH_SETTINGS_FILE` | `research-settings.json` beside the providers file | the deep-research settings the web writes | `blazer-common/src/llm.rs` |
+| `BLAZER_SKILLS_SETTINGS_FILE` | `skills-settings.json` beside the providers file | the skills on/off switch the web writes | `blazer-common/src/llm.rs` |
+| `BLAZER_COAUTHOR_SETTINGS_FILE` | `coauthor-settings.json` beside the providers file | the commit co-author switch the web writes | `blazer-common/src/llm.rs` |
 | `BLAZER_CONNECTORS_FILE` | `$BLAZER_HOME/connectors.json` | which connectors are on, and where each one lives | `blazer-common/src/connectors.rs` |
 | `BLAZER_CONNECTOR_CARDS_FILE` | `$BLAZER_HOME/connector-cards.json` | the connector cards Blazer reads | `blazer-mcp/src/asks.rs` |
 | `BLAZER_GENERATION_FILE` | `$BLAZER_HOME/generation.json` | the nicknames and tiers of the image and video models | `blazer-common/src/generation/tiers.rs` |
 | `BLAZER_GENERATION_MODELS_FILE` | `$BLAZER_HOME/generation-models.json` | the image and video models imported from a provider | `blazer-common/src/generation/catalog.rs` |
-| `BLAZER_AGENTS_DIR` | `$BLAZER_HOME/agents` | where the headless host keeps its agents and their socket | `blazer-client/src/host.rs` |
+| `BLAZER_AGENTS_DIR` | `$BLAZER_HOME/agents` | where the headless host keeps its agents and their socket (a named pipe on Windows) | `blazer-client/src/host.rs` |
 | `BLAZER_BUNDLED_SKILLS_DIR` | `/opt/blazer` | skills shipped inside a deployment, the lowest precedence of every source | `blazer-core/src/tools/skills.rs` |
 | `BLAZER_CONTACTS_PATH` | `$BLAZER_HOME/contacts.json` | the contacts store | `blazer-extras/src/contacts/mod.rs` |
 | `BLAZER_MAIL_STORE_PATH` | `$BLAZER_HOME/mail_store.json` | the local mailbox a mail tool reads | `blazer-extras/src/mail/mod.rs` |
@@ -47,7 +47,7 @@ fallback — `CODEX_PROVIDERS_FILE` is still read, and it wins over
 | Variable | Default | What it does | Read in |
 |---|---|---|---|
 | `BLAZER_NOTIFY` | on | `off`, `0`, `no` or `false` closes every desktop notice for this process, whatever `[notify] desktop` says | `blazer-client/src/tui/desktop_notice.rs` |
-| `BLAZER_LANG` | `es` | `en` or `es`: the language of `blazer connector check` reports, and the fallback of its `--lang`. The TUI's own language is `/lang` | `blazer-client/src/connector_check.rs` |
+| `BLAZER_LANG` | `es` | `en` for the language of `blazer connector check` reports, anything else for Spanish; it is also the fallback of `--lang`. The TUI's own language is `/lang` | `blazer-client/src/connector_check.rs` |
 | `BLAZER_BROWSER` | detect | `chromium`, `firefox`, `edge` or `safari`: which installed browser the browser tools open. Without it, one browser is detected and several are a question | `blazer-core/src/tools/browser.rs` |
 | `BLAZER_AUTO_JAIL` | on | `off`, `0` or `false` turns the jail of `auto` off. There is no `on`: a machine where the jail cannot start runs unjailed and says so | `blazer-core/src/tools/jail.rs` |
 | `BLAZER_COAUTHOR` | on | `off`, `0`, `no` or `false` stops signing commits with the co-author line; `on` keeps it | `blazer-core/src/tools/bash.rs` |
@@ -128,7 +128,7 @@ It has no configuration file: these are its settings.
 | `BLAZER_RUNNER_MAX_WORKSPACE_MB` | unset | also reap a throwaway workspace that grows past this many MiB | `blazer-runner/src/main.rs` |
 | `BLAZER_RUNNER_EXEC_MEMORY_MB` | `6144` | memory cap for one command; `0` lifts it and leaves the container's own limit | `blazer-runner/src/exec.rs` |
 | `BLAZER_RUNNER_EXEC_MAX_PROCS` | `512` | process cap for one command; `0` lifts it. A `cargo build -j4` peaks near 31, a fork bomb does not | `blazer-runner/src/exec.rs` |
-| `BLAZER_RUNNER_EXEC_TIMEOUT_SECS` | `300` | the longest one command may run, whatever it asks for | `blazer-runner/src/exec.rs` |
+| `BLAZER_RUNNER_EXEC_TIMEOUT_SECS` | `300` | a ceiling for one command. Unset, a command gets the budget it asked for and 300 s when it asks for none; set, nothing may run longer | `blazer-runner/src/exec.rs` |
 | `BLAZER_RUNNER_CGROUP_ROOT` | `/sys/fs/cgroup` | where the cgroup limits are created; the runner falls back to its own delegated folder | `blazer-runner/src/cgroup.rs` |
 | `BLAZER_RUNNER_TMPFS_MB` | `512` | the jail's `/tmp`; `0` lifts it | `blazer-common/src/sandbox.rs` |
 | `BLAZER_RUNNER_SECCOMP` | on | `0` (or `off`, `false`, `no`) skips the seccomp filter. The snippet profile keeps it whatever this says | `blazer-common/src/sandbox.rs` |

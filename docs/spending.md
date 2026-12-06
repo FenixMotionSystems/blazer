@@ -305,6 +305,9 @@ right. Two things move it:
 | `BLAZER_PRICE_BOOK` | `~/.blazer/prices.json` | where the recorded prices live |
 | `BLAZER_PRICE_REFRESH_HOURS` | `6` | hours between reads of each provider's table; `0` turns the reading off |
 
+They are in [`environment.md`](environment.md) with every other variable Blazer
+reads.
+
 ## How far a figure can be trusted
 
 `cost_source` on every line, and the marks in `/cost`, say what the figure is:

@@ -35,9 +35,9 @@ cargo build --release --locked -p blazer-client
 The web frontend is not needed for the TUI: `bun` is for `blazer-server`, which
 is a Linux program anyway.
 
-`blazer update --check` and `blazer update` work: the release carries
-`blazer-windows-x86_64.exe` next to `SHA256SUMS`, and an update verifies the
-download before swapping anything. Leftovers from an interrupted update
+`blazer update --check` and `blazer update` are built for Windows too: the
+release carries `blazer-windows-x86_64.exe` next to `SHA256SUMS`, and an update
+verifies the download before swapping anything. Leftovers from an interrupted update
 (`blazer.old*.exe` beside the binary) are deleted the next time Blazer starts.
 
 ## What works
