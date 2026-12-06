@@ -22,7 +22,7 @@ import {
   settleCoderLaunch,
   openCoderJob,
 } from './app.svelte';
-import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
+import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, discardReplyInFlight, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
@@ -131,6 +131,10 @@ let _canvasPreviewTargetId: string | null = null;
 // start a fresh assistant message so reasoning after tools doesn't collapse into
 // the previous pre-tool block.
 let _needsAssistantRollover = false;
+/// The bubble the last host notice settled, so a generation that REPLACES the
+/// discarded reply empties that one instead of opening a second answer
+/// (`new_generation` with `discards_previous`, 06-12).
+let _noticeSettledReplyId: string | null = null;
 
 function clientContext() {
   const canvas = ensureCanvasState();
@@ -1354,6 +1358,7 @@ export function sendChatMessage(
   _hadThinkingInTurn = false;
   _thinkTagBuffer = '';
   _needsAssistantRollover = false;
+  _noticeSettledReplyId = null;
   _canvasParser.reset();
   _canvasGeneratedContent.clear();
   _canvasPreviewTargetId = null;
@@ -1771,13 +1776,38 @@ function handleMessage(msg: Record<string, unknown>): void {
     // carry no generation and a tool request was the only boundary we knew.
     case 'new_generation': {
       flushStreamNow();
+      // The loop threw the reply on screen away and asked again: this
+      // generation REPLACES it, so the one bubble is emptied and keeps being
+      // written. Left open beside the retry it read as two answers thinking at
+      // once (chat web, 06-12 19:00).
+      const discardsPrevious = Boolean(msg.discards_previous);
       if (!isActiveSession) {
         if (msgSessionId && !isDesignerSession) {
           const buffer = app.chatMessages[msgSessionId];
-          if (buffer) closeBackgroundReply(buffer);
+          if (buffer && discardsPrevious && _noticeSettledReplyId) {
+            discardReplyInFlight(buffer, _noticeSettledReplyId);
+          } else if (buffer) {
+            closeBackgroundReply(buffer);
+          }
         }
+        _noticeSettledReplyId = null;
         break;
       }
+      const streamed = streamMessages();
+      const discarded = discardsPrevious && _noticeSettledReplyId
+        ? discardReplyInFlight(streamed, _noticeSettledReplyId)
+        : undefined;
+      _noticeSettledReplyId = null;
+      if (discarded) {
+        // Its words are gone: there is nothing to roll over FROM, and the bubble
+        // that was emptied is the one the next chunk grows.
+        _needsAssistantRollover = false;
+        break;
+      }
+      // A generation boundary closes the bubble it leaves behind, as the
+      // background buffer already did: left open, its "Thinking" box kept
+      // pulsing next to the next generation's.
+      settleStreamingMessage(streamed.at(-1));
       _needsAssistantRollover = true;
       break;
     }
@@ -2262,9 +2292,16 @@ function handleMessage(msg: Record<string, unknown>): void {
       // The answer in flight above it is over: what follows the notice starts
       // a new message. Left open, its "Thinking" spinner kept turning until
       // the end of the turn (2026-11-02).
+      // Whatever is still batched belongs to the reply this notice is about:
+      // flushed after it, the leftover tokens opened a bubble of their own with
+      // the tail of a reply the server had already thrown away (06-12 19:00).
+      flushStreamNow();
       const target = sid === app.activeChatId ? app.messages : (app.chatMessages[sid] ?? []);
       const inFlight = target.at(-1);
-      if (inFlight?.role === 'assistant' && !inFlight.done) settleStreamingMessage(inFlight);
+      if (inFlight?.role === 'assistant' && !inFlight.done) {
+        settleStreamingMessage(inFlight);
+        _noticeSettledReplyId = inFlight.id;
+      }
       // The open chat shows it now; it used to go only to the background
       // buffer, so a notice for the chat on screen never appeared.
       if (sid === app.activeChatId) {

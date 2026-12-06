@@ -123,6 +123,14 @@ pub enum AgentMessage {
         /// Which call of the turn this is, counting from one. Only for logs and
         /// tests; the surfaces close the previous generation and show nothing.
         round: u32,
+        /// The reply in flight was thrown away — the loop cut it and is asking
+        /// again — so what follows REPLACES it in place instead of opening a
+        /// second answer. The surface clears what it was showing, keeps the one
+        /// reply it has, and lets this generation grow it. Without it the retry
+        /// of a discarded answer left two bubbles "thinking" at once (web chat,
+        /// 2026-12-06 19:00).
+        #[serde(default)]
+        discards_previous: bool,
     },
 
     /// Chunk of response being generated

@@ -196,6 +196,7 @@ mod tests {
     fn new_generation() -> ServerMessage {
         ServerMessage::NewGeneration {
             session_id: "s1".to_string(),
+            discards_previous: false,
         }
     }
 

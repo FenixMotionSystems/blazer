@@ -3333,7 +3333,13 @@ mod generation_split_tests {
                 result: blazer_core::protocol::ToolResult::ok("a.txt"),
             },
         );
-        app.handle_session_agent_message(&sid, AgentMessage::NewGeneration { round: 2 });
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::NewGeneration {
+                round: 2,
+                discards_previous: false,
+            },
+        );
         answer(&mut app, &sid, "Ya lo tengo: respondo.", "Bien el resultado es 4.");
         app.handle_session_agent_message(
             &sid,
@@ -3410,7 +3416,13 @@ mod generation_split_tests {
         let sid = app.active_session_id.clone().expect("default session");
 
         answer(&mut app, &sid, "Pienso el cierre.", "Cierro el lote 4.");
-        app.handle_session_agent_message(&sid, AgentMessage::NewGeneration { round: 2 });
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::NewGeneration {
+                round: 2,
+                discards_previous: false,
+            },
+        );
         answer(&mut app, &sid, "Ya lo tengo: respondo.", "Bien el resultado es 4.");
         app.handle_session_agent_message(
             &sid,
