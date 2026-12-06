@@ -147,6 +147,27 @@ pub(crate) fn timed<T>(idx: usize, body: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Below this many rows the composer keeps every row it has and the mode rides
+/// its bottom border: the chat is what a short window cannot afford to lose.
+const MODE_LINE_NEEDS_ROWS: u16 = 18;
+
+/// The line the session's mode lives on: a row of its own when the layout gave
+/// it one, on the composer's border when it did not.
+fn render_the_mode_line(
+    f: &mut Frame,
+    input_area: Rect,
+    own_row: Rect,
+    chosen: bool,
+    app: &App,
+    theme: &crate::tui::theme::Theme,
+) {
+    if chosen {
+        render_mode_line(f, own_row, app, theme);
+    } else {
+        render_mode_line_on_the_border(f, input_area, app, theme);
+    }
+}
+
 pub fn ui(f: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 
@@ -201,12 +222,18 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         0
     };
     let input_height = text_lines + 2 + queue_extra + sign_in_extra; // +2 for top/bottom border; images shown as floating modal
+    // The mode line costs a row when the terminal can spare one, and rides the
+    // composer's bottom border when it cannot: a 12-row window has no row to
+    // give, and the mode is the last thing that should go (07-12).
+    let mode_line_own_row = f.area().height >= MODE_LINE_NEEDS_ROWS;
+    let mode_line_height: u16 = u16::from(mode_line_own_row);
 
     // Session tabs strip removed (cluttered the header). Switch sessions via the
     // /sessions picker, which shows an animated spinner for in-progress ones.
     let tab_height: u16 = 0;
-    // Layout slots are always: [0]=topbar [1]=tabs(0h) [2]=chat [3]=input [4]=status
-    // tab slot is 0-height — indices never change.
+    // Layout slots are always: [0]=topbar [1]=tabs(0h) [2]=chat [3]=input
+    // [4]=mode line (0h on a short terminal) [5]=status. The tab slot is
+    // 0-height — indices never change.
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -214,6 +241,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
             Constraint::Length(tab_height),
             Constraint::Min(0),
             Constraint::Length(input_height),
+            Constraint::Length(mode_line_height),
             Constraint::Length(1),
         ])
         .split(f.area());
@@ -258,10 +286,13 @@ pub fn ui(f: &mut Frame, app: &mut App) {
                 layout[2].x,
                 layout[2].y,
                 layout[2].width,
-                layout[2].height.saturating_add(layout[3].height),
+                layout[2]
+                    .height
+                    .saturating_add(layout[3].height)
+                    .saturating_add(layout[4].height),
             );
             render_subagents_grid(f, grid_area, app, &theme);
-            timed(5, || render_status_bar(f, layout[4], app, &theme));
+            timed(5, || render_status_bar(f, layout[5], app, &theme));
             timed(8, || render_modals(f, app, &theme));
             return;
         }
@@ -272,7 +303,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
             app.active_session_id = Some(sid.clone());
             render_subagent_full(f, layout[2], app, &sid, &theme);
             timed(4, || render_input_area(f, layout[3], app, &theme));
-            render_status_bar(f, layout[4], app, &theme);
+            render_the_mode_line(f, layout[3], layout[4], mode_line_own_row, app, &theme);
+            render_status_bar(f, layout[5], app, &theme);
             app.active_session_id = prev_active;
             render_modals(f, app, &theme);
             return;
@@ -321,7 +353,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         });
     }
     render_input_area(f, layout[3], app, &theme);
-    render_status_bar(f, layout[4], app, &theme);
+    render_the_mode_line(f, layout[3], layout[4], mode_line_own_row, app, &theme);
+    render_status_bar(f, layout[5], app, &theme);
 
     if app.modal.is_none() {
         timed(6, || apply_selection_highlight(f, app, &theme));
@@ -1345,5 +1378,133 @@ mod ask_user_screen_tests {
         let lang = App::default().lang.clone();
         let tool = ask_user_tool(answered_output("Vía rápida", Some(1)), true);
         assert_eq!(App::summarize_tool_activity(&lang, &[tool]), "");
+    }
+}
+
+/// The mode line: the session's mode and the key that changes it, right under
+/// the composer, the way Claude Code paints «⏵⏵ bypass permissions on
+/// (shift+tab to cycle)». Decided on 07-12: Shift+Tab rotates the mode, so the
+/// screen has to say which one is in force where the person is typing.
+#[cfg(test)]
+mod mode_line_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// A session in `mode`, with the splash out of the way.
+    fn app_in(lang: unic_langid::LanguageIdentifier, mode: &str) -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app.lang = lang;
+        app.set_active_session_mode(mode);
+        app
+    }
+
+    fn draw(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+        terminal
+    }
+
+    fn row_text(terminal: &Terminal<TestBackend>, y: u16) -> String {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    fn rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height).map(|y| row_text(terminal, y)).collect()
+    }
+
+    /// The first row that carries `needle`, and where in it the needle starts.
+    fn find(terminal: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+        for y in 0..terminal.backend().buffer().area.height {
+            let text = row_text(terminal, y);
+            if let Some(byte) = text.find(needle) {
+                // Columns, not bytes: the mode labels carry an emoji.
+                let x = text[..byte].chars().count() as u16;
+                return Some((x, y));
+            }
+        }
+        None
+    }
+
+    /// The line says the mode, says the key, and says it in the language the
+    /// person is reading (07-12, lote 133).
+    #[test]
+    fn the_mode_and_the_hint_sit_together_under_the_composer_in_both_languages() {
+        for (lang, hint) in [
+            (crate::tui::i18n::lang_es(), "Shift+Tab para cambiar"),
+            (crate::tui::i18n::lang_en(), "Shift+Tab to cycle"),
+        ] {
+            let mut app = app_in(lang, "ask");
+            let terminal = draw(&mut app, 120, 30);
+            let (_, y) = find(&terminal, hint)
+                .unwrap_or_else(|| panic!("nobody says «{hint}» on screen:\n{}", rows(&terminal).join("\n")));
+            let row = row_text(&terminal, y);
+            assert!(
+                row.contains("ask"),
+                "the line names the key but not the mode in force: {row:?}"
+            );
+        }
+    }
+
+    /// The colour is the one the top bar uses for the same mode: one mapping,
+    /// two places.
+    #[test]
+    fn the_mode_takes_the_colour_the_bar_gives_it() {
+        let mut app = app_in(crate::tui::i18n::lang_es(), "edit");
+        let terminal = draw(&mut app, 120, 30);
+        let (bar_x, bar_y) = find(&terminal, "edit").expect("the bar names the mode");
+        let (_, line_y) =
+            find(&terminal, "Shift+Tab para cambiar").expect("the mode line is on screen");
+        // The label the line paints, in its own row.
+        let row = row_text(&terminal, line_y);
+        let byte = row.find("edit").expect("the line names the mode");
+        let line_x = row[..byte].chars().count() as u16;
+        let buffer = terminal.backend().buffer();
+        assert!(
+            line_y > bar_y,
+            "the label found under the box is the bar's, not the line's"
+        );
+        assert_eq!(
+            buffer[(line_x, line_y)].fg,
+            buffer[(bar_x, bar_y)].fg,
+            "the line paints the mode in another colour than the bar"
+        );
+    }
+
+    /// A short terminal keeps every row it has: the line rides the composer's
+    /// bottom border instead of asking for a row of its own.
+    #[test]
+    fn a_short_terminal_keeps_the_line_on_the_composers_border() {
+        let mut app = app_in(crate::tui::i18n::lang_es(), "ask");
+        let terminal = draw(&mut app, 80, 12);
+        let (_, y) = find(&terminal, "Shift+Tab para cambiar")
+            .unwrap_or_else(|| panic!("no line on a short terminal:\n{}", rows(&terminal).join("\n")));
+        let row = row_text(&terminal, y);
+        assert!(
+            row.starts_with('╰') && row.trim_end().ends_with('╯'),
+            "the line took a row of its own on a 12-row terminal: {row:?}"
+        );
+    }
+
+    /// With room to spare it is a row of its own, under the box.
+    #[test]
+    fn a_tall_terminal_gives_the_line_its_own_row_under_the_box() {
+        let mut app = app_in(crate::tui::i18n::lang_es(), "ask");
+        let terminal = draw(&mut app, 120, 30);
+        let (_, y) = find(&terminal, "Shift+Tab para cambiar").expect("the line is on screen");
+        let row = row_text(&terminal, y);
+        assert!(
+            !row.contains('╰') && !row.contains('╯'),
+            "the line is riding the border on a 30-row terminal: {row:?}"
+        );
+        let above = row_text(&terminal, y - 1);
+        assert!(
+            above.starts_with('╰'),
+            "the line is not under the composer: {above:?}"
+        );
     }
 }
