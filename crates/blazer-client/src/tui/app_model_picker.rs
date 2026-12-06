@@ -720,36 +720,39 @@ mod tests {
     /// servidor…» y el selector no aparecía hasta que el servidor terminaba de
     /// preguntarle al proveedor. Con la lista que ya se conoce, el selector se
     /// abre al momento y el refresco va detrás.
+    ///
+    /// Lo que se afirma es **el orden**, no el reloj (lote 136). Un tope de
+    /// 500 ms medía el trabajo local —la búsqueda de etiquetas en el catálogo:
+    /// 12–20 ms con la caché caliente, 275 ms si la caché compartida del
+    /// proceso se había vaciado— y encima lo que la máquina tardara en devolver
+    /// el hilo: con dos copias de la suite a la vez llegó a 1,09 s sin que la
+    /// red tuviera nada que ver. Un reloj ahí mide la máquina, no la promesa.
+    ///
+    /// La promesa es que el refresco no se espera: si se esperara, su resultado
+    /// ya estaría en la bandeja de los selectores al volver de
+    /// `open_model_picker`, porque para que la otra tarea avanzara esta habría
+    /// tenido que ceder el turno (el runtime de esta prueba es de un solo hilo).
     #[tokio::test]
     async fn the_model_picker_opens_at_once_with_the_list_it_already_has() {
         let mut app = server_app_with_known_models();
-        // The label lookup reads the provider catalogue, which is a shared
-        // cache built on first ask and kept until one of its files changes:
-        // whoever asks first parses the snapshots (4 MB each, 50–250 ms quiet,
-        // 527 ms measured under a loaded suite). Warming it here keeps that
-        // one-off cost out of the clock — what this test measures is that
-        // opening the picker does not wait for the network (lote 121).
-        let _ = load_direct_provider_catalog(std::env::current_dir().ok().as_deref());
-        let started = std::time::Instant::now();
         let message = app.open_model_picker();
-        let opened_in = started.elapsed();
-        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
-            panic!("the picker is open with what was cached: {message}");
+        let (models, subtitle) = match app.modal.as_ref() {
+            Some(AppModal::ModelPicker(modal)) => {
+                (modal.all_models.clone(), modal.subtitle.clone())
+            }
+            _ => panic!("the picker is open with what was cached: {message}"),
         };
-        // No round trip on the way: what is left is the local label lookup
-        // (the catalogue on disk) and building the modal.
-        assert!(
-            opened_in < std::time::Duration::from_millis(500),
-            "opening the picker must not wait for the network: {opened_in:?}"
-        );
         assert_eq!(
-            modal.all_models,
+            models,
             vec!["gpt-6.1-terra".to_string(), "gpt-6.2-sol".to_string()]
         );
         assert!(
-            modal.subtitle.contains("lista cacheada"),
-            "and says the list is the one it had: {}",
-            modal.subtitle
+            subtitle.contains("lista cacheada"),
+            "and says the list is the one it had: {subtitle}"
+        );
+        assert!(
+            !app.poll_selector_inbox(),
+            "the picker opened before the refresh: nothing from the server can have landed yet"
         );
     }
 
