@@ -638,6 +638,17 @@ mod tests {
             .collect()
     }
 
+    /// One registry for the whole test process, and a tick kills the biggest run
+    /// in it. A test that registers a run takes this lock, so the registry holds
+    /// only its own: without it, two tests that each register a fake run of the
+    /// same size made the tick pick whichever came first — and when the loser was
+    /// `run-safe`, a run whose pid is this very test binary, the tick SIGKILLed
+    /// the suite (seen 06-12 while the lote ran, once in six).
+    fn registry_turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
 
@@ -821,6 +832,7 @@ mod tests {
 
     #[test]
     fn a_run_leaves_the_registry_when_it_ends() {
+        let _turn = registry_turn();
         let slot = register("run-that-ends".into(), std::process::id(), None);
         assert!(registered_ids().contains(&"run-that-ends".to_string()));
         drop(slot);
@@ -831,6 +843,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_run_that_already_finished_is_not_marked_killed() {
+        let _turn = registry_turn();
         // The command exited between the measurement and the kill: nothing is
         // marked, because its answer must not blame a watchdog that never hit
         // it. A reaped pid (no /proc entry) and an unreaped zombie both count
@@ -854,6 +867,7 @@ mod tests {
 
     #[test]
     fn the_run_reports_its_own_kill() {
+        let _turn = registry_turn();
         let slot = register("run-reported".into(), std::process::id(), None);
         assert!(!slot.was_killed());
         assert!(!kill_registered("run-reported-but-never-registered"));
@@ -864,10 +878,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_watchdog_kills_the_biggest_run_and_leaves_everything_else_alone() {
+        let _turn = registry_turn();
         // A fake run: a real process to kill, and a real cgroup folder whose
         // `memory.stat` claims 900 MiB. No memory is filled — the number is a
-        // file — and the run is the biggest in this registry, whatever other
-        // tests are running.
+        // file — and it is the only run in the registry, because this test holds
+        // `registry_turn`.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("memory.stat"), "anon 943718400\n").unwrap();
         let mut victim = std::process::Command::new("sleep")
@@ -915,6 +930,7 @@ mod tests {
 
     #[test]
     fn a_machine_with_room_to_breathe_does_not_touch_the_registry() {
+        let _turn = registry_turn();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("memory.stat"), "anon 943718400\n").unwrap();
         let slot = register(
