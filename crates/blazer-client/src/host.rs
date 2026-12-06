@@ -10967,7 +10967,36 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let pid = pid.expect("the command must have started");
+        let pid = match pid {
+            Some(pid) => pid,
+            // Five seconds of nothing is not one failure but three: the
+            // call never reached the tool, the tool refused it (a permission
+            // card nobody answers is auto-rejected in a headless host), or
+            // `bash` did not start. The agent's own lines tell them apart, and
+            // without them the next run is spent guessing (lote 121).
+            None => {
+                let trail = host
+                    .show(&name, None)
+                    .map(|(_, events)| {
+                        let mut lines: Vec<String> = events
+                            .iter()
+                            .rev()
+                            .take(8)
+                            .map(|event| {
+                                let text: String = event.text.chars().take(120).collect();
+                                match event.tool.as_deref() {
+                                    Some(tool) => format!("{} [{}] {}", event.kind, tool, text),
+                                    None => format!("{} {}", event.kind, text),
+                                }
+                            })
+                            .collect();
+                        lines.reverse();
+                        lines.join(" | ")
+                    })
+                    .unwrap_or_else(|| "the host kept no trace of this agent".into());
+                panic!("the command must have started; the agent's trace: {trail}");
+            }
+        };
         assert!(alive(pid), "the command must be running before the stop");
 
         host.stop(&name).unwrap();
