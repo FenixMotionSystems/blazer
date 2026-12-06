@@ -195,6 +195,7 @@ impl App {
         );
         config.stream_limits = Self::stream_limits_for(connection, &llm.endpoint);
         Self::apply_declared_media(connection, &llm.model, &mut config);
+        Self::apply_model_sampling(connection, &llm.model, &mut config);
         config
     }
 
@@ -243,6 +244,41 @@ impl App {
             Some(entry) => blazer_common::llm::stream_limits_for_entry(&entry),
             None => blazer_common::stream_guard::StreamLimits::for_endpoint(None, endpoint),
         }
+    }
+
+    /// The model's own `modelSampling` block, from the provider entry this
+    /// connection points at, with `modelTemperatures`/`modelTopP` read as the
+    /// same layer.
+    ///
+    /// A turn built from the catalogue (`provider_config_for_entry`) gets the
+    /// block on its own, but the person's own turn is built here — from the
+    /// connection — so without this step the block would configure every
+    /// surface except the one it exists for. The catalogue is read through its
+    /// shared, fingerprint-keyed cache, so an edit to `providers.json` reaches
+    /// the next turn without a restart.
+    fn apply_model_sampling(
+        connection: &BlazerClientTomlConnection,
+        model: &str,
+        config: &mut ProviderConfig,
+    ) {
+        let Some(id) = Self::current_client_direct_provider_id_for(connection) else {
+            return;
+        };
+        let cwd = std::env::current_dir().ok();
+        let wanted = blazer_common::models_dev::normalize_provider_id(&id);
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
+        let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
+            return;
+        };
+        config.model_sampling = entry
+            .model_sampling
+            .get(model)
+            .cloned()
+            .unwrap_or_default()
+            .with_legacy_values(
+                entry.model_temperatures.get(model).copied(),
+                entry.model_top_p.get(model).copied(),
+            );
     }
 
     /// `resolved_direct_provider_config_for`, against `self.connection_snapshot`.

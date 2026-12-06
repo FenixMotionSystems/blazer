@@ -181,7 +181,7 @@ impl Serialize for ModelSampling {
 
 impl<'de> Deserialize<'de> for ModelSampling {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
         use std::fmt;
 
         struct V;
@@ -339,34 +339,85 @@ impl SamplingSupport {
         }
         out
     }
-
-    fn with(mut self, field: SamplingField, allowed: bool) -> Self {
-        match field {
-            SamplingField::Temperature => self.temperature = allowed,
-            SamplingField::TopP => self.top_p = allowed,
-            SamplingField::TopK => self.top_k = allowed,
-            SamplingField::MinP => self.min_p = allowed,
-            SamplingField::PresencePenalty => self.presence_penalty = allowed,
-            SamplingField::FrequencyPenalty => self.frequency_penalty = allowed,
-            SamplingField::RepeatPenalty => self.repeat_penalty = allowed,
-        }
-        self
-    }
 }
 
 /// What `provider` accepts, for this model.
 ///
 /// A local endpoint accepts everything and is answered first: it is the case
 /// the block exists for, and no cloud rule has any business restricting what a
-/// runtime on this machine takes.
-pub fn sampling_support(
-    provider: &crate::llm::ProviderConfig,
-    model: &str,
-) -> SamplingSupport {
+/// runtime on this machine takes. Everything below is a table of things their
+/// own documentation declares, and a host nobody wrote down keeps exactly the
+/// fields Blazer sent it before this table existed — a filter that started
+/// dropping `top_k` from every relay would be a regression dressed as a rule.
+pub fn sampling_support(provider: &crate::llm::ProviderConfig, model: &str) -> SamplingSupport {
+    use SamplingField::*;
+
     if crate::stream_guard::endpoint_is_local(&provider.base_url) {
         return SamplingSupport::ALL;
     }
-    unimplemented!("sampling_support")
+    let id = model.trim().to_ascii_lowercase();
+    match provider.provider {
+        // The Messages API takes temperature, top_p and top_k, and none of the
+        // penalty knobs: `min_p` and `repeat_penalty` are llama.cpp's, and
+        // `presence_penalty`/`frequency_penalty` are OpenAI's.
+        crate::llm::ProviderKind::AnthropicCompat => SamplingSupport::only(&[Temperature, TopP, TopK]),
+        // The Responses API takes `temperature` and `top_p` for a model that
+        // does not reason. The plan's restricted variant refuses both outright,
+        // and every model it serves reasons: there is nothing to express.
+        crate::llm::ProviderKind::OpenAiResponses => {
+            if provider.chatgpt_plan || crate::reasoning::is_openai_reasoning_family(&id) {
+                SamplingSupport::NONE
+            } else {
+                SamplingSupport::only(&[Temperature, TopP])
+            }
+        }
+        crate::llm::ProviderKind::OpenAiCompat => {
+            let host = host_of(&provider.base_url);
+            if host.contains("api.openai.com") || host.contains(".openai.azure.com") {
+                // A reasoning model refuses the whole set, penalties included,
+                // and says so in the 400 that names them.
+                if crate::reasoning::is_openai_reasoning_family(&id) {
+                    return SamplingSupport::NONE;
+                }
+                return SamplingSupport::only(&[Temperature, TopP, PresencePenalty, FrequencyPenalty]);
+            }
+            // DeepSeek and Mistral document `temperature`, `top_p` and the two
+            // penalties, and neither has `top_k` or `min_p`. Mistral is also
+            // the host that answers an undeclared field with a 422.
+            if host.contains("deepseek") || host.contains("mistral.ai") {
+                return SamplingSupport::only(&[Temperature, TopP, PresencePenalty, FrequencyPenalty]);
+            }
+            // OpenRouter forwards the llama.cpp-shaped knobs to the upstream
+            // provider; its name for the repetition knob is a different field
+            // (`repetition_penalty`), which Blazer does not send.
+            if host.contains("openrouter.ai") {
+                return SamplingSupport::only(&[
+                    Temperature,
+                    TopP,
+                    TopK,
+                    MinP,
+                    PresencePenalty,
+                    FrequencyPenalty,
+                ]);
+            }
+            // Nobody described this host: the same set it was sent yesterday.
+            SamplingSupport::only(&[
+                Temperature,
+                TopP,
+                TopK,
+                MinP,
+                PresencePenalty,
+                FrequencyPenalty,
+            ])
+        }
+    }
+}
+
+fn host_of(base_url: &str) -> String {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| base_url.trim().to_ascii_lowercase())
 }
 
 /// Drop the values this endpoint will not take, saying so ONCE per endpoint and
@@ -429,7 +480,40 @@ pub fn resolve_turn_sampling(
     provider: &SamplingParams,
     family: &crate::llm::FamilySamplingDefaults,
 ) -> SamplingParams {
-    unimplemented!("resolve_turn_sampling")
+    // Built from the bottom up, so the code reads in the opposite order to the
+    // list above: what a layer says wins over everything laid down before it.
+    let mut out = SamplingParams::from(*family);
+    out.overlay(provider);
+    if let Some(card) = card {
+        out.overlay(&SamplingParams::from(*card));
+    }
+    out.overlay(model_layer);
+    out.overlay(request);
+    out
+}
+
+impl From<crate::llm::FamilySamplingDefaults> for SamplingParams {
+    fn from(family: crate::llm::FamilySamplingDefaults) -> Self {
+        SamplingParams {
+            temperature: family.temperature,
+            top_p: family.top_p,
+            top_k: family.top_k,
+            ..Default::default()
+        }
+    }
+}
+
+impl From<crate::reasoning::ModeSampling> for SamplingParams {
+    fn from(card: crate::reasoning::ModeSampling) -> Self {
+        SamplingParams {
+            temperature: card.temperature,
+            top_p: card.top_p,
+            top_k: card.top_k,
+            min_p: card.min_p,
+            presence_penalty: card.presence_penalty,
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]

@@ -522,6 +522,14 @@ pub struct LlmConfig {
     /// `model_temperatures`.
     #[serde(default)]
     pub model_top_p: BTreeMap<String, f32>,
+    /// Every sampling knob this provider's models take, keyed by model id and
+    /// split by mode (`thinking`/`plain`, or a shared block that answers for
+    /// both). Persisted to providers.json as `modelSampling`; in the TOML it is
+    /// `model_sampling`. This is the layer that makes a local model fully
+    /// configurable without a rebuild — see
+    /// `blazer_common::sampling::resolve_turn_sampling` for where it sits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_sampling: BTreeMap<String, blazer_common::sampling::ModelSampling>,
     /// Per-model stop sequences, keyed by model id. Beats the provider-wide
     /// `stop_sequences` above. No family-table fallback for this one — only
     /// per model, only when set.
@@ -763,11 +771,12 @@ impl LlmConfig {
     }
 
     /// Resolved (temperature, top_p, top_k, stop_sequences) for the active
-    /// model: per-model override > provider-wide value (unless it is exactly
-    /// the old baked-in 0.2/0.95/`<|im_end|>` triple, treated as never set)
-    /// > family table > omitted. The single choke point both branches of
-    /// `to_provider_config_for` go through — see
-    /// `blazer_common::llm::resolve_sampling` for the precedence rule itself.
+    /// model: provider-wide value (unless it is exactly the old baked-in
+    /// 0.2/0.95/`<|im_end|>` triple, treated as never set) > family table >
+    /// omitted. The single choke point both branches of `to_provider_config_for`
+    /// go through — see `blazer_common::llm::resolve_sampling`. The per-model
+    /// layer (`modelSampling`) is above all of this and is resolved per turn, by
+    /// mode, in `model_sampling_for_active_model` + `turn_sampling`.
     pub fn sampling_for_active_model(
         &self,
     ) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
@@ -781,10 +790,30 @@ impl LlmConfig {
             self.temperature,
             self.top_p,
             &self.stop_sequences,
-            &self.model_temperatures,
-            &self.model_top_p,
             &self.model_stop_sequences,
         )
+    }
+
+    /// The active model's own `modelSampling` block, both modes, with the older
+    /// per-model maps (`modelTemperatures`/`modelTopP`) read as the same layer:
+    /// a file written before this block existed keeps meaning what it meant.
+    pub fn model_sampling_for_active_model(&self) -> blazer_common::sampling::ModelSampling {
+        let Some(model) = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return blazer_common::sampling::ModelSampling::default();
+        };
+        self.model_sampling
+            .get(model)
+            .cloned()
+            .unwrap_or_default()
+            .with_legacy_values(
+                Self::lookup_model_value(&self.model_temperatures, model),
+                Self::lookup_model_value(&self.model_top_p, model),
+            )
     }
 
     pub fn vision_supported_for_active_model(&self) -> bool {
@@ -1112,6 +1141,7 @@ impl LlmConfig {
                     max_tokens: self.max_output_tokens_for_active_model(),
                     top_p,
                     top_k,
+                    model_sampling: self.model_sampling_for_active_model(),
                     stop_sequences: stop_sequences.clone(),
                     reasoning_effort: self.reasoning_effort_for_active_model(),
                     vision_supported: self.vision_supported_for_active_model(),
@@ -1146,6 +1176,7 @@ impl LlmConfig {
             max_tokens: self.max_output_tokens_for_active_model(),
             top_p,
             top_k,
+            model_sampling: self.model_sampling_for_active_model(),
             stop_sequences,
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
@@ -1307,6 +1338,7 @@ impl LlmConfig {
         config.slot_cache_max_gb = entry.slot_cache_max_gb;
         config.model_temperatures = entry.model_temperatures;
         config.model_top_p = entry.model_top_p;
+        config.model_sampling = entry.model_sampling;
         config.model_stop_sequences = entry.model_stop_sequences;
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
         config.model_tool_call = entry.model_tool_call;
@@ -1425,6 +1457,7 @@ impl Default for LlmConfig {
             slot_cache_max_gb: None,
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
+            model_sampling: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: true,

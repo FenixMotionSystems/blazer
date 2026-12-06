@@ -3233,6 +3233,7 @@ impl BackendManager {
                 slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
@@ -3289,6 +3290,7 @@ impl BackendManager {
                 slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
@@ -3927,6 +3929,7 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         slot_cache_max_gb: config.slot_cache_max_gb,
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
+        model_sampling: config.model_sampling.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
         model_tool_modes: config
             .model_tool_modes

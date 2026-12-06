@@ -789,9 +789,15 @@ pub struct ProviderConfig {
     /// Same "omit when unset" rule as `temperature`.
     pub top_p: Option<f32>,
     /// Same "omit when unset" rule as `temperature`. Only ever comes from the
-    /// family table (`resolve_sampling`) — there is no per-model or
-    /// provider-level user-facing knob for it yet.
+    /// family table (`resolve_sampling`) or the model's own `modelSampling`
+    /// block — there is no provider-level user-facing knob for it.
     pub top_k: Option<u32>,
+    /// The `modelSampling` block of the model this config runs, both modes
+    /// included: the turn picks its own (`for_mode(thinking)`). Filled from the
+    /// provider entry by `provider_config_for_entry` and the server's
+    /// `LlmConfig::to_provider_config_for`, with `modelTemperatures`/`modelTopP`
+    /// folded in as the same layer. See [`Self::turn_sampling`].
+    pub model_sampling: crate::sampling::ModelSampling,
     /// Only ever sent when a model or provider explicitly set one. No
     /// built-in default list — see `resolve_sampling`.
     pub stop_sequences: Vec<String>,
@@ -1178,6 +1184,14 @@ pub struct DirectProviderCatalogEntry {
     /// `model_temperatures`.
     #[serde(default)]
     pub model_top_p: BTreeMap<String, f32>,
+    /// Every sampling knob this provider's models take, keyed by model id and
+    /// split by mode (`thinking` / `plain`, or a shared block that answers for
+    /// both). This is the layer that makes a local model fully configurable
+    /// without a rebuild; `modelTemperatures`/`modelTopP` above are read as the
+    /// same layer, so a file written before this existed keeps its values. See
+    /// `sampling::resolve_turn_sampling` for where it sits in the precedence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_sampling: BTreeMap<String, crate::sampling::ModelSampling>,
     /// Per-model stop sequences, keyed by model id. Beats the provider-wide
     /// `stop_sequences` above. Unlike temperature/top_p there is no family-
     /// table fallback for this — only per model, only when set.
@@ -1513,10 +1527,25 @@ pub fn provider_config_for_entry(
         entry.temperature,
         entry.top_p,
         &entry.stop_sequences,
-        &entry.model_temperatures,
-        &entry.model_top_p,
         &entry.model_stop_sequences,
     );
+
+    // The model's own block, for both modes, with the older per-model maps read
+    // as the same layer. The turn picks its mode at request time.
+    let model_sampling = model
+        .as_deref()
+        .map(|name| {
+            entry
+                .model_sampling
+                .get(name)
+                .cloned()
+                .unwrap_or_default()
+                .with_legacy_values(
+                    entry.model_temperatures.get(name).copied(),
+                    entry.model_top_p.get(name).copied(),
+                )
+        })
+        .unwrap_or_default();
 
     ProviderConfig {
         provider: entry
@@ -1546,6 +1575,7 @@ pub fn provider_config_for_entry(
         temperature,
         top_p,
         top_k,
+        model_sampling,
         // Per-model beats the provider-wide cap, same precedence the pickers use.
         max_tokens: per_model(&entry.model_output_tokens).or(entry.max_tokens),
         stop_sequences,
@@ -1666,6 +1696,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             stop_sequences: Vec::new(),
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
+            model_sampling: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
@@ -2448,28 +2479,26 @@ pub fn family_sampling_defaults(model_name: &str) -> FamilySamplingDefaults {
 /// Resolve the sampling triple (temperature, top_p, top_k, stop_sequences)
 /// that a `ProviderConfig` carries, given everything a provider entry can
 /// declare. Shared by `provider_config_for_entry` (client-side
-/// `DirectProviderCatalogEntry`) and blazer-server's `LlmConfig`, so the
-/// precedence rule lives in exactly one place:
+/// `DirectProviderCatalogEntry`) and blazer-server's `LlmConfig`:
 ///
-///   1. Per-model value (`model_temperatures`/`model_top_p`/`model_stop_sequences`).
-///   2. Provider-wide value — UNLESS it is exactly the old baked-in triple
+///   1. Provider-wide value — UNLESS it is exactly the old baked-in triple
 ///      (`is_legacy_baked_sampling`), which is treated as never set.
-///   3. Family table (`family_sampling_defaults`), temperature/top_p/top_k only —
+///   2. Family table (`family_sampling_defaults`), temperature/top_p/top_k only —
 ///      stop sequences never get a family default (rule: only per model, only
 ///      when set, no default list anywhere).
-///   4. Omitted (`None` / empty vec).
+///   3. Omitted (`None` / empty vec).
 ///
-/// This is the ONE place `temperature`/`top_p`/`top_k`/`stop_sequences` get
-/// filled in when a `ProviderConfig` is built; per-request overrides
-/// (`ChatInput`, TOML `request_options`) are layered on top of the result by
-/// the clients/relay, not here.
+/// The per-model layer — `modelSampling`, with `modelTemperatures`/`modelTopP`
+/// read as the same layer, and `modelStopSequences` — is NOT applied here: it
+/// sits above the family card and is resolved per turn, by mode, in
+/// [`ProviderConfig::turn_sampling`] (`sampling::resolve_turn_sampling`). Only
+/// stop sequences are per model at this stage, because no card or family table
+/// ever names one.
 pub fn resolve_sampling(
     model: Option<&str>,
     provider_temperature: Option<f32>,
     provider_top_p: Option<f32>,
     provider_stop_sequences: &[String],
-    model_temperatures: &std::collections::BTreeMap<String, f32>,
-    model_top_p: &std::collections::BTreeMap<String, f32>,
     model_stop_sequences: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
     let legacy = is_legacy_baked_sampling(
@@ -2483,20 +2512,74 @@ pub fn resolve_sampling(
 
     let family = model.map(family_sampling_defaults).unwrap_or_default();
 
-    let temperature = model
-        .and_then(|m| model_temperatures.get(m).copied())
-        .or(provider_temperature)
-        .or(family.temperature);
-    let top_p = model
-        .and_then(|m| model_top_p.get(m).copied())
-        .or(provider_top_p)
-        .or(family.top_p);
+    let temperature = provider_temperature.or(family.temperature);
+    let top_p = provider_top_p.or(family.top_p);
     let top_k = family.top_k;
     let stop_sequences = model
         .and_then(|m| model_stop_sequences.get(m).cloned())
         .unwrap_or_else(|| provider_stop_sequences.to_vec());
 
     (temperature, top_p, top_k, stop_sequences)
+}
+
+impl ProviderConfig {
+    /// The sampling one turn runs with, every layer included and every field
+    /// decided on its own: the request (where the agent profile and the TUI's
+    /// generation settings land, because the loop copies them into
+    /// `ChatInput`), then the model's `modelSampling` block for this mode, then
+    /// the family card, then this provider's own values, then the family table.
+    ///
+    /// `model` is the id the request names: it keys the model block and the
+    /// family table, and it is what the card is looked up by. The order itself
+    /// lives in [`crate::sampling::resolve_turn_sampling`]; this is only the
+    /// bridge between it and a `ChatInput`.
+    pub fn turn_sampling(
+        &self,
+        model: &str,
+        input: &ChatInput,
+        thinking: bool,
+    ) -> crate::sampling::SamplingParams {
+        let request = crate::sampling::SamplingParams {
+            temperature: input.temperature,
+            top_p: input.top_p,
+            top_k: input.top_k,
+            min_p: input.min_p,
+            presence_penalty: input.presence_penalty,
+            // No per-request field for these two: they are a model's
+            // configuration, not something a caller asks for mid-turn.
+            ..Default::default()
+        };
+        let model_layer = self.model_sampling.for_mode(thinking);
+        let card = crate::reasoning::sampling_for_mode(model, thinking);
+        let provider = crate::sampling::SamplingParams {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            ..Default::default()
+        };
+        crate::sampling::resolve_turn_sampling(
+            &request,
+            &model_layer,
+            card.as_ref(),
+            &provider,
+            &family_sampling_defaults(model),
+        )
+    }
+
+    /// Which of those values this endpoint will actually take, and the filter
+    /// that drops the rest with one line in the log. Every client that puts
+    /// sampling on the wire goes through both.
+    pub fn accepted_sampling(
+        &self,
+        model: &str,
+        values: crate::sampling::SamplingParams,
+    ) -> crate::sampling::SamplingParams {
+        crate::sampling::enforce_support(
+            values,
+            crate::sampling::sampling_support(self, model),
+            &self.base_url,
+        )
+    }
 }
 
 impl Default for ProviderConfig {
@@ -2516,6 +2599,7 @@ impl Default for ProviderConfig {
             max_tokens: None,
             top_p: None,
             top_k: None,
+            model_sampling: crate::sampling::ModelSampling::default(),
             stop_sequences: Vec::new(),
             reasoning_effort: None,
             vision_supported: true,
@@ -4030,30 +4114,23 @@ impl LlmProvider for OpenAiCompatClient {
             reasoning_effort.as_deref().map(str::trim),
             Some("none") | Some("off")
         );
-        // A card's numbers beat the provider-wide ones: a temperature written
-        // for the model this endpoint used to serve is exactly what made Qwen4
-        // loop (Qwen's own docs warn about low temperatures on this family).
-        // A request-level value still wins, and a model without a card keeps
-        // `resolve_sampling`'s answer untouched.
-        let card_sampling = crate::reasoning::sampling_for_mode(&model, thinking);
-        let temperature = input
-            .temperature
-            .or(card_sampling.and_then(|sampling| sampling.temperature))
-            .or(self.config.temperature);
-        let top_p = input
-            .top_p
-            .or(card_sampling.and_then(|sampling| sampling.top_p))
-            .or(self.config.top_p);
-        let top_k = input
-            .top_k
-            .or(card_sampling.and_then(|sampling| sampling.top_k))
-            .or(self.config.top_k);
-        let presence_penalty = input
-            .presence_penalty
-            .or(card_sampling.and_then(|sampling| sampling.presence_penalty));
-        let min_p = input
-            .min_p
-            .or(card_sampling.and_then(|sampling| sampling.min_p));
+        // Every layer, field by field, in the one order that is written down:
+        // request (and the agent profile the loop folded into it) → this model's
+        // `modelSampling` block for this mode → the family card → the provider's
+        // own values → the family table. See `ProviderConfig::turn_sampling`.
+        //
+        // Then the endpoint's own table: a value the API would refuse is dropped
+        // before it reaches the body, with one line in the log saying so.
+        let sampling = self
+            .config
+            .accepted_sampling(&model, self.config.turn_sampling(&model, &input, thinking));
+        let temperature = sampling.temperature;
+        let top_p = sampling.top_p;
+        let top_k = sampling.top_k;
+        let presence_penalty = sampling.presence_penalty;
+        let min_p = sampling.min_p;
+        let frequency_penalty = sampling.frequency_penalty;
+        let repeat_penalty = sampling.repeat_penalty;
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let stop = self.config.stop_sequences.clone();
         let vision_flag = Arc::clone(&self.vision_supported);
@@ -4242,6 +4319,17 @@ impl LlmProvider for OpenAiCompatClient {
                     }
                     if let Some(min_p) = min_p {
                         body["min_p"] = serde_json::Value::from(min_p);
+                    }
+                    // The two penalty knobs the block added. Only a model whose
+                    // configuration names them sends them, and the endpoint's
+                    // table above has already dropped the ones it refuses:
+                    // `repeat_penalty` is llama.cpp's name, `frequency_penalty`
+                    // is the OpenAI one, and a local runtime takes both.
+                    if let Some(frequency_penalty) = frequency_penalty {
+                        body["frequency_penalty"] = serde_json::Value::from(frequency_penalty);
+                    }
+                    if let Some(repeat_penalty) = repeat_penalty {
+                        body["repeat_penalty"] = serde_json::Value::from(repeat_penalty);
                     }
                     if let Some(ref kwargs) = input.chat_template_kwargs {
                         // Merge, key by key, instead of replacing the object:
@@ -6137,6 +6225,13 @@ struct AnthropicRequest<'a> {
     /// table) declared one — see `blazer_common::llm::resolve_sampling`.
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    /// The two truncation filters this API does accept, when the model's own
+    /// block (or any layer above it) names them. Omitted rather than defaulted,
+    /// same rule as `temperature`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
     stream: bool,
 }
 
@@ -6316,7 +6411,6 @@ impl LlmProvider for AnthropicCompatClient {
         let url = self.messages_url();
         let model = self.model();
         input.apply_image_request_limits();
-        let temperature = input.temperature.or(self.config.temperature);
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();
@@ -6333,6 +6427,29 @@ impl LlmProvider for AnthropicCompatClient {
             .clone()
             .filter(|effort| !effort.trim().is_empty())
             .or_else(|| self.config.reasoning_effort.clone());
+        // The same chain the Chat Completions path runs (see
+        // `ProviderConfig::turn_sampling`), then what this API will take.
+        // Extended thinking is the exception on this endpoint: it pins
+        // temperature to 1 and does not read `top_p`/`top_k`, so a request that
+        // thinks carries no sampling at all — sending one is a 400, not a
+        // preference.
+        let thinking = !matches!(
+            reasoning_effort.as_deref().map(str::trim),
+            Some("none") | Some("off")
+        );
+        let support = if thinking {
+            crate::sampling::SamplingSupport::NONE
+        } else {
+            crate::sampling::sampling_support(&self.config, &model)
+        };
+        let sampling = crate::sampling::enforce_support(
+            self.config.turn_sampling(&model, &input, thinking),
+            support,
+            &self.config.base_url,
+        );
+        let temperature = sampling.temperature;
+        let top_p = sampling.top_p;
+        let top_k = sampling.top_k;
         // The round-trip toggle, with its one hard exception: on Anthropic
         // with native tools, `preserve_reasoning` is NOT a toggle, because
         // "off" means the API refuses the turn — every assistant message must
@@ -6383,6 +6500,8 @@ impl LlmProvider for AnthropicCompatClient {
                 system,
                 messages,
                 temperature,
+                top_p,
+                top_k,
                 stream: true,
             };
             let mut body = match serde_json::to_value(&typed) {
@@ -7382,74 +7501,56 @@ mod native_tool_tests {
     // ── resolve_sampling precedence ─────────────────────────────────────────
 
     #[test]
-    fn resolve_sampling_precedence_model_beats_provider_beats_family_beats_omitted() {
-        let mut model_temperatures = std::collections::BTreeMap::new();
-        model_temperatures.insert("ornith-1.0-35b".to_string(), 0.4_f32);
-        let model_top_p = std::collections::BTreeMap::new();
-        let model_stop = std::collections::BTreeMap::new();
+    fn resolve_sampling_precedence_provider_beats_family_beats_omitted() {
+        let no_stops: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
 
-        // 1) Per-model wins over everything, including the family table.
+        // 1) Provider-level set and not the legacy triple → wins over the
+        // family table, which has numbers for this model.
         let (temperature, top_p, top_k, _stop) = resolve_sampling(
             Some("ornith-1.0-35b"),
-            Some(0.9), // provider-level, would otherwise apply
+            Some(0.9), // provider-level, would otherwise be the family's 0.6
             None,
             &[],
-            &model_temperatures,
-            &model_top_p,
-            &model_stop,
+            &no_stops,
         );
-        assert_eq!(temperature, Some(0.4));
-        // top_p: no per-model, no provider-level → falls to the family table.
+        assert_eq!(temperature, Some(0.9));
+        // top_p: no provider-level → falls to the family table.
         assert_eq!(top_p, Some(0.95));
         assert_eq!(top_k, Some(20));
 
-        // 2) No per-model, provider-level set and not the legacy triple → wins
-        // over the family table.
-        let (temperature, _top_p, _top_k, _stop) = resolve_sampling(
-            Some("ornith-1.0-35b"),
-            Some(0.9),
-            None,
-            &[],
-            &std::collections::BTreeMap::new(),
-            &model_top_p,
-            &model_stop,
-        );
-        assert_eq!(temperature, Some(0.9));
-
-        // 3) Nothing per-model or provider-level → the family table.
-        let (temperature, top_p, top_k, _stop) = resolve_sampling(
-            Some("ornith-1.0-35b"),
-            None,
-            None,
-            &[],
-            &std::collections::BTreeMap::new(),
-            &model_top_p,
-            &model_stop,
-        );
+        // 2) Nothing provider-level → the family table.
+        let (temperature, top_p, top_k, _stop) =
+            resolve_sampling(Some("ornith-1.0-35b"), None, None, &[], &no_stops);
         assert_eq!(temperature, Some(0.6));
         assert_eq!(top_p, Some(0.95));
         assert_eq!(top_k, Some(20));
 
-        // 4) An unknown model with nothing set anywhere → fully omitted.
-        let (temperature, top_p, top_k, stop) = resolve_sampling(
-            Some("some-unheard-of-model"),
-            None,
-            None,
-            &[],
-            &std::collections::BTreeMap::new(),
-            &model_top_p,
-            &model_stop,
-        );
+        // 3) An unknown model with nothing set anywhere → fully omitted.
+        let (temperature, top_p, top_k, stop) =
+            resolve_sampling(Some("some-unheard-of-model"), None, None, &[], &no_stops);
         assert_eq!(temperature, None);
         assert_eq!(top_p, None);
         assert_eq!(top_k, None);
         assert!(stop.is_empty());
     }
 
+    /// The per-model layer is NOT here any more: it sits above the family card
+    /// and is resolved per turn by mode (`sampling::resolve_turn_sampling`).
+    /// What this function answers is the provider's own numbers, so a model map
+    /// cannot change them.
+    #[test]
+    fn resolve_sampling_no_longer_answers_with_the_per_model_layer() {
+        let no_stops: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let (temperature, top_p, _top_k, _stop) =
+            resolve_sampling(Some("ornith-1.0-35b"), Some(0.2), None, &[], &no_stops);
+        assert_eq!(temperature, Some(0.2));
+        assert_eq!(top_p, Some(0.95));
+    }
+
     #[test]
     fn resolve_sampling_treats_the_legacy_triple_as_unset_but_keeps_real_values() {
-        let no_temps: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
-        let no_top_p: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
         let no_stops: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
 
@@ -7460,8 +7561,6 @@ mod native_tool_tests {
             Some(0.2),
             Some(0.95),
             &["<|im_end|>".to_string()],
-            &no_temps,
-            &no_top_p,
             &no_stops,
         );
         assert_eq!(temperature, None);
@@ -7475,8 +7574,6 @@ mod native_tool_tests {
             Some(0.6),
             Some(0.95),
             &["<|end|>".to_string()],
-            &no_temps,
-            &no_top_p,
             &no_stops,
         );
         assert_eq!(temperature, Some(0.6));
@@ -7489,19 +7586,10 @@ mod native_tool_tests {
         // Rule: stop sequences are only ever per-model or provider-level —
         // never a family default, even for a family whose temperature/top_p
         // ARE defaulted (ornith/qwen3.5).
-        let no_temps: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
-        let no_top_p: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
         let no_stops: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
-        let (_t, _p, _k, stop) = resolve_sampling(
-            Some("ornith-1.0-35b"),
-            None,
-            None,
-            &[],
-            &no_temps,
-            &no_top_p,
-            &no_stops,
-        );
+        let (_t, _p, _k, stop) =
+            resolve_sampling(Some("ornith-1.0-35b"), None, None, &[], &no_stops);
         assert!(stop.is_empty());
     }
 
@@ -10394,6 +10482,129 @@ mod native_tool_tests {
         assert_eq!(body["temperature"].as_f64(), Some(0.2_f32 as f64), "{body}");
         assert!(body.get("top_k").is_none(), "{body}");
         assert!(body.get("presence_penalty").is_none(), "{body}");
+    }
+
+    /// The model's own block beats the card. This is the whole point of the
+    /// lot: the card is a built-in recommendation, and a person who wrote the
+    /// numbers down for this model must win over it — without a rebuild.
+    #[tokio::test]
+    async fn a_models_own_sampling_block_beats_the_family_card() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "piensa")],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let block: crate::sampling::ModelSampling = serde_json::from_str(
+            r#"{"thinking": {"temperature": 0.9, "top_p": 0.85, "top_k": 40, "min_p": 0.02}}"#,
+        )
+        .expect("the block parses");
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            model_sampling: block,
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["temperature"].as_f64(), Some(0.9_f32 as f64), "{body}");
+        assert_eq!(body["top_p"].as_f64(), Some(0.85_f32 as f64), "{body}");
+        assert_eq!(body["top_k"], 40, "the block's top_k, not the card's 20: {body}");
+        assert_eq!(body["min_p"].as_f64(), Some(0.02_f32 as f64), "{body}");
+        // The card's presence penalty is not repeated by the block, so it still
+        // answers for the field the block left empty — a layer that says
+        // nothing does not vote.
+        assert_eq!(body.get("presence_penalty").and_then(|v| v.as_f64()), Some(0.0), "{body}");
+    }
+
+    /// The same model, not thinking: the other half of the block answers, and
+    /// the card's number for that mode is the one it replaces.
+    #[tokio::test]
+    async fn the_other_mode_of_the_block_answers_when_the_turn_does_not_think() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "contesta")],
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        };
+        let block: crate::sampling::ModelSampling = serde_json::from_str(
+            r#"{"thinking": {"temperature": 1.0}, "plain": {"temperature": 0.55, "presence_penalty": 0.4}}"#,
+        )
+        .expect("the block parses");
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            model_sampling: block,
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["temperature"].as_f64(), Some(0.55_f32 as f64), "{body}");
+        assert_eq!(
+            body["presence_penalty"].as_f64(),
+            Some(0.4_f32 as f64),
+            "the block's penalty, not the card's 1.5: {body}"
+        );
+    }
+
+    /// The request still wins over the block, field by field: `/model` and an
+    /// agent profile are the layers above, and the loop folds both into
+    /// `ChatInput` before the call.
+    #[tokio::test]
+    async fn the_request_still_beats_the_models_own_block() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "piensa")],
+            reasoning_effort: Some("high".into()),
+            temperature: Some(0.31),
+            ..Default::default()
+        };
+        let block: crate::sampling::ModelSampling =
+            serde_json::from_str(r#"{"temperature": 0.9, "top_k": 33}"#).expect("parses");
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            model_sampling: block,
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["temperature"].as_f64(), Some(0.31_f32 as f64), "{body}");
+        assert_eq!(body["top_k"], 33, "the block still answers for top_k: {body}");
+    }
+
+    /// The two knobs the block added reach the wire on an endpoint that takes
+    /// them — a local runtime takes both.
+    #[tokio::test]
+    async fn the_penalty_knobs_reach_a_local_endpoint() {
+        let (base_url, server) = spawn_sse_server_with_props(OPENAI_PLAIN_SSE, QWEN4_PROPS).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hola")],
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        };
+        let block: crate::sampling::ModelSampling = serde_json::from_str(
+            r#"{"frequency_penalty": 0.3, "repeat_penalty": 1.05, "temperature": 0.7}"#,
+        )
+        .expect("parses");
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("qwen4-35b-a3b".into()),
+            model_sampling: block,
+            ..test_config(base_url)
+        });
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["frequency_penalty"].as_f64(),
+            Some(0.3_f32 as f64),
+            "{body}"
+        );
+        assert_eq!(
+            body["repeat_penalty"].as_f64(),
+            Some(1.05_f32 as f64),
+            "{body}"
+        );
     }
 
     /// A per-request `chat_template_kwargs` -- the loop's own `enable_thinking`
