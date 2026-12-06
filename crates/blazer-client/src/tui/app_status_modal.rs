@@ -833,6 +833,33 @@ mod tests {
         }
     }
 
+    /// The provider's own `usage` is the context figure. A session whose
+    /// estimate says one thing and whose provider counted another publishes the
+    /// provider's (P8, lote 115).
+    #[test]
+    fn the_providers_own_count_rules_the_context_row() {
+        let mut app = App::default();
+        // What the estimate would publish with no `usage` in hand.
+        let estimated = app.build_status_report().used;
+
+        app.last_input_tokens = estimated + 10_000;
+        app.last_output_tokens = 12;
+        let report = app.build_status_report();
+
+        assert!(report.real, "the provider answered with its own usage");
+        assert_eq!(
+            report.used,
+            estimated + 10_000,
+            "when the provider reports `usage`, that is the context figure — \
+             not the estimate, however far apart they are"
+        );
+        assert_eq!(
+            report.system_tokens + report.tool_tokens + report.conversation_tokens,
+            report.used,
+            "and the parts still add up to the total they are printed next to"
+        );
+    }
+
     /// 2026-11-30: in server mode `herramientas (est.)` read 0 in every
     /// session with tool work behind it. The fallback that rebuilds the
     /// entries from the transcript carried the user and assistant text and

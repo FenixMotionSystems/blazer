@@ -2275,7 +2275,16 @@ impl Agent {
         }
     }
 
-    fn combined_system_prompt(&self) -> String {
+    /// The system prompt this agent sends, whole: the surface's base prompt,
+    /// the memory block, the tool block built for this mode, and whatever the
+    /// session grew (skills, MCP instructions).
+    ///
+    /// Public because a surface that wants to tell the person what the prompt
+    /// weighs has to measure THIS string: the reconstruction the TUI used to
+    /// assemble (`base` + `tools` + mode + commands, in that other order and
+    /// always in text mode) disagreed with what was sent, and `/status`
+    /// published the difference (P8, lote 115).
+    pub fn combined_system_prompt(&self) -> String {
         let tool_block = crate::tools::build_tool_definitions_for_mode_on(
             self.tool_runtime_hint.as_deref(),
             &self.prompt_tools,

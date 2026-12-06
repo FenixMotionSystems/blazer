@@ -17,6 +17,31 @@ pub(crate) struct PromptMeasure {
     refused: bool,
 }
 
+/// The system prompt the last built agent is sending, and the session state it
+/// was built under.
+///
+/// `/status` publishes THIS: the string the model pays for, taken from
+/// `Agent::combined_system_prompt()` the instant the agent exists — not the
+/// reconstruction `app_context_metrics` assembles, which used to run the pieces
+/// in another order, always in text mode and without memory or skills (P8, lote
+/// 115). `key` is what makes the prompt a different prompt: language, session
+/// mode, connection and the two tool doors. When it no longer matches, the
+/// figure goes back to being an estimate rather than describing a prompt nobody
+/// is sending.
+#[derive(Clone, Debug)]
+pub(crate) struct SentSystemPrompt {
+    pub text: String,
+    pub key: String,
+}
+
+impl App {
+    /// Remember the prompt the agent that just finished building will send.
+    pub(super) fn note_sent_system_prompt(&mut self, text: String) {
+        let key = self.system_prompt_key();
+        self.sent_system_prompt = Some(SentSystemPrompt { text, key });
+    }
+}
+
 impl App {
     /// The system prompt figure the provider itself counted, when it counted
     /// this exact prompt. `None` = estimate it, as before.
@@ -135,6 +160,65 @@ mod tests {
         let mut cell = app.prompt_measure.lock().unwrap();
         cell.tokens = Some(tokens);
         cell.corpus_len = Some(corpus_len);
+    }
+
+    // P8: `/status` published a reconstruction — the tool block, then the mode,
+    // then the base, always in text mode — so the "system" figure belonged to a
+    // prompt nobody sent. The row is the prompt the last built agent hands the
+    // model, and that is what this pins.
+    #[test]
+    fn the_system_row_is_the_prompt_the_last_agent_sent() {
+        let mut app = app_in_server_mode("http://192.168.1.20:8081");
+        let reconstruction = app
+            .current_system_prompt_for_metrics()
+            .expect("a prompt to rebuild");
+
+        // What an agent really sends: the base first, memory and skills before
+        // the tools, and native calls carry no tool list at all.
+        let sent = format!(
+            "{} — la memoria del proyecto viaja antes de las herramientas",
+            reconstruction
+        );
+        app.note_sent_system_prompt(sent.clone());
+
+        assert_eq!(
+            app.current_system_prompt_for_metrics().as_deref(),
+            Some(sent.as_str()),
+            "the row must be the prompt the agent sends, not a rebuild of it"
+        );
+        assert_eq!(
+            app.build_status_report().system_tokens,
+            blazer_core::estimate_tokens(&sent) as u64
+        );
+    }
+
+    // The captured prompt is saved with the state it was built under: after a
+    // `/lang`, a mode change or a flip of the session's tool doors, it
+    // describes a prompt nobody is sending and the row goes back to the
+    // estimate.
+    #[test]
+    fn a_prompt_from_another_session_state_is_not_published() {
+        let mut app = app_in_server_mode("http://192.168.1.20:8081");
+        // A prompt of its own, so "the same one came back" cannot be an
+        // accident of two reconstructions looking alike.
+        let sent = format!(
+            "{} — enviado por el agente",
+            app.current_system_prompt_for_metrics()
+                .expect("a prompt to rebuild")
+        );
+        app.note_sent_system_prompt(sent.clone());
+        assert_eq!(
+            app.current_system_prompt_for_metrics().as_deref(),
+            Some(sent.as_str())
+        );
+
+        app.lang = "en-US".parse().expect("a language");
+
+        assert_ne!(
+            app.current_system_prompt_for_metrics().as_deref(),
+            Some(sent.as_str()),
+            "a prompt built in the other language is not the one being sent"
+        );
     }
 
     // Live, 2026-11-30: a fresh session read `29.4k` from the provider and
