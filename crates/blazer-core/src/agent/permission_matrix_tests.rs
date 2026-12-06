@@ -31,7 +31,10 @@ use serde_json::json;
 use crate::tools::guardrails::{
     file_write_risk, hard_block_reason, writes_outside_workspace, GuardContext,
 };
-use crate::tools::{classify_bash_command_in, decision_for, Decision, RiskLevel, ToolType};
+use crate::tools::{
+    classify_bash_command_in, decision_for, decision_without_a_reviewer, Decision, RiskLevel,
+    ToolType,
+};
 use crate::PermissionMode;
 
 use super::subagent_policy;
@@ -219,8 +222,14 @@ fn loses_work_in_the_shell(call: &Call) -> bool {
 
 /// The person's own turn: layer 1, then `plan`'s guarantee, then layer 2, then
 /// the mode × level matrix — the order `run_loop` and `blocked_tool_reason`
-/// apply.
-fn person_outcome(call: &Call, workspace: &Path, mode: &PermissionMode) -> Outcome {
+/// apply. `reviewer` is whether the host has one: `auto` without it answers
+/// with the person's row for the level (§5.6).
+fn person_outcome(
+    call: &Call,
+    workspace: &Path,
+    mode: &PermissionMode,
+    reviewer: Reviewer,
+) -> Outcome {
     let ctx = guard_context(workspace);
     let tool = call.tool();
     let args = call.args(workspace);
@@ -252,7 +261,11 @@ fn person_outcome(call: &Call, workspace: &Path, mode: &PermissionMode) -> Outco
         return Outcome::Ask;
     }
     if let Some(level) = level {
-        return match decision_for(level, mode) {
+        let decision = match reviewer {
+            Reviewer::Present => decision_for(level, mode),
+            Reviewer::Absent => decision_without_a_reviewer(level, mode),
+        };
+        return match decision {
             Decision::Pass => Outcome::Pass,
             Decision::Ask => Outcome::Ask,
             Decision::Review => Outcome::Review,
@@ -335,20 +348,37 @@ fn row(
 
 /// Walks every cell and reports all of them at once: one run says which cells
 /// disagree, instead of one per run.
-fn check(rows: &[Row], workspace: &Path, surface: Surface) {
+///
+/// `reviewer` is whether the host has the `auto`-mode reviewer. Without one,
+/// every cell of the person's turn that said «lo mira el revisor» is the
+/// person's, which is what `auto` without a reviewer answers now (§5.6). The
+/// rule is applied here, in one place, so the design's grid keeps saying
+/// `Review` — which is what `auto` is for.
+fn check(rows: &[Row], workspace: &Path, surface: Surface, reviewer: Reviewer) {
+    let resolve = |outcome: Outcome| match (surface, reviewer, outcome) {
+        (Surface::Person, Reviewer::Absent, Outcome::Review) => Outcome::Ask,
+        _ => outcome,
+    };
     let mut wrong = Vec::new();
     for row in rows {
         for (column, mode) in MODES.iter().enumerate() {
             let today = match surface {
-                Surface::Person => person_outcome(&row.call, workspace, mode),
+                Surface::Person => person_outcome(&row.call, workspace, mode, reviewer),
                 Surface::Child => child_outcome(&row.call, workspace, mode),
             };
-            let design = row.design[column];
+            let design = resolve(row.design[column]);
             let gap = row.gaps.iter().find(|(at, _, _)| *at == column);
-            let where_ = format!("{} / {} / {}", surface.name(), row.what, COLUMNS[column]);
+            let where_ = format!(
+                "{} / {} / {} / revisor: {}",
+                surface.name(),
+                row.what,
+                COLUMNS[column],
+                reviewer.name()
+            );
             match gap {
                 Some((_, code, why)) => {
-                    if today != *code {
+                    let code = resolve(*code);
+                    if today != code {
                         wrong.push(format!(
                             "{where_}: the table says the code answers '{}' today and it answers \
                              '{}' now. If that is the fix, take the note out and write down what \
@@ -358,7 +388,7 @@ fn check(rows: &[Row], workspace: &Path, surface: Surface) {
                             design.as_str()
                         ));
                     }
-                    if design == *code {
+                    if design == code {
                         wrong.push(format!(
                             "{where_}: a gap whose code answer is the design's answer is not a \
                              gap; remove the note"
@@ -383,6 +413,22 @@ fn check(rows: &[Row], workspace: &Path, surface: Surface) {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Whether the host that runs the turn has an `auto`-mode reviewer.
+#[derive(Clone, Copy, Debug)]
+enum Reviewer {
+    Present,
+    Absent,
+}
+
+impl Reviewer {
+    fn name(self) -> &'static str {
+        match self {
+            Reviewer::Present => "sí",
+            Reviewer::Absent => "no",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -893,13 +939,28 @@ fn child_rows() -> Vec<Row> {
 #[test]
 fn the_persons_turn_answers_what_the_design_says() {
     let dir = workspace();
-    check(&person_rows(), dir.path(), Surface::Person);
+    check(&person_rows(), dir.path(), Surface::Person, Reviewer::Present);
 }
 
+/// §5.6 of lot 104's report, decided 06-12 — `auto` with no reviewer asks what
+/// it cannot have reviewed, the row `edit` has for that level. Every other cell
+/// of the matrix stays where it was, which is the other half of the promise:
+/// taking the reviewer away closes a door, it does not open one.
+#[test]
+fn auto_without_a_reviewer_asks_where_it_would_have_reviewed() {
+    let dir = workspace();
+    check(&person_rows(), dir.path(), Surface::Person, Reviewer::Absent);
+}
+
+/// A child has nobody to ask, so it has no reviewer either: its policy answers
+/// `Review` for what is off its list and the run loop refuses it when the
+/// reviewer is not there (`Refusal::ReviewerUnavailable`). The host's reviewer
+/// changes nothing on this surface, which is why it is `Present` here and the
+/// same table is the child's answer.
 #[test]
 fn a_child_answers_what_the_design_says_and_the_plan_children_read_only() {
     let dir = workspace();
-    check(&child_rows(), dir.path(), Surface::Child);
+    check(&child_rows(), dir.path(), Surface::Child, Reviewer::Present);
 }
 
 /// `auto` is the ceiling: a profile that asks for `yolo` still lands on `auto`,

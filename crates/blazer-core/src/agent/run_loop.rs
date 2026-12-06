@@ -3354,17 +3354,27 @@ impl Agent {
                         Some(crate::tools::Decision::Pass)
                     } else {
                         level.as_ref().map(|level| {
-                            crate::tools::decision_for(level.clone(), &self.permission_mode)
+                            // §5.6 — `auto` with no reviewer asks what it cannot
+                            // have reviewed, the row `edit` has for that level.
+                            if self.action_reviewer.is_some() {
+                                crate::tools::decision_for(level.clone(), &self.permission_mode)
+                            } else {
+                                crate::tools::decision_without_a_reviewer(
+                                    level.clone(),
+                                    &self.permission_mode,
+                                )
+                            }
                         })
                     };
                     // P4 — the `auto`-mode reviewer. The matrix answered
                     // `Decision::Review` for a High action in `auto`; here it
-                    // becomes `Pass` (the reviewer allowed it, or none is
-                    // configured — the pre-P4 behaviour), `Ask` (escalated
-                    // after too many blocks, or the reviewer failed closed),
-                    // or the turn stops here and the model receives the block
-                    // reason as the tool's result. The person's own rules
-                    // speak first: an allow vouches for the action, an ask
+                    // becomes `Pass` when the reviewer allowed it, `Ask`
+                    // (escalated after too many blocks, or the reviewer failed
+                    // closed), or the turn stops here and the model receives the
+                    // block reason as the tool's result. A host with no reviewer
+                    // never gets here: `decision_without_a_reviewer` already
+                    // answered `Ask` for that cell (§5.6). The person's own
+                    // rules speak first: an allow vouches for the action, an ask
                     // goes straight to them — the reviewer only judges what
                     // nobody has ruled on.
                     let risk_decision = match risk_decision {
@@ -19094,10 +19104,13 @@ mod auto_reviewer_tests {
         std::fs::remove_dir_all(&scratch).ok();
     }
 
-    /// Sin revisor configurado se mantiene el comportamiento de hoy: el Alto
-    /// pasa en `auto`.
+    /// §5.6 of lot 104's report, decided 06-12 — `auto` promises that somebody
+    /// looks at a High action. With no reviewer configured that promise cannot
+    /// be kept, so the answer is the person's, the row `edit` has: it asks.
+    /// Before this the action passed, which left `auto` as `yolo` with another
+    /// colour for everything above Medium.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn without_a_reviewer_high_still_passes_in_auto() {
+    async fn auto_without_a_reviewer_asks_the_person_instead_of_passing() {
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         let scratch = scratch_dir("no-reviewer");
@@ -19110,12 +19123,13 @@ mod auto_reviewer_tests {
             ),
             vec![
                 StreamEvent::Token {
-                    content: "hecho".into(),
+                    content: "no puedo".into(),
                 },
                 done(),
             ],
         ]));
-        let (event_tx, _event_rx) = mpsc::channel(256);
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -19123,15 +19137,25 @@ mod auto_reviewer_tests {
             .workspace_dir(ws.path().join("proyecto"))
             .permission_mode(PermissionMode::BypassPermissions)
             .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
             .build(event_tx)
             .expect("agent builds");
 
+        let requests = reject_all_approvals(host_tx, event_rx);
         agent
             .run_with_images("publica".into(), vec![])
             .await
             .unwrap();
 
-        assert!(marker.exists(), "High passes exactly as before P4");
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "without a reviewer, High asks the person in auto"
+        );
+        assert!(
+            !marker.exists(),
+            "and the command does not run until they say yes"
+        );
         std::fs::remove_dir_all(&scratch).ok();
     }
 

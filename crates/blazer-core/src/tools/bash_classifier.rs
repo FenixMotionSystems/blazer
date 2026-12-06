@@ -90,6 +90,21 @@ pub fn decision_for(level: RiskLevel, mode: &PermissionMode) -> Decision {
     }
 }
 
+/// The matrix with the `auto` reviewer resolved.
+///
+/// `auto` promises that somebody looks at a `High` action. When the host has no
+/// reviewer — no decision model configured, or none available — that promise
+/// cannot be kept, and the honest answer is the person's: the row `edit` has
+/// for that level (§5.6 of lot 104's report, option A, decided by Javiju on
+/// 06-12). Only `Review` moves; the guardrails and `Critical` are untouched,
+/// because a host without a reviewer is not a host without a net.
+pub fn decision_without_a_reviewer(level: RiskLevel, mode: &PermissionMode) -> Decision {
+    match decision_for(level.clone(), mode) {
+        Decision::Review => decision_for(level, &PermissionMode::AcceptEdits),
+        other => other,
+    }
+}
+
 /// Everything needed to decide *where* a command acts. Relative paths resolve
 /// against `cwd` (or the workspace), and temporary directories count as
 /// inside: an agent cleaning `/tmp/fmtchk` is not leaving the project.

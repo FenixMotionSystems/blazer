@@ -32,7 +32,7 @@ status-offline = Modo offline activo
 
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
-status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
+status-auto-reviewer-none = Revisor del modo auto: no · las acciones de riesgo alto te preguntan a ti, como en edit · bloqueos de la sesión: { $blocks }
 # YOLO en Windows: no hay jaula, y la persona lo sabe una vez por sesión al
 # entrar en el modo (jail_notice.rs). La fila de /status lo repite mientras el
 # modo dure.

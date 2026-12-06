@@ -32,7 +32,7 @@ status-offline = Offline mode active
 
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
-status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
+status-auto-reviewer-none = Auto-mode reviewer: no · high-risk actions ask you, as in edit · session blocks: { $blocks }
 # YOLO on Windows: there is no jail, and the person hears it once per session
 # when they switch into the mode (jail_notice.rs). The /status row says the same
 # for as long as the mode lasts.
