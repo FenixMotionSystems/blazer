@@ -1102,6 +1102,28 @@ mod tests {
         assert!(screen.contains("Esc"), "legend: {screen:?}");
     }
 
+    /// Lote 116: the four words reach the screen, not only the report. A
+    /// corrected figure must be readable as corrected while the person looks
+    /// at it, in the language they are reading.
+    #[test]
+    fn the_screen_names_a_corrected_figure_as_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("token_factors.json");
+        let mut app = App::default();
+        app.connection_snapshot.model = Some("qwen4-35b".into());
+        app.token_factor_book = Some(book.clone());
+        token_factor::record(&book, "qwen4-35b", 10_000, 17_000);
+
+        app.open_status_modal();
+        let (screen, _area) = render_status(&mut app, 120, 40);
+
+        assert!(screen.contains("· corregido"), "the total's provenance: {screen:?}");
+        assert!(
+            screen.contains("sistema (corregido)"),
+            "the row's provenance: {screen:?}"
+        );
+    }
+
     #[test]
     fn an_unmeasured_session_says_estimado_not_zero() {
         let mut app = App::default();
