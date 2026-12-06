@@ -599,40 +599,14 @@ fn collect_artifact_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// The name an artifact is published under.
+///
+/// The rule (label sanitised, extension exactly once, at the end) lives in
+/// `blazer_common::file_names` and is shared with the server's publish path: a
+/// second copy here is how the two surfaces ended up naming the same artifact
+/// differently (06-12).
 fn build_artifact_filename(_artifact_id: &str, source_path: &Path, label: Option<&str>) -> String {
-    let original_name = source_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("artifact.bin");
-    let original_ext = preserved_extension(original_name).unwrap_or_default();
-    let mut base = label
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(sanitize_filename)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| sanitize_filename(original_name));
-    // A label's punctuation lands AFTER its extension and sanitizes to `_`:
-    // "Informe tecnico (.md)" published as `....md_`, the MIME guess then
-    // reading `md_` (application/octet-stream, 2026-10-21). Trailing
-    // underscores carry no information in a file name, so drop them before
-    // deciding whether the extension is already there.
-    while base.ends_with('_') {
-        base.pop();
-    }
-    // Append the extension unless the name already carries it. The old guard was
-    // `!base.contains('.')`, which silently dropped it from any label holding a
-    // dot of its own: "informe v1.2" of a PDF published as `informe_v1.2`, and
-    // the browser then had no idea what to open.
-    let already_suffixed = base
-        .to_ascii_lowercase()
-        .ends_with(&format!(".{}", original_ext.to_ascii_lowercase()));
-    if !original_ext.is_empty() && !already_suffixed {
-        base.push('.');
-        base.push_str(original_ext);
-    }
-    // Use the clean name. If it collides, append the first 8 chars of the UUID.
-    // The UUID lives in the sidecar JSON as the logical ID, not in the filename.
-    base
+    blazer_common::artifact_stored_name(&source_path.to_string_lossy(), label)
 }
 
 fn build_artifact_filename_unique(
@@ -651,7 +625,7 @@ fn build_artifact_filename_unique(
     // Split on the same extension the name was built with. `Path::file_stem`
     // would cut `backup.tar.gz` into `backup.tar` + `gz` and produce
     // `backup.tar-a1b2c3d4.gz`, which no longer reads as a tarball.
-    match preserved_extension(&name) {
+    match blazer_common::preserved_extension(&name) {
         Some(ext) => {
             let stem = &name[..name.len() - ext.len() - 1];
             format!("{stem}-{short_id}.{ext}")
@@ -721,64 +695,6 @@ async fn build_artifact_record(
         source_path,
         publication_mode: publication_mode.to_string(),
     })
-}
-
-fn sanitize_filename(name: &str) -> String {
-    // Still a whitelist — nothing unexpected reaches the filesystem. It just
-    // stops being an ASCII-only one: `is_alphanumeric` covers Unicode letters
-    // and digits, so "librería" survives instead of arriving as "librer_a".
-    // Restricting to A-Z mangled every language that isn't English for no
-    // safety benefit, since path separators and control characters are excluded
-    // either way.
-    let mut sanitized = name
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    // Dots survive the whitelist because real extensions need them, which means
-    // ".." survives it too — and `artifacts_dir.join("..")` is the parent
-    // directory, not a file. Anything that is only dots and underscores carries
-    // no name, so treat it the same as an empty one.
-    if sanitized
-        .trim_matches(|ch| ch == '_' || ch == '.')
-        .is_empty()
-    {
-        sanitized = "artifact.bin".to_string();
-    }
-    sanitized
-}
-
-/// Compound extensions kept whole. `Path::extension` returns only the segment
-/// after the last dot, so a `.tar.gz` was published as `.gz` — which hides that
-/// it is a tarball and makes the download open with the wrong tool.
-const COMPOUND_EXTENSIONS: &[&str] = &[
-    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".user.js", ".d.ts",
-];
-
-/// Extension to preserve for `name`, compound ones included, without the dot.
-///
-/// Borrowed from `name` rather than built from the table, so the caller's own
-/// casing survives: `Backup.TAR.GZ` keeps `TAR.GZ` instead of being rewritten
-/// to lowercase. The index arithmetic is safe because every entry in
-/// [`COMPOUND_EXTENSIONS`] is ASCII, so lowercasing cannot change byte length.
-fn preserved_extension(name: &str) -> Option<&str> {
-    let lower = name.to_ascii_lowercase();
-    if let Some(compound) = COMPOUND_EXTENSIONS
-        .iter()
-        .find(|ext| lower.ends_with(*ext) && lower.len() > ext.len())
-    {
-        // `+ 1` drops the leading dot, matching `Path::extension`.
-        return Some(&name[name.len() - compound.len() + 1..]);
-    }
-    Path::new(name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
 }
 
 fn guess_mime_type(name: &str) -> &'static str {
@@ -1070,21 +986,21 @@ mod tests {
     fn sanitize_keeps_non_ascii_letters() {
         // The reason the whitelist was widened: an ASCII-only one renamed every
         // accented or non-Latin file, which is most of what this user publishes.
-        assert_eq!(sanitize_filename("librería.pdf"), "librería.pdf");
-        assert_eq!(sanitize_filename("año-2026.csv"), "año-2026.csv");
-        assert_eq!(sanitize_filename("説明書.md"), "説明書.md");
+        assert_eq!(blazer_common::sanitize_file_name("librería.pdf"), "librería.pdf");
+        assert_eq!(blazer_common::sanitize_file_name("año-2026.csv"), "año-2026.csv");
+        assert_eq!(blazer_common::sanitize_file_name("説明書.md"), "説明書.md");
     }
 
     #[test]
     fn sanitize_still_excludes_path_and_control_characters() {
-        assert_eq!(sanitize_filename("../../etc/passwd"), ".._.._etc_passwd");
-        assert_eq!(sanitize_filename("a\\b"), "a_b");
-        assert_eq!(sanitize_filename("a\0b"), "a_b");
-        assert_eq!(sanitize_filename("a b"), "a_b");
+        assert_eq!(blazer_common::sanitize_file_name("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(blazer_common::sanitize_file_name("a\\b"), "a_b");
+        assert_eq!(blazer_common::sanitize_file_name("a\0b"), "a_b");
+        assert_eq!(blazer_common::sanitize_file_name("a b"), "a_b");
         // Not alphanumeric under Unicode either, so no separator sneaks back in
         // through a lookalike codepoint.
-        assert_eq!(sanitize_filename("a\u{2215}b"), "a_b");
-        assert_eq!(sanitize_filename("a\u{202E}b"), "a_b");
+        assert_eq!(blazer_common::sanitize_file_name("a\u{2215}b"), "a_b");
+        assert_eq!(blazer_common::sanitize_file_name("a\u{202E}b"), "a_b");
     }
 
     #[test]
@@ -1093,7 +1009,7 @@ mod tests {
         // actual characters must not survive as one.
         for name in ["", "..", ".", "...", "._.", "/"] {
             assert_eq!(
-                sanitize_filename(name),
+                blazer_common::sanitize_file_name(name),
                 "artifact.bin",
                 "{name:?} should have no usable name"
             );
@@ -1124,6 +1040,24 @@ mod tests {
         let name =
             build_artifact_filename("id", Path::new("/tmp/report.pdf"), Some("informe v1.2"));
         assert_eq!(name, "informe_v1.2.pdf");
+    }
+
+    // Live bug (06-12): the published notebook was stored as
+    // `M11_EC_ejercicio_LLM_alumno.ipynb__Opci_n_B__validado_en_simulaci_n_` —
+    // the extension mid-name, and every non-ASCII character of the label
+    // replaced by `_`. Nothing could tell what the file was, and the download
+    // name grew a second extension behind the first.
+    #[test]
+    fn filename_keeps_one_extension_when_the_label_holds_it_mid_name() {
+        let name = build_artifact_filename(
+            "id",
+            Path::new("/tmp/M11_EC_ejercicio_LLM_alumno.ipynb"),
+            Some("M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)"),
+        );
+        assert_eq!(
+            name,
+            "M11_EC_ejercicio_LLM_alumno_Opción_B_validado_en_simulación.ipynb"
+        );
     }
 
     #[test]

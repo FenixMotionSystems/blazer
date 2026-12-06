@@ -448,7 +448,7 @@ pub async fn pull_sync_handler(
                 .header(header::CONTENT_TYPE, "application/zstd")
                 .header(
                     header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{filename}\""),
+                    blazer_common::content_disposition("attachment", &filename),
                 )
                 .header(header::CONTENT_LENGTH, bytes.len())
                 .body(Body::from(bytes))

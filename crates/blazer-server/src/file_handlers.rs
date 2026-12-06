@@ -94,6 +94,21 @@ pub(crate) async fn list_files_handler(
     }
 }
 
+/// The `Content-Disposition` both download endpoints send.
+///
+/// The name comes from the shared rule (`blazer_common::file_names`): the
+/// human label with exactly one extension at the end, and an ASCII
+/// `filename=` beside `filename*=UTF-8''…` (RFC 6266/5987) so no browser has
+/// to invent a name out of bytes it cannot read. Before this, the header was
+/// `filename="<label with raw UTF-8>"` — the name the server sent for the
+/// 06-12 notebook could not be a quoted-string at all.
+fn download_content_disposition(disposition: &str, label: Option<&str>, stored_name: &str) -> String {
+    blazer_common::content_disposition(
+        disposition,
+        &blazer_common::artifact_download_name(label, stored_name),
+    )
+}
+
 pub(crate) async fn download_file_handler(
     axum::extract::Path((session_id, file_id)): axum::extract::Path<(String, String)>,
     State(state): State<Arc<AppState>>,
@@ -112,12 +127,13 @@ pub(crate) async fn download_file_handler(
     {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
+                // An upload keeps the name the person gave it; only the header
+                // encoding is shared with the artifact download below.
+                let disposition =
+                    download_content_disposition("inline", None, record.original_name.as_str());
                 let headers = [
                     ("content-type", record.mime_type.as_str()),
-                    (
-                        "content-disposition",
-                        &format!("inline; filename=\"{}\"", record.original_name),
-                    ),
+                    ("content-disposition", disposition.as_str()),
                 ];
                 (StatusCode::OK, headers, bytes).into_response()
             }
@@ -221,19 +237,16 @@ pub(crate) async fn download_artifact_handler(
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
                 // Download under the human label the agent chose (fallback:
-                // stored name) — not the uuid-prefixed filename — but always
-                // carrying the stored file's real extension so it doesn't land
-                // as an extension-less file on Windows/macOS (bug 2026-07-12).
-                let download_name = blazer_common::artifact_download_name(
+                // stored name) — not the uuid-prefixed filename — with exactly
+                // one extension at the end, in a header every browser reads.
+                let disposition = download_content_disposition(
+                    "inline",
                     record.label.as_deref(),
                     record.original_name.as_str(),
                 );
                 let headers = [
                     ("content-type", record.mime_type.as_str()),
-                    (
-                        "content-disposition",
-                        &format!("inline; filename=\"{}\"", download_name),
-                    ),
+                    ("content-disposition", disposition.as_str()),
                 ];
                 (StatusCode::OK, headers, bytes).into_response()
             }
@@ -744,5 +757,66 @@ pub(crate) async fn adopt_attachment_handler(
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": error.to_string() })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The live 06-12 case, verbatim: the label the agent published and the
+    // stored name the server wrote for it before this fix.
+    const LABEL: &str = "M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)";
+    const STORED: &str =
+        "3f1c2a90-M11_EC_ejercicio_LLM_alumno.ipynb__Opci_n_B__validado_en_simulaci_n_";
+
+    /// The whole header, byte for byte, for the download Chromium saved as
+    /// `…simulación).ipynb__Opci_n_B__validado_en_simulaci_n_`: one extension
+    /// at the end, the UTF-8 name in `filename*`, an ASCII fallback beside it.
+    #[test]
+    fn an_artifact_download_names_the_file_once_and_encodes_the_utf8_name() {
+        assert_eq!(
+            download_content_disposition("inline", Some(LABEL), STORED),
+            concat!(
+                "inline; filename=\"M11_EC_ejercicio_LLM_alumno (Opcion B, validado en simulacion).ipynb\"; ",
+                "filename*=UTF-8''M11_EC_ejercicio_LLM_alumno%20%28Opci%C3%B3n%20B%2C%20",
+                "validado%20en%20simulaci%C3%B3n%29.ipynb",
+            ),
+        );
+    }
+
+    /// The same after the fix has written the stored name: the header does not
+    /// change, so old and new artifacts download under the same name.
+    #[test]
+    fn the_header_is_the_same_whatever_shape_the_stored_name_has() {
+        assert_eq!(
+            download_content_disposition("inline", Some(LABEL), STORED),
+            download_content_disposition(
+                "inline",
+                Some(LABEL),
+                "3f1c2a90-M11_EC_ejercicio_LLM_alumno_Opción_B_validado_en_simulación.ipynb",
+            ),
+        );
+    }
+
+    /// An upload downloads as the name the person gave it — and that name can
+    /// carry accents too, which the header has to survive.
+    #[test]
+    fn an_upload_download_encodes_its_non_ascii_name() {
+        assert_eq!(
+            download_content_disposition("inline", None, "Presupuesto año 2026.pdf"),
+            concat!(
+                "inline; filename=\"Presupuesto ano 2026.pdf\"; ",
+                "filename*=UTF-8''Presupuesto%20a%C3%B1o%202026.pdf",
+            ),
+        );
+    }
+
+    #[test]
+    fn a_plain_ascii_download_keeps_the_header_it_always_had() {
+        assert_eq!(
+            download_content_disposition("inline", None, "informe-2026.pdf"),
+            "inline; filename=\"informe-2026.pdf\"",
+        );
     }
 }

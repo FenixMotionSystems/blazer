@@ -767,10 +767,13 @@ async fn chat_asset_groups(
             items.push(ChatAssetItem {
                 id: artifact.id,
                 session_id: entry.id.clone(),
-                name: artifact
-                    .label
-                    .filter(|label| !label.trim().is_empty())
-                    .unwrap_or(artifact.original_name),
+                // The same name the chat chip downloads under — the label with
+                // exactly one extension at the end — because the web feeds this
+                // straight into `a.download` (06-12).
+                name: blazer_common::artifact_download_name(
+                    artifact.label.as_deref(),
+                    &artifact.original_name,
+                ),
                 stored_name: artifact.stored_name,
                 mime_type: artifact.mime_type,
                 kind: artifact.kind,
@@ -1820,26 +1823,15 @@ async fn artifact_with_name(
 }
 
 /// The name part of a stored artifact file, without the id prefix.
+///
+/// The rule lives in `blazer_common::file_names` and is shared with the core's
+/// publish path, so the two cannot store the same artifact under different
+/// names. Two things it fixes that this copy got wrong (06-12): the extension
+/// always ends the name — one the label carries in the middle is dropped there
+/// and appended once — and non-ASCII letters survive, so a name is not one `_`
+/// per accented character.
 fn artifact_base_name(source_path: &Path, label: Option<&str>) -> String {
-    let original_name = source_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("artifact.bin");
-    let original_ext = source_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    let mut base = label
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(sanitize_filename)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| sanitize_filename(original_name));
-    if !original_ext.is_empty() && !base.contains('.') {
-        base.push('.');
-        base.push_str(original_ext);
-    }
-    base
+    blazer_common::artifact_stored_name(&source_path.to_string_lossy(), label)
 }
 
 fn artifact_sidecar_path(path: &Path) -> PathBuf {
@@ -3965,6 +3957,62 @@ startxref
         drop(sent);
         drop(agent);
         let _ = collector.await;
+    }
+
+    // Live bug (06-12): a notebook labelled
+    // "M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)" was
+    // stored as `…alumno.ipynb__Opci_n_B__validado_en_simulaci_n_` — no
+    // extension at the end, and every accented letter replaced by `_`. The
+    // download name then read that sanitised tail as the extension and glued it
+    // behind a second `.ipynb`.
+    #[tokio::test]
+    async fn a_published_notebook_is_stored_and_named_with_one_extension() {
+        let dir = tempdir().unwrap();
+        let record = publish_artifact_from_bytes(
+            dir.path(),
+            "sess-notebook",
+            "M11_EC_ejercicio_LLM_alumno.ipynb",
+            b"{\"cells\": []}\n",
+            Some("M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            record.original_name,
+            "M11_EC_ejercicio_LLM_alumno_Opción_B_validado_en_simulación.ipynb",
+        );
+        assert!(
+            record.stored_name.ends_with(".ipynb"),
+            "the stored name must end in the real extension: {}",
+            record.stored_name
+        );
+        assert_eq!(
+            blazer_common::artifact_download_name(record.label.as_deref(), &record.original_name),
+            "M11_EC_ejercicio_LLM_alumno (Opción B, validado en simulación).ipynb",
+        );
+    }
+
+    #[test]
+    fn a_stored_artifact_name_always_ends_in_the_source_extension() {
+        // `!base.contains('.')` dropped the extension from any label with a dot.
+        assert_eq!(
+            artifact_base_name(Path::new("/tmp/report.pdf"), Some("informe v1.2")),
+            "informe_v1.2.pdf",
+        );
+        assert_eq!(
+            artifact_base_name(Path::new("/tmp/report.pdf"), Some("informe.pdf")),
+            "informe.pdf",
+        );
+        // A compound extension is kept whole.
+        assert_eq!(
+            artifact_base_name(Path::new("/tmp/backup.tar.gz"), Some("copia")),
+            "copia.tar.gz",
+        );
+        // Without a label, the source file's own name is the name.
+        assert_eq!(
+            artifact_base_name(Path::new("/tmp/report.PDF"), None),
+            "report.PDF",
+        );
     }
 }
 

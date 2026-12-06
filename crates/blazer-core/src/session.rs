@@ -3790,6 +3790,54 @@ mod artifact_attachment_tests {
         assert_eq!(attachment.name, "salida.txt");
     }
 
+    // Live bug (06-12, web chat): the notebook was saved as
+    // `M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en
+    // simulación).ipynb__Opci_n_B__validado_en_simulaci_n_`. The label carried
+    // the extension mid-name, and the stored name's tail (the sanitised rest of
+    // the label) was read as the extension and glued on behind it.
+    #[test]
+    fn an_artifact_whose_label_holds_the_extension_mid_name_downloads_with_one() {
+        let entries = vec![
+            SessionEntry::Assistant {
+                content: "te dejo el cuaderno".into(),
+                ts: "2026-12-06T10:00:01Z".into(),
+                thinking: None,
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
+            SessionEntry::Artifact {
+                artifact_id: "3f1c2a90".into(),
+                original_name:
+                    "3f1c2a90-M11_EC_ejercicio_LLM_alumno.ipynb__Opci_n_B__validado_en_simulaci_n_"
+                        .into(),
+                stored_path: "workspaces/ws/sessions/s1/artifacts/3f1c2a90-M11_EC_ejercicio_LLM_alumno.ipynb__Opci_n_B__validado_en_simulaci_n_".into(),
+                mime_type: "application/octet-stream".into(),
+                kind: "code".into(),
+                size_bytes: 4096,
+                preview: None,
+                label: Some(
+                    "M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)".into(),
+                ),
+                publication_mode: Some("copy".into()),
+                ts: "2026-12-06T10:00:02Z".into(),
+            },
+        ];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        let attachment = messages
+            .iter()
+            .rev()
+            .find_map(|m| m.attachments.first())
+            .expect("artifact attachment present");
+        assert_eq!(
+            attachment.name,
+            "M11_EC_ejercicio_LLM_alumno (Opción B, validado en simulación).ipynb",
+            "the wire name drives a.download: one extension, at the end"
+        );
+    }
+
     fn uploaded_image(ts: &str) -> SessionEntry {
         SessionEntry::Attachment {
             file_id: "f1".into(),

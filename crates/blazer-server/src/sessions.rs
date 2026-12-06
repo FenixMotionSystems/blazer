@@ -632,7 +632,7 @@ pub async fn export_session_handler(
         .header(header::CONTENT_TYPE, "application/zstd")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
+            blazer_common::content_disposition("attachment", &filename),
         )
         .header(header::CONTENT_LENGTH, archive.len())
         .body(Body::from(archive))

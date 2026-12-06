@@ -213,9 +213,11 @@ pub async fn docx_export_handler(Json(req): Json<DocxExportRequest>) -> Response
             header::CONTENT_TYPE,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
+        // The same builder the file downloads use, so the header of a converted
+        // document cannot be the one that carries a name badly.
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
+            blazer_common::content_disposition("attachment", &filename),
         )
         .header(header::CONTENT_LENGTH, bytes.len())
         .body(Body::from(bytes))
