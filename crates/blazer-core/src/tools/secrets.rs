@@ -388,11 +388,19 @@ mod tests {
         std::env::set_var("BLAZER_SECRETS_TEST_API_KEY", "env-credential-value-9f3a1c");
         // The cache may have been filled a moment ago without it.
         *CACHE.lock().unwrap() = None;
+        // The variable is spelled the way each shell reads it: `$NAME` in a
+        // POSIX shell, `$env:NAME` in PowerShell (which prints nothing for the
+        // bare form and made this test red on the Windows run).
+        let command = if cfg!(windows) {
+            r#"echo "key is $env:BLAZER_SECRETS_TEST_API_KEY""#
+        } else {
+            r#"echo "key is $BLAZER_SECRETS_TEST_API_KEY""#
+        };
         let executor = crate::tools::ToolExecutor::new();
         let result = executor
             .execute(
                 blazer_common::tools::ToolType::Bash,
-                json!({"command": "echo \"key is $BLAZER_SECRETS_TEST_API_KEY\""}),
+                json!({ "command": command }),
             )
             .await
             .expect("the command runs");
