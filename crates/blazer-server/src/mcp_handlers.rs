@@ -1436,6 +1436,121 @@ mod oauth_tests {
         );
     }
 
+    /// The whole way round, as a browser walks it: the login button asks the
+    /// start route at the address the person is actually on, the browser is sent
+    /// to the authorization server with that same address to come back to, and
+    /// the way back finishes the login — **with no bearer token at all**, because
+    /// it is a navigation across origins and not a fetch of this app.
+    ///
+    /// That last part is what had to be fixed: the callback sat behind the
+    /// account check like every other route, so the one request the browser
+    /// makes without a token was the one request answered `401` (lote 119).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_browser_with_no_token_of_this_app_finishes_the_login() {
+        use tower::ServiceExt;
+
+        let auth_base = spawn_auth_server().await;
+        let dir = tempfile::tempdir().expect("no temp dir");
+        let state = crate::project_root_tests::test_state_with_outbound(dir.path(), true);
+        let name = format!("way-back-{}", std::process::id());
+        let manager = Arc::new(manager_with(&name, &format!("{auth_base}/mcp")));
+        *state.mcp_manager.write().await = Some(Arc::clone(&manager));
+        let state = Arc::new(state);
+
+        // Behind the proxy of a real deployment, which is where the address the
+        // browser dialled comes from.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("blazer.example.com"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let (status, body) = body_of(
+            mcp_oauth_start_handler(Path(name.clone()), State(Arc::clone(&state)), headers).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).expect("the start is not JSON");
+        assert_eq!(
+            start["redirectUri"],
+            "https://blazer.example.com/api/mcp/oauth/callback",
+            "{start}"
+        );
+        let authorize = start["authorizeUrl"]
+            .as_str()
+            .expect("the start answered no address to open");
+        assert!(
+            authorize.contains(
+                "redirect_uri=https%3A%2F%2Fblazer.example.com%2Fapi%2Fmcp%2Foauth%2Fcallback"
+            ),
+            "the authorization server is not told where to send the person back: {authorize}"
+        );
+        let minted = start["state"]
+            .as_str()
+            .expect("the start answered no state")
+            .to_string();
+
+        // The browser comes back the way an authorization server sends it: a
+        // plain GET, following a redirect, with no Authorization header.
+        let app = crate::browser_routes().with_state(Arc::clone(&state));
+        let request = axum::http::Request::builder()
+            .uri(format!("/api/mcp/oauth/callback?code=the-code&state={minted}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app
+            .oneshot(request)
+            .await
+            .expect("the way back answered nothing");
+        let (status, page) = body_of(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the browser that came back was turned away: {page}"
+        );
+        assert!(
+            page.contains(&format!("Conectado: {name}")) && page.contains("Connected"),
+            "the page is not in both languages: {page}"
+        );
+
+        // And the server kept what it went out for, with the permissions of a
+        // secret: the browser never sees it, the page above carries no code and
+        // no token.
+        let token = blazer_mcp::oauth::get_mcp_token(&name)
+            .expect("the token did not reach the credential store");
+        assert_eq!(token.access_token, "access-from-the-callback-test");
+        assert_eq!(
+            token.refresh_token.as_deref(),
+            Some("refresh-from-the-callback-test"),
+            "the refresh token was thrown away: the token could not be renewed"
+        );
+        assert!(
+            !page.contains("the-code") && !page.contains("access-from"),
+            "the page gives the token away: {page}"
+        );
+        let stored = blazer_common::machine_guard::blazer_dir().join("auth.json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&stored)
+                .expect("the credential store was not written")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "the token is not a secret on disk: {:o}",
+                mode & 0o777
+            );
+        }
+
+        // The screen stops offering the button once the connector is in.
+        assert_eq!(
+            build_mcp_server_view(&name, &manager).oauth,
+            "authenticated",
+            "the connector that just logged in is still shown as waiting"
+        );
+    }
+
     /// A state nobody started, and a callback that carries no code, are refused
     /// and leave nothing behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

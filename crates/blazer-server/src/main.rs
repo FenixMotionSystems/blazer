@@ -1333,6 +1333,48 @@ fn cors_layer(allowed_origins: &[String]) -> Option<CorsLayer> {
     )
 }
 
+/// The routes that stand in front of the account check: a browser reaches them
+/// carrying no bearer token of its own, so the layer that guards the rest of
+/// the API cannot be what guards these.
+///
+/// - the health check, for whatever watches this server;
+/// - the auth bootstrap, because the web needs to know which screen to show
+///   before anybody is signed in;
+/// - the two WebSocket handshakes, which carry their token in the query;
+/// - and the way back from an authorization server, which is a navigation
+///   across origins and carries nothing at all (lote 119).
+///
+/// Kept as a function of its own so a test can send a request through it
+/// without building the server.
+fn browser_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/health", get(health_handler))
+        // Auth bootstrap — always reachable (outside the protected layer): the web
+        // needs status to know which screen to show, and setup/login to get in.
+        .route("/api/auth/status", get(auth_status_handler))
+        .route("/api/auth/setup", post(auth_setup_handler))
+        .route("/api/auth/login", post(auth_login_handler))
+        .route("/ws/chat", get(ws_chat_handler))
+        // Remote control: the owner's link and one browser per session. Both
+        // authenticate on the handshake's token, exactly like /ws/chat.
+        .route(
+            blazer_common::remote_session::REMOTE_OWNER_PATH,
+            get(remote::ws_remote_owner_handler),
+        )
+        .route(
+            "/ws/remote/watch/{session_id}",
+            get(remote::ws_remote_watch_handler),
+        )
+        // A connector's login ends here. The browser arrives from somebody
+        // else's server following a redirect: no Authorization header, and a
+        // token in the query would be one in a log and in the browser's
+        // history. What guards it is what the flow is built on — the `state`,
+        // minted here, single use, fifteen minutes, and the PKCE verifier that
+        // never leaves this process — which is also why the account check in
+        // front of every other route cannot be what guards this one (lote 119).
+        .route("/api/mcp/oauth/callback", get(mcp_oauth_callback_handler))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // The filter used to be this literal string, which meant two things nobody
@@ -1999,10 +2041,9 @@ async fn main() -> Result<()> {
         .route("/api/mcp/resources", get(mcp_resources_handler))
         .route("/api/mcp/prompts", get(mcp_prompts_handler))
         // A login a browser has to finish: the start answers with the url to
-        // open, and the callback is where the authorization server sends the
-        // person back.
+        // open. The way back is not here — it is registered with the routes a
+        // browser reaches without a token, because that is what it is.
         .route("/api/mcp/oauth/start/{name}", post(mcp_oauth_start_handler))
-        .route("/api/mcp/oauth/callback", get(mcp_oauth_callback_handler))
         // The connectors the server owns, for a client whose agent has to call
         // them (AGENTS.md, the one exception): tools, schemas, annotations and
         // each server's guide.
@@ -2248,24 +2289,7 @@ async fn main() -> Result<()> {
             api_auth::require_token,
         ));
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        // Auth bootstrap — always reachable (outside the protected layer): the web
-        // needs status to know which screen to show, and setup/login to get in.
-        .route("/api/auth/status", get(auth_status_handler))
-        .route("/api/auth/setup", post(auth_setup_handler))
-        .route("/api/auth/login", post(auth_login_handler))
-        .route("/ws/chat", get(ws_chat_handler))
-        // Remote control: the owner's link and one browser per session. Both
-        // authenticate on the handshake's token, exactly like /ws/chat.
-        .route(
-            blazer_common::remote_session::REMOTE_OWNER_PATH,
-            get(remote::ws_remote_owner_handler),
-        )
-        .route(
-            "/ws/remote/watch/{session_id}",
-            get(remote::ws_remote_watch_handler),
-        )
+    let app = browser_routes()
         .merge(protected)
         // Fallback: anything not matched above → static files
         .fallback_service(serve_dir)
