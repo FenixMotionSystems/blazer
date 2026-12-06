@@ -24,11 +24,41 @@ pub fn write_atomically(path: &std::path::Path, text: &str) -> std::io::Result<(
         std::fs::create_dir_all(parent)?;
     }
     let partial = partial_path(path);
-    let written = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path));
+    let written = std::fs::write(&partial, text).and_then(|()| rename_over(&partial, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
     written
+}
+
+/// `rename` onto a file that may already be there.
+///
+/// On Windows replacing a file is not the single atomic step it is on Unix: two
+/// writers replacing the same target at the same instant can make one of them
+/// come back with `ERROR_ACCESS_DENIED` instead of waiting its turn, and the
+/// save the person just made would fail for no reason of theirs. A few tries
+/// settle it, and every reader still sees the whole old file or the whole new
+/// one — the retry never exposes half a file.
+#[cfg(windows)]
+fn rename_over(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut attempts: u64 = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied && attempts < 20 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * attempts));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_over(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 /// `connectors.json` becomes `connectors.json.part.4242.7`: the pid tells two
