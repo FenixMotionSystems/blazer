@@ -49,7 +49,10 @@ which run their own loop on the server.
 
 On the server the ledger is on by default: the server is the one book every
 surface's spend ends up in, and a server that keeps none is how a TUI's calls
-went unrecorded for months. There is no per-session switch and no budget yet.
+went unrecorded for months. There is no switch per session. A headless run can
+carry a ceiling of its own — `blazer run "…" --max-cost 0.50` stops the agent
+when it reaches it, and `--max-steps` counts steps — but the TUI's screen does
+not: it shows what was spent, it does not stop a turn.
 
 The ledger is not the same thing as a bill. Read it as *what Blazer recorded*,
 not as *what the provider will charge you* — see the last section.
