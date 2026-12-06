@@ -1,0 +1,161 @@
+# The web app
+
+`blazer-server` serves a browser interface at `/`: the same agent, the same
+memory and the same projects as the terminal, with a chat, a canvas, a code
+runner, the coder jobs and the settings that used to live only in config files.
+It is a SvelteKit app built as one page (`web/`, served from `web/build`, or
+whatever `[server] web_dir` names), so there is **one URL**: the state lives in
+the tab, not in the address.
+
+This page is the map: how to get in, what is on the screen, what each Settings
+section does, and what the web chat can and cannot do.
+
+## Getting in
+
+`GET /api/auth/status` decides the first screen:
+
+| Screen | When |
+|---|---|
+| **Create admin account** | The server has no account yet. Username, password, confirm — eight characters at least |
+| **Sign in** | There is an account. Username and password |
+| The app | A token that `/api/auth/me` accepts |
+
+The token is a JWT, stored in the browser's `localStorage` and sent as
+`Authorization: Bearer`, and as `?token=` on the two WebSockets. It lasts seven
+days (`JWT_TTL_SECONDS`) and is renewed as you work; any `401` sends you back to
+the sign-in screen.
+
+Logging out is **Settings → Account → Log out**, and it is local: the server
+has no logout endpoint, so a token you discard stays valid until it expires.
+Five wrong passwords from one address lock that address out for five minutes.
+
+Accounts and API keys live in `~/.blazer/accounts.json`
+(`BLAZER_ACCOUNTS_FILE`). Long-lived API keys — **Settings → Account → API
+keys** — are for scripts and other clients, not for the browser.
+
+## The screen
+
+A sidebar and one pane.
+
+- **The rail**, when the sidebar is collapsed, gives you a toggle, **New chat**,
+  **Search sessions…**, **Projects** and **Coder**.
+- **The sidebar** has two tabs, **Chat** and **Coder**, then the chat list:
+  **New chat**, **New project** and **New agent** when you are on a server, the
+  **Projects** and **Recent** lists, and a search box that takes plain text or a
+  regular expression. A row offers *move to project*, *rename* and *delete* on
+  hover. At the bottom: your account, the theme, the language (`ES`/`EN`) and
+  the gear that opens Settings.
+- **The chat** is the conversation plus the composer (*"Ask anything…"*),
+  **Research** for a deep-research run, **More tools**, the canvas, attachments,
+  the session's spending chip and **Incognito** for a conversation that is not
+  saved. **Escape** stops a running turn; it also walks out of a full-screen
+  canvas or closes a modal, first thing first.
+- **The coder** tab is the autonomous lane: [`coder.md`](coder.md).
+- **The canvas** is the panel beside the conversation, for HTML, Markdown, code
+  and slides the agent writes.
+- **Code blocks** of Python and JavaScript get a run button: JavaScript runs in a
+  sandboxed iframe with no origin, Python in a Web Worker driving Pyodide, which
+  ships with the app. **Escape** closes the panel and leaves the interpreter
+  alive.
+
+Keyboard, in full: **Enter** sends and **Shift+Enter** breaks the line (on a
+touch keyboard the button sends); the slash menu takes ↑↓, Enter and Escape;
+Escape closes a modal anywhere; and while nothing has focus, any printable key
+focuses the composer and keeps the character — typing anywhere is the normal way
+to answer.
+
+A browser notification opens `/?session=<id>&origin=<chat|remote|coder>`, and
+the app strips the query from the address bar once it has read it.
+
+## Settings
+
+One modal, eighteen sections in four groups. Most of them write to the
+**server**, so what you change here is what the other clients see; the few that
+are this browser's own say so below.
+
+| Group | Section | What it controls |
+|---|---|---|
+| Personal | **General** | Theme and language of this browser |
+| Personal | **Commit signature** | Whether commits Blazer makes carry Blazer as author with you as co-author, or only your name |
+| Personal | **Notifications** | Browser notifications when a session needs you or finishes a turn |
+| Personal | **Diseño** | Accent colour, where the model is chosen, the shape of the answers, text size |
+| Personal | **Memoria** | The server's memory files by scope: read, edit, delete |
+| Personal | **Skills** | Whether the agent may use its skills at all, and the list it has |
+| Personal | **Archivos** | Everything stored on the server: uploads and what the agent published, by project and by conversation |
+| Integraciones | **Connectors** | Blazer's own connectors and the MCP servers, one switch each ([`built-in-connectors.md`](built-in-connectors.md)) |
+| Integraciones | **Permissions** | The permission mode of this chat, and your `deny` / `ask` / `allow` rules ([`permissions.md`](permissions.md)) |
+| Integraciones | **MCP** | The MCP servers: connect, disconnect, restart, sign in, remove, add, and the catalogue |
+| Modelos | **Providers** | The providers, their endpoints, their keys and their models, with a catalogue and **Añadir con ayuda** |
+| Modelos | **Routing** | The active provider and core model, the oracle, the `auto` mode's reviewer and its threshold, and the vision, OCR and title routes |
+| Modelos | **Deep Research** | The helper roles, the budgets, and how web results are filtered and read |
+| Modelos | **Capabilities** | What the server can do, the models each route resolved to, the web-search keys and the diagnostic |
+| Modelos | **Generation** | The paid image and video models, added by their fal id |
+| Cuenta | **Connection** | The server URL and the API token this browser uses |
+| Cuenta | **Costs** | The spending ledger: conversations, calls, tokens and cost, with a CSV download |
+| Cuenta | **Account** | Sign out, the API keys, and their revocation |
+
+The section names in *Diseño*, *Memoria*, *Skills*, *Archivos* and **MCP**, the
+four group headings, and several labels and hints inside **Routing** are still
+only in Spanish; the rest of Settings is translated.
+
+What the settings write, and where:
+
+| Setting | File on the server |
+|---|---|
+| Providers and the active route | `providers.json`, `routes.json` |
+| Permission rules | `permissions.json` (plus each project's `.blazer/permissions.json`) |
+| Connector switches | `connectors.json` |
+| MCP servers | `mcp.json` |
+| Skills switch, commit signature, research, generation models | `skills-settings.json`, `coauthor-settings.json`, `research-settings.json`, `generation-models.json` |
+| Accounts and API keys | `accounts.json` |
+| Memory | the server's memory directories, by scope |
+
+All of them live in `~/.blazer` on the server, or wherever `BLAZER_HOME` points;
+most have a `BLAZER_*_FILE` variable of their own. What the browser keeps for itself is
+the connection (server URL and token), the language, the design preferences, the
+draft and list of chats, and the notifications switch. The theme and the chat's
+permission mode are the exceptions: they are not saved, and a reload brings dark
+and `chat` back.
+
+## What the web chat can do
+
+The web chat is a **chatbot with a sandbox**, not a coding agent. It runs in
+`blazer-server`, and its tool list is an allowlist picked for `surface = web` and
+`workload = chat` (`available_host_tools_json` in `host_capabilities.rs`):
+
+- **Files** only inside its own session workspace: `repo/`, `artifacts/`,
+  `scratch/` and `logs/`, enforced by `HostPathPolicy`.
+- **Commands** only through `workspace_exec`, which runs in `blazer-runner`'s
+  bubblewrap jail. There is no `Bash` and no `Git` in the list.
+- **The server's integrations**: web search and fetch, YouTube, storage,
+  contacts, GitHub, Figma and mail; memory, skills, knowledge, the canvas, the
+  artifacts and the plan tools.
+- **Money-spending models** — image and video generation — with a card that
+  asks first.
+
+For real files, a real shell and git on your own machine there is the terminal,
+and for autonomous coding there is a coder job. Both are described in
+[`connection-modes.md`](connection-modes.md).
+
+## What it does not do yet
+
+- **No addressable screens.** A reload comes back to the last Settings section
+  and the last conversation; nothing can be linked to.
+- **A provider's key or endpoint cannot be changed after it is created.** The
+  key field exists only in the form that adds a provider; the AI config designer
+  is the other way in.
+- **The memory editor cannot create a file**, and **a skill cannot be opened** —
+  the list is read-only on purpose.
+- **No user management**: one admin account, and API keys.
+- **The Costs section needs the server's ledger**; with the ledger off it says
+  so, and account balances are not read from the web yet.
+
+## See also
+
+- [`install.md`](install.md) — how the server and its web app are installed
+- [`connection-modes.md`](connection-modes.md) — what runs where
+- [`permissions.md`](permissions.md) — the rules this page writes
+- [`remote-control.md`](remote-control.md) — the sessions of a terminal, followed
+  from this browser
+- [`built-in-connectors.md`](built-in-connectors.md) — the Connectors section
+- [`coder.md`](coder.md) — the Coder tab

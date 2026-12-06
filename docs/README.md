@@ -65,6 +65,8 @@ in the project's private repository, and nothing below points at them.
   MCP servers you add: what each tool does, its limits and the keys it needs
 - [`coder.md`](coder.md) — the coder job: how it is launched, what it clones,
   where it leaves the branch, how it is followed and how it ends
+- [`web.md`](web.md) — the browser interface: the sidebar, the chat, the canvas,
+  the eighteen Settings sections and what each one writes
 - [`notifications.md`](notifications.md) — the desktop notices: when one appears,
   why none stays on screen, and the one switch (`[notify] desktop`,
   `BLAZER_NOTIFY=off`) that turns all of them off
