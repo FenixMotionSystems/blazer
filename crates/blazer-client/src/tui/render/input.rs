@@ -149,6 +149,22 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         )
     };
 
+    // Ctrl+S leaves the box empty on purpose, so the title says that a message
+    // waits parked beside it: the text is not lost, it is set aside, and the
+    // same key brings it back.
+    let title_text = if app
+        .active_session()
+        .is_some_and(|session| session.stashed_draft.is_some())
+    {
+        format!(
+            "{} {} ",
+            title_text.trim_end(),
+            crate::tui::i18n::t_simple(&app.lang, "input-stash-mark")
+        )
+    } else {
+        title_text
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1102,6 +1118,28 @@ mod input_render_tests {
             .collect();
 
         assert!(text.contains(&expected), "missing {expected:?} in: {text}");
+    }
+
+    /// Ctrl+S leaves the box empty on purpose, so the box has to say that
+    /// something is parked beside it: otherwise the text looks lost and the
+    /// person presses the key again only by memory.
+    #[test]
+    fn the_composer_title_says_a_message_is_parked() {
+        let mut app = App::default();
+        let idle = render_the_composer(&mut app, 80, 4);
+        assert!(!idle.contains("aparcado"), "nothing is parked yet: {idle}");
+
+        app.active_session_mut().unwrap().input = "a medias".into();
+        app.active_session_mut().unwrap().input_cursor = 8;
+        assert!(app.stash_or_restore_input(), "the key parked nothing");
+
+        let text = render_the_composer(&mut app, 80, 4);
+        assert!(text.contains("aparcado"), "the mark is missing: {text}");
+
+        app.lang = crate::tui::i18n::lang_en();
+        let text = render_the_composer(&mut app, 80, 4);
+        assert!(text.contains("parked"), "the mark in English: {text}");
+        assert!(!text.contains("aparcado"), "one language at a time: {text}");
     }
 
     #[test]

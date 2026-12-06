@@ -1935,6 +1935,16 @@ where
                                         }
                                     }
                                 }
+                                (KeyCode::Char('s' | 'S'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && app.modal.is_none() =>
+                                {
+                                    // Ctrl+S parks the message (Claude Code's
+                                    // `chat:stash`) and empties the box, or
+                                    // brings back what it parked. A modal in
+                                    // front keeps the key for its own field.
+                                    app.stash_or_restore_input();
+                                }
                                 (code, modifiers)
                                     if is_recover_queue_shortcut(code, modifiers)
                                         && app.modal.is_none() =>
@@ -2132,6 +2142,9 @@ where
                                             session.input.clear();
                                             session.input_cursor = 0;
                                         }
+                                        // The reminder has gone out: what Ctrl+S
+                                        // had parked comes back to the box.
+                                        app.bring_the_stash_back();
                                     } else {
                                         if let Some(session) = app.active_session_mut() {
                                             session.input = clean;
@@ -2178,16 +2191,27 @@ where
                                             .map(|s| std::mem::take(&mut s.pending_images))
                                             .unwrap_or_default();
                                         app.interrupt_and_queue_steer(steer_msg, images);
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.input.clear();
+                                            s.input_cursor = 0;
+                                        }
+                                        app.bring_the_stash_back();
                                     } else {
+                                        // Kept to tell the box's own words from
+                                        // what Ctrl+S may have just put back: the
+                                        // wrapper is nobody's draft.
+                                        let wrapper = steer_msg.clone();
                                         if let Some(s) = app.active_session_mut() {
                                             s.input = steer_msg;
                                             s.input_cursor = s.input.len();
                                         }
                                         app.handle_submit().await;
-                                    }
-                                    if let Some(s) = app.active_session_mut() {
-                                        s.input.clear();
-                                        s.input_cursor = 0;
+                                        if let Some(s) = app.active_session_mut() {
+                                            if s.input == wrapper {
+                                                s.input.clear();
+                                                s.input_cursor = 0;
+                                            }
+                                        }
                                     }
                                 }
                                 (KeyCode::Enter, KeyModifiers::NONE) => {

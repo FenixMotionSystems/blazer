@@ -198,6 +198,26 @@ pub struct TuiSessionState {
     /// same text is pasted again), so a 400-line log fills one row instead of
     /// the whole box.
     pub collapsed_pastes: Vec<CollapsedPaste>,
+    /// Ctrl+S parked the composer here: one slot per session, so what is set
+    /// aside in one conversation never appears in another. `None` = nothing
+    /// parked. See `app_stash`.
+    pub stashed_draft: Option<StashedDraft>,
+}
+
+/// The message Ctrl+S set aside, whole: the text, where the cursor was, the
+/// files pasted beside it and the chips of the long pastes it carries.
+///
+/// It is what the composer had, so putting it back is a plain assignment and
+/// the person finds the message exactly as it was — a chip still standing for
+/// its 400 lines, the picture still attached, the cursor still in the word
+/// they were fixing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StashedDraft {
+    pub input: String,
+    pub input_cursor: usize,
+    pub pending_images: Vec<blazer_common::llm::ImageAttachment>,
+    pub pending_citations: Vec<blazer_core::citations::Citation>,
+    pub collapsed_pastes: Vec<CollapsedPaste>,
 }
 
 /// One long paste, as the composer shows it and as the model gets it.
@@ -292,6 +312,7 @@ impl TuiSessionState {
             swarm_lifecycle: None,
             swarm_lifecycle_reason: None,
             collapsed_pastes: Vec::new(),
+            stashed_draft: None,
         }
     }
 

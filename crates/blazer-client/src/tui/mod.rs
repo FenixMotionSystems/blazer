@@ -109,6 +109,7 @@ mod app_llm_config;
 mod app_local_take;
 mod app_reviewer;
 mod app_selector_inbox;
+mod app_stash;
 mod app_tab_keys;
 #[cfg(test)]
 pub(crate) mod test_env {
@@ -2122,6 +2123,7 @@ impl App {
                         s.input.clear();
                         s.input_cursor = 0;
                     }
+                    self.bring_the_stash_back();
                     return;
                 }
                 self.status = AppStatus::Error(
@@ -2167,6 +2169,7 @@ impl App {
                             s.input.clear();
                             s.input_cursor = 0;
                         }
+                        self.bring_the_stash_back();
                         self.status = AppStatus::Ready;
                     }
                     Ok(crate::agents_proto::Response::Error { message, .. }) => {
@@ -2254,6 +2257,7 @@ impl App {
                         s.input.clear();
                         s.input_cursor = 0;
                     }
+                    self.bring_the_stash_back();
                     return;
                 }
                 // Agent idle: set the wrapped message and fall through to normal submit.
@@ -2287,6 +2291,11 @@ impl App {
             let pending_citations = std::mem::take(&mut s.pending_citations);
             (user_input, pending_images, pending_citations)
         };
+        // What Ctrl+S had parked comes back now: this message has left the
+        // box, and a draft set aside to write it is not meant to stay hidden.
+        if !internal_mailbox_turn {
+            self.bring_the_stash_back();
+        }
 
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();

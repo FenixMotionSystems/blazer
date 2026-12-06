@@ -561,6 +561,12 @@ input-title-answer = Answer to the question
 input-title-reminder = Now (reminder)
 input-title-while-busy = Message · Enter: at the end · Ctrl+Enter: now
 input-title-while-busy-prefix = Message · Enter: at the end · !reminder: now
+# Ctrl+S: the short mark beside the input while a message is parked, and the
+# three notices of the shortcut (app_stash.rs).
+input-stash-mark = · parked
+stash-saved = Message parked. Ctrl+S on an empty box brings it back.
+stash-replaced = Message parked; the one that was there has been replaced.
+stash-nothing-to-park = Nothing to park and nothing parked: write something and Ctrl+S sets it aside.
 reminder-label = Reminder
 recap-label = Recap
 recap-generating = Writing the recap with { $model }…
@@ -1787,6 +1793,9 @@ help-key-ctrl-up-down-detail = Scrolls the transcript a line at a time, leaving 
 help-key-ctrl-r-title = Ctrl+R
 help-key-ctrl-r-summary = Search your input history backwards.
 help-key-ctrl-r-detail = Opens a search over what you have already typed. Type to filter; Ctrl+R or the up arrow go to an older match, Enter takes the line into the input, and Esc gives back the draft you had. Any other key keeps the match and does there what it always does. In /sessions the same key renames the highlighted session instead, and the picker's own footer says so.
+help-key-ctrl-s-title = Ctrl+S
+help-key-ctrl-s-summary = Park the message and empty the box.
+help-key-ctrl-s-detail = With text in the box it keeps it aside, whole — the cursor where it was, the images and the cited files, and the chips of the long pastes — and leaves the box empty for something else. When that other message leaves, what was parked comes back on its own, exactly as it was. Ctrl+S on an empty box with something parked brings it back early. One slot per session: parking another message replaces the earlier one, and the notice says so. The «· parked» mark beside the box says something is waiting.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Approve / Approve session / Deny tool, or choose an option of a question.

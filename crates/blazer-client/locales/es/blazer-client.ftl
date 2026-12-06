@@ -560,6 +560,12 @@ input-title-answer = Respuesta a la pregunta
 input-title-reminder = Ya (recordatorio)
 input-title-while-busy = Mensaje · Enter: al final · Ctrl+Enter: ya
 input-title-while-busy-prefix = Mensaje · Enter: al final · !reminder: ya
+# Ctrl+S: la marca corta junto al input cuando hay un mensaje aparcado, y los
+# tres avisos del atajo (app_stash.rs).
+input-stash-mark = · aparcado
+stash-saved = Mensaje aparcado. Ctrl+S en el cuadro vacío lo recupera.
+stash-replaced = Mensaje aparcado; el que había se ha sustituido.
+stash-nothing-to-park = No hay nada que aparcar ni nada aparcado: escribe algo y Ctrl+S lo guarda aparte.
 reminder-label = Recordatorio
 recap-label = Resumen
 recap-generating = Generando recap con { $model }…
@@ -1786,6 +1792,9 @@ help-key-ctrl-up-down-detail = Desplaza la conversación una línea cada vez, si
 help-key-ctrl-r-title = Ctrl+R
 help-key-ctrl-r-summary = Buscar hacia atrás en el historial del input.
 help-key-ctrl-r-detail = Abre una búsqueda sobre lo que ya has escrito. Escribe para filtrar; Ctrl+R o la flecha arriba van a una coincidencia más antigua, Enter lleva la línea al input y Esc devuelve el borrador que tenías. Cualquier otra tecla se queda con la coincidencia y hace allí lo que hace siempre. En /sessions esa misma tecla renombra la sesión resaltada, y el pie de ese selector lo dice.
+help-key-ctrl-s-title = Ctrl+S
+help-key-ctrl-s-summary = Aparcar el mensaje y vaciar el cuadro.
+help-key-ctrl-s-detail = Con texto en el cuadro lo guarda aparte, entero — el cursor donde estaba, las imágenes y los ficheros citados, y los chips de los pegados largos — y deja el cuadro vacío para escribir otra cosa. Cuando ese otro mensaje sale, lo aparcado vuelve solo al cuadro, tal y como estaba. Ctrl+S con el cuadro vacío y algo aparcado lo recupera antes de tiempo. Hay un solo hueco por sesión: aparcar otra cosa sustituye lo anterior y se avisa. La marca «· aparcado» junto al cuadro dice que hay algo esperando.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Aprobar / Aprobar sesión / Denegar tool, o elegir una opción de una pregunta.
