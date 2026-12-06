@@ -2,9 +2,11 @@
 //! blazer-runner exec daemon. One source of truth for how a workspace command is
 //! sandboxed: read-only system, read-write only the workspace dirs.
 //!
-//! The same file builds the agent's own jail for `yolo`: the home read-only, the
+//! The same file builds the agent's own jail for `auto`: the home read-only, the
 //! folder writable, and on top of the read-only home the toolchain caches of
 //! `AGENT_JAIL_CACHES` — data a tool rebuilds, not the person's work (lote 105b).
+//! Its environment also says there is no session bus and no terminal, so a
+//! remote order inside it fails at once instead of hanging (lote 105c).
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -247,7 +249,7 @@ impl JailInvocation {
 /// `/dev`, a private and sized `/tmp`, and an environment cleared down to the
 /// few variables the command is meant to have.
 ///
-/// In one place on purpose. The workspace jail and the agent's YOLO jail are
+/// In one place on purpose. The workspace jail and the agent's `auto` jail are
 /// two mount sets, not two sandboxes: a flag that matters for containment
 /// (capabilities dropped, environment cleared, no inherited secrets) must
 /// never be present in one and missing from the other.
@@ -356,8 +358,8 @@ pub fn build_bwrap_command(
     )
 }
 
-/// P5 (lote 105): what the agent's own jail mounts when the session runs in
-/// `yolo`.
+/// P5 (lotes 105 and 105c): what the agent's own jail mounts when the session
+/// runs in `auto`.
 ///
 /// - `workspace`: the agent's folder, read-write. It is the only place a
 ///   command may leave a file.
@@ -370,7 +372,7 @@ pub fn build_bwrap_command(
 /// - `extra_rw`: the folder a call explicitly asked to start in, when it is
 ///   not inside the workspace (`bash` takes a `cwd`).
 ///
-/// The network stays shared: yolo installs dependencies.
+/// The network stays shared: `auto` installs dependencies.
 #[derive(Debug, Clone, Default)]
 pub struct AgentJail {
     pub home: PathBuf,
@@ -390,12 +392,12 @@ enum CacheStore {
     GoModCache,
 }
 
-/// The toolchain caches `yolo` may write, as one list (lote 105b).
+/// The toolchain caches `auto` may write, as one list (lote 105b).
 ///
 /// The home is read-only by decision: it is the person's work, their settings
 /// and, next to it, their keys. A cache is not that. It is data a tool rebuilds
 /// with one command — `cargo` re-downloads, `bun` re-extracts — and without a
-/// writable one, a `yolo` turn cannot add a dependency at all:
+/// writable one, an `auto` turn cannot add a dependency at all:
 /// `cargo` failed with `Read-only file system` and `bun install` with
 /// `Unexpected accessing temporary directory`. So this list, and nothing else,
 /// is mounted read-write on top of the read-only home.
@@ -485,9 +487,13 @@ fn store_in_home(home: &Path, raw: Option<&str>, fallback: &str) -> PathBuf {
         .unwrap_or_else(|| home.join(fallback))
 }
 
-/// The agent's YOLO jail: the same preamble as the workspace jail, then the
-/// home read-only, the hidden places left out, the caches writable, and the
-/// workspace writable.
+/// The agent's `auto` jail (lotes 105 and 105c): the same preamble as the
+/// workspace jail, then the home read-only, the hidden places left out, the
+/// caches writable, and the workspace writable.
+///
+/// The environment says there is no session bus and no terminal, so a remote
+/// order inside it fails at once instead of waiting for a keyring it cannot
+/// reach (`GIT_TERMINAL_PROMPT`, `GIT_ASKPASS`, `DBUS_SESSION_BUS_ADDRESS`).
 ///
 /// `shell_args` are the arguments for the shell binary (`-lc <command>` for
 /// the bash tool, `--norc --noprofile` for an interactive supershell).
@@ -569,6 +575,27 @@ pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> 
                 env.push((name.to_string(), value));
             }
         }
+    }
+    // A remote order inside the jail has no credentials to find and no way to
+    // ask for them, and it used to find that out by hanging (§11 of the 105
+    // report): `gh`'s credential helper waits for a session bus that the jail
+    // does not mount, and D-Bus autolaunch waits instead of failing. So the
+    // jail says, plainly, that there is no bus and no terminal — measured, each
+    // one: with no bus the helper fails in 58 ms, and the other three keep a
+    // fallback from opening a window or a prompt that has nobody behind it.
+    for (name, value) in [
+        // Never ask on a terminal: there is none.
+        ("GIT_TERMINAL_PROMPT", "0"),
+        // No graphical helper either; both die at once instead of waiting.
+        ("GIT_ASKPASS", "/bin/false"),
+        ("SSH_ASKPASS", "/bin/false"),
+        // No keyring: point the bus at a socket that does not exist, so
+        // discovering it fails instead of hanging.
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
+        // And gh does not prompt for anything.
+        ("GH_PROMPT_DISABLED", "1"),
+    ] {
+        env.push((name.to_string(), value.to_string()));
     }
     for (name, value) in env {
         args.extend(["--setenv".to_string(), name, value]);
@@ -1127,7 +1154,7 @@ mod tests {
         assert_eq!(without_seccomp(legacy), without_seccomp(via_options));
     }
 
-    // --- P5 (lote 105): the agent's own jail, the one `yolo` runs in ------ //
+    // --- P5 (lote 105): the agent's own jail, the one `auto` runs in ----- //
     //
     // The person's home is read-only, the agent's folder is read-write, `/tmp`
     // belongs to the jail, the keys are not there, and the network stays open.
@@ -1232,7 +1259,7 @@ mod tests {
 
         assert!(
             args.iter().any(|a| a == "--share-net"),
-            "yolo installs dependencies, so the jail keeps the network; args: {args:?}"
+            "auto installs dependencies, so the jail keeps the network; args: {args:?}"
         );
         assert!(!args.iter().any(|a| a == "--unshare-net"));
         let clear = args
@@ -1265,6 +1292,46 @@ mod tests {
                 || *name == "SSH_AUTH_SOCK"
                 || *name == "DISPLAY"),
             "no caller secret may reach the jail; set: {set:?}"
+        );
+    }
+
+    /// Lote 105c (task `colgarse`): inside the jail there is no session bus to
+    /// reach the keyring through and no terminal to type a password into. The
+    /// credential helper that reads the keyring used to make `git push` and
+    /// `gh` hang until the tool's budget ran out (§11 of the 105 report); with
+    /// no bus to discover they fail at once with a sentence, and `git` is told
+    /// not to prompt and not to open an askpass window.
+    #[test]
+    fn the_agent_jail_tells_git_there_is_no_keyring() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let args = agent_args(&jail);
+        let set = pairs_of(&args, "--setenv");
+        let value_of = |name: &str| set.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+
+        assert_eq!(
+            value_of("GIT_TERMINAL_PROMPT"),
+            Some("0"),
+            "git must never wait for a password on a terminal that is not there; set: {set:?}"
+        );
+        for name in ["GIT_ASKPASS", "SSH_ASKPASS"] {
+            let value = value_of(name)
+                .unwrap_or_else(|| panic!("{name} must be pointed at a program that fails; set: {set:?}"));
+            assert!(
+                value == "/bin/false" || value == "false",
+                "{name} must not open a window: {value}"
+            );
+        }
+        let bus = value_of("DBUS_SESSION_BUS_ADDRESS")
+            .unwrap_or_else(|| panic!("the jail has no bus, and has to say so; set: {set:?}"));
+        assert!(
+            !Path::new(bus.trim_start_matches("unix:path=")).exists(),
+            "the bus address has to point at nothing, not at the person's bus: {bus}"
+        );
+        assert_eq!(
+            value_of("GH_PROMPT_DISABLED"),
+            Some("1"),
+            "gh must not ask either; set: {set:?}"
         );
     }
 
