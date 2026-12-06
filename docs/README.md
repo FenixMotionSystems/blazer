@@ -39,6 +39,8 @@ in the project's private repository, and nothing below points at them.
 - [`configuration.md`](configuration.md) — where `client.toml` lives, and the
   settings that are not written for you: `[recap]`, the per-model tokenizers and
   `[chatgpt] signin`
+- [`environment.md`](environment.md) — every `BLAZER_*` variable: what it does,
+  its default, and where it is read
 - [`status.md`](status.md) — what `/status` measures, where each token figure
   comes from, and how to give a model its `tokenizer.json`
 - [`permissions.md`](permissions.md) — `permissions.json`, the modes, the
