@@ -2059,7 +2059,7 @@ mod tests {
     // Lote 114, §5.3 — the line a write runs, which is what the classifier
     // grades. A live terminal takes keystrokes, not commands: nothing runs
     // until the Enter, and the line is read as one piece with what was already
-    // typed. These are the cases Javiju named when he said «supershell es
+    // typed. These are the cases the brief named when it said «supershell es
     // tricky».
     // -----------------------------------------------------------------------
 

@@ -95,8 +95,8 @@ pub fn decision_for(level: RiskLevel, mode: &PermissionMode) -> Decision {
 /// `auto` promises that somebody looks at a `High` action. When the host has no
 /// reviewer — no decision model configured, or none available — that promise
 /// cannot be kept, and the honest answer is the person's: the row `edit` has
-/// for that level (§5.6 of lot 104's report, option A, decided by Javiju on
-/// 06-12). Only `Review` moves; the guardrails and `Critical` are untouched,
+/// for that level (§5.6 of lot 104's report, option A, decided 06-12). Only
+/// `Review` moves; the guardrails and `Critical` are untouched,
 /// because a host without a reviewer is not a host without a net.
 pub fn decision_without_a_reviewer(level: RiskLevel, mode: &PermissionMode) -> Decision {
     match decision_for(level.clone(), mode) {
