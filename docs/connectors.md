@@ -111,10 +111,11 @@ a list — and the rest of the card still stands. A card with no `api`, or one
 written for a contract this Blazer does not speak, is read as a generic
 connector: nothing of it is believed, and the connector is not refused.
 
-The Connectors screen in the web (and `/extras` in the terminal) lists the MCP
-servers that carry a card, with what they ask, and that is where a person says
-yes to it. A server in `mcp.json` is otherwise connected when Blazer starts, and
-`/mcp disconnect` is the other way to turn one off.
+The Connectors screen in the web (and `/extras` in the terminal) lists Blazer's
+own connectors and every MCP server in one array, each with what it asks, and
+that is where a person says yes to it. A server in `mcp.json` is otherwise
+connected when Blazer starts, and `/mcp disconnect` is the other way to turn one
+off.
 
 ## 4. Permissions: hints, not orders
 

@@ -1,0 +1,162 @@
+# Coder jobs: autonomous coding on the server
+
+A **coder job** is the autonomous coding agent. You give it a GitHub repository
+and a task; it gets a workspace of its own in the runner, clones the repository,
+cuts a branch, works, and is expected to finish by pushing that branch and
+opening a pull request. It runs in `blazer-server`, with its shell and git in
+`blazer-runner`'s jail, so nothing of it runs in your terminal.
+
+It is the third way to program with Blazer, beside the TUI (your files, your
+shell) and the web chat (a chatbot with a sandboxed runner).
+
+## Where a job is launched
+
+In the web app, and only there: the **Coder** tab in the sidebar, **New job**,
+and the form **New autonomous job**. **Launch agent** sends it.
+
+There is no `/coder` order, no coder pane in the TUI and no REST endpoint that
+launches a job. The launch is a frame on the chat WebSocket,
+`launch_coder_job` (`ClientMessage::LaunchCoderJob` in `protocol.rs`); the REST
+routes are for reading, cancelling and deleting
+(`GET /api/coder/jobs`, `GET /api/coder/jobs/{id}`,
+`POST /api/coder/jobs/{id}/cancel`, `DELETE /api/coder/jobs/{id}`).
+
+Three things have to be in place before the form can do anything:
+
+| Needs | What happens without it |
+|---|---|
+| A running `blazer-server` | The Coder tab says the coder is not available |
+| A GitHub account connected in that server (**Connect GitHub**) | The launch is refused with `coder_no_github_account` |
+| The runner sidecar, `BLAZER_RUNNER_URL` | The launch fails: *"BLAZER_RUNNER_URL not set — the autonomous coder requires the runner sidecar"* |
+
+The runner image carries `gh`, which the agent uses to open the pull request.
+
+## The form
+
+| Field | What it is |
+|---|---|
+| **GitHub account** | Whose token clones the repository and signs the commits. **Sync repos** lists them |
+| **Repository** | `owner/repo`, as `protocol.rs` documents it. It becomes `https://github.com/<owner>/<repo>.git` |
+| **Base branch** | What is cloned and what the work is cut from. `main` by default |
+| **Project (optional)** | The job runs inside that project and brings its knowledge and memory |
+| **Provider (optional)** | Otherwise the server's default. Only providers that are configured are offered |
+| **Model** | Filled in from the provider when it changes |
+| **The task** | *Describe what you want the agent to do.* `Attach context` and `Add spec file (.md)` add attachments to it |
+
+## What the job does, in order
+
+1. It takes the token of the GitHub account for that repository. No account, no
+   job.
+2. It creates a job-scoped workspace in the runner: `/workspaces/<workspace>/`
+   with `repo/`, `scratch/` (the jail's `HOME`), `artifacts/`, `logs/` and
+   `attachments/`. The server and the runner share that volume, so the agent's
+   file tools read and write the clone directly while every command goes
+   through the jail.
+3. It clones the repository **at depth 1, single branch**, on the base branch
+   you named. The token goes to the runner in the request body and reaches git
+   inside the jail as an `http.extraHeader` on the clone command, which also
+   leaves it in the clone's own `.git/config` — the push needs it there later.
+4. Inside the jail, in one command: it prepares the commit signature — Blazer as
+   author, you as co-author, unless you turned that off in Settings → **Commit
+   signature** — cuts the agent branch **`blazer-auto-<8 hex>`** (the first eight
+   characters of the job id), and puts `GH_TOKEN` in the login shell's profile so
+   `gh` works for every command the agent runs after.
+5. It runs the agent with the task. The prompt tells it that the repository is
+   already there, to edit files with its file tools, to use `bash` for shells
+   such as `cargo test` (the same jail), and to finish by committing, pushing
+   that branch and running `gh pr create` with a title and a body that says what
+   changed and how it was verified. The prompt is built in `coder.rs`.
+6. It looks for the pull request the agent opened (`gh pr view --json url`).
+   When there is none, it counts the commits ahead of the base branch to tell
+   the two cases apart: nothing to propose, or work that never got to a PR.
+7. The job ends as **done**, **error** or **stopped**.
+
+**The server never commits and never pushes for the agent.** Inside the jail the
+agent owns git: the pipeline runs `gh pr view` and `git rev-list --count` at the
+end and nothing else.
+
+## What runs where
+
+| Piece | Where |
+|---|---|
+| The agent loop | `blazer-server` |
+| `Bash` and `Git` | `blazer-runner`, in a bubblewrap jail, profile `git_lab` |
+| File tools | `blazer-server`, on the shared volume (`repo/` of the job's workspace) |
+| The clone, the branch and the push | Inside the jail, by the agent |
+
+A coder job runs with the `autonomous` workload, not with the web chat's
+`chat` workload, and that is why it keeps `Bash` and `Git` while the web chat
+does not ([`connection-modes.md`](connection-modes.md)).
+
+## Following it
+
+The job panel shows **Repo**, **Branch** (`⎇ blazer-auto-…`), **Task** and a
+coarse status — *cloning*, *running*, *done*, *error*, *stopped*. The
+conversation is in the chat pane beside it, tool calls included: *"see the
+conversation for live progress"*.
+
+The live feed (`coder_job_started`, `coder_job_progress`, `coder_job_done`,
+`coder_job_error`) reaches **the tab that launched the job**, and no other. A
+tab that reloads, or a second tab, catches up by asking
+`GET /api/coder/jobs` every three seconds while a job is cloning or running
+(`CODER_POLL_MS`); the transcript is written to disk as the agent works, so the
+list is the same story a little later.
+
+The lines the web understands in that transcript are:
+
+| Line | Meaning |
+|---|---|
+| plain text | One whole message or one whole reasoning block |
+| `[tool:<name>]` | A tool call started. The replay from disk also carries its arguments |
+| `[ask:{"question":"…","options":["…"]}]` | The agent is blocked on a question |
+| `[stopped:{"code":…,"message":…}]` | The person pressed Stop |
+| `[compacting]`, `[compacted:<auto\|micro\|emergency>:<before>:<after>]` | Compaction started and finished |
+| `[pr] <url>` | A pull request was found |
+| `[done] …`, `[ERROR] …` | How it ended, when no PR was opened |
+
+While a job waits on a question, the input reads **Answer the agent…** and the
+answer goes straight to it. Otherwise it reads **Send a clarification (without
+stopping)…**: the text is injected as a user turn at the next iteration
+boundary, without cutting the call in flight. **Stop generating** cancels the
+job.
+
+The sidebar lists the jobs with a status dot, the repository, the time, the task
+and the branch; the delete button removes a job from the list, and refuses while
+it is cloning or running — *"Cannot delete a job that is currently running or
+cloning. Cancel it first."*
+
+## How it ends
+
+| Ending | What you see |
+|---|---|
+| **done**, with a PR | The panel's **Pull Request opened** card and **View PR on GitHub** |
+| **done**, without a PR | A sentence in the conversation: the agent finished with no new commits, or with N commits and no PR (check the log or the workspace) |
+| **error** | The reason, and `[ERROR] …` in the conversation. A restart of the server becomes `coder_server_restarted`: the transcript was preserved, the process is no longer attached |
+| **stopped** | *"Stopped - the worktree is preserved to resume later."*, and `[stopped:…]` |
+
+## What the job does not do
+
+- **There is no resume.** Stopping keeps the workspace on the runner, and the
+  job cannot be reattached; the workspace is reaped after the ephemeral TTL
+  (`BLAZER_RUNNER_EPHEMERAL_TTL_SECS`, seven days by default, one day in the
+  compose file). A server restart ends every job that was cloning or running.
+- **No concurrency limit.** Every launch starts its own workspace and its own
+  agent.
+- **No interactive permission gate.** Nobody is there to answer a permission
+  card: what the mode would ask about goes through the decision reviewer when a
+  `decision` route is configured. The one thing that can block is
+  `AskUserQuestion`, answered from the web.
+- **It is not a git worktree.** The workspace holds a fresh `git clone --depth
+  1`; the panel's sentence about "the worktree" is the word, not the mechanism.
+- The last two sentences of a job (`[done] …`, `[ERROR] …`) arrive in Spanish.
+
+The hint under **Base branch** says the agent creates `<branch>-coder`. It does
+not: the branch is `blazer-auto-<8 hex>`, and the job panel's **Branch** is the
+name to trust.
+
+## See also
+
+- [`connection-modes.md`](connection-modes.md) — the surfaces and where tools run
+- [`permissions.md`](permissions.md) — what the jail covers
+- [`providers.md`](providers.md) — the provider and model a job can use
+- [`web.md`](web.md) — the rest of the web app
