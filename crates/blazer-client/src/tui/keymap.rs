@@ -690,6 +690,7 @@ mod apply_tests {
                 tool_name: "run_command".into(),
                 args: serde_json::json!({ "command": "cargo test" }),
                 risk_warning: None,
+                preview: None,
             }];
         let prompt = app.pending_prompt_id();
         app.prompt_guard

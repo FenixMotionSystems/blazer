@@ -969,6 +969,7 @@ mod prompt_answer_tests {
                 tool_name: "run_command".into(),
                 args: serde_json::json!({ "command": "cargo test" }),
                 risk_warning: None,
+                preview: None,
             },
         ];
         {

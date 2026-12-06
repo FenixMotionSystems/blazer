@@ -194,6 +194,7 @@ impl App {
                 args,
                 requires_approval,
                 risk_warning,
+                preview,
             } => {
                 // P11 — clear the early "preparando X…" label as soon
                 // as the real ToolRequest lands. The status bar will
@@ -520,6 +521,7 @@ impl App {
                             tool_name,
                             args,
                             risk_warning,
+                            preview,
                         });
                     } else {
                         let tool_id2 = tool_id.clone();
@@ -1864,6 +1866,7 @@ mod tool_call_pending_tests {
                 args: serde_json::json!({}),
                 requires_approval: true,
                 risk_warning: None,
+                preview: None,
             },
         );
         let s = app.sessions.get(&sid).unwrap();
@@ -1901,6 +1904,7 @@ mod tool_call_pending_tests {
                 args: serde_json::json!({}),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
             },
         );
         let s = app.sessions.get(&sid).unwrap();
@@ -2439,6 +2443,7 @@ mod swarm_panel_lifecycle_tests {
                 args: serde_json::json!({"command": "ls"}),
                 requires_approval: true,
                 risk_warning: None,
+                preview: None,
             },
         );
         assert!(
@@ -2495,6 +2500,7 @@ mod swarm_panel_lifecycle_tests {
                 args: serde_json::json!({"path": "session-registry.ts"}),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
             },
         );
         assert_eq!(app.live_sub_agents_ordered(), vec![child.to_string()]);
@@ -2554,6 +2560,7 @@ mod swarm_panel_lifecycle_tests {
                 args: serde_json::json!({"path": "a"}),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
             },
         );
 
@@ -2617,6 +2624,7 @@ mod swarm_panel_lifecycle_tests {
                 args: serde_json::json!({"command": "ls"}),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
             },
         );
 
@@ -2637,6 +2645,7 @@ mod swarm_panel_lifecycle_tests {
                 args: serde_json::json!({"command": "ls"}),
                 requires_approval: true,
                 risk_warning: None,
+                preview: None,
             },
         );
 
@@ -3324,6 +3333,7 @@ mod generation_split_tests {
                 args: serde_json::json!({"command": "ls"}),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
             },
         );
         app.handle_session_agent_message(

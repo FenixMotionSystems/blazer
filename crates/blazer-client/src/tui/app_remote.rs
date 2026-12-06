@@ -2673,6 +2673,7 @@ mod tests {
                     tool_name: "Bash".into(),
                     args: serde_json::json!({}),
                     risk_warning: None,
+                    preview: None,
                 });
             }
             RemoteSessionState::WaitingAnswer => {
@@ -2778,6 +2779,7 @@ mod tests {
             args: serde_json::json!({}),
             requires_approval: false,
             risk_warning: None,
+            preview: None,
         }));
         assert!(App::remote_message_is_a_step(&AgentMessage::AskUserQuestion {
             question: "¿?".into(),
@@ -2907,6 +2909,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 args: serde_json::json!({ "command": "ls" }),
                 risk_warning: None,
+                preview: None,
             });
         }
         app.remote.offered.insert(

@@ -4080,6 +4080,7 @@ mod prompt_option_geometry_tests {
                 tool_name: "bash".into(),
                 args: serde_json::json!({ "command": command }),
                 risk_warning: risk.map(str::to_string),
+                preview: None,
             });
         app
     }

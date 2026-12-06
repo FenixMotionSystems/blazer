@@ -21,6 +21,11 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub args: serde_json::Value,
     pub risk_warning: Option<String>,
+    /// What a `set_config` would change (lote 135c): the file and the lines a
+    /// text editor would show. The card paints it above the options, so the
+    /// person answers what the change is and not what the call's JSON looks
+    /// like. `None` for every other tool.
+    pub preview: Option<blazer_common::config_change::Preview>,
 }
 
 #[derive(Clone, Debug)]

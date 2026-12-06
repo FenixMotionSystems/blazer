@@ -3997,6 +3997,10 @@ impl Host {
                 args,
                 requires_approval,
                 risk_warning,
+                // A sub-agent's diff belongs to a person it cannot ask: the
+                // whole call is refused before this point (`is_subagent`), so
+                // there is nothing to paint here (lote 135c).
+                preview: _,
             } => {
                 self.trace(name, "tool_requested", Some(tool_name.clone()), summarize_args(&tool_name, &args));
                 {
