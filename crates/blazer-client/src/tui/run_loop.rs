@@ -1286,6 +1286,13 @@ where
         &mut app.supershell_event_rx,
         blazer_core::tools::global_shell_registry().subscribe(),
     );
+    // The dictation's own channel (lote 143): a phrase closed, a level, the
+    // reason it stopped. Its own arm, so a keystroke is never waiting behind a
+    // millisecond of audio.
+    let mut dictation_events_rx = std::mem::replace(
+        &mut app.dictation_events_rx,
+        tokio::sync::mpsc::unbounded_channel().1,
+    );
 
     #[cfg(windows)]
     let mut last_windows_raw_check = Instant::now();
@@ -1591,6 +1598,10 @@ where
             if app.tick_settings_watch() {
                 needs_redraw = true;
             }
+            // The dictation's key and its warm process: the file says which
+            // key today, and the `speech worker` of a dictation that ended a
+            // while ago gives back its 500 MB of model.
+            app.tick_dictation(Instant::now());
         }
 
         // While a turn runs in server mode, ask who is queued for a
@@ -1955,6 +1966,12 @@ where
                             }
                         }
                     }
+                    event = dictation_events_rx.recv() => {
+                        if let Some(event) = event {
+                            app.dictation_event(event);
+                            needs_redraw = true;
+                        }
+                    }
                     res = session_events_rx.recv() => {
                         if let Some((session_id, msg)) = res {
                             // The remote side gets each finished step, and the
@@ -2306,6 +2323,15 @@ where
                                     // next press one step away from eating the
                                     // message (see `App::esc_on_a_draft`).
                                     let esc_doubled = app.take_esc_clear_arm();
+                                    // A dictation is what the footer is
+                                    // promising Esc will undo, so it reads this
+                                    // key before the turn, the menus and the
+                                    // draft do. It never eats what was written
+                                    // before it started.
+                                    if app.esc_takes_the_dictation() {
+                                        needs_redraw = true;
+                                        continue;
+                                    }
                                     // Writing «Otra respuesta» in the normal
                                     // box: Esc goes back to the options and
                                     // keeps the text for the next time. It
@@ -2712,6 +2738,18 @@ where
                                     if app.begin_provider_picker_api_key_edit() {
                                         continue;
                                     }
+                                }
+                                // The dictation's key (lote 143): Ctrl+Space, or
+                                // the alternative the file names for the
+                                // terminals and input methods that keep it.
+                                // Checked before the plain-character arm so a
+                                // space with CONTROL never becomes a space.
+                                (code, modifiers)
+                                    if app.modal.is_none()
+                                        && app.dictation_chord_is(code, modifiers) =>
+                                {
+                                    app.toggle_dictation();
+                                    needs_redraw = true;
                                 }
                                 (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                                     if app.startup_complete {

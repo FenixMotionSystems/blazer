@@ -145,6 +145,10 @@ pub struct BlazerClientToml {
     /// session on the path it can renew (lote 86).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt: Option<BlazerClientTomlChatgpt>,
+    /// `[dictation]` — the local ear and the key (lote 143). Carried here
+    /// because the writer re-serialises the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictation: Option<BlazerClientTomlDictation>,
 }
 
 /// `[chatgpt] signin = "codex" | "official"`.
@@ -199,6 +203,37 @@ pub struct BlazerClientTomlNotify {
     /// preference file must not silence the person's notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<bool>,
+}
+
+/// `[dictation]` — the local ear and the key that turns it on (lote 143).
+///
+/// Every path is optional and none of them is written by the code: with no
+/// file at all, the binary is the `speech` on `PATH` (or the one under
+/// `$BLAZER_HOME/dictation/`) and the model is
+/// `$BLAZER_HOME/dictation/parakeet.gguf`. What this table does is let a person
+/// say where theirs are, and which of the two keys their terminal can send.
+///
+/// `BLAZER_SPEECH_BIN`, `BLAZER_PARAKEET_MODEL`, `BLAZER_DICTATION_KEY`,
+/// `BLAZER_DICTATION_DEVICE` and `BLAZER_DICTATION_THRESHOLD` win over the file.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlDictation {
+    /// `ctrl+space` (the default) or `alt+m`, for the terminals and the input
+    /// methods (IBus, on Linux) that keep the first one for themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The `speech` binary of speech.cpp, with its `libspeech` beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech: Option<String>,
+    /// The Parakeet TDT 0.6B v3 GGUF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `gpu` (the default), `cpu` or `auto`: speech.cpp's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Where a frame counts as voice, as a fraction of full scale. The default
+    /// is 0.02; a noisy room wants a little more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f32>,
 }
 
 /// `[deck]` — whether this TUI offers its sessions to the agent host, where
@@ -1293,8 +1328,14 @@ mod shipped_client_example {
     /// would accept. Adding a field to `BlazerClientToml` means adding it
     /// here; the cost of that is one line, and the thing it buys is that an
     /// example cannot document a section nothing reads.
-    const DECLARED_SECTIONS: &[&str] =
-        &["connection", "workspace", "ui", "workloads", "recap"];
+    const DECLARED_SECTIONS: &[&str] = &[
+        "connection",
+        "workspace",
+        "ui",
+        "workloads",
+        "recap",
+        "dictation",
+    ];
 
     #[test]
     fn the_example_documents_no_section_the_tui_cannot_read() {

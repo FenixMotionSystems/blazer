@@ -1707,6 +1707,12 @@ impl App {
             SyncCommand::Help => {
                 self.open_help_modal();
             }
+            SyncCommand::Dictation => {
+                // `/dictation`, and the words that change the ear or the key.
+                // Everything it does lands in the transcript, where an answer
+                // about paths and devices can be read at length.
+                self.handle_dictation_command(&parts[1..]);
+            }
             SyncCommand::Theme => {
                 let msg = match parts.get(1).copied() {
                     Some(name) if !name.trim().is_empty() => self.set_active_theme(name.trim()),

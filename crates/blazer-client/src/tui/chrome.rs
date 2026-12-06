@@ -476,6 +476,20 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
             ));
         }
     }
+    // The dictation says what it is doing and, when it stops, why: the two
+    // things the design asks of a footer. It goes before the branch and the
+    // queue because the key it names is the one that works right now.
+    if let Some((line, tone)) = app.dictation_footer() {
+        let colour = match tone {
+            crate::tui::app_dictation::Tone::Busy => theme.accent,
+            crate::tui::app_dictation::Tone::Warning => theme.warning,
+            crate::tui::app_dictation::Tone::Quiet => theme.fg_dim,
+        };
+        status_spans.push(Span::styled(
+            format!(" · {line} "),
+            Style::default().fg(colour).add_modifier(Modifier::BOLD),
+        ));
+    }
     // A second Esc cleans the message and the first one did nothing visible:
     // say so while the window lasts, or the double press is a secret.
     if app.esc_clear_is_armed() {
@@ -876,6 +890,14 @@ pub(super) fn shortcut_text_for_tests(app: &App) -> String {
 }
 
 fn shortcut_text(app: &App, _width: u16) -> String {
+    // A dictation in flight names the two keys that work on it, and nothing
+    // else: `/help` can wait while the microphone is open.
+    if app.dictation.is_on() {
+        let key = app.dictation.chord().label();
+        let stop = i18n::t(&app.lang, "dictation-key-stop", &[("key", &key)]).to_string();
+        let undo = i18n::t_simple(&app.lang, "dictation-esc-hint").to_string();
+        return format!("{stop} · {undo}");
+    }
     if matches!(app.status, AppStatus::WaitingApproval)
         || app
             .active_session()
