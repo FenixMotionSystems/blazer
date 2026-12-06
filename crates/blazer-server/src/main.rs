@@ -79,6 +79,7 @@ mod mcp_project;
 mod memory_api;
 mod ocr_handlers;
 mod permissions_handlers;
+mod pieces;
 mod push;
 mod relay;
 mod remote;
@@ -467,6 +468,10 @@ pub struct AppState {
     /// The Nexus event mailbox: one JSONL plus the live SSE fan-out. See
     /// [`events`].
     pub events: Arc<events::EventStore>,
+    /// What the server knows about its pieces right now. Filled by the
+    /// background probe; `/api/capabilities` only ever reads it. See
+    /// [`pieces`].
+    pub pieces: Arc<pieces::PieceRegistry>,
     /// Sessions whose owner is somewhere else (a TUI today, the headless host
     /// later): announcements, watchers and the orders crossing between them.
     /// See [`remote`].
@@ -1699,6 +1704,7 @@ async fn main() -> Result<()> {
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
         events: Arc::new(events::EventStore::open(events::events_file(&config))),
+        pieces: Arc::new(pieces::PieceRegistry::new()),
         remote: remote::RemoteSessions::with_notifier(push.notifier()),
         push,
         login_limit: Arc::new(login_limit::LoginLimiter::default()),
@@ -1795,6 +1801,10 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(state);
     spawn_ephemeral_session_sweep(Arc::clone(&state));
+    // Every piece is asked from the first second and then every fifteen, off
+    // the request path and off the startup path: a piece that is slow costs a
+    // state in `/api/capabilities`, never a hung request or a missed deploy.
+    pieces::spawn_prober(Arc::clone(&state));
 
     // Self-heal knowledge that was uploaded before an embeddings provider was
     // configured (its ingestion was silently skipped). Runs in the background so
@@ -6240,6 +6250,7 @@ mod project_root_tests {
             events: std::sync::Arc::new(crate::events::EventStore::open(
                 worktrees_dir.join("events.jsonl"),
             )),
+            pieces: std::sync::Arc::new(crate::pieces::PieceRegistry::new()),
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
             login_limit: Default::default(),

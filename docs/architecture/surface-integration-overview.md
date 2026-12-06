@@ -33,6 +33,12 @@ Surfaces discover server capabilities via `GET /api/capabilities`, which returns
 - Resolved model names per workload (`agentModel`, `fimModel`, `visionModel`, `oracleModel`, `ocrModel`, `titleModel`)
 - Provider IDs and labels per workload
 - Candidate models with per-model metadata (vision support, context window)
+- `pieces`: the services this server can reach, each with its name in Spanish and
+  English, what it turns on, its `state` (`on`, `off`, `broken`, `no_key`), the
+  reason for that state, and what was done about a piece that fell (`restart`:
+  `not_needed`, `restarted`, `failed`, `unavailable`). A piece is found by its
+  address, `BLAZER_<PIECE>_URL`, never by the name of a container: see
+  `intern/diseno/2026-12-07-servidor-por-piezas.md`. Pieces never go in `/health`.
 
 ## Authentication
 

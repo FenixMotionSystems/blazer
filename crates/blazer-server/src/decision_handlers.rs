@@ -266,6 +266,7 @@ mod tests {
             events: Arc::new(crate::events::EventStore::open(
                 worktrees.join("events.jsonl"),
             )),
+            pieces: Arc::new(crate::pieces::PieceRegistry::new()),
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
             login_limit: Default::default(),

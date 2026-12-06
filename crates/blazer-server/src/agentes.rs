@@ -2906,6 +2906,7 @@ mod tests {
             events: std::sync::Arc::new(crate::events::EventStore::open(
                 worktrees_dir.join("events.jsonl"),
             )),
+            pieces: std::sync::Arc::new(crate::pieces::PieceRegistry::new()),
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
             login_limit: Default::default(),
