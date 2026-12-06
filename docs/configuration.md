@@ -37,6 +37,11 @@ file they came from. `theme` takes any name `/theme` lists, `lang` is `es` or
 `en`. A file that does not parse is ignored — the interface keeps what it had
 and the log says why.
 
+`lang` is not written for you, not even in the file a first run creates, and it
+is not there for a reason: this file is asked before the system's locale, so a
+starter that named a language would decide it for somebody who never chose one.
+Leave it out and the system's language is used; write it and that is the one.
+
 They are the only two settings read this way. The rest of `client.toml` is read
 when it is used (`[recap]`, `[workloads]`, `[notify]`, the two skills switches:
 one edit is enough for the next turn or the next notice) or decided when the
