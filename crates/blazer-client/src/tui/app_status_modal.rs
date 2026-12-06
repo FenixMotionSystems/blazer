@@ -5,11 +5,14 @@
 //! §"El modal de /status". The modal presents what the header and
 //! `context_metrics` already measure; it measures nothing of its own.
 
+use super::app_context_measure::PromptCountSource;
+use super::app_context_measure::TokenSource;
 use super::i18n;
 use super::modals::hints;
 use super::modals::{centered_rect, shrink_to_content, AppModal};
 use super::task_models::TaskSlot;
 use super::theme::Theme;
+use super::token_factor;
 use super::App;
 use crate::tui::text_utils::compact_token_count;
 use ratatui::{
@@ -47,15 +50,21 @@ pub struct StatusReport {
     /// true = the provider's own count; false = estimated before the first
     /// response. Rendered as the row's provenance, never blended silently.
     pub real: bool,
+    /// Where `used` came from: the provider's report, the model's vocabulary,
+    /// a learned correction, or the plain estimate (lote 116).
+    pub context_source: TokenSource,
     pub in_tokens: u64,
     pub out_tokens: u64,
     /// Category breakdown. The API only reports the total, so the parts are
-    /// estimated — except `system_tokens` when the provider's own tokenizer
-    /// counted it (`system_measured`). That is the row that disagreed with
-    /// `used` by ten thousand tokens on a fresh session. `conversation` is the
-    /// subtraction, so the parts add up to `used` either way.
+    /// estimated — except `system_tokens` when somebody counted it, and the
+    /// row says who at the top of every figure. That is the row that
+    /// disagreed with `used` by ten thousand tokens on a fresh session.
+    /// `conversation` is the subtraction when the provider counted, so the
+    /// parts add up to `used` either way.
     pub system_tokens: u64,
-    pub system_measured: bool,
+    /// Where the system-prompt figure came from. A count and a guess are two
+    /// different claims, and the row says which one it is making.
+    pub system_source: TokenSource,
     pub tool_tokens: u64,
     pub conversation_tokens: u64,
     // Compaction
@@ -156,24 +165,53 @@ impl App {
         );
 
         let measured_system = self.measured_prompt_tokens();
-        let system = measured_system.unwrap_or(metrics.estimated_system_prompt_tokens as u64);
-        let tools = metrics.estimated_tool_tokens as u64;
+        // The correction this model taught about itself, learned from the turns
+        // where the provider did report: if the estimate said 10k and the
+        // provider said 17k, this model counts x1.7 what the estimator counts
+        // (lote 116). It is only ever applied to figures nobody counted.
+        let factor = self.token_factor_for_active_model();
         let real = input > 0;
-        let used = if real {
-            input
-        } else {
-            // Before the first response the total is an estimate too — and it
-            // cannot be smaller than the parts that are already counted: with
-            // the prompt alone measured at 29.4k, a 17.2k total would be the
-            // same lie in reverse.
-            (metrics.estimated_context_tokens as u64).max(system + tools)
+
+        let system = match measured_system {
+            Some((tokens, _)) => tokens,
+            None => token_factor::corrected(metrics.estimated_system_prompt_tokens as u64, factor),
         };
-        let pct = if real {
-            pct_of(input, max as u64)
-        } else {
-            pct_of(used, max as u64)
+        let system_source = match measured_system {
+            Some((_, PromptCountSource::Provider)) => TokenSource::Provider,
+            Some((_, PromptCountSource::ModelTokenizer)) => TokenSource::ModelTokenizer,
+            None if factor.is_some() => TokenSource::Corrected,
+            None => TokenSource::Estimated,
         };
-        let conversation = used.saturating_sub(system + tools);
+        // The tool results are a few hundred tokens of a prompt that weighs
+        // thousands: they keep the estimate and say so.
+        let tools = metrics.estimated_tool_tokens as u64;
+        let (used, conversation, context_source) = if real {
+            // The provider counted the whole prompt; the conversation is the
+            // subtraction, so the parts add up to the total by construction.
+            (
+                input,
+                input.saturating_sub(system + tools),
+                TokenSource::Provider,
+            )
+        } else {
+            // Nobody counted. Each row carries the estimate — corrected when
+            // this model taught a factor — and the total is their sum: a total
+            // smaller than a part that IS counted would be the same lie in
+            // reverse (29.4k measured under a 17.2k total, 2026-11-30).
+            let estimated_conversation = (metrics.estimated_context_tokens as u64)
+                .saturating_sub(metrics.estimated_system_prompt_tokens as u64 + tools);
+            let conversation = token_factor::corrected(estimated_conversation, factor);
+            (
+                system + tools + conversation,
+                conversation,
+                if factor.is_some() {
+                    TokenSource::Corrected
+                } else {
+                    TokenSource::Estimated
+                },
+            )
+        };
+        let pct = pct_of(used, max as u64);
 
         let now = chrono::Utc::now().timestamp();
         let mut window_refs: Vec<&blazer_common::usage::UsageWindow> =
@@ -229,10 +267,11 @@ impl App {
             max: max as u64,
             pct,
             real,
+            context_source,
             in_tokens: input,
             out_tokens: output,
             system_tokens: system,
-            system_measured: measured_system.is_some(),
+            system_source,
             tool_tokens: tools,
             conversation_tokens: conversation,
             trigger_tokens: self.compaction_trigger_tokens.map(|t| t as u64),
@@ -254,6 +293,18 @@ impl App {
                 })
                 .map(|_| jail_status.clone()),
         }
+    }
+}
+
+/// The word `/status` prints beside a figure, per link of the ladder. One
+/// function so the context row and the breakdown can never say two different
+/// things about the same number.
+fn source_word(source: TokenSource, lang: &unic_langid::LanguageIdentifier) -> String {
+    match source {
+        TokenSource::Provider => i18n::t_simple(lang, "status-source-provider").to_string(),
+        TokenSource::ModelTokenizer => i18n::t_simple(lang, "status-source-tokenizer").to_string(),
+        TokenSource::Corrected => i18n::t_simple(lang, "status-source-corrected").to_string(),
+        TokenSource::Estimated => i18n::t_simple(lang, "status-source-estimated").to_string(),
     }
 }
 
@@ -422,11 +473,7 @@ fn build_status_lines(
 
     // Context: the API's own count when there is one, an estimate labeled
     // as such when there is not. The two are never blended silently.
-    let origen = if report.real {
-        t("status-source-real")
-    } else {
-        t("status-source-estimated")
-    };
+    let origen = source_word(report.context_source, lang);
     lines.push(Line::from(vec![
         key(&t("status-row-context")),
         Span::raw(
@@ -444,12 +491,14 @@ fn build_status_lines(
         ),
     ]));
     lines.push(bar_line(report, inner_width, theme));
-    // The label carries the provenance: "sistema (est.)" while it is a guess,
-    // "sistema (medido)" once the provider's own tokenizer counted it.
-    let system_label = if report.system_measured {
-        t("status-breakdown-system-measured")
-    } else {
-        t("status-breakdown-system")
+    // The label carries the provenance, one word for each link of the ladder:
+    // the provider's count, the model's own vocabulary, the correction this
+    // model taught, and the plain estimate.
+    let system_label = match report.system_source {
+        TokenSource::Provider => t("status-breakdown-system-provider"),
+        TokenSource::ModelTokenizer => t("status-breakdown-system-tokenizer"),
+        TokenSource::Corrected => t("status-breakdown-system-corrected"),
+        TokenSource::Estimated => t("status-breakdown-system"),
     };
     for (label, tokens) in [
         (system_label, report.system_tokens),
@@ -1047,7 +1096,7 @@ mod tests {
             "distance line: {screen:?}"
         );
         assert!(
-            screen.contains("medida real"),
+            screen.contains("· del proveedor"),
             "a real API figure must say so: {screen:?}"
         );
         assert!(screen.contains("Esc"), "legend: {screen:?}");
@@ -1060,7 +1109,10 @@ mod tests {
 
         let (screen, _area) = render_status(&mut app, 120, 40);
 
-        assert!(screen.contains("medida estimada"), "provenance: {screen:?}");
+        assert!(
+            screen.contains("· estimado"),
+            "the row says the figure is a guess, in the one word the lot fixes: {screen:?}"
+        );
         assert!(
             !screen.contains("compacta a"),
             "no trigger figure before the core reports one: {screen:?}"
@@ -1215,5 +1267,99 @@ mod tests {
             "{:?}",
             report.calls
         );
+    }
+}
+
+/// Lote 116: the correction a model taught about itself, and the rule that it
+/// never touches a figure the provider counted.
+#[cfg(test)]
+mod token_factor_in_status_tests {
+    use super::*;
+
+    fn app_named(model: &str, book: Option<std::path::PathBuf>) -> App {
+        let mut app = App::default();
+        app.connection_snapshot.model = Some(model.to_string());
+        app.token_factor_book = book;
+        app
+    }
+
+    #[test]
+    fn a_learned_correction_scales_the_estimate_and_says_which_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("token_factors.json");
+        token_factor::record(&book, "qwen4-35b", 10_000, 17_000);
+
+        let plain = app_named("qwen4-35b", None).build_status_report();
+        assert_eq!(plain.context_source, TokenSource::Estimated);
+        assert_eq!(plain.system_source, TokenSource::Estimated);
+        assert!(plain.system_tokens > 0, "there is a prompt to weigh");
+
+        let corrected = app_named("qwen4-35b", Some(book)).build_status_report();
+        assert_eq!(corrected.context_source, TokenSource::Corrected);
+        assert_eq!(corrected.system_source, TokenSource::Corrected);
+        assert!(
+            corrected.used > plain.used,
+            "the same context, corrected by what the model taught: {} vs {}",
+            corrected.used,
+            plain.used
+        );
+        assert_eq!(
+            corrected.system_tokens,
+            (plain.system_tokens as f64 * 1.7).round() as u64,
+            "each estimated row carries the correction, so the parts still add up"
+        );
+        assert_eq!(
+            corrected.system_tokens + corrected.tool_tokens + corrected.conversation_tokens,
+            corrected.used
+        );
+    }
+
+    #[test]
+    fn a_counted_prompt_is_never_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("token_factors.json");
+        token_factor::record(&book, "qwen4-35b", 10_000, 20_000);
+
+        let mut app = app_named("qwen4-35b", Some(book));
+        app.last_input_tokens = 29_412;
+        app.last_output_tokens = 120;
+
+        let report = app.build_status_report();
+        assert_eq!(report.context_source, TokenSource::Provider);
+        assert_eq!(report.used, 29_412, "the provider's count is the count");
+        // The provider counted the whole prompt, never the system prompt
+        // alone: that row is still a guess and still carries the correction,
+        // and it says so without touching the total beside it.
+        assert_eq!(report.system_source, TokenSource::Corrected);
+        assert_eq!(
+            report.system_tokens + report.tool_tokens + report.conversation_tokens,
+            report.used,
+            "the parts add up to the counted total"
+        );
+    }
+
+    #[test]
+    fn learning_writes_the_book_under_the_model_the_turn_was_sent_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("token_factors.json");
+        let app = app_named("qwen4-35b", Some(book.clone()));
+
+        app.learn_token_factor(17_000, 10_000);
+
+        let learned = token_factor::factor(&book, "qwen4-35b").expect("it learned");
+        assert!((learned - 1.7).abs() < 1e-9, "{learned}");
+    }
+
+    /// A model that taught nothing is a model that counts nothing differently:
+    /// the report is byte for byte what it was before this lot.
+    #[test]
+    fn a_model_with_no_history_keeps_the_plain_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("token_factors.json");
+        token_factor::record(&book, "some-other-model", 10_000, 20_000);
+
+        let report = app_named("qwen4-35b", Some(book)).build_status_report();
+        assert_eq!(report.context_source, TokenSource::Estimated);
+        assert_eq!(report.system_source, TokenSource::Estimated);
     }
 }
