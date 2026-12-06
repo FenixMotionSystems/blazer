@@ -182,10 +182,10 @@ These point a request somewhere else. A normal install leaves every one unset.
 |---|---|---|---|
 | `BLAZER_VERSION` | the latest published release | the tag `install.sh` / `install.ps1` installs | `install.sh`, `install.ps1` |
 | `BLAZER_INSTALL_DIR` | `~/.local/bin`, `%LOCALAPPDATA%\Programs\Blazer` on Windows | where the scripts put the binary | `install.sh`, `install.ps1` |
-| `BLAZER_REPO` | `FenixMotionSystems/blazer` | the repository the scripts read releases from | `install.sh`, `install.ps1` |
+| `BLAZER_REPO` | `FenixMotionSystems/blazer` | the repository the releases are read from: the installers and `blazer update` alike | `install.sh`, `install.ps1`, `blazer-client/src/update.rs` |
 | `BLAZER_API_BASE` | `https://api.github.com` | the release metadata base, for a mirror | `install.sh`, `install.ps1` |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | the asset base, for a mirror | `install.sh`, `install.ps1` |
-| `BLAZER_UPDATE_REPO` | `FenixMotionSystems/blazer` | the repository `blazer update` reads. **Not** the same name as `BLAZER_REPO`: a fork sets both or the installer and the updater disagree | `blazer-client/src/update.rs` |
+| `BLAZER_UPDATE_REPO` | unset | the name `blazer update` read on its own before it read `BLAZER_REPO`; still honoured, and `BLAZER_REPO` wins when both are set — it is not a second repository | `blazer-client/src/update.rs` |
 | `BLAZER_GITHUB_TOKEN` | unset | a GitHub token for a repository the world cannot read; read by both the scripts and `blazer update`, and the last fallback of the GitHub tools (`GITHUB_TOKEN`, then `GH_TOKEN`) | `blazer-client/src/update.rs` |
 
 ## Not yours to set

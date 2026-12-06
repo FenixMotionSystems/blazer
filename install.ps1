@@ -13,11 +13,13 @@
     (crates/blazer-client/src/update.rs) and the same ones the release workflow
     uploads; a test in that file keeps the three lists equal.
 
-    Environment variables, all optional: BLAZER_REPO (owner/name),
-    BLAZER_VERSION (tag, e.g. v0.1.0), BLAZER_INSTALL_DIR, BLAZER_API_BASE and
+    Environment variables, all optional: BLAZER_REPO (owner/name), BLAZER_VERSION
+    (tag, e.g. v0.1.0), BLAZER_INSTALL_DIR, BLAZER_API_BASE and
     BLAZER_RELEASE_BASE (the last two for mirrors and the test suite), and
     BLAZER_GITHUB_TOKEN, only for a private repository: GitHub answers 404 to
-    everything else, which looks like "no release yet".
+    everything else, which looks like "no release yet". BLAZER_REPO is the name
+    `blazer update` reads too; BLAZER_UPDATE_REPO is the name it used to read on
+    its own and is still honoured.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1
@@ -34,6 +36,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+if (-not $Repo) { $Repo = $env:BLAZER_UPDATE_REPO }
 if (-not $Repo) { $Repo = 'FenixMotionSystems/blazer' }
 if (-not $ApiBase) { $ApiBase = 'https://api.github.com' }
 if (-not $ReleaseBase) { $ReleaseBase = "https://github.com/$Repo/releases/download" }

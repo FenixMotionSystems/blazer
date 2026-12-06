@@ -58,8 +58,23 @@ pub enum UpdateStatus {
 }
 
 /// The repository releases are read from.
+///
+/// One name for every surface: `BLAZER_REPO` is what `install.sh` and
+/// `install.ps1` read, so it is what this reads too — a fork that sets it
+/// installs from the fork and then watches the fork for updates. The name this
+/// function used on its own for a while, `BLAZER_UPDATE_REPO`, is still read
+/// second, for a shell that already carries it; a value that is empty or only
+/// spaces is not a repository and falls through.
 pub fn repo() -> String {
-    std::env::var("BLAZER_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_string())
+    ["BLAZER_REPO", "BLAZER_UPDATE_REPO"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
 }
 
 /// An optional token, for a repository the world cannot read.
@@ -582,13 +597,39 @@ mod tests {
         assert!(!name.ends_with(".exe"), "{name}");
     }
 
+    /// One repository, one name. `install.sh` and `install.ps1` read
+    /// `BLAZER_REPO`; `blazer update` read `BLAZER_UPDATE_REPO`, so a fork that
+    /// set the first one installed from the fork and then watched for releases
+    /// of the original. The old name is still read, because a shell may already
+    /// carry it, but the name the installers read is the one that decides.
     #[test]
-    fn the_repository_can_be_pointed_elsewhere() {
-        // Not asserting on the default while the env var may be set by the
-        // surrounding shell: what matters is that the override is read.
-        std::env::set_var("BLAZER_UPDATE_REPO", "alguien/otro");
-        assert_eq!(repo(), "alguien/otro");
+    fn the_repository_is_one_name_for_the_installers_and_the_updater() {
+        // Not asserting on the default while the environment may carry one:
+        // what matters is which name wins.
         std::env::remove_var("BLAZER_UPDATE_REPO");
+        std::env::set_var("BLAZER_REPO", "un/fork");
+        assert_eq!(
+            repo(),
+            "un/fork",
+            "el nombre que leen los instaladores no llega al actualizador"
+        );
+
+        // The name this function used on its own for a while still works.
+        std::env::remove_var("BLAZER_REPO");
+        std::env::set_var("BLAZER_UPDATE_REPO", "viejo/fork");
+        assert_eq!(repo(), "viejo/fork");
+
+        // With both in the environment, the one the installers read wins.
+        std::env::set_var("BLAZER_REPO", "un/fork");
+        assert_eq!(repo(), "un/fork");
+
+        // A variable set to nothing is not a repository: it would build
+        // `/repos//releases/latest`, which answers 404 like "nothing published".
+        std::env::remove_var("BLAZER_UPDATE_REPO");
+        std::env::set_var("BLAZER_REPO", "   ");
+        assert_eq!(repo(), DEFAULT_REPO);
+
+        std::env::remove_var("BLAZER_REPO");
     }
 
     /// The public channel needs no credentials; a private repository answers
