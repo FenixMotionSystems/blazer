@@ -561,8 +561,11 @@ impl App {
             Some(path) => std::path::PathBuf::from(path.trim()),
             None => match pending.proposed.clone() {
                 Some(proposed) => proposed,
-                // Nothing to propose: the question stands, unanswered.
+                // Nothing to propose: the question still stands, and asking
+                // again with the order reopens the picker that answers it. The
+                // order is the shortcut, never the only way to answer.
                 None => {
+                    self.open_remote_folder_prompt(&pending.row, None);
                     let text = crate::tr!(
                         self,
                         "remote-copy-ask-folder",
@@ -3110,5 +3113,121 @@ mod tests {
             app.modal.is_some(),
             "the folder question opens a picker, not only a line to type"
         );
+    }
+
+    /// The row a stray Enter lands on is the one that moves nothing, and
+    /// choosing it leaves the copy where it is.
+    #[test]
+    fn the_take_question_starts_on_no_and_enter_moves_nothing() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.settle_remote_take(
+            "copia".into(),
+            "workstation".into(),
+            TakeStep::NeedsYes {
+                machine: "workstation".into(),
+                uploaded_at: None,
+            },
+        );
+
+        let Some(AppModal::RemotePrompt(modal)) = app.modal.as_ref() else {
+            panic!("the take question is a picker");
+        };
+        assert_eq!(
+            modal.choices.get(modal.selected),
+            Some(&RemotePromptChoice::TakeNo),
+            "a stray Enter must not take the session"
+        );
+
+        assert!(app.confirm_remote_prompt());
+        assert!(app.modal.is_none(), "Enter answers and closes");
+        let said = app.sessions[&app.active_session_id.clone().unwrap()]
+            .messages
+            .last()
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(said.contains("workstation"), "{said}");
+        assert!(said.contains("Nada se ha movido"), "{said}");
+    }
+
+    /// Esc leaves both questions without answering, and the notice says how
+    /// to answer them by typing — the orders are still there.
+    #[test]
+    fn escape_closes_the_question_and_names_the_orders() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.open_remote_take_prompt();
+
+        assert!(app.cancel_remote_prompt());
+        assert!(app.modal.is_none());
+        let said = app.sessions[&app.active_session_id.clone().unwrap()]
+            .messages
+            .last()
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(said.contains("/take yes"), "{said}");
+        assert!(said.contains("/remote folder"), "{said}");
+    }
+
+    /// Asking for the folder again, with no path, reopens the same picker:
+    /// the order is the shortcut, not the only way to answer.
+    #[tokio::test]
+    async fn the_folder_order_with_no_path_reopens_the_picker() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.pending_remote_copy = Some(PendingRemoteCopy {
+            row: RemoteCopyRow {
+                id: "copia".into(),
+                title: None,
+                machine: "workstation".into(),
+                install_id: "inst-workstation".into(),
+                uploaded_at: None,
+                workspace: "/otra-casa/proyectos/blazer".into(),
+                connected: false,
+            },
+            proposed: None,
+        });
+
+        app.remote_folder_command(None);
+
+        let Some(AppModal::RemotePrompt(modal)) = app.modal.as_ref() else {
+            panic!("/remote folder must answer with the picker, not only a line to type");
+        };
+        assert_eq!(
+            modal.choices.last(),
+            Some(&RemotePromptChoice::FolderManual),
+            "the order stays, for a path none of the offered folders is"
+        );
+        assert!(
+            modal
+                .choices
+                .iter()
+                .filter_map(|choice| match choice {
+                    RemotePromptChoice::Folder(folder) => Some(folder),
+                    _ => None,
+                })
+                .all(|folder| folder.is_dir()),
+            "a folder that is not here is never offered: {:?}",
+            modal.choices
+        );
+    }
+
+    /// The folders offered are the ones that exist, each once. The copy's own
+    /// folder is never created to fit a session.
+    #[test]
+    fn the_folder_choices_are_the_folders_that_exist() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let here = home.path().join("proyectos/blazer");
+        std::fs::create_dir_all(&here).expect("the same project");
+        let missing = home.path().join("por-venir");
+
+        let choices = remote_folder_choices(
+            &missing.display().to_string(),
+            Some(&here),
+            &[here.clone(), here.clone(), missing],
+        );
+
+        assert_eq!(choices, vec![here]);
     }
 }
