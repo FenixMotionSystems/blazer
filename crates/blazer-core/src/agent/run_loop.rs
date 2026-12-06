@@ -8832,6 +8832,66 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// The whole path, as GLM 5.3 Flash produced it in text mode against the
+    /// Mistral API (wire log, 2026-12-06, lote 117): no prose at all, and the
+    /// model's own tool tokens arrived as a native call whose `name` was the
+    /// whole `{"name": …, "arguments": …}` object, `arguments` empty. The host
+    /// dropped it as a name it did not know, so the turn ended with an empty
+    /// answer and nothing run — a model that had called, indistinguishable
+    /// from one that had gone quiet.
+    #[tokio::test]
+    async fn a_text_mode_call_that_arrives_as_a_native_name_runs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let nota = dir.path().join("nota.md");
+        std::fs::write(&nota, "el contenido").unwrap();
+        let proveedor = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![blazer_common::llm::NativeToolCall {
+                    id: "chatcmpl-tool-a9d1256c831407cf".into(),
+                    name: format!(
+                        r#"{{"name": "read_file", "arguments": {{"path": "{}"}}}}"#,
+                        nota.display()
+                    ),
+                    arguments: serde_json::json!({}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "El fichero dice «el contenido».".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(proveedor.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("text-call-in-name".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Text)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("lee nota.md".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        let inputs = proveedor.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            2,
+            "the call ran and the model was called again with its result"
+        );
+        // And with the arguments the JSON carried, not the empty ones the
+        // provider left beside them: the second request is the proof the tool
+        // ran with `path` taken from the model's own block.
+        let pedido = format!("{:?}", inputs[1].messages);
+        assert!(
+            pedido.contains("el contenido"),
+            "the file's text came back to the model: {pedido}"
+        );
+    }
+
     #[tokio::test]
     async fn text_mode_reply_that_says_it_will_act_ends_the_turn_as_the_answer() {
         let dir = tempfile::TempDir::new().unwrap();
