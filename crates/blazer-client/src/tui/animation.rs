@@ -300,6 +300,12 @@ impl App {
         // The one thing that genuinely needs 25 fps: the text and its shimmer
         // landing on screen. It is also what makes a burst of tokens look like
         // typing instead of a stutter.
+        // A dictation paints its level meter while the microphone is open: four
+        // frames a second would make the bars jump, so this is the animation
+        // rate and not the waiting one.
+        if self.dictation.is_on() {
+            return FrameNeed::Animation;
+        }
         if self.text_arriving_at(now) {
             return FrameNeed::Animation;
         }

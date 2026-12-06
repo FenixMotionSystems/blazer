@@ -1818,6 +1818,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         // Commands
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-dictation-title",
+            summary_key: "help-cmd-dictation-summary",
+            detail_key: "help-cmd-dictation-detail",
+            command: Some("/dictation"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-clear-title",
             summary_key: "help-cmd-clear-summary",
             detail_key: "help-cmd-clear-detail",

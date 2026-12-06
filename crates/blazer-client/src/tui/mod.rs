@@ -19,6 +19,7 @@ mod agents_config_io;
 mod animation;
 mod app_agents_modal;
 mod app_choices;
+pub(crate) mod app_dictation;
 mod app_chatgpt_direct;
 mod deck;
 mod app_chatgpt_modal;
@@ -930,6 +931,16 @@ pub struct App {
         tokio::sync::mpsc::UnboundedSender<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_events_rx:
         tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
+    /// The dictation's own channel (lote 143): the audio thread says what it
+    /// hears and the loop drains it in its own arm, the same shape as the
+    /// session events above.
+    pub(crate) dictation_events_tx:
+        tokio::sync::mpsc::UnboundedSender<crate::dictation::DictationEvent>,
+    pub(crate) dictation_events_rx:
+        tokio::sync::mpsc::UnboundedReceiver<crate::dictation::DictationEvent>,
+    /// What the dictation is doing, what it put in the box, and the warm ear
+    /// that outlives one dictation. See `app_dictation`.
+    pub(crate) dictation: app_dictation::Dictation,
     /// `blazer attach <nombre>`: this TUI is a window onto a headless agent.
     /// Typing here goes to the host instead of starting a local agent, and the
     /// session file is re-read while the host writes it.
@@ -1102,6 +1113,7 @@ fn effective_workspace_dir() -> PathBuf {
 impl Default for App {
     fn default() -> Self {
         let (session_events_tx, session_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (dictation_events_tx, dictation_events_rx) = tokio::sync::mpsc::unbounded_channel();
         // Create the initial default session
         let initial_id = uuid::Uuid::new_v4().to_string();
         let mut sessions = std::collections::HashMap::new();
@@ -1258,6 +1270,9 @@ impl Default for App {
             active_session_id: Some(initial_id),
             session_events_tx,
             session_events_rx,
+            dictation_events_tx,
+            dictation_events_rx,
+            dictation: app_dictation::Dictation::default(),
             attached_agent: None,
             session_metadata_inflight: std::collections::HashSet::new(),
             session_title_attempts: std::collections::HashMap::new(),

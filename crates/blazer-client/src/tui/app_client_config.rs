@@ -187,6 +187,10 @@ impl App {
                 // into every installation. The resolution reads it when it is
                 // there and the credential when it is not.
                 chatgpt: None,
+                // Absent: the default ear is the local one under
+                // `$BLAZER_HOME/dictation/`, and the default key is Ctrl+Space.
+                // A new file has nothing to freeze.
+                dictation: None,
             }
         };
         Ok((path.to_path_buf(), config))

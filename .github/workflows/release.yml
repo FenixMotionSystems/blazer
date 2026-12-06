@@ -186,6 +186,15 @@ jobs:
       # the whole release workflow appear in red without ever running. The shell
       # of each platform is written here instead, next to the `if` that picks it,
       # like the two packaging steps below already do.
+      # The dictation captures the microphone in the process (`cpal`, lote
+      # 143), and on Linux that needs ALSA's headers. GitHub's Ubuntu image does
+      # not carry them; the self-hosted laptop already has them, and asking apt
+      # there would be asking somebody else's machine for sudo.
+      - name: ALSA headers, for the microphone
+        if: matrix.platform == 'linux' && runner.environment == 'github-hosted'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
       - name: Build the TUI (release profile)
         if: matrix.platform == 'linux'
         shell: bash
