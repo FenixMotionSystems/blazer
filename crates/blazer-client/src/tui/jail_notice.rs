@@ -70,12 +70,7 @@ impl Host {
 /// language they read, with the reason that is true on this machine.
 pub(crate) fn auto_notice(lang: &LanguageIdentifier, host: Host, problem: JailProblem) -> String {
     if !host.has_a_jail() {
-        return i18n::t(
-            lang,
-            "auto-jail-no-platform",
-            &[("platform", &host.name())],
-        )
-        .to_string();
+        return i18n::t(lang, "auto-jail-no-platform", &[("platform", &host.name())]).to_string();
     }
     let key = match problem {
         JailProblem::Missing => "auto-jail-missing",
@@ -168,7 +163,10 @@ mod tests {
         assert!(macos_es.contains("macOS"), "{macos_es}");
         assert!(!macos_es.contains("Windows"), "{macos_es}");
 
-        assert_ne!(windows_es, windows_en, "the two languages are not one sentence");
+        assert_ne!(
+            windows_es, windows_en,
+            "the two languages are not one sentence"
+        );
         // `CannotStart` cannot happen where there is no bwrap to start, and the
         // sentence does not depend on a probe that never ran.
         assert_eq!(
