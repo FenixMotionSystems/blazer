@@ -8,7 +8,9 @@
 //!
 //! Authentication resolution order:
 //! 1. `FIGMA_TOKEN`, `FIGMA_API_KEY`, or `BLAZER_FIGMA_TOKEN` environment variable.
-//! 2. `~/.blazer/auth.json` entry `"figma"` or `"figma_token"`.
+//! 2. `~/.blazer/auth.json` (`BLAZER_AUTH_FILE` moves it): a `figma` or
+//!    `figma_token` entry in the `connectors` namespace — what `/key figma`
+//!    files — or in `shared`.
 
 use crate::ToolResult;
 use anyhow::{anyhow, Context, Result};
@@ -37,32 +39,7 @@ pub fn resolve_figma_token() -> Option<String> {
         }
     }
 
-    {
-        let auth_path = blazer_common::machine_guard::blazer_dir().join("auth.json");
-        if let Ok(raw) = std::fs::read_to_string(auth_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                for key in ["figma", "figma_token"] {
-                    if let Some(tok) = parsed.get(key).and_then(|v| v.as_str()) {
-                        let trimmed = tok.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                    if let Some(tok) = parsed
-                        .get(key)
-                        .and_then(|v| v.get("token").or_else(|| v.get("api_key")))
-                        .and_then(|v| v.as_str())
-                    {
-                        let trimmed = tok.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    blazer_common::auth::resolve_connector_secret(&["figma", "figma_token"])
 }
 
 /// Normalize a Figma node ID (`"12-34"` or `"12%3A34"` -> `"12:34"`).
@@ -283,7 +260,7 @@ pub async fn figma_inspect(args: &Value) -> Result<ToolResult> {
     let base = figma_api_base();
     let token = resolve_figma_token().ok_or_else(|| {
         anyhow!(
-            "Figma connector requires a personal access token. Set `FIGMA_TOKEN` in the environment or add `\"figma\"` to `~/.blazer/auth.json`."
+            "Figma connector requires a personal access token. Set `FIGMA_TOKEN` in the environment or file one with `/key figma` (the `connectors` namespace of `~/.blazer/auth.json`)."
         )
     })?;
     figma_inspect_with(args, &base, &token).await
@@ -404,7 +381,7 @@ pub async fn figma_export(args: &Value, output_dir: Option<&Path>) -> Result<Too
     let base = figma_api_base();
     let token = resolve_figma_token().ok_or_else(|| {
         anyhow!(
-            "Figma connector requires a personal access token. Set `FIGMA_TOKEN` in the environment or add `\"figma\"` to `~/.blazer/auth.json`."
+            "Figma connector requires a personal access token. Set `FIGMA_TOKEN` in the environment or file one with `/key figma` (the `connectors` namespace of `~/.blazer/auth.json`)."
         )
     })?;
     figma_export_with(args, output_dir, &base, &token).await

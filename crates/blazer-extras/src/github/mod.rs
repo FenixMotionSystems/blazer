@@ -7,7 +7,9 @@
 //!
 //! Authentication resolution order:
 //! 1. `GITHUB_TOKEN` or `GH_TOKEN` environment variable.
-//! 2. `~/.blazer/auth.json` entry `"github"` or `"github_token"`.
+//! 2. `~/.blazer/auth.json` (`BLAZER_AUTH_FILE` moves it): a `github`,
+//!    `github_token` or `gh` entry in the `connectors` namespace — what
+//!    `/key github` files — or in `shared`.
 //! 3. `gh auth token` CLI fallback when `gh` is installed and logged in.
 //! 4. Unauthenticated access (works for public repositories and public search).
 
@@ -39,30 +41,10 @@ pub fn resolve_github_token() -> Option<String> {
         }
     }
 
+    if let Some(token) =
+        blazer_common::auth::resolve_connector_secret(&["github", "github_token", "gh"])
     {
-        let auth_path = blazer_common::machine_guard::blazer_dir().join("auth.json");
-        if let Ok(raw) = std::fs::read_to_string(auth_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                for key in ["github", "github_token", "gh"] {
-                    if let Some(tok) = parsed.get(key).and_then(|v| v.as_str()) {
-                        let trimmed = tok.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                    if let Some(tok) = parsed
-                        .get(key)
-                        .and_then(|v| v.get("token").or_else(|| v.get("api_key")))
-                        .and_then(|v| v.as_str())
-                    {
-                        let trimmed = tok.trim();
-                        if !trimmed.is_empty() {
-                            return Some(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        }
+        return Some(token);
     }
 
     if let Ok(out) = Command::new("gh").args(["auth", "token"]).output() {
@@ -545,7 +527,7 @@ pub async fn github_write_with(
 ) -> Result<ToolResult> {
     let tok = token.ok_or_else(|| {
         anyhow!(
-            "GitHub write operations require authentication. Set `GITHUB_TOKEN` / `GH_TOKEN`, add `\"github\"` to `~/.blazer/auth.json`, or log in via `gh auth login`."
+            "GitHub write operations require authentication. Set `GITHUB_TOKEN` / `GH_TOKEN`, file a token with `/key github` (it lands in the `connectors` namespace of `~/.blazer/auth.json`), or log in via `gh auth login`."
         )
     })?;
     let client = build_client(Some(tok), false)?;
@@ -835,6 +817,45 @@ mod tests {
         .expect("live github_read(action='file') failed");
         println!("LIVE FILE:\n{}", file_res.output);
         assert!(file_res.output.contains("[workspace]"));
+    }
+
+    /// The store is where Blazer keeps credentials, and a `github` entry under
+    /// a namespace is what `/key github` and a hand-written file both produce.
+    /// The connector used to look for a bare `"github"` at the root of
+    /// `auth.json`, a shape the store never writes, so a filed token was
+    /// invisible and every call failed as if there were none.
+    #[test]
+    fn the_token_comes_from_the_credential_store() {
+        let _guard = crate::test_env::lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        // SAFETY: the tests that touch the process environment share a lock.
+        unsafe {
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
+            for env_key in ["GITHUB_TOKEN", "GH_TOKEN", "BLAZER_GITHUB_TOKEN"] {
+                std::env::remove_var(env_key);
+            }
+        }
+
+        let mut store = blazer_common::auth::AuthStore::default();
+        store.set_api_key(
+            blazer_common::auth::CONNECTORS_NAMESPACE,
+            "github",
+            "ghp-in-the-store",
+        );
+        store.save().unwrap();
+
+        let resolved = resolve_github_token();
+
+        // SAFETY: the tests that touch the process environment share a lock.
+        unsafe {
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
+        assert_eq!(
+            resolved.as_deref(),
+            Some("ghp-in-the-store"),
+            "a token filed in the credential store must be found"
+        );
     }
 }
 

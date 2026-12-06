@@ -83,9 +83,10 @@ address without duplicating anybody.
 
 Works without a token for public data and needs one for anything else. The
 token is looked up in this order: `GITHUB_TOKEN`, `GH_TOKEN`,
-`BLAZER_GITHUB_TOKEN`, then a `github`, `github_token` or `gh` key in
-`~/.blazer/auth.json`, then `gh auth token`. `BLAZER_GITHUB_API_URL` points the
-connector at another API (an enterprise install, a test double).
+`BLAZER_GITHUB_TOKEN`, then a `github`, `github_token` or `gh` entry in the
+`connectors` namespace of the credential store, then `gh auth token`.
+`BLAZER_GITHUB_API_URL` points the connector at another API (an enterprise
+install, a test double).
 
 `github_read` takes `limit` (15 by default, 50 at most) and a `max_chars` on the
 diffs and file bodies. With no `repo`, it reads the workspace's own `origin`
@@ -94,8 +95,9 @@ remote. `github_write` refuses without a token, by name.
 ## Figma
 
 Needs a personal access token: `FIGMA_TOKEN`, `FIGMA_API_KEY` or
-`BLAZER_FIGMA_TOKEN`, or a `figma` / `figma_token` key in `~/.blazer/auth.json`.
-`BLAZER_FIGMA_API_URL` overrides the endpoint.
+`BLAZER_FIGMA_TOKEN`, or a `figma` / `figma_token` entry in the `connectors`
+namespace of the credential store. `BLAZER_FIGMA_API_URL` overrides the
+endpoint.
 
 `figma_inspect` walks a file or a set of nodes with a `depth` of 1 to 8, and
 stops at 60 children per node and 40 comments. `figma_export` renders one to six
@@ -128,6 +130,34 @@ agent is told so.
 the hub to poll and asks for a digest. On the local store there is no outgoing
 mail: `send` saves the message to `OUTBOX` and the answer says in so many words
 that **it was not sent**.
+
+The hub's token comes from `BLAZER_MAIL_HUB_TOKEN` (or the account's own
+`token_env`), then from a `mail_hub`, `mail-hub` or `mail` entry in the
+`connectors` namespace of the credential store.
+
+## Where a token goes
+
+One place, and it is the credential store: `~/.blazer/auth.json` (`BLAZER_AUTH_FILE`
+moves it), under `namespaces.connectors`, one entry per connector, written
+`0600` — the same shape the MCP logins use with their own `mcp` namespace. The
+TUI files it for you: `/key github` and `/key figma` land there. An entry under
+`namespaces.shared` is read too, because a token filed as shared belongs to
+every surface of the machine. A hand-written file with a bare `"github": "…"`
+at the root keeps working, but nothing writes it.
+
+```json
+{
+  "namespaces": {
+    "connectors": {
+      "github": { "type": "api_key", "key": "ghp_…" },
+      "figma":  { "type": "api_key", "key": "figd_…" }
+    }
+  }
+}
+```
+
+Environment variables win over the store, so a shell that exports
+`GITHUB_TOKEN` keeps using it.
 
 ## Switching one on
 

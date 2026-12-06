@@ -205,23 +205,7 @@ fn resolve_hub_token(account: &MailAccountConfig) -> Option<String> {
             }
         }
     }
-    {
-        let auth_path = blazer_common::machine_guard::blazer_dir().join("auth.json");
-        if let Ok(raw) = std::fs::read_to_string(auth_path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(tok) = val
-                    .get("mail_hub")
-                    .and_then(|m| m.get("token").or_else(|| m.get("api_key")))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(tok.to_string());
-                }
-            }
-        }
-    }
-    None
+    blazer_common::auth::resolve_connector_secret(&["mail_hub", "mail-hub", "mail"])
 }
 
 fn build_hub_client(account: &MailAccountConfig) -> Result<reqwest::Client> {

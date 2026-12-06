@@ -334,6 +334,66 @@ pub fn resolve_provider_api_key(namespaces: &[String], provider_id: &str) -> Opt
     None
 }
 
+/// Reserved `AuthStore` namespace for the credentials the built-in connectors
+/// need: `github`, `figma`, the mail hub. One entry per connector, the same
+/// shape the MCP logins use with their own `mcp` namespace.
+pub const CONNECTORS_NAMESPACE: &str = "connectors";
+
+/// A built-in connector's token, read from where the credential store keeps
+/// credentials.
+///
+/// The store is `~/.blazer/auth.json` (`BLAZER_AUTH_FILE` moves it) and it
+/// nests everything under `namespaces`. The connectors used to read a bare
+/// `"github"` at the root of that file, which is not a shape Blazer ever
+/// writes: the entry a person filed with `/key github` or by hand under a
+/// namespace was invisible, and every call without an environment variable
+/// failed as if no token existed.
+///
+/// `ids` are the names the token may be filed under, most specific first. The
+/// lookup tries them in `connectors`, then in `shared` (a token that belongs to
+/// every surface of the machine), and last in the flat root keys of a file
+/// written by hand — the shape the old error messages recommended, kept
+/// working for whoever followed them.
+pub fn resolve_connector_secret(ids: &[&str]) -> Option<String> {
+    let store = match AuthStore::load() {
+        Ok(store) => store,
+        Err(error) => {
+            warn!("failed to load auth store: {}", error);
+            return None;
+        }
+    };
+    for namespace in [CONNECTORS_NAMESPACE, "shared"] {
+        for id in ids {
+            if let Some(secret) = store.get_api_key(namespace, id) {
+                return Some(secret);
+            }
+        }
+    }
+
+    // A hand-written file: the connectors used to read these, so they still do.
+    let path = auth_store_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    for id in ids {
+        let Some(entry) = parsed.get(*id) else {
+            continue;
+        };
+        let value = entry
+            .as_str()
+            .or_else(|| entry.get("token").and_then(|v| v.as_str()))
+            .or_else(|| entry.get("key").and_then(|v| v.as_str()))
+            .or_else(|| entry.get("api_key").and_then(|v| v.as_str()));
+        let Some(value) = value else {
+            continue;
+        };
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 pub fn store_provider_api_key(namespace: &str, provider_id: &str, key: &str) -> Result<PathBuf> {
     let mut store = AuthStore::load()?;
     store.set_api_key(namespace, provider_id, key);
@@ -638,6 +698,121 @@ pub(crate) mod tests {
             vec!["shared".to_string()]
         );
         assert_eq!(auth_lookup_namespaces(None), vec!["shared".to_string()]);
+    }
+
+    /// A connector's token lives where the store keeps credentials — under a
+    /// namespace, as `{"type":"api_key","key":"…"}` — not as a bare key at the
+    /// root of `auth.json`, which is the shape the connectors used to read and
+    /// the store never writes.
+    #[test]
+    fn a_connector_token_is_read_from_its_own_namespace() {
+        let _guard = env_lock().lock().unwrap();
+        let path = unique_temp_path("connector-namespace");
+        let _ = std::fs::remove_file(&path);
+
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
+        }
+
+        let mut store = AuthStore::default();
+        store.set_api_key(CONNECTORS_NAMESPACE, "github", "ghp-in-the-store");
+        store.save().unwrap();
+
+        assert_eq!(
+            resolve_connector_secret(&["github", "github_token"]).as_deref(),
+            Some("ghp-in-the-store"),
+            "the store's own shape is the one that has to work"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
+    }
+
+    /// A token filed under `shared` belongs to every surface on the machine, so
+    /// a connector reads it too.
+    #[test]
+    fn a_connector_token_filed_as_shared_is_read_as_well() {
+        let _guard = env_lock().lock().unwrap();
+        let path = unique_temp_path("connector-shared");
+        let _ = std::fs::remove_file(&path);
+
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
+        }
+
+        let mut store = AuthStore::default();
+        store.set_api_key("shared", "figma", "figd-shared");
+        store.save().unwrap();
+
+        assert_eq!(
+            resolve_connector_secret(&["figma", "figma_token"]).as_deref(),
+            Some("figd-shared")
+        );
+
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
+    }
+
+    /// The error messages used to send people to a flat key at the root of the
+    /// file. Whoever wrote one keeps a working setup.
+    #[test]
+    fn a_hand_written_flat_connector_key_still_reads() {
+        let _guard = env_lock().lock().unwrap();
+        let path = unique_temp_path("connector-flat");
+        let _ = std::fs::write(&path, r#"{"mail_hub": {"token": "hub-flat"}}"#);
+
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
+        }
+
+        assert_eq!(
+            resolve_connector_secret(&["mail_hub", "mail"]).as_deref(),
+            Some("hub-flat")
+        );
+
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
+    }
+
+    /// Nothing anywhere means nothing, and a provider's own key is not a
+    /// connector token: the namespaces stay apart.
+    #[test]
+    fn a_provider_key_is_not_handed_out_as_a_connector_token() {
+        let _guard = env_lock().lock().unwrap();
+        let path = unique_temp_path("connector-absent");
+        let _ = std::fs::remove_file(&path);
+
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
+        }
+
+        let mut store = AuthStore::default();
+        store.set_api_key("tui", "github", "sk-a-providers-key");
+        store.save().unwrap();
+
+        assert!(
+            resolve_connector_secret(&["github", "github_token"]).is_none(),
+            "a surface's provider key is not a connector credential"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
     }
 
     #[test]

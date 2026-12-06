@@ -77,6 +77,19 @@ impl KeyEntryModal {
     }
 }
 
+/// Where `/key <service>` files a key.
+///
+/// A built-in connector's token is the machine's, not one surface's: it goes to
+/// the `connectors` namespace, the one `github`, `figma` and `mail` read, so
+/// the token filed here is the token they use. Everything else keeps landing in
+/// the surface's own namespace, where provider keys have always lived.
+pub fn key_namespace_for_service(service: &str, surface_namespace: &str) -> String {
+    match blazer_common::connectors::connector_by_id(service) {
+        Some(_) => blazer_common::auth::CONNECTORS_NAMESPACE.to_string(),
+        None => surface_namespace.to_string(),
+    }
+}
+
 /// Ids that can be filed: letters, digits, `-`, `_`, `.`.
 pub fn valid_provider_id(id: &str) -> bool {
     !id.is_empty()
@@ -97,11 +110,12 @@ impl App {
         service: &str,
         key: &str,
     ) -> anyhow::Result<std::path::PathBuf> {
-        let namespace = self
+        let surface_namespace = self
             .connection_snapshot
             .auth_namespace
             .clone()
             .unwrap_or_else(|| "tui".to_string());
+        let namespace = key_namespace_for_service(service, &surface_namespace);
         blazer_common::store_provider_api_key(&namespace, service, key.trim())
     }
 
@@ -337,6 +351,23 @@ mod tests {
         type_text(&mut app, "abc");
         app.handle_key_entry_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.modal.is_none());
+    }
+
+    /// A connector's token is the machine's, not one surface's: it goes to the
+    /// namespace every surface reads, which is where `github`, `figma` and
+    /// `mail` look. A provider key stays where it was.
+    #[test]
+    fn a_connectors_token_is_filed_where_the_connector_reads_it() {
+        assert_eq!(
+            key_namespace_for_service("github", "tui"),
+            blazer_common::auth::CONNECTORS_NAMESPACE
+        );
+        assert_eq!(
+            key_namespace_for_service("Figma", "tui"),
+            blazer_common::auth::CONNECTORS_NAMESPACE
+        );
+        assert_eq!(key_namespace_for_service("openrouter", "tui"), "tui");
+        assert_eq!(key_namespace_for_service("fal", "server"), "server");
     }
 
     #[test]
