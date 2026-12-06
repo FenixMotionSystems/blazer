@@ -1506,5 +1506,12 @@ mod mode_line_tests {
             above.starts_with('╰'),
             "the line is not under the composer: {above:?}"
         );
+        // And it is the row the status bar leaves: not over it, not two rows
+        // above with a gap in between.
+        assert_eq!(
+            y,
+            28,
+            "on a 30-row screen the line is row 28, above the status bar"
+        );
     }
 }
