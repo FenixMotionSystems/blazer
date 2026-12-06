@@ -238,8 +238,9 @@ pub struct Agent {
     /// next message says it. The reads-before-concluding note is for the first
     /// kind only.
     concludes_once: bool,
-    /// The `auto`-mode reviewer (P4), injected by the surface. `None` keeps the
-    /// pre-P4 behaviour: a High action in `auto` passes without a review.
+    /// The `auto`-mode reviewer (P4), injected by the surface. `None` means
+    /// there is nobody to review: a High action in `auto` asks the person, the
+    /// row `edit` has for that level (§5.6 of lot 104's report, 06-12).
     action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
     /// Block counters, loaded from the session sidecar and updated in place so
     /// escalation survives the per-turn rebuilds.

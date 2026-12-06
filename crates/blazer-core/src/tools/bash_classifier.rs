@@ -46,9 +46,10 @@ pub enum Decision {
 /// `auto` (BypassPermissions) sends `High` to the reviewer (P4): the matrix
 /// answers `Review` and the run loop asks the injected decision model. Every
 /// surface injects one (`AgentBuilder::action_reviewer`), and children inherit
-/// it from their host, so a `High` action below the main thread is judged too;
-/// only a host built without a reviewer (tests, headless runs) falls back to
-/// `Pass`.
+/// it from their host, so a `High` action below the main thread is judged too.
+/// A host built without one (tests, headless runs) uses
+/// [`decision_without_a_reviewer`] instead, which turns this cell into the
+/// person's: the promise `auto` makes is not kept by passing.
 /// `Critical` always asks the person and `Forbidden` is refused — the reviewer
 /// never decides those. Do not fold `Review` into `Pass` here: the reviewer is
 /// what decides High, and the decision has to stay observable in the matrix.

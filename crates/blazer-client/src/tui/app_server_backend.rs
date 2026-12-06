@@ -1543,8 +1543,8 @@ mod decision_route_tests {
 
     /// The backend view of a server that has a decision route carries it with
     /// its own keys, and the reviewer row of `/models` reads exactly those. A
-    /// server without one leaves both absent — and that absence is what keeps
-    /// `auto` at its pre-P4 behaviour.
+    /// server without one leaves both absent — and that absence is what makes
+    /// `auto` ask the person instead of reviewing (§5.6 of lot 104's report).
     #[test]
     fn the_servers_decision_route_arrives_with_its_own_keys() {
         let without: ServerBackendStateView = serde_json::from_str(
