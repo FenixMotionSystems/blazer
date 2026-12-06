@@ -260,7 +260,7 @@ impl App {
         self.close_modal();
         let answer = match choice {
             PeerHeldChoice::Accept => self.accept_held_peer(&modal.id),
-            PeerHeldChoice::Reject => self.reject_held_peer(&modal.id, &modal.from),
+            PeerHeldChoice::Reject => self.reject_held_peer(&modal.id),
         };
         self.push_system_message(answer);
         true
@@ -315,14 +315,7 @@ impl App {
         if accepting {
             return self.accept_held_peer(&id);
         }
-        let from = self
-            .session_peers
-            .held()
-            .into_iter()
-            .find(|message| message.id == id)
-            .map(|message| message.from)
-            .unwrap_or_default();
-        self.reject_held_peer(&id, &from)
+        self.reject_held_peer(&id)
     }
 
     /// The bare `/peers`: the oldest held message, opened; or the line that
@@ -371,7 +364,7 @@ impl App {
     /// with a peer message that answers the held one. The answer travels the
     /// route that brought it, so the sender's own `peers.remote` still decides
     /// what it does with it.
-    pub(super) fn reject_held_peer(&mut self, id: &str, from: &str) -> String {
+    pub(super) fn reject_held_peer(&mut self, id: &str) -> String {
         let Some(message) = self
             .session_peers
             .held()
@@ -387,13 +380,14 @@ impl App {
             session = self.held_session_label(&message)
         )
         .to_string();
+        let sender = message.from.clone();
         self.peer_reply_out.push(PeerReply {
             to: message.from_id.clone(),
-            from: from.to_string(),
+            from: sender.clone(),
             body: rejection_reply(&message, &text),
         });
         self.paint_held_peer_notice();
-        crate::tr!(self, "peer-held-rejected", from = from.to_string()).to_string()
+        crate::tr!(self, "peer-held-rejected", from = sender).to_string()
     }
 
     /// Take the answers back to their senders. The request runs on the runtime
