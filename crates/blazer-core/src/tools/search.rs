@@ -72,6 +72,18 @@ pub async fn search(args: &Value) -> anyhow::Result<String> {
     // "path" restricts the search to a specific file or directory
     let path = args.get("path").and_then(|v| v.as_str());
 
+    // A path that is not there is its own answer. Answering "No matches found"
+    // for a folder nobody can find sends the model hunting for a mistake in its
+    // pattern, which is what happened on 06-12 (lote 148).
+    if let Some(path) = path {
+        if !std::path::Path::new(path).exists() {
+            anyhow::bail!(
+                "Nothing to search: '{path}' does not exist. Check the path (the workspace root \
+                 and the folders inside it are what this tool can see), then search again."
+            );
+        }
+    }
+
     let file_pattern = args
         .get("glob")
         .and_then(|v| v.as_str())
@@ -114,19 +126,28 @@ async fn search_with_rg(
 
     let output = cmd.output()?;
 
-    if output.status.success() {
-        let out = String::from_utf8_lossy(&output.stdout).to_string();
-        if out.is_empty() {
-            Ok("No matches found".to_string())
-        } else {
-            truncate_if_long(out).await
+    // ripgrep's exit code is the answer: 0 matched, 1 did not, 2 failed. Only
+    // 1 means "no matches"; anything else with an empty stderr used to be
+    // reported as "No matches found" too, which told the model its pattern was
+    // fine when the search had never run (lote 148).
+    match output.status.code() {
+        Some(0) => {
+            let out = String::from_utf8_lossy(&output.stdout).to_string();
+            if out.trim().is_empty() {
+                Ok("No matches found".to_string())
+            } else {
+                truncate_if_long(out).await
+            }
         }
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.trim().is_empty() {
-            Ok("No matches found".to_string())
-        } else {
-            Err(anyhow::anyhow!("Search failed: {}", stderr))
+        Some(1) => Ok("No matches found".to_string()),
+        code => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                format!("ripgrep exited with {code:?} and said nothing")
+            } else {
+                stderr.trim().to_string()
+            };
+            Err(anyhow::anyhow!("Search failed: {detail}"))
         }
     }
 }
@@ -167,7 +188,13 @@ pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
     }
 }
 
-/// Search using walkdir as fallback when ripgrep is not available
+/// Search using walkdir as fallback when ripgrep is not available.
+///
+/// The pattern is a REGULAR EXPRESSION, like the one ripgrep gets: this is the
+/// same tool either way, and it used to be a bare substring here. On 06-12 the
+/// server image (which ships no ripgrep) answered "No matches found" for
+/// `多|casos` — an alternation — while the text was in the file and the same
+/// pattern found it through a shell `grep`; five turns went on that (lote 148).
 pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
     let pattern = args
         .get("pattern")
@@ -188,6 +215,16 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
 
     let mut results = Vec::new();
 
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Invalid pattern '{pattern}': {error}. This is a regular expression, the same as \
+                 with ripgrep; escape it (\\|) to search for the character itself."
+            )
+        })?;
+
     for entry in WalkDir::new(base_path)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -204,21 +241,11 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
             }
         }
 
-        // Search in file content
+        // Search in file content. A file that is not UTF-8 text (an image, a
+        // binary) is skipped rather than failing the whole search.
         if let Ok(content) = std::fs::read_to_string(path) {
             for (line_num, line) in content.lines().enumerate() {
-                let search_line = if case_sensitive {
-                    line.to_string()
-                } else {
-                    line.to_lowercase()
-                };
-                let search_pattern = if case_sensitive {
-                    pattern.to_string()
-                } else {
-                    pattern.to_lowercase()
-                };
-
-                if search_line.contains(&search_pattern) {
+                if regex.is_match(line) {
                     results.push(format!("{}:{}:{}", path.display(), line_num + 1, line));
                 }
             }
@@ -1216,5 +1243,77 @@ mod tool_search_tests {
             listing.contains("read_file") && !listing.contains("bash("),
             "{listing}"
         );
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The text of the session of 06-12, in a file of its own.
+    fn a_file_with_the_python_of_that_day() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("build_nb.py");
+        std::fs::write(
+            &file,
+            "resenas = cargar()\nlos fallos en casos\u{591a}tema exigen revisión\nprint('fin')\n",
+        )
+        .unwrap();
+        (dir, file)
+    }
+
+    /// 06-12 18:09: `grep` answered "No matches found" for `多|casos`, which was
+    /// in the file. The server has no ripgrep, so this is the fallback: it
+    /// matched the pattern as a bare substring while the tool promises a
+    /// regular expression.
+    #[tokio::test]
+    async fn the_fallback_reads_the_pattern_as_a_regular_expression() {
+        let (_dir, file) = a_file_with_the_python_of_that_day();
+        for pattern in ["\u{591a}|casos", "\u{591a}", "casos", "revisi\u{f3}n"] {
+            let out = search_fallback(&json!({
+                "pattern": pattern,
+                "path": file.to_str().unwrap(),
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("{pattern} failed: {e}"));
+            assert!(
+                out.contains("casos\u{591a}tema") || out.contains("revisi\u{f3}n"),
+                "{pattern} must find the line: {out}"
+            );
+        }
+        // A pattern that is nowhere is still "no matches", not an error.
+        let out = search_fallback(&json!({
+            "pattern": "no está en ninguna parte",
+            "path": file.to_str().unwrap(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(out, "No matches found");
+    }
+
+    /// The two answers have to be different: a path nobody can find is a
+    /// mistake in the path, and calling it "no matches" hides it.
+    #[tokio::test]
+    async fn a_missing_path_is_not_reported_as_no_matches() {
+        let error = search(&json!({
+            "pattern": "casos",
+            "path": "/nowhere/at/all/build_nb.py",
+        }))
+        .await
+        .expect_err("a path that does not exist cannot be searched");
+        let text = error.to_string();
+        assert!(text.contains("/nowhere/at/all/build_nb.py"), "{text}");
+        assert!(!text.contains("No matches found"), "{text}");
+
+        // And an existing file without the text still says "no matches".
+        let (_dir, file) = a_file_with_the_python_of_that_day();
+        let out = search(&json!({
+            "pattern": "esto no aparece",
+            "path": file.to_str().unwrap(),
+        }))
+        .await
+        .unwrap();
+        assert_eq!(out, "No matches found");
     }
 }

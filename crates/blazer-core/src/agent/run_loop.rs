@@ -434,6 +434,27 @@ fn approved_call(
 }
 
 impl Agent {
+    /// The language the person is writing in, from the last few things they
+    /// said. Host notes (`<system_reminder>`, `[System note:`) and our own
+    /// answers say nothing about it, so they are left out: a reminder written in
+    /// English must not make the conversation English.
+    fn person_language(&self) -> Option<crate::agent::language::Language> {
+        const LAST_MESSAGES: usize = 6;
+        let person: Vec<&str> = self
+            .history
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| message.content.trim_start())
+            .filter(|content| {
+                !content.starts_with("<system_reminder>") && !content.starts_with("[System note")
+            })
+            .collect();
+        let recent = person
+            .get(person.len().saturating_sub(LAST_MESSAGES)..)
+            .unwrap_or(&person);
+        crate::agent::language::conversation_language(recent.iter().copied())
+    }
+
     /// Write down what a cut turn managed to say, plus the mark that says why
     /// it stopped there.
     ///
@@ -565,6 +586,10 @@ impl Agent {
         let mut cache_split_missing = false;
         let mut cache_write_missing = false;
         let mut thinking_only_retries: usize = 0;
+        // A closing reply that came out in another language is asked for once
+        // more, in the conversation's (lote 148). One time: a second miss is
+        // let through rather than looping.
+        let mut language_retry_sent = false;
         // Output-limit truncation guards (finish_reason=length): one counter
         // for the no-tool-calls continuation note, one flag so the tool-results
         // note goes out at most once. Both reset per run — i.e. per new user
@@ -2326,6 +2351,49 @@ impl Agent {
                         self.native_turn_tail.push(ChatMessage::text("user", &note));
                     }
                     continue;
+                }
+
+                // A closing answer in the wrong language: ask for it once more,
+                // in the person's. Reading it is the last thing they do with
+                // the turn, so an answer they have to translate is the one that
+                // costs the most (06-12: 2,090 characters of English closing a
+                // conversation held in Spanish, lote 148).
+                if tool_calls.is_empty()
+                    && !language_retry_sent
+                    && last_finish_reason.as_deref() != Some("length")
+                    && !visible_response.trim().is_empty()
+                {
+                    let person_language = self.person_language();
+                    if let Some(expected) = person_language {
+                        if crate::agent::language::is_in_the_wrong_language(
+                            &visible_response,
+                            expected,
+                        ) {
+                            language_retry_sent = true;
+                            tracing::info!(
+                                target: "blazer::language",
+                                expected = expected.as_str(),
+                                chars = visible_response.chars().count(),
+                                "the reply came out in the other language; asking again once"
+                            );
+                            let note = format!(
+                                "[System note: the reply you just wrote came out in another \
+                                 language, and this conversation is in {}. Write that same answer \
+                                 again, in {}, with the same content and the same length. Do not \
+                                 mention this note and do not apologize.]",
+                                expected.as_str(),
+                                expected.as_str()
+                            );
+                            self.history.push(ChatMessage::text("user", &note));
+                            if native {
+                                self.native_turn_tail.push(ChatMessage::text("user", &note));
+                            }
+                            // What follows replaces the discarded reply on
+                            // screen instead of opening a second bubble.
+                            discards_previous = true;
+                            continue 'turn;
+                        }
+                    }
                 }
 
                 // 4. Persist assistant response — canonical text form. In native
@@ -4255,6 +4323,21 @@ impl Agent {
                         self.host_rx = host_rx;
                         self.apply_host_messages_from_tool(received);
                     }
+
+                    // The workspace's guide rides in front of the first
+                    // `workspace_exec` result of a session. If this conversation
+                    // already carries that exact block — a rebuilt agent, a
+                    // restarted server — it adds nothing (lote 148: the same
+                    // 5 KB guide in three results of one session).
+                    let result_str = if tool_type == ToolType::WorkspaceExec {
+                        crate::tools::workspace_guide::strip_repeated_guide(result_str, |block| {
+                            self.history
+                                .iter()
+                                .any(|message| message.content.contains(block))
+                        })
+                    } else {
+                        result_str
+                    };
 
                     // Persist the full tool output to disk so the user can tail
                     // it from another terminal and the web UI can serve it. Best
@@ -21954,6 +22037,87 @@ mod failed_turn_tests {
         assert_eq!(
             persisted.last().map(|content| content.trim()),
             Some("El paquete tiene tres informes y un PDF.")
+        );
+    }
+
+    /// 06-12 18:17: a conversation held in Spanish got its closing answer in
+    /// English — 2,090 characters, the message that summarizes the work. The
+    /// cheap check at the end of a turn asks for it once more in the person's
+    /// language, and the English one is replaced rather than kept beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closing_answer_in_the_wrong_language_is_asked_for_once_more() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let english = "Done! The notebook is published and the whole report is ready to hand in. \
+            I rebuilt the generator, ran every cell and checked the numbers against the real \
+            output of that run. The cells that carry the confusion matrix are the ones we agreed \
+            on, and the summary at the top says what changed since the first version. If you \
+            want, I can also add a short note about the provider we used and why.";
+        let spanish = "Listo. El notebook está publicado y el informe entero se puede entregar. \
+            Rehice el generador, ejecuté todas las celdas y comprobé los números con la salida \
+            real de esa ejecución. Las celdas que llevan la matriz de confusión son las que \
+            acordamos, y el resumen de arriba dice qué cambió desde la primera versión. Si \
+            quieres, añado también una nota corta sobre el proveedor que usamos y por qué.";
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: english.into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: spanish.into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("wrong-language".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images(
+                "Hola, ¿está el notebook listo para entregar? Dime también qué le falta de la \
+                 asignatura y si tengo que cambiar el proveedor."
+                    .into(),
+                vec![],
+            )
+            .await
+            .expect("a language retry is not an Err");
+
+        // Two calls: the English one was not the end of the turn.
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the wrong-language reply is asked for again, once"
+        );
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        assert!(
+            persisted.iter().all(|content| !content.contains("Done!")),
+            "the English answer is not kept: {persisted:?}"
+        );
+        assert!(
+            persisted
+                .iter()
+                .any(|content| content.contains("Rehice el generador")),
+            "the answer in the person's language is what stays: {persisted:?}"
+        );
+        // And the model was told why, in the note that rides the retry.
+        let inputs = provider.inputs.lock().unwrap();
+        let second = inputs.get(1).expect("a second call");
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|message| message.content.contains("came out in another language")),
+            "the retry carries the reason"
         );
     }
 

@@ -42,10 +42,14 @@ impl Profile {
              **Layout** — everything you do stays inside this workspace (a bubblewrap\n\
              jail; the rest of the host is invisible):\n\n\
              - `repo/` — git clones live here (read-write)\n\
-             - `scratch/` — your working dir and `$HOME` (read-write)\n\
+             - `scratch/` — your working dir and `$HOME` (read-write), and where every\n\
+             command STARTS: a bare `x.py` means `scratch/x.py`, and the folders named\n\
+             below are one level up (`../repo/`, `../attachments/`)\n\
              - `artifacts/` — write final, user-facing deliverables here (PDFs, binaries, reports)\n\
              - `logs/` — command logs\n\
-             - `attachments/` — inputs handed to the workspace (read-only)\n\n\
+             - `attachments/` — inputs handed to the workspace (read-only), and NOT\n\
+             inside `scratch/`: from the folder where a command starts they are\n\
+             `../attachments/`\n\n\
              **Close the loop with vision.** When a result is visual or binary (a PDF, a\n\
              chart, a rendered 3D model, a PCB), don't stop at logs — also write a PNG\n\
              preview into `artifacts/` (e.g. a `vis_*` render, a matplotlib `savefig`, a\n\
@@ -321,6 +325,15 @@ mod tests {
             assert!(
                 md.contains("artifacts/"),
                 "guidance should point at artifacts/"
+            );
+            // 06-12: `cd attachments` and `unzip ../attachments/x.zip` were the
+            // first two commands of a session, and both were about a folder
+            // that is not where a command starts (lote 148).
+            assert!(
+                md.contains("`scratch/` — your working dir")
+                    && md.contains("command STARTS")
+                    && md.contains("`../attachments/`"),
+                "guidance should say where a command starts and where the attachments are"
             );
         }
     }

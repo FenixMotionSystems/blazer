@@ -53,6 +53,26 @@ impl McpDetectionHook {
         }
     }
 
+    /// A hook for an agent that is rebuilt on every turn, whose prompt already
+    /// names the servers it was built with (`Configured MCP servers: …`).
+    ///
+    /// The in-process hook cannot remember across a rebuild, so an agent born
+    /// with `github` up announced it again every turn: 16 identical reminders in
+    /// one web session of 06-12, none of them used (lote 148). Here the state at
+    /// birth is taken as already told, so only a real change is news.
+    pub fn already_told(servers: Arc<dyn McpToolExecutor>) -> Self {
+        let snapshot = servers.mcp_servers().unwrap_or_default();
+        let now: BTreeMap<String, Availability> = snapshot
+            .iter()
+            .map(|server| (server.name.clone(), (&server.state).into()))
+            .collect();
+        Self {
+            servers,
+            last_told: Mutex::new(Some(now)),
+            lost: Mutex::new(std::collections::BTreeSet::new()),
+        }
+    }
+
     fn report_if_changed(&self) -> Option<String> {
         let snapshot = self.servers.mcp_servers().unwrap_or_default();
         let now: BTreeMap<String, Availability> = snapshot

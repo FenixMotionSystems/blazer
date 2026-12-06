@@ -565,6 +565,48 @@ async fn the_tool_list_follows_the_servers() {
     assert!(mgr.live_mcp_tools().unwrap().is_empty());
 }
 
+/// 06-12: an agent of the web chat is rebuilt every turn, so the reminder
+/// "Available: `github`" rode in 16 messages of one session and was never used.
+/// An agent born with the servers already up has nothing to announce.
+#[tokio::test]
+async fn an_agent_rebuilt_every_turn_does_not_repeat_the_servers_it_was_born_with() {
+    let mgr = quick_manager(vec![script_config(
+        "phoenix",
+        stand_in_server(ANSWERS_THE_CALL),
+    )]);
+    mgr.connect("phoenix").await.unwrap();
+    let mut events = mgr.subscribe();
+
+    // Three turns, three agents, each one born with the prompt that names it.
+    for turn in 1..=3 {
+        let hook = crate::McpDetectionHook::already_told(mgr.shared());
+        assert!(
+            hook.pre_turn(None).unwrap().is_none(),
+            "turn {turn} must not announce what the prompt already says"
+        );
+    }
+
+    // A server that falls over while the agent is alive is still news: that is
+    // what the turn cannot learn from its own prompt.
+    let hook = crate::McpDetectionHook::already_told(mgr.shared());
+    assert!(hook.pre_turn(None).unwrap().is_none());
+    mgr.client("phoenix")
+        .unwrap()
+        .transport()
+        .close()
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut events).await,
+        McpEvent::Lost { .. }
+    ));
+    let down = hook
+        .pre_turn(None)
+        .unwrap()
+        .expect("a server that fell over is news");
+    assert!(down.contains("`phoenix`"), "{down}");
+}
+
 /// The agent hears when something changes, not every turn: the same text each
 /// turn costs tokens and says nothing.
 #[tokio::test]

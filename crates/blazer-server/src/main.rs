@@ -5302,7 +5302,11 @@ async fn handle_client_message(
                 blazer_core::agent::CompositeMcpExecutor::of(project_mcp, server_mcp)
             {
                 builder = builder.mcp_executor(executor.clone());
-                builder = builder.with_hook(Arc::new(McpDetectionHook::new(executor)));
+                // The agent of a web session is rebuilt on every turn, so its
+                // prompt already names the servers it was built with: the
+                // hook starts from "already told" and only reports changes
+                // (lote 148).
+                builder = builder.with_hook(Arc::new(McpDetectionHook::already_told(executor)));
             }
 
             let resolved_context_window =

@@ -104,10 +104,11 @@ pub fn hard_block_reason(
             str_arg("output_path").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
         }
         ToolType::Bash | ToolType::WorkspaceExec => {
-            str_arg("command").and_then(|c| command_block(c, ctx, cwd.as_deref()))
+            str_arg("command")
+                .and_then(|c| command_block(tool, c, ctx, cwd.as_deref()))
         }
         ToolType::SuperShellSpawn | ToolType::SuperShellWrite => {
-            str_arg("text").and_then(|c| command_block(c, ctx, cwd.as_deref()))
+            str_arg("text").and_then(|c| command_block(tool, c, ctx, cwd.as_deref()))
         }
         _ => None,
     }
@@ -779,7 +780,12 @@ fn is_harmless_device(path: &str) -> bool {
     ) || path.starts_with("/dev/fd/")
 }
 
-fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Option<String> {
+fn command_block(
+    tool: &ToolType,
+    command: &str,
+    ctx: &GuardContext,
+    cwd: Option<&Path>,
+) -> Option<String> {
     if crate::tools::bash_classifier::is_fork_bomb_pub(command) {
         return Some("Blocked by Blazer's guardrails: this is a fork bomb.".to_string());
     }
@@ -789,14 +795,30 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
     // The classifier gets the home this guardrails pass was built with, not the
     // process's own: `$env:USERPROFILE` and `~` must name the same folder on
     // both halves of the question, and a test that classifies against its own
-    // home must not depend on whose machine runs it. Workspace and cwd stay
-    // out of it on purpose — this row is about places that are protected
-    // whatever the project is (`/`, a user's home, a disk), and the workspace
-    // root has its own checks below.
+    // home must not depend on whose machine runs it.
+    //
+    // Workspace and cwd stay out of it for a command on this machine: this row
+    // is about places that are protected whatever the project is (`/`, a
+    // user's home, a disk), and the workspace root has its own checks below.
+    //
+    // `workspace_exec` is the exception, because it runs inside the jail. In
+    // there `$HOME` IS `scratch/`, so `~` names a folder of the session's own
+    // workspace; reading it as the home of the process that classifies it
+    // refused `cd ~/trabajo && python3 x.py > out.txt` as "a protected place"
+    // (lote 148). The jail cannot see the person's home at all, so calling `~`
+    // that home is not caution, it is a false positive.
+    let (home, workspace_root, jail_cwd) = match tool {
+        ToolType::WorkspaceExec => (
+            ctx.workspace_root.as_ref().map(|root| root.join("scratch")),
+            ctx.workspace_root.clone(),
+            ctx.workspace_root.as_ref().map(|root| root.join("scratch")),
+        ),
+        _ => (ctx.home.clone(), None, None),
+    };
     let classifier = crate::tools::bash_classifier::RiskContext {
-        workspace_root: None,
-        cwd: None,
-        home: ctx.home.clone(),
+        workspace_root,
+        cwd: jail_cwd,
+        home,
     };
     if let Some(reason) =
         crate::tools::bash_classifier::forbidden_command_reason(command, &classifier)
@@ -854,7 +876,7 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
         if matches!(prog, "bash" | "sh" | "zsh" | "dash" | "fish") {
             if let Some(pos) = args.iter().position(|a| a == "-c" || a == "-lc") {
                 if let Some(payload) = args.get(pos + 1) {
-                    if let Some(reason) = command_block(payload, ctx, cwd) {
+                    if let Some(reason) = command_block(tool, payload, ctx, cwd) {
                         return Some(reason);
                     }
                 }
@@ -862,7 +884,7 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
             continue;
         }
         if prog == "eval" {
-            if let Some(reason) = command_block(&args.join(" "), ctx, cwd) {
+            if let Some(reason) = command_block(tool, &args.join(" "), ctx, cwd) {
                 return Some(reason);
             }
             continue;
@@ -1128,6 +1150,33 @@ mod tests {
 
     fn bash(cmd: &str) -> Option<String> {
         hard_block_reason(&ToolType::Bash, &json!({ "command": cmd }), &ctx())
+    }
+
+    /// A command the web chat sends to the jail. In there `$HOME` is
+    /// `<workspace>/scratch`, not the home of the process that classifies it
+    /// (lote 148).
+    fn jail(cmd: &str) -> Option<String> {
+        hard_block_reason(
+            &ToolType::WorkspaceExec,
+            &json!({ "command": cmd, "profile": "general" }),
+            &ctx(),
+        )
+    }
+
+    #[test]
+    fn the_jails_home_is_the_workspaces_scratch_not_the_servers_home() {
+        for cmd in [
+            "cd ~/trabajo && python3 dump_outputs.py > outputs_dump.txt 2>&1",
+            "python3 x.py > fichero.txt",
+            "mkdir -p ~/trabajo && touch ~/trabajo/notas.txt",
+            "python3 - <<'EOF'\nimport pandas as pd\nif pos > 0 and neg > 0:\n    print('ok')\nEOF",
+        ] {
+            assert_eq!(jail(cmd), None, "expected ALLOW in the jail: {cmd}");
+        }
+        // What leaves the workspace is still refused, and the refusal says
+        // which place it protects instead of a generic sentence.
+        let reason = jail("rm -rf /etc").expect("writing to /etc is still refused");
+        assert!(reason.contains("/etc"), "{reason}");
     }
 
     fn blocked(cmd: &str) {

@@ -302,15 +302,75 @@ enum Tok {
     Redirect,
     /// Input redirection: the next word is read, not executed.
     InputRedirect,
+    /// The body of a `<<` heredoc, already read off the source. It is data for
+    /// the program on the left of the `<<`; only a shell reads it as code.
+    Heredoc(String),
 }
 
 #[derive(Debug)]
 struct Segment {
     words: Vec<String>,
     redirects: Vec<String>,
+    /// Heredoc bodies fed to this segment's stdin, in the order they were
+    /// named. See [`Tok::Heredoc`].
+    heredocs: Vec<String>,
     /// Separator that came before this segment. `Pipe` means its stdin is the
     /// previous command's stdout.
     sep: Sep,
+}
+
+/// The delimiter of a `<<` heredoc, quoted or not, already positioned after the
+/// `<<` and its blanks.
+fn read_heredoc_delimiter(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut delimiter = String::new();
+    match chars.peek().copied() {
+        Some(quote @ ('\'' | '"')) => {
+            chars.next();
+            for c in chars.by_ref() {
+                if c == quote {
+                    break;
+                }
+                delimiter.push(c);
+            }
+        }
+        _ => {
+            while let Some(c) = chars.peek().copied() {
+                if c.is_whitespace() {
+                    break;
+                }
+                delimiter.push(c);
+                chars.next();
+            }
+        }
+    }
+    delimiter
+}
+
+/// Everything up to the line that is the delimiter, which is consumed and not
+/// part of the body.
+fn read_heredoc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, delimiter: &str) -> String {
+    let mut body = String::new();
+    loop {
+        let mut line = String::new();
+        let mut ended = false;
+        for c in chars.by_ref() {
+            if c == '\n' {
+                ended = true;
+                break;
+            }
+            line.push(c);
+        }
+        if line.trim_end_matches('\r').trim_start_matches('\t') == delimiter {
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+        if !ended {
+            // No terminating line at all: the body is what was there.
+            break;
+        }
+    }
+    body
 }
 
 fn lex(input: &str) -> Vec<Tok> {
@@ -318,6 +378,10 @@ fn lex(input: &str) -> Vec<Tok> {
     let mut word = String::new();
     let mut in_word = false;
     let mut chars = input.chars().peekable();
+    // Delimiters of the `<<` heredocs opened on this line, in order. Their
+    // bodies start on the next line, and are read when the line ends: what
+    // sits between the `<<` and the newline is still the command.
+    let mut heredocs: Vec<String> = Vec::new();
 
     macro_rules! flush_word {
         () => {
@@ -381,6 +445,16 @@ fn lex(input: &str) -> Vec<Tok> {
             }
             ';' | '\n' => {
                 flush_word!();
+                if c == '\n' {
+                    // The line is over: now come the bodies of the heredocs it
+                    // opened, one after another. Reading them here is what
+                    // keeps a script's own text from being classified as shell
+                    // (lote 148).
+                    for delimiter in std::mem::take(&mut heredocs) {
+                        let body = read_heredoc(&mut chars, &delimiter);
+                        out.push(Tok::Heredoc(body));
+                    }
+                }
                 out.push(Tok::Sep(Sep::Semicolon));
             }
             '|' => {
@@ -441,8 +515,26 @@ fn lex(input: &str) -> Vec<Tok> {
                 flush_word!();
                 if chars.peek() == Some(&'<') {
                     chars.next();
+                    if chars.peek() == Some(&'<') {
+                        // `<<<` is a here-string: one word of data, no body.
+                        chars.next();
+                        out.push(Tok::InputRedirect);
+                    } else {
+                        // `<<` (or `<<-`) opens a heredoc. Its delimiter names
+                        // no file and runs nothing, so it is read here and not
+                        // handed on as a word.
+                        if chars.peek() == Some(&'-') {
+                            chars.next();
+                        }
+                        while chars.peek().is_some_and(|c| c.is_whitespace() && *c != '\n') {
+                            chars.next();
+                        }
+                        let delimiter = read_heredoc_delimiter(&mut chars);
+                        heredocs.push(delimiter);
+                    }
+                } else {
+                    out.push(Tok::InputRedirect);
                 }
-                out.push(Tok::InputRedirect);
             }
             c if c.is_whitespace() => flush_word!(),
             _ => {
@@ -463,6 +555,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut words = Vec::new();
     let mut redirects = Vec::new();
+    let mut heredocs = Vec::new();
     let mut expect_redirect = false;
     let mut skip_input = false;
     let mut sep = Sep::Start;
@@ -481,11 +574,15 @@ fn split_segments(input: &str) -> Vec<Segment> {
             }
             Tok::Redirect => expect_redirect = true,
             Tok::InputRedirect => skip_input = true,
+            // The bodies arrive just before the separator that closes their
+            // line, so they land on the segment they belong to.
+            Tok::Heredoc(body) => heredocs.push(body),
             Tok::Sep(next) => {
-                if !words.is_empty() || !redirects.is_empty() {
+                if !words.is_empty() || !redirects.is_empty() || !heredocs.is_empty() {
                     out.push(Segment {
                         words: std::mem::take(&mut words),
                         redirects: std::mem::take(&mut redirects),
+                        heredocs: std::mem::take(&mut heredocs),
                         sep,
                     });
                 }
@@ -499,6 +596,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
         out.push(Segment {
             words,
             redirects,
+            heredocs,
             sep,
         });
     }
@@ -533,6 +631,15 @@ fn classify_sequence(input: &str, ctx: &RiskContext, start_cwd: Option<&Path>) -
                 cwd = Some(path_text(dest, ctx, cwd.as_deref()));
             }
             continue;
+        }
+        // A heredoc feeds this program's stdin. A shell reads its stdin as
+        // code, so that body is classified like any other shell; for anything
+        // else (`python3`, `cat`, `psql`) it is data, and a `>` inside it is
+        // not a redirect (lote 148).
+        if runs_shell_code(&prog) {
+            for body in &seg.heredocs {
+                worst = worst.max(classify_sequence(body, ctx, cwd_path(cwd.as_deref())));
+            }
         }
         let level = classify_segment(&seg.words, &seg.redirects, ctx, cwd.as_deref());
         worst = worst.max(level);
@@ -1667,6 +1774,15 @@ fn normalize_program(raw: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
 }
 
+/// Whether a program reads its stdin as shell script. A heredoc handed to these
+/// runs; one handed to anything else is data (lote 148).
+fn runs_shell_code(prog: &str) -> bool {
+    matches!(
+        prog,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "ash" | "mksh"
+    )
+}
+
 fn is_interpreter(prog: &str) -> bool {
     matches!(
         prog,
@@ -1812,6 +1928,17 @@ pub fn forbidden_command_reason(command: &str, ctx: &RiskContext) -> Option<Stri
     if classify_bash_command_with(command, ctx) != RiskLevel::Forbidden {
         return None;
     }
+    // Naming the place is the difference between the model fixing its command
+    // and it guessing which word was the problem (lote 148: `cd ~/trabajo &&
+    // python3 x.py > out.txt` was refused as "a protected place" without
+    // saying that `~` had been read as the server's own home).
+    if let Some((raw, resolved, kind)) = refused_place(command, ctx) {
+        return Some(format!(
+            "Blocked by Blazer's guardrails: `{raw}` is `{resolved}`, {kind}, and this command \
+             would write to or delete it — refused in every mode. Name a specific file inside \
+             the workspace or the project instead."
+        ));
+    }
     Some(
         "Blocked by Blazer's guardrails: this command would destroy or overwrite a protected \
          place — a disk or system directory, the user's profile, the workspace root, a credential \
@@ -1819,6 +1946,104 @@ pub fn forbidden_command_reason(command: &str, ctx: &RiskContext) -> Option<Stri
             .to_string(),
     )
 }
+
+/// The first place this command would write to or delete that is protected, as
+/// `(the word the command used, the path it resolves to, what kind of place it
+/// is)`. Only asked once the command is already refused, and only to say why.
+fn refused_place(command: &str, ctx: &RiskContext) -> Option<(String, String, &'static str)> {
+    let mut cwd: Option<String> = ctx.effective_cwd().map(path_to_text);
+    for segment in split_segments(command) {
+        let words = strip_leading_assignments(&segment.words);
+        let mut candidates: Vec<&str> = segment.redirects.iter().map(String::as_str).collect();
+        if let Some(prog) = words.first().map(|w| normalize_program(w)) {
+            if prog == "cd" || prog == "chdir" || prog == "set-location" || prog == "sl" {
+                if let Some(destination) = words.get(1) {
+                    cwd = Some(path_text(destination, ctx, cwd.as_deref()));
+                }
+                continue;
+            }
+            if writes_or_deletes_its_operands(&prog) {
+                candidates.extend(operands(&words[1..]));
+            }
+        }
+        for raw in candidates {
+            if is_harmless_device(raw) {
+                continue;
+            }
+            let resolved = path_text(raw, ctx, cwd.as_deref());
+            if is_protected_path(&resolved) {
+                return Some((raw.to_string(), resolved.clone(), place_kind(&resolved)));
+            }
+            // Deleting the workspace root, or something that contains it,
+            // wipes the project just the same.
+            if let Some(workspace) = workspace_text(ctx) {
+                if text_is_under(&workspace, &resolved) || resolved == "/" {
+                    return Some((raw.to_string(), resolved, "the root of this workspace"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Programs whose operands are written to or removed. Over-inclusive on
+/// purpose: this list only shapes the refusal message.
+fn writes_or_deletes_its_operands(prog: &str) -> bool {
+    matches!(
+        prog,
+        "rm" | "rmdir" | "del" | "erase" | "rd" | "mv" | "move" | "cp" | "copy" | "dd" | "chmod"
+            | "chown" | "chgrp" | "mkdir" | "md" | "touch" | "tee" | "truncate" | "shred" | "ln"
+            | "rsync" | "install" | "remove-item" | "ri" | "move-item" | "mi" | "copy-item"
+            | "ci" | "new-item" | "ni" | "set-content" | "sc" | "out-file" | "add-content" | "ac"
+            | "clear-content" | "clc" | "format-volume"
+    )
+}
+
+/// What kind of protected place `path` is, in one phrase. Same branches as
+/// [`is_protected_path`], worded for the person who reads the refusal.
+fn place_kind(path: &str) -> &'static str {
+    let lower = path.trim_end_matches('/').to_ascii_lowercase();
+    if lower.is_empty() || lower == "/" {
+        return "the filesystem root";
+    }
+    for marker in ["/.ssh", "/.gnupg"] {
+        if lower == marker.trim_start_matches('/')
+            || lower.ends_with(marker)
+            || lower.contains(&format!("{marker}/"))
+        {
+            return "a credential directory";
+        }
+    }
+    if lower.ends_with("/.git") || lower.contains("/.git/") {
+        return "the inside of a git repository";
+    }
+    if lower == "/root" {
+        return "the superuser's home";
+    }
+    if let Some(rest) = lower.strip_prefix("/root/") {
+        if !rest.contains('/') {
+            return "the superuser's home";
+        }
+    }
+    if lower == "/home" {
+        return "the folder that holds every user's home";
+    }
+    if let Some(rest) = lower.strip_prefix("/home/") {
+        if !rest.contains('/') {
+            return "a user's home folder";
+        }
+    }
+    if lower == "c:" || lower == "c:/" || lower == "c:/users" {
+        return "a drive root or the folder that holds every profile";
+    }
+    if let Some(rest) = lower.strip_prefix("c:/users/") {
+        if !rest.contains('/') {
+            return "a user's profile folder";
+        }
+    }
+    "a system directory"
+}
+
 
 // ---------------------------------------------------------------------------
 // Pre-existing predicates kept for the guardrails
@@ -1867,6 +2092,96 @@ mod tests {
     /// without a person looking at it.
     fn auto(cmd: &str, mode: &PermissionMode) -> bool {
         decision_for(level(cmd), mode) == Decision::Pass
+    }
+
+    /// Lote 148. A heredoc feeds a program's stdin: for `python3`, `cat` or
+    /// `psql` that body is DATA, and reading it as shell commands refused a
+    /// perfectly ordinary script for the `>` of a Python comparison (07-12,
+    /// `python3 - <<'EOF' … if pos > 0 …` answered "would destroy or overwrite
+    /// a protected place"). For a shell the body IS code, so it is classified.
+    #[test]
+    fn a_heredoc_is_data_unless_a_shell_reads_it() {
+        let python = "python3 - <<'EOF'\nimport pandas as pd\nif pos > 0 and neg > 0:\n    print('ok')\nEOF";
+        assert!(
+            level(python) <= RiskLevel::Low,
+            "the python body is data, not shell: {:?}",
+            level(python)
+        );
+        // The same body, with no heredoc, is not the shell's business either.
+        let cat = "cat <<EOF > /tmp/x\nrm -rf /\nEOF";
+        assert!(
+            level(cat) <= RiskLevel::Low,
+            "a heredoc is not executed by `cat`: {:?}",
+            level(cat)
+        );
+        // A shell reads its stdin as a script: that body runs.
+        for command in [
+            "bash <<'EOF'\nrm -rf /\nEOF",
+            "sh <<EOF\nrm -rf ~\nEOF",
+            "bash -s <<'EOF'\nrm -rf /\nEOF",
+        ] {
+            assert_eq!(
+                level(command),
+                RiskLevel::Forbidden,
+                "a heredoc on a shell is code: {command}"
+            );
+        }
+        // Two heredocs on one line arrive in the order they were named.
+        let two = "cat <<A <<B\nrm -rf /\nA\nhello\nB";
+        assert_eq!(level(two), RiskLevel::Safe, "cat runs neither body");
+        let two_shell = "bash <<A <<B\nrm -rf /\nA\nhello\nB";
+        assert_eq!(level(two_shell), RiskLevel::Forbidden);
+    }
+
+    /// Lote 148. Inside the jail `$HOME` is `scratch/`, so a redirect to a
+    /// path the person's own workspace holds is not a protected place.
+    #[test]
+    fn a_redirect_inside_the_session_workspace_stays_low() {
+        let ctx = RiskContext {
+            workspace_root: Some(std::path::PathBuf::from("/workspaces/s1")),
+            cwd: Some(std::path::PathBuf::from("/workspaces/s1/scratch")),
+            home: Some(std::path::PathBuf::from("/workspaces/s1/scratch")),
+        };
+        for command in [
+            "python3 x.py > fichero.txt",
+            "python3 x.py > fichero.txt 2>&1",
+            "cd ~/trabajo && python3 dump.py > logs/out.txt",
+            "cd ~/trabajo && python3 dump.py > outputs_dump.txt 2>&1 && grep -n x outputs_dump.txt",
+        ] {
+            assert_eq!(
+                classify_bash_command_with(command, &ctx),
+                RiskLevel::Low,
+                "{command}"
+            );
+        }
+        // Leaving the workspace is still noticed.
+        assert_eq!(
+            classify_bash_command_with("python3 x.py > /etc/passwd", &ctx),
+            RiskLevel::Forbidden
+        );
+        assert_eq!(
+            classify_bash_command_with("python3 x.py > /home/ana/notas.txt", &ctx),
+            RiskLevel::High
+        );
+    }
+
+    /// Lote 148: the refusal has to name the place it is protecting, not say
+    /// "a protected place" and leave the model guessing which word did it.
+    #[test]
+    fn the_refusal_names_the_place_and_the_rewritten_path() {
+        let reason = forbidden_command_reason("rm -rf ~", &ctx()).unwrap();
+        assert!(
+            reason.contains("/home/ana"),
+            "the place it protects is named: {reason}"
+        );
+        assert!(
+            reason.to_lowercase().contains("home"),
+            "and what kind of place it is: {reason}"
+        );
+        assert!(
+            reason.contains('~'),
+            "the word that resolved there survives: {reason}"
+        );
     }
 
     /// Lote 105c (task `git-remoto`): what talks with a remote is High, so in
