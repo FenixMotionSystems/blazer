@@ -47,8 +47,8 @@ A sidebar and one pane.
   the gear that opens Settings.
 - **The chat** is the conversation plus the composer (*"Ask anything…"*),
   **Research** for a deep-research run, **More tools**, the canvas, attachments,
-  the session's spending chip and **Incognito** for a conversation that is not
-  saved. **Escape** stops a running turn; it also walks out of a full-screen
+  the session's spending chip, **Margen** (*aside*, `/btw`) for a question asked
+  off to the side, and **Incognito** for a conversation that is not saved. **Escape** stops a running turn; it also walks out of a full-screen
   canvas or closes a modal, first thing first.
 - **The coder** tab is the autonomous lane: [`coder.md`](coder.md).
 - **The canvas** is the panel beside the conversation, for HTML, Markdown, code
@@ -57,6 +57,13 @@ A sidebar and one pane.
   sandboxed iframe with no origin, Python in a Web Worker driving Pyodide, which
   ships with the app. **Escape** closes the panel and leaves the interpreter
   alive.
+
+**`/btw`** — the margin — opens a small panel beside the conversation: it asks
+the server to answer from a copy of this chat's transcript, and the panel holds
+the answers. Nothing is stored: the margin is not a session, it never appears in
+the list, and **Volver** (`Esc`, or a click outside) throws it away. It answers
+with this chat's own provider and model, so a local model reads the slot whose
+cache is already warm.
 
 Keyboard, in full: **Enter** sends and **Shift+Enter** breaks the line (on a
 touch keyboard the button sends); the slash menu takes ↑↓, Enter and Escape;

@@ -4,6 +4,7 @@ pub mod agent;
 pub mod agent_def_file;
 pub mod agent_profile;
 pub mod away_summary;
+pub mod btw;
 pub mod citations;
 pub mod command_queue;
 pub mod compaction;

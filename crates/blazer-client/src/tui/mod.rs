@@ -2677,7 +2677,7 @@ impl App {
         // still matches up to this point.
         let system_prompt = crate::tui::app_btw::prompt_with_btw_policy(
             system_prompt,
-            &self.lang,
+            crate::tui::i18n::code(&self.lang),
             btw_parent.is_some(),
         );
 

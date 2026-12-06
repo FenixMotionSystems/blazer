@@ -357,6 +357,25 @@ describe('the orders that configure open the control, with no argument', () => {
     for (const r of [model, provider, effort, mode]) expect(r.kind).toBe('answer');
   });
 
+  test('/btw opens the margin, with the question when one came along', async () => {
+    const d = deps();
+    expect(await runSlash('/btw ¿por qué falló el login?', d)).toEqual({
+      kind: 'aside',
+      question: '¿por qué falló el login?',
+    });
+    // Without a question the panel opens with the box focused: the order is
+    // the way in, not a message.
+    expect(await runSlash('/btw', d)).toEqual({ kind: 'aside', question: '' });
+    expect(d.calls).toEqual([]);
+  });
+
+  test('/btw is answered, not opened, where there is no transcript to copy', async () => {
+    const direct = deps({ isServerMode: () => false });
+    const r = await runSlash('/btw ¿por qué?', direct);
+    expect(r.kind).toBe('answer');
+    expect((r as { text: string }).text).toContain('margen');
+  });
+
   test('direct mode answers instead of opening a selector it cannot use', async () => {
     const direct = deps({ isServerMode: () => false });
     expect((await runSlash('/provider', direct)).kind).toBe('answer');

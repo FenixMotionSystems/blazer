@@ -45,7 +45,8 @@
     slashCommands = false,
     draftKey: draftKeyOverride,
     onsend,
-    onstop
+    onstop,
+    onaside
   }: {
     placeholder?: string;
     sendLabel?: string;
@@ -60,6 +61,9 @@
     draftKey?: string;
     onsend?: (text: string, attachments: Attachment[], opts?: { steer?: boolean }) => void;
     onstop?: () => void;
+    /** `/btw`: open the margin on this chat. The panel lives in the pane, so
+     *  the composer only says that somebody asked for one. */
+    onaside?: (question: string) => void;
   } = $props();
 
   // The draft belongs to the open chat. ChatPane does not key this component by
@@ -755,6 +759,10 @@
           // The order configures: it opens the control it configures, on the
           // part it names (decided 02-12).
           openModelModal(result.focus);
+        } else if (result.kind === 'aside') {
+          // The margin opens beside the chat and never inside it: nothing of
+          // what is asked there reaches this transcript.
+          onaside?.(result.question);
         } else {
           // `/mode`: the chat's permission mode lives in Settings, so that is
           // what opens — never a paragraph in the conversation.
@@ -933,6 +941,19 @@
           </svg>
           {copy.canvas}
         </button>
+        {#if slashCommands && onaside}
+        <button
+          type="button"
+          class="canvas-btn btw-btn desktop-tool"
+          title={copy.asideOpen}
+          onclick={() => onaside?.('')}
+        >
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M2 3.5h5.5v9H2zM8.5 5.5H14v7H8.5z" />
+          </svg>
+          {copy.aside}
+        </button>
+        {/if}
         <button
           type="button"
           class="canvas-btn research-btn desktop-tool"

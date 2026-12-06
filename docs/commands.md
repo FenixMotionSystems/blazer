@@ -1,6 +1,6 @@
 # Slash orders
 
-Every order the TUI knows starts with `/`. There are 55 of them, in one table
+Every order the TUI knows starts with `/`. There are 57 of them, in one table
 (`COMMANDS`, in `crates/blazer-client/src/tui/utils.rs`), and each row has the
 handler it runs: an order that is listed works, and there is no second list to
 drift from it.
@@ -50,6 +50,7 @@ and reports what it could not reach when there is none.
 | `/compact` `/cmp` | Folds the old part of this conversation into a summary | `/compact undo` |
 | `/rewind` `/rv` `/revert` | Goes back to a message, and to the files if you want | |
 | `/fork` | Copies this conversation into a new session | `/fork ⟨title⟩` |
+| `/btw` | Asks a question off to the side, in a copy that is thrown away on the way back | `/btw ⟨question⟩`, `Esc` |
 | `/take` | Takes over a session this window only reads | `/take yes` |
 | `/mode` `/m` | Change the session's permission mode, or open the picker. `Shift+Tab` turns the same wheel without opening anything | `ask`, `edit`, `auto`, `yolo`, `plan`, `chat`; the wheel is `ask → edit → auto → yolo → plan` |
 | `/permisos` `/perm` `/permissions` | Your deny / ask / allow rules | below |
@@ -183,3 +184,29 @@ clipboard. It refuses anything else on purpose: another kind of file is cited
 with `@`, which carries its text, or opened by the agent with its own tools.
 
 Those keys, and what a paste or a citation does, are in [`tui.md`](tui.md).
+
+### `/btw ⟨question⟩`
+
+The margin: Codex's side conversation, in this window. `/btw` copies this
+conversation — its transcript, as it stands — into a folder of its own under the
+system's temp directory and puts the copy in front of you. The copy answers with
+the conversation in hand because it *is* the conversation, up to that point; and
+what came along is reference material, not a task. That is said in the copy's own
+system prompt, in the language of the conversation, never as a message you can
+scroll past or delete with `/clear`: read files and search, yes; change anything
+only if you ask for it inside the margin, with this session's permission mode.
+
+Ask as many questions as you like: `/btw ⟨question⟩` asks one right away, and a
+plain message goes to the margin while it is on screen. `Esc` — or `Ctrl+C` —
+goes back and throws the copy away. Nothing of the margin reaches the main
+conversation: not its transcript, not its context, not the session list. One
+margin at a time, because two copies of one conversation answer from two states
+of it.
+
+With a local model the margin rides in the main conversation's llama-server slot
+— its request names the session it came from, so the prefix that is already in
+the KV cache is the prefix it reads, and the main conversation rereads nothing
+when you come back. One slot is one generation at a time: whoever is answering
+finishes first, and the line under the composer says the main is waiting. On a
+provider over the API they run in parallel. `/fork` is the other thing: that copy
+is a session of its own and stays.

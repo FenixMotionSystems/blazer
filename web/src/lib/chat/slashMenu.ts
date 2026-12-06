@@ -97,6 +97,14 @@ export const SLASH_COMMANDS: SlashCommandEntry[] = [
 		},
 	},
 	{
+		name: '/btw',
+		args: { es: '<pregunta>', en: '<question>' },
+		description: {
+			es: 'Preguntar al margen: hereda esta conversación y, al volver, se descarta',
+			en: 'Ask aside: it inherits this conversation and is discarded on the way back',
+		},
+	},
+	{
 		name: '/mode',
 		args: { es: '<modo>', en: '<mode>' },
 		description: {
