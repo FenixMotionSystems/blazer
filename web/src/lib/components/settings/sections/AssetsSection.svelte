@@ -28,6 +28,7 @@
   import ArtifactLibrary from '$lib/components/library/ArtifactLibrary.svelte';
   import { fetchLibrary, library } from '$lib/stores/library.svelte';
   import type { LibraryChat, LibraryItem } from '$lib/artifactLibrary';
+  import { downloadFileName } from '$lib/artifactLinks';
   import {
     assetSessionLabel,
     buildScopeAssetRows,
@@ -99,7 +100,7 @@
     const route = item.origin === 'model' ? 'artifacts' : 'files';
     const a = document.createElement('a');
     a.href = serverAssetUrl(`${effectiveServerUrl()}/api/${route}/download/${item.sessionId}/${item.id}`);
-    a.download = item.name;
+    a.download = downloadFileName(item.name);
     a.click();
   }
 
@@ -111,7 +112,7 @@
     a.href = serverAssetUrl(
       `${effectiveServerUrl()}/api/${route}/download/${item.sessionId}/${item.id}`,
     );
-    a.download = item.name;
+    a.download = downloadFileName(item.name);
     a.click();
   }
 

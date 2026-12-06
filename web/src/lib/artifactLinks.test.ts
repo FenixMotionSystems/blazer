@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { artifactDisplayName, matchArtifactLink } from './artifactLinks';
+import { artifactDisplayName, downloadFileName, matchArtifactLink } from './artifactLinks';
 import type { Attachment } from './types';
 
 const artifact = (id: string, name: string): Attachment => ({
@@ -68,5 +68,28 @@ describe('artifactDisplayName', () => {
 
   test('keeps a name that has no id prefix (runner path)', () => {
     expect(artifactDisplayName('informe.pdf', '  ')).toBe('informe.pdf');
+  });
+});
+
+describe('downloadFileName', () => {
+  // The exact name the server sends on the wire for the notebook of the 06-12
+  // report: the label with one extension at the end. The web must hand it to
+  // `a.download` untouched — a second naming rule here is how the browser ended
+  // up saving `…simulación).ipynb__Opci_n_B__validado_en_simulaci_n_`.
+  const notebook =
+    'M11_EC_ejercicio_LLM_alumno (Opción B, validado en simulación).ipynb';
+
+  test('keeps the clean name the server chose', () => {
+    expect(downloadFileName(notebook)).toBe(notebook);
+  });
+
+  test('trims what the wire carried around it', () => {
+    expect(downloadFileName('  informe.pdf  ')).toBe('informe.pdf');
+  });
+
+  test('never hands the browser an empty name', () => {
+    expect(downloadFileName('')).toBe('artefacto');
+    expect(downloadFileName(undefined)).toBe('artefacto');
+    expect(downloadFileName(null, 'download')).toBe('download');
   });
 });

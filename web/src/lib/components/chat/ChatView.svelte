@@ -27,6 +27,7 @@
   import { design } from '$lib/stores/design.svelte';
   import MarqueeText         from '$lib/components/ui/MarqueeText.svelte';
   import CanvasPanel         from '$lib/components/canvas/CanvasPanel.svelte';
+  import { downloadFileName } from '$lib/artifactLinks';
   import type { Attachment, CanvasSnapshot, CanvasType } from '$lib/types';
 
   // Auto-connect WebSocket when entering chat (server modes only)
@@ -138,7 +139,7 @@
       if (url !== '#') {
         const a = document.createElement('a');
         a.href = url;
-        a.download = att.name;
+        a.download = downloadFileName(att.name);
         a.click();
       }
     }

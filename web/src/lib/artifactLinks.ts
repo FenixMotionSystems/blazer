@@ -35,3 +35,16 @@ const ARTIFACT_STORED_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 export function artifactDisplayName(originalName: string, label?: string): string {
   return label?.trim() || originalName.replace(ARTIFACT_STORED_PREFIX, '') || originalName;
 }
+
+/// The filename the browser must save a download under.
+///
+/// The server already decided it — `artifact_download_name` in
+/// `blazer-common/src/file_names.rs`: the human label with exactly one
+/// extension at the end, and the same name in `Content-Disposition`. The web
+/// must NOT rebuild that rule here: a second one is how a notebook was saved as
+/// `…simulación).ipynb__Opci_n_B__validado_en_simulaci_n_` (06-12). It only
+/// trims, and keeps the browser from falling back to a name of its own when the
+/// wire name is empty.
+export function downloadFileName(name: string | null | undefined, fallback = 'artefacto'): string {
+  return (name ?? '').trim() || fallback;
+}

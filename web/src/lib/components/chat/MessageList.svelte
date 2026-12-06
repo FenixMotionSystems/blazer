@@ -8,7 +8,7 @@
   import { ws } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
-  import { matchArtifactLink } from '$lib/artifactLinks';
+  import { downloadFileName, matchArtifactLink } from '$lib/artifactLinks';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
@@ -162,7 +162,7 @@
       if (url !== '#') {
         const a = document.createElement('a');
         a.href = url;
-        a.download = att.name;
+        a.download = downloadFileName(att.name);
         a.click();
       }
     }
