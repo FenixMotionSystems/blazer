@@ -54,7 +54,7 @@ open exits, and the next start deletes it.
 | the TUI, server mode | yes: the server relays the model and keeps the book; your tools still run on your machine ([`connection-modes.md`](connection-modes.md)) |
 | the shell tools | `pwsh` if it is installed, else Windows PowerShell, else `cmd` — the agent is told which one it has and writes for it |
 | command hooks | run through that same shell, with `BLAZER_EVENT`, `BLAZER_TOOL_NAME`, `BLAZER_TOOL_ARGS`, `BLAZER_SESSION_ID` and `BLAZER_WORKSPACE_DIR` |
-| `blazer agents serve`, `blazer attach` | yes, over a named pipe instead of a Unix socket: `\\.\pipe\blazer-agents-<user>` |
+| `blazer agents serve`, `blazer attach` | yes, over a named pipe instead of a Unix socket: `\\.\pipe\blazer-agents-<user>-<hash>` |
 | clipboard | text and images through Win32 (`arboard`); `Ctrl+V` is usually the terminal's own paste, see [`terminal-keyboard-support.md`](terminal-keyboard-support.md) |
 | terminals | Windows Terminal and conhost both work; that page has the per-terminal story for `Shift+Enter`, paste and image paste |
 
@@ -116,7 +116,7 @@ TUI keeps working without it ([`notifications.md`](notifications.md)).
 |---|---|
 | the binary | `%LOCALAPPDATA%\Programs\Blazer\blazer.exe` |
 | everything Blazer keeps | `%USERPROFILE%\.blazer` — `client.toml`, the credential store, sessions, memory, the ledger, agents. `BLAZER_HOME` moves the whole folder |
-| the agents pipe | `\\.\pipe\blazer-agents-<user>`. It is per user, not per folder: one host per Windows account, wherever `BLAZER_AGENTS_DIR` points |
+| the agents pipe | `\\.\pipe\blazer-agents-<user>-<hash>`. The user and the folder's hash, the same hash the Unix socket path uses: two hosts with different `BLAZER_AGENTS_DIR` do not answer on one pipe |
 | a project's own files | `.blazer\permissions.json`, `providers.json` and its agents, inside the project |
 
 `~/.blazer` in the documentation means that folder: `%USERPROFILE%\.blazer`, or

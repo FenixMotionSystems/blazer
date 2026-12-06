@@ -277,19 +277,25 @@ impl RuntimePaths {
     }
 }
 
+/// FNV-1a of a folder, as sixteen hex digits: tiny, and the same on every
+/// platform and compiler version. Two names derive from it — the Unix socket
+/// and the Windows pipe — so one folder is one name wherever it is served.
+#[cfg(any(unix, windows, test))]
+fn folder_hash(dir: &Path) -> u64 {
+    dir.to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
 /// A socket path short enough for the kernel (~108 bytes), for a host folder
 /// that can be as deep as the person's projects are: `blazer-<hash>.sock`
 /// under the session's runtime dir, or under a per-user temp dir when there is
 /// none. The hash is of the folder, so every client of one host agrees.
 #[cfg(unix)]
 fn short_socket_path(dir: &Path) -> PathBuf {
-    // FNV-1a: tiny, and the same on every platform and compiler version.
-    let hash = dir
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
+    let hash = folder_hash(dir);
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
@@ -5469,8 +5475,7 @@ impl Listener {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
-            let _ = paths;
-            let name = windows_pipe_name();
+            let name = windows_pipe_name(&paths.dir);
             let first = ServerOptions::new()
                 .first_pipe_instance(false)
                 .create(&name)
@@ -5514,10 +5519,22 @@ impl Drop for Listener {
     }
 }
 
-#[cfg(windows)]
-fn windows_pipe_name() -> String {
+/// The name of the agents pipe on Windows: `\\.\pipe\blazer-agents-<user>-<hash>`.
+///
+/// Windows has one flat namespace for named pipes and no folders in it, so the
+/// folder a host serves has to be part of the name: without it two hosts with
+/// different `BLAZER_AGENTS_DIR` — two checkouts, two profiles, a second host
+/// for another project — bind the same pipe, and a client of one talks to the
+/// other. The folder enters as the same hash the Unix socket path uses, so one
+/// folder is one name on both platforms; the user stays in front of it for a
+/// person reading `\\.\pipe` in Process Explorer.
+#[cfg(any(windows, test))]
+fn windows_pipe_name(dir: &Path) -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".into());
-    format!(r"\\.\pipe\blazer-agents-{user}")
+    format!(
+        r"\\.\pipe\blazer-agents-{user}-{:016x}",
+        folder_hash(dir)
+    )
 }
 
 pub async fn connect(paths: &RuntimePaths) -> Result<Box<dyn AsyncStream>> {
@@ -5529,13 +5546,13 @@ pub async fn connect(paths: &RuntimePaths) -> Result<Box<dyn AsyncStream>> {
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let _ = paths;
+        let name = windows_pipe_name(&paths.dir);
         // Every instance can be busy for a moment (another client connected
         // just now); Windows says so with ERROR_PIPE_BUSY and the documented
         // answer is to try again shortly. Anything else is the real error.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            match ClientOptions::new().open(windows_pipe_name()) {
+            match ClientOptions::new().open(&name) {
                 Ok(stream) => return Ok(Box::new(stream)),
                 Err(error)
                     if pipe_busy(&error) && tokio::time::Instant::now() < deadline =>
@@ -6752,6 +6769,35 @@ mod tests {
             &PathBuf::from("/home/j/agente/x.md"),
             false
         ));
+    }
+
+    /// 04-12: the agents pipe followed the user and not the folder, so two
+    /// hosts with different `BLAZER_AGENTS_DIR` — two checkouts, two profiles,
+    /// a second `blazer agents serve` for another project — bound the same name
+    /// and the second one's clients talked to the first. One folder is one
+    /// pipe, the way one folder is one socket on Unix.
+    #[test]
+    fn one_agents_folder_is_one_pipe() {
+        let a = Path::new("/home/j/uno/agents");
+        let b = Path::new("/home/j/otro/agents");
+
+        assert_ne!(
+            windows_pipe_name(a),
+            windows_pipe_name(b),
+            "dos carpetas de agentes distintas no pueden compartir tubería"
+        );
+        assert_eq!(windows_pipe_name(a), windows_pipe_name(a));
+
+        let name = windows_pipe_name(a);
+        assert!(name.starts_with(r"\\.\pipe\blazer-agents-"), "{name}");
+        // A pipe name is one segment: a backslash after the prefix would make
+        // Windows read a folder that does not exist.
+        let tail = name.trim_start_matches(r"\\.\pipe\");
+        assert!(!tail.contains('\\'), "{tail}");
+        // And the folder is in it as a fixed-width hash, not as the path.
+        let hash = tail.rsplit('-').next().unwrap();
+        assert_eq!(hash.len(), 16, "{tail}");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{tail}");
     }
 
     /// 17-11, Windows: a client that finds every pipe instance busy waits and
