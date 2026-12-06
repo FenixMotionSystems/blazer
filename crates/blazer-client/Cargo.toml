@@ -11,8 +11,13 @@ name = "blazer"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["mic"]
 demo = []
+# The microphone. On by default, because dictation without a device is a
+# feature nobody can use; off with `--no-default-features` for the machines
+# where ALSA's headers are not installed (see docs/install.md), which get every
+# other part of dictation and a footer that says the capture is missing.
+mic = ["dep:cpal"]
 
 [dependencies]
 mimalloc.workspace = true
@@ -84,6 +89,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Config directory
 dirs = "6.0"
+
+# The dictation's microphone, captured in this process (lote 143): WASAPI on
+# Windows, ALSA on Linux — `libasound2-dev` to build — and CoreAudio on macOS.
+# Optional so a machine without the headers still builds the rest of the TUI.
+cpal = { version = "0.18", optional = true }
 
 [dev-dependencies]
 # `cargo test` builds `blazer-common` with the machine barrier on, so this
