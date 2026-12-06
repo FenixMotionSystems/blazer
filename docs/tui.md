@@ -58,6 +58,36 @@ title carries a short `· parked` mark while something waits. The key arrives as
 `0x13` in every terminal: raw mode turns off the flow control (`XON`/`XOFF`)
 that would otherwise keep it for itself.
 
+## Dictation
+
+`Ctrl+Space` (or `Alt+M`, see below) turns dictation on: you speak and the text
+lands **in the box, at the cursor, and stops there**. It never sends itself — you
+edit it, mix it with what you were typing, and send it with `Enter`.
+
+| Key or order | What it does |
+|---|---|
+| `Ctrl+Space` | Starts listening; pressed again, stops. `Alt+M` does the same when `[dictation] key = "alt+m"` is in `client.toml` — on Linux, IBus often keeps `Ctrl+Space` for changing input method |
+| `/dictation` `/dic` `/dictado` | The same on and off; `on`, `off`, `local`, `key ⟨ctrl+space\|alt+m⟩`, `doctor` |
+| `Esc` while it listens | Cancels the dictation and gives the box back exactly as it was |
+| `Esc` just after it ends | Takes out only what the dictation added, and leaves the rest of the draft. If the dictated text was edited by hand, nothing is deleted and the footer says so |
+| `Ctrl+Z` | The same undo, because the dictation is one edit like any other |
+
+What the footer says, and why it matters:
+
+| State | The line |
+|---|---|
+| Opening the ear | `preparando el oído local…` |
+| Listening | `● grabando 0:03 ▁▂▅··· · Ctrl+Space para parar` — a level meter, the seconds and the key |
+| Waiting for the text | `· transcribiendo…`, and `· transcribiendo: ⟨lo que va entendiendo⟩` when the ear streams |
+| It ended | `dictado: 9 palabras · Esc para deshacer`, or the reason: `se paró: 60 s sin oírte`, `no encuentro micrófono`, `el dictado local no está listo: falta el modelo (⟨ruta⟩)` |
+
+The ear is local by default: **Parakeet TDT 0.6B v3 through speech.cpp**, one
+`speech worker` process kept alive for the session and closed after five idle
+minutes. The audio never leaves the machine: the text is made here, and this
+lot has no API ear and no network path at all. Where the binary and the model are
+looked for, and how to point somewhere else, is [`configuration.md`](configuration.md#dictation);
+`/dictation doctor` and `blazer doctor` say what is missing, by name.
+
 ## Answering the agent
 
 | Key | What it does |

@@ -154,6 +154,11 @@ It has no configuration file: these are its settings.
 | `BLAZER_RCLONE_REMOTE` | unset | an rclone remote registered as the remote called `cloud` | `blazer-extras/src/storage/mod.rs` |
 | `BLAZER_YTDLP_BIN` | `yt-dlp` on `PATH` | the binary YouTube transcripts and downloads use | `blazer-extras/src/youtube/mod.rs` |
 | `BLAZER_FFMPEG_BIN` | `ffmpeg` on `PATH` | the binary that cuts the frames | `blazer-extras/src/youtube/mod.rs` |
+| `BLAZER_SPEECH_BIN` | `speech` on `PATH`, or `$BLAZER_HOME/dictation/speech` | the speech.cpp binary the TUI's dictation listens with | `blazer-client/src/dictation/config.rs` |
+| `BLAZER_PARAKEET_MODEL` | `$BLAZER_HOME/dictation/parakeet.gguf` | the Parakeet TDT 0.6B v3 GGUF | `blazer-client/src/dictation/config.rs` |
+| `BLAZER_DICTATION_DEVICE` | `gpu` | `gpu`, `auto` or `cpu` for the ear | `blazer-client/src/dictation/config.rs` |
+| `BLAZER_DICTATION_KEY` | `ctrl+space` | `ctrl+space` or `alt+m`: the key that turns dictation on | `blazer-client/src/dictation/config.rs` |
+| `BLAZER_DICTATION_THRESHOLD` | `0.02` | where a frame counts as voice, of full scale | `blazer-client/src/dictation/config.rs` |
 | `BLAZER_GITHUB_API_URL` | `https://api.github.com` | where the GitHub tools go, for an enterprise host | `blazer-extras/src/github/mod.rs` |
 | `BLAZER_FIGMA_API_URL` | `https://api.figma.com/v1` | where the Figma tools go | `blazer-extras/src/figma/mod.rs` |
 | `BLAZER_FIGMA_TOKEN` | unset | a Figma key, after `FIGMA_TOKEN` and `FIGMA_API_KEY` | `blazer-extras/src/figma/mod.rs` |

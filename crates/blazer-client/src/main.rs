@@ -24,6 +24,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 mod chatgpt_cli;
 mod cli;
 mod connector_check;
+mod dictation;
 mod doctor;
 mod log_filter;
 mod logrotate;

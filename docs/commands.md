@@ -1,6 +1,6 @@
 # Slash orders
 
-Every order the TUI knows starts with `/`. There are 54 of them, in one table
+Every order the TUI knows starts with `/`. There are 55 of them, in one table
 (`COMMANDS`, in `crates/blazer-client/src/tui/utils.rs`), and each row has the
 handler it runs: an order that is listed works, and there is no second list to
 drift from it.
@@ -53,6 +53,7 @@ and reports what it could not reach when there is none.
 | `/take` | Takes over a session this window only reads | `/take yes` |
 | `/mode` `/m` | Change the session's permission mode, or open the picker. `Shift+Tab` turns the same wheel without opening anything | `ask`, `edit`, `auto`, `yolo`, `plan`, `chat`; the wheel is `ask → edit → auto → yolo → plan` |
 | `/permisos` `/perm` `/permissions` | Your deny / ask / allow rules | below |
+| `/dictation` `/dic` `/dictado` | Dictation: speak and the text lands in the box, unsent | `on`, `off`, `local`, `api`, `server`, `key`, `doctor`; see [`tui.md`](tui.md#dictation) |
 | `/model` `/lm` | Change this session's model | `⟨model⟩`, next turn |
 | `/models` `/mods` | Pick a model per workload: main agent, subagents, titles, review… | |
 | `/effort` `/e` | The model's thinking effort | `⟨level⟩`, next turn |

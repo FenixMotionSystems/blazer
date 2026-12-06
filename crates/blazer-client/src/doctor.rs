@@ -144,6 +144,52 @@ fn workspace_summary(dir: &Path) -> Check {
     Check::plain("workspaces", format!("{count} en {}", dir.display()))
 }
 
+/// The local ear of the dictation, and the microphone: the two pieces that are
+/// installed by hand and the two a person asks about when the key does nothing.
+///
+/// It reads `[dictation]` through the same door the TUI uses
+/// (`app_dictation::dictation_base_from_config_file`), so the file the person
+/// wrote is what is being checked. `plain` when it is absent, like every other
+/// optional piece: not having a microphone installed is not an alarm.
+fn dictation_summary() -> Vec<Check> {
+    let lang = crate::tui::i18n::lang_es();
+    let settings = crate::dictation::config::DictationSettings::resolve(
+        &crate::tui::app_dictation::dictation_base_from_config_file(),
+    );
+    let ear = crate::dictation::local_ear::LocalEar::new(settings.clone());
+    let readiness = {
+        use crate::dictation::Ear as _;
+        ear.ready()
+    };
+    let ear_check = match readiness {
+        Ok(()) => Check::good("dictado", format!("listo — oído local ({})", settings.device)),
+        Err(error) => {
+            let why = crate::tui::app_dictation::reason_text(
+                &lang,
+                &crate::dictation::StopReason::Ear(error),
+            );
+            Check::plain("dictado", why)
+        }
+    };
+    let (speech, model) = settings.where_looked_for();
+    let microphone = {
+        use crate::dictation::microphone::AudioSource as _;
+        match crate::dictation::microphone::Microphone::open(None) {
+            Ok(mut microphone) => {
+                microphone.close();
+                Check::plain("micrófono", "listo")
+            }
+            Err(detail) => Check::plain("micrófono", detail),
+        }
+    };
+    vec![
+        ear_check,
+        microphone,
+        Check::plain("speech", speech),
+        Check::plain("parakeet", model),
+    ]
+}
+
 /// Run the report.
 pub async fn run() -> Result<()> {
     let paint = Paint::new();
@@ -181,6 +227,9 @@ pub async fn run() -> Result<()> {
     }
 
     checks.push(Check::plain("terminal", terminal_description()));
+    // The two pieces of dictation, after the terminal: the ear's binary and
+    // model, and whether there is a device to listen with.
+    checks.extend(dictation_summary());
 
     println!("{}", crate::cli::banner(&paint));
     for check in &checks {

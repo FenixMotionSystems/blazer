@@ -81,6 +81,39 @@ session starts, where a file edit cannot reach: `[connection]`'s provider and
 model move with `/model`, `/provider` and `/server on|direct`, and `[peers]` is
 read once on purpose.
 
+## `[dictation]`: the local ear and the key that turns it on
+
+`Ctrl+Space` turns dictation on and the text lands in the box, unsent. The ear is
+local: **Parakeet TDT 0.6B v3** through [`speech.cpp`](https://github.com/nyosegawa/speech.cpp),
+one `speech worker` process kept alive between dictations and closed after five
+idle minutes. None of it leaves the machine, and nothing is downloaded for you.
+
+```toml
+[dictation]
+key = "alt+m"                        # the alternative, when Ctrl+Space is taken
+speech = "/ruta/al/speech"           # the binary, with libspeech beside it
+model = "/ruta/al/parakeet.gguf"     # Parakeet TDT 0.6B v3, GGUF
+device = "gpu"                       # gpu (default) | auto | cpu
+threshold = 0.02                     # where a frame counts as voice
+```
+
+Everything is optional, and **no path of anybody's machine is written in the
+code**: with no file at all, the binary is the `speech` on `PATH` (or
+`$BLAZER_HOME/dictation/speech`) and the model is
+`$BLAZER_HOME/dictation/parakeet.gguf`. `/dictation doctor` and `blazer doctor`
+print where each one is being looked for and what is missing, by name.
+
+`key` takes `ctrl+space` (the default) or `alt+m`, and `/dictation key alt+m`
+writes it here for you. On Linux, IBus often keeps `Ctrl+Space` for changing
+input method: if the key does nothing, that is why, and `Alt+M` is the answer.
+`gpu` is the default because a CPU decodes a phrase in seconds instead of a third
+of a second; with `gpu` and no GPU the ear says so instead of going slow behind
+your back. `threshold` is the fraction of full scale where a frame counts as
+voice — raise it in a noisy room. The environment
+(`BLAZER_SPEECH_BIN`, `BLAZER_PARAKEET_MODEL`, `BLAZER_DICTATION_KEY`,
+`BLAZER_DICTATION_DEVICE`, `BLAZER_DICTATION_THRESHOLD`) wins over this table,
+one variable at a time.
+
 ## `[recap]`: the recap when you come back to a session
 
 Opening a session that was closed in another run can bring a short "where you

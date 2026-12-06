@@ -153,6 +153,26 @@ theme = "default"
 # [notify]
 # desktop = false
 
+# ─── dictation (the TUI) ────────────────────────────────────────────────────
+# `Ctrl+Space` (or `Alt+M`, for the terminals and the input methods — IBus on
+# Linux — that keep the first one for themselves) turns dictation on: you speak
+# and the text lands in the box, at the cursor, unsent. `Esc` during the
+# dictation cancels it and gives the box back; after it ends, `Esc` takes out
+# only what was dictated. `/dictation doctor` says what is missing.
+#
+# The ear is local by default: Parakeet TDT 0.6B v3 through speech.cpp, one
+# `speech worker` process kept alive for the session. With no paths here, the
+# binary is the `speech` on `PATH` (or `$BLAZER_HOME/dictation/speech`) and the
+# model is `$BLAZER_HOME/dictation/parakeet.gguf`. `BLAZER_SPEECH_BIN`,
+# `BLAZER_PARAKEET_MODEL`, `BLAZER_DICTATION_KEY`, `BLAZER_DICTATION_DEVICE`
+# and `BLAZER_DICTATION_THRESHOLD` win over this table.
+# [dictation]
+# key = "ctrl+space"            # or "alt+m"
+# speech = "/ruta/al/speech"    # the binary, with libspeech beside it
+# model = "/ruta/al/parakeet.gguf"
+# device = "gpu"                # gpu (default) | auto | cpu
+# threshold = 0.02              # a noisy room wants a little more
+
 # ─── things that are NOT configured here ────────────────────────────────────
 # Tool permissions (deny / ask / allow rules) live in
 #   `~/.blazer/permissions.json`, and per project in `.blazer/permissions.json`

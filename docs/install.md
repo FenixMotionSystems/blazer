@@ -104,6 +104,12 @@ it needs glibc 2.39 or newer. On an older distribution — Debian 12, Ubuntu
 When the repository goes public, the release job moves to GitHub's
 `ubuntu-22.04` and that floor drops with it.
 
+Building on Linux needs ALSA's development headers, because the dictation
+captures the microphone in this process (`cpal`): `apt install libasound2-dev`,
+`dnf install alsa-lib-devel` or `pacman -S alsa-lib`. Without them,
+`cargo build --no-default-features -p blazer-client` still builds a TUI with
+everything except the microphone, and its footer says the capture is missing.
+
 ### What it looks for at runtime
 
 The binary installs alone; it uses these if the machine has them, and says so
@@ -113,6 +119,7 @@ when one is missing.
 |---|---|---|
 | `bwrap` (bubblewrap), Linux | the jail that `auto` runs shell commands in: your folder writable, the home read-only, the credential stores hidden | `auto` works and runs commands unsandboxed; the session says it once and `/status` keeps it visible. Install it with `apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`. Inside a container, user namespaces have to be allowed, or the jail will not come up and `auto` says so |
 | a Chromium-based browser | `/tools browser` | the browser tools have nothing to open; every other tool works |
+| `speech` (speech.cpp) and a Parakeet GGUF, under `$BLAZER_HOME/dictation/` or wherever `[dictation]` says | `Ctrl+Space`, `/dictation` | the dictation says which file is missing and starts nothing; every other key works. `blazer doctor` lists the same four pieces |
 | an X11 or Wayland session | `/tools computer-use` | the computer-use tools have no screen to look at |
 
 The jail comes up by itself in `auto` when `bwrap` is there; the browser and
