@@ -95,6 +95,8 @@ in the project's private repository, and nothing below points at them.
 
 - [`install.md`](install.md) — installing, updating and uninstalling the terminal
   UI, and the server (compose and example configs)
+- [`windows.md`](windows.md) — what the Windows build has and has not: the
+  installer, the jail that does not exist there, and what needs a Linux server
 - [`PROMPTING.md`](PROMPTING.md) — how the system prompt is assembled, layer by
   layer
 - [`QUICKSTART.md`](QUICKSTART.md) — from a config file to a running TUI, built
