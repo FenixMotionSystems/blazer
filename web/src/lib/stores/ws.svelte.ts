@@ -2891,6 +2891,9 @@ function drainStreamBuffers(): void {
     last.isThinking = true;
     last.thinkingContent = (last.thinkingContent ?? '') + thinking;
     _hadThinkingInTurn = true;
+    // Reasoning is something a person can see: the turn did start.
+    const shownIn = _generatingSessionId ?? app.activeChatId;
+    if (shownIn) _awaitingFirstAnswer.delete(shownIn);
   }
   if (chunk) {
     // Mark thinking as done the first time normal content arrives after thinking
@@ -3042,6 +3045,10 @@ function routeChunk(raw: string): void {
     // First visible content after a thinking block also resolves it.
     if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
     msg.content += chunk;
+    // The turn has something to show, even if this chunk was still buffered
+    // when an `error` arrives: it is not a turn that never started.
+    const shownIn = _generatingSessionId ?? app.activeChatId;
+    if (shownIn) _awaitingFirstAnswer.delete(shownIn);
   }
 }
 
