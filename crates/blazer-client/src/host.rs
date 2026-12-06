@@ -11009,6 +11009,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_kills_the_command_that_is_still_running() {
+        // This `bash` runs in `auto`, so it runs inside the jail, and the jail
+        // mounts whatever `HOME` says when the call is planned. Another test's
+        // temporary home, deleted a moment later, is what made this one fail
+        // with `bwrap: Can't find source path` instead of a pid (lote 132): the
+        // lock is the one every `HOME` fixture takes.
+        let _home = crate::tui::test_env::home_lock();
         fn alive(pid: u32) -> bool {
             std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
@@ -11604,6 +11610,12 @@ mod tests {
     /// wall.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_conversation_that_outgrows_the_window_is_compacted() {
+        // The commands below run in `auto`, so they run inside the jail, and
+        // the jail mounts whatever `HOME` says at that moment. `HOME` is one
+        // per process and the fixture tests point it at a temporary folder they
+        // later delete: holding this lock keeps such a home from being mounted
+        // — and removed — under a command that is starting (lote 132).
+        let _home = crate::tui::test_env::home_lock();
         let dir = tempfile::tempdir().unwrap();
         // Six ~3.3k-token rounds outgrow a 20k window, so the ladder has to
         // act on the way.

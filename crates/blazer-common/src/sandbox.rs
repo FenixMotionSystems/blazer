@@ -305,9 +305,27 @@ fn jail_preamble(options: &SandboxOptions) -> Vec<String> {
 /// The read-only system tree a jail needs to be useful at all: binaries,
 /// libraries, certificates, the loader's config and the DNS files.
 fn bind_system_dirs(args: &mut Vec<String>) {
+    bind_system_dirs_with(args, false)
+}
+
+/// [`bind_system_dirs`] for the agent's jail: asked for with `-try`, because a
+/// `PATH` entry is often a folder a toolchain leaves behind — and one of them
+/// gone by the time bwrap looks used to take the whole jail down with it
+/// (lote 132). The runner's jail keeps the plain flags: nothing there is under
+/// a person's `PATH` in a way that moves.
+fn bind_system_dirs_try(args: &mut Vec<String>) {
+    bind_system_dirs_with(args, true)
+}
+
+fn bind_system_dirs_with(args: &mut Vec<String>, try_binds: bool) {
+    let flag = if try_binds {
+        "--ro-bind-try"
+    } else {
+        "--ro-bind"
+    };
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
         if Path::new(path).exists() {
-            args.extend(["--ro-bind", path, path].map(str::to_string));
+            args.extend([flag, path, path].map(str::to_string));
         }
     }
     if let Ok(path_value) = std::env::var("PATH") {
@@ -317,7 +335,7 @@ fn bind_system_dirs(args: &mut Vec<String>) {
         {
             let entry_path = Path::new(entry);
             if entry_path.exists() {
-                args.extend(["--ro-bind", entry, entry].map(str::to_string));
+                args.extend([flag, entry, entry].map(str::to_string));
             }
         }
     }
@@ -491,6 +509,18 @@ fn store_in_home(home: &Path, raw: Option<&str>, fallback: &str) -> PathBuf {
 /// workspace jail, then the home read-only, the hidden places left out, the
 /// caches writable, and the workspace writable.
 ///
+/// **Two kinds of mount, and only two** (lote 132). The folder the command
+/// works in and the one it starts in are the ones a jail cannot do without:
+/// they are checked here and their absence is a sentence naming the folder,
+/// because bwrap's own answer (`Can't find source path …`, `Can't chdir to …`)
+/// says nothing about which of twenty mounts went wrong — and a person read it
+/// as "bash did not start". Everything else — the home, the caches, the extra
+/// folders, the `PATH` entries — is optional and asked for with `-try`, so
+/// bwrap itself skips what is gone. That is not the same instant as the check:
+/// another thread of this process may be restoring `HOME` and deleting the
+/// folder it pointed at between this call and bwrap's look at the filesystem,
+/// and one vanished mount used to take the whole jail down with it.
+///
 /// The environment says there is no session bus and no terminal, so a remote
 /// order inside it fails at once instead of waiting for a keyring it cannot
 /// reach (`GIT_TERMINAL_PROMPT`, `GIT_ASKPASS`, `DBUS_SESSION_BUS_ADDRESS`).
@@ -498,17 +528,36 @@ fn store_in_home(home: &Path, raw: Option<&str>, fallback: &str) -> PathBuf {
 /// `shell_args` are the arguments for the shell binary (`-lc <command>` for
 /// the bash tool, `--norc --noprofile` for an interactive supershell).
 /// `cwd` is where it starts; it has to be inside something mounted.
-pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> JailInvocation {
+pub fn build_agent_jail(
+    shell_args: &[String],
+    cwd: &Path,
+    jail: &AgentJail,
+) -> anyhow::Result<JailInvocation> {
+    if !jail.workspace.is_dir() {
+        return Err(missing_folder(
+            "the agent's folder",
+            &jail.workspace,
+            "Start the agent again in a folder that is there.",
+        ));
+    }
+    if !cwd.is_dir() {
+        return Err(missing_folder(
+            "the folder the command asked to start in",
+            cwd,
+            "Run the command from a folder that is there, or leave `cwd` out to start in the \
+             agent's folder.",
+        ));
+    }
     let options = SandboxOptions::default();
     let mut args = jail_preamble(&options);
-    bind_system_dirs(&mut args);
+    bind_system_dirs_try(&mut args);
     // The person's home, read-only. Binding it as a whole (instead of binding
     // each entry) is what makes `~` read-only: an entry-by-entry bind leaves
     // `~` itself in the jail's writable root tmpfs, where a command could
     // create `~/fuera.txt` and never notice it was writing to nothing.
     if jail.home.is_dir() {
         let home = jail.home.to_string_lossy().into_owned();
-        args.extend(["--ro-bind", &home, &home].map(str::to_string));
+        args.extend(["--ro-bind-try", &home, &home].map(str::to_string));
         // What the guardrails protect is not visible: `~/.ssh` and `~/.gnupg`
         // become empty directories, `~/.blazer/auth.json` becomes /dev/null.
         for path in &jail.hidden {
@@ -529,16 +578,14 @@ pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> 
     // inside a cache is still the folder that wins.
     for cache in agent_jail_caches(&jail.home) {
         let cache = cache.to_string_lossy().into_owned();
-        args.extend(["--bind", &cache, &cache].map(str::to_string));
+        args.extend(["--bind-try", &cache, &cache].map(str::to_string));
     }
-    if jail.workspace.is_dir() {
-        let workspace = jail.workspace.to_string_lossy().into_owned();
-        args.extend(["--bind", &workspace, &workspace].map(str::to_string));
-    }
+    let workspace = jail.workspace.to_string_lossy().into_owned();
+    args.extend(["--bind", &workspace, &workspace].map(str::to_string));
     for path in &jail.extra_rw {
         if path.is_dir() {
             let path = path.to_string_lossy().into_owned();
-            args.extend(["--bind", &path, &path].map(str::to_string));
+            args.extend(["--bind-try", &path, &path].map(str::to_string));
         }
     }
     let mut env: Vec<(String, String)> = vec![
@@ -602,7 +649,18 @@ pub fn build_agent_jail(shell_args: &[String], cwd: &Path, jail: &AgentJail) -> 
     }
     args.push("--chdir".into());
     args.push(cwd.to_string_lossy().into_owned());
-    shell_invocation(args, shell_args)
+    Ok(shell_invocation(args, shell_args))
+}
+
+/// What a call gets when the jail cannot start in the folder it was given: the
+/// folder, and what to do about it. `bwrap`'s own text, on its own, is what
+/// made a missing folder look like "bash did not start" (lote 132).
+fn missing_folder(what: &str, path: &Path, advice: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the jail did not start: {what} {} does not exist any more. {advice} \
+         (bwrap cannot mount what is gone.)",
+        path.display()
+    )
 }
 
 pub fn build_bwrap_command_with_options(
@@ -1186,7 +1244,9 @@ mod tests {
 
     fn agent_args(jail: &AgentJail) -> Vec<String> {
         let shell = vec!["-lc".to_string(), "echo hi".to_string()];
-        build_agent_jail(&shell, &jail.workspace, jail).args
+        build_agent_jail(&shell, &jail.workspace, jail)
+            .expect("the fixture jail starts in a folder that is there")
+            .args
     }
 
     fn pairs_of<'a>(args: &'a [String], flag: &str) -> Vec<(&'a str, &'a str)> {
@@ -1194,6 +1254,16 @@ mod tests {
             .filter(|w| w[0] == flag)
             .map(|w| (w[1].as_str(), w[2].as_str()))
             .collect()
+    }
+
+    /// Every pair of a bind flag **and its `-try` twin**: since lote 132 the
+    /// optional mounts are asked for with `-try`, so a folder that goes away
+    /// before bwrap looks at it is skipped instead of taking the jail down. It
+    /// is the same mount, and these guards read it as one.
+    fn binds_of<'a>(args: &'a [String], flag: &str) -> Vec<(&'a str, &'a str)> {
+        let mut out = pairs_of(args, flag);
+        out.extend(pairs_of(args, &format!("{flag}-try")));
+        out
     }
 
     #[test]
@@ -1205,16 +1275,16 @@ mod tests {
         let workspace = jail.workspace.to_string_lossy().into_owned();
 
         assert!(
-            pairs_of(&args, "--ro-bind").contains(&(home.as_str(), home.as_str())),
+            binds_of(&args, "--ro-bind").contains(&(home.as_str(), home.as_str())),
             "the home must be mounted read-only; args: {args:?}"
         );
         assert!(
-            pairs_of(&args, "--bind").contains(&(workspace.as_str(), workspace.as_str())),
+            binds_of(&args, "--bind").contains(&(workspace.as_str(), workspace.as_str())),
             "the agent's folder must be mounted read-write; args: {args:?}"
         );
         // Nothing else is writable: every `--bind` is the folder or an explicit
         // extra, never a parent that would open the whole home.
-        for (source, _) in pairs_of(&args, "--bind") {
+        for (source, _) in binds_of(&args, "--bind") {
             assert!(
                 source == workspace || jail.extra_rw.iter().any(|p| p.to_str() == Some(source)),
                 "{source} must not be writable in the jail; args: {args:?}"
@@ -1246,12 +1316,14 @@ mod tests {
             "~/.ssh must be masked with an empty tmpfs; args: {args:?}"
         );
         assert!(
-            !pairs_of(&args, "--ro-bind").iter().any(|(_, dest)| *dest == ssh),
+            !binds_of(&args, "--ro-bind")
+                .iter()
+                .any(|(_, dest)| *dest == ssh),
             "~/.ssh must never be a bind destination; args: {args:?}"
         );
         // The credential store is a file: /dev/null in its place.
         assert!(
-            pairs_of(&args, "--ro-bind").contains(&("/dev/null", store.as_str())),
+            binds_of(&args, "--ro-bind").contains(&("/dev/null", store.as_str())),
             "the credential store must be masked with /dev/null; args: {args:?}"
         );
     }
@@ -1345,7 +1417,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let jail = agent_fixture(tmp.path());
         let shell = vec!["-lc".to_string(), "cargo --version".to_string()];
-        let invocation = build_agent_jail(&shell, &jail.workspace, &jail);
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail)
+            .expect("the fixture jail starts in a folder that is there");
         assert_eq!(invocation.program, "bwrap");
         let expected = match ShellKind::detect() {
             ShellKind::Bash => "bash",
@@ -1401,13 +1474,13 @@ mod tests {
         for cache in &caches {
             let path = cache.to_string_lossy().into_owned();
             assert!(
-                pairs_of(&args, "--bind").contains(&(path.as_str(), path.as_str())),
+                binds_of(&args, "--bind").contains(&(path.as_str(), path.as_str())),
                 "{path} is a cache and must be writable in the jail; args: {args:?}"
             );
         }
         // And nothing else is: every `--bind` that lands under the home is the
         // folder or one of those caches, never the home itself.
-        for (source, dest) in pairs_of(&args, "--bind") {
+        for (source, dest) in binds_of(&args, "--bind") {
             let dest_path = Path::new(dest);
             assert!(
                 dest_path == jail.workspace.as_path()
@@ -1434,7 +1507,7 @@ mod tests {
             "a cache that does not exist is not on the list"
         );
         assert!(
-            !pairs_of(&args, "--bind")
+            !binds_of(&args, "--bind")
                 .iter()
                 .any(|(_, dest)| Path::new(dest) == missing),
             "a cache that does not exist is not mounted; args: {args:?}"
@@ -1584,7 +1657,8 @@ mod tests {
         ]
         .join("\n");
         let shell = vec!["-lc".to_string(), script];
-        let invocation = build_agent_jail(&shell, &jail.workspace, &jail);
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail)
+            .expect("the fixture jail starts in a folder that is there");
         let output = invocation
             .into_std_command()
             .output()
@@ -1636,7 +1710,8 @@ mod tests {
         ]
         .join("\n");
         let shell = vec!["-lc".to_string(), script];
-        let invocation = build_agent_jail(&shell, &jail.workspace, &jail);
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail)
+            .expect("the fixture jail starts in a folder that is there");
         let output = invocation.into_std_command().output().expect("bwrap runs");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1660,6 +1735,168 @@ mod tests {
         assert!(
             !jail.home.join("fuera.txt").exists(),
             "no file may appear outside the caches"
+        );
+    }
+
+    /// Lote 132: a folder that is there when the argv is built can be gone when
+    /// bwrap looks at the filesystem, and one such mount used to take the whole
+    /// jail down — `bwrap: Can't find source path /tmp/.tmp…` and the command
+    /// never ran. The whole suite did exactly this to a temporary home: another
+    /// test restored `HOME` and deleted its folder while a jailed `bash` was on
+    /// its way, and `host::tests::stop_kills_the_command_that_is_still_running`
+    /// failed with bwrap's sentence instead of a pid.
+    ///
+    /// The kernel is the only witness that matters here: the mount is optional,
+    /// so what is gone is skipped and the command runs.
+    #[test]
+    fn a_mount_that_is_gone_by_the_time_bwrap_looks_does_not_take_the_jail_down() {
+        if !bubblewrap_supported() {
+            eprintln!(
+                "skipped: no bwrap on this machine, so there is no jail to test. \
+                 Install bubblewrap to run this one."
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut jail = agent_fixture(tmp.path());
+        create_caches(&jail.home);
+        // A folder the call asked to start in, outside the agent's folder: an
+        // optional mount, like the caches.
+        let elsewhere = tmp.path().join("otro-sitio");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        jail.extra_rw.push(elsewhere.clone());
+        let cache = std::fs::canonicalize(jail.home.join(".cache/uv")).unwrap();
+
+        let shell = vec!["-lc".to_string(), "echo DENTRO_DE_LA_JAULA".to_string()];
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail)
+            .expect("the fixture jail starts in a folder that is there");
+
+        // Both go away between the argv and bwrap's own look.
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&cache).unwrap();
+
+        let output = invocation.into_std_command().output().expect("bwrap runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("DENTRO_DE_LA_JAULA"),
+            "the command must run anyway: {stdout}{stderr}"
+        );
+        assert!(
+            !stderr.contains("Can't find source path"),
+            "a mount that is gone has to be skipped, not fatal: {stderr}"
+        );
+    }
+
+    /// The rule behind the test above, read off the argv: what a command cannot
+    /// do without is a plain bind; everything else is asked for with `-try`, so
+    /// bwrap skips it when the folder is gone. If a new optional mount is added
+    /// without the twin, this test is where it shows.
+    #[test]
+    fn only_the_folder_and_the_start_are_plain_binds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        create_caches(&jail.home);
+        let args = agent_args(&jail);
+        let workspace = jail.workspace.to_string_lossy().into_owned();
+
+        assert_eq!(
+            pairs_of(&args, "--bind"),
+            vec![(workspace.as_str(), workspace.as_str())],
+            "the agent's folder is the only plain writable bind; args: {args:?}"
+        );
+        for (source, _) in pairs_of(&args, "--ro-bind") {
+            assert!(
+                source == "/dev/null",
+                "{source} is a read-only mount that is not the credential mask, so it has to be \
+                 optional and asked for with `-try`; args: {args:?}"
+            );
+        }
+        // The home, and the caches on top of it, are all `-try`.
+        let home = jail.home.to_string_lossy().into_owned();
+        assert!(
+            pairs_of(&args, "--ro-bind-try").contains(&(home.as_str(), home.as_str())),
+            "the home goes away with a temporary one, so it is optional; args: {args:?}"
+        );
+        assert!(
+            !pairs_of(&args, "--bind-try").is_empty(),
+            "the caches are optional too; args: {args:?}"
+        );
+    }
+
+    /// A home that is gone is dropped and the jail still comes up: the same
+    /// rule as a cache. What a command then loses is a home it could not have
+    /// read anyway, and what it keeps is the cage.
+    #[test]
+    fn a_home_that_is_gone_is_dropped_and_not_mounted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        create_caches(&jail.home);
+        // The home goes away after the call asked for a jail: the argv must not
+        // carry it, and the folder the command works in is enough to run.
+        std::fs::remove_dir_all(&jail.home).unwrap();
+        let args = agent_args(&jail);
+
+        assert!(
+            !mounts_path(&args, &jail.home),
+            "a home that is gone is not mounted; args: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--chdir" && w[1] == jail.workspace.to_string_lossy()),
+            "and the command still starts in its folder; args: {args:?}"
+        );
+    }
+
+    /// Whether the argv mounts `path` at all, in either spelling.
+    fn mounts_path(args: &[String], path: &Path) -> bool {
+        let path = path.to_string_lossy().into_owned();
+        binds_of(args, "--bind")
+            .iter()
+            .chain(binds_of(args, "--ro-bind").iter())
+            .any(|(source, dest)| *source == path || *dest == path)
+    }
+
+    /// Lote 132: the two folders a jail cannot do without get a sentence that
+    /// names them, and never bwrap's own text. `bash` then looks like a command
+    /// that did not start; a person cannot tell that from "the command failed".
+    #[test]
+    fn the_jail_says_which_folder_is_gone_instead_of_bwrap_saying_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let shell = vec!["-lc".to_string(), "echo hi".to_string()];
+
+        // The folder the call asked to start in.
+        let gone = tmp.path().join("desaparecida");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let error = build_agent_jail(&shell, &gone, &jail)
+            .expect_err("a folder that is gone is not a place to start");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&gone.to_string_lossy().to_string()),
+            "the sentence names the folder: {text}"
+        );
+        assert!(
+            !text.contains("bwrap:"),
+            "and is never bwrap's own text: {text}"
+        );
+
+        // And the agent's own folder, which is the other one it needs.
+        let mut jail = agent_fixture(&tmp.path().join("otro"));
+        let gone_workspace = jail.workspace.clone();
+        std::fs::remove_dir_all(&gone_workspace).unwrap();
+        jail.workspace = gone_workspace.clone();
+        let error = build_agent_jail(&shell, &jail.home, &jail)
+            .expect_err("the agent's folder is not there either");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&gone_workspace.to_string_lossy().to_string()),
+            "the sentence names the agent's folder: {text}"
+        );
+        assert!(
+            !text.contains("bwrap:"),
+            "and is never bwrap's own text: {text}"
         );
     }
 }

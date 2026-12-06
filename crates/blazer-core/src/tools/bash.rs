@@ -701,16 +701,29 @@ async fn run_foreground_with_log(
                 // Through the same shell and the same jail as the command it
                 // filters: `read_after` is free-form shell too (`grep x > ~/f`),
                 // so leaving it outside would be a way around the jail.
-                let mut c = shell_command(read_after_args(read_cmd, log_str), args.cwd.as_deref(), jail);
-                #[cfg(target_os = "windows")]
-                c.creation_flags(super::process_tree::CREATE_NO_WINDOW);
-                // `output()` used to pipe both streams for us; the tree spawns
-                // the command as it is.
-                c.stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                match ChildTree::spawn(c) {
-                    Ok(mut read_child) => read_child.wait_with_output().await,
-                    Err(error) => Err(error),
+                match shell_command(
+                    read_after_args(read_cmd, log_str),
+                    args.cwd.as_deref(),
+                    jail,
+                ) {
+                    Ok(mut c) => {
+                        #[cfg(target_os = "windows")]
+                        c.creation_flags(super::process_tree::CREATE_NO_WINDOW);
+                        // `output()` used to pipe both streams for us; the tree
+                        // spawns the command as it is.
+                        c.stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped());
+                        match ChildTree::spawn(c) {
+                            Ok(mut read_child) => read_child
+                                .wait_with_output()
+                                .await
+                                .map_err(|error| error.to_string()),
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                    // The jail refused to start, and its sentence is what the
+                    // model has to read (lote 132).
+                    Err(error) => Err(format!("{error:#}")),
                 }
             };
             match child_result {
@@ -813,7 +826,7 @@ fn spawn_shell_child(
     log_path: &std::path::Path,
     jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<ChildTree> {
-    let mut command = shell_command(non_interactive_shell_args(cmd), cwd, jail);
+    let mut command = shell_command(non_interactive_shell_args(cmd), cwd, jail)?;
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -888,20 +901,23 @@ fn read_after_args(read_cmd: &str, log_str: &str) -> Vec<String> {
 
 /// The command that runs `shell_args` on this platform: the shell itself, or
 /// that same shell inside `bwrap` when the call has a jail (P5).
+///
+/// The jail can refuse to be built — a folder it has to start in is gone — and
+/// then the answer is its sentence, not bwrap's text (lote 132).
 fn shell_command(
     shell_args: Vec<String>,
     cwd: Option<&std::path::Path>,
     jail: Option<&blazer_common::sandbox::AgentJail>,
-) -> Command {
+) -> anyhow::Result<Command> {
     let Some(jail) = jail else {
         let mut command = Command::new(shell_program());
         command.args(&shell_args);
-        return command;
+        return Ok(command);
     };
     // Where the jail starts: the call's own folder, or the agent's folder.
     let start = cwd.unwrap_or(&jail.workspace);
-    let invocation = blazer_common::sandbox::build_agent_jail(&shell_args, start, jail);
-    Command::from(invocation.into_std_command())
+    let invocation = blazer_common::sandbox::build_agent_jail(&shell_args, start, jail)?;
+    Ok(Command::from(invocation.into_std_command()))
 }
 
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
