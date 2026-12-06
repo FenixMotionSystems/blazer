@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Blazer's optional connectors (YouTube, storage, contacts, GitHub, Figma, mail): not core, switchable, built only with blazer-core's `extras` feature."
 
 [dependencies]
