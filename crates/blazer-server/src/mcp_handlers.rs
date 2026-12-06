@@ -1310,6 +1310,53 @@ mod oauth_tests {
     use serde_json::json;
     use std::collections::HashMap;
 
+    /// A credential store of this test's own, with the binary's env lock held
+    /// for as long as it lives.
+    ///
+    /// `BLAZER_AUTH_FILE` is process-wide and the backend tests of this same
+    /// binary point it at files of theirs; without the lock, a login here writes
+    /// its token wherever another test happened to be pointing at that moment,
+    /// and then reads it back from somewhere else. That is not a theory: with
+    /// the whole suite, this test found no token at all.
+    struct OwnStore {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+        path: std::path::PathBuf,
+    }
+
+    impl OwnStore {
+        fn in_dir(dir: &std::path::Path) -> Self {
+            let guard = crate::test_env::env_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = dir.join("auth.json");
+            let previous = std::env::var_os("BLAZER_AUTH_FILE");
+            // SAFETY: the binary's env lock is held, which is how every test in
+            // this binary touches the environment.
+            unsafe {
+                std::env::set_var("BLAZER_AUTH_FILE", &path);
+            }
+            Self {
+                _guard: guard,
+                previous,
+                path,
+            }
+        }
+    }
+
+    impl Drop for OwnStore {
+        fn drop(&mut self) {
+            // SAFETY: the lock is still held here — `drop` runs before the
+            // fields, and the guard is one of them.
+            unsafe {
+                match self.previous.take() {
+                    Some(previous) => std::env::set_var("BLAZER_AUTH_FILE", previous),
+                    None => std::env::remove_var("BLAZER_AUTH_FILE"),
+                }
+            }
+        }
+    }
+
     /// An authorization server that describes itself and takes a code back:
     /// the two things the callback route needs to finish a login.
     async fn spawn_auth_server() -> String {
@@ -1404,6 +1451,8 @@ mod oauth_tests {
     /// is exchanged and the token is kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_callback_with_a_real_state_keeps_the_token() {
+        let dir = tempfile::tempdir().expect("no temp dir");
+        let _store = OwnStore::in_dir(dir.path());
         let auth_base = spawn_auth_server().await;
         let name = format!("callback-{}", std::process::id());
         let manager = manager_with(&name, &format!("{auth_base}/mcp"));
@@ -1451,6 +1500,7 @@ mod oauth_tests {
 
         let auth_base = spawn_auth_server().await;
         let dir = tempfile::tempdir().expect("no temp dir");
+        let store = OwnStore::in_dir(dir.path());
         let state = crate::project_root_tests::test_state_with_outbound(dir.path(), true);
         let name = format!("way-back-{}", std::process::id());
         let manager = Arc::new(manager_with(&name, &format!("{auth_base}/mcp")));
@@ -1527,11 +1577,10 @@ mod oauth_tests {
             !page.contains("the-code") && !page.contains("access-from"),
             "the page gives the token away: {page}"
         );
-        let stored = blazer_common::machine_guard::blazer_dir().join("auth.json");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&stored)
+            let mode = std::fs::metadata(&store.path)
                 .expect("the credential store was not written")
                 .permissions()
                 .mode();
