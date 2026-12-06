@@ -478,7 +478,11 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
 
     axum::Json(serde_json::json!({
         "chat":        true,
-        "coder":       true,
+        // The coder lane is the runner sidecar, not a constant (batch 125,
+        // item 6): without `BLAZER_RUNNER_URL` there is nowhere to clone, jail
+        // or run a job, and `launch_coder_job` refuses. Saying `true` here made
+        // the web offer a form that could only fail.
+        "coder":       crate::runner::runner_base_url().is_some(),
         "fim":         true,
         "vision":      vision.config.vision_supported_for_active_model(),
         "webSearch":   state.backend.allow_outbound_api()
@@ -1807,6 +1811,20 @@ mod diagnostics_tests {
     }
 
     impl EnvOverride {
+        /// A plain value, not a path — and `None` removes the variable.
+        fn value(name: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: diagnostics tests serialize env mutation with every other
+            // blazer-server test through the shared `env_lock`.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            Self { name, previous }
+        }
+
         fn set(name: &'static str, value: &std::path::Path) -> Self {
             let previous = std::env::var_os(name);
             // SAFETY: diagnostics tests serialize env mutation with every other
@@ -2350,6 +2368,48 @@ mod diagnostics_tests {
         );
         assert!(broken.error.is_some());
 
+        let _ = std::fs::remove_file(&providers_path);
+        let _ = std::fs::remove_file(&auth_path);
+        let _ = std::fs::remove_file(&routes_path);
+    }
+
+    /// Batch 125, item 6: `caps.coder` was a hard-coded `true`, so a server with
+    /// no runner advertised the lane and then failed at launch. The real
+    /// requirement is `BLAZER_RUNNER_URL` — the sidecar that clones, jails and
+    /// runs the job (coder.rs) — and the capability says so now.
+    #[tokio::test]
+    async fn the_coder_lane_follows_the_runner_and_is_not_a_constant() {
+        let _guard = env_lock().lock().unwrap();
+        let worktrees = unique_temp_path("capabilities-coder");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let providers_path = unique_temp_path("providers-capabilities-coder.json");
+        let auth_path = unique_temp_path("auth-capabilities-coder.json");
+        let routes_path = unique_temp_path("routes-capabilities-coder.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(&worktrees);
+
+        {
+            let _runner = EnvOverride::value("BLAZER_RUNNER_URL", None);
+            let body = capabilities_body(&state).await;
+            assert_eq!(
+                body["coder"],
+                serde_json::json!(false),
+                "a server with no runner cannot run a coder job: {body}"
+            );
+        }
+        {
+            let _runner = EnvOverride::value("BLAZER_RUNNER_URL", Some("http://runner:5100"));
+            let body = capabilities_body(&state).await;
+            assert_eq!(
+                body["coder"],
+                serde_json::json!(true),
+                "a server with a runner runs coder jobs: {body}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&worktrees);
         let _ = std::fs::remove_file(&providers_path);
         let _ = std::fs::remove_file(&auth_path);
         let _ = std::fs::remove_file(&routes_path);
