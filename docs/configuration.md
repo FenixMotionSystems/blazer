@@ -23,6 +23,29 @@ key it does not know is kept but a comment you wrote is not. Settings you only
 ever write by hand — like the table below — are never touched unless the
 interface is changing that same setting.
 
+## `[ui.bar]`: what the top bar shows
+
+The bar at the top says what this conversation has spent, and can say the git
+branch of the folder it is working on:
+
+```toml
+[ui.bar]
+spend = false
+branch = true
+```
+
+- `spend = false` takes the money out of the bar (the subscription windows are
+  their own thing and stay). The columns it was holding go back to the title and
+  the folder, so a narrow terminal gains the room.
+- `branch = true` paints `⎇ <branch>` beside the folder, ahead of it in the
+  width budget: a trimmed path still points at the right folder, a trimmed
+  branch name reads as another branch. It is read in a background task every two
+  seconds — the frame never runs `git` — so a `git checkout` shows up within a
+  couple of seconds and an idle bar costs nothing. A folder that is not a
+  repository, a detached `HEAD`, or a machine without git paints nothing.
+- Absent is the bar that has always been here: `spend` on, `branch` off. Neither
+  switch needs a restart; both apply on the first redraw after the two seconds.
+
 ## `[recap]`: the recap when you come back to a session
 
 Opening a session that was closed in another run can bring a short "where you
