@@ -37,8 +37,8 @@ is a Linux program anyway.
 
 `blazer update --check` and `blazer update` are built for Windows too: the
 release carries `blazer-windows-x86_64.exe` next to `SHA256SUMS`, and an update
-verifies the download before swapping anything. Leftovers from an interrupted update
-(`blazer.old*.exe` beside the binary) are deleted the next time Blazer starts.
+verifies the download before swapping anything. A `blazer.old*.exe` left beside
+the binary by an older update is deleted the next time Blazer starts.
 
 ## What works
 
@@ -73,15 +73,16 @@ means.
 
 ### The server and the runner
 
-`blazer-server` and `blazer-runner` are deployed as Linux programs: the runner
-is a bubblewrap jail with cgroup limits, and neither exists on Windows. What
-depends on them, therefore does not run on Windows:
+`blazer-server` and `blazer-runner` are Linux deployments: the runner is a
+bubblewrap jail with cgroup limits, which only Linux has, and the server is
+shipped as a Linux container. Neither is tested on Windows. What depends on
+them, therefore, does not run on Windows:
 
 | Feature | Where it lives |
 |---|---|
 | coder jobs (clone, branch, push, unattended) | `blazer-server` + `blazer-runner` |
 | the web chat's sandboxed commands (`workspace_exec`) | `blazer-runner` |
-| the web app itself | `blazer-server` |
+| the web app | `blazer-server`; a browser on Windows opens it, the work is on that machine |
 
 A Windows TUI can use all of that: run the server on a Linux machine, in a
 container, or in WSL2, and point the TUI at it with `/server` and `/login`. The
