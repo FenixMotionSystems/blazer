@@ -65,6 +65,32 @@ asked for recaps — and its pair is used until `[recap]` names one. The first
 time `/models` is saved, that state moves into `[recap]` and the old slot goes,
 so there is one home for one switch.
 
+## `[connection.model_tokenizers]`: how each model counts tokens
+
+`/status` has to count the prompt, and only some providers say how. When one
+does not, Blazer can count with the model's own vocabulary if you point it at the
+file:
+
+```toml
+[connection.model_tokenizers]
+"qwen4-35b" = "/models/qwen4/tokenizer.json"
+```
+
+- The key is the **model id**, as the model is named in the provider or the
+  catalogue; the value is the `tokenizer.json` Hugging Face publishes beside that
+  model's weights.
+- It is the third rung of the ladder, never the first: a provider's `usage` is
+  what was really spent and always wins, and a llama.cpp endpoint is asked
+  `/tokenize` before this file is opened. It answers the case those two cannot —
+  a provider that reports nothing — where Blazer otherwise guesses at about four
+  bytes per token.
+- Read lazily, once per process, only for the model written under. A GGUF is not
+  read: its splitting rules live in llama.cpp, which is the rung above.
+- Absent means estimate, exactly as before this key existed.
+
+Where every figure of `/status` comes from, and what `estimated`, `corrected`
+and `the model's tokenizer` mean, is in [`status.md`](status.md).
+
 ## `[chatgpt]`: which sign-in path the subscription uses
 
 ```toml
