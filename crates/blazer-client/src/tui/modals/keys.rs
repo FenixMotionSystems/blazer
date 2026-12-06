@@ -83,6 +83,8 @@ pub fn modal_keys(modal: &AppModal) -> ModalKeys {
         | AppModal::RewindPicker(_)
         | AppModal::Tools(_)
         | AppModal::RemotePrompt(_)
+        // The held message: two rows, no field, and Esc leaves it waiting.
+        | AppModal::PeerHeld(_)
         // Answers y/n and nothing else; `q` is not one of them, so it leaves
         // the dialog the same way Esc does.
         | AppModal::AgentDeleteConfirm { .. }

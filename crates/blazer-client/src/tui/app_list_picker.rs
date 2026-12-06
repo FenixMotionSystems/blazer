@@ -97,6 +97,12 @@ impl App {
             Some(AppModal::TaskModels(m)) => pick(&mut m.selected, index, m.rows.len()),
             // The rest of the audit (lote 73).
             Some(AppModal::RemotePrompt(m)) => pick(&mut m.selected, index, m.choices.len()),
+            // A held message: two answers, and the pointer picks one.
+            Some(AppModal::PeerHeld(m)) => pick(
+                &mut m.selected,
+                index,
+                crate::tui::app_peers::PeerHeldChoice::ALL.len(),
+            ),
             Some(AppModal::GenerationTiers(m)) => {
                 let rows = m.rows();
                 pick(&mut m.selected, index, rows)
