@@ -61,6 +61,17 @@ max_tokens = 8192
 top_p = 0.95
 stop_sequences = []
 reasoning_effort = "none"
+# A llama.cpp endpoint serving several slots (`-np 3`) can be told which ones
+# may be used, so a conversation comes back to the slot holding its KV cache
+# instead of landing in whichever llama.cpp used least recently. Two slots for
+# conversations, one for background work; leave both out and nothing is pinned.
+# docs/providers.md has the why and the exchange.
+# agent_slots = [0, 1]
+# aux_slot = 2
+# Optional: park the cache of a conversation that leaves its slot on disk
+# (~3 s per 30k to save, ~3 s to restore, against ~61 s to re-read).
+# slot_cache_to_disk = true
+# slot_cache_max_gb = 10
 
 # ---- Gemma title model (session naming, dedicated endpoint) ----
 [providers.gemma-title]

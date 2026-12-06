@@ -5,8 +5,8 @@
 //! the endpoint itself, with no server in between, and until lote 140 that
 //! path sent no `id_slot` at all: llama.cpp then hands each request the slot it
 //! used least recently, so a title or a second conversation lands in the slot
-//! holding the first one's KV cache. On aura (06-12) that cost −30/−40 % of
-//! decoding speed with two conversations open, because `split_equal()` only
+//! holding the first one's KV cache. Measured 06-12: −30/−40 % of decoding
+//! speed with two conversations open, because `split_equal()` only
 //! batches two *contiguous* slots of the same size and half the requests were
 //! landing in the small third one.
 //!
@@ -221,10 +221,10 @@ mod tests {
     /// `/v1`, with or without a trailing slash.
     #[test]
     fn the_endpoint_is_matched_with_or_without_the_version_suffix() {
-        assert!(same_endpoint("http://server:8081/v1", "http://server:8081"));
-        assert!(same_endpoint("http://server:8081", "http://server:8081/v1/"));
-        assert!(!same_endpoint("http://server:8081/v1", "http://otra:8081/v1"));
-        assert!(!same_endpoint("", "http://server:8081/v1"));
+        assert!(same_endpoint("http://model-box:8081/v1", "http://model-box:8081"));
+        assert!(same_endpoint("http://model-box:8081", "http://model-box:8081/v1/"));
+        assert!(!same_endpoint("http://model-box:8081/v1", "http://other-box:8081/v1"));
+        assert!(!same_endpoint("", "http://model-box:8081/v1"));
     }
 
     /// What a hand-written entry has to say for the slots to be read at all.

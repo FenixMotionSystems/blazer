@@ -751,7 +751,7 @@ async fn a_one_shot_never_takes_an_agent_slot_when_there_is_no_aux_slot() {
 // Lote 140 — a background slot, and a slot the server does not want
 // =============================================================================
 
-/// The measurement this lote exists for (aura, 06-12): two conversations in the
+/// The measurement this lote exists for (06-12): two conversations in the
 /// two main slots, a third arriving. Waiting is what the scheduler did before,
 /// and on a TUI it means a person watching a spinner while a small slot sits
 /// empty. With a background slot declared, the third one runs there, now.

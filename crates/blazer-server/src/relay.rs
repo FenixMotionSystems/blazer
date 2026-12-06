@@ -2681,6 +2681,32 @@ mod tests {
         assert_eq!(turns.live(), 0);
     }
 
+    /// A sub-agent's turn is a conversation of its own (lote 140): it takes a
+    /// place in the map, so a second turn of THAT conversation displaces the
+    /// first, and a one-shot naming the same conversation is still left alone.
+    #[tokio::test]
+    async fn a_background_turn_is_a_conversation_of_its_own() {
+        let turns = Arc::new(RelayTurns::new());
+        let first = turns.begin(Some("sub-1"), CallKind::Background);
+        let first_token = first.cancel_token();
+        let aux = turns.begin(Some("sub-1"), CallKind::Aux);
+        let aux_token = aux.cancel_token();
+        assert_eq!(turns.live(), 1, "a sub-agent's turn holds its conversation");
+
+        let second = turns.begin(Some("sub-1"), CallKind::Background);
+        assert!(
+            first_token.is_cancelled(),
+            "the turn it replaces is cancelled"
+        );
+        assert!(!aux_token.is_cancelled(), "the one-shot is untouched");
+        assert!(!second.cancel_token().is_cancelled(), "the new one runs");
+
+        drop(first);
+        drop(second);
+        drop(aux);
+        assert_eq!(turns.live(), 0);
+    }
+
     /// A second answer in the same conversation means the first one is stale:
     /// it is cancelled as the new one starts, so two generations never write to
     /// one session and the slot is free for the next.
