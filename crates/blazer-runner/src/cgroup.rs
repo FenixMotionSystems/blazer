@@ -378,9 +378,6 @@ mod tests {
         let kept: Vec<&PathBuf> = ours.iter().filter(|dir| dir.exists()).collect();
         let _ = std::fs::remove_dir(&someone_else);
         assert!(kept.is_empty(), "the probe left {kept:?} behind");
-        assert!(
-            !ours.is_empty(),
-            "a probe always says which folder it used"
-        );
+        assert!(!ours.is_empty(), "a probe always says which folder it used");
     }
 }
