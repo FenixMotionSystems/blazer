@@ -66,6 +66,33 @@ export function stoppedFromProgressLine(
   return plain ? plain[1].trim() : null;
 }
 
+/** The sentence an end-of-job line carries, in the reader's language.
+ *
+ *  A job that ends without a pull request used to arrive as a Spanish sentence
+ *  from `coder.rs` (`no_pr_message`) inside a translated interface. The server
+ *  sends the case and the count now — `[done:no-changes]`, `[done:no-pr:3]`,
+ *  `[done:no-pr]` — and the words are ours. A line written before that carries
+ *  its own sentence after the tag and is left alone: it is what the transcript
+ *  says. `null` when the line is not one of these. */
+export function doneFromProgressLine(
+  line: string,
+  locale: Locale = 'es',
+  copy: Record<string, unknown> | undefined = undefined,
+): string | null {
+  const match = line.match(/^\[done:([a-z-]+)(?::(\d+))?\]$/);
+  if (!match) return null;
+  const [, reason, count] = match;
+  const words = (copy ?? copyFor(locale)) as Record<string, string>;
+  const template =
+    reason === 'no-changes'
+      ? words.coderDoneNoChanges
+      : reason === 'no-pr'
+        ? words.coderDoneNoPr
+        : undefined;
+  if (!template) return null;
+  return template.replace('{n}', count ?? '—');
+}
+
 /** True while the job's LAST compaction event is a start with no matching
  *  finish yet — i.e. the ladder is mid-rung right now. Mirrors the main
  *  chat's `app.compactingSessions` affordance (ChatView.svelte /
@@ -194,6 +221,8 @@ export function coderMessagesToChat(
             kind: 'compaction',
           };
         }
+        const done = doneFromProgressLine(text, locale, copy);
+        if (done !== null) return { id, role: 'system', content: done, kind: 'done' };
         const think = text.match(/^<think>([\s\S]*)<\/think>$/);
         if (think) return { id, role: 'assistant', content: '', isThinking: true,
           thinkingContent: think[1].trim() };

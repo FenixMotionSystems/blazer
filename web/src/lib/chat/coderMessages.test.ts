@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { askFromProgressLine, coderMessagesToChat, coderIsCompacting, pendingQuestionFromProgressLine } from './coderMessages';
+import { askFromProgressLine, coderMessagesToChat, coderIsCompacting, doneFromProgressLine, pendingQuestionFromProgressLine } from './coderMessages';
 
 // Design point E (2026-09-28, compaction redesign): the coder used to drop
 // `Compacting`/`Compacted` events entirely (`_ => {}` in coder.rs), so a job
@@ -247,5 +247,48 @@ describe('a compaction marker, in either language', () => {
     const emergency = coderMessagesToChat(['[compacted:emergency:1000:900]'], undefined, undefined, 'en')[0];
     expect(auto.content).not.toBe(micro.content);
     expect(micro.content).not.toBe(emergency.content);
+  });
+});
+
+// Batch 125, item 10: the ends of a job without a PR arrived as Spanish
+// sentences from coder.rs (`no_pr_message`), inside an interface that is
+// translated. The server now sends the case and the count, and the sentence is
+// ours, in the reader's language — the same shape `[stopped:…]` and
+// `[compacted:…]` already use.
+describe('doneFromProgressLine — the end of a job without a PR', () => {
+  test('no changes: one sentence per language', () => {
+    expect(doneFromProgressLine('[done:no-changes]', 'es')).toBe(
+      'El agente terminó sin proponer cambios: no hay commits nuevos sobre la rama base.',
+    );
+    expect(doneFromProgressLine('[done:no-changes]', 'en')).toBe(
+      'The agent finished without proposing changes: no new commits on the base branch.',
+    );
+  });
+
+  test('commits but no PR: the count is data', () => {
+    expect(doneFromProgressLine('[done:no-pr:3]', 'es')).toContain('3 commit(s)');
+    expect(doneFromProgressLine('[done:no-pr:3]', 'es')).toContain('no se abrió ninguna PR');
+    expect(doneFromProgressLine('[done:no-pr:3]', 'en')).toContain('3 commit(s)');
+    expect(doneFromProgressLine('[done:no-pr:3]', 'en')).toContain('no pull request');
+  });
+
+  test('the count missing still says the job ended', () => {
+    expect(doneFromProgressLine('[done:no-pr]', 'en')).toContain('The agent finished');
+    expect(doneFromProgressLine('[done:no-pr]', 'es')).toContain('El agente terminó');
+  });
+
+  test('anything else is not a done line', () => {
+    expect(doneFromProgressLine('[tool:bash] {}', 'en')).toBeNull();
+    expect(doneFromProgressLine('plain text', 'en')).toBeNull();
+    // An old job's Spanish sentence, already in the transcript: left as it is.
+    expect(doneFromProgressLine('[done] El agente terminó.', 'en')).toBeNull();
+  });
+
+  test('the rendered transcript carries the sentence, not the marker', () => {
+    const messages = coderMessagesToChat(['[done:no-pr:2]'], undefined, undefined, 'en');
+    expect(messages).toHaveLength(1);
+    expect(messages[0].kind).toBe('done');
+    expect(messages[0].content).toContain('2 commit(s)');
+    expect(messages[0].content).not.toContain('[done:');
   });
 });

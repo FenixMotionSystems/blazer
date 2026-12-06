@@ -772,6 +772,8 @@ export const I18N = {
     serverCoderStopped: 'Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.',
     serverCoderNoProject: 'Un trabajo autónomo necesita un proyecto: no llegó ninguno y la conversación no tiene. Abre el coder desde un proyecto.',
     askOptions: 'Opciones:',
+    coderDoneNoChanges: 'El agente terminó sin proponer cambios: no hay commits nuevos sobre la rama base.',
+    coderDoneNoPr: 'El agente terminó con {n} commit(s) en su rama, pero no se abrió ninguna PR: mira el log o el espacio de trabajo.',
     collapsePanel: 'Contraer panel',
     collapseJobPanel: 'Contraer el panel del trabajo',
     // CoderView
@@ -1761,6 +1763,8 @@ export const I18N = {
     serverCoderStopped: 'Stopped. Your changes stay in the runner workspace, ready to resume or redirect.',
     serverCoderNoProject: 'An autonomous job needs a project: none arrived and this conversation has none. Open the coder from a project.',
     askOptions: 'Options:',
+    coderDoneNoChanges: 'The agent finished without proposing changes: no new commits on the base branch.',
+    coderDoneNoPr: 'The agent finished with {n} commit(s) on its branch, but no pull request was opened: check the log or the workspace.',
     collapsePanel: 'Collapse panel',
     collapseJobPanel: 'Collapse job panel',
     // CoderView

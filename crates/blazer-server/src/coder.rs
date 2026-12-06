@@ -1191,14 +1191,19 @@ fn coder_durable_root(config: &crate::config::Config, session_id: &str) -> Optio
     Some(PathBuf::from(&config.storage.sessions_dir).join(".swarm-runtime"))
 }
 
+/// The end of a job that found no pull request, as a marker the web words.
+///
+/// The server has no language of its own: it does not know who is on the other
+/// side of the socket. This used to send a Spanish sentence into an interface
+/// that is translated (batch 125, item 10). It carries the case and the count
+/// instead — `[done:no-changes]`, `[done:no-pr:<commits>]`, `[done:no-pr]` — and
+/// `doneFromProgressLine` in `web/src/lib/chat/coderMessages.ts` says it in the
+/// reader's language, exactly as `[stopped:…]` and `[compacted:…]` already do.
 fn no_pr_message(commits_ahead: Option<usize>) -> String {
     match commits_ahead {
-        Some(0) => "[done] El agente terminó sin proponer cambios (no hay commits nuevos sobre la rama base).".to_string(),
-        Some(n) => format!(
-            "[done] El agente terminó con {n} commit(s) en la rama, pero no detecté una PR abierta — revisa el log o el workspace."
-        ),
-        None => "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
-            .to_string(),
+        Some(0) => "[done:no-changes]".to_string(),
+        Some(n) => format!("[done:no-pr:{n}]"),
+        None => "[done:no-pr]".to_string(),
     }
 }
 
@@ -1521,29 +1526,36 @@ mod tests {
         assert!(!value.contains("ghp_secret123"));
     }
 
+    /// Batch 125, item 10: the end of a job without a PR used to arrive as a
+    /// Spanish sentence, in an interface that is translated. The server has no
+    /// language of its own — `serverText` in the web words what it sends — so
+    /// this carries the case and the count, and the sentence belongs to whoever
+    /// reads it.
+    #[test]
+    fn no_pr_message_sends_the_case_and_not_a_sentence() {
+        assert_eq!(no_pr_message(Some(0)), "[done:no-changes]");
+        assert_eq!(no_pr_message(Some(3)), "[done:no-pr:3]");
+        assert_eq!(no_pr_message(None), "[done:no-pr]");
+        for message in [no_pr_message(Some(0)), no_pr_message(Some(3)), no_pr_message(None)] {
+            assert!(
+                message.is_ascii(),
+                "the marker carries no prose of its own: {message}"
+            );
+        }
+    }
+
     // Regression for A4 ("Coder no detecta 'sin cambios'"): a missing PR used to
     // produce the exact same generic message whether the agent genuinely had
     // nothing to propose or had made real commits that never became a PR.
     #[test]
     fn no_pr_message_distinguishes_no_commits_from_unopened_pr() {
-        assert_eq!(
-            no_pr_message(Some(0)),
-            "[done] El agente terminó sin proponer cambios (no hay commits nuevos sobre la rama base)."
-        );
-        let with_commits = no_pr_message(Some(3));
-        assert!(with_commits.contains("3 commit(s)"), "{with_commits}");
-        assert!(
-            !with_commits.contains("sin proponer cambios"),
-            "{with_commits}"
-        );
+        assert_eq!(no_pr_message(Some(0)), "[done:no-changes]");
+        assert_eq!(no_pr_message(Some(3)), "[done:no-pr:3]");
     }
 
     #[test]
     fn no_pr_message_falls_back_to_generic_when_commit_count_unknown() {
-        assert_eq!(
-            no_pr_message(None),
-            "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
-        );
+        assert_eq!(no_pr_message(None), "[done:no-pr]");
     }
 
     #[tokio::test]

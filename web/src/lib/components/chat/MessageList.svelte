@@ -458,6 +458,8 @@
           </div>
         {:else if msg.kind === 'stopped'}
           <div class="stopped-card"><Icon name="stop" size={14} /> {msg.content}</div>
+        {:else if msg.kind === 'done'}
+          <div class="stopped-card"><Icon name="check-circle" size={14} /> {msg.content}</div>
         {:else if msg.kind === 'pr'}
           <div class="pr-card">
             <div class="pr-title">✓ {copy.pullRequestOpened}</div>
