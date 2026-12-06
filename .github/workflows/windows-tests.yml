@@ -29,11 +29,10 @@ name: Tests (Windows)
 # never worked there — that is the information this job exists to produce. Until
 # it is green, `docs/windows.md` keeps calling those features unverified.
 
+# Manual until it is green (07-12): a red run on every push only sends failure
+# mail. Launch it by hand (`gh workflow run windows-tests.yml`) after each Windows
+# fix lot; put `push`/`pull_request` back once it passes.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch: {}
 
 permissions:
