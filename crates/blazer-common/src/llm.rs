@@ -3192,6 +3192,17 @@ pub trait LlmProvider: Send + Sync {
     fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
         None
     }
+
+    /// Which `modelVariants` entry this client runs, when it runs one.
+    ///
+    /// A llama-server keeps the KV cache of a slot, and a request that asks
+    /// for a different LoRA than the slot's last one throws that cache away.
+    /// The one place that knows which adapter a request belongs to without
+    /// guessing is the client, whose config carries it — so the slot
+    /// bookkeeping asks here (`crate::slots`).
+    fn variant_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 // =============================================================================
@@ -4114,6 +4125,10 @@ pub(crate) fn splice_media_parts(body: &mut serde_json::Value, parts: &[serde_js
 impl LlmProvider for OpenAiCompatClient {
     fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
         Some(self.config.stream_limits)
+    }
+
+    fn variant_id(&self) -> Option<&str> {
+        self.config.variant.as_ref().map(|variant| variant.id.as_str())
     }
 
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
@@ -6449,6 +6464,10 @@ impl AnthropicCompatClient {
 impl LlmProvider for AnthropicCompatClient {
     fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
         Some(self.config.stream_limits)
+    }
+
+    fn variant_id(&self) -> Option<&str> {
+        self.config.variant.as_ref().map(|variant| variant.id.as_str())
     }
 
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {

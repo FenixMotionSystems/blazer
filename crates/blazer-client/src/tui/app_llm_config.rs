@@ -270,15 +270,22 @@ impl App {
         let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
             return;
         };
-        config.model_sampling = entry
+        // A variant inherits the block of the model it points at, and lays its
+        // own numbers on top of the knobs it names.
+        let base = blazer_common::variants::base_model(&entry.model_variants, model);
+        let block = entry
             .model_sampling
-            .get(model)
+            .get(base)
             .cloned()
             .unwrap_or_default()
             .with_legacy_values(
-                entry.model_temperatures.get(model).copied(),
-                entry.model_top_p.get(model).copied(),
+                entry.model_temperatures.get(base).copied(),
+                entry.model_top_p.get(base).copied(),
             );
+        config.model_sampling = match blazer_common::variants::sampling_for(&entry.model_variants, model) {
+            Some(higher) => block.overlaid_by(higher),
+            None => block,
+        };
     }
 
     /// `resolved_direct_provider_config_for`, against `self.connection_snapshot`.

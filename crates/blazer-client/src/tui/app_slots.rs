@@ -56,13 +56,13 @@ fn slot_config_of(entry: &DirectProviderCatalogEntry) -> Option<SlotConfig> {
 
 /// The endpoint without the noise a person may write around it: a trailing
 /// slash, and the `/v1` that the client adds itself.
-fn normalize_endpoint(url: &str) -> String {
+pub(super) fn normalize_endpoint(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
     url.strip_suffix("/v1").unwrap_or(url).to_string()
 }
 
 /// Do these two spellings name the same endpoint?
-fn same_endpoint(declared: &str, wanted: &str) -> bool {
+pub(super) fn same_endpoint(declared: &str, wanted: &str) -> bool {
     !declared.trim().is_empty() && normalize_endpoint(declared) == normalize_endpoint(wanted)
 }
 

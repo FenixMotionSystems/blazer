@@ -28,10 +28,43 @@ impl App {
                                 .and_then(|(_, suffix)| entry.model_names.get(suffix))
                         })
                         .cloned()
+                        // A variant's name is the block's `label`: nothing in
+                        // the catalogue knows `qwen4-35b-a3b+lora`.
+                        .or_else(|| {
+                            blazer_common::variants::label_for(&entry.model_variants, model)
+                                .map(str::to_string)
+                        })
                         .filter(|label| !label.eq_ignore_ascii_case(model))
                 })
             })
             .collect()
+    }
+
+    /// What a direct endpoint offers: the models it says it serves, plus the
+    /// variants its own `providers.json` entry declares.
+    ///
+    /// A llama-server serves one id and keeps every LoRA switched off, so its
+    /// live `/models` can never name the variant. Without this the variant was
+    /// in the config, in the request path and in the server's list, and offered
+    /// by every picker except the one direct mode has.
+    pub(super) fn models_with_declared_variants(
+        endpoint: &str,
+        served: Vec<String>,
+        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+    ) -> Vec<String> {
+        let Some(entry) = catalog
+            .iter()
+            .find(|entry| super::app_slots::same_endpoint(&entry.base_url, endpoint))
+        else {
+            return served;
+        };
+        let mut models = served;
+        for id in entry.model_variants.keys() {
+            if !models.iter().any(|model| model == id) {
+                models.push(id.clone());
+            }
+        }
+        models
     }
 
     /// Open the model list of one server provider from the state already in
@@ -383,13 +416,22 @@ impl App {
                         let announced = base_url.clone();
                         self.spawn_selector(async move {
                             match fetch_openai_compat_models_with_context(&provider_config).await {
-                                Ok((models, contexts)) => SelectorOutcome::DirectModelPicker {
-                                    title,
-                                    subtitle: base_url,
-                                    models,
-                                    current,
-                                    contexts,
-                                },
+                                Ok((models, contexts)) => {
+                                    let models = Self::models_with_declared_variants(
+                                        &base_url,
+                                        models,
+                                        &load_direct_provider_catalog(
+                                            std::env::current_dir().ok().as_deref(),
+                                        ),
+                                    );
+                                    SelectorOutcome::DirectModelPicker {
+                                        title,
+                                        subtitle: base_url,
+                                        models,
+                                        current,
+                                        contexts,
+                                    }
+                                }
                                 Err(error) => SelectorOutcome::Settled {
                                     state: None,
                                     remember_selection: false,
@@ -919,5 +961,47 @@ mod tests {
             matches!(app.modal.as_ref(), Some(AppModal::EffortPicker(_))),
             "picking a model must ask for its effort next, not drop the person back in the chat"
         );
+    }
+
+    /// A llama-server serves one id and keeps the LoRA switched off, so the
+    /// live list can never name the variant. The picker still offers it,
+    /// because the endpoint's own entry declares it.
+    #[test]
+    fn a_direct_picker_offers_the_variants_the_entry_declares() {
+        let entry: blazer_common::llm::DirectProviderCatalogEntry = serde_json::from_value(
+            serde_json::json!({
+                "id": "local",
+                "baseUrl": "http://model-box:8081/v1",
+                "models": ["qwen4-35b-a3b"],
+                "modelVariants": {
+                    "qwen4-35b-a3b+lora": {
+                        "model": "qwen4-35b-a3b",
+                        "label": "Qwen4 + LoRA Blazer",
+                        "body": { "lora": [{ "id": 0, "scale": 1.0 }] }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        // The endpoint answers with its own id; the trailing `/v1` and the
+        // slash a person may write are not part of the match.
+        let offered = App::models_with_declared_variants(
+            "http://model-box:8081",
+            vec!["qwen4-35b-a3b".into()],
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(
+            offered,
+            vec!["qwen4-35b-a3b".to_string(), "qwen4-35b-a3b+lora".to_string()]
+        );
+
+        // An endpoint nothing declares keeps exactly the list it served.
+        let untouched = App::models_with_declared_variants(
+            "http://somewhere-else:1234",
+            vec!["m".into()],
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(untouched, vec!["m".to_string()]);
     }
 }

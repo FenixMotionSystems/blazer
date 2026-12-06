@@ -881,10 +881,12 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         });
     };
 
+    // A variant (`qwen4-35b-a3b+lora`) is one of the provider's models: the
+    // block that declares it is what makes `--model` able to name it.
+    let offered = blazer_common::variants::models_with_variants(&entry.models, &entry.model_variants);
     let model = if !model.trim().is_empty()
         && (spec.model.is_some()
-            || entry
-                .models
+            || offered
                 .iter()
                 .any(|candidate| candidate.eq_ignore_ascii_case(&model)))
     {

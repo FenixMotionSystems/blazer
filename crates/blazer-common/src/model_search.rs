@@ -278,7 +278,11 @@ pub fn choices_from_entries(
 ) -> Vec<ModelChoice> {
     let mut choices = Vec::new();
     for entry in entries {
-        let mut models: Vec<String> = entry.models.clone();
+        // A variant is a model of the provider a worker may be put on: it is
+        // offered here beside the one it points at, and borrows that one's
+        // context window (nothing declares the variant's own).
+        let mut models: Vec<String> =
+            crate::variants::models_with_variants(&entry.models, &entry.model_variants);
         if let Some(default_model) = entry.default_model.as_deref() {
             models.push(default_model.to_string());
         }
@@ -287,10 +291,14 @@ pub fn choices_from_entries(
         models.sort_by_key(|model| model.to_lowercase());
         models.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
         for model in models {
-            let label = entry.model_names.get(&model).cloned();
+            let label = entry
+                .model_names
+                .get(&model)
+                .cloned()
+                .or_else(|| crate::variants::label_for(&entry.model_variants, &model).map(str::to_string));
             let context = entry
                 .model_context_sizes
-                .get(&model)
+                .get(crate::variants::base_model(&entry.model_variants, &model))
                 .copied()
                 .or(entry.context_size);
             // A plan is a property of the provider here (the subscription this
@@ -542,6 +550,46 @@ mod tests {
         assert!(!flash.subscription, "opencode-go is metered, not a plan");
         let hits = find_models(&choices, "deepseek v4.1 flash opencode go", SEARCH_LIMIT);
         assert_eq!(hits.first().map(|hit| hit.model.as_str()), Some("deepseek-v4.1-flash"));
+    }
+
+    /// A variant is a model a worker can be put on, and it answers with the
+    /// name it was given and the context of the model it points at.
+    #[test]
+    fn the_fallback_offers_a_variant_beside_the_model_it_points_at() {
+        let entry: crate::llm::DirectProviderCatalogEntry = serde_json::from_value(
+            serde_json::json!({
+                "id": "local",
+                "baseUrl": "http://model-box:8081",
+                "models": ["qwen4-35b-a3b"],
+                "modelContextSizes": { "qwen4-35b-a3b": 262144 },
+                "modelVariants": {
+                    "qwen4-35b-a3b+lora": {
+                        "model": "qwen4-35b-a3b",
+                        "label": "Qwen4 + LoRA Blazer",
+                        "body": { "lora": [{ "id": 0, "scale": 1.0 }] }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let choices = choices_from_entries(std::slice::from_ref(&entry), ModelOrigin::Local);
+        let variant = choices
+            .iter()
+            .find(|choice| choice.model == "qwen4-35b-a3b+lora")
+            .expect("the variant is a model this host can run");
+        assert_eq!(variant.label.as_deref(), Some("Qwen4 + LoRA Blazer"));
+        assert_eq!(
+            variant.context_window,
+            Some(262144),
+            "the context is the model's, and nothing declares the variant's own"
+        );
+
+        let hits = find_models(&choices, "qwen4 lora", SEARCH_LIMIT);
+        assert_eq!(
+            hits.first().map(|hit| hit.model.as_str()),
+            Some("qwen4-35b-a3b+lora")
+        );
     }
 
     /// No provider at all is said plainly; inventing one is what this answer

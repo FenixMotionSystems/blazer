@@ -92,6 +92,29 @@ impl SlotConfig {
     }
 }
 
+/// The key a conversation is known by, for the model it runs.
+///
+/// A model variant — a LoRA, say — is a different KV state in llama-server, so
+/// it is a different occupant of a slot: `conv-a` and `conv-a#qwen4+lora` are
+/// two keys, and each keeps its own cache. The name is also what the saved
+/// cache is called (`cache_file_name` keeps only `[A-Za-z0-9-]`, so the
+/// separator never reaches a file name), which is why the two never overwrite
+/// each other's memory on disk.
+pub fn slot_key(session: &str, adapter: Option<&str>) -> String {
+    match adapter.map(str::trim).filter(|adapter| !adapter.is_empty()) {
+        Some(adapter) => format!("{session}#{adapter}"),
+        None => session.to_string(),
+    }
+}
+
+/// The conversation a slot key belongs to: `conv-a#qwen4+lora` → `conv-a`.
+///
+/// The key carries the model ([`slot_key`]); the surfaces, the saved cache and
+/// the person all speak of the conversation.
+pub fn conversation_of(key: &str) -> &str {
+    key.split_once('#').map(|(session, _)| session).unwrap_or(key)
+}
+
 /// The `POST /slots/{id}?action=…` endpoint, at the server ROOT: providers are
 /// configured with `/v1`, but `/slots` is not under it.
 pub fn slots_url(base_url: &str, slot: u32, action: &str) -> String {
@@ -280,6 +303,41 @@ impl SlotScheduler {
         kind: CallKind,
         cancel: &CancellationToken,
     ) -> Result<(Option<SlotLease>, SlotHandover), SlotError> {
+        self.acquire_in(session, kind, None, cancel).await
+    }
+
+    /// [`Self::acquire`] for a request that runs a model variant — a LoRA
+    /// switched on per request, say.
+    ///
+    /// llama-server keeps one KV cache per slot, and a request asking for an
+    /// adapter the slot did not last serve throws that cache away. So a variant
+    /// of a conversation asks for a slot of its own, in this order:
+    ///
+    ///   1. the slot it already has (its own assignment, or where it was);
+    ///   2. a main slot nobody holds and nobody is using — no conversation is
+    ///      displaced for it;
+    ///   3. the slot the conversation itself holds, sharing it: nobody is
+    ///      displaced, and the switch costs that slot its cache (the parameter
+    ///      the docs call out);
+    ///   4. everything a conversation does: the least recently used main slot,
+    ///      the background one, or the queue.
+    ///
+    /// The model without the adapter is a slot apart too: `qwen4-35b-a3b` and
+    /// `qwen4-35b-a3b+lora` in the same conversation keep two caches while two
+    /// slots are free, which is exactly what comparing them needs.
+    pub async fn acquire_in(
+        self: &Arc<Self>,
+        session: Option<&str>,
+        kind: CallKind,
+        adapter: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<SlotLease>, SlotHandover), SlotError> {
+        // Everything below keys a conversation by the model it runs: the cache
+        // file name comes from that key too, so two adapters of one
+        // conversation never overwrite each other's saved memory.
+        let conversation = session.map(str::to_string);
+        let session = session.map(|session| slot_key(session, adapter));
+
         // A provider whose slots the endpoint refused is not pinned at all:
         // every request leaves `id_slot` out and llama.cpp chooses, which is
         // the behaviour of a provider that declared nothing.
@@ -314,7 +372,6 @@ impl SlotScheduler {
             }
         }
 
-        let session = session.map(str::to_string);
         if let Some(session) = session.as_deref() {
             if let Some((slot, handover)) = self.reserve_own(session) {
                 return Ok((
@@ -325,6 +382,35 @@ impl SlotScheduler {
                     }),
                     handover,
                 ));
+            }
+        }
+
+        // A variant that has no slot yet takes one nobody is using, before any
+        // conversation's cache is at stake (2). When every main slot is held it
+        // rides the conversation's own slot instead (3), paying that slot's
+        // cache rather than someone else's: nothing is displaced either way.
+        if adapter.is_some() {
+            if let Some(session) = session.as_deref() {
+                if let Some((slot, handover)) = self.take_unheld_agent_slot(session) {
+                    return Ok((
+                        Some(SlotLease {
+                            scheduler: Arc::clone(self),
+                            slot,
+                            session: Some(session.to_string()),
+                        }),
+                        handover,
+                    ));
+                }
+            }
+            if let Some(slot) = conversation.as_deref().and_then(|id| self.holder_of(id)) {
+                tracing::debug!(
+                    provider = %self.provider_id,
+                    slot,
+                    session = session.as_deref().unwrap_or(""),
+                    "no free slot for this model variant: it shares the conversation's slot, \
+                     and that slot's cache is re-read"
+                );
+                return Ok((Some(self.ride(slot, session.clone())), SlotHandover::default()));
             }
         }
 
@@ -419,6 +505,44 @@ impl SlotScheduler {
                 state.waiting.remove(position);
             }
         }
+    }
+
+    /// The slot a conversation is assigned to right now, if any.
+    fn holder_of(&self, session: &str) -> Option<u32> {
+        let state = self.state.lock().ok()?;
+        state
+            .holders
+            .iter()
+            .find(|(_, held)| held.as_str() == session)
+            .map(|(slot, _)| *slot)
+    }
+
+    /// A main slot nobody holds and nobody is using, taken for `session` —
+    /// without displacing anybody. `None` when every main slot is held or busy.
+    fn take_unheld_agent_slot(&self, session: &str) -> Option<(u32, SlotHandover)> {
+        let mut state = self.state.lock().ok()?;
+        let slot = self
+            .config
+            .agent_slots
+            .iter()
+            .copied()
+            .find(|slot| !state.busy.contains_key(slot) && !state.holders.contains_key(slot))?;
+        let restore = self
+            .config
+            .cache_to_disk
+            .then(|| state.disk.iter().any(|entry| entry.session == session))
+            .filter(|saved| *saved)
+            .map(|_| cache_file_name(&self.provider_id, session));
+        state.holders.insert(slot, session.to_string());
+        *state.busy.entry(slot).or_insert(0) += 1;
+        state.last_used.insert(slot, Instant::now());
+        Some((
+            slot,
+            SlotHandover {
+                save: None,
+                restore,
+            },
+        ))
     }
 
     /// The slot a conversation already has (its assignment, or where it last
@@ -624,12 +748,20 @@ impl SlotScheduler {
                 .iter()
                 .map(|slot| SlotView {
                     slot: *slot,
-                    session: state.holders.get(slot).cloned(),
+                    // The surfaces ask «is MY conversation queued / in a slot»
+                    // and compare against a session id: the model a variant
+                    // runs is bookkeeping here, not something a person picks a
+                    // conversation by.
+                    session: state.holders.get(slot).map(|held| conversation_of(held).to_string()),
                     busy: state.busy.contains_key(slot),
                 })
                 .collect(),
             waiting: state.waiting.len(),
-            waiting_sessions: state.waiting.clone(),
+            waiting_sessions: state
+                .waiting
+                .iter()
+                .map(|key| conversation_of(key).to_string())
+                .collect(),
             cache_to_disk: self.config.cache_to_disk,
             cache_bytes: state.disk.iter().filter_map(|entry| entry.bytes).sum(),
         }
@@ -796,6 +928,9 @@ impl LlmProvider for SlotPinnedProvider {
         let (tx, rx) = mpsc::channel(64);
         let session = input.session_id.clone();
         let kind = input.slot_call_kind;
+        // Which model this request runs, when it is a variant: asked of the
+        // client, which is the one place that knows.
+        let adapter = self.inner.variant_id().map(str::to_string);
         let inner = Arc::clone(&self.inner);
         let scheduler = Arc::clone(&self.scheduler);
         let base_url = self.base_url.clone();
@@ -813,7 +948,10 @@ impl LlmProvider for SlotPinnedProvider {
                 http,
                 api_key,
             };
-            let lease = match scheduler.acquire(session.as_deref(), kind, &cancel).await {
+            let lease = match scheduler
+                .acquire_in(session.as_deref(), kind, adapter.as_deref(), &cancel)
+                .await
+            {
                 Ok((lease, handover)) => {
                     if let Some(lease) = &lease {
                         provider.hand_over(lease, handover).await;

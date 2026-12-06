@@ -235,6 +235,25 @@ fn pinned(fake: &FakeLlama, config: SlotConfig) -> Arc<SlotPinnedProvider> {
     .expect("slots were declared")
 }
 
+/// The same, with a model variant on the client: `qwen4+lora` is a different
+/// KV state from the weight it was trained from.
+fn pinned_variant(fake: &FakeLlama, config: SlotConfig) -> Arc<SlotPinnedProvider> {
+    let inner = crate::llm::create_provider(crate::llm::ProviderConfig {
+        base_url: fake.base_url.clone(),
+        model_name: Some("qwen4".into()),
+        variant: Some(crate::variants::VariantBinding::new("qwen4+lora", None)),
+        stream_limits: crate::stream_guard::StreamLimits::LOCAL,
+        ..Default::default()
+    });
+    pinned_provider(
+        inner,
+        SlotScheduler::new("local", config),
+        &fake.base_url,
+        None,
+    )
+    .expect("slots were declared")
+}
+
 #[test]
 fn a_provider_with_no_slots_gets_no_wrapper() {
     assert!(SlotConfig::new(Vec::new(), None).is_empty());
@@ -937,5 +956,133 @@ async fn after_a_refused_slot_nothing_is_pinned_again() {
             "id_slot=none".to_string(),
             "id_slot=none".to_string()
         ]
+    );
+}
+
+// ── a model variant is a different KV state ─────────────────────────────────
+
+/// The point of the whole thing: the weight and its LoRA in the same
+/// conversation take two slots while two are free, so comparing them never
+/// throws a cache away.
+#[tokio::test]
+async fn a_variant_of_a_conversation_takes_a_slot_of_its_own() {
+    let scheduler = SlotScheduler::new("local", SlotConfig::new(vec![0, 1], None));
+    let cancel = CancellationToken::new();
+
+    let plain = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &cancel)
+        .await
+        .unwrap();
+    let lora = scheduler
+        .acquire_in(Some("conv-a"), CallKind::Session, Some("qwen4+lora"), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(plain.0.as_ref().map(SlotLease::slot), Some(0));
+    assert_eq!(
+        lora.0.as_ref().map(SlotLease::slot),
+        Some(1),
+        "the variant takes the slot nobody holds, not the conversation's"
+    );
+
+    // Both come back to their own slot on the next turn.
+    drop(plain.0);
+    drop(lora.0);
+    let again = scheduler
+        .acquire_in(Some("conv-a"), CallKind::Session, Some("qwen4+lora"), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(again.0.as_ref().map(SlotLease::slot), Some(1));
+    let plain_again = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(plain_again.0.as_ref().map(SlotLease::slot), Some(0));
+}
+
+/// No free slot: the variant shares the conversation's own slot rather than
+/// displacing anybody — and that is the case the docs say costs a re-read.
+#[tokio::test]
+async fn a_variant_with_no_free_slot_shares_the_conversation_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0], None));
+    let scheduler = Arc::clone(provider.scheduler());
+    let cancel = CancellationToken::new();
+
+    let plain = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(plain.0.as_ref().map(SlotLease::slot), Some(0));
+
+    // The one agent slot is held, so the variant rides it: nothing moves.
+    let lora = scheduler
+        .acquire_in(Some("conv-a"), CallKind::Session, Some("qwen4+lora"), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(lora.0.as_ref().map(SlotLease::slot), Some(0));
+    let (holders, _) = scheduler.snapshot();
+    assert_eq!(
+        holders.get(&0).map(String::as_str),
+        Some("conv-a"),
+        "the conversation keeps its slot: the variant only rides it"
+    );
+}
+
+/// The variant travels from the client to the scheduler: `variant_id` is what
+/// makes a real request take a slot of its own, without the caller saying so.
+#[tokio::test]
+async fn the_client_names_the_variant_its_requests_run() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned_variant(&fake, SlotConfig::new(vec![0, 1], None));
+
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    let chats = fake.chats();
+    assert_eq!(chats.len(), 2);
+    assert_eq!(chats[0], chats[1], "the same variant comes back to its slot");
+    assert_ne!(chats[0], "id_slot=none", "a slot was reserved");
+
+    // And it is not the slot a request without the adapter would use.
+    let (holders, _) = provider.scheduler().snapshot();
+    let held: Vec<&str> = holders.values().map(String::as_str).collect();
+    assert_eq!(held, vec!["conv-a#qwen4+lora"]);
+}
+
+/// A saved cache is named after the conversation AND the model it ran: two
+/// adapters of one conversation must not overwrite each other's memory.
+#[test]
+fn a_variants_cache_file_is_its_own() {
+    let key = slot_key("conv-a", Some("qwen4+lora"));
+    assert_eq!(key, "conv-a#qwen4+lora");
+    assert_eq!(slot_key("conv-a", None), "conv-a");
+    assert_eq!(slot_key("conv-a", Some("  ")), "conv-a");
+    assert_ne!(
+        cache_file_name("local", &key),
+        cache_file_name("local", "conv-a")
+    );
+}
+
+/// The slots view speaks of conversations, not of models: the surface asks
+/// «is my conversation queued» with a session id, and a variant must not make
+/// that question unanswerable.
+#[test]
+fn the_slots_view_names_the_conversation_not_the_model() {
+    let scheduler = SlotScheduler::new("local", SlotConfig::new(vec![0, 1], None));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _lease = runtime
+        .block_on(scheduler.acquire_in(
+            Some("conv-a"),
+            CallKind::Session,
+            Some("qwen4+lora"),
+            &CancellationToken::new(),
+        ))
+        .unwrap();
+    let view = scheduler.view();
+    assert_eq!(
+        view.slots
+            .iter()
+            .find(|slot| slot.slot == 0)
+            .and_then(|slot| slot.session.as_deref()),
+        Some("conv-a")
     );
 }

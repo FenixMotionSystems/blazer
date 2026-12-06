@@ -1011,6 +1011,10 @@ impl LlmProvider for OpenAiResponsesClient {
         Some(self.config.stream_limits)
     }
 
+    fn variant_id(&self) -> Option<&str> {
+        self.config.variant.as_ref().map(|variant| variant.id.as_str())
+    }
+
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
         Box::pin(async move {
             // `/responses` has no GET probe, so ask the models list on the same
