@@ -1101,6 +1101,10 @@ mod tests {
 
     #[test]
     fn base_url_is_normalised_and_optional() {
+        // The variable is process-wide and `/api/capabilities` reads it: the
+        // coder-lane test in `backend_handlers` holds this lock while it asks,
+        // so this one has to hold it too or the two race (batch 128).
+        let _guard = crate::test_env::env_lock().lock().unwrap();
         std::env::remove_var("BLAZER_RUNNER_URL");
         assert!(runner_base_url().is_none());
         std::env::set_var("BLAZER_RUNNER_URL", "http://blazer-runner:5100/");
