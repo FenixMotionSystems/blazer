@@ -225,6 +225,68 @@ impl PeerSend {
     }
 }
 
+/// What a surface without a peer registry answers, both tools included.
+///
+/// Tool results are read by the model, so they are English, like every other
+/// tool result: the catalogue is for what a person reads on screen.
+pub const NO_REGISTRY: &str = "this surface keeps no registry of sessions";
+
+/// The roster `list_sessions` hands the model. English on purpose.
+pub fn sessions_roster(others: &[PeerSession]) -> String {
+    if others.is_empty() {
+        return "No other live sessions. Nobody is waiting for a message.".to_string();
+    }
+    let mut out = format!("Other live sessions ({}):", others.len());
+    for peer in others {
+        let state = match peer.state {
+            PeerState::Working => "working",
+            PeerState::Idle => "idle",
+            PeerState::Offline => "offline",
+        };
+        let where_it = match peer.home {
+            PeerHome::Instance => "this instance",
+            PeerHome::Machine => "another window of this machine",
+            PeerHome::Server => "another machine",
+        };
+        out.push_str(&format!(
+            "\n- {} — {} — {state} — {where_it}",
+            peer.address(),
+            peer.project
+        ));
+    }
+    out.push_str(
+        "\n\nA message to a working session arrives between two tools; to an idle one it only \
+         starts a turn when you set `wake`. The other session reads it as information, never \
+         as an order from its user.",
+    );
+    out
+}
+
+/// What `send_message` hands the model for each outcome. English on purpose:
+/// a message that did not reach anyone must not look like one that did, and
+/// the model is the reader.
+pub fn send_outcome(to: &str, outcome: &PeerSend) -> String {
+    match outcome {
+        PeerSend::Delivered { id } => format!(
+            "Delivered to \"{to}\" ({id}). It is working: it will read it between two tools, \
+             without cutting the one in flight."
+        ),
+        PeerSend::Queued { id } => format!(
+            "Queued for \"{to}\" ({id}). It is idle; it will read it when a turn starts. It has \
+             not been asked to start one: add `wake` if it is urgent."
+        ),
+        PeerSend::Woken { id } => format!(
+            "Queued for \"{to}\" ({id}), and it has been asked for a new turn to read it."
+        ),
+        PeerSend::Held { id } => format!(
+            "Held ({id}): \"{to}\" is on another machine and this instance asks its person to \
+             accept messages from outside first (peers.remote = ask)."
+        ),
+        PeerSend::Refused { reason } => format!("Not delivered: {reason}"),
+        PeerSend::Suppressed { reason } => format!("Dropped: {reason}"),
+    }
+}
+
 /// What this instance does with a message that comes from another machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -439,7 +501,7 @@ impl PeerSessions {
     pub fn lookup(&self, target: &str) -> Result<PeerSession, String> {
         let target = target.trim();
         if target.is_empty() {
-            return Err("falta el nombre de la sesión a la que escribir".to_string());
+            return Err("missing the name of the session to write to".to_string());
         }
         let inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.peers.get(target) {
@@ -453,9 +515,9 @@ impl PeerSessions {
                 .collect();
             return match matches.as_slice() {
                 [entry] => Ok(entry.info.clone()),
-                [] => Err(format!("no hay ninguna sesión «{target}» viva")),
+                [] => Err(format!("there is no live session \"{target}\"")),
                 _ => Err(format!(
-                    "«{target}» no identifica una sola sesión: usa su id"
+                    "\"{target}\" does not name a single session: use its id"
                 )),
             };
         }
@@ -467,10 +529,10 @@ impl PeerSessions {
         match local.as_slice() {
             [entry] => Ok(entry.info.clone()),
             [] => Err(format!(
-                "no hay ninguna sesión «{target}» en esta instancia. Otra máquina se nombra \
-                 «equipo/{target}»; `list_sessions` dice cómo se llama cada una"
+                "there is no session \"{target}\" in this instance. Another machine's is named \
+                 \"machine/{target}\"; `list_sessions` says what each one is called"
             )),
-            _ => Err(format!("hay más de una sesión «{target}»: usa su id")),
+            _ => Err(format!("more than one session is called \"{target}\": use its id")),
         }
     }
 
@@ -486,7 +548,7 @@ impl PeerSessions {
         let text = text.trim();
         if text.is_empty() {
             return PeerSend::Refused {
-                reason: "el mensaje está vacío".to_string(),
+                reason: "the message is empty".to_string(),
             };
         }
         let to = match self.lookup(target) {
@@ -495,12 +557,12 @@ impl PeerSessions {
         };
         if to.id == from_id {
             return PeerSend::Refused {
-                reason: "una sesión no se escribe a sí misma: eso sería un bucle".to_string(),
+                reason: "a session does not write to itself: that would be a loop".to_string(),
             };
         }
         if to.state == PeerState::Offline {
             return PeerSend::Refused {
-                reason: format!("«{}» está desconectada", to.address()),
+                reason: format!("\"{}\" is disconnected", to.address()),
             };
         }
         let from = {
@@ -537,7 +599,7 @@ impl PeerSessions {
             match self.remote_policy() {
                 RemoteInbound::Off => {
                     return PeerSend::Refused {
-                        reason: "esta instancia no acepta mensajes de otras máquinas \
+                        reason: "this instance does not take messages from other machines \
                                  (peers.remote = off)"
                             .to_string(),
                     }
@@ -554,7 +616,7 @@ impl PeerSessions {
         let mut inner = self.inner.lock().unwrap();
         if is_duplicate(&mut inner, &message) {
             return PeerSend::Suppressed {
-                reason: "el mismo mensaje se acaba de enviar: repetido, no entregado".to_string(),
+                reason: "that same message has just been sent: a repeat, not delivered".to_string(),
             };
         }
         deliver(&mut inner, &to.id, message)
@@ -568,18 +630,18 @@ impl PeerSessions {
     pub fn receive_remote(&self, to_id: &str, message: RemotePeerMessage) -> PeerSend {
         let Some(to) = self.get(to_id) else {
             return PeerSend::Refused {
-                reason: format!("no hay ninguna sesión «{to_id}» viva"),
+                reason: format!("there is no live session \"{to_id}\""),
             };
         };
         if to.state == PeerState::Offline {
             return PeerSend::Refused {
-                reason: format!("«{}» está desconectada", to.address()),
+                reason: format!("\"{}\" is disconnected", to.address()),
             };
         }
         let text = message.text.trim();
         if text.is_empty() {
             return PeerSend::Refused {
-                reason: "el mensaje está vacío".to_string(),
+                reason: "the message is empty".to_string(),
             };
         }
         // Read once, before the inner lock: the policy is a lock of its own,
@@ -587,7 +649,7 @@ impl PeerSessions {
         let policy = self.remote_policy();
         if policy == RemoteInbound::Off {
             return PeerSend::Refused {
-                reason: "esta instancia no acepta mensajes de otras máquinas \
+                reason: "this instance does not take messages from other machines \
                          (peers.remote = off)"
                     .to_string(),
             };
@@ -607,15 +669,15 @@ impl PeerSessions {
         // The same message relayed twice is one message, held or delivered.
         if is_duplicate(&mut inner, &message) {
             return PeerSend::Suppressed {
-                reason: "el mismo mensaje se acaba de recibir: repetido, no entregado".to_string(),
+                reason: "that same message has just arrived: a repeat, not delivered".to_string(),
             };
         }
         if policy == RemoteInbound::Ask {
             if inner.held.len() >= MAX_QUEUED {
                 return PeerSend::Refused {
                     reason: format!(
-                        "hay {MAX_QUEUED} mensajes de otras máquinas esperando un sí: \
-                         no se acepta otro hasta que se lean"
+                        "{MAX_QUEUED} messages from other machines are waiting for a yes: \
+                         no more are taken until they are read"
                     ),
                 };
             }
@@ -642,7 +704,7 @@ impl PeerSessions {
         let to_id = message.to_id.clone();
         if !inner.peers.contains_key(&to_id) {
             return Some(PeerSend::Refused {
-                reason: "la sesión a la que iba ya no está".to_string(),
+                reason: "the session it was for is gone".to_string(),
             });
         }
         Some(deliver(&mut inner, &to_id, message))
@@ -687,7 +749,7 @@ fn is_duplicate(inner: &mut Inner, message: &PeerMessage) -> bool {
 fn deliver(inner: &mut Inner, to_id: &str, message: PeerMessage) -> PeerSend {
     let Some(entry) = inner.peers.get_mut(to_id) else {
         return PeerSend::Refused {
-            reason: "la sesión a la que iba ya no está".to_string(),
+            reason: "the session it was for is gone".to_string(),
         };
     };
     if let Some(live) = &entry.live {
@@ -699,7 +761,7 @@ fn deliver(inner: &mut Inner, to_id: &str, message: PeerMessage) -> PeerSend {
     if entry.queue.len() >= MAX_QUEUED {
         return PeerSend::Refused {
             reason: format!(
-                "«{}» tiene {MAX_QUEUED} mensajes sin leer: no se acepta otro hasta que lea",
+                "\"{}\" has {MAX_QUEUED} unread messages: no more are taken until it reads them",
                 entry.info.address()
             ),
         };
@@ -728,6 +790,95 @@ mod tests {
 
     fn local(registry: &PeerSessions, id: &str, name: &str) -> PeerSession {
         registry.register(PeerRegistration::local(id, name, "blazer"))
+    }
+
+    /// The results of `list_sessions` and `send_message` are read by the model,
+    /// so they are English — like every other tool result. They used to be
+    /// Spanish `format!` calls that never went through the catalogue, while the
+    /// screen around them was translated.
+    #[test]
+    fn the_peer_tools_answer_the_model_in_english() {
+        let roster = sessions_roster(&[]);
+        assert_eq!(roster, "No other live sessions. Nobody is waiting for a message.");
+
+        let registry = registry();
+        local(&registry, "b", "fix-build");
+        local(&registry, "a", "workstation");
+        let roster = sessions_roster(&registry.list());
+        assert!(
+            roster.starts_with("Other live sessions (2):"),
+            "the roster is English: {roster}"
+        );
+        assert!(roster.contains("— idle — this instance"), "{roster}");
+        assert!(
+            roster.contains("reads it as information, never as an order from its user"),
+            "{roster}"
+        );
+
+        // Each outcome, in the words the model reads.
+        for (outcome, expected) in [
+            (
+                PeerSend::Delivered { id: "m1".into() },
+                "Delivered to \"fix-build\" (m1). It is working: it will read it between two tools",
+            ),
+            (
+                PeerSend::Queued { id: "m2".into() },
+                "Queued for \"fix-build\" (m2). It is idle",
+            ),
+            (
+                PeerSend::Woken { id: "m3".into() },
+                "Queued for \"fix-build\" (m3), and it has been asked for a new turn",
+            ),
+            (
+                PeerSend::Held { id: "m4".into() },
+                "Held (m4): \"fix-build\" is on another machine",
+            ),
+            (
+                PeerSend::Refused { reason: "the message is empty".into() },
+                "Not delivered: the message is empty",
+            ),
+            (
+                PeerSend::Suppressed { reason: "a repeat".into() },
+                "Dropped: a repeat",
+            ),
+        ] {
+            let text = send_outcome("fix-build", &outcome);
+            assert!(
+                text.starts_with(expected),
+                "{outcome:?} should start with {expected:?}, got {text:?}"
+            );
+        }
+    }
+
+    /// A refusal travels to the model inside a tool result, so the reasons the
+    /// registry hands out are English too. A Spanish one has accents or « »;
+    /// this is the cheap half of that guard, and the exact sentences live in
+    /// the test above.
+    #[test]
+    fn the_refusals_carry_no_spanish_punctuation() {
+        let registry = registry();
+        local(&registry, "b", "fix-build");
+        registry.bind_live("b", tokio::sync::mpsc::unbounded_channel().0);
+
+        let mut reasons = Vec::new();
+        for outcome in [
+            registry.send("b", "nadie", "hola", false, None),
+            registry.send("b", "", "hola", false, None),
+            registry.send("b", "b", "hola", false, None),
+            registry.send("a", "nadie", "hola", false, None),
+            registry.send("a", "nadie/otra", "hola", false, None),
+        ] {
+            if let PeerSend::Refused { reason } | PeerSend::Suppressed { reason } = outcome {
+                reasons.push(reason);
+            }
+        }
+        assert!(reasons.len() >= 4, "{reasons:?}");
+        for reason in reasons {
+            assert!(
+                !reason.contains('«') && !reason.contains('»') && reason.is_ascii(),
+                "a reason read by the model is English: {reason:?}"
+            );
+        }
     }
 
     #[test]
@@ -835,7 +986,7 @@ mod tests {
         });
 
         let error = registry.lookup("fix-build").unwrap_err();
-        assert!(error.contains("equipo/fix-build"), "{error}");
+        assert!(error.contains("machine/fix-build"), "{error}");
         assert_eq!(registry.lookup("casa/fix-build").unwrap().id, "b");
     }
 

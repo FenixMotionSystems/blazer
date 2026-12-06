@@ -9321,7 +9321,7 @@ impl Agent {
     /// history.
     async fn handle_list_sessions(&self, _args: &serde_json::Value) -> String {
         let Some(peers) = &self.session_peers else {
-            return "list_sessions: esta superficie no lleva registro de sesiones".to_string();
+            return format!("list_sessions: {}", crate::peer_sessions::NO_REGISTRY);
         };
         let me = self.session.session_id();
         let others: Vec<_> = peers
@@ -9329,40 +9329,14 @@ impl Agent {
             .into_iter()
             .filter(|peer| peer.id != me)
             .collect();
-        if others.is_empty() {
-            return "No hay otras sesiones vivas. Nadie espera un mensaje.".to_string();
-        }
-        let mut out = format!("Otras sesiones vivas ({}):", others.len());
-        for peer in others {
-            let state = match peer.state {
-                crate::peer_sessions::PeerState::Working => "trabajando",
-                crate::peer_sessions::PeerState::Idle => "parada",
-                crate::peer_sessions::PeerState::Offline => "desconectada",
-            };
-            let where_it = match peer.home {
-                crate::peer_sessions::PeerHome::Instance => "esta instancia",
-                crate::peer_sessions::PeerHome::Machine => "otra ventana de este equipo",
-                crate::peer_sessions::PeerHome::Server => "otra máquina",
-            };
-            out.push_str(&format!(
-                "\n- {} — {} — {state} — {where_it}",
-                peer.address(),
-                peer.project
-            ));
-        }
-        out.push_str(
-            "\n\nUn mensaje a una sesión que trabaja llega entre dos herramientas; a una parada \
-             solo la arranca con `wake`. La otra sesión lo lee como información, no como una \
-             orden de su usuario.",
-        );
-        out
+        crate::peer_sessions::sessions_roster(&others)
     }
 
     /// Leave a message for another session. Every outcome is reported: a
     /// message that did not reach anyone must not look like one that did.
     async fn handle_send_message(&self, args: &serde_json::Value) -> String {
         let Some(peers) = &self.session_peers else {
-            return "send_message: esta superficie no lleva registro de sesiones".to_string();
+            return format!("send_message: {}", crate::peer_sessions::NO_REGISTRY);
         };
         let Some(to) = args
             .get("to")
@@ -9370,7 +9344,7 @@ impl Agent {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         else {
-            return "send_message: falta `to` (el nombre que da list_sessions)".to_string();
+            return "send_message: `to` is missing (the name `list_sessions` gives)".to_string();
         };
         let Some(text) = args
             .get("text")
@@ -9378,7 +9352,7 @@ impl Agent {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         else {
-            return "send_message: falta `text`".to_string();
+            return "send_message: `text` is missing".to_string();
         };
         let wake = args
             .get("wake")
@@ -9389,26 +9363,7 @@ impl Agent {
             .and_then(|value| value.as_str())
             .filter(|value| !value.trim().is_empty());
         let outcome = peers.send(self.session.session_id(), to, text, wake, reply_to);
-        use crate::peer_sessions::PeerSend;
-        match outcome {
-            PeerSend::Delivered { id } => format!(
-                "Entregado a «{to}» ({id}). Está trabajando: lo leerá entre dos herramientas, \
-                 sin cortar la que tenga en marcha."
-            ),
-            PeerSend::Queued { id } => format!(
-                "En la cola de «{to}» ({id}). Está parada; lo leerá cuando arranque un turno. No \
-                 se le ha pedido arrancar: añade `wake` si corre prisa."
-            ),
-            PeerSend::Woken { id } => format!(
-                "En la cola de «{to}» ({id}) y se le ha pedido un turno nuevo para leerlo."
-            ),
-            PeerSend::Held { id } => format!(
-                "Retenido ({id}): «{to}» está en otra máquina y esta instancia pide que el \
-                 usuario acepte antes los mensajes de fuera (peers.remote = ask)."
-            ),
-            PeerSend::Refused { reason } => format!("No entregado: {reason}"),
-            PeerSend::Suppressed { reason } => format!("Descartado: {reason}"),
-        }
+        crate::peer_sessions::send_outcome(to, &outcome)
     }
 
     async fn handle_swarm_list(&self, args: &serde_json::Value) -> String {

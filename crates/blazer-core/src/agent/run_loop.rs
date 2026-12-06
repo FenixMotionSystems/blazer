@@ -15680,9 +15680,12 @@ mod swarm_ask_tests {
         let listed = agent.handle_list_sessions(&serde_json::json!({})).await;
 
         assert!(!listed.contains("fix-build"), "the caller is not in its own list: {listed}");
-        assert!(listed.contains("workstation — web — parada — esta instancia"), "{listed}");
         assert!(
-            listed.contains("casa/diseno — landing — trabajando — otra ventana de este equipo"),
+            listed.contains("workstation — web — idle — this instance"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("casa/diseno — landing — working — another window of this machine"),
             "{listed}"
         );
     }
