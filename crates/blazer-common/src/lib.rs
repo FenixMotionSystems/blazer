@@ -51,6 +51,9 @@ pub mod responses;
 pub mod retry;
 pub mod routes_store;
 pub mod runner_auth;
+/// Per-model sampling: the `modelSampling` block, what each provider accepts,
+/// and the one precedence the request body is built from.
+pub mod sampling;
 pub mod sandbox;
 pub mod session_sync;
 /// llama-server slot positions per provider: which conversation lives in which

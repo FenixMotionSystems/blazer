@@ -3328,6 +3328,7 @@ impl BackendManager {
                 slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
@@ -3384,6 +3385,7 @@ impl BackendManager {
                 slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
@@ -4022,6 +4024,7 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         slot_cache_max_gb: config.slot_cache_max_gb,
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
+        model_sampling: config.model_sampling.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
         model_tool_modes: config
             .model_tool_modes
@@ -5597,6 +5600,39 @@ pub(crate) mod tests {
         .expect("builds");
         assert!(!deepseek.config.vision_supported_for_active_model());
         assert!(deepseek.config.context_size_for_active_model() >= 1_000_000);
+    }
+
+    /// The block survives the write side, which is the half that loses data
+    /// silently: a save builds the whole entry from memory, so a field the
+    /// builder does not copy is a field the next save from the web erases —
+    /// the same trap `model_context_sizes` fell into before.
+    #[test]
+    fn a_provider_save_keeps_the_model_sampling_block() {
+        let mut config = crate::config::LlmConfig::default();
+        let block: blazer_common::sampling::ModelSampling = serde_json::from_str(
+            r#"{"top_p": 0.95, "thinking": {"temperature": 1.0, "min_p": 0.05}}"#,
+        )
+        .expect("parses");
+        config
+            .model_sampling
+            .insert("qwen4-35b-a3b".to_string(), block.clone());
+
+        let entry = catalog_entry_from_config("local", &config);
+        let written = serde_json::to_value(&entry).expect("serializes");
+        assert_eq!(
+            written["modelSampling"]["qwen4-35b-a3b"]["thinking"]["min_p"],
+            serde_json::json!(0.05_f32),
+            "{written}"
+        );
+        assert_eq!(
+            written["modelSampling"]["qwen4-35b-a3b"]["top_p"],
+            serde_json::json!(0.95_f32),
+            "the shared block goes flat, as a person wrote it: {written}"
+        );
+
+        let read_back: blazer_common::llm::DirectProviderCatalogEntry =
+            serde_json::from_value(written).expect("reads back");
+        assert_eq!(read_back.model_sampling.get("qwen4-35b-a3b"), Some(&block));
     }
 
     #[tokio::test]
