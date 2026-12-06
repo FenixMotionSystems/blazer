@@ -85,6 +85,7 @@ pub(crate) fn image_picker() -> ratatui_image::picker::Picker {
 mod app_bar;
 mod app_compaction;
 mod app_peers;
+pub(crate) mod app_slots;
 mod app_compaction_helpers;
 mod app_context_measure;
 mod app_context_metrics;
@@ -253,10 +254,9 @@ use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use blazer_common::llm::{
-    create_provider, resolve_direct_provider, server_relay_base_url,
+    resolve_direct_provider, server_relay_base_url,
     valid_efforts_for_provider, ChatInput,
-    ChatMessage as LlmChatMessage, ImageAttachment, LlmProvider, ProviderConfig, ProviderKind,
-    StreamEvent,
+    ChatMessage as LlmChatMessage, ImageAttachment, ProviderConfig, ProviderKind, StreamEvent,
 };
 use blazer_common::ClientSurface;
 use blazer_common::{
@@ -2541,7 +2541,12 @@ impl App {
             self.resolved_direct_provider_config_snapshot(&llm)
         };
         let native_vision_supported = config.vision_supported;
-        let provider = create_provider(config);
+        // Direct mode: the provider is pinned to the llama-server slots its
+        // endpoint declares, so this conversation comes back to the slot that
+        // holds its KV cache (lote 140). A relay client is left alone:
+        // `blazer-server` has its own scheduler with the provider's settings,
+        // and an `id_slot` is not a field it forwards.
+        let provider = crate::tui::app_slots::direct_provider(config);
         // Direct mode: resolve the tool-calling mode for (provider, model) from
         // the direct-provider catalog (k3 → native). Server mode asks the
         // server, which resolved it for its active model; the relay carries
@@ -2710,9 +2715,12 @@ impl App {
         // Compaction is a task of its own (`/compact` and the automatic rung):
         // the model chosen for it, when it can carry this session; otherwise
         // the one this turn was built with, exactly as before.
+        // Both of these are direct-mode providers when this host is the one
+        // dialling: a compaction or a vision helper that took a conversation's
+        // llama-server slot would throw its cache away (lote 140).
         let compaction_provider = self
             .compaction_turn_provider()
-            .map(|config| create_provider(config) as std::sync::Arc<dyn LlmProvider>);
+            .map(|config| crate::tui::app_slots::direct_provider(config));
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
             .context_window_tokens(agent_context_window)
@@ -2815,7 +2823,7 @@ impl App {
             let model_name = config.model_name.clone();
             builder =
                 builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
-                    provider: create_provider(config),
+                    provider: crate::tui::app_slots::direct_provider(config),
                     provider_label: model_name.clone().unwrap_or_else(|| "vision".to_string()),
                     model_name,
                 });

@@ -169,6 +169,11 @@ pub struct SlotScheduler {
     state: Mutex<SlotState>,
     /// A slot came free: wake the waiters instead of making them poll.
     wake: tokio::sync::Notify,
+    /// The endpoint refused an `id_slot` this provider declared. Set once, by
+    /// [`SlotScheduler::note_refusal`]: from then on nothing is pinned here,
+    /// because a slot that does not exist costs a request every time it is
+    /// tried and the answers come back unpinned either way.
+    pinning_off: std::sync::atomic::AtomicBool,
 }
 
 /// A reserved slot. Dropping it frees the slot and wakes the next in line,
@@ -251,6 +256,7 @@ impl SlotScheduler {
             config,
             state: Mutex::new(SlotState::default()),
             wake: tokio::sync::Notify::new(),
+            pinning_off: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -262,8 +268,8 @@ impl SlotScheduler {
         &self.provider_id
     }
 
-    /// Take a slot for this request, waiting for one when every agent slot is
-    /// busy.
+    /// Take a slot for this request, going to the background one when the main
+    /// slots are all working.
     ///
     /// A conversation's own slot is an *affinity*, not a lock: two turns of the
     /// same conversation in flight both go to its slot, because moving either
@@ -274,27 +280,38 @@ impl SlotScheduler {
         kind: CallKind,
         cancel: &CancellationToken,
     ) -> Result<(Option<SlotLease>, SlotHandover), SlotError> {
-        // Loose work goes to the aux slot when one is declared, taken straight
-        // away even while its last request runs: it is throwaway by design,
-        // llama.cpp queues the second request in the same slot, and nothing
-        // worth keeping is there.
+        // A provider whose slots the endpoint refused is not pinned at all:
+        // every request leaves `id_slot` out and llama.cpp chooses, which is
+        // the behaviour of a provider that declared nothing.
+        if self.pinning_disabled() {
+            return Ok((None, SlotHandover::default()));
+        }
+
+        // Loose work goes to the background slot when one is declared, taken
+        // straight away even while its last request runs: it is throwaway by
+        // design, llama.cpp queues the second request in the same slot, and
+        // nothing worth keeping is there.
         //
-        // With no aux slot declared, a one-shot is NOT pinned at all — the
-        // behaviour of every provider before slot positions existed. Pinning it
-        // to an agent slot is exactly what flattened the 43k cache on 27-11.
+        // With no background slot declared, a one-shot is NOT pinned at all —
+        // the behaviour of every provider before slot positions existed.
+        // Pinning it to a main slot is exactly what flattened the 43k cache on
+        // 27-11.
         if kind == CallKind::Aux {
             let Some(aux) = self.config.aux_slot else {
                 return Ok((None, SlotHandover::default()));
             };
-            self.enter(aux);
-            return Ok((
-                Some(SlotLease {
-                    scheduler: Arc::clone(self),
-                    slot: aux,
-                    session: None,
-                }),
-                SlotHandover::default(),
-            ));
+            return Ok((Some(self.ride(aux, None)), SlotHandover::default()));
+        }
+
+        // Work of the background — a swarm sub-agent's turn — is a conversation
+        // that nobody is reading: it goes to the background slot and shares it.
+        // With no background slot declared it is a conversation like any other
+        // and follows every rule below, which is what keeps a two-slot server
+        // behaving exactly as it did.
+        if kind == CallKind::Background {
+            if let Some(aux) = self.config.aux_slot {
+                return Ok((Some(self.ride(aux, None)), SlotHandover::default()));
+            }
         }
 
         let session = session.map(str::to_string);
@@ -312,6 +329,29 @@ impl SlotScheduler {
         }
 
         let started = Instant::now();
+        // The main slots are the first choice, and a conversation only queues
+        // once they are all working AND there is nowhere else to go.
+        if let Some((slot, handover)) = self.take_agent_slot(session.as_deref()) {
+            return Ok((
+                Some(SlotLease {
+                    scheduler: Arc::clone(self),
+                    slot,
+                    session,
+                }),
+                handover,
+            ));
+        }
+        if let Some(aux) = self.config.aux_slot {
+            tracing::debug!(
+                provider = %self.provider_id,
+                slots = ?self.config.agent_slots,
+                slot = aux,
+                session = session.as_deref().unwrap_or(""),
+                "every main slot is working: this request runs in the background one"
+            );
+            return Ok((Some(self.ride(aux, None)), SlotHandover::default()));
+        }
+
         self.join_queue(session.as_deref());
         let taken = loop {
             if let Some(taken) = self.take_agent_slot(session.as_deref()) {
@@ -345,6 +385,18 @@ impl SlotScheduler {
                 waited: started.elapsed(),
                 slots: self.config.agent_slots.len(),
             }),
+        }
+    }
+
+    /// A lease on a slot this request only rides in: it counts as busy while
+    /// the request runs and it holds no assignment, so the conversation it
+    /// belongs to (if any) keeps whatever main slot it had.
+    fn ride(self: &Arc<Self>, slot: u32, session: Option<String>) -> SlotLease {
+        self.enter(slot);
+        SlotLease {
+            scheduler: Arc::clone(self),
+            slot,
+            session,
         }
     }
 
@@ -518,6 +570,31 @@ impl SlotScheduler {
             return (HashMap::new(), 0);
         };
         (state.holders.clone(), state.waiting.len())
+    }
+
+    /// The endpoint refused a slot this provider declared — an `id_slot` the
+    /// server does not have, or a server that will not take one at all.
+    ///
+    /// Pinning stops here, for the life of the process, and the warning is
+    /// printed once: the requests still run (llama.cpp chooses a slot, as it
+    /// did before any of this existed), and a config file naming slots the
+    /// server does not have costs one refused request instead of one per turn.
+    pub fn note_refusal(&self, slot: u32, reason: &str) {
+        use std::sync::atomic::Ordering;
+        if self.pinning_off.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tracing::warn!(
+            provider = %self.provider_id,
+            slot,
+            reason,
+            "llama-server refused id_slot: this provider stops pinning slots and goes on without them"
+        );
+    }
+
+    /// True once the endpoint refused a slot: nothing is pinned here any more.
+    pub fn pinning_disabled(&self) -> bool {
+        self.pinning_off.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The sessions whose caches are on disk, oldest first.
@@ -753,13 +830,47 @@ impl LlmProvider for SlotPinnedProvider {
                 }
             };
             let mut input = input;
+            let pinned = lease.as_ref().map(SlotLease::slot);
             // No lease (a one-shot with no aux slot): the request leaves
             // `id_slot` out and llama.cpp chooses, exactly as before.
-            input.id_slot = lease.as_ref().map(SlotLease::slot);
-            let mut inner_rx = inner.stream_completion(input, cancel);
-            while let Some(event) = inner_rx.recv().await {
+            input.id_slot = pinned;
+            let mut inner_rx = inner.stream_completion(input.clone(), cancel.clone());
+            // An endpoint that will not take the slot says so before it writes
+            // a byte, so the first answer is the one to look at. One retry
+            // without `id_slot`, never two: a turn must not be lost to a wrong
+            // number in a config file.
+            let mut retried = false;
+            let mut wrote_something = false;
+            loop {
+                let Some(event) = inner_rx.recv().await else {
+                    break;
+                };
+                if let (StreamEvent::Error { message }, Some(slot), false) =
+                    (&event, pinned, wrote_something)
+                {
+                    if !retried {
+                        retried = true;
+                        tracing::warn!(
+                            slot,
+                            %message,
+                            "the local model refused the reserved slot: retrying this request without id_slot"
+                        );
+                        // A message that names the slot is the server telling
+                        // us the positions are wrong; a timeout is not, and
+                        // must not cost this provider its pinning for good.
+                        if message.to_ascii_lowercase().contains("slot") {
+                            scheduler.note_refusal(slot, message);
+                        }
+                        input.id_slot = None;
+                        inner_rx = inner.stream_completion(input.clone(), cancel.clone());
+                        continue;
+                    }
+                }
                 let terminal =
                     matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+                if !matches!(event, StreamEvent::Error { .. }) {
+                    wrote_something = true;
+                }
                 if tx.send(event).await.is_err() || terminal {
                     break;
                 }

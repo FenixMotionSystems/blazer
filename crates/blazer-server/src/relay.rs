@@ -510,7 +510,11 @@ impl RelayTurns {
         // cancels nothing and is only cancelled by its own surface leaving.
         let session_id = match kind {
             CallKind::Aux => None,
-            CallKind::Session => session_id,
+            // A conversation's turn, and a sub-agent's (`Background`): both
+            // belong to the conversation they name — the sub-agent's own — and
+            // a second turn of it displaces the first, which is what stops a
+            // superseded turn from holding a slot.
+            CallKind::Session | CallKind::Background => session_id,
         };
         let displaced = session_id.and_then(|session_id| {
             let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());

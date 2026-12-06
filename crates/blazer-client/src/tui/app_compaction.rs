@@ -151,7 +151,10 @@ impl App {
                 if let Some(model) = requested_model {
                     config.model_name = Some(model);
                 }
-                let provider = create_provider(config);
+                // Direct mode: the endpoint's reserved slots, honoured here too
+                // — a recap that took a conversation's slot is the very thing
+                // this lote exists to stop (lote 140).
+                let provider = crate::tui::app_slots::direct_provider(config);
                 let input = ChatInput {
                     system,
                     messages: vec![LlmChatMessage::text("user", prompt)],
@@ -272,7 +275,9 @@ impl App {
                         config
                     }
                 };
-                let provider = create_provider(config);
+                // Direct mode: the background slot when the endpoint declares
+                // one, never a conversation's (lote 140).
+                let provider = crate::tui::app_slots::direct_provider(config);
                 let input = ChatInput {
                     system: DIRECT_TITLE_PROMPT.to_string(),
                     messages: vec![LlmChatMessage::text("user", truncate_inline(&message, 500))],

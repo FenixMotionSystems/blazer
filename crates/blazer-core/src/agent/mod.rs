@@ -4665,8 +4665,11 @@ impl Agent {
             image_request_limits: Some(self.effective_image_limits()),
             // Slot positions are the server's business: this call is relayed
             // or made directly, and whatever reserves slots decides there.
+            // What it is FOR, though, only this call knows: compaction reads
+            // the whole conversation once and is never resumed, so it must not
+            // take a conversation's slot (lote 140).
             id_slot: None,
-            slot_call_kind: blazer_common::llm::CallKind::Session,
+            slot_call_kind: blazer_common::llm::CallKind::Aux,
             // A compaction run from a sub-agent belongs to the conversation
             // that launched it, and a relay books it with that parent.
             session_parent: self
@@ -7005,6 +7008,9 @@ impl Agent {
                 "Be concise but complete — the agent needs to understand WHY, not just WHAT."
             ).to_string(),
             messages: vec![blazer_common::llm::ChatMessage::text("user", &oracle_prompt)],
+            // A consultation, not a turn: one answer read once, nothing to keep
+            // in a conversation's slot (lote 140).
+            slot_call_kind: blazer_common::llm::CallKind::Aux,
             ..Default::default()
         };
 
