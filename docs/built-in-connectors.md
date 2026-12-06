@@ -24,6 +24,12 @@ is that contract).
 The registry is `CONNECTORS` in `crates/blazer-common/src/connectors.rs`; a tool
 only ever sees the tools of the connectors that are on.
 
+**The four write tools ask a person every time.** `storage_write`,
+`contacts_write`, `github_write` and `mail_write` are on the always-ask list
+(`always_requires_approval` in `crates/blazer-core/src/agent/mod.rs`), which is
+checked before the permission mode: they ask in `chat`, in `auto` and in YOLO,
+on the TUI and on the web, and no `allow` rule skips the question.
+
 ## YouTube
 
 No API key and no account: it drives `yt-dlp`, which has to be on `PATH`

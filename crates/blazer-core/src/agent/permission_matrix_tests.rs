@@ -774,6 +774,16 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
             &[],
         ),
+        // The same rule for the address book: `contacts_write` creates,
+        // changes and deletes entries in `~/.blazer/contacts.json`, which is a
+        // write like any other and is the one the tool's own description says
+        // needs a yes. Batch 128 brought it in with the other three.
+        row(
+            "escribir en la agenda",
+            Call::Plain(T::ContactsWrite),
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            &[],
+        ),
     ]
 }
 

@@ -548,11 +548,17 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
             | ToolType::GenerateImage
             | ToolType::GenerateVideo
             // Connectors that act on the outside world: sending mail, writing
-            // to GitHub, changing files on the NAS. Nothing leaves without the
-            // person's yes, whatever the permission mode.
+            // to GitHub, changing files on the NAS, editing the address book.
+            // Nothing leaves without the person's yes, whatever the permission
+            // mode. `contacts_write` came in with batch 128: it deletes and
+            // rewrites entries in `~/.blazer/contacts.json`, its own
+            // description says it needs approval, and it was the only write
+            // connector missing from this list, so YOLO and the web's blanket
+            // allow ran it without asking.
             | ToolType::MailWrite
             | ToolType::GithubWrite
             | ToolType::StorageWrite
+            | ToolType::ContactsWrite
     )
 }
 
