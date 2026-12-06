@@ -60,9 +60,10 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   routing: 'Routing', // "Routing de Visión y OCR"
   canvas: 'Canvas', // "Canvas — editor en vivo con preview"
   canvasEmptyTitle: 'Canvas',
-  // A repo path is an address, not prose: it is typed the same in both
-  // languages (the field around it says "Repositorio"/"Repository").
-  repoPlaceholder: 'github.com/user/repo',
+  // A repo slug is an address, not prose: it is typed the same in both
+  // languages (the field around it says "Repositorio"/"Repository"), and the
+  // form is `owner/repo` because the server appends it to github.com.
+  repoPlaceholder: 'owner/repo',
   // A fal model id is an address too, and the field's label around it is
   // translated ("Id del modelo en fal" / "Model id on fal").
   generationFalIdPlaceholder: 'microsoft/mai-image-2.7',
@@ -106,6 +107,15 @@ describe('i18n', () => {
   test('the add-provider form says the initial model is optional', () => {
     expect(ES.initialModelOptional).toContain('Opcional');
     expect(EN.initialModelOptional).toContain('Optional');
+  });
+
+  // The placeholder was `github.com/user/repo`, and the server turns the field
+  // into `https://github.com/{repo}.git` — so that example asked for
+  // `https://github.com/github.com/user/repo.git`. What the field takes is
+  // `owner/repo` (protocol.rs's LaunchCoderJob).
+  test('the repository placeholder shows the format the server accepts', () => {
+    expect(ES.repoPlaceholder).toBe('owner/repo');
+    expect(EN.repoPlaceholder).toBe('owner/repo');
   });
 
   // Batch 125, item 4: the hint under "Base branch" said the agent would create
