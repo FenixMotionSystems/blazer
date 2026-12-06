@@ -33,6 +33,7 @@
   } from '$lib/chat/mentionMenu';
   import type { LibraryChat, LibraryItem } from '$lib/artifactLibrary';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
+  import { composerSend } from '$lib/chat/composerSend';
   import type { AttachType, Attachment } from '$lib/types';
 
   let {
@@ -213,6 +214,12 @@
   let uploadError = $state<string | null>(null);
   /** An attachment without a server id yet can't be sent. */
   const uploadInFlight = $derived(pending.some((att) => att.uploading));
+  /** Files being read or uploaded right now. Counted by `uploadFiles` before its
+   *  first `await`, so a paste that has not produced its chip yet still holds
+   *  the Send key back (lote 138). */
+  let preparing = $state(0);
+  /** What Enter says when it is refused because something is still on its way. */
+  let preparingNotice = $state<string | null>(null);
   /** Thumbnail URLs that failed to load (server unreachable, file already gone).
    *  Without this the tile would show the browser's broken-image glyph instead of
    *  falling back to the type icon. */
@@ -336,76 +343,84 @@
   // Shared upload path for paste and drag-and-drop.
   async function uploadFiles(filesToUpload: File[]) {
     if (filesToUpload.length === 0) return;
-    // A session that runs on the person's computer has no workspace here: the
-    // file travels inside the message instead of being uploaded to the server
-    // (design point 8). The PC writes it into the session's own assets.
-    if (app.activeRemoteId) {
-      await attachForRemoteSession(filesToUpload);
-      return;
-    }
-
-    if (!app.activeChatId) updateActiveChatSession();
-    const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
-    if (!sessionId) return;
-    // A new chat gets its id here, before the effect above has seen it. The text
-    // typed so far is for this chat now, so the draft follows the id rather than
-    // being saved away under the new-chat key.
-    if (draftKey === NEW_CHAT_DRAFT_KEY) draftKey = sessionId;
-    // Where the attachments land when the upload finishes. The user may have
-    // switched chats by then.
-    const key = sessionId;
-
-    const formData = new FormData();
-    for (const file of filesToUpload) {
-      formData.append('file', file);
-    }
-
-    // Show a chip per file straight away. The server only answers once it has
-    // extracted the document's text — ~a minute for a 3000-page datasheet — so
-    // without this the UI stayed empty and the upload looked like it had failed
-    // (users re-picked the same file over and over).
-    const batchId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const placeholders: Attachment[] = filesToUpload.map((file, i) => ({
-      tempId: `${batchId}-${i}`,
-      type: file.type.includes('pdf') ? 'pdf' : 'doc',
-      name: file.name,
-      size: formatBytes(file.size),
-      uploading: true,
-    }));
-    changePendingFor(key, (list) => [...list, ...placeholders]);
-    const dropPlaceholders = () => {
-      changePendingFor(key, (list) => list.filter((att) => !att.tempId?.startsWith(batchId)));
-    };
-
+    // Counted before the first `await`, so the Send gate is already closed when
+    // a large image is still being read: an Enter pressed now would have left
+    // it out of the message and the paste would land in the next one (lote 138).
+    preparing += 1;
     try {
-      const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${sessionId}`, {
-        method: 'POST',
-        body: formData
-      });
-      if (!res.ok) throw new Error('Upload failed');
-      const data = await res.json();
-      dropPlaceholders();
-      for (const f of data.files) {
-        const id = f.id;
-        addAttachment(key, {
-          id,
-          type: classifyToAttachType(f.kind),
-          name: f.originalName ?? f.original_name ?? 'upload',
-          size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
-          mimeType: f.mimeType ?? f.mime_type,
-          kind: f.kind,
-          relativePath: f.relativePath ?? f.relative_path,
-          previewUrl: id ? `${effectiveServerUrl()}/api/files/download/${sessionId}/${id}` : undefined,
-        });
+      // A session that runs on the person's computer has no workspace here: the
+      // file travels inside the message instead of being uploaded to the server
+      // (design point 8). The PC writes it into the session's own assets.
+      if (app.activeRemoteId) {
+        await attachForRemoteSession(filesToUpload);
+        return;
       }
-    } catch (err) {
-      // Drop the spinners rather than leaving them stuck forever, and say so.
-      dropPlaceholders();
-      uploadError = filesToUpload.length === 1
-        ? `No se pudo subir ${filesToUpload[0].name}`
-        : `No se pudieron subir ${filesToUpload.length} archivos`;
-      setTimeout(() => { uploadError = null; }, 6000);
-      console.error('File upload err:', err);
+
+      if (!app.activeChatId) updateActiveChatSession();
+      const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
+      if (!sessionId) return;
+      // A new chat gets its id here, before the effect above has seen it. The text
+      // typed so far is for this chat now, so the draft follows the id rather than
+      // being saved away under the new-chat key.
+      if (draftKey === NEW_CHAT_DRAFT_KEY) draftKey = sessionId;
+      // Where the attachments land when the upload finishes. The user may have
+      // switched chats by then.
+      const key = sessionId;
+
+      const formData = new FormData();
+      for (const file of filesToUpload) {
+        formData.append('file', file);
+      }
+
+      // Show a chip per file straight away. The server only answers once it has
+      // extracted the document's text — ~a minute for a 3000-page datasheet — so
+      // without this the UI stayed empty and the upload looked like it had failed
+      // (users re-picked the same file over and over).
+      const batchId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const placeholders: Attachment[] = filesToUpload.map((file, i) => ({
+        tempId: `${batchId}-${i}`,
+        type: file.type.includes('pdf') ? 'pdf' : 'doc',
+        name: file.name,
+        size: formatBytes(file.size),
+        uploading: true,
+      }));
+      changePendingFor(key, (list) => [...list, ...placeholders]);
+      const dropPlaceholders = () => {
+        changePendingFor(key, (list) => list.filter((att) => !att.tempId?.startsWith(batchId)));
+      };
+
+      try {
+        const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${sessionId}`, {
+          method: 'POST',
+          body: formData
+        });
+        if (!res.ok) throw new Error('Upload failed');
+        const data = await res.json();
+        dropPlaceholders();
+        for (const f of data.files) {
+          const id = f.id;
+          addAttachment(key, {
+            id,
+            type: classifyToAttachType(f.kind),
+            name: f.originalName ?? f.original_name ?? 'upload',
+            size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
+            mimeType: f.mimeType ?? f.mime_type,
+            kind: f.kind,
+            relativePath: f.relativePath ?? f.relative_path,
+            previewUrl: id ? `${effectiveServerUrl()}/api/files/download/${sessionId}/${id}` : undefined,
+          });
+        }
+      } catch (err) {
+        // Drop the spinners rather than leaving them stuck forever, and say so.
+        dropPlaceholders();
+        uploadError = filesToUpload.length === 1
+          ? `No se pudo subir ${filesToUpload[0].name}`
+          : `No se pudieron subir ${filesToUpload.length} archivos`;
+        setTimeout(() => { uploadError = null; }, 6000);
+        console.error('File upload err:', err);
+      }
+    } finally {
+      preparing -= 1;
     }
   }
 
@@ -692,10 +707,22 @@
 
   /** `steer`: the composer's "send now" while the agent works. Enter queues. */
   async function send(steer = false) {
-    if (!text.trim() && !pending.length) return;
-    // Don't send a chip the server hasn't registered yet — it would arrive with
-    // no id and the agent would never see the document.
-    if (uploadInFlight) return;
+    // A message never leaves with an attachment still on its way — a chip the
+    // server has not registered, or a paste still being read (lote 138). The
+    // person is told why the key did nothing; "nothing happened" reads as a
+    // broken key.
+    const gate = composerSend({
+      text,
+      attachments: pending.length,
+      chipsWaitingForServer: uploadInFlight,
+      preparing,
+    });
+    if (gate === 'empty') return;
+    if (gate === 'preparing') {
+      preparingNotice = copyFor(app.locale).waitForAttachment;
+      setTimeout(() => { preparingNotice = null; }, 3000);
+      return;
+    }
     // Slash commands
     if (text.trim() === '/canvas') {
       const canvas = ensureCanvasState();
@@ -839,6 +866,9 @@
 
     {#if uploadError}
       <div class="upload-error">{uploadError}</div>
+    {/if}
+    {#if preparingNotice}
+      <div class="upload-note">{preparingNotice}</div>
     {/if}
     {#if mentionFilter !== null}
       <LibraryPicker
@@ -1000,7 +1030,7 @@
               aria-label={copy.sendSteer}
               title={copy.sendSteer}
               onclick={() => send(true)}
-              disabled={uploadInFlight}
+              disabled={uploadInFlight || preparing > 0}
             >
               <svg viewBox="0 0 16 16" fill="white">
                 <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
@@ -1012,8 +1042,8 @@
             class="send-btn"
             aria-label="Send"
             onclick={() => send()}
-            title={uploadInFlight ? 'Esperando a que termine de subirse el archivo…' : undefined}
-            disabled={(!text.trim() && !pending.length) || uploadInFlight}
+            title={uploadInFlight || preparing > 0 ? copy.waitForAttachment : undefined}
+            disabled={(!text.trim() && !pending.length) || uploadInFlight || preparing > 0}
           >
             {#if sendLabel}
               {sendLabel}
@@ -1253,6 +1283,12 @@
 @keyframes chip-spin { to { transform: rotate(360deg); } }
 .upload-error {
   margin-top: 6px; font-size: 11.5px; color: var(--red, #f87171);
+}
+
+/* Why Enter did nothing while an attachment is still on its way (lote 138):
+   dim, not red — nothing failed, the message is just waiting for its image. */
+.upload-note {
+  margin-top: 6px; font-size: 11.5px; color: var(--dim, #9ca3af);
 }
 
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }

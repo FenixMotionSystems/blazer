@@ -141,6 +141,13 @@ empty paste looks at the clipboard for a picture.
 | `/attach ⟨path⟩` | That file, from the keyboard |
 | `/attach` with no argument | The clipboard |
 
+- **Enter never sends with a paste pending.** Reading the clipboard can take a
+  moment — a big screenshot, a slow compositor — so the read happens off the
+  loop and the keyboard waits it out: a key pressed meanwhile is applied after
+  the paste, never before it. Past 300 ms the composer says «Pegando…», and if
+  the clipboard never answers it says so and stops waiting instead of
+  swallowing the keyboard. A message therefore never leaves without the image
+  the person had just pasted.
 - **A long paste is folded.** More than ten lines, or more than a thousand
   characters, becomes a chip in the box — `[Pasted 120 lines]` — with the text
   kept beside it, and a notice saying so. Paste the same text again with the

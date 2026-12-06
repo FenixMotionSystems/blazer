@@ -641,6 +641,9 @@ pub struct App {
     /// The "this terminal keeps Ctrl+V" notice is worth saying once, not on
     /// every paste that arrives empty.
     image_paste_hint_shown: bool,
+    /// The clipboard read that is in flight, if any: what the keys wait behind
+    /// and what the «pegando…» notice is about (lote 138).
+    paste_clock: paste::PasteClock,
     /// System notices waiting for the run loop to show them between frames
     /// (only queued while the window is not in front: `desktop_notice`).
     pending_desktop_notices: Vec<desktop_notice::QueuedNotice>,
@@ -1175,6 +1178,7 @@ impl Default for App {
             terminal_profile: terminal::TerminalProfile::default(),
             keyboard_enhanced: false,
             image_paste_hint_shown: false,
+            paste_clock: paste::PasteClock::default(),
             pending_desktop_notices: Vec::new(),
             published_desktop_notices: Vec::new(),
             desktop_notifier: desktop_notice::system_notifier(),

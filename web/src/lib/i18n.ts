@@ -380,6 +380,9 @@ export const I18N = {
     sendClarification: 'Envía una aclaración (sin detener)…',
     // ChatInput
     dropToAttach: 'Suelta para adjuntar',
+    // Lote 138: Enter does nothing while an attachment is still on its way —
+    // said once, short, and in the same place as the upload error.
+    waitForAttachment: 'Espera: el adjunto aún se está preparando…',
     canvasEditor: 'Canvas — editor en vivo con preview',
     canvas: 'Canvas',
     deepResearch: 'Investigar',
@@ -1378,6 +1381,7 @@ export const I18N = {
     sendClarification: 'Send a clarification (without stopping)…',
     // ChatInput
     dropToAttach: 'Drop to attach',
+    waitForAttachment: 'Wait: the attachment is still being prepared…',
     canvasEditor: 'Canvas — live editor with preview',
     canvas: 'Canvas',
     deepResearch: 'Research',

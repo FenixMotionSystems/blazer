@@ -154,6 +154,11 @@ tool-modal-new-file = Archivo Nuevo
 # ==============================================================================
 clipboard-copied = Copiado
 clipboard-copy-failed = No se pudo copiar
+# Lote 138: leer el portapapeles puede tardar (una imagen grande, un `wl-paste`
+# que arranca); a partir de 300 ms el compositor dice qué está haciendo, y si la
+# lectura no vuelve nunca lo dice y deja de esperar.
+paste-in-progress = Pegando…
+paste-gave-up = El pegado no llegó: el portapapeles no ha contestado. Prueba otra vez.
 
 # ==============================================================================
 # ChatGPT link (app_chatgpt_modal.rs)

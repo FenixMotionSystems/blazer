@@ -184,6 +184,27 @@ pub fn try_paste_from_clipboard() -> Option<String> {
 
     #[cfg(target_os = "linux")]
     {
+        // In-process first: `arboard` asks the compositor (Wayland's data
+        // control protocol) or the X server directly, with no program to start.
+        // Measured on this machine (lote 138, `informe-vibe-lote-138`): the
+        // same text read costs 45 ms p50 / 69 ms p95 as `wl-paste
+        // --no-newline` and 7 ms p50 / 10 ms p95 through arboard, and a cold
+        // `wl-paste` went past 120 ms.
+        //
+        // Only a failed connection falls through to the programs: when arboard
+        // reaches a clipboard, its answer is the clipboard's — no text there
+        // means `wl-paste` would find the same. A session arboard cannot reach
+        // (an X server without DISPLAY, a Wayland socket it may not open) still
+        // has `wl-paste`, `xclip` and `xsel`.
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            return clipboard
+                .get_text()
+                .ok()
+                // The same ending as Windows: a copied line arrives with its
+                // newline, and the box already has one.
+                .map(|text| text.trim_end_matches(['\r', '\n']).to_string())
+                .filter(|text| !text.is_empty());
+        }
         for (program, args) in &[
             ("wl-paste", vec!["--no-newline"]),
             ("xclip", vec!["-selection", "clipboard", "-o"]),

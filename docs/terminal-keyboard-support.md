@@ -12,10 +12,14 @@ Two things are worth saying before the table:
   Windows) answer Ctrl+V themselves; GNOME Terminal answers Ctrl+Shift+V. Blazer cannot read a
   key the terminal did not send, so the table says what arrives and the TUI names the way out
   when a paste brings nothing.
-- **Image paste is mostly Blazer's job.** Almost no terminal turns a clipboard image into
+- **Pasting is mostly Blazer's job.** Almost no terminal turns a clipboard image into
   anything the app can read. Alt+V makes Blazer read the operating system clipboard
-  directly (through `arboard` on Windows and macOS, `xclip`/`wl-copy`/`wl-paste` on Linux).
-  VS Code is the exception: it can paste an image as a file path.
+  directly: through `arboard` on Windows (text and image), through `arboard` on Linux
+  for the text since lote 138 (Wayland data-control, else X11), and with a program
+  everywhere else — `wl-paste`/`xclip` still take the Linux image because they hand the
+  encoded file over as it is, and macOS uses `pbpaste`/`pngpaste`. The programs are also
+  the fallback of a session arboard cannot reach. VS Code is the exception: it can paste
+  an image as a file path.
 
 ## The table
 
