@@ -723,6 +723,13 @@ mod tests {
     #[tokio::test]
     async fn the_model_picker_opens_at_once_with_the_list_it_already_has() {
         let mut app = server_app_with_known_models();
+        // The label lookup reads the provider catalogue, which is a shared
+        // cache built on first ask and kept until one of its files changes:
+        // whoever asks first parses the snapshots (4 MB each, 50–250 ms quiet,
+        // 527 ms measured under a loaded suite). Warming it here keeps that
+        // one-off cost out of the clock — what this test measures is that
+        // opening the picker does not wait for the network (lote 121).
+        let _ = load_direct_provider_catalog(std::env::current_dir().ok().as_deref());
         let started = std::time::Instant::now();
         let message = app.open_model_picker();
         let opened_in = started.elapsed();

@@ -932,9 +932,15 @@ mod tests {
 
     #[test]
     fn a_first_ctrl_r_with_nothing_to_search_takes_the_key_and_does_nothing() {
+        // The history file lives in a home the whole process shares, so a
+        // sibling test that submits a message files a line in it and this key
+        // then has something to search (lote 121: it failed only when the
+        // suite ran the whole binary, one test at a time). A home of this
+        // test's own is what makes "nothing to search" true.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let mut app = with_history(&[]);
-        // A test build has no home to read from, so the history stays empty and
-        // the key is simply consumed.
+        // The home it reads is empty: the history stays empty and the key is
+        // simply consumed.
         assert!(!app.handle_history_search_key(ctrl_r()));
         assert!(app.active_session().unwrap().history_search.is_none());
         assert!(app.active_session().unwrap().input.is_empty());
