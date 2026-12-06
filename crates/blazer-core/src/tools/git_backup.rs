@@ -428,6 +428,11 @@ mod tests {
         run(&repo, &["config", "user.name", "t"]).await;
         run(&repo, &["config", "user.email", "t@t"]).await;
         run(&repo, &["config", "commit.gpgsign", "false"]).await;
+        // The bytes this fixture writes are the bytes it reads back. Windows
+        // checks out and commits with `core.autocrlf=true` by default, so a
+        // file written as `v1\n` comes back as `v1\r\n` after a `reset --hard`
+        // and the test reads its own line endings, not the backup's.
+        run(&repo, &["config", "core.autocrlf", "false"]).await;
         std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
         run(&repo, &["add", "a.txt"]).await;
         run(&repo, &["commit", "-q", "-m", "one"]).await;
@@ -575,17 +580,12 @@ mod tests {
         let Some((_d, repo)) = repo_with_commit().await else {
             return;
         };
-        // A stale lock makes update-ref fail, so the backup cannot be written.
-        std::fs::create_dir_all(repo.join(".git/refs/blazer/respaldo")).unwrap();
+        // Something in the way of the ref makes `update-ref` fail on every
+        // platform. A read-only folder used to stand in for it, which is a Unix
+        // idea: Windows ignores the bit on a directory and the backup it was
+        // supposed to break went through.
+        std::fs::write(repo.join(".git/refs/blazer"), "not a directory\n").unwrap();
         std::fs::write(repo.join("a.txt"), "unsaved\n").unwrap();
-        let refs_dir = repo.join(".git/refs/blazer/respaldo");
-        let mut perms = std::fs::metadata(&refs_dir).unwrap().permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            perms.set_mode(0o500);
-        }
-        std::fs::set_permissions(&refs_dir, perms).unwrap();
 
         let err = crate::tools::bash::execute_git(
             &serde_json::json!({
@@ -598,13 +598,6 @@ mod tests {
         )
         .await;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut p = std::fs::metadata(&refs_dir).unwrap().permissions();
-            p.set_mode(0o755);
-            std::fs::set_permissions(&refs_dir, p).unwrap();
-        }
         assert!(err.is_err(), "the reset must not run without its backup");
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
