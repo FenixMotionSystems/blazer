@@ -545,6 +545,12 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
             "publish": true,
             "download": true,
         },
+        // The services this server can reach, with the state the background
+        // probe left them in (design 07-12, §5 step 1). Never in `/health`:
+        // that endpoint is the deploy's, and "you have the OCR off" must not
+        // read as "the deploy failed". The snapshot is read from memory, so a
+        // piece that is slow cannot make this request slow.
+        "pieces": state.pieces.snapshot(),
         "workloads": workloads,
         "version":     env!("CARGO_PKG_VERSION"),
     }))
@@ -2409,6 +2415,86 @@ mod diagnostics_tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&worktrees);
+        let _ = std::fs::remove_file(&providers_path);
+        let _ = std::fs::remove_file(&auth_path);
+        let _ = std::fs::remove_file(&routes_path);
+    }
+
+    /// Step 1 of the "server by pieces" design (07-12): the catalog's pieces
+    /// reach `/api/capabilities` with the state the probe left them in — and
+    /// they arrive as a row of their own, not folded into `coder` or `ocr`.
+    #[tokio::test]
+    async fn the_pieces_reach_capabilities_with_their_state() {
+        let _guard = env_lock().lock().unwrap();
+        let worktrees = unique_temp_path("capabilities-pieces");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let providers_path = unique_temp_path("providers-capabilities-pieces.json");
+        let auth_path = unique_temp_path("auth-capabilities-pieces.json");
+        let routes_path = unique_temp_path("routes-capabilities-pieces.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+        let _runner_env = EnvOverride::value("BLAZER_RUNNER_URL", None);
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(&worktrees);
+
+        // Before anything is asked, every piece is still listed: a row that
+        // appears and disappears would be worse than one that says "not yet".
+        let body = capabilities_body(&state).await;
+        let rows = body["pieces"].as_array().unwrap_or_else(|| panic!("{body}"));
+        assert_eq!(rows.len(), crate::pieces::PIECES.len(), "{body}");
+        let runner = rows
+            .iter()
+            .find(|row| row["id"] == "runner")
+            .unwrap_or_else(|| panic!("no runner row: {body}"));
+        assert_eq!(runner["state"], serde_json::json!("off"), "{body}");
+        assert_eq!(
+            runner["urlEnv"],
+            serde_json::json!("BLAZER_RUNNER_URL"),
+            "{body}"
+        );
+        assert!(
+            runner["reason"].as_str().unwrap_or_default().contains("BLAZER_RUNNER_URL"),
+            "the off row says which line to write: {body}"
+        );
+
+        // A piece that answers on its address is on, and its own version
+        // travels with it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = r#"{"ok":true,"version":"9.9.9","api":1}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let _runner_url = EnvOverride::value("BLAZER_RUNNER_URL", Some(address.as_str()));
+        let client = reqwest::Client::new();
+        state.pieces.refresh(&client).await;
+
+        let body = capabilities_body(&state).await;
+        let runner = body["pieces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "runner")
+            .cloned()
+            .unwrap();
+        assert_eq!(runner["state"], serde_json::json!("on"), "{body}");
+        assert_eq!(runner["version"], serde_json::json!("9.9.9"), "{body}");
+        assert_eq!(runner["name"]["es"], serde_json::json!("Ejecutor en jaula"));
+        assert_eq!(runner["capabilities"], serde_json::json!(["coder", "exec"]));
+        assert!(runner["reason"].is_null(), "{body}");
+
+        drop(_runner_url);
         let _ = std::fs::remove_dir_all(&worktrees);
         let _ = std::fs::remove_file(&providers_path);
         let _ = std::fs::remove_file(&auth_path);
