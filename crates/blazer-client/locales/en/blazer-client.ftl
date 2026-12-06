@@ -1440,7 +1440,7 @@ help-cmd-mcp-detail = Manages Model Context Protocol servers. Subcommands: statu
 
 help-cmd-mode-title = /mode, /m
 help-cmd-mode-summary = Change mode or open the mode picker.
-help-cmd-mode-detail = Switches the agent's permission mode: ask, edit, auto, yolo, plan or chat. Without arguments it opens the mode picker. `auto` sends high-risk actions to the reviewer and, on Linux, runs shell commands in a bubblewrap jail; `yolo` asks nothing and is not jailed. Every session starts in `chat`.
+help-cmd-mode-detail = Switches the agent's permission mode: ask, edit, auto, yolo, plan or chat. Without arguments it opens the mode picker. `auto` sends high-risk actions to the reviewer and, on Linux, runs shell commands in a bubblewrap jail; `yolo` asks nothing and is not jailed.
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Change this session's model on the fly (other sessions keep theirs).
