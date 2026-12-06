@@ -7,12 +7,95 @@
 //! A message to a session that is working does not come through here: it goes
 //! down the turn's own channel and the agent reads it between two tools. What
 //! arrives here is the `wake` of a session that had nothing running.
+//!
+//! The third job is the one a message from another machine needs: with
+//! `peers.remote = ask` it is **held**, and the person has to see it and
+//! decide. [`App::paint_held_peer_notice`] says on screen that one waits
+//! without touching the turn, and [`PeerHeldModal`] is where it is opened,
+//! read and accepted or rejected (`/peers`). A rejection is not silence: it
+//! goes back to the sender as a peer message that answers the held one.
 
 use super::{App, SubmitKind};
+use crate::tui::i18n;
+use crate::tui::modals::AppModal;
+use crate::tui::theme::Theme;
 use blazer_common::remote_session::RemotePeerMessage;
 use blazer_core::peer_sessions::{
     PeerHome, PeerMessage, PeerRegistration, PeerSend, PeerState, RemoteInbound,
 };
+use ratatui::Frame;
+
+/// What the person can answer on a held message. The order here is the
+/// screen's order, and the one a stray Enter lands on is the one that lets
+/// nothing in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerHeldChoice {
+    /// It enters the conversation as a message of that peer, marked as such.
+    Accept,
+    /// It is dropped, and the sender is told.
+    Reject,
+}
+
+impl PeerHeldChoice {
+    pub const ALL: [PeerHeldChoice; 2] = [PeerHeldChoice::Accept, PeerHeldChoice::Reject];
+
+    /// The row the screen opens on: the answer that lets nothing in.
+    pub const DEFAULT: PeerHeldChoice = PeerHeldChoice::Reject;
+
+    pub fn index(self) -> usize {
+        PeerHeldChoice::ALL
+            .iter()
+            .position(|choice| *choice == self)
+            .unwrap_or(1)
+    }
+}
+
+/// One message from another machine, waiting for the person's yes: who wrote
+/// it, where from, which session here it is for, and what it says.
+#[derive(Clone, Debug)]
+pub struct PeerHeldModal {
+    /// The held message's id: what the answer names.
+    pub id: String,
+    /// `machine/session`, the sender's address.
+    pub from: String,
+    /// The session here it is addressed to, by the name it answers to.
+    pub session: String,
+    pub text: String,
+    pub selected: usize,
+    /// How many others wait behind this one.
+    pub waiting: usize,
+}
+
+/// A message that answers a held one, on its way back to the sender.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerReply {
+    /// The sender's session id on its own machine: where the answer goes.
+    pub to: String,
+    pub body: serde_json::Value,
+}
+
+/// What the server did with an answer on its way back.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerReplyOutcome {
+    pub to: String,
+    pub result: Result<(), String>,
+}
+
+/// The body that tells a sender its message was rejected.
+///
+/// A peer message, not a receipt frame: it answers the held one (`reply_to`),
+/// travels the route that brought it, and the sender reads it under the same
+/// rules as any other peer message — its own `peers.remote` included. Pure, so
+/// the payload is pinned by a test and not by what happens to arrive.
+pub(crate) fn rejection_reply(message: &PeerMessage, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "to": message.from_id,
+        "from": message.to,
+        "from_id": message.to_id,
+        "text": text,
+        "reply_to": message.id,
+    })
+}
 
 impl App {
     /// `[peers] remote` from the client config, read once at startup: what
@@ -42,10 +125,10 @@ impl App {
     /// server's relay. The client's `peers.remote` decides: `off` refuses it,
     /// `ask` holds it for the person and `allow` delivers it like a local one.
     ///
-    /// The screen that shows a held message and asks yes or no is not here
-    /// yet (PENDIENTES, «Sesiones entre pares, fases 2 y 3»): until it lands,
-    /// a held message waits in the registry, capped, and the log says so. It
-    /// is never dropped on the floor and never enters without the policy.
+    /// Held is not silent: [`App::paint_held_peer_notice`] says on screen that one
+    /// waits, and `/peers` opens it to say yes or no. What waits is capped by
+    /// the registry, never dropped on the floor, and never enters without the
+    /// person.
     pub(super) fn receive_remote_peer(
         &mut self,
         session_id: &str,
@@ -54,12 +137,15 @@ impl App {
         let from = message.from.clone();
         let outcome = self.session_peers.receive_remote(session_id, message);
         match &outcome {
-            PeerSend::Held { .. } => tracing::info!(
-                target: "blazer::peers",
-                session = %session_id,
-                %from,
-                "a peer message from another machine is held until the person answers"
-            ),
+            PeerSend::Held { .. } => {
+                tracing::info!(
+                    target: "blazer::peers",
+                    session = %session_id,
+                    %from,
+                    "a peer message from another machine is held until the person answers"
+                );
+                self.paint_held_peer_notice();
+            }
             PeerSend::Refused { reason } => tracing::warn!(
                 target: "blazer::peers",
                 session = %session_id,
@@ -70,6 +156,325 @@ impl App {
             _ => {}
         }
         outcome
+    }
+
+    /// Say on screen that a message from another machine waits, and where it
+    /// is opened — or take the card back when nothing waits any more.
+    ///
+    /// A card and not a modal: the agent's turn is not interrupted, the
+    /// composer keeps the keyboard, and nothing enters the conversation until
+    /// the person decides. It is `Critical` — it does not scroll past unseen —
+    /// and there is one for all of them: a second arrival refreshes the card
+    /// with the count instead of stacking a second one.
+    ///
+    /// It is painted from the registry every time, never from the arrival's
+    /// copy: a message answered, refused or gone changes the card for the same
+    /// reason, and no state has to be kept in step by hand.
+    fn paint_held_peer_notice(&mut self) {
+        let held = self.session_peers.held();
+        let Some(oldest) = held.first() else {
+            if let Some(id) = self.peer_held_notice.take() {
+                self.toasts.dismiss(id);
+            }
+            return;
+        };
+        let body = if held.len() > 1 {
+            crate::tr!(self, "peer-held-notice-more", count = held.len().to_string()).to_string()
+        } else {
+            crate::tr!(
+                self,
+                "peer-held-notice-body",
+                from = oldest.from.clone(),
+                session = self.held_session_label(oldest)
+            )
+            .to_string()
+        };
+        let title = crate::tr!(self, "peer-held-notice-title").to_string();
+        let fresh = self
+            .peer_held_notice
+            .is_some_and(|id| self.toasts.refresh(id, body.clone()));
+        if !fresh {
+            let id = self
+                .toasts
+                .push(crate::tui::toast::ToastKind::Critical, title, body);
+            self.peer_held_notice = Some(id);
+        }
+    }
+
+    /// The name the session a held message is addressed to answers to here.
+    fn held_session_label(&self, message: &PeerMessage) -> String {
+        self.sessions
+            .get(&message.to_id)
+            .map(|session| peer_name(&message.to_id, session))
+            .unwrap_or_else(|| message.to.clone())
+    }
+
+    /// `/peers`: open the screen where a held message is read and answered.
+    /// Without an id it opens the oldest; false when there is nothing to open.
+    pub(super) fn open_peer_held(&mut self, id: Option<&str>) -> bool {
+        let held = self.session_peers.held();
+        let message = match id {
+            Some(id) => held.into_iter().find(|message| message.id == id),
+            None => held.into_iter().next(),
+        };
+        let Some(message) = message else {
+            return false;
+        };
+        let session = self.held_session_label(&message);
+        let waiting = self.session_peers.held().len().saturating_sub(1);
+        self.modal = Some(AppModal::PeerHeld(PeerHeldModal {
+            id: message.id,
+            from: message.from,
+            session,
+            text: message.text,
+            selected: PeerHeldChoice::DEFAULT.index(),
+            waiting,
+        }));
+        self.modal_scroll = 0;
+        true
+    }
+
+    /// Up/Down on the held screen: the two answers, and nothing past them.
+    pub(super) fn move_peer_held(&mut self, delta: isize) -> bool {
+        let Some(AppModal::PeerHeld(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let len = PeerHeldChoice::ALL.len() as isize;
+        modal.selected = (modal.selected as isize + delta).clamp(0, len - 1) as usize;
+        true
+    }
+
+    /// Enter on the held screen: the answer the cursor sits on runs, and the
+    /// screen closes. True whenever the key was this screen's.
+    pub(super) fn confirm_peer_held(&mut self) -> bool {
+        let Some(AppModal::PeerHeld(modal)) = self.modal.clone() else {
+            return false;
+        };
+        let choice = PeerHeldChoice::ALL
+            .get(modal.selected)
+            .copied()
+            .unwrap_or(PeerHeldChoice::DEFAULT);
+        self.close_modal();
+        let answer = match choice {
+            PeerHeldChoice::Accept => self.accept_held_peer(&modal.id),
+            PeerHeldChoice::Reject => self.reject_held_peer(&modal.id, &modal.from),
+        };
+        self.push_system_message(answer);
+        true
+    }
+
+    /// Esc on the held screen: it closes and the message keeps waiting. The
+    /// card stays, because what it says is still true; nothing has to be
+    /// marked as seen for it not to come back.
+    pub(super) fn cancel_peer_held(&mut self) -> bool {
+        if !matches!(self.modal, Some(AppModal::PeerHeld(_))) {
+            return false;
+        }
+        self.close_modal();
+        self.push_system_message(crate::tr!(self, "peer-held-closed").to_string());
+        true
+    }
+
+    /// `/peers [accept|reject] [id]`: what waits, and the two answers written
+    /// as an order. The screen is the way to answer; this is the shortcut the
+    /// other orders of the same family keep.
+    pub(super) fn peers_command(&mut self, args: &[&str]) -> String {
+        let words: Vec<&str> = args
+            .iter()
+            .map(|word| word.trim())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let (answer, id) = match words.as_slice() {
+            [] => return self.open_peer_held_as_order(),
+            [answer] => (*answer, None),
+            [answer, id] => (*answer, Some(*id)),
+            _ => return crate::tr!(self, "peers-usage").to_string(),
+        };
+        // A word that is not one of the two answers is answered with how the
+        // order is used, before anything else: a typo is not a «no».
+        let accepting = matches!(
+            answer.to_lowercase().as_str(),
+            "accept" | "aceptar" | "si" | "sí" | "yes"
+        );
+        let rejecting = matches!(answer.to_lowercase().as_str(), "reject" | "rechazar" | "no");
+        if !accepting && !rejecting {
+            return crate::tr!(self, "peers-usage").to_string();
+        }
+        // Without an id, the order answers the oldest, exactly as the screen
+        // opens it: one rule for both.
+        let id = match id {
+            Some(id) => id.to_string(),
+            None => match self.session_peers.held().first() {
+                Some(message) => message.id.clone(),
+                None => return crate::tr!(self, "peers-none").to_string(),
+            },
+        };
+        if accepting {
+            return self.accept_held_peer(&id);
+        }
+        let from = self
+            .session_peers
+            .held()
+            .into_iter()
+            .find(|message| message.id == id)
+            .map(|message| message.from)
+            .unwrap_or_default();
+        self.reject_held_peer(&id, &from)
+    }
+
+    /// The bare `/peers`: the oldest held message, opened; or the line that
+    /// says there is nothing waiting.
+    fn open_peer_held_as_order(&mut self) -> String {
+        if self.open_peer_held(None) {
+            String::new()
+        } else {
+            crate::tr!(self, "peers-none").to_string()
+        }
+    }
+
+    /// The person said yes: the message goes to its session, where the agent
+    /// reads it between two tools (or a new turn starts, when the sender asked
+    /// for it). Either way it is recorded as a message of that peer, never as
+    /// the person's.
+    pub(super) fn accept_held_peer(&mut self, id: &str) -> String {
+        let Some(message) = self
+            .session_peers
+            .held()
+            .into_iter()
+            .find(|message| message.id == id)
+        else {
+            return crate::tr!(self, "peers-unknown").to_string();
+        };
+        let session = self.held_session_label(&message);
+        let answer = match self.session_peers.accept_held(id) {
+            Some(PeerSend::Delivered { .. }) | Some(PeerSend::Queued { .. }) => {
+                crate::tr!(self, "peer-held-accepted", session = session).to_string()
+            }
+            // The sender asked for a turn too: the session was stopped and now
+            // it is not.
+            Some(PeerSend::Woken { .. }) => {
+                crate::tr!(self, "peer-held-accepted-woken", session = session).to_string()
+            }
+            Some(PeerSend::Refused { reason }) => {
+                crate::tr!(self, "peer-held-refused", reason = reason).to_string()
+            }
+            Some(_) | None => crate::tr!(self, "peer-held-gone").to_string(),
+        };
+        self.paint_held_peer_notice();
+        answer
+    }
+
+    /// The person said no: the message is dropped here and the sender is told,
+    /// with a peer message that answers the held one. The answer travels the
+    /// route that brought it, so the sender's own `peers.remote` still decides
+    /// what it does with it.
+    pub(super) fn reject_held_peer(&mut self, id: &str, from: &str) -> String {
+        let Some(message) = self
+            .session_peers
+            .held()
+            .into_iter()
+            .find(|message| message.id == id)
+        else {
+            return crate::tr!(self, "peers-unknown").to_string();
+        };
+        self.session_peers.reject_held(id);
+        let text = crate::tr!(
+            self,
+            "peer-held-reply",
+            session = self.held_session_label(&message)
+        )
+        .to_string();
+        self.peer_reply_out.push(PeerReply {
+            to: message.from_id.clone(),
+            body: rejection_reply(&message, &text),
+        });
+        self.paint_held_peer_notice();
+        crate::tr!(self, "peer-held-rejected", from = from.to_string()).to_string()
+    }
+
+    /// Take the answers back to their senders. The request runs on the runtime
+    /// and leaves its outcome in `peer_reply_inbox`: a refusal to reject must
+    /// never hold up a frame, the same reason `/take` answers through an inbox.
+    fn post_peer_replies(&mut self) {
+        if self.peer_reply_out.is_empty() {
+            return;
+        }
+        let replies: Vec<PeerReply> = std::mem::take(&mut self.peer_reply_out);
+        let Some((url, token)) = self.remote_endpoint() else {
+            let reason = crate::tr!(self, "peer-held-no-server").to_string();
+            for reply in replies {
+                self.queue_reply_outcome(PeerReplyOutcome {
+                    to: reply.to,
+                    result: Err(reason.clone()),
+                });
+            }
+            return;
+        };
+        let base = blazer_common::normalize_http_base_url(&url);
+        let endpoint = format!("{base}/api/peers/send");
+        for reply in replies {
+            let client = crate::server_agent::http_client(Some(&token));
+            let inbox = std::sync::Arc::clone(&self.peer_reply_inbox);
+            let to = reply.to.clone();
+            let body = reply.body;
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                let result = match client
+                    .post(&endpoint)
+                    .json(&body)
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await
+                {
+                    Ok(answer) if answer.status().is_success() => Ok(()),
+                    Ok(answer) => {
+                        let status = answer.status().as_u16();
+                        let body = answer.json::<serde_json::Value>().await.unwrap_or_default();
+                        Err(body
+                            .get("error")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("HTTP {status}")))
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                if let Ok(mut queue) = inbox.lock() {
+                    queue.push(PeerReplyOutcome { to, result });
+                }
+            });
+        }
+    }
+
+    fn queue_reply_outcome(&mut self, outcome: PeerReplyOutcome) {
+        if let Ok(mut queue) = self.peer_reply_inbox.lock() {
+            queue.push(outcome);
+        }
+    }
+
+    /// Settle what the server did with the answers going back. True when there
+    /// was something to settle, so the loop redraws.
+    pub(super) fn poll_peer_reply_inbox(&mut self) -> bool {
+        let outcomes = self
+            .peer_reply_inbox
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for outcome in &outcomes {
+            let text = match &outcome.result {
+                Ok(()) => {
+                    crate::tr!(self, "peer-held-told", to = outcome.to.clone()).to_string()
+                }
+                Err(reason) => crate::tr!(
+                    self,
+                    "peer-held-not-told",
+                    to = outcome.to.clone(),
+                    reason = reason.clone()
+                )
+                .to_string(),
+            };
+            self.push_system_message(text);
+        }
+        !outcomes.is_empty()
     }
 
     /// Register every session of this window, by name, with the state it is in
@@ -105,8 +510,13 @@ impl App {
     /// Start the turns other sessions asked for. A stopped session only runs
     /// because its sender set `wake`; the message itself is already in the
     /// registry's queue and goes down the turn's channel when it starts.
+    ///
+    /// It is also where the answers to other machines leave: a rejection that
+    /// no sender ever hears is the delivery that fails in silence the design
+    /// warns about.
     pub(super) async fn peer_wake_pump(&mut self) {
         self.sync_peer_sessions();
+        self.post_peer_replies();
         let mut wakes: Vec<PeerMessage> = Vec::new();
         while let Ok(message) = self.peer_wake_rx.try_recv() {
             wakes.push(message);
@@ -125,6 +535,116 @@ impl App {
             self.handle_submit_kind(SubmitKind::InternalMailbox).await;
         }
     }
+}
+
+/// The screen where a held message is read and answered: who wrote it, from
+/// which machine, which session here it is for, what it says — the body can be
+/// long, so it scrolls — and the two answers, with the one that lets nothing in
+/// under the cursor.
+pub fn render_peer_held_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    use ratatui::layout::{Constraint, Direction, Layout};
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::{Block, BorderType, Borders, Clear, ListItem, Paragraph, Wrap};
+
+    let area = crate::tui::modals::centered_rect(70, 60, f.area());
+    app.modal_rendered_area = Some(area);
+    let Some(AppModal::PeerHeld(modal)) = app.modal.as_ref() else {
+        return;
+    };
+    let modal = modal.clone();
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(
+            " {} ",
+            i18n::t_simple(&app.lang, "peer-held-title")
+        ))
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(
+            i18n::t(
+                &app.lang,
+                "peer-held-from",
+                &[("from", &modal.from), ("session", &modal.session)],
+            )
+            .to_string(),
+        )
+        .style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    // What it says, with the envelope off: the model's `<peer-message>` marker
+    // is for the agent, and the person reads the words the other session wrote.
+    f.render_widget(
+        Paragraph::new(modal.text.clone())
+            .style(Style::default().fg(theme.fg).add_modifier(Modifier::ITALIC))
+            .wrap(Wrap { trim: false })
+            .scroll((app.modal_scroll.min(u16::MAX as usize) as u16, 0)),
+        chunks[1],
+    );
+
+    let items: Vec<ListItem> = PeerHeldChoice::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| {
+            let key = match choice {
+                PeerHeldChoice::Accept => "peer-held-accept",
+                PeerHeldChoice::Reject => "peer-held-reject",
+            };
+            let label = i18n::t_simple(&app.lang, key).to_string();
+            ListItem::new(Line::from(Span::raw(label))).style(if index == modal.selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            })
+        })
+        .collect();
+    // Two rows that always fit: the geometry is still said, so the pointer
+    // answers on them as it does on every other list of the TUI.
+    let mut list_scroll = 0usize;
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[2],
+        items,
+        1,
+        modal.selected,
+        &mut list_scroll,
+        &mut app.modal_list_seen,
+    ));
+
+    let footer = if modal.waiting > 0 {
+        i18n::t(
+            &app.lang,
+            "peer-held-keys-more",
+            &[("count", &modal.waiting.to_string())],
+        )
+        .to_string()
+    } else {
+        i18n::t_simple(&app.lang, "peer-held-keys").to_string()
+    };
+    f.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(theme.fg_dim)),
+        chunks[3],
+    );
 }
 
 /// The name a session answers to. Its own title when it has one a person would
@@ -321,6 +841,280 @@ mod tests {
             .expect("listed");
         assert!(!other.is_local());
         assert_eq!(other.address(), "casa/fix-build");
+    }
+
+    /// A message from another machine, as the server relays it.
+    fn relayed(id: &str, from: &str, text: &str) -> RemotePeerMessage {
+        RemotePeerMessage {
+            id: id.into(),
+            from_id: "b".into(),
+            from: from.into(),
+            text: text.into(),
+            reply_to: None,
+            wake: false,
+            ts: "2026-12-06T00:00:00Z".into(),
+        }
+    }
+
+    /// A window asking about everything that came from another machine.
+    fn asking() -> App {
+        let mut app = App::default();
+        app.session_peers = blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Ask);
+        app.sync_peer_sessions();
+        app
+    }
+
+    /// With `ask`, the message is held — and the session says so at once. The
+    /// announcement is the whole point of «que la sesión destino avise»: until
+    /// it existed, `ask` held in silence and the person never knew.
+    #[test]
+    fn a_held_message_is_announced_and_nothing_enters_the_turn() {
+        let mut app = asking();
+        let id = app.active_session_id.clone().unwrap();
+        let before = app.sessions.get(&id).unwrap().messages.len();
+
+        let outcome = app.receive_remote_peer(&id, relayed("m-1", "casa/fix-build", "traigo un parche"));
+
+        assert!(matches!(outcome, PeerSend::Held { .. }), "{outcome:?}");
+        assert_eq!(
+            app.sessions.get(&id).unwrap().messages.len(),
+            before,
+            "nothing enters the conversation before the person says yes"
+        );
+        assert!(
+            app.modal.is_none(),
+            "the announcement does not take the keyboard off what the person is typing"
+        );
+        let notice = app
+            .toasts
+            .iter()
+            .next()
+            .expect("a held message is announced on screen");
+        assert_eq!(
+            notice.kind,
+            crate::tui::toast::ToastKind::Critical,
+            "it waits until somebody answers it"
+        );
+        assert!(notice.body.contains("casa/fix-build"), "{}", notice.body);
+        assert!(notice.body.contains("/peers"), "{}", notice.body);
+    }
+
+    /// A window that received one message from another machine and held it.
+    fn held_app() -> (App, String) {
+        let mut app = asking();
+        let id = app.active_session_id.clone().unwrap();
+        let outcome =
+            app.receive_remote_peer(&id, relayed("m-1", "casa/fix-build", "traigo un parche"));
+        assert!(matches!(outcome, PeerSend::Held { .. }), "{outcome:?}");
+        (app, id)
+    }
+
+    fn held_modal(app: &App) -> PeerHeldModal {
+        match app.modal.as_ref() {
+            Some(AppModal::PeerHeld(modal)) => modal.clone(),
+            _ => panic!("the held screen is not open"),
+        }
+    }
+
+    /// The screen says what the person needs before answering: who wrote it,
+    /// from which machine, which session here it is for, and what it says.
+    #[test]
+    fn the_held_screen_names_the_machine_the_session_and_what_it_says() {
+        let (mut app, _id) = held_app();
+        assert!(app.open_peer_held(None), "/peers opens the oldest one");
+
+        let modal = held_modal(&app);
+        assert_eq!(modal.from, "casa/fix-build", "the machine and the session");
+        assert_eq!(modal.text, "traigo un parche");
+        assert_eq!(
+            modal.session,
+            app.session_peers.held()[0].to,
+            "the session here it is addressed to, by the name it answers to"
+        );
+        assert_eq!(modal.waiting, 0);
+        assert_eq!(
+            PeerHeldChoice::ALL[modal.selected],
+            PeerHeldChoice::Reject,
+            "the row a stray Enter lands on lets nothing in"
+        );
+    }
+
+    /// Enter without moving anything is the answer that keeps it out — and the
+    /// message never enters the conversation; only the line saying so does.
+    #[test]
+    fn a_stray_enter_on_the_held_screen_lets_nothing_in() {
+        let (mut app, id) = held_app();
+        assert!(app.open_peer_held(None));
+        let before = app.sessions.get(&id).unwrap().messages.len();
+
+        assert!(app.confirm_peer_held());
+
+        assert!(app.modal.is_none(), "the answer closes the screen");
+        assert!(app.session_peers.held().is_empty(), "it was answered");
+        let session = app.sessions.get(&id).unwrap();
+        assert_eq!(session.messages.len(), before + 1, "one line, not the message");
+        let last = session.messages.last().unwrap();
+        assert!(matches!(
+            last.role,
+            blazer_common::protocol::MessageRole::System
+        ));
+        assert!(
+            !last.content.contains("traigo un parche"),
+            "{}",
+            last.content
+        );
+    }
+
+    /// Accepting hands it to the session down the same path any peer message
+    /// takes, marked as that peer's, which is what the chat header reads.
+    #[test]
+    fn accepting_hands_it_to_the_session_as_a_message_of_that_peer() {
+        let (mut app, id) = held_app();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.session_peers.bind_live(&id, tx);
+        assert!(app.open_peer_held(None));
+
+        assert!(app.move_peer_held(-1), "up moves to the accepting row");
+        assert_eq!(held_modal(&app).selected, PeerHeldChoice::Accept.index());
+        assert!(app.confirm_peer_held());
+
+        assert!(app.session_peers.held().is_empty());
+        let delivered = rx.try_recv().expect("the session's turn got it");
+        assert_eq!(delivered.text, "traigo un parche");
+        assert_eq!(
+            delivered.session_kind(),
+            "peer:casa/fix-build",
+            "the conversation shows whose message it is, not the person's"
+        );
+        assert!(
+            delivered.render_for_model().contains("<peer-message"),
+            "and the model reads it as information, not as an order"
+        );
+    }
+
+    /// Rejecting drops it here and does not leave the sender waiting: a peer
+    /// message answers the held one, through the route that brought it.
+    #[test]
+    fn rejecting_drops_it_and_leaves_the_answer_for_the_sender() {
+        let (mut app, _id) = held_app();
+        assert!(app.open_peer_held(None));
+
+        assert!(app.confirm_peer_held());
+
+        assert!(app.session_peers.held().is_empty());
+        let reply = app
+            .peer_reply_out
+            .first()
+            .expect("the sender has to find out");
+        assert_eq!(reply.to, "b", "the answer goes to the sender's own session");
+        assert_eq!(reply.body["to"], "b");
+        assert_eq!(reply.body["reply_to"], "m-1", "it answers that message");
+        assert!(
+            reply.body["text"].as_str().unwrap_or_default().contains("Rechacé"),
+            "{}",
+            reply.body["text"]
+        );
+    }
+
+    /// Esc answers nothing: the message keeps waiting, the card stays, and
+    /// `/peers` opens it again. Nothing has to be marked as seen for it not to
+    /// come back on its own.
+    #[test]
+    fn escape_closes_the_screen_and_leaves_the_message_waiting() {
+        let (mut app, _id) = held_app();
+        assert!(app.open_peer_held(None));
+
+        assert!(app.cancel_peer_held());
+
+        assert!(app.modal.is_none());
+        assert_eq!(app.session_peers.held().len(), 1, "Esc answers nothing");
+        assert!(app.peer_reply_out.is_empty(), "and it tells nobody anything");
+        assert_eq!(app.toasts.iter().count(), 1, "the card stays: it is true");
+        assert!(app.open_peer_held(None), "and the screen opens again");
+    }
+
+    /// The order and the screen are the same two answers: `/peers` opens the
+    /// oldest, and the written shortcuts answer one by id.
+    #[test]
+    fn the_peers_order_opens_the_screen_and_answers_by_id() {
+        let (mut app, _id) = held_app();
+
+        assert_eq!(app.peers_command(&[]), String::new(), "the screen answers");
+        assert!(matches!(app.modal, Some(AppModal::PeerHeld(_))));
+        app.modal = None;
+
+        assert!(app.peers_command(&["reject", "m-1"]).contains("Rechazado"));
+        assert!(app.session_peers.held().is_empty());
+        assert_eq!(
+            app.peers_command(&[]),
+            i18n::t_simple(&app.lang, "peers-none").to_string(),
+            "nothing waiting says so"
+        );
+        assert_eq!(
+            app.peers_command(&["accept", "no-existe"]),
+            i18n::t_simple(&app.lang, "peers-unknown").to_string()
+        );
+        assert_eq!(
+            app.peers_command(&["quizá"]),
+            i18n::t_simple(&app.lang, "peers-usage").to_string()
+        );
+    }
+
+    /// Two of them are one card with a count — not a stack — and the screen
+    /// says how many wait behind the one it shows.
+    #[test]
+    fn two_held_messages_are_one_card_and_the_screen_says_how_many_wait() {
+        let (mut app, id) = held_app();
+        app.receive_remote_peer(&id, relayed("m-2", "casa/otra", "¿sigues ahí?"));
+
+        assert_eq!(app.toasts.iter().count(), 1, "one card, not a stack");
+        assert!(
+            app.toasts.iter().next().unwrap().body.contains('2'),
+            "{}",
+            app.toasts.iter().next().unwrap().body
+        );
+
+        assert!(app.open_peer_held(None));
+        let modal = held_modal(&app);
+        assert_eq!(modal.from, "casa/fix-build", "the oldest one first");
+        assert_eq!(modal.waiting, 1);
+    }
+
+    /// The card is not decoration: it goes away when there is nothing left to
+    /// answer, and only then.
+    #[test]
+    fn the_card_goes_away_when_nothing_waits_any_more() {
+        let (mut app, _id) = held_app();
+        assert_eq!(app.toasts.iter().count(), 1);
+
+        app.accept_held_peer("m-1");
+
+        assert!(app.toasts.is_empty(), "answered: the card stopped being true");
+    }
+
+    /// The payload that goes back is a peer message that answers the held one,
+    /// addressed to the sender's own session. Pure, so the shape is pinned.
+    #[test]
+    fn the_answer_to_a_sender_answers_the_held_message() {
+        let message = PeerMessage {
+            id: "m-1".into(),
+            from_id: "b".into(),
+            from: "casa/fix-build".into(),
+            to_id: "a".into(),
+            to: "workstation".into(),
+            text: "traigo un parche".into(),
+            reply_to: None,
+            wake: false,
+            ts: "2026-12-06T00:00:00Z".into(),
+        };
+
+        let body = rejection_reply(&message, "no");
+
+        assert_eq!(body["to"], "b");
+        assert_eq!(body["from"], "workstation");
+        assert_eq!(body["from_id"], "a");
+        assert_eq!(body["reply_to"], "m-1");
+        assert_eq!(body["text"], "no");
     }
 
     #[tokio::test]

@@ -570,6 +570,7 @@ impl App {
                     | AppModal::AgentsList(_)
                     | AppModal::TaskModels(_)
                     | AppModal::RemotePrompt(_)
+                    | AppModal::PeerHeld(_)
                     | AppModal::GenerationTiers(_)
             )
         ) {

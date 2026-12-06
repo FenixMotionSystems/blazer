@@ -108,6 +108,7 @@ pub enum SyncCommand {
     Lang,
     Remote,
     Take,
+    Peers,
     Deck,
 }
 
@@ -711,6 +712,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Take),
+    },
+    CommandSpec {
+        // The messages from other machines that `[peers] remote = "ask"` is
+        // holding: `/peers` opens the oldest one and its two answers are the
+        // rows. Loose, like `/take`, and never sent to the model.
+        name: "peers",
+        short: "peers",
+        aliases: &[],
+        desc: "cmddesc-peers",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Peers),
     },
 ];
 
@@ -1882,6 +1896,7 @@ mod command_wiring_tests {
                             | SyncCommand::Lang
                             | SyncCommand::Remote
                             | SyncCommand::Take
+                            | SyncCommand::Peers
                             | SyncCommand::Deck
                     ));
                 }

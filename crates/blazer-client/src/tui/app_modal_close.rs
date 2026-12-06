@@ -30,6 +30,8 @@ impl App {
         } else if self.cancel_remote_prompt() {
             // The remote control's question closed; the
             // orders it stands for still answer it.
+        } else if self.cancel_peer_held() {
+            // A message from another machine: closes and keeps waiting.
         } else if self.cancel_tools_modal() {
         } else if let Some(AppModal::SwarmSpawnApproval(m)) = self.modal.clone() {
             let tool_id = m.tool_id.clone();

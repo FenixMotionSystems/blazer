@@ -804,6 +804,9 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
         if self.confirm_remote_prompt() {
             return true;
         }
+        if self.confirm_peer_held() {
+            return true;
+        }
         if let Some(AppModal::ImagePreview(ref path)) = self.modal.clone() {
             open_image_externally(path);
             return true;
@@ -1244,6 +1247,11 @@ where
             needs_redraw = true;
         }
         if app.poll_remote_take_inbox() {
+            needs_redraw = true;
+        }
+        // A rejected message from another machine told its sender; the answer
+        // the server gave lands here.
+        if app.poll_peer_reply_inbox() {
             needs_redraw = true;
         }
         // `/take` between two windows of this machine (D2): the request this
@@ -3194,6 +3202,8 @@ where
                                         continue;
                                     } else if app.move_remote_prompt(-1) {
                                         continue;
+                                    } else if app.move_peer_held(-1) {
+                                        continue;
                                     } else if app.move_tools_selection(-1) {
                                         continue;
                                     } else if app.move_agents_list_selection(-1) {
@@ -3293,6 +3303,8 @@ where
                                     } else if app.move_theme_picker_selection(1) {
                                         continue;
                                     } else if app.move_rewind_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_peer_held(1) {
                                         continue;
                                     } else if app.move_tools_selection(1) {
                                         continue;
