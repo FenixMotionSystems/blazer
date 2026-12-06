@@ -95,6 +95,14 @@ theme = "default"
 # skills_enabled = true
 # Read-only import of Claude Code skills and memory. Absent = on.
 # claude_code_skills_enabled = true
+# What the top bar shows. Absent is the bar of today: the money this
+# conversation has spent, and no branch. `branch = true` paints `⎇ <branch>`
+# beside the folder — read in the background every two seconds, never in a
+# frame — and `spend = false` gives the columns the price was holding back to
+# the title and the folder. See `docs/configuration.md`.
+# [ui.bar]
+# spend = false
+# branch = true
 
 # ─── which model handles which task ─────────────────────────────────────────
 # Split by connection mode on purpose: a provider id only means something

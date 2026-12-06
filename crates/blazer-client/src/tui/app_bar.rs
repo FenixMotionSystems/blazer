@@ -291,6 +291,30 @@ mod tests {
         );
     }
 
+    /// The switch applies with no runtime around (a test, an embedder): the
+    /// settings are read, nothing is spawned and nothing panics. The file is the
+    /// one `find_client_config_path` resolves — never `~` mounted by hand —
+    /// which is what lets a suite point it at a temp file instead of reading the
+    /// real `client.toml` of whoever runs the tests.
+    #[test]
+    fn the_tick_reads_the_resolved_file_and_spawns_nothing_without_a_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[ui.bar]\nbranch = true\n").expect("the fixture");
+        let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
+
+        let mut app = App::default();
+        assert!(app.tick_bar_task(), "the switch is news: ask for a repaint");
+        assert!(
+            app.bar.prefs.branch,
+            "read from the file the resolver named"
+        );
+        assert_eq!(
+            app.bar.branch, None,
+            "no runtime: nothing was read, so nothing is painted"
+        );
+    }
+
     /// `git` for the fixture, without the machine's own config (the same rule
     /// `app_review`'s fixture follows).
     fn git(dir: &std::path::Path, args: &[&str]) -> bool {
