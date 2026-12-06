@@ -1553,20 +1553,23 @@ mod tests {
             ts: "2026-12-06T00:00:00Z".into(),
         };
 
+        // What the surface sends is the English the model on the other side
+        // reads, so that is what this carries.
+        let refusal = off_refusal_text("workstation");
         let answer = registry
-            .remote_refusal("a", &message, "aquí no entra sin un sí de la persona")
+            .remote_refusal("a", &message, &refusal)
             .expect("off owes an answer");
 
         assert_eq!(answer["to"], "b", "it goes to the session that wrote");
         assert_eq!(answer["from"], "workstation");
         assert_eq!(answer["from_id"], "a");
         assert_eq!(answer["reply_to"], "m-1", "it answers the refused one");
-        assert_eq!(answer["text"], "aquí no entra sin un sí de la persona");
+        assert_eq!(answer["text"], refusal.as_str());
 
         registry.set_remote_policy(RemoteInbound::Ask);
         assert!(
             registry
-                .remote_refusal("a", &message, "no")
+                .remote_refusal("a", &message, &refusal)
                 .is_none(),
             "ask holds it: nobody is owed an answer yet"
         );

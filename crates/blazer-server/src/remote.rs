@@ -2835,8 +2835,11 @@ mod tests {
             PeerSend::Refused { .. }
         ));
         assert!(live_rx.try_recv().is_err(), "off means it does not enter");
+        // The body is the English the client composes: the sender's model
+        // reads it on the other side of the relay.
+        let refusal_text = blazer_core::peer_sessions::off_refusal_text("oficina/fix-build");
         let answer = b
-            .remote_refusal("b-session", &message, "aquí no entra sin un sí de la persona")
+            .remote_refusal("b-session", &message, &refusal_text)
             .expect("off owes the sender an answer");
         let posted = reqwest::Client::new()
             .post(format!("{base}/api/peers/send"))
@@ -2856,7 +2859,13 @@ mod tests {
         assert_eq!(session_id, "a-session");
         assert_eq!(refusal.from, "oficina/fix-build");
         assert_eq!(refusal.reply_to.as_deref(), Some(outbound.id.as_str()));
-        assert!(refusal.text.contains("aquí no entra"), "{}", refusal.text);
+        assert!(
+            refusal
+                .text
+                .contains("this machine does not take messages from other machines"),
+            "{}",
+            refusal.text
+        );
     }
 
     /// The message as the client's relay carries it: the registry's message
