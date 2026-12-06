@@ -131,8 +131,12 @@ file. Close and reopen it to use the new one. If the release carries no
 manifest, nothing is installed: a download nobody can vouch for is not worth
 the convenience.
 
-Running `install.sh` / `install.ps1` again does the same thing and is safe: the
-new file is staged beside the old one and renamed over it.
+Running `install.sh` / `install.ps1` again does the same thing and is safe on
+both: the new file is staged beside the old one and renamed over it, so a run
+that dies halfway leaves the binary that worked. On Windows the last step is the
+one the system refuses — a program that is running cannot be renamed over — so
+close Blazer first; the old `blazer.exe` is left whole and the installer says
+how to finish.
 
 Only the newest **published** release is visible. A draft or a pre-release
 does not exist as far as `update` is concerned.

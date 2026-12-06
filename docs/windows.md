@@ -20,11 +20,14 @@ rights. The variables it reads (`BLAZER_VERSION`, `BLAZER_INSTALL_DIR`,
 are the ones in [`install.md`](install.md#options); every other variable Blazer
 reads is in [`environment.md`](environment.md).
 
-**Close Blazer before installing over it.** Windows will not let a file be
-replaced while a program is running, and the installer copies straight over
-`blazer.exe`: if one is open it stops and tells you to close it, rather than
-leaving half a copy behind. It checks the download against the release's
-`SHA256SUMS` first and installs nothing if the hash does not match.
+**Close Blazer before installing over it.** The installer stages the new file
+beside `blazer.exe` and renames it into place, the way `install.sh` does, so a
+run that dies halfway leaves the binary that worked. What Windows refuses is
+that last rename: a program that is running cannot be replaced. If one is open
+the installer stops, tells you to close it, and removes the staged copy it made
+— nothing is written over the `blazer.exe` you have. It checks the download
+against the release's `SHA256SUMS` before touching anything, and the staged copy
+again once it sits beside the target.
 
 From source, with the Rust toolchain and MSVC:
 

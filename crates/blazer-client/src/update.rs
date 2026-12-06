@@ -656,6 +656,41 @@ mod tests {
         }
     }
 
+    /// Installing again has to be safe on both platforms, and "safe" is one
+    /// rule: the new file is prepared beside the target and renamed over it, so
+    /// a run that dies halfway never leaves half a program where the working
+    /// one was. `install.sh` does that (`.blazer.new.$$` and `mv -f`); the
+    /// PowerShell one used to copy straight onto `blazer.exe`, and no reader of
+    /// the script could tell. It is a rule about the text of two scripts, so it
+    /// is read here.
+    #[test]
+    fn both_installers_stage_beside_the_target_instead_of_writing_over_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shell = std::fs::read_to_string(root.join("install.sh")).unwrap();
+        let powershell = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+
+        assert!(
+            shell.contains(".blazer.new.") && shell.contains("mv -f"),
+            "install.sh dejó de preparar el binario al lado y renombrarlo"
+        );
+
+        // `Copy-Item` sobre `$target` escribe mientras copia: si falla a mitad,
+        // el `blazer.exe` que funcionaba ya no está. Solo un rename puede tocar
+        // el binario instalado.
+        for (number, line) in powershell.lines().enumerate() {
+            if line.contains("Copy-Item") && line.contains("$target") {
+                panic!(
+                    "install.ps1 escribe sobre $target con Copy-Item (línea {}): {line}",
+                    number + 1
+                );
+            }
+        }
+        assert!(
+            powershell.contains("Move-Item"),
+            "install.ps1 no renombra el fichero preparado sobre el destino"
+        );
+    }
+
     /// `asset_name_for` and `asset_name` are one rule: the platform pairs the
     /// release builds must give the names the release says it gives.
     #[test]
