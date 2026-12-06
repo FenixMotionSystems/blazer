@@ -521,6 +521,11 @@ struct RemoteToolExecuteResponse {
     output: String,
     #[serde(default)]
     error: Option<String>,
+    /// The connector of this server that answered 401, when that is why the
+    /// call failed: the login that fixes it happens in the web, so a client has
+    /// to be able to say where instead of showing a bare status (lote 119).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sign_in_required: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -2366,8 +2371,8 @@ struct WebSocketAuthQuery {
 }
 
 /// Tells this connection about MCP servers changing state, for as long as it is
-/// open. A server already down is told at once: that event went by before
-/// anyone was connected to hear it.
+/// open. A server already down is told at once, and so is one waiting for a
+/// sign-in: those events went by before anyone was connected to hear them.
 fn forward_mcp_status(
     manager: &blazer_mcp::McpConnectionManager,
     tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
@@ -2383,6 +2388,16 @@ fn forward_mcp_status(
                 server,
                 state: "down".to_string(),
                 detail,
+            },
+        );
+    }
+    for server in manager.sign_in_servers() {
+        send(
+            &tx,
+            ServerMessage::McpStatus {
+                server,
+                state: "signin".to_string(),
+                detail: String::new(),
             },
         );
     }
@@ -2409,11 +2424,20 @@ fn forward_mcp_status(
                     state: "down".to_string(),
                     detail: error,
                 },
-                // A connector asking for a sign-in is a TUI's news for now: the
-                // browser comes back to a loopback port of the person's machine,
-                // and the web has no route of its own to return to yet (the
-                // plan is written down in the lote's report).
-                Ok(_) => continue,
+                // The server's own connectors come back to this server's
+                // `/api/mcp/oauth/callback`, so a sign-in is this browser's news
+                // too: the Connectors screen offers the button the moment the
+                // 401 arrives, instead of at the next reload (lote 119).
+                Ok(blazer_mcp::McpEvent::AuthRequired { server }) => ServerMessage::McpStatus {
+                    server,
+                    state: "signin".to_string(),
+                    detail: String::new(),
+                },
+                Ok(blazer_mcp::McpEvent::Authenticated { server }) => ServerMessage::McpStatus {
+                    server,
+                    state: "authenticated".to_string(),
+                    detail: String::new(),
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
@@ -6123,9 +6147,21 @@ mod project_root_tests {
     /// Minimal `AppState` for tests that only need `state.config.storage.worktrees_dir`
     /// to point at a given directory — mirrors `agentes.rs`'s `test_state_with_worktrees_dir`.
     pub(crate) fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
+        // Closed, which is what `Config::default()` says: a backend that may not
+        // go out. A test about reaching a connector over the network asks for
+        // the open one.
+        test_state_with_outbound(worktrees_dir, false)
+    }
+
+    /// The same, with the closed mode as the test needs it (`backend.allow_outbound_api`).
+    pub(crate) fn test_state_with_outbound(
+        worktrees_dir: &std::path::Path,
+        allow_outbound: bool,
+    ) -> crate::AppState {
         use tokio::sync::RwLock;
 
         let mut config = crate::config::Config::default();
+        config.backend.allow_outbound_api = allow_outbound;
         config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
         // Sessions too: a test that writes one (a remote copy, an import) must
         // not land in `./data/sessions` under the crate, where the next test
