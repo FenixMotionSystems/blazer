@@ -510,7 +510,13 @@ mod tests {
         // (On a laptop the session's own delegated cgroup is used when the
         // root of cgroupfs belongs to root, so this can succeed outside the
         // container.)
-        match setup_run_cgroup("test-cgroup-probe") {
+        //
+        // The run id is the test's own: `blazer-snippets/<id>` is one folder for
+        // the whole machine, and a second copy of this suite (another worktree,
+        // another Vibe) used to take it and leave this one in \"degraded mode\" —
+        // green without having checked a cap (seen 06-12 in 1 of 5 passes).
+        let run_id = format!("test-cgroup-probe-{}", std::process::id());
+        match setup_run_cgroup(&run_id) {
             None => eprintln!("no writable cgroup here: degraded mode asserted"),
             Some(cg) => {
                 let pids = std::fs::read_to_string(cg.dir().join("pids.max")).unwrap();
