@@ -72,6 +72,9 @@ in the project's private repository, and nothing below points at them.
   Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V, text paste and image paste do in
   kitty, WezTerm, Windows Terminal, conhost, VS Code, Warp, GNOME Terminal/VTE,
   Alacritty, iTerm2 and Ghostty
+- [`remote-control.md`](remote-control.md) — `/remote`: offering a TUI session to
+  the web, what the browser can do with it, the copy that survives the TUI
+  (`/remote keep`), and the hand-over (`/take`)
 
 ## Guides
 
