@@ -3204,16 +3204,13 @@ impl ToolExecutor {
         };
 
         // Last stop before the model, the session log and the screen: no
-        // credential Blazer knows about leaves a tool, whatever read it.
+        // credential Blazer knows about leaves a tool, whatever read it. Keys
+        // it has never seen are caught by their shape, which is how the key a
+        // person keeps in their own notebook stays out of the answer (lote 148:
+        // `python3 -c "print(open(nb)…)"` put `sk-or-v1-…` into the reply).
         let result = result
-            .map(|output| match secrets::redact(&output) {
-                std::borrow::Cow::Borrowed(_) => output,
-                std::borrow::Cow::Owned(masked) => masked,
-            })
-            .map_err(|error| match secrets::redact(&error.to_string()) {
-                std::borrow::Cow::Borrowed(_) => error,
-                std::borrow::Cow::Owned(masked) => anyhow::anyhow!(masked),
-            });
+            .map(mask_credentials)
+            .map_err(|error| anyhow::anyhow!(mask_credentials(error.to_string())));
 
         result.map(|output| ToolExecutionResult {
             success: true,
@@ -3227,6 +3224,18 @@ impl ToolExecutor {
             },
         })
     }
+}
+
+/// A tool result with every credential hidden: the values Blazer knows (its own
+/// store, the configured keys) and the ones it has only ever seen in this call,
+/// recognised by their shape.
+fn mask_credentials(output: String) -> String {
+    let masked = match secrets::redact(&output) {
+        std::borrow::Cow::Borrowed(_) => output,
+        std::borrow::Cow::Owned(masked) => masked,
+    };
+    let (masked, _) = secrets::redact_key_shapes(&masked, secrets::MASK);
+    masked
 }
 
 #[cfg(test)]
