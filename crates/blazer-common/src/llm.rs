@@ -10509,12 +10509,19 @@ mod native_tool_tests {
         let body = captured_body(server).await;
         assert_eq!(body["temperature"].as_f64(), Some(0.9_f32 as f64), "{body}");
         assert_eq!(body["top_p"].as_f64(), Some(0.85_f32 as f64), "{body}");
-        assert_eq!(body["top_k"], 40, "the block's top_k, not the card's 20: {body}");
+        assert_eq!(
+            body["top_k"], 40,
+            "the block's top_k, not the card's 20: {body}"
+        );
         assert_eq!(body["min_p"].as_f64(), Some(0.02_f32 as f64), "{body}");
         // The card's presence penalty is not repeated by the block, so it still
         // answers for the field the block left empty — a layer that says
         // nothing does not vote.
-        assert_eq!(body.get("presence_penalty").and_then(|v| v.as_f64()), Some(0.0), "{body}");
+        assert_eq!(
+            body.get("presence_penalty").and_then(|v| v.as_f64()),
+            Some(0.0),
+            "{body}"
+        );
     }
 
     /// The same model, not thinking: the other half of the block answers, and
@@ -10539,7 +10546,11 @@ mod native_tool_tests {
         let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
 
         let body = captured_body(server).await;
-        assert_eq!(body["temperature"].as_f64(), Some(0.55_f32 as f64), "{body}");
+        assert_eq!(
+            body["temperature"].as_f64(),
+            Some(0.55_f32 as f64),
+            "{body}"
+        );
         assert_eq!(
             body["presence_penalty"].as_f64(),
             Some(0.4_f32 as f64),
@@ -10569,8 +10580,15 @@ mod native_tool_tests {
         let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
 
         let body = captured_body(server).await;
-        assert_eq!(body["temperature"].as_f64(), Some(0.31_f32 as f64), "{body}");
-        assert_eq!(body["top_k"], 33, "the block still answers for top_k: {body}");
+        assert_eq!(
+            body["temperature"].as_f64(),
+            Some(0.31_f32 as f64),
+            "{body}"
+        );
+        assert_eq!(
+            body["top_k"], 33,
+            "the block still answers for top_k: {body}"
+        );
     }
 
     /// The two knobs the block added reach the wire on an endpoint that takes

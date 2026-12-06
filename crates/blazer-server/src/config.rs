@@ -2323,9 +2323,7 @@ mod tests {
             Some("qwen4-35b-a3b"),
             "the fixture must name the model the block is keyed by"
         );
-        let thinking = config
-            .model_sampling_for_active_model()
-            .for_mode(true);
+        let thinking = config.model_sampling_for_active_model().for_mode(true);
         assert_eq!(thinking.temperature, Some(1.0));
         assert_eq!(thinking.top_k, Some(20));
         assert_eq!(thinking.min_p, Some(0.05));
@@ -2406,7 +2404,9 @@ temperature = 0.65
         )
         .unwrap();
         assert_eq!(
-            both.model_sampling_for_active_model().for_mode(true).temperature,
+            both.model_sampling_for_active_model()
+                .for_mode(true)
+                .temperature,
             Some(0.65)
         );
     }

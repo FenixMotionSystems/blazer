@@ -48,7 +48,11 @@ pub struct SamplingParams {
         alias = "frequencyPenalty"
     )]
     pub frequency_penalty: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "repeatPenalty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "repeatPenalty"
+    )]
     pub repeat_penalty: Option<f32>,
 }
 
@@ -360,7 +364,9 @@ pub fn sampling_support(provider: &crate::llm::ProviderConfig, model: &str) -> S
         // The Messages API takes temperature, top_p and top_k, and none of the
         // penalty knobs: `min_p` and `repeat_penalty` are llama.cpp's, and
         // `presence_penalty`/`frequency_penalty` are OpenAI's.
-        crate::llm::ProviderKind::AnthropicCompat => SamplingSupport::only(&[Temperature, TopP, TopK]),
+        crate::llm::ProviderKind::AnthropicCompat => {
+            SamplingSupport::only(&[Temperature, TopP, TopK])
+        }
         // The Responses API takes `temperature` and `top_p` for a model that
         // does not reason. The plan's restricted variant refuses both outright,
         // and every model it serves reasons: there is nothing to express.
@@ -379,13 +385,23 @@ pub fn sampling_support(provider: &crate::llm::ProviderConfig, model: &str) -> S
                 if crate::reasoning::is_openai_reasoning_family(&id) {
                     return SamplingSupport::NONE;
                 }
-                return SamplingSupport::only(&[Temperature, TopP, PresencePenalty, FrequencyPenalty]);
+                return SamplingSupport::only(&[
+                    Temperature,
+                    TopP,
+                    PresencePenalty,
+                    FrequencyPenalty,
+                ]);
             }
             // DeepSeek and Mistral document `temperature`, `top_p` and the two
             // penalties, and neither has `top_k` or `min_p`. Mistral is also
             // the host that answers an undeclared field with a 422.
             if host.contains("deepseek") || host.contains("mistral.ai") {
-                return SamplingSupport::only(&[Temperature, TopP, PresencePenalty, FrequencyPenalty]);
+                return SamplingSupport::only(&[
+                    Temperature,
+                    TopP,
+                    PresencePenalty,
+                    FrequencyPenalty,
+                ]);
             }
             // OpenRouter forwards the llama.cpp-shaped knobs to the upstream
             // provider; its name for the repetition knob is a different field
@@ -522,11 +538,7 @@ mod tests {
     use crate::llm::{FamilySamplingDefaults, ProviderConfig, ProviderKind};
     use crate::reasoning::ModeSampling;
 
-    fn params(
-        temperature: Option<f32>,
-        top_p: Option<f32>,
-        top_k: Option<u32>,
-    ) -> SamplingParams {
+    fn params(temperature: Option<f32>, top_p: Option<f32>, top_k: Option<u32>) -> SamplingParams {
         SamplingParams {
             temperature,
             top_p,
@@ -652,13 +664,7 @@ mod tests {
             top_k: Some(10),
         };
 
-        let got = resolve_turn_sampling(
-            &request,
-            &model_layer,
-            Some(&card),
-            &provider,
-            &family,
-        );
+        let got = resolve_turn_sampling(&request, &model_layer, Some(&card), &provider, &family);
         // 1. the request wins for the one field it names.
         assert_eq!(got.temperature, Some(0.3));
         // 2. the model's own block comes next.
@@ -758,7 +764,10 @@ mod tests {
             SamplingSupport::ALL
         );
         let lan = provider_at("http://192.168.1.20:8081", ProviderKind::OpenAiCompat);
-        assert_eq!(sampling_support(&lan, "qwen4-35b-a3b"), SamplingSupport::ALL);
+        assert_eq!(
+            sampling_support(&lan, "qwen4-35b-a3b"),
+            SamplingSupport::ALL
+        );
     }
 
     /// Anthropic's Messages API takes all three of its own, and none of the
