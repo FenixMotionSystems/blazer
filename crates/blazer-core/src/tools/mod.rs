@@ -159,6 +159,8 @@ pub use supershell::{
 pub mod bash_classifier;
 pub mod browser;
 pub mod computer_use;
+/// The desk `read_config` reads, and the answer it prints (lote 135b).
+pub mod config;
 pub mod control_tokens;
 pub mod file;
 pub mod generate;
@@ -391,6 +393,11 @@ pub struct ToolExecutor {
     /// change to, and the secret the person typed in the panel. `None` outside
     /// a `config_designer` turn in the server.
     config_desk: std::sync::Mutex<Option<Arc<crate::agent::config_designer::Desk>>>,
+    /// Where `read_config` reads Blazer's own settings (lote 135b). The registry
+    /// is in `blazer-common`; the file whose bytes it reports is the surface's,
+    /// so the surface fills this in. `None` is a runtime with no configuration
+    /// folder (a test, a bare host) and the tool says exactly that.
+    config_keys_desk: std::sync::Mutex<Option<Arc<dyn config::ConfigDesk>>>,
     project_slug: std::sync::Mutex<Option<String>>,
     /// A trial run of a draft agent (`test_agent`, the «Probar» tab). The agent
     /// is real — its prompt, its model, its tools — but a call that would leave
@@ -1393,6 +1400,7 @@ impl ToolExecutor {
             designer_desk: std::sync::Mutex::new(None),
             model_choices: std::sync::Mutex::new(Vec::new()),
             config_desk: std::sync::Mutex::new(None),
+            config_keys_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
             mcp_tools: Vec::new(),
@@ -1433,6 +1441,7 @@ impl ToolExecutor {
             designer_desk: std::sync::Mutex::new(None),
             model_choices: std::sync::Mutex::new(Vec::new()),
             config_desk: std::sync::Mutex::new(None),
+            config_keys_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
             mcp_tools: Vec::new(),
@@ -1588,6 +1597,17 @@ impl ToolExecutor {
 
     fn config_desk(&self) -> Option<Arc<crate::agent::config_designer::Desk>> {
         self.config_desk.lock().unwrap().clone()
+    }
+
+    /// Where `read_config` reads the settings from. Set by the surface that owns
+    /// the session — the TUI in `start_turn`, the server's chat in 135d — and
+    /// left empty everywhere else, where the tool is simply not offered.
+    pub fn set_config_keys_desk(&self, desk: Option<Arc<dyn config::ConfigDesk>>) {
+        *self.config_keys_desk.lock().unwrap() = desk;
+    }
+
+    fn config_keys_desk(&self) -> Option<Arc<dyn config::ConfigDesk>> {
+        self.config_keys_desk.lock().unwrap().clone()
     }
 
     fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
@@ -3156,6 +3176,9 @@ impl ToolExecutor {
             ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),
             ToolType::KnowledgeRead => Ok(self.run_knowledge_read(&args).await),
+            // Lote 135b. The reading half of the configuration pair: the
+            // registry is in `blazer-common`, the files are the desk's.
+            ToolType::ReadConfig => config::read(self.config_keys_desk(), &args).await,
         };
 
         let elapsed = start.elapsed();
