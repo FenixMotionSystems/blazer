@@ -2091,9 +2091,8 @@ fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCat
             // (lote 117). Keep the catalogue's per-model facts, gap-filled: a
             // flag the file does write still wins.
             if let Some(known) = merged.get(&entry.id) {
-                let known = known.clone();
-                for (model, flag) in known.model_tool_call {
-                    entry.model_tool_call.entry(model).or_insert(flag);
+                for (model, flag) in &known.model_tool_call {
+                    entry.model_tool_call.entry(model.clone()).or_insert(*flag);
                 }
             }
             merged.insert(entry.id.clone(), entry);
