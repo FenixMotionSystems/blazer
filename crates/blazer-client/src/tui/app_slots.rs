@@ -54,20 +54,26 @@ fn slot_config_of(entry: &DirectProviderCatalogEntry) -> Option<SlotConfig> {
     (!slots.is_empty()).then_some(slots)
 }
 
-/// Do these two spellings name the same endpoint? `providers.json` may write
-/// `/v1` or not, and a trailing slash is noise.
+/// The endpoint without the noise a person may write around it: a trailing
+/// slash, and the `/v1` that the client adds itself.
+fn normalize_endpoint(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    url.strip_suffix("/v1").unwrap_or(url).to_string()
+}
+
+/// Do these two spellings name the same endpoint?
 fn same_endpoint(declared: &str, wanted: &str) -> bool {
-    fn normalize(url: &str) -> String {
-        let url = url.trim().trim_end_matches('/');
-        url.strip_suffix("/v1").unwrap_or(url).to_string()
-    }
-    !declared.trim().is_empty() && normalize(declared) == normalize(wanted)
+    !declared.trim().is_empty() && normalize_endpoint(declared) == normalize_endpoint(wanted)
 }
 
 /// The scheduler of one endpoint: created on first use and kept for the life of
 /// the process, because a slot assignment is a fact about a conversation and
 /// outlives every single request.
-fn scheduler_for(key: &str, slots: SlotConfig) -> Arc<SlotScheduler> {
+///
+/// Keyed by the ENDPOINT and not by the provider id: the slots belong to the
+/// llama-server, so two entries pointing at the same one must agree on who sits
+/// where. The first of them gives the scheduler its name.
+fn scheduler_for(endpoint: &str, provider_id: &str, slots: SlotConfig) -> Arc<SlotScheduler> {
     static SCHEDULERS: OnceLock<Mutex<HashMap<String, Arc<SlotScheduler>>>> = OnceLock::new();
     let schedulers = SCHEDULERS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut schedulers = schedulers
@@ -75,8 +81,8 @@ fn scheduler_for(key: &str, slots: SlotConfig) -> Arc<SlotScheduler> {
         .unwrap_or_else(|poison| poison.into_inner());
     Arc::clone(
         schedulers
-            .entry(key.to_string())
-            .or_insert_with(|| SlotScheduler::new(key, slots)),
+            .entry(endpoint.to_string())
+            .or_insert_with(|| SlotScheduler::new(provider_id, slots)),
     )
 }
 
@@ -111,8 +117,8 @@ fn direct_provider_with(
         return create_provider(config);
     };
     let inner = create_provider(config);
-    let key = format!("{provider_id}@{base_url}");
-    let scheduler = scheduler_for(&key, slots);
+    let endpoint = normalize_endpoint(&base_url);
+    let scheduler = scheduler_for(&endpoint, &provider_id, slots);
     match pinned_provider(Arc::clone(&inner), scheduler, &base_url, api_key) {
         Some(pinned) => pinned,
         None => inner,
@@ -225,6 +231,32 @@ mod tests {
         assert!(same_endpoint("http://model-box:8081", "http://model-box:8081/v1/"));
         assert!(!same_endpoint("http://model-box:8081/v1", "http://other-box:8081/v1"));
         assert!(!same_endpoint("", "http://model-box:8081/v1"));
+    }
+
+    /// One endpoint has one scheduler. Two entries pointing at the same box —
+    /// the same llama-server under two ids — must agree on who sits where, or
+    /// each would hand the same slot to a different conversation.
+    #[test]
+    fn one_endpoint_has_one_scheduler() {
+        let a = scheduler_for(
+            &normalize_endpoint("http://model-box:8081/v1"),
+            "local",
+            SlotConfig::new(vec![0], None),
+        );
+        let b = scheduler_for(
+            &normalize_endpoint("http://model-box:8081/"),
+            "local-under-another-name",
+            SlotConfig::new(vec![0, 1], Some(2)),
+        );
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "the same endpoint, the same bookkeeping"
+        );
+        assert_eq!(
+            a.config().agent_slots,
+            vec![0],
+            "the first declaration is the one in force"
+        );
     }
 
     /// What a hand-written entry has to say for the slots to be read at all.
