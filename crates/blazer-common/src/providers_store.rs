@@ -58,7 +58,16 @@ fn load_store_at(path: &Path) -> ProviderStoreFile {
     let Ok(text) = std::fs::read_to_string(path) else {
         return ProviderStoreFile::default();
     };
-    parse_store(&text).unwrap_or_default()
+    let mut store = parse_store(&text).unwrap_or_default();
+    // A variant nobody can honour is dropped from what the callers see, with
+    // the reason in the log, and the rest of the file keeps working. It is NOT
+    // dropped from the file: the write path parses the bytes as they are, so an
+    // unrelated edit never deletes a block its author has to come back to.
+    for entry in &mut store.providers {
+        let provider_id = entry.id.clone();
+        crate::variants::drop_invalid(&provider_id, entry);
+    }
+    store
 }
 
 fn store_for_write(path: &Path) -> std::io::Result<ProviderStoreFile> {
@@ -87,14 +96,26 @@ fn store_for_write(path: &Path) -> std::io::Result<ProviderStoreFile> {
 /// Load the file STRICTLY. `Err` means the bytes are not a provider store at
 /// all — a caller that keeps its current configuration on a bad edit needs to
 /// tell that apart from "the person has no providers", which is an empty Ok.
+///
+/// A `modelVariants` block nobody can honour — a managed key in its `body`, a
+/// variant pointing at another one — is refused here, with the key and the
+/// variant in the message. This is the reader that can say so: the runtime
+/// readers (`llm::load_direct_provider_catalog`) keep the rest of the file and
+/// drop only the block that cannot work, because a picker with no providers is
+/// a worse answer than one with a line in the log.
 pub fn load_strict_at(path: &Path) -> Result<ProviderStore, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_store(&text)
-            .map(|store| ProviderStore {
+        Ok(text) => {
+            let store = parse_store(&text)
+                .ok_or_else(|| format!("{} does not parse as a provider store", path.display()))?;
+            for entry in &store.providers {
+                crate::variants::validate(&entry.id, &entry.models, &entry.model_variants)?;
+            }
+            Ok(ProviderStore {
                 providers: store.providers,
                 disconnected: store.disconnected,
             })
-            .ok_or_else(|| format!("{} does not parse as a provider store", path.display())),
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ProviderStore::default()),
         Err(error) => Err(format!("reading {}: {error}", path.display())),
     }
@@ -428,5 +449,86 @@ mod tests {
         let path = dir.path().join("providers.json");
         let store = load_strict_at(&path).expect("a missing file is not a failure");
         assert!(store.is_empty());
+    }
+
+    /// A variant's `body` cannot name a key Blazer writes itself. The strict
+    /// reader is where a file says something Blazer will not do and is told so,
+    /// with the key in the message.
+    #[test]
+    fn a_variant_body_that_names_a_managed_key_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(
+            &path,
+            r#"{"providers": [{
+              "id": "local",
+              "baseUrl": "http://model-box:8081",
+              "models": ["qwen4-35b-a3b"],
+              "modelVariants": {
+                "qwen4-35b-a3b+lora": {
+                  "model": "qwen4-35b-a3b",
+                  "body": { "lora": [{"id": 0, "scale": 1.0}], "temperature": 0.9 }
+                }
+              }
+            }]}"#,
+        )
+        .unwrap();
+
+        let error = match load_strict_at(&path) {
+            Ok(_) => panic!("a managed key must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.contains("'temperature'"), "{error}");
+        assert!(error.contains("qwen4-35b-a3b+lora"), "{error}");
+
+        // The lenient reader keeps the provider and drops the block nobody can
+        // honour, so a picker still has an endpoint to offer.
+        let entries = load_at(&path);
+        let local = entries.iter().find(|entry| entry.id == "local").unwrap();
+        assert!(local.model_variants.is_empty());
+        assert_eq!(local.models, ["qwen4-35b-a3b"]);
+    }
+
+    /// The LoRA case, end to end through the file: it loads, it is a model of
+    /// the provider, and it borrows everything from the model it points at.
+    #[test]
+    fn a_lora_variant_loads_and_counted_as_a_model_of_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(
+            &path,
+            r#"{"providers": [{
+              "id": "local",
+              "baseUrl": "http://model-box:8081",
+              "models": ["qwen4-35b-a3b"],
+              "modelSampling": {"qwen4-35b-a3b": {"thinking": {"temperature": 1.0, "top_k": 20}}},
+              "modelVariants": {
+                "qwen4-35b-a3b+lora": {
+                  "model": "qwen4-35b-a3b",
+                  "label": "Qwen4 + LoRA Blazer",
+                  "body": { "lora": [{"id": 0, "scale": 1.0}] }
+                }
+              }
+            }]}"#,
+        )
+        .unwrap();
+
+        let store = load_strict_at(&path).expect("the file is valid");
+        let local = &store.providers[0];
+        let listed = crate::variants::models_with_variants(&local.models, &local.model_variants);
+        assert_eq!(
+            listed,
+            ["qwen4-35b-a3b".to_string(), "qwen4-35b-a3b+lora".to_string()]
+        );
+
+        // The request runs on the real model, with the variant's body, and the
+        // sampling is the model's own (the variant said nothing about it).
+        let config = crate::llm::provider_config_for_entry(local, Some("qwen4-35b-a3b+lora"), None);
+        assert_eq!(config.model_name.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(config.model_sampling.for_mode(true).temperature, Some(1.0));
+        assert_eq!(config.model_sampling.for_mode(true).top_k, Some(20));
+        let binding = config.variant.expect("the variant travels with the request");
+        assert_eq!(binding.id, "qwen4-35b-a3b+lora");
+        assert_eq!(binding.body.unwrap()["lora"][0]["scale"], 1.0);
     }
 }

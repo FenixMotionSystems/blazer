@@ -321,6 +321,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
             model_sampling: BTreeMap::new(),
+            model_variants: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,

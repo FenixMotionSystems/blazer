@@ -65,6 +65,9 @@ pub mod text;
 pub mod tools;
 pub mod types;
 pub mod usage;
+/// Model variants: a model with a name of its own that points at a real model
+/// and adds fields to the request body (`modelVariants`) — see the module doc.
+pub mod variants;
 pub mod wire_log;
 pub mod workload;
 

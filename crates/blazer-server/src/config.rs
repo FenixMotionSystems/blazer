@@ -530,6 +530,14 @@ pub struct LlmConfig {
     /// `blazer_common::sampling::resolve_turn_sampling` for where it sits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_sampling: BTreeMap<String, blazer_common::sampling::ModelSampling>,
+    /// Models with a name of their own that point at a real one and add fields
+    /// to its requests — `model_variants` here, `modelVariants` in
+    /// providers.json. A variant is a model of this provider in every list the
+    /// surfaces read, inherits every per-model value from the model it names,
+    /// and the request carries THAT id plus its `body`. See
+    /// `blazer_common::variants`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_variants: BTreeMap<String, blazer_common::variants::ModelVariant>,
     /// Per-model stop sequences, keyed by model id. Beats the provider-wide
     /// `stop_sequences` above. No family-table fallback for this one — only
     /// per model, only when set.
@@ -606,10 +614,15 @@ impl LlmConfig {
     }
 
     pub fn advertised_models(&self) -> Vec<String> {
-        if self.models.is_empty() {
+        if self.models.is_empty() && self.model_variants.is_empty() {
             return vec![];
         }
-        let mut models = self.models.clone();
+        // A variant is a model of this provider: every list a surface reads —
+        // the pickers, `/api/backend`, the model metadata — goes through here.
+        let mut models = blazer_common::variants::models_with_variants(
+            &self.models,
+            &self.model_variants,
+        );
         if let Some(current) = self
             .model_name
             .clone()
@@ -626,6 +639,28 @@ impl LlmConfig {
         models
     }
 
+    /// The model whose per-model data answers for `model`: a variant borrows
+    /// everything from the model it points at, so every lookup below runs on
+    /// this one.
+    fn base_model<'a>(&'a self, model: &'a str) -> &'a str {
+        blazer_common::variants::base_model(&self.model_variants, model)
+    }
+
+    /// One per-model value, resolved the way inheritance needs it: the entry of
+    /// `model` itself when a hand-written map names it, else the entry of the
+    /// model a variant points at.
+    fn model_value<T: Clone>(&self, values: &BTreeMap<String, T>, model: &str) -> Option<T> {
+        let model = model.trim();
+        let found = Self::lookup_model_value(values, model);
+        if found.is_some() {
+            return found;
+        }
+        let base = self.base_model(model);
+        (base != model)
+            .then(|| Self::lookup_model_value(values, base))
+            .flatten()
+    }
+
     pub fn context_size_for_active_model(&self) -> u32 {
         let Some(model) = self
             .model_name
@@ -637,7 +672,7 @@ impl LlmConfig {
         };
 
         if let Some(size) =
-            Self::lookup_model_value(&self.model_context_sizes, model).filter(|size| *size > 0)
+            self.model_value(&self.model_context_sizes, model).filter(|size| *size > 0)
         {
             return size;
         }
@@ -658,6 +693,10 @@ impl LlmConfig {
         model: &str,
         catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> blazer_common::llm::ModelKind {
+        // `qwen4-35b-a3b+lora` is a chat model because `qwen4-35b-a3b` is: the
+        // catalogue describes the weight, and a variant is that weight with
+        // something switched on.
+        let model = self.base_model(model);
         blazer_common::models_dev::resolve_model_kind_indexed(
             provider_id,
             &self.base_url,
@@ -744,6 +783,8 @@ impl LlmConfig {
         model: &str,
     ) -> blazer_common::llm::ResolvedModelMetadata {
         let catalog = blazer_common::cost::models_dev_catalog();
+        // A variant inherits the whole sheet: every fact is the real model's.
+        let model = self.base_model(model);
         blazer_common::models_dev::resolve_model_metadata_indexed(
             provider_id,
             &self.base_url,
@@ -766,7 +807,7 @@ impl LlmConfig {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .and_then(|model| Self::lookup_model_value(&self.model_output_tokens, model));
+            .and_then(|model| self.model_value(&self.model_output_tokens, model));
         blazer_common::llm::resolve_max_output_tokens(per_model, None, self.max_tokens)
     }
 
@@ -806,14 +847,24 @@ impl LlmConfig {
         else {
             return blazer_common::sampling::ModelSampling::default();
         };
-        self.model_sampling
-            .get(model)
-            .cloned()
+        self.model_sampling_for(model)
+    }
+
+    /// The sampling block of one model, both modes, with the older per-model
+    /// maps read as the same layer and a variant's own numbers laid on top of
+    /// the ones it inherits.
+    pub fn model_sampling_for(&self, model: &str) -> blazer_common::sampling::ModelSampling {
+        let block = self
+            .model_value(&self.model_sampling, model)
             .unwrap_or_default()
             .with_legacy_values(
-                Self::lookup_model_value(&self.model_temperatures, model),
-                Self::lookup_model_value(&self.model_top_p, model),
-            )
+                self.model_value(&self.model_temperatures, model),
+                self.model_value(&self.model_top_p, model),
+            );
+        match blazer_common::variants::sampling_for(&self.model_variants, model) {
+            Some(higher) => block.overlaid_by(higher),
+            None => block,
+        }
     }
 
     pub fn vision_supported_for_active_model(&self) -> bool {
@@ -826,7 +877,7 @@ impl LlmConfig {
             return self.vision_supported;
         };
 
-        Self::lookup_model_value(&self.model_vision_support, model).unwrap_or(self.vision_supported)
+        self.model_value(&self.model_vision_support, model).unwrap_or(self.vision_supported)
     }
 
     /// Whether the active model accepts `modality` ("audio", "video") as input:
@@ -836,7 +887,7 @@ impl LlmConfig {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .and_then(|model| Self::lookup_model_value(&self.model_input_modalities, model))
+            .and_then(|model| self.model_value(&self.model_input_modalities, model))
             .or_else(|| self.input_modalities.clone())
             .is_some_and(|inputs| inputs.iter().any(|input| input == modality))
     }
@@ -860,10 +911,10 @@ impl LlmConfig {
         let mut out = BTreeMap::new();
         for model in self.advertised_models() {
             let modalities =
-                Self::lookup_model_value(&self.model_input_modalities, &model).unwrap_or_default();
+                self.model_value(&self.model_input_modalities, &model).unwrap_or_default();
             let has = |m: &str| modalities.iter().any(|x| x.eq_ignore_ascii_case(m));
             let flag = |map: &BTreeMap<String, bool>| {
-                Self::lookup_model_value(map, &model).unwrap_or(false)
+                self.model_value(map, &model).unwrap_or(false)
             };
             let mut caps = Vec::new();
             if has("image") || flag(&self.model_vision_support) {
@@ -913,7 +964,7 @@ impl LlmConfig {
     /// statement about a model the endpoint may describe wrong. An empty list
     /// is not a ladder, so it lets the automatic answers speak.
     pub fn manual_effort_values_for(&self, model: &str) -> Option<Vec<String>> {
-        Self::lookup_model_value(&self.model_effort_values(), model)
+        self.model_value(&self.model_effort_values(), model)
             .filter(|values| !values.is_empty())
     }
 
@@ -923,7 +974,7 @@ impl LlmConfig {
         }
         self.advertised_models()
             .iter()
-            .any(|m| Self::lookup_model_value(&self.model_vision_support, m).unwrap_or(false))
+            .any(|m| self.model_value(&self.model_vision_support, m).unwrap_or(false))
     }
 
     /// Reasoning effort configured for the active model, if any — looked up in
@@ -936,7 +987,7 @@ impl LlmConfig {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())?;
-        Self::lookup_model_value(&self.model_reasoning_efforts, model)
+        self.model_value(&self.model_reasoning_efforts, model)
     }
 
     /// Effective tool-calling mode for the active model: per-model override
@@ -964,9 +1015,9 @@ impl LlmConfig {
             (None, None)
         } else {
             (
-                Self::lookup_model_value(&self.model_tool_modes, model)
+                self.model_value(&self.model_tool_modes, model)
                     .and_then(|value| parse_tool_mode(&value)),
-                Self::lookup_model_value(&self.model_tool_call, model),
+                self.model_value(&self.model_tool_call, model),
             )
         };
         match model_override.or(provider_default) {
@@ -985,7 +1036,7 @@ impl LlmConfig {
     pub fn tool_mode_origin_for_model(&self, model: &str) -> &'static str {
         let model = model.trim();
         let has_model_override = !model.is_empty()
-            && Self::lookup_model_value(&self.model_tool_modes, model)
+            && self.model_value(&self.model_tool_modes, model)
                 .and_then(|value| parse_tool_mode(&value))
                 .is_some();
         if has_model_override {
@@ -997,7 +1048,7 @@ impl LlmConfig {
         let catalog_flag = if model.is_empty() {
             None
         } else {
-            Self::lookup_model_value(&self.model_tool_call, model)
+            self.model_value(&self.model_tool_call, model)
         };
         if catalog_flag == Some(true) {
             "catalog"
@@ -1039,24 +1090,29 @@ impl LlmConfig {
     /// strips the `opencode-go/` namespace from `opencode-go/minimax-m2.7`
     /// because `provider_id.starts_with("opencode-go")`.
     pub fn api_model_name(&self, provider_id: &str) -> Option<String> {
-        self.model_name.as_deref().map(|name| {
-            // 1. Exact prefix match: "opencode-go/model" with provider "opencode-go"
-            let exact_prefix = format!("{}/", provider_id);
-            if let Some(stripped) = name.strip_prefix(exact_prefix.as_str()) {
-                return stripped.to_string();
+        self.model_name
+            .as_deref()
+            .map(|name| self.strip_provider_namespace(name, provider_id))
+    }
+
+    /// The id as the endpoint wants it: a providers.json entry may name a model
+    /// with the provider's namespace in front (`opencode-go/kimi-k2.6`), which
+    /// the API does not know.
+    fn strip_provider_namespace(&self, name: &str, provider_id: &str) -> String {
+        // 1. Exact prefix match: "opencode-go/model" with provider "opencode-go"
+        let exact_prefix = format!("{}/", provider_id);
+        if let Some(stripped) = name.strip_prefix(exact_prefix.as_str()) {
+            return stripped.to_string();
+        }
+        // 2. Namespace prefix match: "opencode-go/model" with provider "opencode-go-minimax"
+        // Handles sub-providers that share the same model namespace as their parent.
+        if let Some((namespace, model)) = name.split_once('/') {
+            let namespace_is_simple = namespace.chars().all(|c| c.is_alphanumeric() || c == '-');
+            if namespace_is_simple && !model.contains('/') && provider_id.starts_with(namespace) {
+                return model.to_string();
             }
-            // 2. Namespace prefix match: "opencode-go/model" with provider "opencode-go-minimax"
-            // Handles sub-providers that share the same model namespace as their parent.
-            if let Some((namespace, model)) = name.split_once('/') {
-                let namespace_is_simple =
-                    namespace.chars().all(|c| c.is_alphanumeric() || c == '-');
-                if namespace_is_simple && !model.contains('/') && provider_id.starts_with(namespace)
-                {
-                    return model.to_string();
-                }
-            }
-            name.to_string()
-        })
+        }
+        name.to_string()
     }
 
     pub fn to_provider_config(&self) -> blazer_common::llm::ProviderConfig {
@@ -1089,6 +1145,24 @@ impl LlmConfig {
             .collect();
         let extra_body = lowered.body.map(serde_json::Value::Object);
         let (temperature, top_p, top_k, stop_sequences) = self.sampling_for_active_model();
+        // A variant is a model with a name of its own that borrows a real one:
+        // the request carries the REAL id and the variant's own body. The
+        // picked name is kept in `variant` so the surfaces (and the slot that
+        // keeps this model's KV cache) can still tell the two apart.
+        let variant = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .and_then(|model| blazer_common::variants::binding(&self.model_variants, model));
+        // The id the endpoint receives: the real model a variant points at,
+        // else the active model. Either way the provider namespace a
+        // providers.json entry may carry is stripped (`opencode-go/kimi-k2.6`
+        // reaches the API as `kimi-k2.6`).
+        let wire_model = self.model_name.as_deref().map(|name| {
+            let real = self.base_model(name);
+            self.strip_provider_namespace(real, provider_id)
+        });
         // The ChatGPT subscription is an account, not a provider with a base
         // URL: the endpoint is first-party and fixed, the credential is an
         // OAuth token from the store, and it needs an account header beside the
@@ -1136,12 +1210,13 @@ impl LlmConfig {
                     .to_string(),
                     extra_headers: tokens.extra_headers(),
                     api_key: Some(tokens.access_token),
-                    model_name: self.api_model_name(provider_id),
+                    model_name: wire_model.clone(),
                     temperature,
                     max_tokens: self.max_output_tokens_for_active_model(),
                     top_p,
                     top_k,
                     model_sampling: self.model_sampling_for_active_model(),
+                    variant: variant.clone(),
                     stop_sequences: stop_sequences.clone(),
                     reasoning_effort: self.reasoning_effort_for_active_model(),
                     vision_supported: self.vision_supported_for_active_model(),
@@ -1171,12 +1246,13 @@ impl LlmConfig {
             provider: blazer_common::llm::ProviderKind::from_str(&self.provider),
             base_url,
             api_key,
-            model_name: self.api_model_name(provider_id),
+            model_name: wire_model.clone(),
             temperature,
             max_tokens: self.max_output_tokens_for_active_model(),
             top_p,
             top_k,
             model_sampling: self.model_sampling_for_active_model(),
+            variant,
             stop_sequences,
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
@@ -1339,6 +1415,7 @@ impl LlmConfig {
         config.model_temperatures = entry.model_temperatures;
         config.model_top_p = entry.model_top_p;
         config.model_sampling = entry.model_sampling;
+        config.model_variants = entry.model_variants;
         config.model_stop_sequences = entry.model_stop_sequences;
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
         config.model_tool_call = entry.model_tool_call;
@@ -1458,6 +1535,7 @@ impl Default for LlmConfig {
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
             model_sampling: BTreeMap::new(),
+            model_variants: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: true,
@@ -1782,7 +1860,33 @@ impl Config {
         config.config_dir = path.as_ref().parent().map(Path::to_path_buf);
         config.merge_cascade_provider_options(path.as_ref());
         config.resolve_env_placeholders();
+        // A `modelVariants` block nobody can honour is a file to fix, and this
+        // is the moment the person is looking at it: the message names the
+        // provider, the variant and the key.
+        config
+            .validate_model_variants()
+            .with_context(|| format!("checking model variants in {:?}", path.as_ref()))?;
         Ok(config)
+    }
+
+    /// Every `[llm]`/`[providers.*]` variant block against the rules of
+    /// `blazer_common::variants::validate` — a managed key in a `body`, a
+    /// variant pointing at another one, a target the provider does not list.
+    fn validate_model_variants(&self) -> Result<()> {
+        let mut blocks: Vec<(&str, &LlmConfig)> = vec![("llm", &self.llm)];
+        blocks.extend(
+            self.providers
+                .iter()
+                .map(|(id, config)| (id.as_str(), config)),
+        );
+        for (id, config) in blocks {
+            if config.model_variants.is_empty() {
+                continue;
+            }
+            blazer_common::variants::validate(id, &config.models, &config.model_variants)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
 
     /// Search for `blazer-server.toml` in CWD → every ancestor → `~/.blazer/config.toml`.
@@ -2364,6 +2468,147 @@ top_k = 12
             Some(0.9),
             "the shared block answers for both modes"
         );
+    }
+
+    // ── model variants (`modelVariants` / `model_variants`) ─────────────────
+
+    fn lora_provider(active: &str) -> LlmConfig {
+        let mut config: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+provider = "llamacpp"
+context_size = 16384
+models = ["qwen4-35b-a3b"]
+
+[model_context_sizes]
+"qwen4-35b-a3b" = 262144
+
+[model_output_tokens]
+"qwen4-35b-a3b" = 32768
+
+[model_sampling.qwen4-35b-a3b]
+top_k = 20
+temperature = 1.0
+
+[model_variants."qwen4-35b-a3b+lora"]
+model = "qwen4-35b-a3b"
+label = "Qwen4 + LoRA Blazer"
+
+[model_variants."qwen4-35b-a3b+lora".body]
+lora = [{ id = 0, scale = 1.0 }]
+"#,
+        )
+        .unwrap();
+        config.model_name = Some(active.to_string());
+        config
+    }
+
+    /// The variant is a model of the provider: every list the surfaces read —
+    /// the pickers, `/api/backend`, the effort ladder — has it in there.
+    #[test]
+    fn a_variant_is_a_model_of_the_provider() {
+        let config = lora_provider("qwen4-35b-a3b+lora");
+        let listed = config.advertised_models();
+        assert_eq!(
+            listed,
+            ["qwen4-35b-a3b+lora".to_string(), "qwen4-35b-a3b".to_string()],
+            "the active model first, then the rest, the variant included"
+        );
+        assert!(config
+            .chat_models("local")
+            .contains(&"qwen4-35b-a3b+lora".to_string()));
+        assert_eq!(
+            config.model_types("local").get("qwen4-35b-a3b+lora"),
+            Some(&blazer_common::llm::ModelKind::Chat)
+        );
+    }
+
+    /// Inheritance, field by field: the context window, the output cap, the
+    /// sampling block and the effort ladder all answer with the real model's
+    /// values while the variant is the active one.
+    #[test]
+    fn a_variant_inherits_every_per_model_value_from_the_model_it_points_at() {
+        let config = lora_provider("qwen4-35b-a3b+lora");
+        assert_eq!(config.context_size_for_active_model(), 262144);
+        assert_eq!(config.max_output_tokens_for_active_model(), Some(32768));
+        assert_eq!(
+            config.model_sampling_for_active_model().for_mode(true).top_k,
+            Some(20)
+        );
+        // The whole sheet is the model's: the same answer for both, because a
+        // variant is that model with something switched on.
+        assert_eq!(
+            config.resolved_model_metadata("local", "qwen4-35b-a3b+lora"),
+            config.resolved_model_metadata("local", "qwen4-35b-a3b")
+        );
+    }
+
+    /// And the request it builds carries the REAL model id plus the variant's
+    /// body — that is the whole point of the block.
+    #[test]
+    fn a_variant_request_sends_the_real_model_and_its_body() {
+        let config = lora_provider("qwen4-35b-a3b+lora");
+        let provider = config.to_provider_config_for("local");
+        assert_eq!(provider.model_name.as_deref(), Some("qwen4-35b-a3b"));
+        let variant = provider.variant.expect("the variant travels with the request");
+        assert_eq!(variant.id, "qwen4-35b-a3b+lora");
+        assert_eq!(variant.body.unwrap()["lora"][0]["id"], 0);
+
+        // The real model on its own is no variant: nothing extra in its body.
+        let plain = lora_provider("qwen4-35b-a3b").to_provider_config_for("local");
+        assert_eq!(plain.model_name.as_deref(), Some("qwen4-35b-a3b"));
+        assert!(plain.variant.is_none());
+    }
+
+    /// The variant may answer with its own numbers; the knobs it says nothing
+    /// about keep coming from the model.
+    #[test]
+    fn a_variant_overrides_only_the_sampling_knobs_it_names() {
+        let mut config = lora_provider("qwen4-35b-a3b+lora");
+        config
+            .model_variants
+            .get_mut("qwen4-35b-a3b+lora")
+            .unwrap()
+            .model_sampling = serde_json::from_str(r#"{"plain": {"temperature": 0.4}}"#).unwrap();
+        let block = config.model_sampling_for_active_model();
+        assert_eq!(block.for_mode(false).temperature, Some(0.4), "its own number");
+        assert_eq!(
+            block.for_mode(false).top_k,
+            Some(20),
+            "and the rest is the model's"
+        );
+    }
+
+    /// A hand-written block that names a key Blazer writes itself is refused at
+    /// load, with the key in the message: silence would leave the person with a
+    /// file that says something Blazer will not do.
+    #[test]
+    fn a_variant_body_that_names_a_managed_key_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(
+            &path,
+            r#"
+[llm]
+base_url = "http://127.0.0.1:8081"
+provider = "llamacpp"
+context_size = 16384
+models = ["qwen4-35b-a3b"]
+
+[llm.model_variants."qwen4-35b-a3b+lora"]
+model = "qwen4-35b-a3b"
+
+[llm.model_variants."qwen4-35b-a3b+lora".body]
+lora = [{ id = 0, scale = 1.0 }]
+temperature = 0.4
+"#,
+        )
+        .unwrap();
+
+        let error = Config::load(&path).expect_err("a managed key must fail the load");
+        let message = format!("{error:#}");
+        assert!(message.contains("'temperature'"), "{message}");
+        assert!(message.contains("qwen4-35b-a3b+lora"), "{message}");
     }
 
     /// `modelTemperatures`/`modelTopP` are the same layer the block is: a file

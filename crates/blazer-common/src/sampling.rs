@@ -146,6 +146,19 @@ impl ModelSampling {
         self.common.top_p = self.common.top_p.or(top_p);
         self
     }
+
+    /// `self` with every value `higher` declares laid on top, knob by knob.
+    ///
+    /// This is how a `modelVariants` block overrides the model it points at
+    /// without restating it: a variant that only changes `plain.temperature`
+    /// keeps the shared `top_p`, the `thinking` numbers and everything else.
+    pub fn overlaid_by(&self, higher: &ModelSampling) -> ModelSampling {
+        let mut out = self.clone();
+        out.common.overlay(&higher.common);
+        out.thinking.overlay(&higher.thinking);
+        out.plain.overlay(&higher.plain);
+        out
+    }
 }
 
 impl Serialize for ModelSampling {

@@ -1059,6 +1059,9 @@ impl LlmProvider for OpenAiResponsesClient {
         // Raw passthrough layers (see llm::merge_extra_body).
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
+        // What this MODEL's own variant adds; merged before the raw layers,
+        // which only fill what is still absent (llm::merge_extra_body).
+        let variant_body = self.config.variant.as_ref().and_then(|v| v.body.clone());
         let extra_headers = self.config.extra_headers.clone();
         let stream_limits = self.config.stream_limits;
         // See llm::opencode_session_header — per-request, because the provider
@@ -1211,8 +1214,10 @@ impl LlmProvider for OpenAiResponsesClient {
                 }
                 None => {}
             }
-            // Raw passthrough LAST: request-level wins over provider-level,
-            // both lose to anything managed above (llm::merge_extra_body).
+            // The model's own variant, then raw passthrough LAST: request-level
+            // wins over provider-level, both lose to anything managed above
+            // (llm::merge_extra_body).
+            crate::llm::merge_extra_body(&mut body, variant_body.as_ref());
             crate::llm::merge_extra_body(&mut body, input_extra_body.as_ref());
             crate::llm::merge_extra_body(&mut body, config_extra_body.as_ref());
 

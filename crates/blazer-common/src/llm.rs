@@ -798,6 +798,13 @@ pub struct ProviderConfig {
     /// `LlmConfig::to_provider_config_for`, with `modelTemperatures`/`modelTopP`
     /// folded in as the same layer. See [`Self::turn_sampling`].
     pub model_sampling: crate::sampling::ModelSampling,
+    /// The `modelVariants` entry this request runs, when the model picked is a
+    /// variant: the name it was picked by and the fields its body adds to this
+    /// model's requests. `model_name` above is the REAL model either way — the
+    /// one that reaches the endpoint — so every per-model question (context,
+    /// sampling, reasoning, price) is answered without knowing about variants.
+    /// See `crate::variants`.
+    pub variant: Option<crate::variants::VariantBinding>,
     /// Only ever sent when a model or provider explicitly set one. No
     /// built-in default list — see `resolve_sampling`.
     pub stop_sequences: Vec<String>,
@@ -1192,6 +1199,14 @@ pub struct DirectProviderCatalogEntry {
     /// `sampling::resolve_turn_sampling` for where it sits in the precedence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_sampling: BTreeMap<String, crate::sampling::ModelSampling>,
+    /// Models with a name of their own that point at a real one and add fields
+    /// to the request body — a LoRA the endpoint keeps loaded, switched on per
+    /// request. A variant appears in this provider's model list, inherits every
+    /// per-model value from the model it names, and sends THAT id plus its
+    /// `body`. Written as `modelVariants` in providers.json and
+    /// `model_variants` in blazer-server.toml; see `crate::variants`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_variants: BTreeMap<String, crate::variants::ModelVariant>,
     /// Per-model stop sequences, keyed by model id. Beats the provider-wide
     /// `stop_sequences` above. Unlike temperature/top_p there is no family-
     /// table fallback for this — only per model, only when set.
@@ -1504,7 +1519,8 @@ pub fn provider_config_for_entry(
     model: Option<&str>,
     api_key: Option<String>,
 ) -> ProviderConfig {
-    let model = model
+    // What the person picked, which may be a variant's own name.
+    let picked = model
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_string)
@@ -1517,6 +1533,18 @@ pub fn provider_config_for_entry(
                 .map(str::to_string)
         })
         .or_else(|| entry.models.first().cloned());
+
+    // A variant inherits everything from the model it points at: every
+    // per-model lookup below runs on THAT id, and only what the variant block
+    // says itself (its sampling) is laid on top. The id the request carries is
+    // the real model too — see `variant` below.
+    let variant = picked
+        .as_deref()
+        .and_then(|name| crate::variants::binding(&entry.model_variants, name));
+    let model = picked
+        .as_deref()
+        .map(|name| crate::variants::base_model(&entry.model_variants, name).to_string())
+        .or_else(|| picked.clone());
 
     let per_model = |map: &std::collections::BTreeMap<String, u32>| {
         model.as_deref().and_then(|name| map.get(name).copied())
@@ -1531,7 +1559,8 @@ pub fn provider_config_for_entry(
     );
 
     // The model's own block, for both modes, with the older per-model maps read
-    // as the same layer. The turn picks its mode at request time.
+    // as the same layer. The turn picks its mode at request time. A variant's
+    // own numbers win over the model's, knob by knob.
     let model_sampling = model
         .as_deref()
         .map(|name| {
@@ -1544,6 +1573,13 @@ pub fn provider_config_for_entry(
                     entry.model_temperatures.get(name).copied(),
                     entry.model_top_p.get(name).copied(),
                 )
+        })
+        .map(|block| match picked.as_deref() {
+            Some(name) => match crate::variants::sampling_for(&entry.model_variants, name) {
+                Some(higher) => block.overlaid_by(higher),
+                None => block,
+            },
+            None => block,
         })
         .unwrap_or_default();
 
@@ -1589,6 +1625,7 @@ pub fn provider_config_for_entry(
             .as_deref()
             .and_then(|name| entry.model_tool_modes.get(name).copied()),
         model_name: model,
+        variant,
         stream_limits: stream_limits_for_entry(entry),
         max_request_image_bytes: entry.max_request_image_bytes,
         ..ProviderConfig::default()
@@ -1697,6 +1734,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
             model_sampling: BTreeMap::new(),
+            model_variants: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
@@ -2194,6 +2232,12 @@ fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCat
         if !models_dev_ids.contains(&entry.id) {
             crate::models_dev::fill_model_metadata_from_origins(entry, &snapshot);
         }
+        // A variant nobody can honour is dropped here, with the reason in the
+        // log: this reader feeds every picker and every dial, and one wrong
+        // block must not cost the provider. The strict reader
+        // (`providers_store::load_strict_at`) is where it becomes an error.
+        let provider_id = entry.id.clone();
+        crate::variants::drop_invalid(&provider_id, entry);
     }
     entries
 }
@@ -2600,6 +2644,8 @@ impl Default for ProviderConfig {
             top_p: None,
             top_k: None,
             model_sampling: crate::sampling::ModelSampling::default(),
+            // A plain model is no variant: nothing extra goes in its body.
+            variant: None,
             stop_sequences: Vec::new(),
             reasoning_effort: None,
             vision_supported: true,
@@ -2655,6 +2701,14 @@ const MANAGED_BODY_KEYS: [&str; 9] = [
     "temperature",
     "stream_options",
 ];
+
+/// Whether Blazer writes this body key itself, so no hand-written layer may
+/// set it. The one list is [`MANAGED_BODY_KEYS`], and it answers both the raw
+/// passthrough (dropped with a warning) and a model variant's `body` (refused
+/// at load: a block nobody will honour is a typo, not an instruction).
+pub fn is_managed_body_key(key: &str) -> bool {
+    MANAGED_BODY_KEYS.contains(&key)
+}
 
 /// Merge raw passthrough params into a request body, guarded so explicit
 /// blazer-managed values always win. Call AFTER the body is fully built.
@@ -4152,6 +4206,10 @@ impl LlmProvider for OpenAiCompatClient {
         // the provider-level one; both lose to managed keys (merge_extra_body).
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
+        // What this MODEL's own variant adds (a LoRA, say). Merged before the
+        // raw layers: per model is more specific than per provider, and the
+        // guarded merge keeps Blazer's own keys out of both.
+        let variant_body = self.config.variant.as_ref().and_then(|v| v.body.clone());
         let extra_headers = self.config.extra_headers.clone();
         // Which conversation this turn belongs to, for the OpenCode session
         // header (see opencode_session_header). Per-request: the client we are
@@ -4429,9 +4487,11 @@ impl LlmProvider for OpenAiCompatClient {
                             }
                         }
                     }
-                    // Raw passthrough LAST: everything managed is already in
-                    // the body, so rule (b) protects it; request-level wins
-                    // over provider-level on raw-key collisions.
+                    // The model's own variant first, then the raw passthrough
+                    // LAST: everything managed is already in the body, so rule
+                    // (b) protects it; request-level wins over provider-level
+                    // on raw-key collisions.
+                    merge_extra_body(&mut body, variant_body.as_ref());
                     merge_extra_body(&mut body, input_extra_body.as_ref());
                     merge_extra_body(&mut body, config_extra_body.as_ref());
                     // The reserved llama-server slot goes AFTER the raw layer so
@@ -6417,6 +6477,10 @@ impl LlmProvider for AnthropicCompatClient {
         // Raw passthrough layers (see merge_extra_body).
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
+        // What this MODEL's own variant adds (a LoRA, say). Merged before the
+        // raw layers: per model is more specific than per provider, and the
+        // guarded merge keeps Blazer's own keys out of both.
+        let variant_body = self.config.variant.as_ref().and_then(|v| v.body.clone());
         let extra_headers = self.config.extra_headers.clone();
         let stream_limits = self.config.stream_limits;
         // See opencode_session_header — per-request, never off the shared config.
@@ -6535,7 +6599,9 @@ impl LlmProvider for AnthropicCompatClient {
                     .collect::<Vec<_>>());
             }
             crate::reasoning::apply_anthropic_cache_control(&mut body);
-            // Raw passthrough LAST (see the OpenAI client for the rules).
+            // The model's own variant, then raw passthrough LAST (see the
+            // OpenAI client for the rules).
+            merge_extra_body(&mut body, variant_body.as_ref());
             merge_extra_body(&mut body, input_extra_body.as_ref());
             merge_extra_body(&mut body, config_extra_body.as_ref());
 
@@ -9892,6 +9958,63 @@ mod native_tool_tests {
         // traffic by user agent), so every request says it comes from Blazer.
         let expected_agent = format!("user-agent: {}", LLM_USER_AGENT.to_ascii_lowercase());
         assert!(head.contains(&expected_agent), "head: {head}");
+    }
+
+    // ── model variants ────────────────────────────────────────────────────────
+
+    /// A variant is a model of the provider that borrows another one's id: what
+    /// the endpoint receives is the REAL model, plus the fields the variant's
+    /// body adds — the LoRA case, where one loaded weight is switched on per
+    /// request.
+    #[tokio::test]
+    async fn a_variant_sends_the_real_model_plus_its_body() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let mut config = test_config(base_url);
+        config.model_name = Some("qwen4-35b-a3b".into());
+        config.variant = Some(crate::variants::VariantBinding::new(
+            "qwen4-35b-a3b+lora",
+            Some(serde_json::json!({ "lora": [{ "id": 0, "scale": 1.0 }] })),
+        ));
+        let client = OpenAiCompatClient::new(config);
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["model"], "qwen4-35b-a3b", "body: {body}");
+        assert_eq!(body["lora"][0]["id"], 0, "body: {body}");
+        assert_eq!(body["lora"][0]["scale"], 1.0, "body: {body}");
+    }
+
+    /// The variant's body is the model's own, and a managed key in it never
+    /// reaches the wire — even a hand-built config, past the loader that would
+    /// have refused it: the guarded merge drops it like any raw layer.
+    #[tokio::test]
+    async fn a_variant_body_cannot_override_what_blazer_writes() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let mut config = test_config(base_url);
+        config.model_name = Some("qwen4-35b-a3b".into());
+        config.variant = Some(crate::variants::VariantBinding::new(
+            "qwen4-35b-a3b+lora",
+            Some(serde_json::json!({
+                "model": "somebody-else",
+                "reasoning": { "effort": "high" },
+                "lora": [{ "id": 0, "scale": 1.0 }],
+            })),
+        ));
+        let client = OpenAiCompatClient::new(config);
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["model"], "qwen4-35b-a3b", "body: {body}");
+        assert!(body.get("reasoning").is_none(), "body: {body}");
+        assert_eq!(body["lora"][0]["scale"], 1.0, "body: {body}");
     }
 
     // ── llama-server slot pinning ─────────────────────────────────────────────
