@@ -26,6 +26,7 @@ filters as you type, so `/help paste` answers "which key pastes an image here".
 | `!steer ⟨text⟩`, `!reminder ⟨text⟩` | The same two things typed as a prefix, which always works |
 | `↑` `↓` | Move inside what you are writing; past the top and the bottom, the message history |
 | `Ctrl+R` | Reverse search of that history: type, `Ctrl+R` or `↑` older, `Enter` accept, `Esc` give the draft back |
+| `Ctrl+S` | Parks the message and empties the box; with the box empty, brings back what was parked |
 | `Ctrl+↑`, `Ctrl+↓` | Scroll the transcript one line |
 | `PageUp`, `PageDown` | Scroll the transcript a page |
 | `Tab` | Completes the highlighted `/` order or accepts the highlighted `@` file |
@@ -44,6 +45,14 @@ filters as you type, so `/help paste` answers "which key pastes an image here".
 A prompt never steals a keystroke mid-sentence: one that appears while you are
 typing waits about two seconds after your last key, and `F2` ends the wait. Enter
 that arrives in that window is yours, not an approval.
+
+**`Ctrl+S` parks the message**, Claude Code's `chat:stash`: what is in the box
+goes aside whole — the cursor where it was, the images and the cited files, the
+chips of the long pastes — and the box is empty for the next thought. The
+message you send instead leaves, and the parked one comes back on its own, with
+its cursor. One slot per session: `Ctrl+S` on an empty box brings it back early,
+and parking a second message replaces the first and says so. The composer's
+title carries a short `· parked` mark while something waits.
 
 ## Answering the agent
 
