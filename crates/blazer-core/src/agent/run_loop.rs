@@ -15648,7 +15648,8 @@ mod swarm_ask_tests {
     }
 
     /// The list is a list of others: never this session, and a session from
-    /// another window is not painted as one of ours.
+    /// another window — or another machine — is not painted as one of ours.
+    /// English, because this is what the model reads.
     #[tokio::test]
     async fn list_sessions_names_the_others_and_marks_who_is_not_from_here() {
         let dir = tempfile::tempdir().unwrap();
@@ -15667,6 +15668,16 @@ mod swarm_ask_tests {
             home: crate::peer_sessions::PeerHome::Machine,
             state: crate::peer_sessions::PeerState::Working,
         });
+        // A session another machine offers is listed too: it is what
+        // `send_message` can address as `machine/name`.
+        peers.register(crate::peer_sessions::PeerRegistration {
+            id: "d".into(),
+            name: "diseno-remoto".into(),
+            project: "informes".into(),
+            machine: "workstation".into(),
+            home: crate::peer_sessions::PeerHome::Server,
+            state: crate::peer_sessions::PeerState::Idle,
+        });
         let (event_tx, _event_rx) = mpsc::channel(8);
         let agent = AgentBuilder::new()
             .main_provider(Arc::new(ScriptedProvider::new(vec![])))
@@ -15680,11 +15691,69 @@ mod swarm_ask_tests {
         let listed = agent.handle_list_sessions(&serde_json::json!({})).await;
 
         assert!(!listed.contains("fix-build"), "the caller is not in its own list: {listed}");
-        assert!(listed.contains("workstation — web — parada — esta instancia"), "{listed}");
+        assert!(listed.contains("workstation — web — idle — this instance"), "{listed}");
         assert!(
-            listed.contains("casa/diseno — landing — trabajando — otra ventana de este equipo"),
+            listed.contains("casa/diseno — landing — working — another window on this machine"),
             "{listed}"
         );
+        assert!(
+            listed.contains("workstation/diseno-remoto — informes — idle — another machine"),
+            "{listed}"
+        );
+    }
+
+    /// A message for a session on another machine leaves through the server,
+    /// and the tool says what the server said: a hand-over, never a delivery.
+    /// The sender reads it in English, like every tool result the model sees.
+    #[tokio::test]
+    async fn send_message_to_another_machine_reports_what_the_server_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers = std::sync::Arc::new(crate::peer_sessions::PeerSessions::default());
+        peers.register(crate::peer_sessions::PeerRegistration::local(
+            "b", "fix-build", "blazer",
+        ));
+        peers.register(crate::peer_sessions::PeerRegistration {
+            id: "c".into(),
+            name: "diseno".into(),
+            project: "landing".into(),
+            machine: "workstation".into(),
+            home: crate::peer_sessions::PeerHome::Server,
+            state: crate::peer_sessions::PeerState::Idle,
+        });
+        let (route_tx, mut route_rx) = mpsc::unbounded_channel();
+        peers.set_relay(route_tx);
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(ScriptedProvider::new(vec![])))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("b".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .session_peers(peers, mpsc::unbounded_channel().1)
+            .build(event_tx)
+            .expect("agent builds");
+
+        // The surface answers the way a TUI with a server does.
+        let answering = tokio::spawn(async move {
+            let outgoing = route_rx.recv().await.expect("the message leaves");
+            let _ = outgoing.reply.send(Ok("workstation".to_string()));
+            outgoing.message
+        });
+        let answer = agent
+            .handle_send_message(&serde_json::json!({
+                "to": "workstation/diseno",
+                "text": "traigo un parche",
+            }))
+            .await;
+        let outgoing = answering.await.unwrap();
+
+        assert_eq!(outgoing.to, "workstation/diseno");
+        assert_eq!(outgoing.text, "traigo un parche");
+        assert!(
+            answer.contains("Handed to the server"),
+            "the answer says what happened: {answer}"
+        );
+        assert!(answer.contains("workstation/diseno"), "{answer}");
+        assert!(answer.contains("peers.remote"), "{answer}");
     }
 }
 
