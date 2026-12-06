@@ -15,6 +15,9 @@ in the project's private repository, and nothing below points at them.
   the key order and the routes per workload.
 - Deciding what it may do: [`permissions.md`](permissions.md) — your rules, the
   modes, the reviewer, and what the jail covers.
+- Moving between conversations: [`sessions.md`](sessions.md) — `/sessions`,
+  `/new`, `/fork`, `/take`, `/rewind`, `/clear`, `/compact`, and the keys of the
+  picker.
 
 ## Architecture
 
