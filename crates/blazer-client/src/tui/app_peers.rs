@@ -71,6 +71,8 @@ pub struct PeerHeldModal {
 pub(crate) struct PeerReply {
     /// The sender's session id on its own machine: where the answer goes.
     pub to: String,
+    /// Its address (`machine/session`), for the line that says what happened.
+    pub from: String,
     pub body: serde_json::Value,
 }
 
@@ -78,6 +80,7 @@ pub(crate) struct PeerReply {
 #[derive(Clone, Debug)]
 pub(crate) struct PeerReplyOutcome {
     pub to: String,
+    pub from: String,
     pub result: Result<(), String>,
 }
 
@@ -386,6 +389,7 @@ impl App {
         .to_string();
         self.peer_reply_out.push(PeerReply {
             to: message.from_id.clone(),
+            from: from.to_string(),
             body: rejection_reply(&message, &text),
         });
         self.paint_held_peer_notice();
@@ -405,6 +409,7 @@ impl App {
             for reply in replies {
                 self.queue_reply_outcome(PeerReplyOutcome {
                     to: reply.to,
+                    from: reply.from,
                     result: Err(reason.clone()),
                 });
             }
@@ -416,6 +421,7 @@ impl App {
             let client = crate::server_agent::http_client(Some(&token));
             let inbox = std::sync::Arc::clone(&self.peer_reply_inbox);
             let to = reply.to.clone();
+            let from = reply.from.clone();
             let body = reply.body;
             let endpoint = endpoint.clone();
             tokio::spawn(async move {
@@ -439,7 +445,7 @@ impl App {
                     Err(error) => Err(error.to_string()),
                 };
                 if let Ok(mut queue) = inbox.lock() {
-                    queue.push(PeerReplyOutcome { to, result });
+                    queue.push(PeerReplyOutcome { to, from, result });
                 }
             });
         }
@@ -462,12 +468,12 @@ impl App {
         for outcome in &outcomes {
             let text = match &outcome.result {
                 Ok(()) => {
-                    crate::tr!(self, "peer-held-told", to = outcome.to.clone()).to_string()
+                    crate::tr!(self, "peer-held-told", from = outcome.from.clone()).to_string()
                 }
                 Err(reason) => crate::tr!(
                     self,
                     "peer-held-not-told",
-                    to = outcome.to.clone(),
+                    from = outcome.from.clone(),
                     reason = reason.clone()
                 )
                 .to_string(),
@@ -1090,6 +1096,44 @@ mod tests {
         app.accept_held_peer("m-1");
 
         assert!(app.toasts.is_empty(), "answered: the card stopped being true");
+    }
+
+    /// The answer leaves, and whether anybody took it comes back as a line:
+    /// a rejection is never a silence in either direction. With no server to
+    /// tell, the person reads that instead of a made-up delivery.
+    #[tokio::test]
+    async fn a_rejection_says_whether_the_sender_could_be_told() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let (mut app, id) = held_app();
+        assert!(app.open_peer_held(None));
+        assert!(app.confirm_peer_held());
+
+        assert_eq!(app.peer_reply_out.len(), 1, "the answer is on its way out");
+        app.post_peer_replies();
+        assert!(app.peer_reply_out.is_empty(), "it left the queue");
+        assert!(app.poll_peer_reply_inbox(), "the outcome is settled");
+
+        let last = app
+            .sessions
+            .get(&id)
+            .and_then(|session| session.messages.last())
+            .expect("a line saying what happened");
+        assert!(matches!(
+            last.role,
+            blazer_common::protocol::MessageRole::System
+        ));
+        assert!(
+            last.content.contains("casa/fix-build"),
+            "it names the sender: {}",
+            last.content
+        );
+        assert!(
+            last.content.contains(
+                i18n::t_simple(&app.lang, "peer-held-no-server").as_ref()
+            ),
+            "and why it could not be told: {}",
+            last.content
+        );
     }
 
     /// The payload that goes back is a peer message that answers the held one,
