@@ -144,9 +144,9 @@ A request that takes a main slot saves the KV cache of the conversation it
 displaces only when `slotCacheToDisk` is on (the ceiling is `slotCacheMaxGb`,
 10 GB by default); otherwise that conversation re-reads on return. With no
 `auxSlot` declared there is nowhere else to go, so a third conversation waits
-for a main slot instead — the TUI's composer footer says *queued for the local
-model*, and the web's Settings → *llama-server slots* shows which sessions are
-waiting.
+for a main slot instead — in server mode the TUI's composer footer says that
+turn is *queued for the local model*, and the web's Settings → *llama-server
+slots* shows which sessions are waiting.
 
 If the endpoint refuses the `id_slot` — a slot number the server does not have —
 Blazer retries that one request without it, warns in the log, and stops pinning
