@@ -142,9 +142,19 @@ impl App {
 
     /// What the line above the input says: the first connector waiting for a
     /// sign-in, by name, and what the person can do about it.
+    ///
+    /// This machine's connectors come first, because those are the ones a bare
+    /// Enter can act on. A connector of the server's is waiting for a browser on
+    /// the server: the line says so and names the web, and Enter is not its key
+    /// (lote 119).
     pub(super) fn mcp_sign_in_notice(&self) -> Option<String> {
-        let name = self.mcp_sign_ins.first()?;
-        Some(i18n::t(&self.lang, "mcp-sign-in-notice", &[("name", &name)]).into_owned())
+        if let Some(name) = self.mcp_sign_ins.first() {
+            return Some(
+                i18n::t(&self.lang, "mcp-sign-in-notice", &[("name", name)]).into_owned(),
+            );
+        }
+        let name = self.mcp_server_sign_ins.first()?;
+        Some(i18n::t(&self.lang, "mcp-sign-in-notice-web", &[("name", name)]).into_owned())
     }
 
     pub(super) fn format_local_mcp_status(&self) -> String {
@@ -502,6 +512,41 @@ mod sign_in_enter_tests {
                 .last()
                 .is_some_and(|message| message.content.contains("MCP")),
             "the answer is not about the connector: {:?}",
+            messages.last().map(|message| &message.content)
+        );
+    }
+
+    /// A connector of the server's is waiting for a browser **there**: Enter is
+    /// not its key, because nothing this machine can open would finish that
+    /// login. What the person gets instead is nothing — the line says where it
+    /// is done, and a turn is not started by an empty box.
+    #[tokio::test]
+    async fn a_bare_enter_does_not_chase_a_connector_of_the_server() {
+        let mut app = App::default();
+        app.mcp_server_sign_ins = vec!["cloudflare".to_string()];
+
+        let before = app
+            .active_session()
+            .expect("a session")
+            .messages
+            .len();
+        app.handle_submit().await;
+
+        assert_eq!(
+            app.mcp_server_sign_ins,
+            vec!["cloudflare".to_string()],
+            "the connector waiting on the server was treated as a local login"
+        );
+        assert!(
+            app.mcp_sign_ins.is_empty(),
+            "a server connector was put on this machine's list: {:?}",
+            app.mcp_sign_ins
+        );
+        let messages = &app.active_session().expect("a session").messages;
+        assert_eq!(
+            messages.len(),
+            before,
+            "an empty box with a server connector waiting started a turn: {:?}",
             messages.last().map(|message| &message.content)
         );
     }

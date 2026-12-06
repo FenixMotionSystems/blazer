@@ -1558,6 +1558,13 @@ async fn a_call_refused_with_401_renews_once_and_retries() {
         "the connector was left down after renewing: {:?}",
         manager.server_status(&name)
     );
+    // A token that was renewed is not a person's turn: the notice above the
+    // input, and the login button of the web, must not appear for it (lote 119).
+    assert!(
+        manager.sign_in_servers().is_empty(),
+        "a renewed token still reads as a sign-in: {:?}",
+        manager.sign_in_servers()
+    );
 }
 
 /// Only a 401 opens the OAuth road. A 403 is a key that is wrong or a server

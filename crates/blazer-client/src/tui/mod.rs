@@ -471,6 +471,13 @@ pub struct App {
     /// it comes back, so nothing else has to happen here.
     pub(crate) mcp_sign_ins: Vec<String>,
 
+    /// The connectors **of the server** that answered "sign in". Their login is
+    /// not this machine's: the token lives on the server and the browser comes
+    /// back to its own `/api/mcp/oauth/callback`, so the line above the input
+    /// says who is waiting and that it is done in the web (lote 119). A bare
+    /// Enter does not open anything here.
+    pub(crate) mcp_server_sign_ins: Vec<String>,
+
     /// The connectors the server owns, whose keys and address live there: the
     /// one exception in AGENTS.md. `server_mcp_key` is the address and
     /// credential it was read with, so `server switch` starts a fresh one.
@@ -1066,6 +1073,7 @@ impl Default for App {
             local_mcp: None,
             local_mcp_events: None,
             mcp_sign_ins: Vec::new(),
+            mcp_server_sign_ins: Vec::new(),
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),

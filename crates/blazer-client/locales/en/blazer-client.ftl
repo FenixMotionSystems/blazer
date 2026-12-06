@@ -1325,6 +1325,7 @@ mcp-toast-lost = It went down. Trying to recover it…
 mcp-toast-recovered = It is back.
 mcp-toast-dead = Down: no longer retrying. Restart it with /mcp restart.
 mcp-sign-in-notice = Connector { $name } needs you to sign in. Press Enter to open your browser.
+mcp-sign-in-notice-web = Connector { $name } of the server needs you to sign in. That is done in the web: Settings → MCP.
 mcp-local-header = MCP on this machine:
 mcp-local-none = No MCP configured on this machine. Add them in { $path } and apply with /mcp reload.
 mcp-local-footer = Use /mcp restart|connect|disconnect <name>, /mcp reload or /mcp file.
