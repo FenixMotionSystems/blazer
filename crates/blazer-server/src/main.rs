@@ -5776,8 +5776,11 @@ async fn handle_client_message(
                     }
                 }
                 // The run is over: nothing more will be sent for this session,
-                // so stop holding a socket open in the map on its behalf.
-                state_c.live_sinks.release(&session_id_c).await;
+                // so there is nothing left to catch up on — the transcript has
+                // the reply. Whoever is still watching stays watching, or the
+                // next turn started from another device would reach only that
+                // device.
+                state_c.live_sinks.settle(&session_id_c).await;
                 state_c.session_manager.remove(&session_id_c).await;
             });
         }

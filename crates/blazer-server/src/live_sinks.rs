@@ -98,24 +98,48 @@ impl LiveSession {
 pub struct LiveSinks(Arc<RwLock<HashMap<String, LiveSession>>>);
 
 impl LiveSinks {
-    /// A turn is starting: point its events at this connection, and forget
-    /// whatever the previous turn had written.
+    /// A turn is starting: forget whatever the previous one had written, and
+    /// count this connection among the ones watching.
     ///
-    /// The connections that were watching the previous turn are forgotten with
-    /// it: a turn belongs to the surface that started it, and any device that
-    /// wants this one joins by asking for the session (`attach`).
+    /// Added, not swapped in. A turn started from one machine is the same turn
+    /// in the other one's screen — the person is in two devices, not in two
+    /// conversations — so the sockets already watching stay, and the new turn
+    /// is written to all of them. Replacing the list here put the second machine
+    /// back where it was before the fan-out: it saw nothing until the turn
+    /// ended, every turn, however many times it had asked for the session.
     pub async fn bind(&self, session_id: &str, tx: UnboundedSender<WsMessage>) {
         if session_id.is_empty() {
             return;
         }
-        let written = LiveCatchup::default();
-        self.0.write().await.insert(
-            session_id.to_string(),
-            LiveSession {
-                sinks: vec![tx],
-                written,
-            },
-        );
+        let mut map = self.0.write().await;
+        let entry = map
+            .entry(session_id.to_string())
+            .or_insert_with(|| LiveSession {
+                sinks: Vec::new(),
+                written: LiveCatchup::default(),
+            });
+        entry.written = LiveCatchup::default();
+        entry.watch(&tx);
+        entry.prune();
+    }
+
+    /// The turn is over: there is nothing left to catch up on, and whoever is
+    /// still watching stays a watcher for the next one.
+    ///
+    /// This is what keeps two devices in step across turns. A run that ends
+    /// does not take its session's watchers with it — they are the same people,
+    /// and the next message they send (from either machine) is written to all of
+    /// them. What goes is the replay: the transcript has the reply now.
+    pub async fn settle(&self, session_id: &str) {
+        let mut map = self.0.write().await;
+        if let Some(live) = map.get_mut(session_id) {
+            live.written = LiveCatchup::default();
+            // Nobody left listening: stop keeping the entry around for the life
+            // of the process.
+            if !live.prune() {
+                map.remove(session_id);
+            }
+        }
     }
 
     /// Add a connection to a live run's watchers, and hand it what the run has
@@ -146,11 +170,6 @@ impl LiveSinks {
             let _ = tx.send(WsMessage::Text(frame.into()));
         }
         Ok(true)
-    }
-
-    /// Stop tracking a session — its run is over.
-    pub async fn release(&self, session_id: &str) {
-        self.0.write().await.remove(session_id);
     }
 
     /// One open connection watching this session, if any: the newest one, which
@@ -440,10 +459,11 @@ mod tests {
         assert_eq!(frame(&mut started_rx)["content"], "hola");
     }
 
-    /// A finished run leaves nothing behind: the next connection reads the
-    /// transcript from disk, not a replay of a turn that already ended.
+    /// A finished turn leaves nothing to replay: the next connection reads the
+    /// transcript from disk. The devices that were watching stay watching — the
+    /// next message, from either of them, is written to both.
     #[tokio::test]
-    async fn a_finished_run_is_forgotten() {
+    async fn a_finished_turn_leaves_nothing_to_replay() {
         let sinks = LiveSinks::default();
         let (started, _started_rx) = socket();
         sinks.bind("s1", started.clone()).await;
@@ -451,10 +471,36 @@ mod tests {
             .deliver("s1", &chunk("respuesta entera"), &started)
             .await
             .unwrap();
-        sinks.release("s1").await;
+        sinks.settle("s1").await;
 
-        let (next, _next_rx) = socket();
-        assert!(!sinks.attach("s1", next).await.expect("no run"));
+        // Still an entry — the tab is open — and nothing to catch up on.
+        assert!(sinks.attach("s1", started.clone()).await.expect("watched"));
+        assert_eq!(sinks.destinations("s1").await, 1);
+
+        // The turn after it, started from another machine, reaches this one.
+        let (desktop, mut desktop_rx) = socket();
+        sinks.bind("s1", desktop).await;
+        sinks.deliver("s1", &chunk("otra"), &started).await.unwrap();
+        assert_eq!(frame(&mut desktop_rx)["content"], "otra");
+    }
+
+    /// A turn is written to every device that has the conversation open, not
+    /// only to the one that sent the message — and a turn started from the other
+    /// device does not leave this one behind.
+    #[tokio::test]
+    async fn a_turn_started_on_one_device_is_painted_on_the_other() {
+        let sinks = LiveSinks::default();
+        let (laptop, mut laptop_rx) = socket();
+        let (desktop, mut desktop_rx) = socket();
+        sinks.bind("s1", laptop.clone()).await;
+        assert!(sinks.attach("s1", desktop.clone()).await.expect("live"));
+
+        // The next message comes from the desktop.
+        sinks.bind("s1", desktop).await;
+        sinks.deliver("s1", &chunk("desde el otro"), &laptop).await.unwrap();
+
+        assert_eq!(frame(&mut laptop_rx)["content"], "desde el otro");
+        assert_eq!(frame(&mut desktop_rx)["content"], "desde el otro");
     }
 
     /// 06-12: two machines in the same conversation. The second one to
