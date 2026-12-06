@@ -165,7 +165,10 @@ mod tests {
         let session = app.active_session().unwrap();
         assert_eq!(session.input, "", "the box is empty for the next thought");
         assert_eq!(session.input_cursor, 0, "the cursor left with the text");
-        assert!(session.pending_images.is_empty(), "the picture went with it");
+        assert!(
+            session.pending_images.is_empty(),
+            "the picture went with it"
+        );
         assert!(
             session.collapsed_pastes.is_empty(),
             "the chip went with the text it stands for"
@@ -279,13 +282,7 @@ mod tests {
     #[test]
     fn the_notices_and_the_mark_speak_both_languages() {
         for (lang, saved, replaced, empty, mark) in [
-            (
-                lang_es(),
-                "aparcado",
-                "sustituido",
-                "Ctrl+S",
-                "aparcado",
-            ),
+            (lang_es(), "aparcado", "sustituido", "Ctrl+S", "aparcado"),
             (lang_en(), "parked", "replaced", "Ctrl+S", "parked"),
         ] {
             for (key, needle) in [
