@@ -75,3 +75,21 @@ test('an unterminated call is dropped whole, as the TUI drops it', () => {
   const text = 'El modelo escribe un bloque <tool_call> cuando quiere una herramienta.';
   expect(visibleAnswerText(text)).toBe('El modelo escribe un bloque');
 });
+
+test('painted on every chunk, the bubble never shows a piece of the call', () => {
+  const stored = [
+    'Voy a leerlo.',
+    '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>',
+    'Y ahora ejecuto:',
+    '<tool_call>{"name": "workspace_exec", "arguments": {"command": "ls"}}</tool_call>',
+  ].join('\n');
+  let shown = '';
+  for (let at = 0; at <= stored.length; at += 1) {
+    shown = visibleAnswerText(stored.slice(0, at));
+    expect(shown).not.toContain('<tool_call>');
+    expect(shown).not.toContain('<tool_result>');
+    expect(shown).not.toContain('"arguments"');
+    expect(shown).not.toContain('<tool_c');
+  }
+  expect(shown).toBe('Voy a leerlo.\n\nY ahora ejecuto:');
+});

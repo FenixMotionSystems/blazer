@@ -1493,6 +1493,7 @@ function markTurnUnanswered(sessionId: string, messageId: string, text: string):
 // ── Messages queued mid-turn ─────────────────────────────────────────
 
 const _stoppedSessions = new Set<string>();
+
 function sendQueuedToServer(sessionId: string, item: QueuedMessage): void {
   const attachmentIds = item.attachments
     .map((attachment) => attachment.id?.trim())
