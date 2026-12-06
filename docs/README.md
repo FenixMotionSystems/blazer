@@ -57,6 +57,9 @@ in the project's private repository, and nothing below points at them.
 
 - [`how-it-learns.md`](how-it-learns.md) — memory and the skills that write,
   score and prune themselves
+- [`spending.md`](spending.md) — what it cost: the spending ledger, `/cost` and
+  its seven views, the CSV, the accounts, `/usage`, and where every price comes
+  from
 - [`connectors.md`](connectors.md) — the "Conector Blazer v1" contract, in
   English and Spanish: what a connector is, the card Blazer reads, permissions,
   versioning and the licence of the examples
