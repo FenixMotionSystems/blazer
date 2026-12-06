@@ -1766,12 +1766,25 @@ mod tests {
 
         let text = submitted_text("echo NO_NEWLINE_MARKER_42", true);
         supershell_write(&handle.id, &text, None, None).await.unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        // Waiting for the marker, not for a nap: a shell that has just started
+        // on a Windows runner takes longer than the 500 ms this used to sleep,
+        // and the read came back with only the exec notice (06-12 run).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut out = String::new();
+        while std::time::Instant::now() < deadline {
+            out = supershell_read(&handle.id, Some(-1), 0, 100, None)
+                .await
+                .unwrap_or_default();
+            if strip_ansi(&out)
+                .lines()
+                .any(|line| line.trim() == "NO_NEWLINE_MARKER_42")
+            {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        }
 
         let executions = handle.exec_index.lock().unwrap().len();
-        let out = supershell_read(&handle.id, Some(-1), 0, 100, None)
-            .await
-            .unwrap_or_default();
         // Close the shell BEFORE asserting: a failing assertion with the PTY
         // still open leaves the reader task blocked and hangs the whole suite.
         let _ = supershell_kill(&handle.id, None).await;

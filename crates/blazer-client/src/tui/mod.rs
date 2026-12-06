@@ -4525,14 +4525,18 @@ mod memory_manifest_tests {
             workspace < platform && platform < global,
             "the index must run from this session outwards:\n{prompt}"
         );
+        // The index names the file as the platform spells it (`\` on Windows).
+        let indexes_the_claude_memory = |text: &str| {
+            text.replace('\\', "/").contains(".claude/CLAUDE.md")
+        };
         assert!(
-            prompt.contains(".claude/CLAUDE.md"),
+            indexes_the_claude_memory(&prompt),
             "switch on: the Claude memory must be in the block"
         );
 
         let off = dirs.prompt(&project, false, &[]);
         assert!(
-            !off.contains(".claude/CLAUDE.md"),
+            !indexes_the_claude_memory(&off),
             "switch off: the Claude memory must be gone"
         );
     }

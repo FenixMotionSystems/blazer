@@ -872,10 +872,15 @@ pub const CUSTOMIZE_BLAZER_SKILL_DESCRIPTION: &str = "Use ONLY when editing or c
 pub const BUILTIN_SKILL_LOCATION: &str = "<built-in>";
 
 /// Body of the built-in `customize-blazer` skill (frontmatter stripped).
-fn customize_blazer_skill_body() -> &'static str {
-    let doc = include_str!("../../../../prompts/skills/customize-blazer.md");
+///
+/// The fence is looked for in a copy whose line endings are LF, the same way
+/// [`parse_frontmatter`] reads a skill on disk: a checkout that gives this file
+/// CRLF (Windows does, `core.autocrlf`) frames the frontmatter with `\r\n---\r\n`,
+/// and the body used to be served with the YAML still on top of it.
+fn customize_blazer_skill_body() -> String {
+    let doc = include_str!("../../../../prompts/skills/customize-blazer.md").replace("\r\n", "\n");
     match doc.find("\n---\n") {
-        Some(idx) => &doc[idx + 5..],
+        Some(idx) => doc[idx + 5..].to_string(),
         None => doc,
     }
 }

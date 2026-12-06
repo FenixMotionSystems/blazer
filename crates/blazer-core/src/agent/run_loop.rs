@@ -5247,6 +5247,13 @@ pub(crate) mod native_loop_tests {
     /// to be pending when the stop was decided. Here bash returns the same
     /// output for five different commands, and the pending call is
     /// `todo_create`, which never runs.
+    ///
+    /// Unix-only: the fixture needs five commands whose text differs and whose
+    /// output is identical and long, and that is `printf '%0250d\n'` spelled
+    /// five ways. PowerShell has no `printf`, and five failures are five short
+    /// results — a short result keeps its command in its identity (2026-11-11),
+    /// so there would be no repetition to stop on.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repetition_stop_names_the_tool_whose_result_repeated() {
         let dir = tempfile::tempdir().unwrap();
@@ -7262,7 +7269,14 @@ pub(crate) mod native_loop_tests {
 
         let delivered = agent.history.last().expect("delivered");
         let stored_path = delivered.images[0].path.clone();
-        assert!(stored_path.contains("/assets/"), "{stored_path}");
+        // The folder is the assertion; the separator is the platform's (`\` on
+        // Windows), so the path is read as components, not as a string.
+        assert!(
+            std::path::Path::new(&stored_path)
+                .components()
+                .any(|part| part.as_os_str() == "assets"),
+            "{stored_path}"
+        );
         assert_eq!(std::fs::read(&stored_path).unwrap(), b"png-bytes");
 
         let entries = agent.session.load().expect("session loads");
@@ -8931,14 +8945,19 @@ pub(crate) mod native_loop_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let nota = dir.path().join("nota.md");
         std::fs::write(&nota, "el contenido").unwrap();
+        // Written by serde, not by `format!`: a Windows path carries `\`, and
+        // `\U`, `\t` or `\n` inside a hand-written JSON are escapes, so the
+        // model's own block would arrive as a path nobody wrote (lot 130).
+        let call_as_a_name = serde_json::json!({
+            "name": "read_file",
+            "arguments": { "path": nota.display().to_string() },
+        })
+        .to_string();
         let proveedor = Arc::new(ScriptedProvider::new(vec![
             vec![
                 StreamEvent::ToolCalls(vec![blazer_common::llm::NativeToolCall {
                     id: "chatcmpl-tool-a9d1256c831407cf".into(),
-                    name: format!(
-                        r#"{{"name": "read_file", "arguments": {{"path": "{}"}}}}"#,
-                        nota.display()
-                    ),
+                    name: call_as_a_name,
                     arguments: serde_json::json!({}),
                 }]),
                 done(),
@@ -14581,7 +14600,7 @@ mod message_delivery_tests {
 #[cfg(test)]
 mod swarm_ask_tests {
     use super::*;
-    use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
+    use crate::agent::run_loop::native_loop_tests::{done, wait_for, ScriptedProvider};
     use crate::swarm_event::{AgentEventKind, AgentSessionId, CoordinatorRequestId, WakePolicy};
     use crate::swarm_store::{AskStatus, SwarmStore};
     use crate::test_support::blazer_home_guard;
@@ -14756,6 +14775,19 @@ mod swarm_ask_tests {
             .expect("persisted ask");
         assert_eq!(ask.status, AskStatus::Open);
         assert_eq!(ask.question, "which API should I use?");
+        // The question is published BEFORE the member marks itself waiting, so
+        // on a slow machine the two orders swap and a bare read catches it
+        // still `Running` (the red of 06-12). Wait for the state the test is
+        // about; the assertion that follows is then about the state itself.
+        wait_for(
+            || {
+                (agent.running_subagents.status(&sid)
+                    == Some(crate::swarm_registry::MemberStatus::WaitingCoordinator))
+                .then_some(())
+            },
+            "the member to be recorded waiting for the coordinator",
+        )
+        .await;
         assert_eq!(
             agent.running_subagents.status(&sid),
             Some(crate::swarm_registry::MemberStatus::WaitingCoordinator)
@@ -15369,10 +15401,16 @@ mod swarm_ask_tests {
         let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
         let request_id = question.event().correlation_id.clone().expect("request id");
         hub.ack(&coordinator_sid, &question).unwrap();
-        assert_eq!(
-            agent.running_subagents.status(&sid),
-            Some(crate::swarm_registry::MemberStatus::WaitingCoordinator)
-        );
+        // Published before it says so: wait for the state, don't race it.
+        wait_for(
+            || {
+                (agent.running_subagents.status(&sid)
+                    == Some(crate::swarm_registry::MemberStatus::WaitingCoordinator))
+                .then_some(())
+            },
+            "the member to be recorded waiting for the coordinator",
+        )
+        .await;
 
         // Close the member while it is blocked on the ask.
         let result = agent
@@ -16065,23 +16103,33 @@ mod swarm_lifecycle_tests {
     /// A `bash` command that holds the member inside a tool until the TEST
     /// releases it, and says from inside the tool that it started.
     ///
-    /// The FIFO is the release and the marker file is the start: the three
-    /// moments of these tests — the tool started, the close landed, the tool
-    /// ended — are ordered by marks the member itself leaves, never by a
-    /// clock. The old 120 ms timer was (a) of lote 90: on a loaded machine the
-    /// tool finished BEFORE the close and the turn ended with its `Completion`.
+    /// The release and the marker file are the three moments of these tests —
+    /// the tool started, the close landed, the tool ended — ordered by marks the
+    /// member itself leaves, never by a clock. The old 120 ms timer was (a) of
+    /// lote 90: on a loaded machine the tool finished BEFORE the close and the
+    /// turn ended with its `Completion`. On Unix the release is a FIFO; Windows
+    /// has no `mkfifo`, so there the shell waits for the file itself.
     ///
-    /// Returns (the command, the start marker, the FIFO).
+    /// Returns (the command, the start marker, the release).
     fn a_tool_that_waits_for_the_test(
         dir: &std::path::Path,
     ) -> (String, std::path::PathBuf, std::path::PathBuf) {
         let started = dir.join("tool-started");
         let release = dir.join("tool-release");
-        let command = format!(
-            "mkfifo {release}\ntouch {started}\ncat {release} > /dev/null",
-            release = release.display(),
-            started = started.display()
-        );
+        let command = if cfg!(windows) {
+            format!(
+                "New-Item -ItemType File -Path '{started}' -Force | Out-Null\n\
+                 while (-not (Test-Path -LiteralPath '{release}')) {{ Start-Sleep -Milliseconds 50 }}",
+                started = started.display(),
+                release = release.display()
+            )
+        } else {
+            format!(
+                "mkfifo {release}\ntouch {started}\ncat {release} > /dev/null",
+                release = release.display(),
+                started = started.display()
+            )
+        };
         (command, started, release)
     }
 
@@ -18754,6 +18802,20 @@ mod auto_reviewer_tests {
         std::fs::canonicalize(&dir).unwrap()
     }
 
+    /// The path as a shell command can carry it.
+    ///
+    /// `scratch_dir` canonicalizes, and on Windows that answers `\\?\D:\…`: the
+    /// verbatim prefix is what a program passes to the OS, and PowerShell's
+    /// redirection does not take it, so a command built from `display()` wrote
+    /// nowhere (06-12 run: `marker.exists()` red while the inside write landed).
+    fn shell_arg(path: &std::path::Path) -> String {
+        let text = path.display().to_string();
+        match text.strip_prefix(r"\\?\") {
+            Some(plain) => plain.to_string(),
+            None => text,
+        }
+    }
+
     /// High because it leaves the machine, and cheap because a folder with no
     /// remote fails at once: `git push`.
     ///
@@ -19336,8 +19398,8 @@ mod auto_reviewer_tests {
         let inside = ws.path().join("proyecto").join("corrio.txt");
         let command = format!(
             "echo revisor-si > {}; echo dentro > {}",
-            marker.display(),
-            inside.display()
+            shell_arg(&marker),
+            shell_arg(&inside)
         );
         let provider = Arc::new(ScriptedProvider::new(vec![
             one_call("c1", "bash", serde_json::json!({ "command": command })),
@@ -21170,8 +21232,9 @@ mod subagent_policy_tests {
             "a plan child has nobody to ask: a write is refused, not offered"
         );
         for reason in &reasons {
+            // The folder is the assertion; the separator is the platform's.
             assert!(
-                reason.contains("state/plans"),
+                reason.replace('\\', "/").contains("state/plans"),
                 "the refusal must say where it CAN write: {reason}"
             );
         }

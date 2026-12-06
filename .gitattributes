@@ -1,0 +1,11 @@
+# Text that Blazer compiles into the binary, or measures byte for byte, has to
+# reach every build with the bytes the repository holds. Windows checks a
+# repository out with `core.autocrlf=true`, which turns every LF into CRLF: the
+# designer's prompt counted 66 characters more than it has and failed its size
+# budget, and the built-in skill's frontmatter stopped being found because its
+# fence is `\n---\n` (run 47639102131, lote 130b). Add a line here when new text
+# is compiled in with `include_str!` and something measures it.
+prompts/** text eol=lf
+themes/** text eol=lf
+crates/blazer-client/locales/** text eol=lf
+docs/terminal-keyboard-support.md text eol=lf
