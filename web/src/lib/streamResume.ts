@@ -74,6 +74,38 @@ export function closeBackgroundReply(buf: ChatMessage[]): void {
   if (tail?.role === 'assistant' && !tail.done) tail.done = true;
 }
 
+/**
+ * The reply in flight was thrown away: empty it, and leave it as the answer in
+ * progress.
+ *
+ * The loop cuts a reply that degenerated into a loop and asks the model again,
+ * and the generation that follows REPLACES it (`new_generation` with
+ * `discards_previous`). The bubble has to stay — it is the one answer in
+ * progress — but none of the discarded words may: the server kept none of them,
+ * so showing them leaves a ghost that vanishes on the next reload. On 06-12 at
+ * 19:00 the notice settled the bubble and the retry opened a second one, and
+ * the person saw two «Blazer» answers at once.
+ *
+ * The bubble moves below the notice that explains it, because that is where the
+ * answer being written belongs and what the next chunk grows.
+ */
+export function discardReplyInFlight(
+  messages: ChatMessage[],
+  id: string,
+): ChatMessage | undefined {
+  const at = messages.findIndex((message) => message.id === id);
+  if (at < 0) return undefined;
+  const [reply] = messages.splice(at, 1);
+  if (!reply || reply.role !== 'assistant') return undefined;
+  reply.content = '';
+  reply.thinkingContent = '';
+  reply.isThinking = false;
+  reply.isThinkingDone = undefined;
+  reply.done = false;
+  messages.push(reply);
+  return reply;
+}
+
 /** The result of a background tool call: mark its row finished. */
 export function settleBackgroundToolCall(
   buf: ChatMessage[],

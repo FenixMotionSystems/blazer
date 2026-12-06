@@ -4,6 +4,7 @@ import {
   appendBackgroundToolCall,
   applyStreamCatchup,
   closeBackgroundReply,
+  discardReplyInFlight,
   mergeInFlightAssistant,
   settleBackgroundToolCall,
 } from './streamResume';
@@ -272,5 +273,96 @@ describe('applyStreamCatchup', () => {
     const target = applyStreamCatchup(messages, { text: 'Hola', thinking: '' }, fresh);
     expect(messages.at(-1)).toBe(target);
     expect(target?.done).toBe(false);
+  });
+});
+
+// 06-12, 19:00, chat web. El guard de respuesta degenerada cortó una respuesta y
+// volvió a preguntar al modelo. El aviso («…se ha descartado. Intentando de
+// nuevo.») cerró la burbuja y el reintento abrió otra: dos respuestas «Blazer»
+// a la vez, una de ellas con el texto que el servidor había tirado. El reintento
+// SUSTITUYE al intento descartado, así que en pantalla queda una sola respuesta
+// en curso.
+describe('discardReplyInFlight', () => {
+  const fromUser = (id: string, content: string): ChatMessage => ({
+    id,
+    role: 'user',
+    content,
+    timestamp: '19:00',
+    done: true,
+  });
+  const notice = (id: string, content: string): ChatMessage => ({
+    id,
+    role: 'system',
+    content,
+    timestamp: '19:00',
+    done: true,
+    kind: 'skill_notice',
+  });
+
+  test('empties the discarded reply and leaves it as the answer in progress', () => {
+    const discarded: ChatMessage = {
+      id: 'a1',
+      role: 'assistant',
+      content: 'La habitación seguía igual…',
+      thinkingContent: 'Let me look at the archive again…',
+      isThinking: true,
+      timestamp: '19:00',
+      done: true,
+    };
+    const messages: ChatMessage[] = [
+      fromUser('u1', 'abre el paquete'),
+      discarded,
+      notice('n1', 'La respuesta del modelo repitió el mismo bloque 3 veces seguidas…'),
+    ];
+
+    const kept = discardReplyInFlight(messages, 'a1');
+
+    expect(kept).toBe(discarded);
+    expect(messages.map((message) => message.id)).toEqual(['u1', 'n1', 'a1']);
+    expect(messages.at(-1)).toMatchObject({
+      id: 'a1',
+      content: '',
+      thinkingContent: '',
+      isThinking: false,
+      done: false,
+    });
+  });
+
+  test('the bubble the discarded reply already was needs no move', () => {
+    const messages: ChatMessage[] = [
+      fromUser('u1', 'abre el paquete'),
+      { id: 'a1', role: 'assistant', content: 'basura repetida', timestamp: '19:00', done: false },
+    ];
+    discardReplyInFlight(messages, 'a1');
+    expect(messages.map((message) => message.id)).toEqual(['u1', 'a1']);
+    expect(messages[1].content).toBe('');
+    expect(messages[1].done).toBe(false);
+  });
+
+  test('an earlier reply is never touched: only the discarded one is emptied', () => {
+    const toolBubble: ChatMessage = {
+      id: 'a0',
+      role: 'assistant',
+      content: 'Voy a abrir el paquete.',
+      timestamp: '19:00',
+      done: true,
+      toolCalls: [{ id: 't1', name: 'workspace_exec', args: '{}', status: 'done', startedAt: 0 }],
+    };
+    const messages: ChatMessage[] = [
+      fromUser('u1', 'abre el paquete'),
+      toolBubble,
+      { id: 'a1', role: 'assistant', content: 'basura', timestamp: '19:00', done: true },
+    ];
+    discardReplyInFlight(messages, 'a1');
+    expect(messages[0].id).toBe('u1');
+    expect(toolBubble.content).toBe('Voy a abrir el paquete.');
+    expect(toolBubble.done).toBe(true);
+    expect(toolBubble.toolCalls).toHaveLength(1);
+  });
+
+  test('a reply that is not there changes nothing', () => {
+    const messages: ChatMessage[] = [fromUser('u1', 'hola')];
+    expect(discardReplyInFlight(messages, 'missing')).toBeUndefined();
+    expect(messages).toHaveLength(1);
   });
 });
