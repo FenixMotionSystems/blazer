@@ -22,7 +22,7 @@ import {
   settleCoderLaunch,
   openCoderJob,
 } from './app.svelte';
-import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, discardReplyInFlight, settleBackgroundToolCall } from '$lib/streamResume';
+import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, discardReplyInFlight, forgetCatchup, rememberCatchup, settleBackgroundToolCall, takeCatchup, type PendingCatchups } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
@@ -1674,6 +1674,11 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
   }
 }
 
+/// The reply-so-far of every turn this tab heard about but could not paint yet:
+/// a catch-up that lands while its conversation is still being opened waits
+/// here, and `session_loaded` applies it. See `$lib/streamResume`.
+const _pendingCatchups: PendingCatchups = {};
+
 /// Streamed frames whose routing was already logged: one DevTools line per
 /// (frame type, session, open conversation, where it went), not one per chunk.
 const _routingSeen = new Set<string>();
@@ -1855,6 +1860,10 @@ function handleMessage(msg: Record<string, unknown>): void {
         text: (msg.text as string) ?? '',
         thinking: (msg.thinking as string) ?? '',
       };
+      // Held until the transcript it belongs to is on screen (or re-applied
+      // after it): the server sends the snapshot and then this frame, and a tab
+      // that joined mid-turn must not lose it to the hydration in between.
+      rememberCatchup(_pendingCatchups, msgSessionId, catchup);
       const fresh = (): ChatMessage => ({
         id: crypto.randomUUID(),
         role: 'assistant',
@@ -2131,7 +2140,9 @@ function handleMessage(msg: Record<string, unknown>): void {
       // Flush any remaining buffered content before marking stream complete
       flushStreamNow();
       if (msgSessionId) {
-        // A turn that ended no longer waits on its question.
+        // A turn that ended no longer waits on its question — nor on a
+        // catch-up: the transcript carries the reply in full now.
+        forgetCatchup(_pendingCatchups, msgSessionId);
         delete app.pendingQuestions[msgSessionId];
         app.generatingSessions.delete(msgSessionId);
         // Defensive: if a compaction started but never reported completion
@@ -2227,6 +2238,24 @@ function handleMessage(msg: Record<string, unknown>): void {
         mapWireSession(session),
         placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock)),
       );
+      // A turn that was being written when this tab opened: the snapshot has no
+      // reply in it (the transcript is saved when the turn ends), so the words
+      // the server already handed us fill the bubble now that there is a
+      // transcript to fill — in whichever order the two frames arrived.
+      const early = takeCatchup(_pendingCatchups, session.id);
+      if (early) {
+        const target = session.id === app.activeChatId ? app.messages : (app.chatMessages[session.id] ??= []);
+        applyStreamCatchup(target, early, () => ({
+          id: crypto.randomUUID(),
+          role: 'assistant' as const,
+          content: '',
+          timestamp: now(),
+          done: false,
+        }));
+        if (early.thinking) _hadThinkingInTurn = true;
+        app.generatingSessions.add(session.id);
+        if (session.id === app.activeChatId) app.isGenerating = true;
+      }
       break;
     }
 

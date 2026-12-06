@@ -9,6 +9,7 @@
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
   import { downloadFileName, matchArtifactLink } from '$lib/artifactLinks';
+  import { attachmentFromHref, turnAttachments, withAttachmentLinks } from '$lib/attachmentRefs';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
@@ -176,10 +177,32 @@
   function handleContentClick(event: MouseEvent, msg: ChatMessage) {
     const anchor = (event.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null;
     if (!anchor) return;
+    // A file of this turn the reply pointed at (`[Image 1]`, its own name): the
+    // same chip, opened the same way.
+    const attachment = attachmentFromHref(anchor.getAttribute('href'), turnAttachments(messages, msgIndex(msg)));
+    if (attachment) {
+      event.preventDefault();
+      clickAtt(attachment);
+      return;
+    }
     const match = matchArtifactLink(anchor.getAttribute('href'), msg.attachments);
     if (!match) return;
     event.preventDefault();
     clickAtt(match);
+  }
+
+  /** Where a message sits in the transcript: the attachments of a turn hang off
+   *  the user message above it, and that is the numbering a marker uses. */
+  function msgIndex(msg: ChatMessage): number {
+    return messages.indexOf(msg);
+  }
+
+  /** The reply as markdown, with the files it names already linked. */
+  function contentWithAttachmentLinks(msg: ChatMessage): string {
+    return withAttachmentLinks(
+      displayContent(msg),
+      turnAttachments(messages, msgIndex(msg)),
+    );
   }
 
   type CanvasCardInfo = {
@@ -487,7 +510,7 @@
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="bubble" onclick={(e) => handleContentClick(e, msg)}>
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderContent(displayContent(msg))}
+              {@html renderContent(contentWithAttachmentLinks(msg))}
             </div>
           {/if}
         {/if}

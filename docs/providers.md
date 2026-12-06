@@ -55,6 +55,16 @@ Accepted `provider` values are `llamacpp`, `openai_compat`, `lmstudio`, `ollama`
 a stream waits for its first byte and between chunks. Left out, it is inferred
 from the address.
 
+**What a model server serves is not what this file lists.** `models` survives the
+server it describes: restart `llama-server` with another `-m` and the old name
+stays in `providers.json` until somebody removes it. So for a `llamacpp`
+endpoint the server asks its `/v1/models` (once a minute) and the answer travels
+as `servedModels` in the backend state. The web's model picker leaves a model
+that answer does not name out of the list — it is still there under *show all*,
+badged — and warns when the saved active model is one of them, on the chip and in
+the picker. Nothing answered means nothing is claimed: absent is not an empty
+list, and a server that has not started yet keeps its catalogue on screen.
+
 ## Where the key comes from
 
 In this order, and the first one that answers wins:

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, setChatMode } from '$lib/stores/app.svelte';
   import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
   import { CHAT_MODES, CHAT_MODE_DESCRIPTION, type ChatMode } from '$lib/chat/chatModes';
 
@@ -97,7 +97,7 @@
           class:is-on={app.chatMode === mode}
           role="radio"
           aria-checked={app.chatMode === mode}
-          onclick={() => (app.chatMode = mode as ChatMode)}
+          onclick={() => setChatMode(mode as ChatMode)}
         >
           <span class="cm-name">{mode}</span>
           <span class="cm-desc">{CHAT_MODE_DESCRIPTION[mode][app.locale] ?? CHAT_MODE_DESCRIPTION[mode].es}</span>

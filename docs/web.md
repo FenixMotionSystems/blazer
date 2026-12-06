@@ -113,9 +113,18 @@ What the settings write, and where:
 All of them live in `~/.blazer` on the server, or wherever `BLAZER_HOME` points;
 most have a `BLAZER_*_FILE` variable of their own. What the browser keeps for itself is
 the connection (server URL and token), the language, the design preferences, the
-draft and list of chats, and the notifications switch. The theme and the chat's
-permission mode are the exceptions: they are not saved, and a reload brings dark
-and `chat` back.
+draft and list of chats, the notifications switch, and the chat's permission mode
+(`blazer.chatMode`). The theme is the exception: it is not saved, and a reload
+brings dark back.
+
+A conversation starts in **`auto`**, the mode the terminal calls by that name
+([`permissions.md`](permissions.md)): the chat's tools run inside the runner's
+jail, so a write there does not ask — the sandbox is the containment — while a
+write that leaves the session's workspace is a `High` action and still goes to
+the reviewer, or to you when the server has none. The chip in the composer shows
+the mode and changes it; `/mode` does the same from the keyboard, and Settings →
+Permissions repeats it. A mode saved in a project's agent file is only the
+default for a turn that names none: what you choose here wins.
 
 ## What the web chat can do
 

@@ -112,7 +112,7 @@ use backend_handlers::{
     update_backend_handler, update_backend_routes_handler, valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
-use config::Config;
+use config::{Config, ProviderSource};
 use file_handlers::{
     adopt_attachment_handler, asset_references_handler, delete_asset_handler,
     download_artifact_handler, download_file_handler, list_artifacts_handler, list_assets_handler,
@@ -2913,6 +2913,42 @@ fn append_runtime_context(mut system_prompt: String, runtime_context: Option<&st
     system_prompt
 }
 
+/// Where a conversation with a model of the person's own stays.
+///
+/// Blazer is self-hosted and one person's: when the conversation runs on a model
+/// served from their own machine (`llama-server`), the chat, its transcripts and
+/// the logs beside them never leave their server. So a key that appeared in the
+/// chat has not been published by appearing in it, and the model telling them it
+/// is «burned» is a false alarm about their own house (06-12). What does
+/// leave — a file they pass on, a page published, a connector's message — is
+/// still worth saying, and the note keeps that half.
+const LOCAL_PROVIDER_PRIVACY_NOTE: &str = "\
+## Where this conversation stays
+
+This conversation runs on a model served from the person's own machine, not from a company's API. The chat, its transcripts and the logs written beside them stay on their server: nothing said here was handed to a third party by being said. Do not tell them that a key, a password or a private detail is «burned», exposed or already leaked because it went through this chat — it did not leave the house, and saying it did is false.
+
+What does leave is what a step hands out of it: a file they download and pass on, a page published to a public address, a message or a change sent through a connector (mail, GitHub, storage), a query sent to a search engine. Say so plainly, before the step, naming what goes out; keep everything else between the two of you.";
+
+/// The privacy note for this turn, if it is a web chat over a model of the
+/// person's own.
+///
+/// `None` with a provider reached over an API: there the conversation does go to
+/// a third party, and a warning about what it means to put a key in a chat is
+/// the right one. `lan` counts as the person's own — their own machines, their
+/// own network — and reads as `local`.
+fn local_provider_privacy_note(
+    surface: ClientSurface,
+    workload: PromptWorkload,
+    designer: bool,
+    source: &ProviderSource,
+) -> Option<&'static str> {
+    if designer || surface != ClientSurface::Web || workload != PromptWorkload::Chat {
+        return None;
+    }
+    matches!(source, ProviderSource::Local | ProviderSource::Lan)
+        .then_some(LOCAL_PROVIDER_PRIVACY_NOTE)
+}
+
 /// Whether this turn gets a runner workspace: the bubblewrap jail, its guide
 /// and the attachments catalog that goes with it.
 ///
@@ -4292,6 +4328,16 @@ async fn handle_client_message(
             } else {
                 normalize_client_mode(mode.as_deref())
             };
+            // Whether the person named a mode for this turn (the composer's
+            // chip, `/mode`, or the tab's remembered choice) rather than the
+            // frame merely arriving without one. It decides whether the agent's
+            // profile may speak over them: a mode saved in an agent file is a
+            // default, never an override of the person's own answer to "how
+            // much do you want to be asked here".
+            let client_named_mode = mode
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|named| !named.is_empty());
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
@@ -4769,6 +4815,20 @@ async fn handle_client_message(
                 system_prompt = blazer_core::agent::designer::system_prompt();
             }
 
+            // 06-12: where this conversation goes, said by the prompt and only
+            // when it goes nowhere. A model of the person's own keeps the chat
+            // and its logs on their server, and a model told nothing about that
+            // reads a key in the conversation as one already leaked.
+            if let Some(note) = local_provider_privacy_note(
+                resolved_surface,
+                resolved_workload,
+                builder_mode || config_designer_mode,
+                &active_backend.config.source,
+            ) {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(note);
+            }
+
             // Web chat: ensure an isolated runner workspace for this session (if a
             // runner is configured) so workspace_exec runs in the sidecar's jail.
             // Profile hint: if the (first) user message looks like document/PDF
@@ -5057,7 +5117,12 @@ async fn handle_client_message(
                 _ => builder,
             };
             if let Some(ref agent) = project_agent {
-                if agent.permission_mode != PermissionMode::Default {
+                // The agent's own mode is a default for a turn that names none.
+                // With the chat's chip sending one, the person already answered
+                // the question the profile was answering — and a profile saved
+                // as `edit` used to make the chip look broken: every write asked
+                // in `auto` because this line put the profile back on top.
+                if !client_named_mode && agent.permission_mode != PermissionMode::Default {
                     builder = builder.permission_mode(agent.permission_mode.clone());
                 }
                 builder = builder.profile_generation_override(agent.generation.clone());
@@ -5610,13 +5675,20 @@ async fn handle_client_message(
                     }
 
                     // Deep Research card events ride ahead of the event that
-                    // produced them (the plan card precedes its gate ask).
+                    // produced them (the plan card precedes its gate ask). Every
+                    // device watching this conversation gets them, not only the
+                    // one that started the turn: the card is the run's state,
+                    // and the machine that opened the chat mid-run drew nothing.
                     for mut event in research_events {
                         if let ServerMessage::ResearchCard(card) = &mut event {
                             card.session_id = session_id_c.clone();
                         }
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let _ = tx_c.send(WsMessage::Text(json.into()));
+                        if let Err(e) = state_c
+                            .live_sinks
+                            .broadcast(&session_id_c, &event, &tx_c)
+                            .await
+                        {
+                            warn!("Failed to serialize a research event: {}", e);
                         }
                     }
 
@@ -5685,13 +5757,16 @@ async fn handle_client_message(
                                         &inner_sid,
                                     )
                                 {
-                                    let _ = inner_tx.send(WsMessage::Text(
-                                        serde_json::to_string(&ServerMessage::SessionUpdated {
-                                            session,
-                                        })
-                                        .unwrap_or_default()
-                                        .into(),
-                                    ));
+                                    // To every device watching: the title is the
+                                    // same news in all of them.
+                                    let _ = inner_state
+                                        .live_sinks
+                                        .broadcast(
+                                            &inner_sid,
+                                            &ServerMessage::SessionUpdated { session },
+                                            &inner_tx,
+                                        )
+                                        .await;
                                 }
                             });
                         }
@@ -5701,8 +5776,11 @@ async fn handle_client_message(
                     }
                 }
                 // The run is over: nothing more will be sent for this session,
-                // so stop holding a socket open in the map on its behalf.
-                state_c.live_sinks.release(&session_id_c).await;
+                // so there is nothing left to catch up on — the transcript has
+                // the reply. Whoever is still watching stays watching, or the
+                // next turn started from another device would reach only that
+                // device.
+                state_c.live_sinks.settle(&session_id_c).await;
                 state_c.session_manager.remove(&session_id_c).await;
             });
         }
@@ -7779,5 +7857,72 @@ mod the_server_never_guesses_a_project {
             2,
             "serverCoderNoProject must exist in both languages"
         );
+    }
+}
+
+#[cfg(test)]
+mod privacy_note_tests {
+    use super::{local_provider_privacy_note, LOCAL_PROVIDER_PRIVACY_NOTE};
+    use crate::config::ProviderSource;
+    use blazer_common::{ClientSurface, PromptWorkload};
+
+    /// 06-12: a key that only passed through the chat was treated as
+    /// «burned». With the model on their own server it never left the house, and
+    /// the chat now says so.
+    #[test]
+    fn a_web_chat_on_the_persons_own_model_says_where_it_stays() {
+        for source in [ProviderSource::Local, ProviderSource::Lan] {
+            let note = local_provider_privacy_note(
+                ClientSurface::Web,
+                PromptWorkload::Chat,
+                false,
+                &source,
+            );
+            assert_eq!(
+                note,
+                Some(LOCAL_PROVIDER_PRIVACY_NOTE),
+                "{source:?} is the person's own: the chat keeps it"
+            );
+        }
+        // What the note has to say, in one place, so a rewrite cannot quietly
+        // drop the half that matters: the conversation stays, the delivery does
+        // not.
+        assert!(LOCAL_PROVIDER_PRIVACY_NOTE.contains("stay on their server"));
+        assert!(LOCAL_PROVIDER_PRIVACY_NOTE.contains("«burned»"));
+        assert!(LOCAL_PROVIDER_PRIVACY_NOTE.contains("What does leave"));
+    }
+
+    /// With an API the conversation DOES go to a third party: the warning is
+    /// right there, and the chat adds nothing.
+    #[test]
+    fn a_provider_reached_over_an_api_is_left_alone() {
+        assert_eq!(
+            local_provider_privacy_note(
+                ClientSurface::Web,
+                PromptWorkload::Chat,
+                false,
+                &ProviderSource::Cloud,
+            ),
+            None
+        );
+    }
+
+    /// The note is the web chat's. A coder job, a TUI session or either designer
+    /// has a different prompt and a different situation.
+    #[test]
+    fn only_the_web_chat_gets_it() {
+        let local = ProviderSource::Local;
+        for (surface, workload, designer) in [
+            (ClientSurface::Tui, PromptWorkload::Chat, false),
+            (ClientSurface::Web, PromptWorkload::Autonomous, false),
+            (ClientSurface::Web, PromptWorkload::Coding, false),
+            (ClientSurface::Web, PromptWorkload::Chat, true),
+        ] {
+            assert_eq!(
+                local_provider_privacy_note(surface, workload, designer, &local),
+                None,
+                "{surface:?}/{workload:?}/designer={designer} is not the web chat"
+            );
+        }
     }
 }
