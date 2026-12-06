@@ -329,6 +329,9 @@ async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
             system,
             messages: vec![ChatMessage::text("user", &prompt)],
             temperature: Some(0.2),
+            // One short completion after the turn, never resumed: the
+            // background slot's work, not the conversation's (lote 140).
+            slot_call_kind: blazer_common::llm::CallKind::Aux,
             ..Default::default()
         },
         input.cancel.clone(),

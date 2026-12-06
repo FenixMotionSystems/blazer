@@ -26,6 +26,17 @@ struct FakeLlama {
 
 impl FakeLlama {
     async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    /// The same server, but one that refuses a completion carrying `id_slot`
+    /// the way llama.cpp does when the slot does not exist: a 400 and an error
+    /// body. A request with no `id_slot` is served normally.
+    async fn start_refusing_slots() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(refuses_slots: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(StdMutex::new(Vec::new()));
@@ -68,28 +79,40 @@ impl FakeLlama {
                         let id_slot = serde_json::from_str::<serde_json::Value>(&body)
                             .ok()
                             .and_then(|value| value["id_slot"].as_u64())
-                            .map(|slot| slot.to_string())
-                            .unwrap_or_else(|| "none".into());
+                            .map(|slot| slot.to_string());
                         recorder.lock().unwrap().push(Seen {
                             kind: "chat".into(),
-                            detail: format!("id_slot={id_slot}"),
+                            detail: format!(
+                                "id_slot={}",
+                                id_slot.clone().unwrap_or_else(|| "none".into())
+                            ),
                         });
-                        let sse = concat!(
-                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
-                            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                            "data: [DONE]\n\n"
-                        );
-                        let _ = socket
-                            .write_all(
-                                format!(
-                                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                                     connection: close\r\n\r\n{sse}"
+                        if refuses_slots && id_slot.is_some() {
+                            ("400 Bad Request", serde_json::json!({
+                                "error": {
+                                    "code": 400,
+                                    "message": "id_slot out of range",
+                                    "type": "invalid_request_error"
+                                }
+                            }))
+                        } else {
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let _ = socket
+                                .write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                                         connection: close\r\n\r\n{sse}"
+                                    )
+                                    .as_bytes(),
                                 )
-                                .as_bytes(),
-                            )
-                            .await;
-                        let _ = socket.shutdown().await;
-                        return;
+                                .await;
+                            let _ = socket.shutdown().await;
+                            return;
+                        }
                     } else {
                         ("404 Not Found", serde_json::json!({"error": "not here"}))
                     };
@@ -171,17 +194,17 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<(String, Str
 /// The provider under test: the real OpenAI-compatible client, pointed at the
 /// fake llama-server, so `id_slot` really travels on the wire.
 fn client_for(fake: &FakeLlama) -> Arc<dyn LlmProvider> {
-    blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+    crate::llm::create_provider(crate::llm::ProviderConfig {
         base_url: fake.base_url.clone(),
         model_name: Some("inkling".into()),
-        stream_limits: blazer_common::stream_guard::StreamLimits::LOCAL,
+        stream_limits: crate::stream_guard::StreamLimits::LOCAL,
         ..Default::default()
     })
 }
 
 fn input(session: Option<&str>, kind: CallKind) -> ChatInput {
     ChatInput {
-        messages: vec![blazer_common::llm::ChatMessage::text("user", "hi")],
+        messages: vec![crate::llm::ChatMessage::text("user", "hi")],
         session_id: session.map(str::to_string),
         slot_call_kind: kind,
         ..Default::default()
@@ -218,7 +241,7 @@ fn a_provider_with_no_slots_gets_no_wrapper() {
     assert!(!SlotConfig::new(vec![0], None).is_empty());
     assert!(!SlotConfig::new(Vec::new(), Some(2)).is_empty());
     let fake_base = "http://127.0.0.1:9/v1";
-    let inner = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+    let inner = crate::llm::create_provider(crate::llm::ProviderConfig {
         base_url: fake_base.into(),
         ..Default::default()
     });
@@ -499,7 +522,7 @@ async fn a_wait_that_never_ends_says_so() {
     let events = turn(
         &provider,
         ChatInput {
-            messages: vec![blazer_common::llm::ChatMessage::text("user", "hi")],
+            messages: vec![crate::llm::ChatMessage::text("user", "hi")],
             session_id: Some("conv-c".into()),
             slot_call_kind: CallKind::Session,
             ..Default::default()
@@ -722,4 +745,197 @@ async fn a_one_shot_never_takes_an_agent_slot_when_there_is_no_aux_slot() {
     let chats = fake.chats();
     assert_eq!(chats[0], "id_slot=0");
     assert_eq!(chats[1], "id_slot=none");
+}
+
+// =============================================================================
+// Lote 140 — a background slot, and a slot the server does not want
+// =============================================================================
+
+/// The measurement this lote exists for (06-12): two conversations in the
+/// two main slots, a third arriving. Waiting is what the scheduler did before,
+/// and on a TUI it means a person watching a spinner while a small slot sits
+/// empty. With a background slot declared, the third one runs there, now.
+#[tokio::test]
+async fn a_third_conversation_runs_in_the_background_slot_instead_of_waiting() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0, 1], Some(2)).with_wait(Duration::from_secs(30)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let a = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    let b = scheduler
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(a.0.as_ref().map(SlotLease::slot), Some(0));
+    assert_eq!(b.0.as_ref().map(SlotLease::slot), Some(1));
+
+    let c = tokio::time::timeout(
+        Duration::from_millis(500),
+        scheduler.acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new()),
+    )
+    .await
+    .expect("the third conversation must not wait: a background slot is declared")
+    .expect("and it gets a slot");
+    assert_eq!(
+        c.0.as_ref().map(SlotLease::slot),
+        Some(2),
+        "the background slot"
+    );
+    assert_eq!(
+        scheduler.snapshot().1,
+        0,
+        "nobody is queued when there is somewhere to go"
+    );
+    // The spill is not an assignment: the background slot belongs to the loose
+    // work too, and no conversation claims it.
+    let (holders, _) = scheduler.snapshot();
+    assert!(
+        holders.values().all(|held| held != "conv-c"),
+        "the spill is not sticky: {holders:?}"
+    );
+
+    drop(c.0);
+    drop(a.0);
+    // A main slot came free: the next turn of that conversation is a
+    // conversation again, and it migrates back without being told.
+    let again = scheduler
+        .acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        again.0.as_ref().map(SlotLease::slot),
+        Some(0),
+        "a main slot, as soon as one is free"
+    );
+}
+
+/// Background work — a swarm sub-agent's turn — takes the background slot, and
+/// shares it: it is not a place to keep one conversation's cache.
+#[tokio::test]
+async fn background_work_takes_the_background_slot_and_does_not_keep_it() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], Some(2)));
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let main = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(main.0.as_ref().map(SlotLease::slot), Some(0));
+
+    let child = scheduler
+        .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(child.0.as_ref().map(SlotLease::slot), Some(2));
+    drop(child.0);
+    let child_again = scheduler
+        .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(child_again.0.as_ref().map(SlotLease::slot), Some(2));
+    let (holders, _) = scheduler.snapshot();
+    assert_eq!(
+        holders.get(&0).map(String::as_str),
+        Some("conv-a"),
+        "the conversation is untouched: {holders:?}"
+    );
+    assert!(
+        !holders.values().any(|held| held == "sub-1"),
+        "a background rider holds no assignment: {holders:?}"
+    );
+}
+
+/// With no background slot declared there is nowhere else to go, so background
+/// work is treated as what it is — a conversation — and keeps its slot instead
+/// of being thrown at llama.cpp's own choice (which is what flattened the 43k
+/// cache on 27-11).
+#[tokio::test]
+async fn background_work_without_a_background_slot_keeps_a_main_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], None));
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let child = scheduler
+        .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
+        .await
+        .unwrap();
+    let slot = child.0.as_ref().map(SlotLease::slot);
+    assert!(slot.is_some(), "a main slot, not `none`");
+    drop(child.0);
+    let again = scheduler
+        .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(again.0.as_ref().map(SlotLease::slot), slot);
+    let (holders, _) = scheduler.snapshot();
+    assert_eq!(
+        holders.get(&slot.unwrap()).map(String::as_str),
+        Some("sub-1"),
+        "its own slot, exactly like a conversation: {holders:?}"
+    );
+}
+
+/// The relay says which kind a call is in `blazer_call_kind`; a background one
+/// has to survive that trip.
+#[test]
+fn a_background_call_kind_survives_the_relay() {
+    assert_eq!(
+        CallKind::parse(Some("background")),
+        CallKind::Background
+    );
+    assert_eq!(
+        CallKind::parse(Some("BACKGROUND")),
+        CallKind::Background
+    );
+}
+
+/// llama.cpp refuses a completion whose `id_slot` does not exist with a 400.
+/// The turn retries once without it and finishes: a wrong slot number in a
+/// config file costs a request, never a turn.
+#[tokio::test]
+async fn a_refused_slot_is_retried_once_without_it() {
+    let fake = FakeLlama::start_refusing_slots().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], Some(2)));
+
+    let events = turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Done { .. })),
+        "the turn must finish: {events:?}"
+    );
+    assert_eq!(
+        fake.chats(),
+        vec!["id_slot=0".to_string(), "id_slot=none".to_string()],
+        "one attempt in the slot, one without it, and no third"
+    );
+    assert!(
+        provider.scheduler().pinning_disabled(),
+        "the server does not take these slots: stop pinning this provider"
+    );
+}
+
+/// After a refusal, the next request does not try the slot again: a broken
+/// slot configuration costs one wasted request in the life of the process, not
+/// one per turn.
+#[tokio::test]
+async fn after_a_refused_slot_nothing_is_pinned_again() {
+    let fake = FakeLlama::start_refusing_slots().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], Some(2)));
+
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    assert_eq!(
+        fake.chats(),
+        vec![
+            "id_slot=0".to_string(),
+            "id_slot=none".to_string(),
+            "id_slot=none".to_string()
+        ]
+    );
 }

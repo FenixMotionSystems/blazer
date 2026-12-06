@@ -218,6 +218,9 @@ async fn ask(
     let input = blazer_common::llm::ChatInput {
         system: system.to_string(),
         messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
+        // A one-shot judge of the goal: never resumed, so never worth a
+        // conversation's slot (lote 140).
+        slot_call_kind: blazer_common::llm::CallKind::Aux,
         ..Default::default()
     };
     let mut rx = provider.stream_completion(input, cancel);

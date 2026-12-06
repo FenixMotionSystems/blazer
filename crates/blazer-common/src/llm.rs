@@ -415,9 +415,15 @@ pub struct NativeToolCall {
 /// the scheduler acts on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CallKind {
-    /// A turn of a conversation: the main agent or one of its sub-agents.
+    /// A turn of an interactive conversation: the one a person is sitting in
+    /// front of. It takes a main slot and keeps it while it lives.
     #[default]
     Session,
+    /// Work of the background: a swarm sub-agent's turn. It is a conversation
+    /// — it will be resumed — but it is not the one being read, so it goes to
+    /// the background slot when the provider declares one, and to a main slot
+    /// with the same sticky rules when it does not (lote 140).
+    Background,
     /// A one-shot: a title, a recap, the web filter, anything never resumed.
     Aux,
 }
@@ -429,7 +435,18 @@ impl CallKind {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("aux") => Self::Aux,
+            Some("background") => Self::Background,
             _ => Self::Session,
+        }
+    }
+
+    /// The name this kind travels under (`blazer_call_kind`), which is also the
+    /// name the relay's `CallKind::parse` reads back.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Background => "background",
+            Self::Aux => "aux",
         }
     }
 }
@@ -4376,10 +4393,7 @@ impl LlmProvider for OpenAiCompatClient {
                         // waited cancelled the turn, and a turn cancelled the
                         // title (03-12). The request's own kind wins, exactly
                         // like its conversation.
-                        body["blazer_call_kind"] = serde_json::json!(match input.slot_call_kind {
-                            CallKind::Session => "session",
-                            CallKind::Aux => "aux",
-                        });
+                        body["blazer_call_kind"] = serde_json::json!(input.slot_call_kind.as_str());
                         // The turn's routing token, when this client has one:
                         // the relay replays it on the provider's own header, so
                         // a turn that began on a direct connection and goes on

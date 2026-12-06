@@ -295,6 +295,10 @@ pub async fn analyze(
                 mime_type: image.mime_type.clone(),
             }],
         )],
+        // One-shot, and it says so: a helper that describes an image is not
+        // the conversation's next turn and must not take the slot its cache
+        // lives in (lote 140).
+        slot_call_kind: blazer_common::llm::CallKind::Aux,
         ..Default::default()
     };
 

@@ -95,6 +95,66 @@ The web can also set a route per workload, with `POST /api/backend/routes`; that
 is stored in `routes.json`, beside `providers.json`, and wins over the TOML
 defaults on the next start.
 
+## llama-server slots (`agentSlots`, `auxSlot`)
+
+A `llama.cpp` endpoint can serve several requests at once — `-np N`, one *slot*
+each — and it hands every request that does not name a slot to the one used
+least recently. That is not the cheapest choice: a title or a second
+conversation lands in the slot holding the first one's KV cache and throws it
+away (a 100k re-read is minutes), and when the slots have different sizes,
+`split_equal()` only batches two *contiguous* slots of the same size, so a
+request in the wrong one also slows everybody down (measured 06-12: 78.2 → 46.9
+tok/s of decode with two conversations open on a three-slot box).
+
+Naming the slots fixes both. Declare them on the provider that serves the
+endpoint:
+
+```jsonc
+// providers.json — the TUI's and the server's alike
+{
+  "id": "local",
+  "baseUrl": "http://model-box:8081",
+  "provider": "llamacpp",
+  "agentSlots": [0, 1],        // the slots conversations keep
+  "auxSlot": 2                 // everything that is not a conversation
+}
+```
+
+```toml
+# the same provider in blazer-server.toml, where keys are snake_case
+[providers.local]
+agent_slots = [0, 1]
+aux_slot = 2
+```
+
+Without either key nothing is pinned and every request is what it was before:
+no `id_slot` in the body, llama.cpp chooses.
+
+With them, each request carries `id_slot` and what it carries depends on what
+the request is for:
+
+| Request | Slot | Keeps it? |
+|---|---|---|
+| A turn of a conversation you are in | one of `agentSlots`, the one idle longest | yes, while the conversation lives |
+| A third conversation, both main slots working | `auxSlot` | no: it moves back to a main slot the moment one is free |
+| A swarm sub-agent's turn | `auxSlot` | no |
+| A title, a recap, a compaction, the web filter, an image analysis, a goal check, a skill reflection, an oracle call | `auxSlot` | no |
+
+A request that takes a main slot saves the KV cache of the conversation it
+displaces only when `slotCacheToDisk` is on (the ceiling is `slotCacheMaxGb`,
+10 GB by default); otherwise that conversation re-reads on return. With no
+`auxSlot` declared there is nowhere else to go, so a third conversation waits
+for a main slot instead — in server mode the TUI's composer footer says that
+turn is *queued for the local model*, and the web's Settings → *llama-server
+slots* shows which sessions are waiting.
+
+If the endpoint refuses the `id_slot` — a slot number the server does not have —
+Blazer retries that one request without it, warns in the log, and stops pinning
+slots for that provider until the process restarts: a wrong number costs a
+request, never a turn. `Settings → Providers → llama-server slots` (web) writes
+these fields, asks the endpoint how many slots it really has, and shows who holds
+each one.
+
 ## Tool calling: native or text
 
 Blazer can ask a model for a tool call in two ways, and the difference is not

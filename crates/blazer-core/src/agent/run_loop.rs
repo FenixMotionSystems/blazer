@@ -944,9 +944,18 @@ impl Agent {
                     // image bytes and can halve them on a 413.
                     image_request_limits: Some(request_image_limits),
                     // A llama-server slot is pinned by whoever reserved it (the
-                    // server's scheduler), never from inside the agent loop.
+                    // server's scheduler, or the TUI's in direct mode), never
+                    // from inside the agent loop. What the loop says is what
+                    // the request is FOR: a sub-agent's turn is work of the
+                    // background — it is a conversation with its own cache, but
+                    // it is not the one a person is reading — so it goes to the
+                    // background slot when the provider declares one (lote 140).
                     id_slot: None,
-                    slot_call_kind: blazer_common::llm::CallKind::Session,
+                    slot_call_kind: if self.is_subagent {
+                        blazer_common::llm::CallKind::Background
+                    } else {
+                        blazer_common::llm::CallKind::Session
+                    },
                     // A sub-agent's turn names the conversation it was launched
                     // from: a relay books the call and has none of this
                     // machine's session files. Sent only to a relay (see

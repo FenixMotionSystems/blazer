@@ -869,7 +869,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         let context_window =
             host_context_window(connection.as_ref(), &provider_id, &model, &catalog_entries);
         return Ok(ResolvedProvider {
-            provider: llm::create_provider(config),
+            provider: crate::tui::app_slots::direct_provider(config),
             provider_id,
             model,
             catalog,
@@ -946,7 +946,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
     let context_window =
         host_context_window(connection.as_ref(), &entry.id, &model, &catalog_entries);
     Ok(ResolvedProvider {
-        provider: llm::create_provider(config),
+        provider: crate::tui::app_slots::direct_provider(config),
         provider_id: entry.id.clone(),
         model,
         catalog,

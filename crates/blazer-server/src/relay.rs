@@ -510,7 +510,11 @@ impl RelayTurns {
         // cancels nothing and is only cancelled by its own surface leaving.
         let session_id = match kind {
             CallKind::Aux => None,
-            CallKind::Session => session_id,
+            // A conversation's turn, and a sub-agent's (`Background`): both
+            // belong to the conversation they name — the sub-agent's own — and
+            // a second turn of it displaces the first, which is what stops a
+            // superseded turn from holding a slot.
+            CallKind::Session | CallKind::Background => session_id,
         };
         let displaced = session_id.and_then(|session_id| {
             let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -2670,6 +2674,32 @@ mod tests {
         );
         assert!(!second.cancel_token().is_cancelled(), "the new one runs");
         assert_eq!(turns.live(), 1, "one turn per conversation");
+
+        drop(first);
+        drop(second);
+        drop(aux);
+        assert_eq!(turns.live(), 0);
+    }
+
+    /// A sub-agent's turn is a conversation of its own (lote 140): it takes a
+    /// place in the map, so a second turn of THAT conversation displaces the
+    /// first, and a one-shot naming the same conversation is still left alone.
+    #[tokio::test]
+    async fn a_background_turn_is_a_conversation_of_its_own() {
+        let turns = Arc::new(RelayTurns::new());
+        let first = turns.begin(Some("sub-1"), CallKind::Background);
+        let first_token = first.cancel_token();
+        let aux = turns.begin(Some("sub-1"), CallKind::Aux);
+        let aux_token = aux.cancel_token();
+        assert_eq!(turns.live(), 1, "a sub-agent's turn holds its conversation");
+
+        let second = turns.begin(Some("sub-1"), CallKind::Background);
+        assert!(
+            first_token.is_cancelled(),
+            "the turn it replaces is cancelled"
+        );
+        assert!(!aux_token.is_cancelled(), "the one-shot is untouched");
+        assert!(!second.cancel_token().is_cancelled(), "the new one runs");
 
         drop(first);
         drop(second);
