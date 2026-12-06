@@ -983,6 +983,7 @@ impl App {
                 duration_ms,
                 last_input_tokens,
                 last_output_tokens,
+                estimated_prompt_tokens,
                 turn_input_tokens,
                 turn_output_tokens,
                 turn_cached_input_tokens,
@@ -1056,6 +1057,14 @@ impl App {
                     if last_input_tokens > 0 {
                         self.last_input_tokens = last_input_tokens;
                         self.last_output_tokens = last_output_tokens;
+                    }
+                    // The one pair of figures that can teach this model's bias:
+                    // what the estimator said the request would cost, and what
+                    // the provider counted for it. Both are per-call, both are
+                    // for the same call, and `estimated_prompt_tokens` is zero
+                    // when they are not comparable (pictures).
+                    if last_input_tokens > 0 && estimated_prompt_tokens > 0 {
+                        self.learn_token_factor(last_input_tokens, estimated_prompt_tokens);
                     }
                     // Easter egg (subtle): a long answer earns a one-shot
                     // brightness sweep across the top-bar badge.
@@ -1746,6 +1755,7 @@ mod llm_call_usage_tests {
         written: Option<u64>,
     ) -> AgentMessage {
         AgentMessage::ResponseComplete {
+            estimated_prompt_tokens: 0,
             tokens_used: (turn_input + turn_output) as usize,
             duration_ms: 5,
             estimated_context_tokens: 100,
@@ -2177,6 +2187,7 @@ mod swarm_panel_lifecycle_tests {
         app.handle_session_agent_message(
             child_id,
             AgentMessage::ResponseComplete {
+                estimated_prompt_tokens: 0,
                 tokens_used: 10,
                 duration_ms: 5,
                 estimated_context_tokens: 100,
@@ -3327,6 +3338,7 @@ mod generation_split_tests {
         app.handle_session_agent_message(
             &sid,
             AgentMessage::ResponseComplete {
+                estimated_prompt_tokens: 0,
                 tokens_used: 10,
                 duration_ms: 5,
                 estimated_context_tokens: 100,
@@ -3403,6 +3415,7 @@ mod generation_split_tests {
         app.handle_session_agent_message(
             &sid,
             AgentMessage::ResponseComplete {
+                estimated_prompt_tokens: 0,
                 tokens_used: 10,
                 duration_ms: 5,
                 estimated_context_tokens: 100,

@@ -508,6 +508,13 @@ impl Agent {
         let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
         let mut last_call_input_tokens: u64 = 0;
+        // What the estimator said the SAME request would cost, over the same
+        // scope: the system prompt as sent, every message as sent and the tool
+        // schemas when they travel natively. Set when the call is built, and
+        // reported beside the provider's own count so a surface can learn this
+        // model's bias (lote 116). Zero = no comparable figure (images, or a
+        // call that never got built).
+        let mut last_call_estimated_prompt_tokens: u64 = 0;
         // Reset again at the start of every call (a cut call must not carry the
         // previous call's numbers); the compiler only sees this first 0 unread.
         #[allow(unused_assignments)]
@@ -1004,6 +1011,15 @@ impl Agent {
                     }
                 }
                 self.last_call_system = Some(input.system.clone());
+                // One figure, one scope: what this exact request costs by the
+                // estimator. The provider's `usage` for the same call is the
+                // other side of the ratio a correction factor is learned from,
+                // and comparing anything narrower (the conversation alone)
+                // against a whole prompt would learn the system prompt's
+                // weight as if it were this model's bias (lote 116). Measured
+                // here, while `input` is still ours: the call consumes it.
+                let estimated_prompt_tokens_for_this_call =
+                    crate::context_metrics::estimate_chat_input_tokens(&input).unwrap_or(0) as u64;
 
                 // 3. Stream completion. The provider gets a per-call CHILD
                 // token of the per-TURN token: a steer or pause cancels only
@@ -1096,6 +1112,7 @@ impl Agent {
                 // the call before it).
                 last_call_input_tokens = 0;
                 last_call_output_tokens = 0;
+                last_call_estimated_prompt_tokens = estimated_prompt_tokens_for_this_call;
                 // Native tool turns must never route/drop/cut text at a
                 // tool tag: their calls come through the API, so a literal
                 // tag in the stream can only be prose about the format.
@@ -1970,6 +1987,7 @@ impl Agent {
                             compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                             last_input_tokens: last_call_input_tokens,
                             last_output_tokens: last_call_output_tokens,
+                            estimated_prompt_tokens: last_call_estimated_prompt_tokens,
                             turn_input_tokens: total_input_tokens as u64,
                             turn_output_tokens: total_output_tokens as u64,
                             // Complete or absent: a partial sum is billed as
@@ -2718,6 +2736,7 @@ impl Agent {
                             compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                             last_input_tokens: last_call_input_tokens,
                             last_output_tokens: last_call_output_tokens,
+                            estimated_prompt_tokens: last_call_estimated_prompt_tokens,
                             turn_input_tokens: total_input_tokens as u64,
                             turn_output_tokens: total_output_tokens as u64,
                             // Complete or absent: a partial sum is billed as
@@ -4446,6 +4465,7 @@ impl Agent {
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                         last_input_tokens: last_call_input_tokens,
                         last_output_tokens: last_call_output_tokens,
+                        estimated_prompt_tokens: last_call_estimated_prompt_tokens,
                         turn_input_tokens: total_input_tokens as u64,
                         turn_output_tokens: total_output_tokens as u64,
                         turn_cached_input_tokens: if cache_split_missing {

@@ -364,10 +364,39 @@ pub struct BlazerClientTomlConnection {
     /// `maxTokens`; empty/absent means "fall back to catalog, then 4096".
     #[serde(default)]
     pub model_output_tokens: BTreeMap<String, u32>,
+    /// How a model counts tokens, per model id: the path to a Hugging Face
+    /// `tokenizer.json` for that model and no other (lote 116).
+    ///
+    /// The provider is the authority — its `usage` is what was really spent,
+    /// and a llama.cpp `/tokenize` is the same model answering. This file is
+    /// for the third case: a provider that reports neither, where Blazer used
+    /// to guess at four bytes per token and, measured live on 2026-11-30, was
+    /// 1.7× low. A person who points Blazer at their model's own vocabulary
+    /// gets the model's own count.
+    ///
+    /// Empty/absent means "keep estimating", which is exactly what every
+    /// install did before this key existed. A path is per model because two
+    /// models split text differently — the same prompt counted with DeepSeek's
+    /// vocabulary and with GLM's differs by whole percent points.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_tokenizers: BTreeMap<String, String>,
     /// Whether prior-turn reasoning is sent back to the direct provider on the
     /// next request. Absent = on.
     #[serde(default)]
     pub preserve_reasoning: Option<bool>,
+}
+
+impl BlazerClientTomlConnection {
+    /// The tokenizer file written under `model`, if any. A blank path is the
+    /// same as no path: `tokenizer = ""` in a config is a line somebody
+    /// commented out by halves, not a file called nothing.
+    pub fn tokenizer_path(&self, model: &str) -> Option<std::path::PathBuf> {
+        self.model_tokenizers
+            .get(model)
+            .map(|path| path.trim())
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]

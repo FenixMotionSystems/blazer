@@ -69,6 +69,23 @@ provider = "openrouter"
 # [connection.model_output_tokens]
 # "google/gemma-4-26b-a4b-it:free" = 8192
 
+# How a model counts tokens, per model id: the path to the `tokenizer.json` that
+# Hugging Face publishes beside that model's weights (7 MB for a Qwen-class
+# vocabulary, ~20 MB for GLM's). Read once per run, lazily, and only for the
+# model written under.
+#
+# It is the third rung of the ladder, never the first: a provider's `usage` is
+# what was really spent and always wins, and a llama.cpp provider is asked
+# `/tokenize` before anything here is opened. This file answers the case those
+# two cannot — a provider that reports nothing — where Blazer otherwise guesses
+# at ~4 bytes per token and, measured live, was 1.7x low on the same prompt.
+#
+# Absent means estimate, exactly as before this key existed. A GGUF is not
+# read: its vocabulary comes with splitting rules only llama.cpp knows, and a
+# GGUF model is served by llama.cpp, whose `/tokenize` is the rung above.
+# [connection.model_tokenizers]
+# "qwen4-35b" = "/models/qwen4/tokenizer.json"
+
 [ui]
 # Interface language: "es" | "en"
 lang = "es"

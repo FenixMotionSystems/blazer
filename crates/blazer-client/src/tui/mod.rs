@@ -87,6 +87,8 @@ mod app_peers;
 mod app_compaction_helpers;
 mod app_context_measure;
 mod app_context_metrics;
+mod model_tokenizer;
+mod token_factor;
 // The headless host (`crate::host`) sizes its agents' window with the TUI's
 // own rule, so the two cannot disagree about a model.
 pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
@@ -518,6 +520,10 @@ pub struct App {
     /// The system prompt the last built agent is sending, captured from the
     /// agent itself. `/status` measures this one (P8, lote 115).
     pub(crate) sent_system_prompt: Option<app_context_measure::SentSystemPrompt>,
+    /// Where the learned per-model token corrections live; `None` is
+    /// `~/.blazer/token_factors.json`. A field and not a constant so a test
+    /// points it at a file of its own instead of the process's shared one.
+    pub(crate) token_factor_book: Option<std::path::PathBuf>,
     /// The turns a submit has staged and not started yet, oldest first; see
     /// `PendingTurn`. A queue and not a slot: one drain of peer wakes can
     /// stage several, and the last one must not overwrite the rest.
@@ -1078,6 +1084,7 @@ impl Default for App {
             usage_windows_provider: None,
             prompt_measure: Default::default(),
             sent_system_prompt: None,
+            token_factor_book: None,
             pending_turns: Vec::new(),
             pending_build: None,
             remote: Default::default(),

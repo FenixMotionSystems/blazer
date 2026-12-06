@@ -3204,6 +3204,7 @@ mod session_switch_tests {
         app.handle_session_agent_message(
             "sesion-vieja",
             AgentMessage::ResponseComplete {
+                estimated_prompt_tokens: 0,
                 tokens_used: 1_240,
                 duration_ms: 900,
                 estimated_context_tokens: 1_240,
