@@ -1107,6 +1107,12 @@ theme-picker-title = Selector de tema
 theme-picker-subtitle = ↑/↓ previsualiza en vivo · Enter aplicar · Esc restaurar
 settings-watch-theme = { $file } cambia el tema a "{ $theme }".
 settings-watch-lang = { $file } cambia el idioma a { $lang }.
+# Las advertencias que la tarjeta de permiso enseña junto a un cambio que el
+# agente propone (lote 135b). Una clave por advertencia, nombrada por el registro
+# en `blazer-common/src/config_keys.rs`.
+config-note-spends = Cuesta una llamada al modelo cada vez que vuelves a una sesión que estaba cerrada.
+config-note-notices = Sin avisos del escritorio, las preguntas del agente se quedan sólo en la TUI.
+config-note-skills = Sin skills el agente no sabe que existen; no es un filtro, es el interruptor.
 cmd-rename-set = Título fijado: { $title }
 cmd-rename-save-failed = No se pudo guardar el título: { $error }
 cmd-rename-open-failed = No se pudo abrir la sesión: { $error }
