@@ -425,26 +425,50 @@ fn rule_matches_any(
 /// A path pattern matches the path as written, its absolute form, or its form
 /// relative to the workspace. `secrets/**` therefore catches `./secrets/a`,
 /// `secrets/a` and `/home/me/proj/secrets/a` alike.
+///
+/// On Windows the same folder is spelled `secrets\a` by the shell, by the model
+/// and by the tool argument, while the rule is written `secrets/**` — the shape
+/// `/permisos` shows and the one a project's `permissions.json` carries to a
+/// Linux machine through git. Both sides are brought to one spelling before
+/// they are compared: otherwise the rule matches nothing at all and silently
+/// stops protecting the person who wrote it.
 fn path_matches(pattern: &str, path: &str, ctx: &RuleContext) -> bool {
+    path_matches_spelled(pattern, path, ctx, cfg!(windows))
+}
+
+/// `windows` is an argument and not `cfg!` inside, so the Windows rules can be
+/// exercised on the machine that holds the code — the same shape as
+/// `blazer_client::host::local_path_from`.
+fn path_matches_spelled(pattern: &str, path: &str, ctx: &RuleContext, windows: bool) -> bool {
     // `~` in a rule or in a command means the person's folder, and this only
     // compares text: the real home is the right answer, and nothing is read
     // from it or written to it.
     let home = crate::env::home_dir();
-    let expand = |p: &str| match (p.strip_prefix("~/"), &home) {
-        (Some(rest), Some(home)) => format!("{}/{rest}", home.display()),
-        _ => p.to_string(),
+    let form = |p: &str| {
+        let p = separators(p, windows);
+        let p = match (p.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => {
+                format!("{}/{rest}", separators(&home.to_string_lossy(), windows))
+            }
+            _ => p,
+        };
+        p.trim_start_matches("./").to_string()
     };
-    let pattern = expand(pattern);
-    let written = expand(path.trim_start_matches("./"));
+    let pattern = form(pattern);
+    let written = form(path);
     let mut forms = vec![written.clone()];
     if let Some(root) = &ctx.workspace_root {
-        let p = Path::new(&written);
-        if p.is_absolute() {
-            if let Ok(rel) = p.strip_prefix(root) {
-                forms.push(rel.to_string_lossy().into_owned());
+        let root = separators(&root.to_string_lossy(), windows);
+        if is_rooted(&written, windows) {
+            if let Some(rel) = strip_root(&written, &root, windows) {
+                forms.push(rel);
             }
         } else {
-            forms.push(root.join(p).to_string_lossy().into_owned());
+            forms.push(format!(
+                "{}/{}",
+                root.trim_end_matches('/'),
+                written.trim_start_matches('/')
+            ));
         }
     }
     forms.iter().any(|f| {
@@ -452,6 +476,45 @@ fn path_matches(pattern: &str, path: &str, ctx: &RuleContext) -> bool {
             // `dir` also covers everything below it, as `dir/**` would.
             || wildcard(&format!("{}/**", pattern.trim_end_matches('/')), f, true)
     })
+}
+
+/// One separator for path matching: on Windows `\` and `/` name the same
+/// folder, and a rule and a call arrive each way. On Unix a `\` is a character
+/// of the file's name and stays as it is.
+fn separators(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Whether the path starts at a root of its own, so it is not relative to the
+/// workspace. `Path::is_absolute` is not enough on Windows: it says no to
+/// `/x`, which has a root all the same.
+fn is_rooted(path: &str, windows: bool) -> bool {
+    if !windows {
+        return Path::new(path).has_root();
+    }
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    drive || path.starts_with('/')
+}
+
+/// `path` below `root`, or `None` when it is not below it. Textual and
+/// component-aware: `root` has to end where a folder name ends, so `/pro` does
+/// not strip `/proj/x`. Windows also folds case, because that filesystem does.
+fn strip_root(path: &str, root: &str, windows: bool) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let (haystack, needle) = if windows {
+        (path.to_ascii_lowercase(), root.to_ascii_lowercase())
+    } else {
+        (path.to_string(), root.to_string())
+    };
+    // Lowercasing only touches ASCII and keeps the byte length, so the offset
+    // found in the folded text is the offset in the original.
+    let rest = haystack.strip_prefix(&needle)?.strip_prefix('/')?;
+    Some(path[path.len() - rest.len()..].to_string())
 }
 
 /// Shell-style `*` matching. With `paths`, `*` stops at `/` and `**` does not.
@@ -583,6 +646,77 @@ mod tests {
             ),
             RuleVerdict::None
         );
+    }
+
+    // The same rule, on a machine that spells paths the Windows way: `\` is a
+    // separator, a drive letter roots the path, and the letter's case does not
+    // decide whether the person is protected (lote 130).
+    #[test]
+    fn a_windows_path_matches_a_rule_written_with_slashes() {
+        let windows_root = RuleContext {
+            workspace_root: Some(PathBuf::from(r"C:\work\proj")),
+        };
+        for path in [
+            r"secrets\a.txt",
+            r".\secrets\a.txt",
+            r"C:\work\proj\secrets\deep\a.txt",
+            "c:/work/proj/secrets/deep/a.txt",
+        ] {
+            assert!(
+                path_matches_spelled("secrets/**", path, &windows_root, true),
+                "{path}"
+            );
+        }
+        for path in [r"C:\work\other\a.txt", r"src\main.rs", r"secretsx\a.txt"] {
+            assert!(
+                !path_matches_spelled("secrets/**", path, &windows_root, true),
+                "{path}"
+            );
+        }
+        // `dir` still covers what is below it, with either separator.
+        assert!(path_matches_spelled(
+            r"edit_file(config)",
+            r"config\app.toml",
+            &windows_root,
+            true
+        ));
+    }
+
+    // The case the Windows CI run reported: a rooted path with no drive letter
+    // (`/home/me/proj/…`) has a root on Windows too, and it is below the
+    // workspace when it is spelled that way. `Path::is_absolute` says no to it.
+    #[test]
+    fn a_rooted_path_without_a_drive_is_still_absolute() {
+        assert!(path_matches_spelled(
+            "secrets/**",
+            "/home/me/proj/secrets/deep/a.txt",
+            &ctx(),
+            true
+        ));
+        assert!(!path_matches_spelled(
+            "secrets/**",
+            "/home/me/other/secrets/a.txt",
+            &ctx(),
+            true
+        ));
+    }
+
+    // A `\` is a separator on Windows and a character of the name on Unix. The
+    // rules are read on both, so the difference has to be deliberate.
+    #[test]
+    fn a_backslash_is_a_name_on_unix_and_a_separator_on_windows() {
+        assert!(!path_matches_spelled(
+            "secrets/**",
+            r"secrets\a.txt",
+            &ctx(),
+            false
+        ));
+        assert!(path_matches_spelled(
+            "secrets/**",
+            r"secrets\a.txt",
+            &ctx(),
+            true
+        ));
     }
 
     #[test]

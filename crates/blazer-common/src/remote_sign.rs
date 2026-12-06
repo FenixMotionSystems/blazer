@@ -160,16 +160,27 @@ fn quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote, setup_script, setup_script_as_person, Coauthor, AUTHOR_EMAIL, AUTHOR_NAME};
+    use super::*;
+    #[cfg(unix)]
     use std::path::{Path, PathBuf};
 
     fn person() -> Coauthor {
         Coauthor::new("octocat", 1234567)
     }
 
+    // The four tests below run the script for real: a `#!/bin/sh` hook calling
+    // `sed -i`, `chmod 755` and `git interpret-trailers`, launched from a
+    // `bash -c` with a throwaway HOME. That is what the script is for — the
+    // Linux runner (`blazer-runner`, inside its bwrap jail) and the server's
+    // `/exec` in that same jail. Blazer has no Windows runner: on Windows the
+    // string is built and sent to a machine that can run it, never run there,
+    // and Windows ships no `sh` for the hook. A test that demanded one would be
+    // testing a shell Blazer does not have (lote 130). The string assertions
+    // further down keep running on every platform.
     /// Run a shell command with the real git, in a throwaway HOME so the
     /// machine's own gitconfig (gpg signing, hooksPath) cannot decide what the
     /// test observes.
+    #[cfg(unix)]
     fn run(command: &str, cwd: &Path, home: &Path) -> String {
         let out = std::process::Command::new("bash")
             .arg("-c")
@@ -187,6 +198,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
+    #[cfg(unix)]
     fn commit(repo: &Path, home: &Path, message: &str) -> String {
         run(
             &format!(
@@ -205,10 +217,12 @@ mod tests {
     }
 
     /// A message argument quoted for `bash -c`, newlines and all.
+    #[cfg(unix)]
     fn shell_words(text: &str) -> String {
         format!("'{}'", text.replace('\'', "'\\''"))
     }
 
+    #[cfg(unix)]
     fn prepared_repo(coauthor: Option<&Coauthor>) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().expect("temp dir");
         let home = tmp.path().join("home");
@@ -219,6 +233,7 @@ mod tests {
         (tmp, repo, home)
     }
 
+    #[cfg(unix)]
     fn trailer_lines(message: &str) -> Vec<String> {
         message
             .lines()
@@ -230,6 +245,7 @@ mod tests {
     // The case the person asked for: a commit written by a plain `git commit` — no
     // Blazer tool in the way — comes out as Blazer's, with this person as the
     // only co-author.
+    #[cfg(unix)]
     #[test]
     fn a_plain_commit_signs_as_blazer_with_the_person_as_coauthor() {
         let (_tmp, repo, home) = prepared_repo(Some(&person()));
@@ -256,6 +272,7 @@ mod tests {
 
     // `git commit --amend` re-runs the hook on a message that already carries the
     // trailer; it must not come out with two.
+    #[cfg(unix)]
     #[test]
     fn an_amend_does_not_add_a_second_coauthor_line() {
         let (_tmp, repo, home) = prepared_repo(Some(&person()));
@@ -278,6 +295,7 @@ mod tests {
 
     // Without a connected account there is no person to credit, and an invented
     // co-author is worse than none: Blazer signs alone.
+    #[cfg(unix)]
     #[test]
     fn without_a_known_person_blazer_signs_alone() {
         let (_tmp, repo, home) = prepared_repo(None);
@@ -294,6 +312,7 @@ mod tests {
     // Remotely Blazer is the author, so a `Co-Authored-By: Blazer …` line — the
     // one the git tool writes on the local surfaces, or a model copying it —
     // would name Blazer twice. The hook drops it.
+    #[cfg(unix)]
     #[test]
     fn a_blazer_coauthor_line_does_not_survive_the_hook() {
         let (_tmp, repo, home) = prepared_repo(Some(&person()));
