@@ -88,9 +88,20 @@ fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    match (normalize_path(path), normalize_path(root)) {
-        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
-        _ => false,
+    // Both sides or neither: `canonicalize` answers with a verbatim path
+    // (`\\?\C:\…`) on Windows while the manifest carries the plain one
+    // (`C:\…`), and a verbatim prefix is not the same component as a disk
+    // prefix, so a file inside the workspace read as being outside it.
+    match (std::fs::canonicalize(path), std::fs::canonicalize(root)) {
+        (Ok(path), Ok(root)) => path.starts_with(&root),
+        // One of them is not on disk (yet): the lexical check is all there is,
+        // and it is the same spelling on both sides.
+        _ => match (normalize_path(path), normalize_path(root)) {
+            (Ok(normalized_path), Ok(normalized_root)) => {
+                normalized_path.starts_with(&normalized_root)
+            }
+            _ => false,
+        },
     }
 }
 
@@ -428,6 +439,34 @@ mod tests {
             .into_iter()
             .flat_map(|message| message.images)
             .collect()
+    }
+
+    /// Windows only: the two spellings of one file are the same file.
+    ///
+    /// `resolve_image` canonicalizes the picture and the manifest carries the
+    /// plain root, so on Windows the check compared `\\?\C:\…` with `C:\…` and
+    /// answered "outside the workspace" for every image the session owns —
+    /// four tests red on the 06-12 run, and no way to look at a picture at all.
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_picture_inside_a_plain_root_is_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("session");
+        std::fs::create_dir_all(root.join("scratch")).unwrap();
+        let picture = root.join("scratch/pagina-1.png");
+        std::fs::write(&picture, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let canonical = std::fs::canonicalize(&picture).unwrap();
+        assert_ne!(
+            canonical, picture,
+            "the fixture only means something when canonicalize adds its prefix"
+        );
+        assert!(
+            path_is_within(&canonical, &root),
+            "{} is inside {}",
+            canonical.display(),
+            root.display()
+        );
     }
 
     #[test]
