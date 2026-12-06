@@ -25,9 +25,8 @@ Three things have to be in place before the form can do anything:
 
 | Needs | What happens without it |
 |---|---|
-| A running `blazer-server` | The Coder tab says the coder is not available |
+| The runner sidecar, `BLAZER_RUNNER_URL` | The server's `coder` capability is false and the Coder tab is locked — *"the coder needs the runner and this server has none"* — instead of offering a form that cannot work |
 | A GitHub account connected in that server (**Connect GitHub**) | The launch is refused with `coder_no_github_account` |
-| The runner sidecar, `BLAZER_RUNNER_URL` | The launch fails: *"BLAZER_RUNNER_URL not set — the autonomous coder requires the runner sidecar"* |
 
 The runner image carries `gh`, which the agent uses to open the pull request.
 
@@ -36,8 +35,8 @@ The runner image carries `gh`, which the agent uses to open the pull request.
 | Field | What it is |
 |---|---|
 | **GitHub account** | Whose token clones the repository and signs the commits. **Sync repos** lists them |
-| **Repository** | `owner/repo`, as `protocol.rs` documents it. It becomes `https://github.com/<owner>/<repo>.git` |
-| **Base branch** | What is cloned and what the work is cut from. `main` by default |
+| **Repository** | `owner/repo`, as `protocol.rs` documents it and as the field's own example shows. It becomes `https://github.com/<owner>/<repo>.git` |
+| **Base branch** | What is cloned and what the work is cut from. `main` by default. The agent then works on a branch of its own, `blazer-auto-<8 hex>` |
 | **Project (optional)** | The job runs inside that project and brings its knowledge and memory |
 | **Provider (optional)** | Otherwise the server's default. Only providers that are configured are offered |
 | **Model** | Filled in from the provider when it changes |
@@ -112,7 +111,8 @@ The lines the web understands in that transcript are:
 | `[stopped:{"code":…,"message":…}]` | The person pressed Stop |
 | `[compacting]`, `[compacted:<auto\|micro\|emergency>:<before>:<after>]` | Compaction started and finished |
 | `[pr] <url>` | A pull request was found |
-| `[done] …`, `[ERROR] …` | How it ended, when no PR was opened |
+| `[done:no-changes]`, `[done:no-pr:<commits>]`, `[done:no-pr]` | The job ended without a PR. The marker carries the case and the count; the sentence is the reader's, in their language |
+| `[ERROR] …` | The job failed; the words after the tag are the reason the server or the agent gave |
 
 While a job waits on a question, the input reads **Answer the agent…** and the
 answer goes straight to it. Otherwise it reads **Send a clarification (without
@@ -130,7 +130,7 @@ cloning. Cancel it first."*
 | Ending | What you see |
 |---|---|
 | **done**, with a PR | The panel's **Pull Request opened** card and **View PR on GitHub** |
-| **done**, without a PR | A sentence in the conversation: the agent finished with no new commits, or with N commits and no PR (check the log or the workspace) |
+| **done**, without a PR | A sentence in the conversation, in the reader's language: the agent finished with no new commits, or with N commits and no PR (check the log or the workspace) |
 | **error** | The reason, and `[ERROR] …` in the conversation. A restart of the server becomes `coder_server_restarted`: the transcript was preserved, the process is no longer attached |
 | **stopped** | *"Stopped - the worktree is preserved to resume later."*, and `[stopped:…]` |
 
@@ -148,11 +148,6 @@ cloning. Cancel it first."*
   `AskUserQuestion`, answered from the web.
 - **It is not a git worktree.** The workspace holds a fresh `git clone --depth
   1`; the panel's sentence about "the worktree" is the word, not the mechanism.
-- The last two sentences of a job (`[done] …`, `[ERROR] …`) arrive in Spanish.
-
-The hint under **Base branch** says the agent creates `<branch>-coder`. It does
-not: the branch is `blazer-auto-<8 hex>`, and the job panel's **Branch** is the
-name to trust.
 
 ## See also
 

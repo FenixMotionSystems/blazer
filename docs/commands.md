@@ -62,7 +62,7 @@ and reports what it could not reach when there is none.
 | `/toolmode` `/tm` | Native or text tool calling, why, and force it | `native`, `text`, `auto`; next turn |
 | `/provider` `/p` | Opens the providers picker | `⟨id⟩`, next turn |
 | `/apiformat` `/af` | `openai` or `anthropic` | |
-| `/key` `/k` | Stores an API key privately, shown as dots | `/key fal` |
+| `/key` `/k` | Stores an API key privately, shown as dots. A built-in connector's id files it where that connector reads it (`/key github`, `/key figma`) | `/key fal` |
 | `/exa` | The Exa API key: set, clear, status | |
 | `/search` `/s` | Web-search provider and tier | needs a server |
 | `/probe` `/pb` | Asks the provider its prices and measures a call | |
