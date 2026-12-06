@@ -1965,7 +1965,7 @@ mod tests {
         let _home = blazer_home_guard();
         let claude = tempdir().unwrap();
         write_claude_skill(claude.path(), "diagrams", "Editorial diagrams.", "ROUTER");
-        let root = claude.path().join("skills/diagrams");
+        let root = claude.path().join("skills").join("diagrams");
         std::fs::create_dir_all(root.join("references")).unwrap();
         std::fs::create_dir_all(root.join("assets/examples")).unwrap();
         std::fs::write(root.join("references/type-flowchart.md"), "flow").unwrap();
@@ -2011,7 +2011,7 @@ mod tests {
         let _home = blazer_home_guard();
         let claude = tempdir().unwrap();
         write_claude_skill(claude.path(), "diagrams", "Editorial diagrams.", "ROUTER");
-        let root = claude.path().join("skills/diagrams");
+        let root = claude.path().join("skills").join("diagrams");
         for (sub, count) in [("assets", 155usize), ("references", 53), ("scripts", 3)] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
             for n in 0..count {

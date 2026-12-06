@@ -852,6 +852,11 @@ mod tests {
         }
     }
 
+    // Linux only: bwrap is Linux's jail. `bubblewrap_supported()` answers false
+    // everywhere else and `workspace_exec` runs the platform's own shell, so on
+    // Windows there is no argv to inspect — and the read-only system binds
+    // (`/usr`, `/bin`, /etc) do not exist there to be listed (lote 130).
+    #[cfg(target_os = "linux")]
     #[test]
     fn bwrap_binds_only_workspace_dirs_rw() {
         let root = PathBuf::from("/workspaces/abc");

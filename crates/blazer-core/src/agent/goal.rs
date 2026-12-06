@@ -80,12 +80,16 @@ impl HardCondition {
     /// Runs the command for real in `workspace_root`. Pass = exit code 0.
     /// A 5-minute timeout mirrors this crate's existing bash-tool convention
     /// (`crates/blazer-core/src/tools/bash.rs`) rather than inventing a new one.
+    ///
+    /// The command is the person's, written in the shell this machine has, so
+    /// it runs in that one — the same `ShellKind` the bash tool uses. It used
+    /// to be `sh -c` always, which on Windows is a program that is not there:
+    /// every hard condition failed and a goal could never be met (lote 130).
     pub async fn run(&self, workspace_root: &std::path::Path) -> HardConditionResult {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(300),
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&self.command)
+            tokio::process::Command::new(crate::tools::bash::shell_program())
+                .args(crate::tools::bash::non_interactive_shell_args(&self.command))
                 .current_dir(workspace_root)
                 .output(),
         )
@@ -497,6 +501,12 @@ mod tests {
         );
     }
 
+    // The commands in these three are the Unix shell's vocabulary (`true`,
+    // `echo x && false`, `cat`). They are worth keeping as they are, and they
+    // say nothing about Windows, where the shell speaks another language and
+    // `a_condition_runs_in_the_shell_this_machine_has` below is the test
+    // (lote 130).
+    #[cfg(unix)]
     #[tokio::test]
     async fn passing_command_reports_passed_true() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -507,6 +517,7 @@ mod tests {
         assert!(result.passed);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn failing_command_reports_passed_false_with_output() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -518,6 +529,7 @@ mod tests {
         assert!(result.output.contains("something-broke"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn runs_in_the_given_workspace_root() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -530,6 +542,31 @@ mod tests {
         assert!(result.output.contains("present"));
     }
 
+    // The same question with a command every shell this repository runs on
+    // understands, so the Windows pass of this suite proves that a hard
+    // condition is executed there at all (lote 130).
+    #[tokio::test]
+    async fn a_condition_runs_in_the_shell_this_machine_has() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let condition = HardCondition {
+            command: "echo hola".to_string(),
+        };
+        let result = condition.run(dir.path()).await;
+        assert!(result.passed, "{}", result.output);
+        assert!(result.output.contains("hola"), "{}", result.output);
+    }
+
+    #[tokio::test]
+    async fn a_failing_condition_reports_its_exit_code_as_a_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let condition = HardCondition {
+            command: "exit 3".to_string(),
+        };
+        let result = condition.run(dir.path()).await;
+        assert!(!result.passed, "{}", result.output);
+    }
+
+    // Runs everywhere: a command nothing knows fails in every shell.
     #[tokio::test]
     async fn unknown_command_reports_passed_false_not_a_panic() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -748,6 +785,7 @@ mod completion_check_tests {
         assert!(matches!(verdict, Verdict::NotYet(ref r) if r.contains("false")));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn passing_hard_conditions_alone_are_proof_enough() {
         let goal = Goal {
@@ -760,6 +798,7 @@ mod completion_check_tests {
         assert!(matches!(check(&goal, "FAIL: no").await, Verdict::Met(_)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn soft_criteria_go_to_the_judge_after_the_commands_pass() {
         let goal = Goal {

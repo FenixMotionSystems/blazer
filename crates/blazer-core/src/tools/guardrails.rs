@@ -1318,6 +1318,11 @@ mod tests {
         .is_none());
     }
 
+    // Unix only, like the other link test below: `std::os::unix::fs::symlink`
+    // does not exist on Windows, and a link there needs a privilege the CI
+    // runner does not have, so the test would fail to compile rather than test
+    // the guard (lote 130).
+    #[cfg(unix)]
     #[test]
     fn a_symlink_into_a_protected_dir_does_not_get_around_the_guard() {
         let tmp = tempfile::tempdir().unwrap();

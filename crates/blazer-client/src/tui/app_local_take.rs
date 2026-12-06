@@ -193,11 +193,18 @@ mod tests {
     use crate::tui::session_state::TuiSessionState;
     use crate::tui::test_env::HomeGuard;
     use blazer_core::SessionIndexEntry;
+    #[cfg(unix)]
     use std::process::{Child, Command, Stdio};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     /// A process that holds the session's OS lock the way the other window
     /// would. One process, so killing it releases the lock.
+    ///
+    /// Unix only: it is `sh` driving `flock(1)`. Windows has no `sh` and no
+    /// `flock`; its owner lock is a named mutex, and a test for that would
+    /// start a second process a different way (lote 130).
+    #[cfg(unix)]
     fn holder(session_dir: &std::path::Path) -> Child {
         let path = session_dir.join(blazer_core::session_owner::OWNER_LOCK_FILE);
         Command::new("sh")
@@ -212,6 +219,7 @@ mod tests {
             .expect("flock is available")
     }
 
+    #[cfg(unix)]
     fn wait_until_held(session_dir: &std::path::Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -252,6 +260,7 @@ mod tests {
     /// takes the lock and reads the session from disk. The other window is a
     /// real process here, because the owner lock is only meaningful between
     /// processes.
+    #[cfg(unix)]
     #[test]
     fn taking_a_session_from_the_other_window_waits_and_then_wins_it() {
         let _home = HomeGuard::new();

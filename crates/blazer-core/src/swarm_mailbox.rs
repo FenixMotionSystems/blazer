@@ -1711,10 +1711,13 @@ mod tests {
         let guard = crate::test_support::blazer_home_guard();
         let target = AgentSessionId::new();
         let mailbox = SwarmMailbox::for_session(target.clone()).unwrap();
+        // The folder the mailbox reports is the real one, and on Windows
+        // `canonicalize` answers with the `\\?\` form; the expectation goes
+        // through the same door (lote 130).
         assert_eq!(
             mailbox.mailbox_dir_for_test(),
-            guard
-                .path()
+            std::fs::canonicalize(guard.path())
+                .unwrap()
                 .join("swarm-runtime")
                 .join("mailboxes")
                 .join(target.as_str())

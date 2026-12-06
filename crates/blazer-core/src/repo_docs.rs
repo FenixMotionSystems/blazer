@@ -373,7 +373,10 @@ mod tests {
             let Ok(relative) = page.strip_prefix(root.join("docs")) else {
                 continue;
             };
-            let relative = relative.display().to_string();
+            // `/` on both platforms: the index writes `architecture/A.md` and a
+            // Windows `display()` says `architecture\A.md`, which no index line
+            // contains (lote 130).
+            let relative = relative.display().to_string().replace('\\', "/");
             if relative == "README.md" || index.contains(&relative) {
                 continue;
             }
@@ -402,7 +405,16 @@ mod tests {
         files.sort();
         let mut hits = Vec::new();
         for path in files {
-            let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+            // `/` on both platforms: the allowance list is written the way the
+            // tree is, and a Windows `display()` says `.github\workflows\deploy.yml`,
+            // which matches no allowance and turns an excused line into a hit
+            // (lote 130).
+            let shown = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+                .replace('\\', "/");
             if ALLOWED_PATHS
                 .iter()
                 .any(|(allowed, _)| *allowed == shown.as_str())

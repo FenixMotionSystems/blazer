@@ -7391,10 +7391,14 @@ mod tests {
     fn the_profiles_are_listed_from_the_files_the_lookup_reads() {
         let _home = crate::tui::test_env::HomeGuard::new();
         let dir = tempfile::tempdir().unwrap();
-        let home = dirs::home_dir().expect("the guard left a home");
-        std::fs::create_dir_all(home.join(".blazer")).unwrap();
+        // The global file is the one `profile_files` reads: `BLAZER_HOME`,
+        // which `HomeGuard` has just pointed at its temp folder. `dirs::home_dir`
+        // ignores `HOME` on Windows, so this test both read and wrote the
+        // person's own profile there (lote 130).
+        let global = blazer_core::blazer_dir();
+        std::fs::create_dir_all(&global).unwrap();
         std::fs::write(
-            home.join(".blazer").join("config.toml"),
+            global.join("config.toml"),
             "[agents.de-la-tui]\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n",
         )
         .unwrap();
@@ -10884,11 +10888,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_step_cap_ends_the_turn_as_soon_as_it_is_reached() {
         let dir = tempfile::tempdir().unwrap();
+        // Built through `json!` so the path is escaped: a Windows temp path is
+        // full of backslashes, and `\r`, `\t` and `\n` are real JSON escapes —
+        // `\runneradmin` arrived as a carriage return and the write landed
+        // nowhere (lote 130).
         let call = |file: &str| {
-            text(&format!(
-                "<tool_call>{{\"name\": \"write_file\", \"arguments\": {{\"path\": \"{}\", \"content\": \"x\"}}}}</tool_call>",
-                dir.path().join(file).display()
-            ))
+            let arguments = serde_json::json!({
+                "path": dir.path().join(file).to_string_lossy(),
+                "content": "x",
+            });
+            let call = serde_json::json!({"name": "write_file", "arguments": arguments});
+            text(&format!("<tool_call>{call}</tool_call>"))
         };
         let provider = ScriptedProvider::new(vec![call("uno.txt"), call("dos.txt"), call("tres.txt"), text("fin")]);
         let host = host_with(dir.path());
@@ -11417,10 +11427,18 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).to_string()
         }
         fn commit_call(dir: &Path, message: &str) -> String {
-            format!(
-                "<tool_call>{{\"name\": \"git\", \"arguments\": {{\"subcommand\": \"commit\", \"args\": [\"--allow-empty\", \"-m\", \"{message}\"], \"cwd\": \"{}\"}}}}</tool_call>",
-                dir.display()
-            )
+            // `json!` escapes the folder for the same reason as above: a
+            // Windows path's backslashes are JSON escapes, and the commit went
+            // looking for a folder that does not exist (lote 130).
+            let call = serde_json::json!({
+                "name": "git",
+                "arguments": {
+                    "subcommand": "commit",
+                    "args": ["--allow-empty", "-m", message],
+                    "cwd": dir.to_string_lossy(),
+                },
+            });
+            format!("<tool_call>{call}</tool_call>")
         }
 
         // A fresh HOME, like a fresh install: the git tool writes its log under

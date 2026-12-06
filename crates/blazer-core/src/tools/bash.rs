@@ -835,12 +835,24 @@ fn spawn_shell_child(
     Ok(ChildTree::spawn(command)?)
 }
 
+/// The shell this machine runs commands with, spelled as `Command::new` wants
+/// it. Anything that has to run a command outside the bash tool asks here
+/// instead of writing `sh`, which Windows does not have (lote 130).
+pub(crate) fn shell_program() -> &'static str {
+    match ShellKind::detect() {
+        ShellKind::Bash => "bash",
+        ShellKind::Pwsh => "pwsh",
+        ShellKind::PowerShell => "powershell",
+        ShellKind::Cmd => "cmd",
+    }
+}
+
 /// The shell's own arguments for a one-shot, non-interactive command.
 ///
 /// One list for the plain run and for the jail: `bwrap` takes the program and
 /// its arguments at the end of its own argv, so both cases end with exactly
 /// these, and the command the model wrote is never re-quoted on the way.
-fn non_interactive_shell_args(cmd: &str) -> Vec<String> {
+pub(crate) fn non_interactive_shell_args(cmd: &str) -> Vec<String> {
     match ShellKind::detect() {
         ShellKind::Bash => vec!["-c".to_string(), cmd.to_string()],
         ShellKind::Pwsh | ShellKind::PowerShell => vec![
@@ -882,13 +894,7 @@ fn shell_command(
     jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> Command {
     let Some(jail) = jail else {
-        let program = match ShellKind::detect() {
-            ShellKind::Bash => "bash",
-            ShellKind::Pwsh => "pwsh",
-            ShellKind::PowerShell => "powershell",
-            ShellKind::Cmd => "cmd",
-        };
-        let mut command = Command::new(program);
+        let mut command = Command::new(shell_program());
         command.args(&shell_args);
         return command;
     };
@@ -1640,6 +1646,10 @@ mod tests {
         );
     }
 
+    // Unix only: `export` and `$VAR` are the bash shell's syntax. On Windows
+    // `PersistentShell` drives PowerShell or `cmd`, whose way of keeping state
+    // between calls is a different question and a different test (lote 130).
+    #[cfg(unix)]
     #[tokio::test]
     async fn persistent_shell_state_persists() {
         let shell = PersistentShell::new().await.unwrap();

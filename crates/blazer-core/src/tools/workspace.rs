@@ -949,7 +949,9 @@ fn placement_notes(relative_cwd: &str, nested_scratch: bool) -> Vec<String> {
     let folder = relative_cwd.trim_end_matches('/');
     // An absolute cwd (a caller that passed a host path) is left unremarked:
     // naming it would invite the model to reuse it, and that path is not stable.
-    if !folder.is_empty() && folder != "." && !Path::new(folder).is_absolute() {
+    // `has_root`, not `is_absolute`: on Windows `/workspaces/w/scratch` has a
+    // root and is not absolute, and the note would name a host path (lote 130).
+    if !folder.is_empty() && folder != "." && !Path::new(folder).has_root() {
         notes.push(format!(
             "cwd: `{folder}/` — this command ran inside `{folder}/` (relative to the workspace root), not at \
              the root: a bare file name like `frutas.csv` already lands there, and a path that repeats the \
@@ -1512,6 +1514,7 @@ mod tests {
 
     /// The notes a `workspace_exec` record hands the model, joined for reading
     /// like the model reads them.
+    #[cfg(unix)]
     fn notes_of(record: &str) -> String {
         let value: Value = serde_json::from_str(record).expect("the record is JSON");
         value["notes"]
@@ -1523,6 +1526,7 @@ mod tests {
             .join("\n")
     }
 
+    #[cfg(unix)]
     fn local_workspace() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         for sub in ["repo", "scratch", "artifacts", "logs", "attachments"] {
@@ -1536,6 +1540,11 @@ mod tests {
     // command already ran inside scratch/, so the file landed in
     // scratch/scratch/. The folder a command starts in has to be in the record
     // the model reads back — a note, not a bare field it can skim past.
+    // Unix only: the command is POSIX shell (`printf`, `mkdir -p`, `&&`), and
+    // on Windows the same field is written by PowerShell or `cmd`, which do not
+    // speak it. The notes are built from the paths the run created, so the
+    // logic under test is the same on every platform (lote 130).
+    #[cfg(unix)]
     #[tokio::test]
     async fn workspace_exec_says_which_folder_the_command_ran_in() {
         let (_dir, manifest) = local_workspace();
@@ -1570,6 +1579,7 @@ mod tests {
     // created scratch/scratch/frutas.csv and the record said nothing, so the
     // mistake went on unnoticed. The run still succeeds — it is a warning, not
     // a refusal.
+    #[cfg(unix)]
     #[tokio::test]
     async fn workspace_exec_warns_when_the_run_left_scratch_scratch() {
         let (_dir, manifest) = local_workspace();

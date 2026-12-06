@@ -587,13 +587,23 @@ mod tests {
         let breakdown = tui_breakdown();
         let mut over = Vec::new();
         for (name, ceiling) in PIECE_CEILINGS_TOKENS {
+            // Same prompt, longer environment: `ShellKind::usage_hint` for
+            // PowerShell is a paragraph of its own (Get-Content, Select-String,
+            // what does not exist here), and the paths carry a drive. The
+            // ceiling follows the platform, with the reason, which is what this
+            // table asks for (lote 130).
+            let ceiling = if *name == "## Environment" && cfg!(windows) {
+                ceiling + 60
+            } else {
+                *ceiling
+            };
             let tokens: usize = breakdown
                 .pieces
                 .iter()
                 .filter(|piece| piece.name == *name)
                 .map(|piece| piece.tokens)
                 .sum();
-            if tokens > *ceiling {
+            if tokens > ceiling {
                 over.push(format!("{name}: {tokens} tokens, tope {ceiling}"));
             }
         }
