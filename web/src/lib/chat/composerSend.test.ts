@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { composerSend, type ComposerState } from './composerSend';
+import { composerSend, hasSomethingToSend, type ComposerState } from './composerSend';
 
 // Lote 138: pasting an image and pressing Enter right away. The paste starts
 // work that finishes later — the chip waits for the server, or the file is
@@ -51,5 +51,24 @@ describe('composerSend', () => {
     expect(composerSend(state({ text: 'a', preparing: 2 }))).toBe('preparing');
     expect(composerSend(state({ text: 'a', preparing: 1 }))).toBe('preparing');
     expect(composerSend(state({ text: 'a', preparing: 0 }))).toBe('send');
+  });
+});
+
+// Lote 147: the chat accepted a turn with no words and no attachment and spent
+// five minutes of the model's time on it (web conversation, 18:59:59). The
+// composer already refused it; the store is the second door, and the rule it
+// has to share is this one.
+describe('hasSomethingToSend', () => {
+  test('nothing typed and nothing attached is nothing', () => {
+    expect(hasSomethingToSend('', 0)).toBe(false);
+    expect(hasSomethingToSend('   \n\t ', 0)).toBe(false);
+  });
+
+  test('an attachment alone is a message', () => {
+    expect(hasSomethingToSend('', 1)).toBe(true);
+  });
+
+  test('words are a message', () => {
+    expect(hasSomethingToSend('hola', 0)).toBe(true);
   });
 });
