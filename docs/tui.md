@@ -52,7 +52,9 @@ chips of the long pastes — and the box is empty for the next thought. The
 message you send instead leaves, and the parked one comes back on its own, with
 its cursor. One slot per session: `Ctrl+S` on an empty box brings it back early,
 and parking a second message replaces the first and says so. The composer's
-title carries a short `· parked` mark while something waits.
+title carries a short `· parked` mark while something waits. The key arrives as
+`0x13` in every terminal: raw mode turns off the flow control (`XON`/`XOFF`)
+that would otherwise keep it for itself.
 
 ## Answering the agent
 

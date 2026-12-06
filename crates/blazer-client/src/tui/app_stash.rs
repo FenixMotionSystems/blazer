@@ -1,6 +1,6 @@
 //! Ctrl+S parks the message, and the parked message comes back on its own.
 //!
-//! The key is Claude Code's `chat:stash` (decided by Javiju, 07-12): with text
+//! The key is Claude Code's `chat:stash` (decided by the maintainer, 07-12): with text
 //! in the box, the text goes aside whole — cursor, pasted pictures, cited files
 //! and the chips of the long pastes — and the box is empty for the next
 //! thought. You write something else and send it; the moment it leaves, what
@@ -70,6 +70,7 @@ impl App {
         session.input_cursor = 0;
         session.input_draft.clear();
         session.stashed_draft = Some(parked);
+        self.clear_input_selection();
         self.refresh_command_menu();
         let key = if replaced {
             "stash-replaced"
@@ -93,23 +94,18 @@ impl App {
         let Some(parked) = session.stashed_draft.take() else {
             return false;
         };
-        // The parked text goes in front of whatever is left, never on top of
-        // it: a box that already holds something (a push-to-talk hint, a line
-        // typed while it came back) is the person's, not ours.
+        // A box that already holds something is the person's, not ours: two
+        // texts glued together is worse than a draft that waits one send more.
         if !session.input.is_empty() {
-            let rest = std::mem::take(&mut session.input);
-            let cursor = session.input_cursor;
-            let mut restored = parked.input;
-            restored.push_str(&rest);
-            session.input_cursor = parked.input_cursor.min(restored.len()) + cursor;
-            session.input = restored;
-        } else {
-            session.input_cursor = parked.input_cursor.min(parked.input.len());
-            session.input = parked.input;
+            session.stashed_draft = Some(parked);
+            return false;
         }
+        session.input = parked.input;
+        session.input_cursor = parked.input_cursor.min(session.input.len());
         session.pending_images.extend(parked.pending_images);
         session.pending_citations.extend(parked.pending_citations);
         session.collapsed_pastes.extend(parked.collapsed_pastes);
+        self.clear_input_selection();
         self.refresh_command_menu();
         true
     }
@@ -337,6 +333,47 @@ mod tests {
         assert_eq!(session.input_cursor, 10, "with the cursor where it was");
         assert_eq!(session.pending_images.len(), 1);
         assert!(session.stashed_draft.is_none());
+    }
+
+    /// The other half of the same story: a message written while the agent
+    /// works waits in the queue, and it still counts as sent.
+    #[tokio::test]
+    async fn a_message_that_waits_in_the_queue_also_brings_the_stash_back() {
+        let mut app = app_with_a_half_written_message();
+        app.stash_or_restore_input();
+        app.status = AppStatus::Generating;
+        let session = app.active_session_mut().unwrap();
+        session.is_agent_running = true;
+        session.input = "mientras trabajas".into();
+        session.input_cursor = 17;
+
+        app.handle_submit_kind(SubmitKind::Typed).await;
+
+        assert!(
+            !app.command_queue().is_empty(),
+            "the message waited its turn instead of leaving"
+        );
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "revisa el lote 133 y dime");
+        assert_eq!(session.input_cursor, 10, "with the cursor where it was");
+    }
+
+    #[test]
+    fn a_box_that_already_has_something_keeps_the_stash_parked() {
+        let mut app = app_with_a_half_written_message();
+        app.stash_or_restore_input();
+        app.active_session_mut().unwrap().input = "algo que no es mío".into();
+
+        assert!(
+            !app.bring_the_stash_back(),
+            "two messages glued together is worse than one that waits"
+        );
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "algo que no es mío", "the box is untouched");
+        assert!(
+            session.stashed_draft.is_some(),
+            "and the parked message is still parked"
+        );
     }
 
     /// Enter on an empty box sends nothing, so it may not quietly refill the
