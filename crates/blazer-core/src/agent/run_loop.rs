@@ -15674,7 +15674,7 @@ mod swarm_ask_tests {
             id: "d".into(),
             name: "diseno-remoto".into(),
             project: "informes".into(),
-            machine: "workstation".into(),
+            machine: "oficina".into(),
             home: crate::peer_sessions::PeerHome::Server,
             state: crate::peer_sessions::PeerState::Idle,
         });
@@ -15697,7 +15697,7 @@ mod swarm_ask_tests {
             "{listed}"
         );
         assert!(
-            listed.contains("workstation/diseno-remoto — informes — idle — another machine"),
+            listed.contains("oficina/diseno-remoto — informes — idle — another machine"),
             "{listed}"
         );
     }
@@ -15716,7 +15716,7 @@ mod swarm_ask_tests {
             id: "c".into(),
             name: "diseno".into(),
             project: "landing".into(),
-            machine: "workstation".into(),
+            machine: "oficina".into(),
             home: crate::peer_sessions::PeerHome::Server,
             state: crate::peer_sessions::PeerState::Idle,
         });
@@ -15735,24 +15735,24 @@ mod swarm_ask_tests {
         // The surface answers the way a TUI with a server does.
         let answering = tokio::spawn(async move {
             let outgoing = route_rx.recv().await.expect("the message leaves");
-            let _ = outgoing.reply.send(Ok("workstation".to_string()));
+            let _ = outgoing.reply.send(Ok("oficina".to_string()));
             outgoing.message
         });
         let answer = agent
             .handle_send_message(&serde_json::json!({
-                "to": "workstation/diseno",
+                "to": "oficina/diseno",
                 "text": "traigo un parche",
             }))
             .await;
         let outgoing = answering.await.unwrap();
 
-        assert_eq!(outgoing.to, "workstation/diseno");
+        assert_eq!(outgoing.to, "oficina/diseno");
         assert_eq!(outgoing.text, "traigo un parche");
         assert!(
             answer.contains("Handed to the server"),
             "the answer says what happened: {answer}"
         );
-        assert!(answer.contains("workstation/diseno"), "{answer}");
+        assert!(answer.contains("oficina/diseno"), "{answer}");
         assert!(answer.contains("peers.remote"), "{answer}");
     }
 }

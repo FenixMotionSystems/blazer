@@ -1228,18 +1228,18 @@ mod tests {
             id: "b".into(),
             name: "diseno".into(),
             project: "landing".into(),
-            machine: "workstation".into(),
+            machine: "oficina".into(),
             home: PeerHome::Server,
             state: PeerState::Idle,
         });
 
-        let outcome = registry.send("a", "workstation/diseno", "traigo un parche", false, None);
+        let outcome = registry.send("a", "oficina/diseno", "traigo un parche", false, None);
 
         let PeerSend::Outbound { message } = outcome else {
             panic!("a session on another machine is not a local destination: {outcome:?}");
         };
         assert_eq!(message.to_id, "b");
-        assert_eq!(message.to, "workstation/diseno");
+        assert_eq!(message.to, "oficina/diseno");
         assert_eq!(message.from, "workstation");
         assert_eq!(message.text, "traigo un parche");
         // Nothing was put in the destination's queue: a turn here would read
@@ -1260,12 +1260,12 @@ mod tests {
             id: "b".into(),
             name: "diseno".into(),
             project: "landing".into(),
-            machine: "workstation".into(),
+            machine: "oficina".into(),
             home: PeerHome::Server,
             state: PeerState::Idle,
         });
         let PeerSend::Outbound { message } =
-            registry.send("a", "workstation/diseno", "traigo un parche", false, None)
+            registry.send("a", "oficina/diseno", "traigo un parche", false, None)
         else {
             panic!("it has to leave");
         };
@@ -1277,7 +1277,7 @@ mod tests {
         let (route_tx, mut route_rx) = tokio::sync::mpsc::unbounded_channel();
         registry.set_relay(route_tx);
         let PeerSend::Outbound { message } =
-            registry.send("a", "workstation/diseno", "otra cosa", false, None)
+            registry.send("a", "oficina/diseno", "otra cosa", false, None)
         else {
             panic!("it has to leave");
         };
@@ -1286,13 +1286,13 @@ mod tests {
             async move { registry.relay(message).await }
         });
         let outgoing = route_rx.recv().await.expect("the surface gets it");
-        assert_eq!(outgoing.message.to, "workstation/diseno");
+        assert_eq!(outgoing.message.to, "oficina/diseno");
         outgoing
             .reply
-            .send(Ok("workstation".to_string()))
+            .send(Ok("oficina".to_string()))
             .expect("the surface answers");
 
-        assert_eq!(waiting.await.unwrap(), Ok("workstation".to_string()));
+        assert_eq!(waiting.await.unwrap(), Ok("oficina".to_string()));
     }
 
     /// `off` is not silence: the sender is owed an answer that says why, on its

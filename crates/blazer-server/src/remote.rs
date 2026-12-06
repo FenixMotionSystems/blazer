@@ -2658,7 +2658,7 @@ mod tests {
 
     /// Two TUIs simulated on two machines, over the real router: **A** asks the
     /// server what the other machines offer, **B**'s session is in that list
-    /// under its own machine name, and a message from A to `workstation/fix-build`
+    /// under its own machine name, and a message from A to `oficina/fix-build`
     /// leaves by the server and arrives on B's owner link. What happens next is
     /// B's own `peers.remote`: `ask` holds it for B's person, `allow` hands it
     /// to the turn that is open, and `off` refuses it and tells A why.
@@ -2672,12 +2672,12 @@ mod tests {
         let (addr, _state, token, _dir) = live_server().await;
         let base = format!("http://{addr}");
 
-        // Machine B (`workstation`): one session on offer, and a turn open, which is
+        // Machine B (`oficina`): one session on offer, and a turn open, which is
         // what a working session looks like from the registry.
         let b = Arc::new(PeerSessions::default());
         b.set_remote_policy(RemoteInbound::Ask);
         b.register(PeerRegistration {
-            machine: "workstation".into(),
+            machine: "oficina".into(),
             ..PeerRegistration::local("b-session", "fix-build", "blazer")
         });
         let (live_tx, mut live_rx) = mpsc::unbounded_channel();
@@ -2685,7 +2685,7 @@ mod tests {
         let mut owner_b = connect_owner(
             addr,
             &token,
-            owner_info("b-session", "fix-build", "workstation", "inst-workstation"),
+            owner_info("b-session", "fix-build", "oficina", "inst-oficina"),
         )
         .await;
 
@@ -2711,8 +2711,14 @@ mod tests {
             .iter()
             .find(|row| row.id == "b-session")
             .expect("the other machine's session is in the list");
-        assert_eq!(offered_b.address(), "workstation/fix-build");
+        assert_eq!(offered_b.address(), "oficina/fix-build");
         assert_eq!(offered_b.project, "blazer");
+        // And B sees A the same way: one listing, every machine's own session.
+        let offered_a = offered
+            .iter()
+            .find(|row| row.id == "a-session")
+            .expect("the other way round too");
+        assert_eq!(offered_a.address(), "casa/workstation");
         a.register(PeerRegistration {
             id: offered_b.id.clone(),
             name: offered_b.name.clone(),
@@ -2722,11 +2728,11 @@ mod tests {
             state: PeerState::Idle,
         });
 
-        // A writes to `workstation/fix-build`: the registry hands it out, the server
+        // A writes to `oficina/fix-build`: the registry hands it out, the server
         // hands it to B's owner link.
         let PeerSend::Outbound { message } = a.send(
             "a-session",
-            "workstation/fix-build",
+            "oficina/fix-build",
             "traigo un parche, ¿lo miras?",
             false,
             None,
@@ -2739,7 +2745,7 @@ mod tests {
         );
         assert_eq!(
             relay.send("b-session", &relayed_for(&message)).await,
-            Ok("workstation".to_string())
+            Ok("oficina".to_string())
         );
         let RemoteOwnerCommand::Peer {
             session_id,
@@ -2776,7 +2782,7 @@ mod tests {
         b.set_remote_policy(RemoteInbound::Allow);
         let PeerSend::Outbound { message } = a.send(
             "a-session",
-            "workstation/fix-build",
+            "oficina/fix-build",
             "y otra cosa más",
             false,
             None,
@@ -2807,7 +2813,7 @@ mod tests {
         b.set_remote_policy(RemoteInbound::Off);
         let PeerSend::Outbound { message } = a.send(
             "a-session",
-            "workstation/fix-build",
+            "oficina/fix-build",
             "¿y esto?",
             false,
             None,
@@ -2848,7 +2854,7 @@ mod tests {
             panic!("A gets the refusal");
         };
         assert_eq!(session_id, "a-session");
-        assert_eq!(refusal.from, "workstation/fix-build");
+        assert_eq!(refusal.from, "oficina/fix-build");
         assert_eq!(refusal.reply_to.as_deref(), Some(outbound.id.as_str()));
         assert!(refusal.text.contains("aquí no entra"), "{}", refusal.text);
     }

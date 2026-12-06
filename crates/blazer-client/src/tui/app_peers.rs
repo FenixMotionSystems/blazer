@@ -1442,7 +1442,7 @@ mod tests {
         let here = blazer_common::client_identity::machine_name();
 
         app.adopt_offered_peers(vec![
-            offered("s-1", "Arreglar el build", "blazer", "workstation", "inst-workstation", true),
+            offered("s-1", "Arreglar el build", "blazer", "oficina", "inst-oficina", true),
             offered("s-2", "Otra ventana", "web", &here, "inst-vecina", false),
             offered("s-3", "La de aquí", "blazer", &here, &own, false),
         ]);
@@ -1450,11 +1450,11 @@ mod tests {
         let peers = app.session_peers.list();
         let remote = peers.iter().find(|peer| peer.id == "s-1").expect("listed");
         assert_eq!(remote.home, PeerHome::Server);
-        assert_eq!(remote.address(), "workstation/Arreglar el build");
+        assert_eq!(remote.address(), "oficina/Arreglar el build");
         assert_eq!(remote.state, PeerState::Working);
         assert_eq!(
             app.session_peers
-                .lookup("workstation/Arreglar el build")
+                .lookup("oficina/Arreglar el build")
                 .expect("a destination by machine and name")
                 .id,
             "s-1"
@@ -1538,7 +1538,7 @@ mod tests {
             from_id: "a".into(),
             from: "casa/workstation".into(),
             to_id: "b".into(),
-            to: "workstation/fix-build".into(),
+            to: "oficina/fix-build".into(),
             text: "traigo un parche".into(),
             reply_to: Some("m-0".into()),
             wake: true,

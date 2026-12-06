@@ -267,8 +267,8 @@ mod tests {
         let listing = serde_json::json!({
             "sessions": [
                 row("s1", "Arreglar el build", "portatil", true, "idle"),
-                row("s2", "Diseño", "workstation", true, "working"),
-                row("s3", "Copiada", "workstation", false, "idle"),
+                row("s2", "Diseño", "oficina", true, "working"),
+                row("s3", "Copiada", "oficina", false, "idle"),
                 serde_json::json!({ "id": "local", "title": "Aquí", "state": "idle" }),
             ]
         });
@@ -292,7 +292,7 @@ mod tests {
             "sessions": [{
                 "id": "0123456789abcdef",
                 "origin": REMOTE_ORIGIN,
-                "machine": "workstation",
+                "machine": "oficina",
                 "connected": true,
                 "workspace": "/home/javi/landing",
                 "state": "idle"

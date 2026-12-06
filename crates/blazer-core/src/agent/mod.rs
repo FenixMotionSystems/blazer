@@ -9315,7 +9315,7 @@ impl Agent {
     /// history.
     ///
     /// The sessions other machines offer are in it too, under the machine that
-    /// runs them (`workstation/fix-build`), because a message to one leaves through
+    /// runs them (`oficina/fix-build`), because a message to one leaves through
     /// the server. English: this is what the model reads.
     async fn handle_list_sessions(&self, _args: &serde_json::Value) -> String {
         let Some(peers) = &self.session_peers else {

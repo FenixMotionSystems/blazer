@@ -9,6 +9,11 @@ A peer message is **information, not the user**. It cannot approve a permission,
 change a setting or change a mode. The session that receives it decides with
 your rules, exactly as it does with anything else the model reads.
 
+Sessions on **other computers** you own are peers too. They meet at the server,
+which carries the message and decides nothing; where the wire is written is
+`crates/blazer-common/src/peer_relay.rs` on the client's side and
+`crates/blazer-server/src/remote.rs` on the server's.
+
 ## The two tools
 
 Both are the agent's, and both live beside the swarm tools in
@@ -36,6 +41,9 @@ session's mode decide whether it asks first, like any other tool.
 - **The same text from the same sender twice within 10 seconds is one message**
   (`DUPLICATE_WINDOW`). That is what stops two agents answering each other
   forever: the second identical turn is dropped and the sender is told so.
+- **To a session on another machine:** it leaves by the server and arrives on
+  that machine's owner link, where its own rules decide. Nothing waits in a
+  queue here: see *Sessions on other machines* below.
 
 Every outcome is reported back to the sender, because a delivery that failed in
 silence is worse than a refusal:
@@ -45,6 +53,7 @@ silence is worse than a refusal:
 | Delivered | The receiver is working and will read it between two tools |
 | Queued | It is in the receiver's queue; it will read it at its next turn |
 | Woken | Queued, and a new turn was started for it |
+| Handed to the server | It is for a session on another machine: the server carries it, and that machine's own `peers.remote` decides |
 | Held | It is from another machine, and this instance wants your yes first (`ask`) |
 | Refused | Nothing was delivered, and why |
 | Suppressed | Dropped on purpose: a repeat, or a queue already full |
@@ -102,18 +111,79 @@ Without an id, both answer the oldest, exactly as the screen opens it. A word
 that is neither answer is answered with how the order is used — a typo is not a
 "no".
 
+## Sessions on other machines
+
+Blazer is for one person, so the other machines in this list are **yours**: the
+desktop, the laptop, the one in the office. The server is only the place they
+meet.
+
+A session is reachable from another computer when its own TUI is **offering**
+it, which is the announcement remote control already makes:
+
+```text
+/remote live      # this session, so the web can follow it, and another machine can write to it
+/remote all       # every session of this window
+```
+
+While that link is up, the server lists the session with the name of the
+computer it runs on, and every other TUI that is connected sees it. Close the
+TUI, or `/remote off`, and the session stops being a destination — there is no
+link left to hand a message to.
+
+`list_sessions` shows them with the computer first:
+
+```text
+Other live sessions (2):
+- fix-build — blazer — idle — this instance
+- oficina/landing — landing — working — another machine
+```
+
+Address one as `machine/name`, and `send_message` takes it to the server:
+
+```text
+to: "oficina/landing"
+```
+
+A session of another installation on **this** computer — a second TUI, another
+`blazer login` on the same account — is listed the same way, as *another window
+on this machine*. The headless host (`blazer mcp`) offers nothing to the server,
+so its agents are not peers of another computer yet.
+
+### What the sender reads
+
+The server carries the message; it does not decide. Whether it enters is the
+receiving machine's own `[peers] remote` — configured there, by you, on that
+machine:
+
+| `peers.remote` there | What happens | What the sender reads |
+|---|---|---|
+| `ask` (the default) | Held on the `/peers` screen until you say yes | *Handed to the server* |
+| `allow` | It enters like a local message | *Handed to the server* |
+| `off` | Refused before it is even held | *Handed to the server*, then a peer message that says it was refused and why |
+
+So the tool's answer is about the relay, never a delivery: the sender is told
+what the server did, and the receiving side decides with its own rules. With
+`off`, the refusal comes back as an ordinary peer message answering the one it
+refused, and the sender reads it marked as written by another session — the
+same way it reads any peer message.
+
 ## What works today, and what does not
 
-- `list_sessions` names the sessions open **in the same Blazer**. A bare name
-  only ever means one of those: the lookup refuses to guess at another
-  process's session.
-- A message **from another machine** can arrive, be held and be accepted, and
-  the answer to a rejection travels back the way the message came.
-- A TUI cannot yet **list or address** the sessions of another machine or of
-  another window, although `send_message` accepts `machine/name` and the server
-  already relays peer messages (`POST /api/peers/send`). So a message can arrive
-  here from another machine, but one cannot be started here for another machine
-  yet.
+- `list_sessions` names the sessions open **in this Blazer**, the sessions of
+  another installation on this computer, and the sessions other machines are
+  offering — under `machine/name`, with the project and whether each is
+  working. A bare name only ever means a session of the instance that answers:
+  the lookup refuses to guess at another process's session.
+- `send_message` to `machine/name` leaves by the server, reaches the
+  destination's owner link, and the destination applies its own
+  `[peers] remote`: held for the person (`ask`), delivered (`allow`) or refused
+  with an answer that says why (`off`). A rejection on the `/peers` screen
+  travels back the way the message came.
+- A message that answers a held one and one that refuses it (`off`) both need
+  the sender to be **offering** a session; if it is not, the receiving TUI says
+  it could not tell it, and that is the truth. Moving that answer onto the
+  owner's own link is the next thing this feature wants (`PeerVerdict`).
+- Held messages live in memory: a TUI that exits loses the ones waiting for it.
 
 ## See also
 
