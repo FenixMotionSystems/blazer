@@ -2224,6 +2224,7 @@ help-cmd-toolmode-summary = See whether the model uses native or text tool calli
 help-cmd-toolmode-detail = With no argument it reports the session model's mode and where it comes from: a manual client.toml setting, a catalog entry, or the API format. `/toolmode native` and `/toolmode text` force it; `/toolmode auto` hands the decision back to the catalog. In server mode the setting is stored per model on the server (POST /api/backend/set-model-tool-mode) and takes effect on the next turn.
 toolmode-status = Tool mode for { $model }: { $mode } — { $why }.
 toolmode-set = Tool mode for { $model }: { $mode } (forced).
+toolmode-set-no-native-tools = Tool mode for { $model }: { $mode } (forced). Careful: the catalogue says this model declares native tool calling, and in text mode it will not call a tool — it answers in prose and the turn ends. `/toolmode native` gives it its tools back.
 toolmode-error = Could not change the tool mode: { $error }
 toolmode-server-error = The server rejected the change (HTTP { $status }).
 toolmode-no-model = There is no active model to talk about.

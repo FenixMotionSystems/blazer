@@ -2223,6 +2223,7 @@ help-cmd-toolmode-summary = Ver si el modelo va en nativo o en texto, por qué, 
 help-cmd-toolmode-detail = Sin argumentos dice el modo del modelo de la sesión y de dónde sale: un ajuste a mano en client.toml, una entrada del catálogo o el formato de API. `/toolmode native` y `/toolmode text` lo fuerzan; `/toolmode auto` devuelve la decisión al catálogo. En modo servidor el ajuste se guarda por modelo en el servidor (POST /api/backend/set-model-tool-mode) y vale desde el siguiente turno.
 toolmode-status = Modo de herramientas de { $model }: { $mode } — { $why }.
 toolmode-set = Modo de herramientas de { $model }: { $mode } (forzado).
+toolmode-set-no-native-tools = Modo de herramientas de { $model }: { $mode } (forzado). Ojo: el catálogo dice que este modelo anuncia tool calling nativo, y en modo texto no llamará a ninguna herramienta: contesta en prosa y el turno se acaba. `/toolmode native` se las devuelve.
 toolmode-error = No se pudo cambiar el modo de herramientas: { $error }
 toolmode-server-error = El servidor rechazó el cambio (HTTP { $status }).
 toolmode-no-model = No hay un modelo activo del que hablar.

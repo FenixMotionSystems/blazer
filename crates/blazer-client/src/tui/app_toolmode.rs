@@ -190,6 +190,33 @@ impl App {
         (mode, i18n::t_simple(lang, key).to_string())
     }
 
+    /// Whether the catalogue flags this model for native tool calls.
+    ///
+    /// It is the one fact that says the prose protocol will get nothing out of
+    /// it: a model trained on native calls narrates instead of writing a
+    /// `<tool_call>` block, and the turn ends having done nothing (measured
+    /// against the Mistral API on 2026-12-06, lote 117: DeepSeek V4.1 Flash
+    /// and GLM 5.3 Flash, four prompt shapes, no call in text mode). Unknown
+    /// provider or model answers `false`: no warning beats a wrong one.
+    fn catalogue_flags_native_tools(&self, model: &str) -> bool {
+        // The session's pair first, the connection's own second: a session
+        // pinned to `custom` says nothing about which catalogue entry to read,
+        // and a `None` from there must not be the end of the lookup.
+        let provider = self
+            .current_client_direct_provider_id_snapshot()
+            .or_else(|| Self::current_client_direct_provider_id_for(&self.connection_snapshot));
+        let Some(provider) = provider else {
+            return false;
+        };
+        let cwd = std::env::current_dir().ok();
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
+        let wanted = blazer_common::models_dev::normalize_provider_id(&provider);
+        let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
+            return false;
+        };
+        blazer_common::llm::model_tool_call_flag(entry, model, &catalog) == Some(true)
+    }
+
     /// `/toolmode [native|text|auto]`. Direct writes `[connection] tool_mode`;
     /// server posts the per-model setting and re-reads the state.
     pub(super) async fn toolmode_command(&mut self, args: &[&str]) {
@@ -216,6 +243,17 @@ impl App {
             return;
         };
 
+        // Asked before the write below: `update_client_connection` re-reads the
+        // connection it just saved, and the provider this question is about
+        // lives in that snapshot.
+        //
+        // Forcing the prose protocol on a model the catalogue flags for native
+        // calls is the dead end of lote 117: the model answers in prose and
+        // nothing runs. Say so where the choice is made, instead of letting the
+        // next turn look like a refusal.
+        let text_into_native_tools =
+            mode == ToolMode::Text && self.catalogue_flags_native_tools(&model);
+
         let result = if self.resolved_connection_mode_snapshot() == "server" {
             let Some(state) = self.server_backend_state.as_ref() else {
                 let message = i18n::t_simple(&self.lang, "toolmode-no-model").to_string();
@@ -239,9 +277,14 @@ impl App {
         match result {
             Ok(()) => {
                 let mode_label = i18n::t_simple(&self.lang, mode_key(mode)).to_string();
+                let key = if text_into_native_tools {
+                    "toolmode-set-no-native-tools"
+                } else {
+                    "toolmode-set"
+                };
                 let mut message = i18n::t(
                     &self.lang,
-                    "toolmode-set",
+                    key,
                     &[("model", &model), ("mode", &mode_label)],
                 )
                 .to_string();
