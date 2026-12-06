@@ -1695,6 +1695,40 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             lines.push(line);
         }
 
+        // Lote 135c: what a `set_config` would change, as a text editor shows
+        // it — the file it lands in, and the lines that differ. The markers are
+        // the diff's own, so a `-` is red and a `+` is green and the person
+        // reads the change instead of the call's JSON.
+        let preview = session
+            .and_then(|s| s.pending_approvals.first())
+            .and_then(|a| a.preview.clone());
+        if let Some(preview) = preview {
+            let title = Line::from(vec![Span::styled(
+                format!(
+                    "  {}",
+                    tr!(app, "config-preview-title", file = preview.file.as_str())
+                ),
+                Style::default().fg(theme.fg_dim),
+            )]);
+            current_y += tail_line_rows(&title, inner.width);
+            lines.push(title);
+            for row in &preview.lines {
+                let colour = if row.starts_with('-') {
+                    Color::Red
+                } else if row.starts_with('+') {
+                    theme.success
+                } else {
+                    theme.fg_dim
+                };
+                let line = Line::from(vec![Span::styled(
+                    format!("    {row}"),
+                    Style::default().fg(colour),
+                )]);
+                current_y += tail_line_rows(&line, inner.width);
+                lines.push(line);
+            }
+        }
+
         // The 3 options — highlighted by approval_selected
         let option_labels: Vec<(&str, std::borrow::Cow<'static, str>)> = vec![
             ("1", tr!(app, "allow-once")),
@@ -4217,6 +4251,60 @@ mod prompt_option_geometry_tests {
                 painted.join("\n")
             );
         }
+    }
+
+    /// Lote 135c: the card paints the change before the options — the file it
+    /// lands in, and the lines that differ — and the options stay under their
+    /// own paint, which is what makes them clickable.
+    #[test]
+    fn a_config_change_is_painted_as_a_diff_above_the_options() {
+        let mut app = approval_app("", None);
+        {
+            let approval = &mut app.active_session_mut().unwrap().pending_approvals[0];
+            approval.tool_name = "set_config".into();
+            approval.args = serde_json::json!({ "key": "ui.theme", "value": "latte" });
+            approval.preview = Some(blazer_common::config_change::Preview {
+                file: "/home/ana/.blazer/client.toml".into(),
+                lines: vec![
+                    "-theme = \"default\"".to_string(),
+                    "+theme = \"latte\"".to_string(),
+                ],
+            });
+        }
+        let terminal = render(&mut app, 74, 26);
+        let painted = rows(&terminal);
+        let all = painted.join("\n");
+
+        assert!(
+            all.contains("Cambio en /home/ana/.blazer/client.toml"),
+            "the card must name the file the change lands in:\n{all}"
+        );
+        assert!(
+            all.contains("-theme = \"default\""),
+            "the old line is not painted:\n{all}"
+        );
+        assert!(
+            all.contains("+theme = \"latte\""),
+            "the new line is not painted:\n{all}"
+        );
+        for (index, label) in APPROVAL_LABELS.iter().enumerate() {
+            let row = row_with(&painted, label);
+            assert_eq!(
+                approval_region(&app, index),
+                (row, 1),
+                "the diff moved option {} («{label}») off its own row:\n{all}",
+                index + 1
+            );
+        }
+    }
+
+    /// Every other tool paints exactly as before: no preview, no extra rows.
+    #[test]
+    fn a_tool_with_no_preview_paints_no_diff() {
+        let mut app = approval_app("ls", None);
+        let terminal = render(&mut app, 74, 26);
+        let all = rows(&terminal).join("\n");
+        assert!(!all.contains("Cambio en"), "{all}");
     }
 
     /// A question three rows tall moves its options down exactly as much.

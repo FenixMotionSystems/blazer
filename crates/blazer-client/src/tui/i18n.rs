@@ -298,6 +298,52 @@ mod tests {
         );
     }
 
+    /// Lote 135c: the sentences that ask about a configuration change and the
+    /// one that says it landed. They live in two files, and a key that only
+    /// exists in one shows `{missing: …}` to whoever reads the other language
+    /// — in a question about their own settings.
+    #[test]
+    fn the_config_change_strings_speak_both_languages() {
+        let keys = [
+            "config-preview-title",
+            "config-applied",
+            "config-applied-removed",
+            "config-applied-now",
+            "config-applied-next-turn",
+            "config-applied-next-session",
+            "config-applied-restart",
+            "config-unknown-key",
+            "config-refused-secret",
+            "config-bad-value",
+            "config-write-failed",
+        ];
+        let args: [(&str, &dyn std::fmt::Display); 5] = [
+            ("key", &"ui.theme"),
+            ("value", &"latte"),
+            ("file", &"/home/ana/.blazer/client.toml"),
+            ("allowed", &"`es`, `en`"),
+            ("error", &"permiso denegado"),
+        ];
+        for lang in [lang_es(), lang_en()] {
+            for key in keys {
+                let msg = t(&lang, key, &args);
+                assert!(
+                    !msg.contains("missing"),
+                    "{key} is missing for {lang:?}: {msg}"
+                );
+                assert!(msg.trim().len() > 10, "{key} says nothing: {msg}");
+            }
+        }
+        // The one that names what changed carries the three facts, in both
+        // languages: the key, the value and the file.
+        for lang in [lang_es(), lang_en()] {
+            let msg = t(&lang, "config-applied", &args);
+            for needle in ["ui.theme", "latte", "client.toml"] {
+                assert!(msg.contains(needle), "{lang:?} lost `{needle}`: {msg}");
+            }
+        }
+    }
+
     // The double-Esc hint sits in the status bar for half a second, in
     // whatever language the interface is in. The exit warning right above it
     // already speaks both; this line is the one that explains the key that

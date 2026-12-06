@@ -1595,6 +1595,12 @@ where
         // `stat` and a comparison when nothing was saved.
         if last_settings_watch.elapsed() >= Duration::from_secs(1) {
             last_settings_watch = Instant::now();
+            // What `set_config` wrote (lote 135c) is said first: the theme and
+            // the language are the watch's own news, and saying them twice is
+            // one line too many.
+            if app.tick_config_applied() {
+                needs_redraw = true;
+            }
             if app.tick_settings_watch() {
                 needs_redraw = true;
             }

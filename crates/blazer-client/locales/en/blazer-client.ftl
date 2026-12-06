@@ -1118,6 +1118,17 @@ settings-watch-lang = { $file } switches the language to { $lang }.
 config-note-spends = It spends a model call every time you come back to a session that was closed.
 config-note-notices = With desktop notices off, the agent's questions stay in the TUI only.
 config-note-skills = Without skills the agent does not know they exist; this is the switch, not a filter.
+config-preview-title = Change in { $file }
+config-applied = { $key } = { $value } · saved to { $file }
+config-applied-removed = { $key } removed from { $file }: the default value is back
+config-applied-now = { $key } applied now
+config-applied-next-turn = { $key } applies from the next turn
+config-applied-next-session = { $key } applies when a session that was closed is opened
+config-applied-restart = { $key } saved: it applies when you restart
+config-unknown-key = { $key } is not a key I may touch. It is edited by hand in { $file }.
+config-refused-secret = I do not write credentials. Set it yourself in the provider panel.
+config-bad-value = { $value } is not valid for { $key }: { $allowed }
+config-write-failed = I could not save { $file }: { $error }. Nothing was changed.
 cmd-rename-set = Title set: { $title }
 cmd-rename-save-failed = Could not save the title: { $error }
 cmd-rename-open-failed = Could not open the session: { $error }

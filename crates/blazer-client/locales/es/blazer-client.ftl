@@ -1118,6 +1118,17 @@ settings-watch-lang = { $file } cambia el idioma a { $lang }.
 config-note-spends = Cuesta una llamada al modelo cada vez que vuelves a una sesión que estaba cerrada.
 config-note-notices = Sin avisos del escritorio, las preguntas del agente se quedan sólo en la TUI.
 config-note-skills = Sin skills el agente no sabe que existen; no es un filtro, es el interruptor.
+config-preview-title = Cambio en { $file }
+config-applied = { $key } = { $value } · guardado en { $file }
+config-applied-removed = { $key } borrado de { $file }: vuelve el valor por defecto
+config-applied-now = { $key } aplicado ahora
+config-applied-next-turn = { $key } se aplica en el próximo turno
+config-applied-next-session = { $key } se aplica al abrir una sesión que estaba cerrada
+config-applied-restart = { $key } guardado: se aplica al reiniciar
+config-unknown-key = { $key } no es una clave que pueda tocar. Se edita en { $file } a mano.
+config-refused-secret = No escribo credenciales. Ponla tú en el panel de proveedores.
+config-bad-value = { $value } no vale para { $key }: { $allowed }
+config-write-failed = No he podido guardar { $file }: { $error }. No se ha cambiado nada.
 cmd-rename-set = Título fijado: { $title }
 cmd-rename-save-failed = No se pudo guardar el título: { $error }
 cmd-rename-open-failed = No se pudo abrir la sesión: { $error }
