@@ -4773,6 +4773,203 @@ impl ToolType {
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
+
+    /// The tools a session uses every day: files, shell, git, todos, plans, the
+    /// question to the person, and the two that answer what else there is.
+    ///
+    /// These are the ones the prompt spells out with their parameters. Every
+    /// other tool travels behind `tool_search`: 115 lines of prose in every
+    /// request is the single heaviest block of the prompt, and the model asked
+    /// for a list of everything paid for the ninety it would not touch (P2,
+    /// lote 115).
+    pub fn is_daily(&self) -> bool {
+        matches!(
+            self,
+            // Files
+            Self::ReadFile
+                | Self::WriteFile
+                | Self::EditFile
+                | Self::ListDir
+                | Self::MoveFile
+                | Self::CopyFile
+                | Self::Grep
+                | Self::Glob
+                // Shell, the interactive shells and the background tasks they
+                // start (`## Using tools` teaches how to drive them, so they
+                // have to be visible here).
+                | Self::Bash
+                | Self::SuperShellSpawn
+                | Self::SuperShellWrite
+                | Self::SuperShellRead
+                | Self::SuperShellListExecutions
+                | Self::SuperShellKill
+                | Self::ReadTaskOutput
+                | Self::WaitTask
+                | Self::KillTask
+                // Git
+                | Self::Git
+                // Todo lists
+                | Self::TodoCreate
+                | Self::TodoEdit
+                | Self::TodoDelete
+                | Self::TodoComplete
+                | Self::TodoReorder
+                | Self::TodoRead
+                | Self::TodoLists
+                | Self::TodoTake
+                | Self::TodoRelease
+                // Plans
+                | Self::PlanList
+                | Self::PlanRead
+                | Self::PlanWrite
+                | Self::PlanEdit
+                // The person, delegation, and the two doors to everything else.
+                // Delegation is here because the prompt tells the model to work
+                // subagent-first in every turn: a verb it is told to use on
+                // every task keeps its line. Swarms are a mode, not a habit,
+                // and they travel behind `tool_search`.
+                | Self::AskUser
+                | Self::SubAgent
+                | Self::SubAgentInject
+                | Self::SubAgentResume
+                | Self::ToolSearch
+                | Self::HostCapabilities
+        )
+    }
+
+    /// The family a tool belongs to, which is the word `tool_search` is asked
+    /// with when the model does not know the tool's name yet: `tool_search(
+    /// "browser")` names every browser tool and its parameters.
+    ///
+    /// A daily tool answers `"daily"`: it is in the prompt already, so no
+    /// family line advertises it. A tool nobody classified answers `"other"`,
+    /// which the families line does print — a word nobody can use is the sign
+    /// that a new tool arrived without a family, and the test below turns that
+    /// into a red.
+    pub fn family(&self) -> &'static str {
+        if self.is_daily() {
+            return "daily";
+        }
+        match self {
+            // The server's (or a runner's) own workspace: commands, files kept,
+            // attachments pulled in, artifacts handed out.
+            Self::WorkspaceExec
+            | Self::WorkspacePersist
+            | Self::WorkspacePutAttachment
+            | Self::WorkspaceManage
+            | Self::WorkspaceGuide
+            | Self::ArtifactList
+            | Self::ArtifactRead
+            | Self::ArtifactPublish => "workspace",
+            // Images, video, pages, and reading what the person attached.
+            Self::GenerateImage
+            | Self::GenerateVideo
+            | Self::ImageAnalysis
+            | Self::Ocr
+            | Self::ReadAttachmentPages
+            | Self::RenderPdfPages => "media",
+            Self::WebFetch
+            | Self::WebSearch
+            | Self::YoutubeSearch
+            | Self::YoutubeInspect
+            | Self::YoutubeFrames => "web",
+            Self::StorageRead
+            | Self::StorageWrite
+            | Self::ContactsRead
+            | Self::ContactsWrite
+            | Self::GithubRead
+            | Self::GithubWrite
+            | Self::FigmaInspect
+            | Self::FigmaExport
+            | Self::MailRead
+            | Self::MailWrite
+            | Self::McpCall => "connectors",
+            Self::MemoryIndex
+            | Self::MemoryRead
+            | Self::MemorySave
+            | Self::SkillIndex
+            | Self::SkillRead
+            | Self::SkillWrite
+            | Self::SkillRefine
+            | Self::SkillDelete
+            | Self::SkillProposals
+            | Self::KnowledgeSearch
+            | Self::KnowledgeRead => "memory and skills",
+            Self::BrowserOpen
+            | Self::BrowserNavigate
+            | Self::BrowserScreenshot
+            | Self::BrowserClick
+            | Self::BrowserType
+            | Self::BrowserEvaluate
+            | Self::BrowserContent
+            | Self::BrowserResize
+            | Self::BrowserConsole
+            | Self::BrowserClose
+            | Self::BrowserSnapshot
+            | Self::BrowserClickAx
+            | Self::BrowserWaitFor
+            | Self::BrowserNetwork => "browser",
+            Self::Screenshot
+            | Self::MouseMove
+            | Self::MouseClick
+            | Self::KeyPress
+            | Self::TypeText
+            | Self::DesktopUi => "desktop",
+            // A team that has to talk to itself: a mode you enter, not the
+            // everyday way of handing work over (that one is `sub_agent`).
+            Self::SwarmSpawn
+            | Self::SwarmAdd
+            | Self::SwarmMessage
+            | Self::SwarmClose
+            | Self::SwarmList
+            | Self::SwarmAskCoordinator
+            | Self::SwarmReply
+            | Self::SwarmPause
+            | Self::SwarmMove
+            | Self::SwarmMerge
+            | Self::SwitchMode
+            | Self::ListSessions
+            | Self::SendMessage => "teams",
+            Self::Canvas | Self::CanvasEdit => "canvas",
+            // Setting something up rather than working: an agent definition, a
+            // provider, a model, a goal to keep after.
+            Self::UpdateAgentDraft
+            | Self::GetAgentDraft
+            | Self::ListAgentTools
+            | Self::ListModels
+            | Self::ListProjectKnowledge
+            | Self::ListProjectAgents
+            | Self::TestAgent
+            | Self::ProbeProvider
+            | Self::ProposeProvider
+            | Self::ProposeGenerationModel
+            | Self::ImportFalModel
+            | Self::ActivateGoal
+            | Self::ProposePlan
+            | Self::OracleCall
+            | Self::Lsp => "setting things up",
+            _ => "other",
+        }
+    }
+}
+
+/// The families of the tools that did NOT make it into the prompt's full list,
+/// in the order they first appear, each with the names it holds.
+///
+/// What `## Using tools` shows the model instead of ninety lines it will not
+/// read: the word to hand `tool_search`. Empty when every offered tool is a
+/// daily one.
+pub fn tool_families_behind_search(offered: &[ToolType]) -> Vec<(&'static str, Vec<String>)> {
+    let mut families: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for tool in offered.iter().filter(|tool| !tool.is_daily()) {
+        let family = tool.family();
+        let name = tool.name().to_string();
+        match families.iter_mut().find(|(known, _)| *known == family) {
+            Some((_, names)) => names.push(name),
+            None => families.push((family, vec![name])),
+        }
+    }
+    families
 }
 
 /// Default wall-clock budget for the blocking tools (bash, git, workspace_exec,
@@ -6833,5 +7030,81 @@ mod argument_coercion_tests {
         );
         assert!(!ToolType::TestAgent.is_read_only());
         assert!(ToolType::all().contains(&ToolType::TestAgent));
+    }
+
+    /// The list the prompt spells out is the day's work: files, shell, git,
+    /// todos, plans, the person, and the two doors to everything else. A tool
+    /// that lands here costs its whole line in every request.
+    #[test]
+    fn the_daily_tools_are_the_ones_a_session_touches_without_looking_them_up() {
+        for tool in [
+            ToolType::ReadFile,
+            ToolType::EditFile,
+            ToolType::Grep,
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::TodoCreate,
+            ToolType::PlanWrite,
+            ToolType::AskUser,
+            ToolType::SubAgent,
+            ToolType::ToolSearch,
+            ToolType::HostCapabilities,
+        ] {
+            assert!(tool.is_daily(), "`{}` is used every day", tool.name());
+        }
+        // The expensive ones, each of which is a call away: an image nobody
+        // asked for, a browser, a team, a connector.
+        for tool in [
+            ToolType::GenerateImage,
+            ToolType::GenerateVideo,
+            ToolType::BrowserOpen,
+            ToolType::Screenshot,
+            ToolType::SwarmSpawn,
+            ToolType::WebSearch,
+            ToolType::MailWrite,
+            ToolType::WorkspaceExec,
+        ] {
+            assert!(
+                !tool.is_daily(),
+                "`{}` is not daily work: it belongs behind `tool_search`",
+                tool.name()
+            );
+        }
+    }
+
+    /// Every tool that is not daily has a family, and a family is never empty:
+    /// `tool_search("<family>")` is what the prompt tells the model to type,
+    /// so the word has to name something.
+    #[test]
+    fn every_tool_behind_search_belongs_to_a_family_that_holds_it() {
+        let offered = ToolType::all().to_vec();
+        let families = tool_families_behind_search(&offered);
+        assert!(
+            families.len() >= 5,
+            "the tools behind `tool_search` come in families: {families:?}"
+        );
+        for (family, names) in &families {
+            assert!(!names.is_empty(), "the `{family}` family is empty");
+            assert_ne!(*family, "daily", "daily tools are not behind search");
+            assert_ne!(
+                *family, "other",
+                "a tool arrived without a family: `{}`",
+                names.join("`, `")
+            );
+        }
+        let hidden: usize = families.iter().map(|(_, names)| names.len()).sum();
+        assert_eq!(
+            hidden,
+            offered.iter().filter(|tool| !tool.is_daily()).count(),
+            "every tool that is not daily is reachable through a family"
+        );
+    }
+
+    /// With every offered tool daily there is nothing behind `tool_search`, and
+    /// the prompt must not advertise families that hold nothing.
+    #[test]
+    fn a_manifest_of_daily_tools_only_advertises_no_families() {
+        let offered = vec![ToolType::ReadFile, ToolType::Bash, ToolType::AskUser];
+        assert!(tool_families_behind_search(&offered).is_empty());
     }
 }

@@ -307,13 +307,7 @@ impl App {
         if let Some(prompt) = timed(SECTION_CTX_PROMPT, || {
             self.current_system_prompt_for_metrics()
         }) {
-            let conn_mode = self.resolved_connection_mode_snapshot();
-            let session_mode = self
-                .active_session()
-                .map_or("chat".to_string(), |s| s.mode.clone());
-            self.cached_system_prompt_connection_mode = Some(conn_mode);
-            self.cached_system_prompt_session_mode = Some(session_mode);
-            self.cached_system_prompt_lang = Some(self.lang.to_string());
+            self.cached_system_prompt_key = Some(self.system_prompt_key());
             self.cached_system_prompt_for_metrics = Some(prompt);
         }
 
@@ -683,26 +677,50 @@ impl App {
         Self::catalog_model_context_tokens(provider_id.as_deref()?, Some(&model))
     }
 
+    /// What makes a system prompt a different system prompt: the connection,
+    /// the session mode, the language the command section is written in, and
+    /// this session's two tool doors (they filter the tool list, and with it
+    /// the prompt). One string, so a cache and a captured prompt can never
+    /// disagree about which prompt they are describing.
+    pub(super) fn system_prompt_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{:?}",
+            self.resolved_connection_mode_snapshot(),
+            self.active_session()
+                .map_or("chat".to_string(), |s| s.mode.clone()),
+            self.lang,
+            self.session_tools_setting()
+        )
+    }
+
     pub(super) fn current_system_prompt_for_metrics(&self) -> Option<String> {
-        // Return cached prompt if connection mode and session mode haven't changed.
-        // Snapshot-backed: this feeds the header's token ESTIMATE, which must
-        // describe THIS process's connection.
-        let conn_mode = self.resolved_connection_mode_snapshot();
-        let session_mode = self
-            .active_session()
-            .map_or("chat".to_string(), |s| s.mode.clone());
-        let lang = self.lang.to_string();
+        // The prompt the last built agent is sending, when the session has not
+        // changed under it. This is the one the model pays for and the one
+        // `/status` must publish (P8, lote 115): everything below is a
+        // reconstruction, kept for the frames before the first agent exists.
+        let key = self.system_prompt_key();
+        if let Some(sent) = self.sent_system_prompt.as_ref() {
+            if sent.key == key {
+                return Some(sent.text.clone());
+            }
+        }
         if let Some(ref cached) = self.cached_system_prompt_for_metrics {
-            if self.cached_system_prompt_connection_mode.as_deref() == Some(&conn_mode)
-                && self.cached_system_prompt_session_mode.as_deref() == Some(&session_mode)
-                && self.cached_system_prompt_lang.as_deref() == Some(lang.as_str())
-            {
+            if self.cached_system_prompt_key.as_deref() == Some(key.as_str()) {
                 return Some(cached.clone());
             }
         }
         self.current_system_prompt_for_metrics_uncached()
     }
 
+    /// The pre-first-turn fallback: the same pieces `AgentBuilder` joins, in
+    /// the order the builder joins them — the base and the command list first,
+    /// the memory block, the permission mode, and the tool block last.
+    ///
+    /// It is a stand-in, not the truth: two pieces are built inside the builder
+    /// and cannot be rebuilt here (the skills index and an agent definition's
+    /// role), so this figure is only what `/status` shows until the session's
+    /// first agent reports the prompt it really sends
+    /// ([`App::current_system_prompt_for_metrics`]).
     fn current_system_prompt_for_metrics_uncached(&self) -> Option<String> {
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile();
@@ -716,12 +734,21 @@ impl App {
         // included (lote 110).
         let prompt_tools =
             prompt_tools_from_host_manifest(None, self.session_tools_setting());
+        let memory = match cwd.as_deref() {
+            Some(workspace) => crate::memory_dirs::MemoryDirs::for_workspace(workspace).prompt(
+                workspace,
+                Self::claude_code_skills_enabled(),
+                &self.shared_memory_entries,
+            ),
+            None => String::new(),
+        };
         Some(format!(
-            "{}\n\n{}\n\n{}\n\n{}",
-            build_tool_definitions(None, &prompt_tools),
-            Agent::permission_mode_system_prompt(&permission_mode),
+            "{}\n\n{}\n\n{}\n\n{}\n\n{}",
             base_prompt,
-            commands_prompt_section(&self.lang)
+            commands_prompt_section(&self.lang),
+            memory,
+            Agent::permission_mode_system_prompt(&permission_mode),
+            build_tool_definitions(None, &prompt_tools),
         ))
     }
 }

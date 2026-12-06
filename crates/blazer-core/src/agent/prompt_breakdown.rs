@@ -625,6 +625,11 @@ mod tests {
     /// 2026-12-05 over this same fixture, plus ~5 % for the date and the
     /// machine's environment line. They are estimates (`estimate_tokens`), so
     /// they move with the text and with nothing else.
+    ///
+    /// Lowered on 2026-12-06 by lote 115, after P1, P2, P4 and P6 took the
+    /// prompt from 9.466 to 6.931 tokens: the point of a ceiling is that it sits
+    /// just above what the prompt weighs today, so the next block that grows
+    /// fails here instead of shipping.
     const PIECE_CEILINGS_TOKENS: &[(&str, usize)] = &[
         ("## How this host works", 810),
         ("## Prove what you build", 340),
@@ -633,13 +638,15 @@ mod tests {
         ("## Talking to the person", 165),
         ("## Look before you assert", 140),
         ("base: identidad y cómo trabajar", 95),
-        ("## Using tools", 700),
+        ("## Using tools", 640),
         ("## Working on code", 650),
         ("## Surface: terminal", 500),
-        ("## Delegation", 470),
+        ("## Delegation", 300),
         ("## Generating images and video", 450),
         ("## Todo lists", 440),
         ("## Modes & escalation", 260),
+        // Carried only where there is no `tool_search` to fetch it, so it is
+        // zero in the fixture and the ceiling is for the other surfaces.
         ("# Sharing links", 230),
         ("## Tools", 200),
         ("Permissions: default", 90),
@@ -647,17 +654,16 @@ mod tests {
         ("## Environment", 70),
         ("## Plan files", 60),
         ("## Host Runtime Hints", 60),
-        ("herramienta swarm_spawn", 270),
-        ("herramienta generate_image", 250),
-        ("herramienta generate_video", 250),
         ("herramienta sub_agent", 220),
     ];
 
-    /// Pieces that come in droves: one line is cheap, forty lines are not.
-    const GROUP_CEILINGS_TOKENS: &[(&str, usize)] = &[("herramienta ", 3_900)];
+    /// Pieces that come in droves: one line is cheap, forty lines are not. 37
+    /// lines weigh 1.518 tokens on the fixture; the rest of the tools travel
+    /// behind `tool_search` now.
+    const GROUP_CEILINGS_TOKENS: &[(&str, usize)] = &[("herramienta ", 1_700)];
 
-    /// 9.466 tokens on 2026-12-05 over the fixture, with room for the date.
-    const TOTAL_CEILING_TOKENS: usize = 9_900;
+    /// 6.931 tokens on 2026-12-06 over the fixture, with room for the date.
+    const TOTAL_CEILING_TOKENS: usize = 7_400;
 
     /// The provider's own tokenizer counts every piece and the whole, so a
     /// machine with a llama.cpp server can publish real figures instead of the

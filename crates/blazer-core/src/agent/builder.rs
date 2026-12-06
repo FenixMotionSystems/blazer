@@ -1666,6 +1666,7 @@ impl AgentBuilder {
                 .chain(skill_saved_note)
                 .chain(skill_proposal_note)
                 .collect(),
+            guides_delivered: std::collections::HashSet::new(),
             generation_tiers_seen,
             pending_user_reminders: Vec::new(),
             pending_injection_images: Vec::new(),
@@ -1971,8 +1972,9 @@ mod tests {
 
         let closed = build(crate::tools::SessionTools::CLOSED);
         assert_eq!(closed.tool_executor.session_tools(), crate::tools::SessionTools::CLOSED);
-        assert!(!closed.combined_system_prompt().contains("browser_open"));
-        assert!(!closed.combined_system_prompt().contains("desktop_ui"));
+        assert!(!closed.prompt_tools.contains(&ToolType::BrowserOpen));
+        assert!(!closed.prompt_tools.contains(&ToolType::DesktopUi));
+        assert!(!closed.combined_system_prompt().contains("Acting on the person's behalf"));
 
         let opened = build(crate::tools::SessionTools {
             browser: true,
@@ -1980,9 +1982,14 @@ mod tests {
         });
         assert!(opened.tool_executor.browser_enabled());
         assert!(opened.tool_executor.computer_use_enabled());
+        // The tools reach the allowlist the parser and the executor read — the
+        // line in the prompt is behind `tool_search` now — and the rules for
+        // acting in the person's name reach the prompt, which is what a switch
+        // that changed nothing was losing (P1/P2, lote 115).
+        assert!(opened.prompt_tools.contains(&ToolType::BrowserOpen));
+        assert!(opened.prompt_tools.contains(&ToolType::DesktopUi));
         let prompt = opened.combined_system_prompt();
-        assert!(prompt.contains("browser_open"), "{prompt}");
-        assert!(prompt.contains("desktop_ui"), "{prompt}");
+        assert!(prompt.contains("Acting on the person's behalf"), "{prompt}");
     }
 
     /// A TUI in `server` mode must hand its ACCOUNT credential to the agent:

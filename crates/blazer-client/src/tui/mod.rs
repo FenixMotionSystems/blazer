@@ -515,6 +515,9 @@ pub struct App {
     /// in by `spawn_prompt_measure` and read by `/status`; see
     /// `app_context_measure`.
     pub(crate) prompt_measure: std::sync::Arc<std::sync::Mutex<app_context_measure::PromptMeasure>>,
+    /// The system prompt the last built agent is sending, captured from the
+    /// agent itself. `/status` measures this one (P8, lote 115).
+    pub(crate) sent_system_prompt: Option<app_context_measure::SentSystemPrompt>,
     /// The turns a submit has staged and not started yet, oldest first; see
     /// `PendingTurn`. A queue and not a slot: one drain of peer wakes can
     /// stage several, and the last one must not overwrite the rest.
@@ -946,15 +949,13 @@ pub struct App {
     cached_session_entries: Option<Vec<blazer_core::SessionEntry>>,
     /// Number of messages when session_entries was last computed (for invalidation).
     cached_session_entries_msg_count: usize,
-    /// Cached system prompt for metrics. Invalidated when mode/connection changes.
+    /// Cached system prompt for metrics. Invalidated when the prompt's inputs
+    /// change (connection, session mode, language, the two tool doors).
     cached_system_prompt_for_metrics: Option<String>,
-    /// Connection mode string when system prompt was last computed (for invalidation).
-    cached_system_prompt_connection_mode: Option<String>,
-    /// Session mode when system prompt was last computed (for invalidation).
-    cached_system_prompt_session_mode: Option<String>,
-    /// Language when system prompt was last computed: the command section is
-    /// translated, so a `/lang` change moves the cached prefix.
-    cached_system_prompt_lang: Option<String>,
+    /// [`super::app_context_metrics::App::system_prompt_key`] when the cached
+    /// prompt was assembled: one string, so what the cache describes and what
+    /// the captured prompt describes can never drift apart.
+    cached_system_prompt_key: Option<String>,
     /// The model the turn in flight was built with. The header keeps showing
     /// it while the agent works, so `/model` or `/provider` mid-turn cannot
     /// make the bar claim the new one is already in use.
@@ -1076,6 +1077,7 @@ impl Default for App {
             usage_windows: Vec::new(),
             usage_windows_provider: None,
             prompt_measure: Default::default(),
+            sent_system_prompt: None,
             pending_turns: Vec::new(),
             pending_build: None,
             remote: Default::default(),
@@ -1217,9 +1219,7 @@ impl Default for App {
             cached_session_entries: None,
             cached_session_entries_msg_count: 0,
             cached_system_prompt_for_metrics: None,
-            cached_system_prompt_connection_mode: None,
-            cached_system_prompt_session_mode: None,
-            cached_system_prompt_lang: None,
+            cached_system_prompt_key: None,
             turn_model_label: None,
             compaction_slot_warned: false,
             backend_refresh_tx: None,
@@ -2794,6 +2794,11 @@ impl App {
         );
         match built {
             Ok(mut agent) => {
+                // The prompt this agent is about to send, taken from the agent
+                // itself and kept for `/status`: the row the person reads is
+                // the prompt the model pays for, not a rebuild of it (P8, lote
+                // 115).
+                self.note_sent_system_prompt(agent.combined_system_prompt());
                 // Gate that lets us silence this generation's trailing events the
                 // instant it is cancelled (see agent_run_active doc on the session).
                 let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));

@@ -264,6 +264,12 @@ pub struct Agent {
     // Hooks
     hooks: Vec<Arc<dyn AgentHook>>,
     pending_system_reminders: Vec<String>,
+    /// The tool guides this session has already put in front of the model, by
+    /// the text itself. A guide is delivered on the first use of its tool (or
+    /// with the `tool_search` that names it) and never twice; the ones the
+    /// prompt already carries are filtered out at delivery, so this only holds
+    /// what went down the tail (P1, lote 115).
+    guides_delivered: std::collections::HashSet<&'static str>,
     /// The generation tiers the prompt described, when this agent can
     /// generate. Compared each turn so a change made mid-session reaches the
     /// model as a note instead of a rebuilt (cache-breaking) prompt.
@@ -2275,7 +2281,16 @@ impl Agent {
         }
     }
 
-    fn combined_system_prompt(&self) -> String {
+    /// The system prompt this agent sends, whole: the surface's base prompt,
+    /// the memory block, the tool block built for this mode, and whatever the
+    /// session grew (skills, MCP instructions).
+    ///
+    /// Public because a surface that wants to tell the person what the prompt
+    /// weighs has to measure THIS string: the reconstruction the TUI used to
+    /// assemble (`base` + `tools` + mode + commands, in that other order and
+    /// always in text mode) disagreed with what was sent, and `/status`
+    /// published the difference (P8, lote 115).
+    pub fn combined_system_prompt(&self) -> String {
         let tool_block = crate::tools::build_tool_definitions_for_mode_on(
             self.tool_runtime_hint.as_deref(),
             &self.prompt_tools,
@@ -3508,6 +3523,30 @@ impl Agent {
             self.pending_system_reminders.push(note);
             self.generation_tiers_seen = Some(now);
         }
+    }
+
+    /// Put a tool guide in front of the model, once.
+    ///
+    /// Called the first time a tool is used and when `tool_search` names one.
+    /// It rides `pending_system_reminders` — the tail of the conversation — for
+    /// the same reason the tier notes do: a guide that entered the system
+    /// prompt mid-session would rewrite the cached prefix, and the prefix is
+    /// what the provider charges for (P1, lote 115). A guide the prompt already
+    /// carries is skipped, so an agent without `tool_search` (which keeps the
+    /// whole set) hears nothing twice.
+    fn deliver_guide(&mut self, guide: &'static str) {
+        let guide = guide.trim();
+        if guide.is_empty() || !self.guides_delivered.insert(guide) {
+            return;
+        }
+        // Compare against the prompt this turn sends: `prompt_guides` is the
+        // same function the tool block is built from, so the two cannot
+        // disagree about what is already there.
+        let carried = crate::tools::system_prompt::prompt_guides(&self.prompt_tools);
+        if carried.iter().any(|carried| carried.trim() == guide) {
+            return;
+        }
+        self.pending_system_reminders.push(guide.to_string());
     }
 
     fn note_connector_changes(&mut self) {
@@ -10527,6 +10566,99 @@ mod host_reminder_tests {
 }
 
 #[cfg(test)]
+mod tool_guide_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    fn agent(cwd: &std::path::Path) -> Agent {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(cwd.to_path_buf())
+            .session_id("guide-test".into())
+            .build(event_tx)
+            .expect("agent builds")
+    }
+
+    // P1, lote 115: a guide used to ride in every request whether or not the
+    // session ever touched the tool. Now it arrives when the tool is used, as
+    // a reminder down the tail — never by rebuilding the prefix, which is what
+    // the provider caches.
+    #[test]
+    fn a_guide_arrives_with_its_tool_once_and_never_rebuilds_the_prefix() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent(dir.path());
+        agent.pending_system_reminders.clear();
+        // A session that can search for tools and open a browser: the prompt
+        // carries the safety text and nothing else.
+        agent.prompt_tools = vec![
+            ToolType::ReadFile,
+            ToolType::ToolSearch,
+            ToolType::BrowserOpen,
+        ];
+        let prompt_before = agent.combined_system_prompt();
+
+        for guide in crate::tools::system_prompt::guides_for_tool(&ToolType::BrowserOpen) {
+            agent.deliver_guide(guide);
+        }
+        assert_eq!(
+            agent.pending_system_reminders.len(),
+            1,
+            "one guide, one reminder: {:?}",
+            agent.pending_system_reminders
+        );
+        assert!(agent.pending_system_reminders[0].contains("Browser Use Skill"));
+
+        // The same tool again, and a second tool of the same family: nothing.
+        for guide in crate::tools::system_prompt::guides_for_tool(&ToolType::BrowserOpen) {
+            agent.deliver_guide(guide);
+        }
+        for guide in crate::tools::system_prompt::guides_for_tool(&ToolType::BrowserClick) {
+            agent.deliver_guide(guide);
+        }
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+
+        // A tool with no guide adds nothing.
+        for guide in crate::tools::system_prompt::guides_for_tool(&ToolType::ReadFile) {
+            agent.deliver_guide(guide);
+        }
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+
+        assert_eq!(
+            agent.combined_system_prompt(),
+            prompt_before,
+            "a guide mid-session never rewrites the cached prefix"
+        );
+    }
+
+    /// And a guide the prompt already carries is not repeated: an agent with no
+    /// `tool_search` keeps the whole set, so there is nothing to add.
+    #[test]
+    fn a_guide_the_prompt_already_carries_is_not_sent_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent(dir.path());
+        agent.pending_system_reminders.clear();
+        agent.prompt_tools = vec![ToolType::ReadFile, ToolType::WebSearch];
+        let prompt = agent.combined_system_prompt();
+        assert!(
+            prompt.contains("# Sharing links"),
+            "without `tool_search` the guide is carried"
+        );
+
+        for guide in crate::tools::system_prompt::guides_for_tool(&ToolType::WebSearch) {
+            agent.deliver_guide(guide);
+        }
+        assert!(
+            agent.pending_system_reminders.is_empty(),
+            "already in the prefix: {:?}",
+            agent.pending_system_reminders
+        );
+    }
+}
+
+#[cfg(test)]
 mod plans_prompt_tests {
     use super::build_plans_prompt;
 
@@ -15198,12 +15330,14 @@ mod subagent_relay_identity_tests {
             .and_then(|message| message.get("content"))
             .and_then(|content| content.as_str())
             .unwrap_or_else(|| panic!("no system prompt in the child's call: {body}"));
+        // The browser's own line is behind `tool_search` now, so what a child
+        // inherits is the rules that door turns on (P1/P2, lote 115).
         assert!(
-            system.contains("browser_open"),
+            system.contains("Acting on the person's behalf"),
             "the child inherits the browser its parent had on"
         );
         assert!(
-            !system.contains("desktop_ui"),
+            !system.contains("Computer Use Skill"),
             "and not the door its parent kept shut"
         );
     }
