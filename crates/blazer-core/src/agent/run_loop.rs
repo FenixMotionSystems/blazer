@@ -27,6 +27,16 @@ pub(crate) const PROVIDER_CUT_MARK: &str = "_[Turno cortado: el proveedor falló
 /// nothing rather than one that was cut.
 pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
 
+/// What a turn stopped before the model said anything ends with.
+///
+/// A pause or a cancel that lands before the first iteration used to return
+/// with no entry and no event: the person's message stayed in the session with
+/// nothing saying it had not been answered, and nothing to retry (lote 147, the
+/// 17:59 turn of the web conversation). The note is written and sent, like the
+/// mid-stream stop already does with `STOPPED_TURN_MARKER`.
+pub(crate) const STOPPED_BEFORE_START_MARK: &str =
+    "_[Turno detenido antes de empezar: el modelo no llegó a responder. Vuelve a enviar el mensaje.]_";
+
 /// Why a `/goal` check could not run: a goal is judged on a project's files
 /// and its own diff, and this session has no folder.
 ///
@@ -467,6 +477,32 @@ impl Agent {
         self.push_turn_message(said);
     }
 
+    /// Say — in the session and on screen — that a turn ended before the model
+    /// answered at all.
+    ///
+    /// Unlike [`Self::persist_cut_turn`], the note is written even though
+    /// nothing was said: a stop that lands before the first token used to leave
+    /// a user message with no answer, no error and nothing to retry, and the
+    /// transcript could not tell it from a message that was never sent.
+    async fn persist_stopped_before_start(&mut self) {
+        let notice = STOPPED_BEFORE_START_MARK.to_string();
+        let _ = self.append_session_entry(&SessionEntry::Assistant {
+            content: notice.clone(),
+            thinking: None,
+            ts: now_ts(),
+            input_tokens: None,
+            output_tokens: None,
+            model: self.model_name.clone(),
+            provider: self.provider_id.clone(),
+            kind: None,
+        });
+        self.push_turn_message(ChatMessage::text("assistant", notice.clone()));
+        let _ = self
+            .event_tx
+            .send(AgentMessage::TurnStopped { text: notice })
+            .await;
+    }
+
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
@@ -632,6 +668,10 @@ impl Agent {
             'turn: for _iter in 0..max_iter {
                 // A pause requested between iterations ends the turn now.
                 if self.turn_pause_reason.is_some() || self.turn_aborted_by_lifetime {
+                    // Nothing of the turn has been said, so there is no partial
+                    // text to mark: the note is the only thing that says the
+                    // message was not answered (lote 147).
+                    self.persist_stopped_before_start().await;
                     let _ = self.set_state(AgentState::Idle).await;
                     return Ok(());
                 }
@@ -1915,6 +1955,12 @@ impl Agent {
                             provider: self.provider_id.clone(),
                             kind: None,
                         });
+                    } else {
+                        // The stop landed before the first token: no partial
+                        // text to mark. Say the message went unanswered, or
+                        // the transcript shows a prompt nobody answered and
+                        // nothing to retry (lote 147).
+                        self.persist_stopped_before_start().await;
                     }
                     let _ = self.set_state(AgentState::Idle).await;
                     return Ok(());
@@ -2853,6 +2899,20 @@ impl Agent {
                         } else {
                             repetition_notice(repeats, &names, self.permission_mode.clone())
                         };
+                        // Lote 147: the same as the turn-ceiling and the two
+                        // degenerate stops above — the notice is written, not
+                        // only sent. It lived on screen and nowhere else, so a
+                        // session could not be audited for why it ended.
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: notice.clone(),
+                            thinking: None,
+                            ts: now_ts(),
+                            input_tokens: None,
+                            output_tokens: None,
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                            kind: None,
+                        });
                         let _ = self
                             .event_tx
                             .send(AgentMessage::TurnStopped { text: notice })
@@ -4972,6 +5032,15 @@ pub(crate) mod native_loop_tests {
         }
         assert!(stopped, "the brake fired");
         assert!(ended, "and the turn said it was over");
+        // Lote 147: the notice lived only on screen. A turn that ends because
+        // the agent repeated itself has to be auditable afterwards, so it is
+        // written in the session like the other three stops already are.
+        let session_file = dir.path().join("repeat-end").join("conversation.jsonl");
+        let written = std::fs::read_to_string(&session_file).unwrap_or_default();
+        assert!(
+            written.contains("Turno detenido") && written.contains("\"assistant\""),
+            "the repetition stop is in the record, not only in the interface: {written}"
+        );
     }
 
     /// The batch the repetition brake refused never ran. Each of its calls must
