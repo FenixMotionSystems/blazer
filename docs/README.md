@@ -67,6 +67,12 @@ in the project's private repository, and nothing below points at them.
   where it leaves the branch, how it is followed and how it ends
 - [`web.md`](web.md) — the browser interface: the sidebar, the chat, the canvas,
   the eighteen Settings sections and what each one writes
+- [`remote-control.md`](remote-control.md) — `/remote`: offering a TUI session to
+  the web, what the browser can do with it, the copy that survives the TUI
+  (`/remote keep`), and the hand-over (`/take`)
+- [`peers.md`](peers.md) — sessions leaving each other messages: the
+  `list_sessions` and `send_message` tools, the `[peers] remote` policy for
+  messages from another machine, and the `/peers` held screen
 - [`notifications.md`](notifications.md) — the desktop notices: when one appears,
   why none stays on screen, and the one switch (`[notify] desktop`,
   `BLAZER_NOTIFY=off`) that turns all of them off
@@ -79,12 +85,6 @@ in the project's private repository, and nothing below points at them.
   Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V, text paste and image paste do in
   kitty, WezTerm, Windows Terminal, conhost, VS Code, Warp, GNOME Terminal/VTE,
   Alacritty, iTerm2 and Ghostty
-- [`remote-control.md`](remote-control.md) — `/remote`: offering a TUI session to
-  the web, what the browser can do with it, the copy that survives the TUI
-  (`/remote keep`), and the hand-over (`/take`)
-- [`peers.md`](peers.md) — sessions leaving each other messages: the
-  `list_sessions` and `send_message` tools, the `[peers] remote` policy for
-  messages from another machine, and the `/peers` held screen
 
 ## Guides
 
