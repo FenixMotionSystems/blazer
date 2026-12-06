@@ -39,8 +39,8 @@ pub(crate) enum PromptCounter {
     Vocabulary(std::path::PathBuf),
 }
 
-/// What the provider's own tokenizer said about the system prompt, and which
-/// prompt it said it about.
+/// What somebody counted for the system prompt — the provider's `/tokenize`,
+/// or the model's vocabulary — and which prompt it was counted over.
 ///
 /// On the App and behind an `Arc<Mutex<_>>` because the answer arrives on a
 /// task of its own: `/status` opens with whatever is known at that instant and
