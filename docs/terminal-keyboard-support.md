@@ -60,6 +60,15 @@ and offers the three ways that do work: Alt+V, dragging the image file into the 
 terminal pastes its path) and `/attach <path>`. Over SSH the notice changes, because Alt+V reads
 the remote machine's clipboard: only dragging or `/attach` can cross.
 
+### Terminals that keep Ctrl+Tab
+
+`Ctrl+Tab` walks the sub-agent panels, and it is the chord with the least luck of the
+lot: Windows Terminal uses it to move between its own tabs, and a terminal that does
+not speak the kitty protocol has no way to send a Tab with Control on it at all — the
+byte is the same `0x09` a plain Tab sends. Where it does arrive, it works. Where it
+does not, `Alt+→` and `Alt+←` do exactly the same and always arrive, and `Alt+0`
+to `Alt+9` still jump straight to a panel by its number. `/help` names all three.
+
 ### Terminals that cannot tell Shift+Enter from Enter
 
 GNOME Terminal/VTE, conhost on older Windows builds, VS Code without the kitty setting and
