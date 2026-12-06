@@ -23,10 +23,11 @@ key it does not know is kept but a comment you wrote is not. Settings you only
 ever write by hand — like the table below — are never touched unless the
 interface is changing that same setting.
 
-## `[ui.bar]`: what the top bar shows
+## `[ui.bar]`: what the bars show
 
-The bar at the top says what this conversation has spent, and can say the git
-branch of the folder it is working on:
+The bar at the top says what this conversation has spent; the status bar at the
+bottom can say the git branch of the folder it is working on, with how far it is
+from the branch it tracks:
 
 ```toml
 [ui.bar]
@@ -34,15 +35,23 @@ spend = false
 branch = true
 ```
 
-- `spend = false` takes the money out of the bar (the subscription windows are
-  their own thing and stay). The columns it was holding go back to the title and
-  the folder, so a narrow terminal gains the room.
-- `branch = true` paints `⎇ <branch>` beside the folder, ahead of it in the
-  width budget: a trimmed path still points at the right folder, a trimmed
-  branch name reads as another branch. It is read in a background task every two
-  seconds — the frame never runs `git` — so a `git checkout` shows up within a
-  couple of seconds and an idle bar costs nothing. A folder that is not a
-  repository, a detached `HEAD`, or a machine without git paints nothing.
+- `spend = false` takes the money out of the top bar (the subscription windows
+  are their own thing and stay). The columns it was holding go back to the title
+  and the folder, so a narrow terminal gains the room.
+- `branch = true` paints `⎇ <branch>` on the status bar, after the permission
+  mode and the agent's state: `⎇ main ↑2 ↓1`. The figures are the commits to
+  send and the commits to bring against the upstream, as
+  `git rev-list --left-right --count HEAD...@{upstream}` reports them — no
+  `fetch`, so nothing goes to the network and nothing moves. Without an upstream,
+  or level with it, the name is painted alone; a zero is never painted.
+- When the status bar runs out of room the figures go first, then the whole
+  branch; the key legend on the right is cut before either. A branch name is
+  never painted in part: half a name reads as another branch. A trimmed path
+  still points at the right folder, so the top bar keeps shortening the folder.
+- It is read in a background task every two seconds — the frame never runs
+  `git` — so a `git checkout` shows up within a couple of seconds and an idle bar
+  costs nothing. A folder that is not a repository, a detached `HEAD`, or a
+  machine without git paints nothing.
 - Absent is the bar that has always been here: `spend` on, `branch` off. Neither
   switch needs a restart; both apply on the first redraw after the two seconds.
 
