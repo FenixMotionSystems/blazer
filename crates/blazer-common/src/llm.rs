@@ -2081,6 +2081,20 @@ fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCat
             // Providers files are the user's own; their flat per-model maps
             // were written by older versions and are manual by definition.
             fold_legacy_model_maps(&mut entry);
+            // A file that re-declares a provider the catalogue already knows
+            // replaces its entry whole, and what the file does not mention is
+            // not a denial: picking a provider in the picker writes its id, its
+            // base url and its model, nothing else. That is how models.dev's
+            // native tool-call flag for `zai-glm-5-3-flash` disappeared and the
+            // model went out in prose with no `tools` in the request, answering
+            // «Voy a obtener el contenido de la página…» and ending the turn
+            // (lote 117). Keep the catalogue's per-model facts, gap-filled: a
+            // flag the file does write still wins.
+            if let Some(known) = merged.get(&entry.id) {
+                for (model, flag) in &known.model_tool_call {
+                    entry.model_tool_call.entry(model.clone()).or_insert(*flag);
+                }
+            }
             merged.insert(entry.id.clone(), entry);
         }
     }
@@ -5298,6 +5312,42 @@ mod openai_compat_tests {
         assert_eq!(
             model_tool_call_flag(&primalabs, "primalabs-ai/TotallyMadeUpModel-9000", &catalog),
             None
+        );
+    }
+
+    /// The same loss, one step earlier. Picking a provider in the picker and
+    /// typing its key writes an entry to `providers.json` with the id, the base
+    /// url and the model — nothing more. That entry REPLACED the models.dev one
+    /// for the same id, so every per-model fact models.dev vouches for (the
+    /// native tool-call flag among them) vanished, and `zai-glm-5-3-flash` went
+    /// out as prose with no `tools` in the request (lote 117: GLM 5.3 Flash by
+    /// the Mistral API answered «Voy a obtener el contenido de la página…» and
+    /// ended the turn). A file that does not mention a fact is not denying it.
+    #[test]
+    fn a_providers_file_that_redeclares_a_catalogue_provider_keeps_its_tool_call_flags() {
+        let _env = lock_catalog_env();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blazer-providers.json");
+        std::fs::write(
+            &file,
+            r#"{"providers":[{"id":"mistral","baseUrl":"https://api.mistral.ai/v1",
+               "defaultModel":"zai-glm-5-3-flash","models":["zai-glm-5-3-flash"],
+               "apiKeyEnv":"MISTRAL_API_KEY"}]}"#,
+        )
+        .unwrap();
+
+        let catalog = load_direct_provider_catalog_shared(Some(dir.path()));
+        assert_eq!(
+            direct_connection_tool_mode(
+                None,
+                Some("mistral"),
+                "openai",
+                "zai-glm-5-3-flash",
+                &catalog
+            ),
+            ToolMode::Native,
+            "models.dev flags zai-glm-5-3-flash for native tool calls; a providers \
+             file that only re-declares the endpoint does not deny it"
         );
     }
 

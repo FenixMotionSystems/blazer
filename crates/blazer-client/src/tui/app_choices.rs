@@ -566,6 +566,65 @@ mod tests {
         );
     }
 
+    /// Forcing the prose protocol on a model the catalogue flags for native
+    /// calls is the dead end lote 117 measured: GLM 5.3 Flash and DeepSeek V4.1
+    /// Flash answered in prose and ended the turn, in four prompt shapes, and
+    /// nothing ran. The line that confirms the change has to say it, where the
+    /// choice is made, instead of letting the next turn look like a refusal.
+    #[tokio::test]
+    async fn forcing_text_on_a_native_tool_model_says_it_will_not_call() {
+        let _home = HomeGuard::new();
+        // Both built before `app` shadows the constructor, which is a local
+        // function in this module.
+        let (mut app, mut app_en) = (app(), app());
+        app.connection_snapshot.provider = Some("mistral".into());
+        app.connection_snapshot.model = Some("zai-glm-5-3-flash".into());
+
+        app.handle_command_async("/toolmode text").await;
+
+        let mensaje = last_message(&app);
+        assert!(
+            mensaje.contains("no llamará a ninguna herramienta"),
+            "the warning says what text mode costs this model: {mensaje}"
+        );
+
+        // And the same line in the other language: it is a sentence the person
+        // reads, not a log.
+        app_en.lang = crate::tui::i18n::lang_en();
+        app_en.connection_snapshot.provider = Some("mistral".into());
+        app_en.connection_snapshot.model = Some("zai-glm-5-3-flash".into());
+        app_en.handle_command_async("/toolmode text").await;
+        let mensaje = last_message(&app_en);
+        assert!(
+            mensaje.contains("will not call a tool"),
+            "the warning is translated too: {mensaje}"
+        );
+    }
+
+    /// The warning is about a concrete fact, so it stays quiet when the
+    /// catalogue has nothing to say about the model: a wrong warning on every
+    /// local model would teach people to ignore it.
+    #[tokio::test]
+    async fn forcing_text_on_a_model_the_catalogue_does_not_flag_says_nothing_extra() {
+        let _home = HomeGuard::new();
+        let mut app = app();
+        app.connection_snapshot.provider = Some("mistral".into());
+        // A name no catalogue entry carries: the lookup has nothing to say.
+        app.connection_snapshot.model = Some("modelo-que-nadie-cataloga-117".into());
+
+        app.handle_command_async("/toolmode text").await;
+
+        let mensaje = last_message(&app);
+        assert!(
+            mensaje.contains("Modo de herramientas"),
+            "the ordinary confirmation is still there: {mensaje}"
+        );
+        assert!(
+            !mensaje.contains("no llamará"),
+            "nothing to warn about, so no warning: {mensaje}"
+        );
+    }
+
     /// The selector's legend speaks the TUI's language: four orders' whole
     /// interface is this modal now, so a Spanish-only legend would be the whole
     /// interface too.

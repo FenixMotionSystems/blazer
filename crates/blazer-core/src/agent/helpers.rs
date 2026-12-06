@@ -303,6 +303,58 @@ pub(super) struct FilteredNativeCalls {
     pub(super) dropped: Vec<String>,
 }
 
+/// A call the model wrote in the text protocol that a provider handed back
+/// through its native channel.
+///
+/// GLM 5.3 Flash by the Mistral API does exactly that (wire log, 2026-12-06,
+/// lote 117): the whole `{"name": …, "arguments": …}` object arrives as the
+/// `name` of a native tool call, with `arguments` empty. The host refused it as
+/// "a name that is not a tool" and the turn ended with nothing run, so a model
+/// that had called was indistinguishable from one that had gone quiet.
+///
+/// Only the shape is read here; whether the name is a tool offered this turn is
+/// the caller's decision.
+fn text_call_in_a_native_name(
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    let trimmed = name.trim();
+    let raw = trimmed
+        .strip_prefix("<tool_call>")
+        .unwrap_or(trimmed)
+        .trim();
+    let raw = raw.strip_suffix("</tool_call>").unwrap_or(raw).trim();
+    if !raw.starts_with('{') {
+        return None;
+    }
+    let written: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let tool = written.get("name")?.as_str()?.trim().to_string();
+    if tool.is_empty() {
+        return None;
+    }
+    // `arguments` as a JSON object, or as a string carrying JSON — providers
+    // disagree about which one a function call's arguments are.
+    let carried = match written.get("arguments") {
+        Some(serde_json::Value::Object(_)) => written.get("arguments").cloned(),
+        Some(serde_json::Value::String(text)) => Some(
+            serde_json::from_str::<serde_json::Value>(text)
+                .unwrap_or_else(|_| serde_json::Value::String(text.clone())),
+        ),
+        _ => None,
+    };
+    let own_is_empty = match arguments {
+        serde_json::Value::Null => true,
+        serde_json::Value::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    let arguments = if own_is_empty {
+        carried.unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        arguments.clone()
+    };
+    Some((tool, arguments))
+}
+
 pub(super) fn filter_native_calls_detailed(
     calls: &[blazer_common::llm::NativeToolCall],
     prompt_tools: &[crate::tools::ToolType],
@@ -314,6 +366,28 @@ pub(super) fn filter_native_calls_detailed(
         let name = call.name.trim();
         if offered(name) {
             kept.push(call.clone());
+            continue;
+        }
+        // The text protocol's own block, delivered through the native channel:
+        // a model that writes `<tool_call>{…}</tool_call>` and a provider that
+        // parses the model's tokens into a function call whose name is the
+        // whole object. The call ran nowhere until this read it.
+        if let Some((tool, arguments)) = text_call_in_a_native_name(name, &call.arguments) {
+            if offered(&tool) {
+                tracing::warn!(
+                    "native tool call carried the text protocol's JSON in its name; ran as '{tool}'"
+                );
+                kept.push(blazer_common::llm::NativeToolCall {
+                    name: tool,
+                    arguments,
+                    ..call.clone()
+                });
+            } else {
+                tracing::warn!(
+                    "native tool call '{tool}' (written as JSON in the name) not in prompt allowlist — dropped"
+                );
+                dropped.push(tool);
+            }
             continue;
         }
         // The provider parsed the model's own tool tokens and left the
@@ -874,6 +948,52 @@ mod tests {
         let filtered = filter_native_calls_detailed(&calls, &[crate::tools::ToolType::ReadFile]);
         assert_eq!(filtered.kept.len(), 1);
         assert_eq!(filtered.kept[0].id, "c1");
+        assert_eq!(filtered.dropped, vec!["delete_everything".to_string()]);
+    }
+
+    /// The shape GLM 5.3 Flash (served by the Mistral API) sent in text mode,
+    /// verbatim from the wire log of 2026-12-06 (lote 117):
+    ///
+    /// ```text
+    /// {"function":{"name":"{\"name\": \"tool_search\", \"arguments\":
+    ///   {\"query\": \"open url browser web page fetch\"}}","arguments":"{}"}}
+    /// ```
+    ///
+    /// The model wrote the text-protocol call; the provider read the model's
+    /// own tool tokens and put the whole JSON object in `name`, with
+    /// `arguments` empty. The host refused it as "a name that is not a tool",
+    /// and the turn ended with no answer and nothing run.
+    #[test]
+    fn a_text_protocol_call_that_arrived_in_the_name_field_is_repaired() {
+        let calls = vec![blazer_common::llm::NativeToolCall {
+            id: "c1".into(),
+            name: r#"{"name": "tool_search", "arguments": {"query": "open url browser web page fetch"}}"#
+                .into(),
+            arguments: serde_json::json!({}),
+        }];
+        let filtered =
+            filter_native_calls_detailed(&calls, &[crate::tools::ToolType::ToolSearch]);
+        assert_eq!(filtered.kept.len(), 1, "the call the model made must run");
+        assert_eq!(filtered.kept[0].name, "tool_search");
+        assert_eq!(
+            filtered.kept[0].arguments,
+            serde_json::json!({"query": "open url browser web page fetch"})
+        );
+        assert!(filtered.dropped.is_empty());
+    }
+
+    /// A name that is JSON is not automatically a call: the name it carries
+    /// still has to be a tool offered this turn, or the host would invent one
+    /// from whatever the model wrote.
+    #[test]
+    fn a_json_name_that_names_no_offered_tool_is_still_refused() {
+        let calls = vec![blazer_common::llm::NativeToolCall {
+            id: "c1".into(),
+            name: r#"{"name": "delete_everything", "arguments": {}}"#.into(),
+            arguments: serde_json::json!({}),
+        }];
+        let filtered = filter_native_calls_detailed(&calls, &[crate::tools::ToolType::ReadFile]);
+        assert!(filtered.kept.is_empty());
         assert_eq!(filtered.dropped, vec!["delete_everything".to_string()]);
     }
 
