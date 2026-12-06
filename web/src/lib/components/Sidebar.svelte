@@ -824,7 +824,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
             </button>
           {/each}
         {:else if !coderAvailable}
-          <!-- The coder tab can be locked (a server without blazer-remote) while
+          <!-- The coder tab can be locked (a server without the runner) while
                the sessions on the person's computer still show and open. -->
           <div class="empty-state">
             <div class="empty-icon">

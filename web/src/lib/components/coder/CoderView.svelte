@@ -83,7 +83,7 @@
       </button>
     {/if}
     <div class="coder-copy">
-      <div class="coder-kicker">blazer-remote</div>
+      <div class="coder-kicker">{copy.coder}</div>
       <div class="coder-title">{copy.autonomousCodingLane}</div>
       <div class="coder-subtitle">{coderHint}</div>
     </div>

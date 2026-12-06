@@ -4,7 +4,7 @@ export type ConnectionMode = 'server' | 'direct';
 
 export interface ServerCapabilities {
   chat:        boolean;
-  coder:       boolean;   // blazer-remote
+  coder:       boolean;   // the runner is configured (BLAZER_RUNNER_URL)
   fim:         boolean;   // autocomplete
   vision:      boolean;   // image/audio analysis
   webSearch:   boolean;   // server-side web search

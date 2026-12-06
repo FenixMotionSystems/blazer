@@ -118,6 +118,20 @@ describe('i18n', () => {
     expect(EN.repoPlaceholder).toBe('owner/repo');
   });
 
+  // Batch 125, item 7: the lock over the coder blamed «blazer-remote» — an
+  // internal label — for something the runner explains. The words name what is
+  // missing, and nothing on screen says «blazer-remote».
+  test('the coder lock names no internal label', () => {
+    for (const copy of [ES, EN]) {
+      for (const key of ['coderLocked', 'coderLockedTitle', 'coderUnavailable']) {
+        expect(copy[key]).not.toContain('blazer-remote');
+        expect(copy[key]).not.toContain('blazerCoder');
+      }
+    }
+    expect(EN.coderLocked).toContain('runner');
+    expect(EN.coderLockedTitle).toContain('runner');
+  });
+
   // Batch 125, item 4: the hint under "Base branch" said the agent would create
   // `{base}-coder`, and the server makes `blazer-auto-<8 hex>` (coder.rs). A
   // hint naming a branch nobody will ever see is worse than no hint.
