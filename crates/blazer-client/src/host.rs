@@ -9226,11 +9226,20 @@ mod tests {
         let (summary, _) = host
             .show(&name, None)
             .expect("the agent is still on record after it stopped");
-        assert_eq!(summary.origin, "mcp");
+        assert_eq!(summary.origin, blazer_core::MCP_ORIGIN);
         assert_ne!(
             summary.origin,
             blazer_common::remote_session::REMOTE_ORIGIN,
             "the remote marker belongs to a TUI session offered to the server"
+        );
+
+        // Where it is seen instead: the MCP's own list reads `host.list()`
+        // (`Request::List` in `mcp_stdio.rs`), so the agent is there after it
+        // stopped and the person's picker is not the only place it could be.
+        let listed = host.list();
+        assert!(
+            listed.iter().any(|agent| agent.name == name),
+            "the agent is gone from the MCP's own list: {listed:?}"
         );
     }
 
