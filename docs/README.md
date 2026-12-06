@@ -63,6 +63,8 @@ in the project's private repository, and nothing below points at them.
 - [`built-in-connectors.md`](built-in-connectors.md) — the catalogue that comes
   in the box (YouTube, Storage / NAS, Contacts, GitHub, Figma, Mail) against the
   MCP servers you add: what each tool does, its limits and the keys it needs
+- [`coder.md`](coder.md) — the coder job: how it is launched, what it clones,
+  where it leaves the branch, how it is followed and how it ends
 - [`notifications.md`](notifications.md) — the desktop notices: when one appears,
   why none stays on screen, and the one switch (`[notify] desktop`,
   `BLAZER_NOTIFY=off`) that turns all of them off
