@@ -40,8 +40,11 @@ is a Linux program anyway.
 
 `blazer update --check` and `blazer update` are built for Windows too: the
 release carries `blazer-windows-x86_64.exe` next to `SHA256SUMS`, and an update
-verifies the download before swapping anything. A `blazer.old*.exe` left beside
-the binary by an older update is deleted the next time Blazer starts.
+verifies the download before swapping anything. The swap is the step Windows
+makes hard — it will not replace a program that is running — so the updater
+moves the running `blazer.exe` aside to `blazer.old-<pid>.exe` and renames the
+new one into its place. That leftover stays locked until the Blazer that was
+open exits, and the next start deletes it.
 
 ## What works
 
@@ -127,10 +130,11 @@ Said plainly, because a promise nobody tested is worse than a limit:
   there; the `cargo test` suites run on Linux.
 - **The toasts** have never been thrown on a Windows desktop (see above).
 - **Computer use** on Windows (see above).
-- **Replacing a running `blazer.exe`** is the step Windows refuses. The
-  installer handles it by asking you to close Blazer; `blazer update` stages the
-  new file beside the old one, and if the swap cannot happen the message says
-  where the staged file stayed.
+- **Replacing a running `blazer.exe`** is the step Windows refuses, and neither
+  path has been run on a Windows machine. The installer stages the new file and
+  asks you to close Blazer when the rename is refused; `blazer update` moves the
+  running binary to `blazer.old-<pid>.exe` first. Both are written for what
+  Windows documents, not observed there.
 - **`justfile`** mirrors the Unix quickstart (`./target/release/blazer`,
   `test -f`, `bash`); on Windows run the `cargo` lines it wraps.
 
