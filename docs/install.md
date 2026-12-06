@@ -78,8 +78,8 @@ Both scripts read the same environment variables. Nothing here is required.
 
 `blazer update` reads `BLAZER_REPO` too, so a fork sets one variable and both
 the installer and the updater use it. `BLAZER_UPDATE_REPO` is the name the
-updater read on its own before that; it is still honoured, and `BLAZER_REPO`
-wins when both are set.
+updater read before this; it is still honoured, and `BLAZER_REPO` wins when both
+are set.
 Every other variable Blazer reads is in [`environment.md`](environment.md).
 
 ### Check the download yourself
