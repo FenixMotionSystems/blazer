@@ -95,11 +95,12 @@ theme = "default"
 # skills_enabled = true
 # Read-only import of Claude Code skills and memory. Absent = on.
 # claude_code_skills_enabled = true
-# What the top bar shows. Absent is the bar of today: the money this
-# conversation has spent, and no branch. `branch = true` paints `⎇ <branch>`
-# beside the folder — read in the background every two seconds, never in a
-# frame — and `spend = false` gives the columns the price was holding back to
-# the title and the folder. See `docs/configuration.md`.
+# What the bars show. Absent is the bar of today: the money this conversation
+# has spent, and no branch. `spend = false` takes the price out of the top bar
+# and gives its columns back to the title and the folder. `branch = true` paints
+# `⎇ <branch> ↑2 ↓1` on the status bar at the bottom — commits to send and to
+# bring, against the upstream and without a `fetch` — read in the background
+# every two seconds, never in a frame. See `docs/configuration.md`.
 # [ui.bar]
 # spend = false
 # branch = true
