@@ -1062,6 +1062,20 @@ pub struct SessionIndexEntry {
     pub last_updated: String,
 }
 
+/// The origin `blazer mcp` files its agents under (`agent_start`).
+///
+/// Those agents are the person's tools, not their conversations: they are
+/// throwaway (07-12), they are never offered for remote control, they are not
+/// in the web, and they are read where they belong, with the MCP's own
+/// `agent_list` and `agent_read`.
+pub const MCP_ORIGIN: &str = "mcp";
+
+/// Whether the entry is an agent the MCP started, rather than a conversation
+/// of the person's own.
+pub fn is_mcp_agent_session(entry: &SessionIndexEntry) -> bool {
+    entry.origin.as_deref() == Some(MCP_ORIGIN)
+}
+
 /// Model/provider pair a session was left on. Both halves are optional: an
 /// old session has neither, and a caller may know only one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
