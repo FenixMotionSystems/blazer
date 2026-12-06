@@ -2181,8 +2181,11 @@ mod command_prompt_tests {
     fn the_section_stays_small() {
         let section = commands_prompt_section(&lang_es());
         eprintln!("command prompt section: {} bytes", section.len());
+        // 2_850 until the held messages of the peers carried an order of their
+        // own (`/peers`, lote 118): one loose order is one row of this section,
+        // and the ceiling moves with it rather than hiding the order.
         assert!(
-            section.len() < 2_850,
+            section.len() < 2_950,
             "the command section grew to {} bytes",
             section.len()
         );

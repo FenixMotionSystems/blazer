@@ -1958,6 +1958,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-peers-title",
+            summary_key: "help-cmd-peers-summary",
+            detail_key: "help-cmd-peers-detail",
+            command: Some("/peers"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-tools-title",
             summary_key: "help-cmd-tools-summary",
             detail_key: "help-cmd-tools-detail",
