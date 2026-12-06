@@ -47,6 +47,13 @@ is here:
 
 The picker shows `ask`, `edit`, `auto`, `yolo`, `plan` and `chat`, in that order.
 
+**The web chat starts in `auto`.** Its tools run inside the runner's jail, one
+sandbox per session, so approving a write in there one by one contained nothing
+the jail was not already containing (06-12). The chip beside the composer shows
+the mode and changes it, `/mode` does the same from the keyboard, and the choice
+is remembered per browser. The mode in a project's agent file is a default for a
+turn that names none — the chat's own choice wins over it.
+
 `swarm` is not a `/mode` choice: a session enters it when it becomes the
 coordinator of a team, and leaves it with the team.
 

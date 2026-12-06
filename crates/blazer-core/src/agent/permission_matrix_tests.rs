@@ -1179,3 +1179,77 @@ fn the_table_speaks_about_every_mode() {
         "every mode of the design is a column"
     );
 }
+
+/// 06-12: the web chat starts in `auto`, not in `chat`, because
+/// approving a write inside the runner's jail one by one bought nothing — the
+/// jail is the containment, and `auto` is the mode with a net behind it (the
+/// reviewer judges a `High` action; `yolo` has nothing).
+///
+/// This is the guarantee that change rests on, in the code that decides it:
+/// what the web chat is offered, in `auto` and with the jail in place, asks
+/// nobody. The shell keeps no level there (`workspace_exec` is the runner's
+/// bubblewrap), and a write inside the session's workspace is `Low`.
+#[test]
+fn the_web_chat_in_auto_asks_for_nothing_that_runs_in_its_jail() {
+    let dir = workspace();
+    let ctx = guard_context(dir.path());
+
+    // The tools a chat uses to do the work: no level, so the mode answers.
+    for tool in [
+        ToolType::WorkspaceExec,
+        ToolType::ArtifactPublish,
+        ToolType::ArtifactRead,
+        ToolType::ReadFile,
+        ToolType::ListDir,
+        ToolType::Grep,
+    ] {
+        assert!(
+            super::allows_tool_without_host_approval_pure(
+                &tool,
+                &PermissionMode::BypassPermissions,
+                true,
+                false
+            ),
+            "{tool:?} must not ask in the web chat's auto"
+        );
+    }
+
+    // A write or an edit inside the session's own workspace: the level is Low
+    // and Low passes in `auto` — through the matrix, not only the tool list.
+    for tool in [ToolType::WriteFile, ToolType::EditFile] {
+        let call = Call::File {
+            tool: tool.clone(),
+            from: None,
+            to: Some(Place::Inside),
+        };
+        let level = call.level(dir.path(), &ctx);
+        assert_eq!(level, Some(RiskLevel::Low), "{tool:?} inside is Low");
+        assert_eq!(
+            decision_without_a_reviewer(level.unwrap(), &PermissionMode::BypassPermissions),
+            Decision::Pass,
+            "{tool:?} inside the workspace must pass in auto, reviewer or not"
+        );
+    }
+
+    // The net is still there for what leaves it: a write outside the workspace
+    // is High, and High in `auto` is the reviewer's — the person's, when there
+    // is no reviewer. That is the difference between `auto` and `yolo`.
+    let outside = Call::File {
+        tool: ToolType::WriteFile,
+        from: None,
+        to: Some(Place::Outside),
+    };
+    assert_eq!(
+        outside.level(dir.path(), &ctx),
+        Some(RiskLevel::High),
+        "a write that leaves the workspace stays High"
+    );
+    assert_eq!(
+        decision_for(RiskLevel::High, &PermissionMode::BypassPermissions),
+        Decision::Review
+    );
+    assert_eq!(
+        decision_without_a_reviewer(RiskLevel::High, &PermissionMode::BypassPermissions),
+        Decision::Ask
+    );
+}
