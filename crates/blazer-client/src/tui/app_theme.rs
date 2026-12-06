@@ -2,13 +2,11 @@ use super::list_filter::{edit_filter, FilterEdit};
 use super::*;
 
 /// Read the configured theme name from the client config (`[ui] theme`),
-/// without depending on the full config struct — same pattern as i18n's
-/// `lang_from_config_file`.
+/// through the one reader of that table — the same one the watch uses, so an
+/// edit becomes at run time what it becomes at start-up.
 fn theme_name_from_config_file() -> Option<String> {
     let path = super::config_paths::find_client_config_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    let value: toml::Value = content.parse().ok()?;
-    Some(value.get("ui")?.get("theme")?.as_str()?.to_string())
+    super::settings_watch::read_ui_settings(&path).ok()?.theme
 }
 
 impl App {

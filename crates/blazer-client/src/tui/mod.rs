@@ -238,6 +238,7 @@ pub mod messages;
 mod platform;
 pub(crate) mod session_mode;
 mod session_sync;
+mod settings_watch;
 mod task_models;
 mod text_utils;
 pub mod theme;
@@ -575,6 +576,11 @@ pub struct App {
 
     // Locale (i18n)
     pub(crate) lang: LanguageIdentifier,
+
+    /// `client.toml` as it was last read, so a `[ui]` edit saved by hand
+    /// reaches the theme and the language on the next tick instead of the next
+    /// run. See `settings_watch`.
+    settings_watch: settings_watch::SettingsWatch,
 
     // Animation state
     //
@@ -1143,6 +1149,7 @@ impl Default for App {
             available_themes,
             active_theme_name,
             lang: i18n::resolve_lang(),
+            settings_watch: settings_watch::SettingsWatch::prime(),
             cursor_blink_on: true,
             anim_epoch: Instant::now(),
             last_stream_text_at: None,

@@ -23,6 +23,27 @@ key it does not know is kept but a comment you wrote is not. Settings you only
 ever write by hand — like the table below — are never touched unless the
 interface is changing that same setting.
 
+## `[ui] theme` and `[ui] lang`: the two that follow the file
+
+```toml
+[ui]
+theme = "latte"
+lang = "en"
+```
+
+Save the file with the TUI open and these two follow it within a second, with no
+restart: the colours change, the words change, and a line in the chat says which
+file they came from. `theme` takes any name `/theme` lists, `lang` is `es` or
+`en`. A file that does not parse is ignored — the interface keeps what it had
+and the log says why.
+
+They are the only two settings read this way. The rest of `client.toml` is read
+when it is used (`[recap]`, `[workloads]`, `[notify]`, the two skills switches:
+one edit is enough for the next turn or the next notice) or decided when the
+session starts, where a file edit cannot reach: `[connection]`'s provider and
+model move with `/model`, `/provider` and `/server on|direct`, and `[peers]` is
+read once on purpose.
+
 ## `[recap]`: the recap when you come back to a session
 
 Opening a session that was closed in another run can bring a short "where you

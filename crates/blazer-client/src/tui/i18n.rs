@@ -2,14 +2,13 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use std::borrow::Cow;
 use unic_langid::LanguageIdentifier;
 
-// Minimal deserialisation for the config file — we only need the [ui] table
-// and its "lang" field, so we avoid a dependency on models.rs.
+// The `[ui]` table of the client config, read by the one reader the watch
+// shares (`settings_watch`), so the language an edit gives at start-up and the
+// one it gives in a running interface cannot drift.
 fn lang_from_config_file() -> Option<LanguageIdentifier> {
     let path = super::config_paths::find_client_config_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    let value: toml::Value = content.parse().ok()?;
-    let lang_str = value.get("ui")?.get("lang")?.as_str()?;
-    match lang_str {
+    let code = super::settings_watch::read_ui_settings(&path).ok()?.lang?;
+    match code.as_str() {
         "en" => Some(lang_en()),
         "es" => Some(lang_es()),
         _ => None,
