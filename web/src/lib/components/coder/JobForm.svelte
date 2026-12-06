@@ -293,7 +293,7 @@
     <div class="field">
       <label class="flabel">
         {copy.baseBranch}
-        <span class="flabel-hint">{copy.baseBranchHint} {branch}-coder</span>
+        <span class="flabel-hint">{copy.baseBranchHint}</span>
       </label>
       {#if app.githubBranches.length > 0}
         <Dropdown

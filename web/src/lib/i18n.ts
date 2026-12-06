@@ -231,7 +231,7 @@ export const I18N = {
     agentJobDesc: 'El agente clona, edita y abre un PR de forma autónoma en una rama paralela.',
     repository: 'Repositorio',
     baseBranch: 'Rama base',
-    baseBranchHint: '→ el agente crea',
+    baseBranchHint: '→ el agente trabaja en su propia rama (blazer-auto-…)',
     // DA5: a job can run inside a project, with that project's knowledge.
     jobProject: 'Proyecto (opcional)',
     jobProjectHint: '→ lee su conocimiento y su memoria',
@@ -1227,7 +1227,7 @@ export const I18N = {
     agentJobDesc: 'The agent clones, edits, and opens a PR autonomously on a parallel branch.',
     repository: 'Repository',
     baseBranch: 'Base branch',
-    baseBranchHint: '→ agent creates',
+    baseBranchHint: '→ the agent works on its own branch (blazer-auto-…)',
     // DA5: a job can run inside a project, with that project's knowledge.
     jobProject: 'Project (optional)',
     jobProjectHint: '→ reads its knowledge and memory',

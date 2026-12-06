@@ -108,6 +108,16 @@ describe('i18n', () => {
     expect(EN.initialModelOptional).toContain('Optional');
   });
 
+  // Batch 125, item 4: the hint under "Base branch" said the agent would create
+  // `{base}-coder`, and the server makes `blazer-auto-<8 hex>` (coder.rs). A
+  // hint naming a branch nobody will ever see is worse than no hint.
+  test('the branch hint names the branch the server really creates', () => {
+    for (const copy of [ES, EN]) {
+      expect(copy.baseBranchHint).toContain('blazer-auto');
+      expect(copy.baseBranchHint).not.toContain('-coder');
+    }
+  });
+
   test('the allowlist holds no stale entries', () => {
     const stale: string[] = [];
     for (const [key, allowed] of Object.entries(IDENTICAL_BY_DESIGN)) {
