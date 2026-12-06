@@ -171,17 +171,17 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<(String, Str
 /// The provider under test: the real OpenAI-compatible client, pointed at the
 /// fake llama-server, so `id_slot` really travels on the wire.
 fn client_for(fake: &FakeLlama) -> Arc<dyn LlmProvider> {
-    blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+    crate::llm::create_provider(crate::llm::ProviderConfig {
         base_url: fake.base_url.clone(),
         model_name: Some("inkling".into()),
-        stream_limits: blazer_common::stream_guard::StreamLimits::LOCAL,
+        stream_limits: crate::stream_guard::StreamLimits::LOCAL,
         ..Default::default()
     })
 }
 
 fn input(session: Option<&str>, kind: CallKind) -> ChatInput {
     ChatInput {
-        messages: vec![blazer_common::llm::ChatMessage::text("user", "hi")],
+        messages: vec![crate::llm::ChatMessage::text("user", "hi")],
         session_id: session.map(str::to_string),
         slot_call_kind: kind,
         ..Default::default()
@@ -218,7 +218,7 @@ fn a_provider_with_no_slots_gets_no_wrapper() {
     assert!(!SlotConfig::new(vec![0], None).is_empty());
     assert!(!SlotConfig::new(Vec::new(), Some(2)).is_empty());
     let fake_base = "http://127.0.0.1:9/v1";
-    let inner = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+    let inner = crate::llm::create_provider(crate::llm::ProviderConfig {
         base_url: fake_base.into(),
         ..Default::default()
     });
@@ -499,7 +499,7 @@ async fn a_wait_that_never_ends_says_so() {
     let events = turn(
         &provider,
         ChatInput {
-            messages: vec![blazer_common::llm::ChatMessage::text("user", "hi")],
+            messages: vec![crate::llm::ChatMessage::text("user", "hi")],
             session_id: Some("conv-c".into()),
             slot_call_kind: CallKind::Session,
             ..Default::default()

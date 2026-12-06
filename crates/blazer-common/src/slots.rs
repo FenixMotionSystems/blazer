@@ -1,0 +1,778 @@
+//! llama-server slot positions, per provider.
+//!
+//! llama.cpp serves `-np N` slots and, handed a request with no `id_slot`,
+//! gives it the slot used least recently. That is not the same as giving it the
+//! cheapest one: on 2026-11-27 a stray 735-token request (a title, most
+//! likely) landed in the slot holding an agent's 43k-token cache and flattened
+//! it, while the other slot held 893 tokens. Re-reading a conversation of that
+//! size costs minutes; keeping it in its slot costs seconds.
+//!
+//! So a provider may declare which slots exist (`agentSlots`, `auxSlot` in
+//! providers.json) and this module does the bookkeeping: a conversation comes
+//! back to the slot it already has, a new one takes the main slot used least
+//! recently, and a conversation whose main slots are all busy goes to the
+//! BACKGROUND slot instead of waiting (lote 140) — there is a small slot for
+//! exactly that work. Only when the provider declares no background slot does
+//! a conversation wait, and then waiting is still better than evicting
+//! anybody: it costs a minute at worst, re-reading 100k costs five.
+//!
+//! It lives in `blazer-common` and not in `blazer-server` because both
+//! surfaces own llama.cpp providers: the server relays for the TUI in server
+//! mode, and the TUI talks to the endpoint itself in direct mode. The
+//! scheduler of a provider has to outlive a turn and be shared by every
+//! conversation using it, so it belongs to whoever resolves the provider in
+//! that process — `BackendManager` there, `app_slots` here.
+//!
+//! With `slotCacheToDisk` on, a conversation that leaves its slot has its KV
+//! cache saved first (`POST /slots/{id}?action=save`) and a conversation coming
+//! back has its file restored, so the move costs seconds instead of a full
+//! re-read (measured 27-11 at 30k: 3.5 s to save, 3.3 s to restore, 61 s to
+//! re-read).
+//!
+//! Nothing here runs unless the provider declares slots: with no agent slots
+//! and no aux slot no wrapper is built, and every request stays exactly what
+//! it was before.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::llm::{CallKind, ChatInput, LlmHealth, LlmProvider, StreamEvent};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// How long a conversation waits for a slot before giving up. A turn
+/// legitimately holds a slot for minutes (a local model reading 100k and then
+/// writing a long answer), so this is generous on purpose: it bounds a queue
+/// that will never clear, it does not hurry anybody.
+pub const DEFAULT_SLOT_WAIT: Duration = Duration::from_secs(900);
+
+/// Disk ceiling for the saved caches, when the provider does not say.
+pub const DEFAULT_SLOT_CACHE_MAX_GB: u32 = 10;
+
+/// The slots one provider has reserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotConfig {
+    pub agent_slots: Vec<u32>,
+    pub aux_slot: Option<u32>,
+    pub cache_to_disk: bool,
+    pub cache_max_gb: u32,
+    pub wait: Duration,
+}
+
+impl SlotConfig {
+    pub fn new(agent_slots: Vec<u32>, aux_slot: Option<u32>) -> Self {
+        Self {
+            agent_slots,
+            aux_slot,
+            cache_to_disk: false,
+            cache_max_gb: DEFAULT_SLOT_CACHE_MAX_GB,
+            wait: DEFAULT_SLOT_WAIT,
+        }
+    }
+
+    pub fn with_disk_cache(mut self, enabled: bool, max_gb: Option<u32>) -> Self {
+        self.cache_to_disk = enabled;
+        self.cache_max_gb = max_gb.unwrap_or(DEFAULT_SLOT_CACHE_MAX_GB).max(1);
+        self
+    }
+
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// Neither agent slots nor an aux slot: no slot logic applies at all.
+    pub fn is_empty(&self) -> bool {
+        self.agent_slots.is_empty() && self.aux_slot.is_none()
+    }
+
+    pub fn cache_max_bytes(&self) -> u64 {
+        u64::from(self.cache_max_gb) * 1_000_000_000
+    }
+}
+
+/// The `POST /slots/{id}?action=…` endpoint, at the server ROOT: providers are
+/// configured with `/v1`, but `/slots` is not under it.
+pub fn slots_url(base_url: &str, slot: u32, action: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!(
+        "{}/slots/{}?action={}",
+        root.trim_end_matches('/'),
+        slot,
+        action
+    )
+}
+
+/// The file name a conversation's cache gets on disk.
+///
+/// Named after the session and nothing else: a file name is not a place to keep
+/// what the conversation was about. Only `[A-Za-z0-9-]` survives — stricter
+/// than llama-server's own check (it refuses separators, `..` and spaces) — and
+/// the provider hash keeps two providers' caches of the same session apart.
+pub fn cache_file_name(provider_id: &str, session_id: &str) -> String {
+    let provider = short_hash(provider_id);
+    let session: String = session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let session = session.trim_matches('-');
+    format!("blazer-{provider}-{session}.bin")
+}
+
+fn short_hash(value: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(value.as_bytes());
+    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug, Clone)]
+struct DiskEntry {
+    /// The session the file belongs to — the id, never its content.
+    session: String,
+    /// Bytes, when they are known. llama-server does not report a saved
+    /// cache's size outside the `n_written` of the save response, so these are
+    /// usually unknown and the entry budget below is what bounds the disk.
+    bytes: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    /// Agent slot → the conversation it is assigned to. An assignment survives
+    /// between turns (that is the whole point); `busy` says whether it is
+    /// serving one right now.
+    holders: HashMap<u32, String>,
+    /// Conversations currently running in each slot. A count, not a flag: two
+    /// turns of one conversation legitimately share its slot.
+    busy: HashMap<u32, usize>,
+    /// Slot → when it last served a request, to pick the idlest holder.
+    last_used: HashMap<u32, Instant>,
+    /// Conversations that moved out of a slot: the slot they came from, so
+    /// coming back prefers it.
+    anchor: HashMap<String, u32>,
+    /// The conversations queued right now, oldest request first. Kept by id
+    /// because the surfaces say "this one is queued", not "one is queued".
+    waiting: Vec<String>,
+    /// Saved caches, oldest first (that is the order they were written in:
+    /// the newest is the one about to be restored).
+    disk: Vec<DiskEntry>,
+}
+
+/// The bookkeeping for one provider's slots. One per provider, shared by every
+/// surface (the relay, the web chat, the coder) so two of them cannot hand one
+/// conversation to different slots.
+#[derive(Debug)]
+pub struct SlotScheduler {
+    provider_id: String,
+    config: SlotConfig,
+    state: Mutex<SlotState>,
+    /// A slot came free: wake the waiters instead of making them poll.
+    wake: tokio::sync::Notify,
+}
+
+/// A reserved slot. Dropping it frees the slot and wakes the next in line,
+/// which is what makes a stopped turn or a closed tab give its slot back
+/// instead of leaking it.
+#[derive(Debug)]
+pub struct SlotLease {
+    scheduler: Arc<SlotScheduler>,
+    slot: u32,
+    session: Option<String>,
+}
+
+impl SlotLease {
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.scheduler.state.lock() else {
+            return;
+        };
+        if let Some(count) = state.busy.get_mut(&self.slot) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.busy.remove(&self.slot);
+            }
+        }
+        state.last_used.insert(self.slot, Instant::now());
+        drop(state);
+        self.scheduler.wake.notify_waiters();
+    }
+}
+
+/// Why a request could not get a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotError {
+    /// Every agent slot stayed busy for longer than the configured wait.
+    Timeout { waited: Duration, slots: usize },
+}
+
+impl std::fmt::Display for SlotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { waited, slots } => write!(
+                f,
+                "los {slots} huecos del modelo local están ocupados y esta petición esperó {} s; \
+                 all {slots} local model slots stayed busy and this request waited {} s",
+                waited.as_secs(),
+                waited.as_secs()
+            ),
+        }
+    }
+}
+
+/// What has to happen around a slot change, in this order: save the
+/// conversation leaving the slot, then restore the one arriving.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotHandover {
+    pub save: Option<CacheMove>,
+    pub restore: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheMove {
+    pub slot: u32,
+    pub session: String,
+    pub file: String,
+}
+
+impl SlotScheduler {
+    pub fn new(provider_id: impl Into<String>, config: SlotConfig) -> Arc<Self> {
+        Arc::new(Self {
+            provider_id: provider_id.into(),
+            config,
+            state: Mutex::new(SlotState::default()),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn config(&self) -> &SlotConfig {
+        &self.config
+    }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    /// Take a slot for this request, waiting for one when every agent slot is
+    /// busy.
+    ///
+    /// A conversation's own slot is an *affinity*, not a lock: two turns of the
+    /// same conversation in flight both go to its slot, because moving either
+    /// would throw the cache away.
+    pub async fn acquire(
+        self: &Arc<Self>,
+        session: Option<&str>,
+        kind: CallKind,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<SlotLease>, SlotHandover), SlotError> {
+        // Loose work goes to the aux slot when one is declared, taken straight
+        // away even while its last request runs: it is throwaway by design,
+        // llama.cpp queues the second request in the same slot, and nothing
+        // worth keeping is there.
+        //
+        // With no aux slot declared, a one-shot is NOT pinned at all — the
+        // behaviour of every provider before slot positions existed. Pinning it
+        // to an agent slot is exactly what flattened the 43k cache on 27-11.
+        if kind == CallKind::Aux {
+            let Some(aux) = self.config.aux_slot else {
+                return Ok((None, SlotHandover::default()));
+            };
+            self.enter(aux);
+            return Ok((
+                Some(SlotLease {
+                    scheduler: Arc::clone(self),
+                    slot: aux,
+                    session: None,
+                }),
+                SlotHandover::default(),
+            ));
+        }
+
+        let session = session.map(str::to_string);
+        if let Some(session) = session.as_deref() {
+            if let Some((slot, handover)) = self.reserve_own(session) {
+                return Ok((
+                    Some(SlotLease {
+                        scheduler: Arc::clone(self),
+                        slot,
+                        session: Some(session.to_string()),
+                    }),
+                    handover,
+                ));
+            }
+        }
+
+        let started = Instant::now();
+        self.join_queue(session.as_deref());
+        let taken = loop {
+            if let Some(taken) = self.take_agent_slot(session.as_deref()) {
+                break Some(taken);
+            }
+            if cancel.is_cancelled() {
+                break None;
+            }
+            let remaining = self.config.wait.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break None;
+            }
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(remaining.min(Duration::from_millis(500))) => {}
+                _ = cancel.cancelled() => {}
+            }
+        };
+        self.leave_queue(session.as_deref());
+
+        match taken {
+            Some((slot, handover)) => Ok((
+                Some(SlotLease {
+                    scheduler: Arc::clone(self),
+                    slot,
+                    session,
+                }),
+                handover,
+            )),
+            None => Err(SlotError::Timeout {
+                waited: started.elapsed(),
+                slots: self.config.agent_slots.len(),
+            }),
+        }
+    }
+
+    fn enter(&self, slot: u32) {
+        if let Ok(mut state) = self.state.lock() {
+            *state.busy.entry(slot).or_insert(0) += 1;
+            state.last_used.insert(slot, Instant::now());
+        }
+    }
+
+    fn join_queue(&self, session: Option<&str>) {
+        if let (Ok(mut state), Some(session)) = (self.state.lock(), session) {
+            state.waiting.push(session.to_string());
+        }
+    }
+
+    fn leave_queue(&self, session: Option<&str>) {
+        if let (Ok(mut state), Some(session)) = (self.state.lock(), session) {
+            if let Some(position) = state.waiting.iter().position(|id| id == session) {
+                state.waiting.remove(position);
+            }
+        }
+    }
+
+    /// The slot a conversation already has (its assignment, or where it last
+    /// was), when it is free to return to it.
+    fn reserve_own(&self, session: &str) -> Option<(u32, SlotHandover)> {
+        let mut state = self.state.lock().ok()?;
+        let own = state
+            .holders
+            .iter()
+            .find(|(_, held)| held.as_str() == session)
+            .map(|(slot, _)| *slot)
+            .or_else(|| state.anchor.get(session).copied())?;
+        if !self.config.agent_slots.contains(&own) {
+            return None;
+        }
+        match state.holders.get(&own) {
+            // Its own turn is still running: the new one queues behind it in
+            // the same slot, which is what keeps the cache warm.
+            Some(held) if held.as_str() == session => {}
+            // Somebody else took it: this conversation waits for a free slot
+            // like anybody else.
+            Some(_) => return None,
+            // Nobody holds it: welcome back.
+            None => {
+                state.holders.insert(own, session.to_string());
+            }
+        }
+        // Coming back into a slot whose memory is on disk: bring it back
+        // instead of paying a full re-read. A slot that is still serving this
+        // conversation has its memory in the GPU already.
+        let restore = if !state.busy.contains_key(&own)
+            && self.config.cache_to_disk
+            && state.disk.iter().any(|entry| entry.session == session)
+        {
+            Some(cache_file_name(&self.provider_id, session))
+        } else {
+            None
+        };
+        *state.busy.entry(own).or_insert(0) += 1;
+        state.last_used.insert(own, Instant::now());
+        Some((
+            own,
+            SlotHandover {
+                save: None,
+                restore,
+            },
+        ))
+    }
+
+    /// The first agent slot nobody is using: an unassigned one first, else the
+    /// slot whose conversation has been idle longest.
+    fn take_agent_slot(&self, session: Option<&str>) -> Option<(u32, SlotHandover)> {
+        let mut state = self.state.lock().ok()?;
+        let slot = self
+            .config
+            .agent_slots
+            .iter()
+            .copied()
+            .filter(|slot| !state.busy.contains_key(slot))
+            .min_by_key(|slot| {
+                // An unheld slot first; between two held ones, the idle
+                // longest goes — that is the conversation whose cache is the
+                // least likely to be wanted right now.
+                let unheld = !state.holders.contains_key(slot);
+                let idle_for = state
+                    .last_used
+                    .get(slot)
+                    .map(|at| at.elapsed())
+                    .unwrap_or(Duration::MAX);
+                (if unheld { 0 } else { 1 }, std::cmp::Reverse(idle_for))
+            })?;
+
+        let mut handover = SlotHandover::default();
+        // The conversation leaving the slot is parked, not forgotten: it keeps
+        // the slot as its anchor, and its memory is saved first when the
+        // provider asked for that.
+        if let Some(previous) = state.holders.remove(&slot) {
+            if Some(previous.as_str()) != session {
+                state.anchor.insert(previous.clone(), slot);
+                if self.config.cache_to_disk {
+                    handover.save = Some(CacheMove {
+                        slot,
+                        file: cache_file_name(&self.provider_id, &previous),
+                        session: previous,
+                    });
+                }
+            } else {
+                // Its own slot, handed back after a race: nothing moves.
+                state.holders.insert(slot, previous);
+            }
+        }
+        if let Some(session) = session {
+            state.holders.insert(slot, session.to_string());
+            if self.config.cache_to_disk && state.disk.iter().any(|entry| entry.session == session)
+            {
+                handover.restore = Some(cache_file_name(&self.provider_id, session));
+            }
+        }
+        *state.busy.entry(slot).or_insert(0) += 1;
+        state.last_used.insert(slot, Instant::now());
+        Some((slot, handover))
+    }
+
+    /// Record that a conversation's cache was written, and forget the oldest
+    /// ones until the ceiling is met again.
+    ///
+    /// llama-server can save, restore and erase a slot, but has no endpoint to
+    /// delete a saved file (checked against the server source, 27-11), and its
+    /// save response is not read here. So the ceiling governs what the
+    /// scheduler keeps and will restore: by bytes when the size is known, and
+    /// by a budget of entries — three per agent slot, because a 100k-token
+    /// cache is roughly 2.8 GB and the default ceiling is 10 — when it is not.
+    /// The newest is never forgotten: it is the one about to be restored.
+    pub fn note_cache_saved(&self, session: &str, bytes: Option<u64>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.disk.retain(|entry| entry.session != session);
+        state.disk.push(DiskEntry {
+            session: session.to_string(),
+            bytes,
+        });
+        let total =
+            |state: &SlotState| -> u64 { state.disk.iter().filter_map(|entry| entry.bytes).sum() };
+        let over_ceiling = |state: &SlotState| -> bool {
+            if state.disk.len() <= 1 {
+                return false;
+            }
+            if state.disk.iter().all(|entry| entry.bytes.is_some()) {
+                total(state) > self.config.cache_max_bytes()
+            } else {
+                state.disk.len() > self.max_disk_entries()
+            }
+        };
+        while over_ceiling(&state) {
+            state.disk.remove(0);
+        }
+    }
+
+    /// How many unknown-size caches may be kept: three per agent slot.
+    fn max_disk_entries(&self) -> usize {
+        self.config.agent_slots.len().max(1) * 3
+    }
+
+    /// Who holds each agent slot and how many wait. For the tests and the
+    /// `GET /api/backend` view.
+    pub fn snapshot(&self) -> (HashMap<u32, String>, usize) {
+        let Ok(state) = self.state.lock() else {
+            return (HashMap::new(), 0);
+        };
+        (state.holders.clone(), state.waiting.len())
+    }
+
+    /// The sessions whose caches are on disk, oldest first.
+    pub fn cached_sessions(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|state| state.disk.iter().map(|e| e.session.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// What `/api/backend` shows for this provider.
+    pub fn view(&self) -> SlotSchedulerView {
+        let Ok(state) = self.state.lock() else {
+            return SlotSchedulerView {
+                agent_slots: self.config.agent_slots.clone(),
+                aux_slot: self.config.aux_slot,
+                cache_to_disk: self.config.cache_to_disk,
+                ..Default::default()
+            };
+        };
+        SlotSchedulerView {
+            agent_slots: self.config.agent_slots.clone(),
+            aux_slot: self.config.aux_slot,
+            slots: self
+                .config
+                .agent_slots
+                .iter()
+                .map(|slot| SlotView {
+                    slot: *slot,
+                    session: state.holders.get(slot).cloned(),
+                    busy: state.busy.contains_key(slot),
+                })
+                .collect(),
+            waiting: state.waiting.len(),
+            waiting_sessions: state.waiting.clone(),
+            cache_to_disk: self.config.cache_to_disk,
+            cache_bytes: state.disk.iter().filter_map(|entry| entry.bytes).sum(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotSchedulerView {
+    pub agent_slots: Vec<u32>,
+    pub aux_slot: Option<u32>,
+    pub slots: Vec<SlotView>,
+    /// How many wait, and which conversations they are.
+    pub waiting: usize,
+    #[serde(default)]
+    pub waiting_sessions: Vec<String>,
+    pub cache_to_disk: bool,
+    pub cache_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotView {
+    pub slot: u32,
+    pub session: Option<String>,
+    pub busy: bool,
+}
+
+/// One llama-server slot action, as it goes on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotAction {
+    pub slot: u32,
+    pub action: &'static str,
+    pub file: String,
+}
+
+/// A provider that pins every request to a llama-server slot, according to its
+/// scheduler.
+pub struct SlotPinnedProvider {
+    inner: Arc<dyn LlmProvider>,
+    scheduler: Arc<SlotScheduler>,
+    base_url: String,
+    /// Only for the slot actions: the completions go through `inner`.
+    http: reqwest::Client,
+    api_key: Option<String>,
+}
+
+impl SlotPinnedProvider {
+    pub fn new(
+        inner: Arc<dyn LlmProvider>,
+        scheduler: Arc<SlotScheduler>,
+        base_url: &str,
+        api_key: Option<String>,
+    ) -> Self {
+        Self {
+            inner,
+            scheduler,
+            base_url: base_url.to_string(),
+            http: reqwest::Client::new(),
+            api_key,
+        }
+    }
+
+    pub fn scheduler(&self) -> &Arc<SlotScheduler> {
+        &self.scheduler
+    }
+
+    /// `POST /slots/{id}?action=…`. A failure is a warning, never an error: a
+    /// cache that could not be moved costs time, and the request still has to
+    /// go through.
+    async fn slot_action(&self, action: SlotAction) -> bool {
+        let url = slots_url(&self.base_url, action.slot, action.action);
+        let mut request = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "filename": action.file }));
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+            request = request.bearer_auth(key);
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_success() => true,
+            Ok(response) => {
+                tracing::warn!(
+                    slot = action.slot,
+                    action = action.action,
+                    status = %response.status(),
+                    "llama-server refused a slot action; going on without it"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    slot = action.slot,
+                    action = action.action,
+                    %error,
+                    "llama-server did not answer a slot action; going on without it"
+                );
+                false
+            }
+        }
+    }
+
+    /// Save the conversation leaving the slot, then restore the one arriving.
+    async fn hand_over(&self, lease: &SlotLease, handover: SlotHandover) {
+        if let Some(save) = handover.save {
+            let saved = self
+                .slot_action(SlotAction {
+                    slot: save.slot,
+                    action: "save",
+                    file: save.file.clone(),
+                })
+                .await;
+            if saved {
+                // The size is not read back (llama-server reports `n_written`
+                // in the save response; this call only cares that the file is
+                // there), so the ceiling bounds these by entry budget.
+                self.scheduler.note_cache_saved(&save.session, None);
+            }
+        }
+        if let Some(file) = handover.restore {
+            self.slot_action(SlotAction {
+                slot: lease.slot(),
+                action: "restore",
+                file,
+            })
+            .await;
+        }
+    }
+}
+
+/// Build the wrapper for a provider around a scheduler the CALLER owns.
+///
+/// The scheduler is never created here: it has to outlive one request (that is
+/// the whole point of a slot), so it belongs to whoever resolves the provider
+/// — `BackendManager` — and is handed in. `None` when nothing is reserved, so
+/// a provider with no slots keeps its untouched client.
+pub fn pinned_provider(
+    inner: Arc<dyn LlmProvider>,
+    scheduler: Arc<SlotScheduler>,
+    base_url: &str,
+    api_key: Option<String>,
+) -> Option<Arc<SlotPinnedProvider>> {
+    if scheduler.config().is_empty() {
+        return None;
+    }
+    Some(Arc::new(SlotPinnedProvider::new(
+        inner, scheduler, base_url, api_key,
+    )))
+}
+
+impl LlmProvider for SlotPinnedProvider {
+    fn health(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<LlmHealth>> + Send + '_>>
+    {
+        self.inner.health()
+    }
+
+    fn stream_completion(
+        &self,
+        input: ChatInput,
+        cancel: CancellationToken,
+    ) -> mpsc::Receiver<StreamEvent> {
+        let (tx, rx) = mpsc::channel(64);
+        let session = input.session_id.clone();
+        let kind = input.slot_call_kind;
+        let inner = Arc::clone(&self.inner);
+        let scheduler = Arc::clone(&self.scheduler);
+        let base_url = self.base_url.clone();
+        let api_key = self.api_key.clone();
+        let http = self.http.clone();
+        tokio::spawn(async move {
+            // The scheduler reserves the slot; this provider performs the disk
+            // work it asks for. The work happens in the task, not in
+            // `stream_completion`, because that has to hand back its channel at
+            // once like every other provider does.
+            let provider = SlotPinnedProvider {
+                inner: Arc::clone(&inner),
+                scheduler: Arc::clone(&scheduler),
+                base_url,
+                http,
+                api_key,
+            };
+            let lease = match scheduler.acquire(session.as_deref(), kind, &cancel).await {
+                Ok((lease, handover)) => {
+                    if let Some(lease) = &lease {
+                        provider.hand_over(lease, handover).await;
+                    }
+                    lease
+                }
+                Err(error) => {
+                    let _ = tx
+                        .send(StreamEvent::Error {
+                            message: error.to_string(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let mut input = input;
+            // No lease (a one-shot with no aux slot): the request leaves
+            // `id_slot` out and llama.cpp chooses, exactly as before.
+            input.id_slot = lease.as_ref().map(SlotLease::slot);
+            let mut inner_rx = inner.stream_completion(input, cancel);
+            while let Some(event) = inner_rx.recv().await {
+                let terminal =
+                    matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+                if tx.send(event).await.is_err() || terminal {
+                    break;
+                }
+            }
+            drop(lease);
+        });
+        rx
+    }
+
+    fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
+        self.inner.stream_limits()
+    }
+}
+
+#[cfg(test)]
+mod tests;
