@@ -79,7 +79,7 @@ and reports what it could not reach when there is none.
 | `/browser` `/br` | Browser tools: headed Chromium automation | this session |
 | `/thinking` `/t` | Shows or hides the thinking block | |
 | `/coauthor` | Signs commits as Blazer | `on`, `off`; on by default |
-| `/extras` `/ext` `/conectores` `/connectors` | Blazer's own connectors, each on or off | `/extras ⟨id⟩ on\|off` |
+| `/extras` `/ext` `/conectores` `/connectors` | Blazer's own connectors, each on or off | `/extras ⟨id⟩ on`, or `off` |
 | `/mcp` | The MCP hub: picker, registry, one server at a time | `add`, `remove`, `reload`, `connect`, `disconnect`, `restart`, `login`, `resources`, `prompts`, `file` |
 | `/agents` `/ag` | Agent profiles: list, create, delete | `/agents new`, `/agents delete ⟨name⟩` |
 | `/skill` | The skills Blazer proposed in this session | `yes`, `no`, `yes ⟨id⟩` |
