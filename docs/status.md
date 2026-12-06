@@ -46,14 +46,14 @@ that looked exact and was not would be worse than no number.
    turns of that model, is kept in `~/.blazer/token_factors.json` and applied to
    the next turn that reports nothing. It says `corrected`. Nothing leaves the
    machine: it is arithmetic over two numbers Blazer already had. A prompt under
-   500 tokens teaches nothing (the reply's role markers dominate it), a ratio
-   outside 0.5–3 is treated as a measurement error, and after twenty samples the
-   old evidence is halved so a model that changed its vocabulary does not carry
-   yesterday's bias.
-5. **The estimator.** A hybrid of characters and words — about four bytes per
-   token on prose. It is what every install did before any of this, it says
-   `estimated`, and on a live prompt it read 1.7× low: that is why the rungs
-   above exist.
+   500 tokens teaches nothing — the fixed overhead of one message dominates the
+   ratio — a ratio outside 0.5–3 is treated as a measurement error, and after
+   twenty samples the old evidence is halved so a model that changed its
+   vocabulary does not carry yesterday's bias.
+5. **The estimator.** A hybrid of characters and words, which no arithmetic can
+   make right for a particular vocabulary. It is what every install did before
+   any of this, it says `estimated`, and on a live prompt it read 1.7× low: that
+   is why the rungs above exist.
 
 The system prompt's own label follows the ladder: `system (provider)`,
 `system (tokenizer)`, `system (corrected)` or `system (est.)`. `tools` is always
@@ -77,13 +77,14 @@ Put the file where Blazer can read it and name it once, per model id:
 ```toml
 [connection.model_tokenizers]
 "qwen4-35b" = "/models/qwen4/tokenizer.json"
-"glm-5.3-flash" = "~/.blazer/tokenizers/glm-5.3-flash.json"
+"glm-5.3-flash" = "/models/glm-5.3-flash/tokenizer.json"
 ```
 
 - The key is **the model id**, exactly as the model is named in the provider or
   the catalogue — not the provider's name.
-- The value is a local path. It is read in this process, once, the first time it
-  is needed, and cached with its error: a typo is not re-read on every `/status`.
+- The value is a local path, written absolute: neither `~` nor `$HOME` is
+  expanded here. It is read in this process, once, the first time it is needed,
+  and cached with its error: a typo is not re-read on every `/status`.
 - `tokenizer.json` is the file Hugging Face publishes beside a model's weights
   (Files → `tokenizer.json`). A Qwen-class vocabulary is about 7 MB and takes
   roughly a second to parse; GLM's is nearer 20 MB.

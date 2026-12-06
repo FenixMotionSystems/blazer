@@ -77,13 +77,12 @@ file:
 ```
 
 - The key is the **model id**, as the model is named in the provider or the
-  catalogue; the value is the `tokenizer.json` Hugging Face publishes beside that
-  model's weights.
+  catalogue; the value is the absolute path of the `tokenizer.json` Hugging Face
+  publishes beside that model's weights (`~` is not expanded).
 - It is the third rung of the ladder, never the first: a provider's `usage` is
   what was really spent and always wins, and a llama.cpp endpoint is asked
   `/tokenize` before this file is opened. It answers the case those two cannot —
-  a provider that reports nothing — where Blazer otherwise guesses at about four
-  bytes per token.
+  a provider that reports nothing, where Blazer otherwise has to guess.
 - Read lazily, once per process, only for the model written under. A GGUF is not
   read: its splitting rules live in llama.cpp, which is the rung above.
 - Absent means estimate, exactly as before this key existed.
