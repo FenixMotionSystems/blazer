@@ -71,6 +71,9 @@ pub mod usage;
 /// Model variants: a model with a name of its own that points at a real model
 /// and adds fields to the request body (`modelVariants`) — see the module doc.
 pub mod variants;
+/// The ear: audio in, text out — the server protocol, Voxtral by the
+/// minute, and speech.cpp's worker. See the module doc.
+pub mod voice;
 pub mod wire_log;
 pub mod workload;
 
