@@ -312,8 +312,29 @@ mod tests {
         assert!(dir.starts_with(DEFAULT_CGROUP_ROOT), "{dir:?}");
     }
 
+    /// The base a probe would use, found the way the probe finds it: a folder
+    /// can be made here. `None` on a machine where cgroupfs takes none.
+    fn a_writable_base() -> Option<PathBuf> {
+        candidate_roots().into_iter().find(|base| {
+            let canary = base.join(format!("blazer-probe-canary-{}", std::process::id()));
+            match std::fs::create_dir(&canary) {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&canary);
+                    true
+                }
+                Err(_) => false,
+            }
+        })
+    }
+
     /// The probe is the test's own skip condition, so it has to be honest: it
     /// must not leave the probe folders behind.
+    ///
+    /// A second probe can be running at the same time — another worktree,
+    /// another Vibe, this suite with threads — and its folder is not a leftover
+    /// of ours. On 06-12, while 114/116/117 were merged, counting every
+    /// `blazer-probe-*` on the machine failed the test once for a probe that had
+    /// cleaned up perfectly.
     #[test]
     fn the_probe_cleans_up_after_itself() {
         let leftovers = || {
@@ -329,8 +350,17 @@ mod tests {
                 })
                 .count()
         };
+        let Some(base) = a_writable_base() else {
+            eprintln!("skip: this machine lets no folder into cgroupfs");
+            return;
+        };
         let before = leftovers();
+        // The other probe starts: its folder lives as long as it works.
+        let someone_else = base.join(format!("blazer-probe-{}-someone-else", std::process::id()));
+        std::fs::create_dir(&someone_else).unwrap();
         let _ = available();
-        assert_eq!(before, leftovers(), "the probe left a folder behind");
+        let after = leftovers();
+        let _ = std::fs::remove_dir(&someone_else);
+        assert_eq!(before, after, "the probe left a folder behind");
     }
 }
