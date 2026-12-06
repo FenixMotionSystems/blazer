@@ -290,7 +290,7 @@ export function messageCarriesKeyNotice(text: string): boolean {
  * `(?i)` is not JavaScript syntax: `maskKeyShapes` turns it into the `i` flag.
  */
 export const KEY_SHAPE_PATTERNS: string[] = [
-  '\\b(?:sk|pk|rk|fal|hf|gsk|nvapi|xox[abposr])-[A-Za-z0-9_-]{8,}',
+  '\\b(?:sk|pk|rk|fal|hf|gsk|nvapi|xox[abposr])-[A-Za-z0-9_-]{20,}',
   '\\bgithub_pat_[A-Za-z0-9_]{20,}',
   '\\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{20,}',
   '\\bAKIA[0-9A-Z]{16}\\b',

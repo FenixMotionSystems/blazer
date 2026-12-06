@@ -7,7 +7,7 @@
   import { applyModelSelection, applyEffortSelection, modelUi } from '$lib/stores/modelSelection.svelte';
   import { modelPrefs, toggleFavoriteModel } from '$lib/stores/modelFavorites.svelte';
   import { isFavorite } from '$lib/modelFavorites';
-  import { CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
+  import { activeModelMissing, CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
   import { createModelPicker, IDLE_PICKER_STATE, type PickerState, type RefreshTarget } from '$lib/modelPicker';
   import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, serverEffortLadder, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
 
@@ -224,6 +224,9 @@
         modelCapabilities: provider.modelCapabilities,
         modelPricing: provider.modelPricing,
         modelTypes: provider.modelTypes,
+        // What the endpoint says it serves: the only way to tell a model the
+        // catalogue still lists from one that is still there (06-12).
+        servedModels: provider.servedModels,
       }));
     }
     return [{ id: DIRECT_PROVIDER_REF, label: endpointLabel, activeModel: conn.config.model }];
@@ -246,6 +249,14 @@
   /** Cuántos modelos de esta lista no pueden charlar: los que el botón destapa. */
   const hiddenCount = $derived(baseRows.length - chatModelRows(baseRows).length);
   const hiddenCountLabel = $derived(copy.hiddenNonChatModels.replace('{count}', String(hiddenCount)));
+
+  /** The active model of this provider that the endpoint says it does not
+   *  serve: `providers.json` outlives the model a llama-server was started with,
+   *  and a saved pair that is not there cannot answer (06-12). */
+  const ghostActive = $derived.by(() => {
+    const data = providerData.find((provider) => provider.id === currentTabId);
+    return data ? activeModelMissing(data) : null;
+  });
 
   const statusTone = $derived.by(() => {
     if (pickerState.refreshing || pickerState.applying || conn.status === 'connecting') return 'dot-busy';
@@ -458,6 +469,17 @@
               </button>
             </div>
 
+            {#if ghostActive}
+              <div class="ghost-notice" role="status">
+                <span class="ghost-icon" aria-hidden="true">!</span>
+                <span>
+                  {copy.servedModelMissing
+                    .replace('{model}', ghostActive.active)
+                    .replace('{served}', ghostActive.served.slice(0, 3).join(', ') || '—')}
+                </span>
+              </div>
+            {/if}
+
             <div class="selector-list" role="list" aria-label="Modelos">
               <div class="trow thead">
                 <span>Modelo</span>
@@ -483,6 +505,9 @@
                         {formatModelLabel(row.id)}
                       </button>
                       {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
+                      {#if row.served === false}
+                        <span class="ghost-badge" title={copy.servedModelBadge}>{copy.servedModelBadge}</span>
+                      {/if}
                     </div>
                     <div class="cell-caps">
                       {#each row.capabilities as cap (cap)}
@@ -1241,6 +1266,43 @@
     grid-template-columns: minmax(0, 1fr) auto auto 34px;
     grid-template-areas: "name name name star" "caps ctx price price";
     row-gap: 4px;
+  }
+  /* Lo que el servidor dice que ya no sirve: una etiqueta en la fila y un aviso
+     arriba, con lo que sí está. */
+  .ghost-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--warn, #d08b2c);
+    background: color-mix(in srgb, var(--warn, #d08b2c) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn, #d08b2c) 35%, transparent);
+    white-space: nowrap;
+  }
+  .ghost-notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 6px 8px 2px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-2);
+    background: color-mix(in srgb, var(--warn, #d08b2c) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn, #d08b2c) 30%, transparent);
+  }
+  .ghost-icon {
+    flex: 0 0 auto;
+    width: 16px; height: 16px;
+    display: grid; place-items: center;
+    border-radius: 50%;
+    font-size: 11px; font-weight: 700;
+    color: var(--warn, #d08b2c);
+    border: 1px solid currentColor;
   }
   .cell-name { grid-area: name; }
   .cell-star { grid-area: star; }

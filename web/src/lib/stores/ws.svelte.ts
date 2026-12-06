@@ -22,7 +22,7 @@ import {
   settleCoderLaunch,
   openCoderJob,
 } from './app.svelte';
-import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, discardReplyInFlight, settleBackgroundToolCall } from '$lib/streamResume';
+import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, discardReplyInFlight, forgetCatchup, rememberCatchup, settleBackgroundToolCall, takeCatchup, type PendingCatchups } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
@@ -37,6 +37,8 @@ import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
 import { maskKeyShapes } from '$lib/configDesigner';
 import { coderAnswer, coderSteer, coderStop } from '$lib/coderControl';
+import { hasSomethingToSend } from '$lib/chat/composerSend';
+import { turnDidSomething } from '$lib/chat/turnProgress';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
 import { ReloadGate } from '$lib/chat/reloadGate';
 import { StopGuard } from '$lib/chat/stopGuard';
@@ -135,6 +137,12 @@ let _needsAssistantRollover = false;
 /// discarded reply empties that one instead of opening a second answer
 /// (`new_generation` with `discards_previous`, 06-12).
 let _noticeSettledReplyId: string | null = null;
+/// The message that started a turn which has not shown anything yet, per
+/// session. A frame a person can see clears it; `done` or `error` finding it
+/// still there means the message was never answered (lote 147). The value is
+/// the user message's id, so the failure lands on their own bubble — the one
+/// with the retry — instead of on an empty answer.
+const _awaitingFirstAnswer = new Map<string, string>();
 
 function clientContext() {
   const canvas = ensureCanvasState();
@@ -897,6 +905,11 @@ function undeliveredNotice(reason: 'dropped' | 'cancelled'): string {
  *  can say "this never left" without any component change. */
 function markMessageFailed(messageId: string | null, reason: 'dropped' | 'cancelled'): void {
   if (!messageId) return;
+  // The frame never left, so there is no turn to await: a later `done` must not
+  // overwrite this sentence with "the turn never started".
+  for (const [session, id] of _awaitingFirstAnswer) {
+    if (id === messageId) _awaitingFirstAnswer.delete(session);
+  }
   const notice = undeliveredNotice(reason);
   // app.messages and app.chatMessages[id] hold separate clones of the same
   // message; both have to learn about it or a chat switch would hide the mark.
@@ -1301,6 +1314,11 @@ export function sendChatMessage(
   attachments: Attachment[] = [],
   opts: { steer?: boolean } = {},
 ): void {
+  // A turn with no words and no attachment is nothing to ask: the composer
+  // refuses it (button disabled) and this is the second door, for any other
+  // caller — the person's empty send of 18:59:59 cost five minutes of model
+  // time. An attachment alone is a message and goes.
+  if (!hasSomethingToSend(content, attachments.length)) return;
   if (conn.config.mode === 'direct') {
     void sendDirectChatMessage(content, attachments);
     return;
@@ -1350,6 +1368,18 @@ export function sendChatMessage(
     return;
   }
 
+  const messageId = addUserMessage(content, attachments);
+  updateActiveChatSession();
+  dispatchTurn(messageId, content, attachments);
+}
+
+/** Send the frame that starts a turn, for a bubble that is already painted.
+ *
+ *  `sendChatMessage` paints the person's message and calls this; a retry calls
+ *  it with the bubble that is already there, so the same words go out once
+ *  instead of being typed again. Everything a new turn resets happens here.
+ */
+function dispatchTurn(messageId: string, content: string, attachments: Attachment[]): void {
   if (app.activeChatId) {
     _stoppedSessions.delete(app.activeChatId);
     _stopGuard.newTurn(app.activeChatId);
@@ -1364,8 +1394,6 @@ export function sendChatMessage(
   _canvasPreviewTargetId = null;
   const canvas = ensureCanvasState();
   canvas.userClosed = false;
-  const messageId = addUserMessage(content, attachments);
-  updateActiveChatSession();
   rememberSessionModelFor(app.activeChatId);
   _generatingSessionId = app.activeChatId;
   const attachmentIds = attachments
@@ -1382,6 +1410,9 @@ export function sendChatMessage(
   // Affordance on the pending message ("Investigando…") rides on the flag the
   // turn was sent with — toggling off mid-run doesn't flip it.
   ws.pendingDeepResearch = deepResearch;
+  // What this turn has to prove before `error`/`done`: a frame a person can
+  // see. Without one, the message never reached the model (see `case 'done'`).
+  if (app.activeChatId) _awaitingFirstAnswer.set(app.activeChatId, messageId);
   sendUserFrame({
     messageId,
     scope: 'chat',
@@ -1412,6 +1443,51 @@ export function sendChatMessage(
       mode:       app.chatMode,
     },
   });
+}
+
+/**
+ * Send again the message whose bubble carries the failure.
+ *
+ * The words and the attachments are the person's own, already typed and already
+ * painted, so nothing is added to the transcript: the same bubble goes out
+ * again, with the same id, and the error goes away. A turn still running is not
+ * something to race — the retry is ignored and the person keeps their stop
+ * button.
+ */
+export function retryUserMessage(messageId: string): void {
+  const message = app.messages.find((entry) => entry.id === messageId);
+  if (!message || message.role !== 'user') return;
+  const attachments = message.attachments ?? [];
+  if (!hasSomethingToSend(message.content, attachments.length)) return;
+  if (app.isGenerating) return;
+  message.errorText = undefined;
+  message.done = false;
+  if (app.activeChatId) _awaitingFirstAnswer.delete(app.activeChatId);
+  dispatchTurn(message.id, message.content, attachments);
+}
+
+/** Put a failed turn's sentence on the person's own message, with the retry. */
+function markTurnUnanswered(sessionId: string, messageId: string, text: string): void {
+  _awaitingFirstAnswer.delete(sessionId);
+  const buckets: ChatMessage[][] = [app.messages, ...Object.values(app.chatMessages)];
+  for (const bucket of buckets) {
+    const index = bucket.findIndex((entry) => entry.id === messageId);
+    if (index < 0) continue;
+    // The turn may have opened an empty answer bubble before it died. It says
+    // nothing and would sit under the message as a second failure.
+    const after = bucket[index + 1];
+    if (
+      after
+      && after.role === 'assistant'
+      && !(after.content ?? '').trim()
+      && !(after.thinkingContent ?? '').trim()
+      && !(after.toolCalls?.length)
+    ) {
+      bucket.splice(index + 1, 1);
+    }
+    bucket[index].errorText = text;
+    bucket[index].done = true;
+  }
 }
 
 // ── Messages queued mid-turn ─────────────────────────────────────────
@@ -1674,6 +1750,11 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
   }
 }
 
+/// The reply-so-far of every turn this tab heard about but could not paint yet:
+/// a catch-up that lands while its conversation is still being opened waits
+/// here, and `session_loaded` applies it. See `$lib/streamResume`.
+const _pendingCatchups: PendingCatchups = {};
+
 /// Streamed frames whose routing was already logged: one DevTools line per
 /// (frame type, session, open conversation, where it went), not one per chunk.
 const _routingSeen = new Set<string>();
@@ -1736,6 +1817,14 @@ function handleMessage(msg: Record<string, unknown>): void {
     || (msgSessionId === _generatingSessionId && !app.activeChatId);
   const isActiveSession = isForegroundSession;
   traceRouting(String(msg.type ?? ''), msgSessionId, isForegroundSession);
+
+  // A frame a person can see proves the turn reached the model: whatever comes
+  // after (`done`, a later `error`) has an answer to close. `error` is read by
+  // its own case, which decides between "the answer failed" and "nothing
+  // started at all".
+  if (msgSessionId && msg.type !== 'error' && turnDidSomething(String(msg.type ?? ''))) {
+    _awaitingFirstAnswer.delete(msgSessionId);
+  }
 
   // A run outlives the tab that started it: reload the page mid-answer and the
   // server keeps working while this tab comes back believing nothing is
@@ -1855,6 +1944,10 @@ function handleMessage(msg: Record<string, unknown>): void {
         text: (msg.text as string) ?? '',
         thinking: (msg.thinking as string) ?? '',
       };
+      // Held until the transcript it belongs to is on screen (or re-applied
+      // after it): the server sends the snapshot and then this frame, and a tab
+      // that joined mid-turn must not lose it to the hydration in between.
+      rememberCatchup(_pendingCatchups, msgSessionId, catchup);
       const fresh = (): ChatMessage => ({
         id: crypto.randomUUID(),
         role: 'assistant',
@@ -2131,12 +2224,24 @@ function handleMessage(msg: Record<string, unknown>): void {
       // Flush any remaining buffered content before marking stream complete
       flushStreamNow();
       if (msgSessionId) {
-        // A turn that ended no longer waits on its question.
+        // A turn that ended no longer waits on its question — nor on a
+        // catch-up: the transcript carries the reply in full now.
+        forgetCatchup(_pendingCatchups, msgSessionId);
         delete app.pendingQuestions[msgSessionId];
         app.generatingSessions.delete(msgSessionId);
         // Defensive: if a compaction started but never reported completion
         // (e.g. it failed), clear the affordance when the turn ends.
         app.compactingSessions.delete(msgSessionId);
+      }
+      // The turn closed and nothing a person can see ever arrived: the message
+      // was never answered. A deterministic check, not a timer — no clock can
+      // tell a local model that is slow from one that never got the turn. The
+      // sentence and the retry land on the person's own bubble.
+      {
+        const unanswered = msgSessionId ? _awaitingFirstAnswer.get(msgSessionId) : undefined;
+        if (unanswered && msgSessionId) {
+          markTurnUnanswered(msgSessionId, unanswered, copyFor(app.locale).turnNeverStarted);
+        }
       }
       if (!isActiveSession) break;
       if (isBuilderSession) {
@@ -2227,6 +2332,24 @@ function handleMessage(msg: Record<string, unknown>): void {
         mapWireSession(session),
         placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock)),
       );
+      // A turn that was being written when this tab opened: the snapshot has no
+      // reply in it (the transcript is saved when the turn ends), so the words
+      // the server already handed us fill the bubble now that there is a
+      // transcript to fill — in whichever order the two frames arrived.
+      const early = takeCatchup(_pendingCatchups, session.id);
+      if (early) {
+        const target = session.id === app.activeChatId ? app.messages : (app.chatMessages[session.id] ??= []);
+        applyStreamCatchup(target, early, () => ({
+          id: crypto.randomUUID(),
+          role: 'assistant' as const,
+          content: '',
+          timestamp: now(),
+          done: false,
+        }));
+        if (early.thinking) _hadThinkingInTurn = true;
+        app.generatingSessions.add(session.id);
+        if (session.id === app.activeChatId) app.isGenerating = true;
+      }
       break;
     }
 
@@ -2569,6 +2692,15 @@ function handleMessage(msg: Record<string, unknown>): void {
           (msg.message as string) || copyFor(app.locale).modelReturnedError,
           app.locale,
         );
+        // Nothing a person can see ever arrived before this failure: it belongs
+        // on the message that asked, which is also the one with the retry. An
+        // answer that failed halfway keeps the bubble it was writing (lote 147).
+        const unanswered = msgSessionId ? _awaitingFirstAnswer.get(msgSessionId) : undefined;
+        if (unanswered && msgSessionId) {
+          markTurnUnanswered(msgSessionId, unanswered, errText);
+          updateActiveChatSession();
+          break;
+        }
         const last = app.messages.at(-1);
         if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
           last.errorText = errText;
@@ -2788,6 +2920,9 @@ function drainStreamBuffers(): void {
     last.isThinking = true;
     last.thinkingContent = (last.thinkingContent ?? '') + thinking;
     _hadThinkingInTurn = true;
+    // Reasoning is something a person can see: the turn did start.
+    const shownIn = _generatingSessionId ?? app.activeChatId;
+    if (shownIn) _awaitingFirstAnswer.delete(shownIn);
   }
   if (chunk) {
     // Mark thinking as done the first time normal content arrives after thinking
@@ -2939,6 +3074,10 @@ function routeChunk(raw: string): void {
     // First visible content after a thinking block also resolves it.
     if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
     msg.content += chunk;
+    // The turn has something to show, even if this chunk was still buffered
+    // when an `error` arrives: it is not a turn that never started.
+    const shownIn = _generatingSessionId ?? app.activeChatId;
+    if (shownIn) _awaitingFirstAnswer.delete(shownIn);
   }
 }
 

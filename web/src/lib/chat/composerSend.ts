@@ -15,6 +15,11 @@ export interface ComposerState {
   preparing: number;
 }
 
+/** Whether a send carries anything at all: words or an attachment. */
+export function hasSomethingToSend(text: string, attachments: number): boolean {
+  return text.trim().length > 0 || attachments > 0;
+}
+
 /** Whether the message may leave the composer, and if not, why.
  *
  *  Lote 138. Pasting an image starts work that finishes later: the chip waits
@@ -32,6 +37,6 @@ export function composerSend(state: ComposerState): ComposerSend {
   // read is a message with an image in it, and the person has to be told why it
   // did not go — "nothing to send" would be a lie.
   if (state.chipsWaitingForServer || state.preparing > 0) return 'preparing';
-  if (!state.text.trim() && state.attachments === 0) return 'empty';
+  if (!hasSomethingToSend(state.text, state.attachments)) return 'empty';
   return 'send';
 }

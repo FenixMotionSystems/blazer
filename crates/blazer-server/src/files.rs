@@ -1434,6 +1434,25 @@ pub async fn load_session_artifact(
         .ok_or_else(|| anyhow::anyhow!("Artifact metadata not found: {}", artifact_id))
 }
 
+/// `[Image 1]`, `[File 2]`: how the model is told to name an attachment of this
+/// turn, and how the chat turns that name into a link.
+///
+/// The number is the attachment's position in the turn, whatever its kind, and
+/// the word says what it is — the same convention the TUI writes into a message
+/// (`[Image 1]`, `[Audio 2]`, `[Video 3]`), so one explanation of it serves both
+/// surfaces. Everything that is not a picture, a clip or a sound is a `File`,
+/// which is what a person calls a document, a spreadsheet or a notebook.
+fn attachment_marker(index: usize, kind: &str) -> String {
+    // The record keeps the kind as its string (`SessionFileKind::as_str`).
+    let word = match kind {
+        "image" => "Image",
+        "audio" => "Audio",
+        "video" => "Video",
+        _ => "File",
+    };
+    format!("[{word} {index}]")
+}
+
 pub async fn attachment_context_note(
     base_dir: &Path,
     session_id: &str,
@@ -1455,14 +1474,20 @@ pub async fn attachment_context_note(
     } else {
         ""
     };
+    // Said once, whatever the kind: the marker on each line below is what the
+    // reply cites, and citing it is what makes the file reachable from the chat
+    // (06-12: the model wrote «[Image 1] → captura de Colab…» as plain text).
+    let citation_hint = "To point at one of them in your reply, write its marker ([Image 1]) or its file name exactly as it appears here; the chat turns either into a link to the file. Do not paste a host path as a link: the person cannot open it.";
     let mut lines = if runner_backed {
         vec![
             "Attached files for this turn. Their extracted text (when available) is included inline below — read it directly; you usually do NOT need any tool to see a document's text.".to_string(),
+            citation_hint.to_string(),
             "The raw files are NOT in your workspace yet. To operate on a raw file (run tools on it, convert it, regenerate it), pull it in with workspace_put_attachment(attachment_id), then read it from attachments/<name>. To work in a specific workspace, switch with workspace_manage(action=\"attach\"). NEVER use host paths like /opt/blazer/…; they do not exist in your sandbox.".to_string(),
         ]
     } else {
         vec![
             "Attached files are available inside the current session workspace.".to_string(),
+            citation_hint.to_string(),
             format!(
                 "Prefer lightweight access first: use ReadFile for text-like files{image_tool_hint}, and workspace_exec only when you need conversion, extraction, or other processing inside scratch. Publish user-facing outputs to artifacts."
             ),
@@ -1470,20 +1495,23 @@ pub async fn attachment_context_note(
     };
     let intro_len = lines.len();
 
-    for attachment_id in attachment_ids {
+    for (position, attachment_id) in attachment_ids.iter().enumerate() {
         let record = match load_session_file(base_dir, session_id, project, attachment_id).await {
             Ok(record) => record,
             Err(_) => continue,
         };
+        // Named the way the reply must cite it: the marker first, then the id
+        // the tools need and the file the person recognises.
+        let marker = attachment_marker(position + 1, &record.kind);
 
         if runner_backed {
             lines.push(format!(
-                "- [{}] {} ({}, {}, {} bytes)",
+                "- {marker} id={}: {} ({}, {}, {} bytes)",
                 record.id, record.original_name, record.kind, record.mime_type, record.size_bytes
             ));
         } else {
             lines.push(format!(
-                "- [{}] {} ({}, {}, {} bytes) at {}",
+                "- {marker} id={}: {} ({}, {}, {} bytes) at {}",
                 record.id,
                 record.original_name,
                 record.kind,
@@ -3286,6 +3314,46 @@ mod tests {
         assert!(
             with_tool.contains("image_analysis"),
             "the available tool is still named when it exists: {with_tool}"
+        );
+    }
+
+    /// 06-12: the model wrote «[Image 1] → captura de Colab…» as plain
+    /// text, because nothing in the note gave it a name to cite. Each file is
+    /// now introduced by the marker the chat links, numbered by its place in
+    /// the turn, and the note says that citing it is what makes it reachable.
+    #[tokio::test]
+    async fn every_attachment_is_named_by_the_marker_the_chat_links() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "99999999-9999-4999-8999-999999999999";
+        let shot = write_test_attachment(base, session, "captura.png", "image/png", "png").await;
+        let notes = write_test_attachment(base, session, "notas.md", "text/markdown", "hola").await;
+
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[shot, notes],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("note");
+
+        assert!(note.contains("- [Image 1]"), "the picture is number one: {note}");
+        assert!(
+            note.contains("- [File 2]"),
+            "the document is number two, and it is a file: {note}"
+        );
+        assert!(
+            note.contains("the chat turns either into a link"),
+            "the note says how to cite one: {note}"
+        );
+        assert!(
+            note.contains("id="),
+            "the id the tools need is still there: {note}"
         );
     }
 

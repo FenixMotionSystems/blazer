@@ -55,6 +55,16 @@ Accepted `provider` values are `llamacpp`, `openai_compat`, `lmstudio`, `ollama`
 a stream waits for its first byte and between chunks. Left out, it is inferred
 from the address.
 
+**What a model server serves is not what this file lists.** `models` survives the
+server it describes: restart `llama-server` with another `-m` and the old name
+stays in `providers.json` until somebody removes it. So for a `llamacpp`
+endpoint the server asks its `/v1/models` (once a minute) and the answer travels
+as `servedModels` in the backend state. The web's model picker leaves a model
+that answer does not name out of the list — it is still there under *show all*,
+badged — and warns when the saved active model is one of them, on the chip and in
+the picker. Nothing answered means nothing is claimed: absent is not an empty
+list, and a server that has not started yet keeps its catalogue on screen.
+
 ## Where the key comes from
 
 In this order, and the first one that answers wins:
@@ -89,7 +99,9 @@ Per-model overrides exist for the cases a provider is not uniform: context
 window, output tokens, vision, reasoning support and sampling, keyed by model id
 (`model_context_sizes`, `model_output_tokens`, `model_vision_support`,
 `model_reasoning_efforts`, `model_temperatures`, `model_top_p`,
-`model_stop_sequences`). They win over the provider-wide value.
+`model_stop_sequences`). They win over the provider-wide value. Sampling has a
+block of its own — [`modelSampling`](#per-model-sampling-modelsampling) — because
+one model can want different numbers while thinking and while answering.
 
 The web can also set a route per workload, with `POST /api/backend/routes`; that
 is stored in `routes.json`, beside `providers.json`, and wins over the TOML
@@ -189,6 +201,104 @@ native tool calling served by the same API: in text mode, no prompt — longer,
 with examples, with the instruction repeated — produced a usable `<tool_call>`.
 `/toolmode native` gives the model its tools back. If a tool is never used while
 the prompt clearly asks for one, read `/toolmode` before rewriting the prompt.
+
+## Per-model sampling (`modelSampling`)
+
+Every sampling knob can be set for one model, in the provider entry that serves
+it. This is the layer for a local model whose own numbers differ from the ones
+Blazer was built with: llama.cpp, vLLM, LM Studio and Ollama take all of them, so
+a local endpoint is fully configurable without touching the code.
+
+```jsonc
+// providers.json — the TUI's and the server's alike
+{
+  "id": "local",
+  "baseUrl": "http://model-box:8081",
+  "provider": "llamacpp",
+  "defaultModel": "qwen4-35b-a3b",
+  "contextSize": 262144,
+  "modelSampling": {
+    "qwen4-35b-a3b": {
+      // While the model thinks.
+      "thinking": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05 },
+      // When it answers without thinking.
+      "plain":    { "temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.05, "presence_penalty": 1.5 }
+    }
+  }
+}
+```
+
+```toml
+# the same block in blazer-server.toml, where keys are snake_case
+[providers.local.model_sampling."qwen4-35b-a3b"]
+temperature = 0.9
+top_p = 0.95
+top_k = 20
+min_p = 0.05
+frequency_penalty = 0.3
+```
+
+The seven knobs are `temperature`, `top_p`, `top_k`, `min_p`,
+`presence_penalty`, `frequency_penalty` and `repeat_penalty`. All of them are
+optional and all of them accept the camelCase spelling too (`topP`, `minP`, …).
+
+- **A block that does not split by mode applies to both.** The knobs written at
+  the top of a model's block are the value both modes start from; `thinking` and
+  `plain` override them one by one. A model that samples the same way whether or
+  not it thinks needs no `thinking`/`plain` at all.
+- **A layer that says nothing does not vote.** Each of the seven is resolved on
+  its own, so a block that sets only `temperature` leaves `top_p` and the rest to
+  the layers below.
+- `modelTemperatures` and `modelTopP` are read as the same layer, so a file
+  written before this block existed keeps its values. An explicit `modelSampling`
+  value wins over them.
+- An unknown key inside a block is ignored with a line in the log; it never costs
+  the rest of the block, and it never costs the file.
+
+### The order that decides, field by field
+
+First that answers:
+
+1. **the request** — `/model`, the TUI's generation settings and an agent
+   profile's `[generation]`, which the loop folds into the request before the
+   call;
+2. **`modelSampling`** for this model and this mode, with
+   `modelTemperatures`/`modelTopP` included;
+3. **the family card** — the built-in recommendation for a family whose numbers
+   Blazer knows (`reasoning.rs`; Qwen4 is the one that ships today);
+4. **the provider-wide value** — `temperature`, `top_p` on the entry;
+5. **the family table** — `family_sampling_defaults`, the OpenAI-compatible
+   defaults per family;
+6. **nothing** — the key is left out of the request and the endpoint applies its
+   own default.
+
+### What each endpoint takes
+
+A value an endpoint would refuse is not sent, and the log says so once per
+endpoint and field. Nothing is guessed from the model's name except where a
+model's own API documents the split:
+
+| Endpoint | Sent | Left out |
+|---|---|---|
+| a local or LAN address (llama.cpp, vLLM, SGLang, LM Studio, Ollama) | all seven | — |
+| Anthropic's Messages API | `temperature`, `top_p`, `top_k` | `min_p`, both penalties, `repeat_penalty`; and nothing at all while the turn thinks (extended thinking pins temperature to 1) |
+| OpenAI Chat Completions (`api.openai.com`, Azure) | `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | `top_k`, `min_p`, `repeat_penalty`; and nothing at all for a reasoning model (`gpt-5` and on) |
+| OpenAI Responses (`/v1/responses`) | `temperature`, `top_p`, for a model that does not reason | everything else, and nothing at all on the ChatGPT plan |
+| DeepSeek, Mistral | `temperature`, `top_p`, both penalties | `top_k`, `min_p`, `repeat_penalty` |
+| OpenRouter | `top_k`, `min_p` and the rest, forwarded upstream | `repeat_penalty` (their name for it is `repetition_penalty`) |
+| any other host | the six Blazer has always sent it | `repeat_penalty` |
+
+`frequency_penalty` and `repeat_penalty` are not the same knob: the first is
+OpenAI's and every compatible host reads it, the second is llama.cpp's own and
+only a local runtime does.
+
+### Editing it without compiling
+
+Both surfaces re-read `providers.json` on their own: the server stats the file
+before resolving a provider, and the TUI rebuilds its provider catalogue when one
+of its files changes. An edit to `modelSampling` applies to the next turn, with
+no restart and no rebuild. `blazer-server.toml` is read at startup, so a change
+there needs a restart.
 
 ## Checking what the server resolved
 

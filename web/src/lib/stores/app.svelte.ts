@@ -14,6 +14,7 @@ import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
 import { armCoderLaunchDeadline } from '$lib/coderLaunch';
+import { loadChatMode, saveChatMode, type ChatMode } from '$lib/chat/chatModes';
 
 export type Locale = 'es' | 'en';
 
@@ -180,11 +181,12 @@ export const app = $state({
   /** The skill proposed after the last turn, by session, until answered or lapsed. */
   skillProposals: {} as Record<string, { id: string; name: string; description: string }>,
   incognito:     false,
-  // The permission mode this chat's turns travel with (`/mode`). Kept in
-  // memory only: a reload returns to `chat`, so a mode that stops asking is
-  // never inherited by the next time the tab is opened. The server reads it
+  // The permission mode this chat's turns travel with (`/mode`, and the
+  // composer's chip). `auto` by default and remembered per browser: what runs
+  // in the runner's jail is contained by the jail, so asking for each write in
+  // it was friction nobody was buying safety with (06-12). The server reads it
   // from each message and builds the turn's permissions from it.
-  chatMode:      'chat' as import('$lib/chat/chatModes').ChatMode,
+  chatMode:      loadChatMode() as ChatMode,
   // Deep Research: per-chat toggle, localStorage-persisted, rides on every
   // message while on (spec §B1). Toggling off mid-run does not kill the run.
   deepResearch:  loadDeepResearch(),
@@ -373,6 +375,12 @@ function persistDeepResearch(): void {
 export function toggleDeepResearch(): void {
   app.deepResearch = !app.deepResearch;
   persistDeepResearch();
+}
+
+/** Choose the permission mode of this window's turns, and remember it. */
+export function setChatMode(mode: ChatMode): void {
+  app.chatMode = mode;
+  saveChatMode(mode);
 }
 
 // ---- Deep Research card + canvas (spec §B5) ----

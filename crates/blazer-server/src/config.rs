@@ -522,6 +522,14 @@ pub struct LlmConfig {
     /// `model_temperatures`.
     #[serde(default)]
     pub model_top_p: BTreeMap<String, f32>,
+    /// Every sampling knob this provider's models take, keyed by model id and
+    /// split by mode (`thinking`/`plain`, or a shared block that answers for
+    /// both). Persisted to providers.json as `modelSampling`; in the TOML it is
+    /// `model_sampling`. This is the layer that makes a local model fully
+    /// configurable without a rebuild — see
+    /// `blazer_common::sampling::resolve_turn_sampling` for where it sits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_sampling: BTreeMap<String, blazer_common::sampling::ModelSampling>,
     /// Per-model stop sequences, keyed by model id. Beats the provider-wide
     /// `stop_sequences` above. No family-table fallback for this one — only
     /// per model, only when set.
@@ -763,11 +771,12 @@ impl LlmConfig {
     }
 
     /// Resolved (temperature, top_p, top_k, stop_sequences) for the active
-    /// model: per-model override > provider-wide value (unless it is exactly
-    /// the old baked-in 0.2/0.95/`<|im_end|>` triple, treated as never set)
-    /// > family table > omitted. The single choke point both branches of
-    /// `to_provider_config_for` go through — see
-    /// `blazer_common::llm::resolve_sampling` for the precedence rule itself.
+    /// model: provider-wide value (unless it is exactly the old baked-in
+    /// 0.2/0.95/`<|im_end|>` triple, treated as never set) > family table >
+    /// omitted. The single choke point both branches of `to_provider_config_for`
+    /// go through — see `blazer_common::llm::resolve_sampling`. The per-model
+    /// layer (`modelSampling`) is above all of this and is resolved per turn, by
+    /// mode, in `model_sampling_for_active_model` + `turn_sampling`.
     pub fn sampling_for_active_model(
         &self,
     ) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
@@ -781,10 +790,30 @@ impl LlmConfig {
             self.temperature,
             self.top_p,
             &self.stop_sequences,
-            &self.model_temperatures,
-            &self.model_top_p,
             &self.model_stop_sequences,
         )
+    }
+
+    /// The active model's own `modelSampling` block, both modes, with the older
+    /// per-model maps (`modelTemperatures`/`modelTopP`) read as the same layer:
+    /// a file written before this block existed keeps meaning what it meant.
+    pub fn model_sampling_for_active_model(&self) -> blazer_common::sampling::ModelSampling {
+        let Some(model) = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return blazer_common::sampling::ModelSampling::default();
+        };
+        self.model_sampling
+            .get(model)
+            .cloned()
+            .unwrap_or_default()
+            .with_legacy_values(
+                Self::lookup_model_value(&self.model_temperatures, model),
+                Self::lookup_model_value(&self.model_top_p, model),
+            )
     }
 
     pub fn vision_supported_for_active_model(&self) -> bool {
@@ -1112,6 +1141,7 @@ impl LlmConfig {
                     max_tokens: self.max_output_tokens_for_active_model(),
                     top_p,
                     top_k,
+                    model_sampling: self.model_sampling_for_active_model(),
                     stop_sequences: stop_sequences.clone(),
                     reasoning_effort: self.reasoning_effort_for_active_model(),
                     vision_supported: self.vision_supported_for_active_model(),
@@ -1146,6 +1176,7 @@ impl LlmConfig {
             max_tokens: self.max_output_tokens_for_active_model(),
             top_p,
             top_k,
+            model_sampling: self.model_sampling_for_active_model(),
             stop_sequences,
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
@@ -1307,6 +1338,7 @@ impl LlmConfig {
         config.slot_cache_max_gb = entry.slot_cache_max_gb;
         config.model_temperatures = entry.model_temperatures;
         config.model_top_p = entry.model_top_p;
+        config.model_sampling = entry.model_sampling;
         config.model_stop_sequences = entry.model_stop_sequences;
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
         config.model_tool_call = entry.model_tool_call;
@@ -1425,6 +1457,7 @@ impl Default for LlmConfig {
             slot_cache_max_gb: None,
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
+            model_sampling: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: true,
@@ -2260,6 +2293,122 @@ mod tests {
         let limits = tuned.to_provider_config().stream_limits;
         assert_eq!(limits.first_byte, Duration::from_secs(1800));
         assert_eq!(limits.silence, Duration::from_secs(400));
+    }
+
+    /// The block lives in `providers.json` under the same rule as every other
+    /// per-model fact: the file wins, the TOML has the same field in snake_case,
+    /// and both reach the `ProviderConfig` the turn is built from.
+    #[test]
+    fn model_sampling_is_read_from_providers_json_and_from_the_toml() {
+        let entry: blazer_common::llm::DirectProviderCatalogEntry = serde_json::from_str(
+            r#"{
+                "id": "local",
+                "baseUrl": "http://127.0.0.1:8081",
+                "provider": "llamacpp",
+                "defaultModel": "qwen4-35b-a3b",
+                "contextSize": 262144,
+                "modelSampling": {
+                    "qwen4-35b-a3b": {
+                        "thinking": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05 },
+                        "plain": { "temperature": 0.7, "presence_penalty": 1.5 }
+                    }
+                }
+            }"#,
+        )
+        .expect("the entry parses");
+
+        let config = LlmConfig::from_catalog_entry(&LlmConfig::default(), entry);
+        assert_eq!(
+            config.model_name.as_deref(),
+            Some("qwen4-35b-a3b"),
+            "the fixture must name the model the block is keyed by"
+        );
+        let thinking = config.model_sampling_for_active_model().for_mode(true);
+        assert_eq!(thinking.temperature, Some(1.0));
+        assert_eq!(thinking.top_k, Some(20));
+        assert_eq!(thinking.min_p, Some(0.05));
+
+        // And it survives the trip into the config a request is built from.
+        let provider = config.to_provider_config_for("local");
+        assert_eq!(
+            provider.model_sampling.for_mode(false).temperature,
+            Some(0.7)
+        );
+        assert_eq!(
+            provider.model_sampling.for_mode(false).presence_penalty,
+            Some(1.5)
+        );
+
+        // The TOML spells it snake_case; the same shape, one mode for both.
+        let toml_config: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+provider = "llamacpp"
+model_name = "qwen4-35b-a3b"
+context_size = 262144
+
+[model_sampling.qwen4-35b-a3b]
+temperature = 0.9
+top_k = 12
+"#,
+        )
+        .unwrap();
+        let mode = toml_config.model_sampling_for_active_model().for_mode(true);
+        assert_eq!(mode.temperature, Some(0.9));
+        assert_eq!(mode.top_k, Some(12));
+        assert_eq!(
+            toml_config
+                .model_sampling_for_active_model()
+                .for_mode(false)
+                .temperature,
+            Some(0.9),
+            "the shared block answers for both modes"
+        );
+    }
+
+    /// `modelTemperatures`/`modelTopP` are the same layer the block is: a file
+    /// written before this lot keeps meaning what it meant, and an explicit
+    /// block wins where both speak.
+    #[test]
+    fn the_older_per_model_maps_fill_the_block_and_lose_to_it() {
+        let legacy: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+model_name = "ornith-1.0-35b"
+context_size = 32768
+
+[model_temperatures]
+"ornith-1.0-35b" = 0.4
+
+[model_top_p]
+"ornith-1.0-35b" = 0.8
+"#,
+        )
+        .unwrap();
+        let block = legacy.model_sampling_for_active_model();
+        assert_eq!(block.for_mode(true).temperature, Some(0.4));
+        assert_eq!(block.for_mode(false).top_p, Some(0.8));
+
+        let both: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+model_name = "ornith-1.0-35b"
+context_size = 32768
+
+[model_temperatures]
+"ornith-1.0-35b" = 0.4
+
+[model_sampling."ornith-1.0-35b"]
+temperature = 0.65
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            both.model_sampling_for_active_model()
+                .for_mode(true)
+                .temperature,
+            Some(0.65)
+        );
     }
 
     #[test]

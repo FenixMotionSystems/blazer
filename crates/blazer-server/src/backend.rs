@@ -487,6 +487,14 @@ pub struct BackendProviderView {
     pub base_url: String,
     pub active_model: Option<String>,
     pub models: Vec<String>,
+    /// What this endpoint says it is serving right now (`/v1/models`), for the
+    /// one kind of provider whose catalogue goes stale on its own: a llama.cpp
+    /// started with a different `-m` keeps every model `providers.json` lists,
+    /// and nothing removes them. Absent when nobody answered, or when the
+    /// provider is not a local llama.cpp — a server that is down must not read
+    /// as one that serves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_models: Option<Vec<String>>,
     /// The subset of `models` that may be chosen as the chat model. `models`
     /// keeps every id (vision/embeddings routes need them); chat pickers read
     /// this one so an image/video/speech model never appears there.
@@ -620,6 +628,29 @@ async fn probe_props_caps(base_url: &str) -> blazer_common::reasoning::Reasoning
             Err(_) => blazer_common::reasoning::ReasoningCaps::default(),
         },
         Err(_) => blazer_common::reasoning::ReasoningCaps::default(),
+    }
+}
+
+/// Ask a local llama.cpp what it is serving, the one question its own
+/// `/v1/models` answers and its `providers.json` cannot.
+///
+/// Asked with the provider's own config — its key, its extra headers — because
+/// this is a request like every other one: a bare llama.cpp ignores the header,
+/// the same port behind a tunnel does not, and a probe that went out without it
+/// would report "nothing served" for a server that serves everything.
+///
+/// A short deadline on purpose: this runs while a snapshot is being built, and a
+/// model server that is not there is the ordinary case (the server starts before
+/// the models do). Any failure is `None` — nobody to ask is not an empty list.
+async fn probe_served_models(config: &blazer_common::llm::ProviderConfig) -> Option<Vec<String>> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        fetch_openai_compat_models(config),
+    )
+    .await
+    {
+        Ok(Ok(models)) => (!models.is_empty()).then_some(models),
+        _ => None,
     }
 }
 
@@ -977,6 +1008,12 @@ pub struct BackendManager {
     /// `/api/backend/valid-efforts` gets, without putting a `/props` timeout
     /// in front of every refresh.
     effort_caps: RwLock<BTreeMap<String, (std::time::Instant, blazer_common::reasoning::ReasoningCaps)>>,
+    /// What each local endpoint said it serves in `/v1/models`, with when it was
+    /// asked. Same shape and same reason as `effort_caps`: the snapshot runs on
+    /// every refresh, and a `providers.json` list that no longer matches the
+    /// server in front of it is what offered `inkling-2-mini` while llama-server
+    /// served `qwen4-35b-a3b` (06-12).
+    served_models: RwLock<BTreeMap<String, (std::time::Instant, Option<Vec<String>>)>>,
     /// Clients built for a (provider, model) pair other than the provider's
     /// configured one. Kept so a per-request model does not pay for a fresh
     /// connection pool on every turn.
@@ -1245,6 +1282,7 @@ impl BackendManager {
             reload_gate: tokio::sync::Mutex::new(()),
             slot_schedulers: RwLock::new(BTreeMap::new()),
             effort_caps: RwLock::new(BTreeMap::new()),
+            served_models: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -2189,6 +2227,61 @@ impl BackendManager {
         caps
     }
 
+    /// How long one `/v1/models` answer is reused. The model a llama-server was
+    /// started with does not change without a restart, and a minute keeps the
+    /// snapshot off the network on every refresh it serves.
+    const SERVED_MODELS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// What this endpoint says it is serving right now, asked once per provider
+    /// per [`Self::SERVED_MODELS_TTL`].
+    ///
+    /// Only a `llamacpp` endpoint is asked: it is the one whose catalogue is a
+    /// hand-written `providers.json` that survives the model it describes. `None`
+    /// when nothing answered — an endpoint that is down serves nothing *known*,
+    /// which is not the same as serving an empty list, and the web says neither.
+    pub async fn probed_served_models(&self, provider_id: &str) -> Option<Vec<String>> {
+        let target = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .filter(|runtime| runtime.config.provider == "llamacpp")
+                .map(|runtime| runtime.config.to_provider_config_for(provider_id))
+        };
+        let Some(config) = target else {
+            return None;
+        };
+        if let Some((asked_at, answer)) = self.served_models.read().await.get(provider_id) {
+            if asked_at.elapsed() < Self::SERVED_MODELS_TTL {
+                return answer.clone();
+            }
+        }
+        let answer = probe_served_models(&config).await;
+        self.served_models.write().await.insert(
+            provider_id.to_string(),
+            (std::time::Instant::now(), answer.clone()),
+        );
+        answer
+    }
+
+    /// The probed list of every provider the snapshot has to ask about.
+    async fn snapshot_served_models(&self) -> BTreeMap<String, Vec<String>> {
+        let ids: Vec<String> = {
+            let providers = self.providers.read().await;
+            providers
+                .iter()
+                .filter(|(_, runtime)| runtime.config.provider == "llamacpp")
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut served = BTreeMap::new();
+        for id in ids {
+            if let Some(models) = self.probed_served_models(&id).await {
+                served.insert(id, models);
+            }
+        }
+        served
+    }
+
     /// The probed caps of every provider the snapshot has to ask about.
     async fn snapshot_effort_caps(
         &self,
@@ -2213,6 +2306,7 @@ impl BackendManager {
         // must not cross an await. Only llama.cpp endpoints are asked; every
         // other provider keeps the default caps and the table it had.
         let effort_caps = self.snapshot_effort_caps().await;
+        let served_models = self.snapshot_served_models().await;
         let routes = self.route_handles().await?;
         let active_id = routes.agent.id.clone();
         let providers = self.providers.read().await;
@@ -2245,6 +2339,7 @@ impl BackendManager {
                     base_url: runtime.config.base_url.clone(),
                     active_model: runtime.config.model_name.clone(),
                     models: runtime.config.advertised_models(),
+                    served_models: served_models.get(id).cloned(),
                     chat_models,
                     model_types,
                     context_size: runtime.config.context_size_for_active_model(),
@@ -3233,6 +3328,7 @@ impl BackendManager {
                 slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
@@ -3289,6 +3385,7 @@ impl BackendManager {
                 slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
+                model_sampling: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
@@ -3927,6 +4024,7 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         slot_cache_max_gb: config.slot_cache_max_gb,
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
+        model_sampling: config.model_sampling.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
         model_tool_modes: config
             .model_tool_modes
@@ -4507,6 +4605,133 @@ pub(crate) mod tests {
             vision_supported: None,
             input_modalities: None,
         }
+    }
+
+    /// 06-12: the picker offered `inkling-2-mini` as the local provider's
+    /// active model while llama-server served `qwen4-35b-a3b`. What the endpoint
+    /// admits to serving now travels with the snapshot, so a surface can stop
+    /// offering a model that is not there.
+    #[tokio::test]
+    async fn the_snapshot_says_what_the_local_server_serves() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-served-models.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let base = fake_models_endpoint("200 OK", r#"{"data":[{"id":"qwen4-35b-a3b"}]}"#).await;
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut local = local_provider("Local", "inkling-2-mini");
+        local.base_url = base;
+        local.models = vec!["inkling-2-mini".into()];
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let provider = view.providers.iter().find(|p| p.id == "local").expect("local");
+        assert_eq!(
+            provider.served_models.as_deref(),
+            Some(["qwen4-35b-a3b".to_string()].as_slice()),
+            "the endpoint's own list, not the config's"
+        );
+        // The catalogue is not rewritten here: the ghost stays in `models`, and
+        // the surface is the one that stops offering it. Two places deciding
+        // what a server serves is one too many.
+        assert!(
+            provider.models.iter().any(|model| model == "inkling-2-mini"),
+            "the configured list is left as the person wrote it: {:?}",
+            provider.models
+        );
+    }
+
+    /// The probe is a request like any other: it carries the provider's key.
+    ///
+    /// A bare llama.cpp ignores the header, and the same port behind a tunnel
+    /// does not — without it the answer is a 401, which the probe reads as
+    /// "nothing served", and the web would hide every model of a server that is
+    /// up and working.
+    #[tokio::test]
+    async fn the_served_models_probe_carries_the_providers_key() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-served-key.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let (base, seen, upstream) =
+            spawn_models_upstream("200 OK", r#"{"data":[{"id":"qwen4-35b-a3b"}]}"#).await;
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut local = local_provider("Local", "inkling-2-mini");
+        local.base_url = base;
+        local.api_key = Some("sk-local".into());
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        upstream.abort();
+
+        let provider = view
+            .providers
+            .iter()
+            .find(|p| p.id == "local")
+            .expect("local");
+        assert_eq!(
+            provider.served_models.as_deref(),
+            Some(["qwen4-35b-a3b".to_string()].as_slice()),
+            "the fake server's list came back, so the request was answered"
+        );
+        let headers = seen.lock().unwrap().clone();
+        let asked = headers
+            .iter()
+            .find(|header| header.starts_with("/v1/models"))
+            .unwrap_or_else(|| panic!("the models endpoint was asked: {headers:?}"));
+        assert_eq!(
+            asked, "/v1/models Bearer sk-local",
+            "the probe goes out with the provider's key: {headers:?}"
+        );
+    }
+
+    /// A model server that has not started yet is the ordinary case: the answer
+    /// is absent, never an empty list — an empty list would hide a working
+    /// catalogue behind one failed probe.
+    #[tokio::test]
+    async fn a_local_server_that_does_not_answer_reports_nothing() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-no-answer.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        // Port 9 (discard) on loopback: nothing listens for this test.
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "inkling-2-mini"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let provider = view.providers.iter().find(|p| p.id == "local").expect("local");
+        assert_eq!(provider.served_models, None);
+    }
+
+    /// A provider reached over an API has no `/v1/models` to ask about its own
+    /// catalogue — its list is the account's, and the person's config is all
+    /// there is. Nobody asks it anything.
+    #[tokio::test]
+    async fn a_provider_over_an_api_is_not_asked_what_it_serves() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-cloud.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let base = fake_models_endpoint("200 OK", r#"{"data":[{"id":"algo"}]}"#).await;
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("cloud".into());
+        let mut cloud = local_provider("Cloud", "algo");
+        cloud.provider = "openai_compat".into();
+        cloud.base_url = base;
+        config.providers.insert("cloud".into(), cloud);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let provider = view.providers.iter().find(|p| p.id == "cloud").expect("cloud");
+        assert_eq!(provider.served_models, None);
     }
 
     fn manager_with_local_provider() -> BackendManager {
@@ -5375,6 +5600,39 @@ pub(crate) mod tests {
         .expect("builds");
         assert!(!deepseek.config.vision_supported_for_active_model());
         assert!(deepseek.config.context_size_for_active_model() >= 1_000_000);
+    }
+
+    /// The block survives the write side, which is the half that loses data
+    /// silently: a save builds the whole entry from memory, so a field the
+    /// builder does not copy is a field the next save from the web erases —
+    /// the same trap `model_context_sizes` fell into before.
+    #[test]
+    fn a_provider_save_keeps_the_model_sampling_block() {
+        let mut config = crate::config::LlmConfig::default();
+        let block: blazer_common::sampling::ModelSampling = serde_json::from_str(
+            r#"{"top_p": 0.95, "thinking": {"temperature": 1.0, "min_p": 0.05}}"#,
+        )
+        .expect("parses");
+        config
+            .model_sampling
+            .insert("qwen4-35b-a3b".to_string(), block.clone());
+
+        let entry = catalog_entry_from_config("local", &config);
+        let written = serde_json::to_value(&entry).expect("serializes");
+        assert_eq!(
+            written["modelSampling"]["qwen4-35b-a3b"]["thinking"]["min_p"],
+            serde_json::json!(0.05_f32),
+            "{written}"
+        );
+        assert_eq!(
+            written["modelSampling"]["qwen4-35b-a3b"]["top_p"],
+            serde_json::json!(0.95_f32),
+            "the shared block goes flat, as a person wrote it: {written}"
+        );
+
+        let read_back: blazer_common::llm::DirectProviderCatalogEntry =
+            serde_json::from_value(written).expect("reads back");
+        assert_eq!(read_back.model_sampling.get("qwen4-35b-a3b"), Some(&block));
     }
 
     #[tokio::test]
@@ -7850,6 +8108,7 @@ pub(crate) mod tests {
             base_url: String::new(),
             active_model: None,
             models: vec![],
+            served_models: None,
             chat_models: vec![],
             model_types: std::collections::BTreeMap::new(),
             context_size: 2048,

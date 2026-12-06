@@ -9,7 +9,7 @@
   import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { requestCompact, sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata, setChatMode } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
@@ -20,7 +20,7 @@
   import { fetchRecap } from '$lib/chat/recap';
   import { cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
   import { APP_HOST } from '$lib/runtime';
-  import type { ChatMode } from '$lib/chat/chatModes';
+  import { CHAT_MODES, CHAT_MODE_DESCRIPTION, type ChatMode } from '$lib/chat/chatModes';
   import { applySlashPick, moveSlashIndex, slashMenuItems, type SlashMenuItem } from '$lib/chat/slashMenu';
   import LibraryPicker from '$lib/components/chat/LibraryPicker.svelte';
   import { adoptLibraryItem } from '$lib/stores/library.svelte';
@@ -232,6 +232,8 @@
   // Mobile (≤768px): the whole toolbar (Adjuntar / Canvas / Investigar)
   // collapses into a single dropdown (spec §B1 "UX decision").
   let mobileToolsOpen = $state(false);
+  /** The permission-mode menu, which the chip in the toolbar opens. */
+  let modeMenuOpen = $state(false);
 
   /** Enter types a newline on a touch keyboard and sends on a physical one.
    *  Note this is NOT the ≤768px breakpoint the toolbar uses: that one is about
@@ -284,8 +286,16 @@
     input.click();
   }
 
+  /** The phone's toolbar has no room for a menu: the row steps to the next
+   *  mode, and its label already says which one is in force. */
+  function cycleChatMode() {
+    const at = CHAT_MODES.indexOf(app.chatMode);
+    setChatMode(CHAT_MODES[(at + 1) % CHAT_MODES.length] as ChatMode);
+  }
+
   function onDocClickMobileTools() {
     mobileToolsOpen = false;
+    modeMenuOpen = false;
   }
 
   // "Type anywhere" — when a printable key is pressed while no input/textarea/
@@ -638,13 +648,10 @@
           serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
         );
       },
-      // The mode the server applies to this chat's turns. In memory only: a
-      // reload goes back to `chat`, so a mode that stops asking is never
-      // inherited by the next time the tab is opened.
+      // The mode the server applies to this chat's turns: `auto` unless this
+      // window chose another, and remembered after a reload.
       currentChatMode: () => app.chatMode,
-      setChatMode: (m) => {
-        app.chatMode = m as ChatMode;
-      },
+      setChatMode: (m) => setChatMode(m as ChatMode),
       newChat: () => startNewChat(),
       // `/status`: the pair the next turn will carry, and the session's own
       // figures, measured by the server that holds the transcript.
@@ -967,6 +974,48 @@
           {copy.deepResearch}
         </button>
 
+        <!-- The permission mode of this conversation (`/mode`), where the TUI
+             keeps it: a chip that says what the next turn runs as. `auto` by
+             default, because the tools run in the runner's jail and asking for
+             each write in a sandbox bought nothing (06-12). -->
+        <div class="mode-picker desktop-tool">
+          <button
+            type="button"
+            class="canvas-btn mode-chip"
+            class:mode-loud={app.chatMode !== 'auto'}
+            title={copy.chatModeChipTitle}
+            aria-haspopup="listbox"
+            aria-expanded={modeMenuOpen}
+            onclick={(event) => { event.stopPropagation(); modeMenuOpen = !modeMenuOpen; }}
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor">
+              <path d="M8 1a3 3 0 0 0-3 3v3H4.5A1.5 1.5 0 0 0 3 8.5v5A1.5 1.5 0 0 0 4.5 15h7a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 11.5 7H11V4a3 3 0 0 0-3-3zm-1.5 3a1.5 1.5 0 1 1 3 0v3h-3z"/>
+            </svg>
+            {app.chatMode}
+          </button>
+          {#if modeMenuOpen}
+            <div class="mode-menu" role="listbox" aria-label={copy.chatModeTitle}>
+              {#each CHAT_MODES as mode (mode)}
+                <button
+                  type="button"
+                  class="mode-row"
+                  class:is-on={app.chatMode === mode}
+                  role="option"
+                  aria-selected={app.chatMode === mode}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    setChatMode(mode as ChatMode);
+                    modeMenuOpen = false;
+                  }}
+                >
+                  <span class="mode-name">{mode}</span>
+                  <span class="mode-desc">{CHAT_MODE_DESCRIPTION[mode][app.locale] ?? CHAT_MODE_DESCRIPTION[mode].es}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
         <!-- Mobile (≤768px): Adjuntar / Canvas / Investigar collapse here -->
         <div class="mobile-tools">
           <button
@@ -1008,6 +1057,15 @@
                   <rect x="9" y="9" width="5" height="5" rx="1" />
                 </svg>
                 {copy.canvas}
+              </button>
+              <button
+                class="mobile-tool-item"
+                onclick={() => { mobileToolsOpen = false; cycleChatMode(); }}
+              >
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M8 1a3 3 0 0 0-3 3v3H4.5A1.5 1.5 0 0 0 3 8.5v5A1.5 1.5 0 0 0 4.5 15h7a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 11.5 7H11V4a3 3 0 0 0-3-3zm-1.5 3a1.5 1.5 0 1 1 3 0v3h-3z"/>
+                </svg>
+                {copy.chatModeTitle}: {app.chatMode}
               </button>
               <button
                 class="mobile-tool-item"
@@ -1167,6 +1225,43 @@
   color: var(--accent);
 }
 .desktop-tool { display: inline-flex; }
+
+/* The permission-mode chip and its menu. Same family as the other toolbar
+   buttons; louder than `auto` when the mode asks more, so a conversation that
+   stops asking is visible at a glance. */
+.mode-picker { position: relative; }
+.mode-chip { text-transform: none; letter-spacing: 0.01em; }
+.mode-chip.mode-loud {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent);
+}
+/* Opens upward, like the phone's tools: the composer sits at the bottom edge. */
+.mode-menu {
+  position: absolute;
+  bottom: calc(100% + 8px); left: 0;
+  z-index: 40;
+  min-width: 230px;
+  padding: 4px;
+  display: flex; flex-direction: column; gap: 2px;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+.mode-row {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  padding: 6px 8px; border-radius: 7px;
+  background: transparent; border: 0;
+  color: var(--text-2); text-align: left;
+  font-family: inherit; font-size: 12px; cursor: pointer;
+}
+.mode-row:hover { background: var(--surface-2); }
+.mode-row.is-on { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.mode-name { font-weight: 600; color: var(--text); }
+.mode-desc { font-size: 11px; color: var(--text-3); }
 
 /* Mobile toolbar dropdown — hidden on desktop (unifying desktop into the
    dropdown is deferred on purpose, spec §B1). */

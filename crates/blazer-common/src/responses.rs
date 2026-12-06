@@ -1089,7 +1089,6 @@ impl LlmProvider for OpenAiResponsesClient {
         );
         let turn_state = input.turn_state.clone();
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
-        let temperature = input.temperature.or(self.config.temperature);
         // Per-turn wins over the model-wide setting (see ChatInput).
         let effort = input
             .reasoning_effort
@@ -1119,6 +1118,16 @@ impl LlmProvider for OpenAiResponsesClient {
             }
             _ => None,
         };
+        // The same chain every other client runs (see
+        // `ProviderConfig::turn_sampling`), then what this endpoint accepts.
+        // The Responses API reads `temperature` for a model that does not
+        // reason; a plan request, and every model the plan serves, reads
+        // nothing at all — the filter drops it and says so once.
+        let thinking = effort.is_some() || subscription;
+        let sampling = self
+            .config
+            .accepted_sampling(&model, self.config.turn_sampling(&model, &input, thinking));
+        let temperature = sampling.temperature;
 
         tokio::spawn(async move {
             let start = Instant::now();

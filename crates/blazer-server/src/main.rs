@@ -112,7 +112,7 @@ use backend_handlers::{
     update_backend_handler, update_backend_routes_handler, valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
-use config::Config;
+use config::{Config, ProviderSource};
 use file_handlers::{
     adopt_attachment_handler, asset_references_handler, delete_asset_handler,
     download_artifact_handler, download_file_handler, list_artifacts_handler, list_assets_handler,
@@ -2814,6 +2814,14 @@ async fn handle_socket(
                     .await
                     {
                         warn!("Error handling message: {}", e);
+                        // The order's session has to hear that it failed: the
+                        // tab wrote the message and would otherwise wait for an
+                        // answer that no turn will produce (lote 147).
+                        if let Some((session_id, frame)) =
+                            order_failed_frame(&text, &e.to_string())
+                        {
+                            let _ = state.live_sinks.deliver(&session_id, &frame, &tx).await;
+                        }
                     }
                 }
             }
@@ -3168,6 +3176,42 @@ fn append_runtime_context(mut system_prompt: String, runtime_context: Option<&st
     system_prompt
 }
 
+/// Where a conversation with a model of the person's own stays.
+///
+/// Blazer is self-hosted and one person's: when the conversation runs on a model
+/// served from their own machine (`llama-server`), the chat, its transcripts and
+/// the logs beside them never leave their server. So a key that appeared in the
+/// chat has not been published by appearing in it, and the model telling them it
+/// is «burned» is a false alarm about their own house (06-12). What does
+/// leave — a file they pass on, a page published, a connector's message — is
+/// still worth saying, and the note keeps that half.
+const LOCAL_PROVIDER_PRIVACY_NOTE: &str = "\
+## Where this conversation stays
+
+This conversation runs on a model served from the person's own machine, not from a company's API. The chat, its transcripts and the logs written beside them stay on their server: nothing said here was handed to a third party by being said. Do not tell them that a key, a password or a private detail is «burned», exposed or already leaked because it went through this chat — it did not leave the house, and saying it did is false.
+
+What does leave is what a step hands out of it: a file they download and pass on, a page published to a public address, a message or a change sent through a connector (mail, GitHub, storage), a query sent to a search engine. Say so plainly, before the step, naming what goes out; keep everything else between the two of you.";
+
+/// The privacy note for this turn, if it is a web chat over a model of the
+/// person's own.
+///
+/// `None` with a provider reached over an API: there the conversation does go to
+/// a third party, and a warning about what it means to put a key in a chat is
+/// the right one. `lan` counts as the person's own — their own machines, their
+/// own network — and reads as `local`.
+fn local_provider_privacy_note(
+    surface: ClientSurface,
+    workload: PromptWorkload,
+    designer: bool,
+    source: &ProviderSource,
+) -> Option<&'static str> {
+    if designer || surface != ClientSurface::Web || workload != PromptWorkload::Chat {
+        return None;
+    }
+    matches!(source, ProviderSource::Local | ProviderSource::Lan)
+        .then_some(LOCAL_PROVIDER_PRIVACY_NOTE)
+}
+
 /// Whether this turn gets a runner workspace: the bubblewrap jail, its guide
 /// and the attachments catalog that goes with it.
 ///
@@ -3283,6 +3327,43 @@ pub(crate) fn chat_order(
         return Err(OrderRefusal::CompactBusy);
     }
     Ok(ChatOrder::Compact)
+}
+
+/// Whether a turn carries anything at all: words, an uploaded attachment or a
+/// legacy inline one. An attachment alone is a message ("mira esto" not
+/// needed), and `/compact` is an order with no message behind it at all.
+pub(crate) fn is_empty_turn(
+    content: &str,
+    attachment_ids: &[String],
+    attachments: &[String],
+    compact: bool,
+) -> bool {
+    !compact && content.trim().is_empty() && attachment_ids.is_empty() && attachments.is_empty()
+}
+
+/// The frame that tells the chat an order was not carried out, addressed to the
+/// session the order named.
+///
+/// Every `?` inside `handle_client_message` used to end in a `tracing::warn!`
+/// and nowhere else: the person had written the message, the server had read
+/// the frame, and no answer and no error ever came back. The session id is read
+/// back from the frame itself, because the handler took the parsed message.
+pub(crate) fn order_failed_frame(text: &str, error: &str) -> Option<(String, ServerMessage)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let session_id = value.get("session_id")?.as_str()?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    Some((
+        session_id.to_string(),
+        ServerMessage::Error {
+            message: format!("The order could not be carried out: {error}"),
+            session_id: session_id.to_string(),
+            // A failure the chat already has words for keeps its own key; the
+            // rest travel as "the turn failed", which the chat also translates.
+            code: Some(chat_error_code(error).unwrap_or("turn_failed").to_string()),
+        },
+    ))
 }
 
 /// The frame that tells the Coder form its launch was refused.
@@ -4518,6 +4599,20 @@ async fn handle_client_message(
                 ));
                 return Ok(());
             }
+            // A turn with no words and no attachment asks nothing. The web's
+            // composer already disables Send for it; this is the door that
+            // costs a model call (18:59:59, five minutes for an empty message).
+            if is_empty_turn(&content, &attachment_ids, &attachments, compact) {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
+                        message: "Empty message: write something or attach a file.".to_string(),
+                        session_id: session_id.clone().unwrap_or_default(),
+                        code: Some("empty_message".to_string()),
+                    })?
+                    .into(),
+                ));
+                return Ok(());
+            }
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
             // A turn that carries no project still belongs to the one its
@@ -4547,6 +4642,16 @@ async fn handle_client_message(
             } else {
                 normalize_client_mode(mode.as_deref())
             };
+            // Whether the person named a mode for this turn (the composer's
+            // chip, `/mode`, or the tab's remembered choice) rather than the
+            // frame merely arriving without one. It decides whether the agent's
+            // profile may speak over them: a mode saved in an agent file is a
+            // default, never an override of the person's own answer to "how
+            // much do you want to be asked here".
+            let client_named_mode = mode
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|named| !named.is_empty());
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
@@ -5024,6 +5129,20 @@ async fn handle_client_message(
                 system_prompt = blazer_core::agent::designer::system_prompt();
             }
 
+            // 06-12: where this conversation goes, said by the prompt and only
+            // when it goes nowhere. A model of the person's own keeps the chat
+            // and its logs on their server, and a model told nothing about that
+            // reads a key in the conversation as one already leaked.
+            if let Some(note) = local_provider_privacy_note(
+                resolved_surface,
+                resolved_workload,
+                builder_mode || config_designer_mode,
+                &active_backend.config.source,
+            ) {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(note);
+            }
+
             // Web chat: ensure an isolated runner workspace for this session (if a
             // runner is configured) so workspace_exec runs in the sidecar's jail.
             // Profile hint: if the (first) user message looks like document/PDF
@@ -5312,7 +5431,12 @@ async fn handle_client_message(
                 _ => builder,
             };
             if let Some(ref agent) = project_agent {
-                if agent.permission_mode != PermissionMode::Default {
+                // The agent's own mode is a default for a turn that names none.
+                // With the chat's chip sending one, the person already answered
+                // the question the profile was answering — and a profile saved
+                // as `edit` used to make the chip look broken: every write asked
+                // in `auto` because this line put the profile back on top.
+                if !client_named_mode && agent.permission_mode != PermissionMode::Default {
                     builder = builder.permission_mode(agent.permission_mode.clone());
                 }
                 builder = builder.profile_generation_override(agent.generation.clone());
@@ -5433,7 +5557,11 @@ async fn handle_client_message(
                 blazer_core::agent::CompositeMcpExecutor::of(project_mcp, server_mcp)
             {
                 builder = builder.mcp_executor(executor.clone());
-                builder = builder.with_hook(Arc::new(McpDetectionHook::new(executor)));
+                // The agent of a web session is rebuilt on every turn, so its
+                // prompt already names the servers it was built with: the
+                // hook starts from "already told" and only reports changes
+                // (lote 148).
+                builder = builder.with_hook(Arc::new(McpDetectionHook::already_told(executor)));
             }
 
             let resolved_context_window =
@@ -5576,6 +5704,13 @@ async fn handle_client_message(
             } else {
                 let session_mgr = Arc::clone(&state.session_manager);
                 let sid = session_id.clone();
+                // Lote 147: a turn whose loop returns an error used to end with
+                // one line in the log and NOTHING on screen — no answer, no
+                // frame, and the tab kept waiting. The error is delivered to
+                // whoever watches the session, with a key the chat translates,
+                // so the message can be sent again.
+                let sinks = state.live_sinks.clone();
+                let error_tx = tx.clone();
                 tokio::spawn(async move {
                     let mut agent = agent;
                     let run_result = if native_vision_images.is_empty() {
@@ -5595,6 +5730,12 @@ async fn handle_client_message(
                     };
                     if let Err(e) = run_result {
                         warn!("Agent execution failed: {}", e);
+                        let frame = ServerMessage::Error {
+                            message: format!("The turn could not be completed: {e}"),
+                            session_id: sid.clone(),
+                            code: Some("turn_failed".to_string()),
+                        };
+                        let _ = sinks.deliver(&sid, &frame, &error_tx).await;
                     }
                     session_mgr.remove(&sid).await;
                 });
@@ -5865,13 +6006,20 @@ async fn handle_client_message(
                     }
 
                     // Deep Research card events ride ahead of the event that
-                    // produced them (the plan card precedes its gate ask).
+                    // produced them (the plan card precedes its gate ask). Every
+                    // device watching this conversation gets them, not only the
+                    // one that started the turn: the card is the run's state,
+                    // and the machine that opened the chat mid-run drew nothing.
                     for mut event in research_events {
                         if let ServerMessage::ResearchCard(card) = &mut event {
                             card.session_id = session_id_c.clone();
                         }
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let _ = tx_c.send(WsMessage::Text(json.into()));
+                        if let Err(e) = state_c
+                            .live_sinks
+                            .broadcast(&session_id_c, &event, &tx_c)
+                            .await
+                        {
+                            warn!("Failed to serialize a research event: {}", e);
                         }
                     }
 
@@ -5940,13 +6088,16 @@ async fn handle_client_message(
                                         &inner_sid,
                                     )
                                 {
-                                    let _ = inner_tx.send(WsMessage::Text(
-                                        serde_json::to_string(&ServerMessage::SessionUpdated {
-                                            session,
-                                        })
-                                        .unwrap_or_default()
-                                        .into(),
-                                    ));
+                                    // To every device watching: the title is the
+                                    // same news in all of them.
+                                    let _ = inner_state
+                                        .live_sinks
+                                        .broadcast(
+                                            &inner_sid,
+                                            &ServerMessage::SessionUpdated { session },
+                                            &inner_tx,
+                                        )
+                                        .await;
                                 }
                             });
                         }
@@ -5956,8 +6107,11 @@ async fn handle_client_message(
                     }
                 }
                 // The run is over: nothing more will be sent for this session,
-                // so stop holding a socket open in the map on its behalf.
-                state_c.live_sinks.release(&session_id_c).await;
+                // so there is nothing left to catch up on — the transcript has
+                // the reply. Whoever is still watching stays watching, or the
+                // next turn started from another device would reach only that
+                // device.
+                state_c.live_sinks.settle(&session_id_c).await;
                 state_c.session_manager.remove(&session_id_c).await;
             });
         }
@@ -7700,6 +7854,122 @@ mod compact_order_tests {
     }
 }
 
+/// A turn with nothing in it: the web chat accepted one (18:59:59) and spent a
+/// model turn on it. The refusal happens before the session is touched, and it
+/// travels with the key the chat translates.
+#[cfg(test)]
+mod empty_turn_tests {
+    use super::*;
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+    use axum::extract::ws::Message as WsMessage;
+
+    fn message(content: &str, attachment_ids: Vec<String>, compact: bool) -> ClientMessage {
+        ClientMessage::Message {
+            content: content.into(),
+            session_id: Some("s-empty".into()),
+            mode: None,
+            attachments: Vec::new(),
+            attachment_ids,
+            surface: None,
+            workload: None,
+            ephemeral: false,
+            client_context: None,
+            provider_id: None,
+            model: None,
+            builder_mode: false,
+            config_designer: false,
+            project: None,
+            agent_slug: None,
+            reasoning_effort: None,
+            deep_research: None,
+            compact,
+        }
+    }
+
+    #[test]
+    fn nothing_typed_and_nothing_attached_is_no_turn() {
+        assert!(is_empty_turn("", &[], &[], false));
+        assert!(is_empty_turn("  \n\t ", &[], &[], false));
+    }
+
+    #[test]
+    fn an_attachment_is_a_turn_of_its_own() {
+        assert!(!is_empty_turn("", &["f1".into()], &[], false));
+        assert!(!is_empty_turn(
+            "",
+            &[],
+            &["data:image/png;base64,AA".into()],
+            false
+        ));
+    }
+
+    #[test]
+    fn words_are_a_turn() {
+        assert!(!is_empty_turn("hola", &[], &[], false));
+    }
+
+    #[test]
+    fn a_compaction_carries_no_message_and_is_not_refused() {
+        assert!(!is_empty_turn("", &[], &[], true));
+    }
+
+    #[test]
+    fn a_handler_error_is_answered_in_the_session_that_asked() {
+        let frame = r#"{"type":"message","content":"hola","session_id":"s-9"}"#;
+        let (session_id, message) =
+            order_failed_frame(frame, "the provider is not configured").expect("an answer");
+        assert_eq!(session_id, "s-9");
+        match message {
+            ServerMessage::Error {
+                session_id,
+                code,
+                message,
+            } => {
+                assert_eq!(session_id, "s-9");
+                assert_eq!(code.as_deref(), Some("turn_failed"));
+                assert!(
+                    message.contains("the provider is not configured"),
+                    "{message}"
+                );
+            }
+            other => panic!("not an error frame: {other:?}"),
+        }
+        // Nothing to address, nothing to answer: a frame with no session is
+        // not silently redirected to whichever chat is open.
+        assert!(order_failed_frame(r#"{"type":"list_sessions"}"#, "boom").is_none());
+        assert!(order_failed_frame(r#"{"type":"message","session_id":"  "}"#, "boom").is_none());
+        assert!(order_failed_frame("not json", "boom").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_empty_turn_is_refused_with_the_key_the_chat_translates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tool_tx, _tool_rx) = mpsc::unbounded_channel();
+        let mut client_executes_tools = false;
+        handle_client_message(
+            &state,
+            message("   ", Vec::new(), false),
+            &tx,
+            &mut client_executes_tools,
+            &tool_tx,
+            None,
+        )
+        .await
+        .expect("the order is handled");
+
+        let frame = rx.try_recv().expect("the refusal answers the socket");
+        let WsMessage::Text(text) = frame else {
+            panic!("not a text frame: {frame:?}");
+        };
+        let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["code"], "empty_message");
+        assert_eq!(value["session_id"], "s-empty");
+    }
+}
+
 /// The compaction itself, end to end: a real agent, a real transcript and a
 /// provider that answers the summary. What the card then shows is `/status`'s
 /// business, and both read `compute_context_window_metrics`.
@@ -8115,5 +8385,72 @@ mod btw_http_tests {
             serde_json::to_value(reply).unwrap(),
             serde_json::json!({ "answer": "sí" })
         );
+    }
+}
+
+#[cfg(test)]
+mod privacy_note_tests {
+    use super::{local_provider_privacy_note, LOCAL_PROVIDER_PRIVACY_NOTE};
+    use crate::config::ProviderSource;
+    use blazer_common::{ClientSurface, PromptWorkload};
+
+    /// 06-12: a key that only passed through the chat was treated as
+    /// «burned». With the model on their own server it never left the house, and
+    /// the chat now says so.
+    #[test]
+    fn a_web_chat_on_the_persons_own_model_says_where_it_stays() {
+        for source in [ProviderSource::Local, ProviderSource::Lan] {
+            let note = local_provider_privacy_note(
+                ClientSurface::Web,
+                PromptWorkload::Chat,
+                false,
+                &source,
+            );
+            assert_eq!(
+                note,
+                Some(LOCAL_PROVIDER_PRIVACY_NOTE),
+                "{source:?} is the person's own: the chat keeps it"
+            );
+        }
+        // What the note has to say, in one place, so a rewrite cannot quietly
+        // drop the half that matters: the conversation stays, the delivery does
+        // not.
+        assert!(LOCAL_PROVIDER_PRIVACY_NOTE.contains("stay on their server"));
+        assert!(LOCAL_PROVIDER_PRIVACY_NOTE.contains("«burned»"));
+        assert!(LOCAL_PROVIDER_PRIVACY_NOTE.contains("What does leave"));
+    }
+
+    /// With an API the conversation DOES go to a third party: the warning is
+    /// right there, and the chat adds nothing.
+    #[test]
+    fn a_provider_reached_over_an_api_is_left_alone() {
+        assert_eq!(
+            local_provider_privacy_note(
+                ClientSurface::Web,
+                PromptWorkload::Chat,
+                false,
+                &ProviderSource::Cloud,
+            ),
+            None
+        );
+    }
+
+    /// The note is the web chat's. A coder job, a TUI session or either designer
+    /// has a different prompt and a different situation.
+    #[test]
+    fn only_the_web_chat_gets_it() {
+        let local = ProviderSource::Local;
+        for (surface, workload, designer) in [
+            (ClientSurface::Tui, PromptWorkload::Chat, false),
+            (ClientSurface::Web, PromptWorkload::Autonomous, false),
+            (ClientSurface::Web, PromptWorkload::Coding, false),
+            (ClientSurface::Web, PromptWorkload::Chat, true),
+        ] {
+            assert_eq!(
+                local_provider_privacy_note(surface, workload, designer, &local),
+                None,
+                "{surface:?}/{workload:?}/designer={designer} is not the web chat"
+            );
+        }
     }
 }

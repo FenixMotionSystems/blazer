@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 /// Shorter strings are words ("api_key", "tui"), not credentials, and redacting
 /// them would mangle ordinary output.
 const MIN_SECRET_LEN: usize = 12;
-const MASK: &str = "[credencial oculta]";
+/// What stands where a credential was. Public because the tool result path
+/// masks with the same words, so two holes never read as two different things.
+pub const MASK: &str = "[credencial oculta]";
 
 fn looks_like_a_secret(value: &str) -> bool {
     value.len() >= MIN_SECRET_LEN && !value.chars().any(char::is_whitespace)
@@ -185,7 +187,12 @@ const SHAPES: &[&str] = &[
     // Provider prefixes, the ones that are unmistakable: `sk-…` (OpenAI,
     // Anthropic, Mistral, DeepSeek), `fal-…`, GitHub, Slack, AWS, Google,
     // Hugging Face, Groq, NVIDIA.
-    r"\b(?:sk|pk|rk|fal|hf|gsk|nvapi|xox[abposr])-[A-Za-z0-9_-]{8,}",
+    //
+    // Twenty characters after the prefix, not eight: these patterns now run over
+    // every tool result, not only over a panel where a key is typed, and a
+    // short tail is a word — `sk-primary-button` in a stylesheet, `rk-header`
+    // in some config. A real key (`sk-or-v1-…`, `sk-proj-…`) is far longer.
+    r"\b(?:sk|pk|rk|fal|hf|gsk|nvapi|xox[abposr])-[A-Za-z0-9_-]{20,}",
     r"\bgithub_pat_[A-Za-z0-9_]{20,}",
     r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{20,}",
     r"\bAKIA[0-9A-Z]{16}\b",
@@ -361,6 +368,14 @@ mod tests {
         let (clean, holes) = redact_key_shapes(ordinary, "[clave quitada]");
         assert_eq!(clean, ordinary, "an ordinary sentence is not a credential");
         assert_eq!(holes, 0);
+
+        // These patterns now run over every tool result, so a word that only
+        // starts like a key must survive: a stylesheet read by the agent is not
+        // a place to leave `[credencial oculta]` in.
+        let css = ".sk-primary-button { color: red } .sk-header { color: blue }";
+        let (clean, holes) = redact_key_shapes(css, "[credencial oculta]");
+        assert_eq!(clean, css, "a short tail is a word, not a key");
+        assert_eq!(holes, 0);
     }
 
     /// The hole the caller chose is what stands in the place of the key, and a
@@ -411,5 +426,35 @@ mod tests {
             result.output
         );
         assert!(result.output.contains(MASK), "{}", result.output);
+    }
+
+    /// 06-12 19:00: the model printed a notebook cell to "see the
+    /// configuration" and the person's own OpenRouter key came out in the
+    /// reply, in the session log and in the tool output. Blazer had never seen
+    /// that key: it is in their notebook, not in the credential store. It is
+    /// caught by its shape now, wherever a tool brings it in from.
+    #[tokio::test]
+    async fn a_key_that_only_lives_in_the_persons_file_is_masked_too() {
+        let key = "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";
+        let dir = tempfile::tempdir().unwrap();
+        let notebook = dir.path().join("ejercicio.ipynb");
+        std::fs::write(&notebook, format!("CLAVE = \"{key}\"\n")).unwrap();
+
+        let executor = crate::tools::ToolExecutor::new();
+        let result = executor
+            .execute(
+                blazer_common::tools::ToolType::ReadFile,
+                json!({ "path": notebook.to_str().unwrap() }),
+            )
+            .await
+            .expect("the file is read");
+        assert!(
+            !result.output.contains(key),
+            "the key must not reach the model: {}",
+            result.output
+        );
+        assert!(result.output.contains(MASK), "{}", result.output);
+        // And what was around it is still readable.
+        assert!(result.output.contains("CLAVE"), "{}", result.output);
     }
 }

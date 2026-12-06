@@ -802,7 +802,8 @@ async fn run_coder_job_pipeline(
 
     if let Some(mgr) = state.mcp_manager.read().await.clone() {
         builder = builder.mcp_executor(mgr.clone());
-        builder = builder.with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mgr)));
+        builder =
+            builder.with_hook(Arc::new(blazer_mcp::McpDetectionHook::already_told(mgr)));
     }
 
     let repo_dir_clone = repo_dir.clone();

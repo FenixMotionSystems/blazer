@@ -42,6 +42,8 @@ export interface ModelRow {
   capabilities: Capability[];
   context?: number;
   price?: ModelPrice;
+  /** Whether the endpoint admits to serving it. Undefined when nobody asked. */
+  served?: boolean;
 }
 
 /**
@@ -132,6 +134,10 @@ export interface ProviderModelData {
   id: string;
   label?: string;
   activeModel?: string;
+  /** What the endpoint itself says it is serving right now (`/v1/models`), for
+   *  a local llama.cpp. Absent when nobody answered — a provider that is down
+   *  must not read as one that serves nothing. */
+  servedModels?: string[];
   visionSupported?: boolean;
   modelContextSizes?: Record<string, number>;
   modelMetadataSource?: Record<string, string>;
@@ -163,11 +169,13 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
     capabilities.unshift('vision');
   }
   const context = provider.modelContextSizes?.[model];
+  const served = servedState(provider, model);
   return {
     providerId: provider.id,
     providerLabel: provider.label || provider.id,
     id: model,
     source: provider.modelMetadataSource?.[model] ?? '',
+    ...(served === undefined ? {} : { served }),
     kind: listedKind(model, {
       declared: provider.modelTypes?.[model],
       capabilities: declaredCapabilities,
@@ -178,9 +186,41 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
   };
 }
 
-/** Las filas con las que se puede charlar: las únicas que el modal enseña. */
+/**
+ * Whether the endpoint admits to serving this model, or nothing when nobody
+ * asked.
+ *
+ * A llama-server that was restarted with another `-m` keeps every model its
+ * `providers.json` lists: nothing removes them, and the picker went on offering
+ * `inkling-2-mini` as the local provider's active model while the server served
+ * `qwen4-35b-a3b` (06-12). An empty `servedModels` is a server that did not
+ * answer, not one that serves nothing — saying «nothing» there would hide a
+ * working catalogue behind one failed probe.
+ */
+export function servedState(provider: ProviderModelData, model: string): boolean | undefined {
+  const served = provider.servedModels;
+  if (!served?.length) return undefined;
+  return served.includes(model);
+}
+
+/**
+ * The saved active model, when the endpoint says it does not serve it. What to
+ * offer instead comes along, so the notice can name a way out.
+ */
+export function activeModelMissing(
+  provider: ProviderModelData,
+): { active: string; served: string[] } | null {
+  const active = provider.activeModel?.trim();
+  if (!active || servedState(provider, active) !== false) return null;
+  return { active, served: [...(provider.servedModels ?? [])] };
+}
+
+/** Las filas con las que se puede charlar: las únicas que el modal enseña.
+ *
+ *  A row the endpoint says it does not serve is not one of them: offering it is
+ *  offering a call that cannot work. «Mostrar todos» still shows it, badged. */
 export function chatModelRows(rows: ModelRow[]): ModelRow[] {
-  return rows.filter((row) => row.kind === 'chat');
+  return rows.filter((row) => row.kind === 'chat' && row.served !== false);
 }
 
 /** La lista que dibuja el modal: solo las de chat, o todas si se piden todas. */

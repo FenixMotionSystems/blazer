@@ -61,6 +61,10 @@ export interface BackendProvider {
   baseUrl:          string;
   activeModel?:     string;
   models:           string[];
+  /** What the endpoint itself says it is serving right now (`/v1/models`), for a
+   *  local llama.cpp: the one catalogue that outlives the model it describes.
+   *  Absent when nobody answered, which is not the same as serving nothing. */
+  servedModels?:    string[];
   visionSupported:  boolean;
   /** True when ANY of the provider's models supports vision (not just the active one). */
   visionCapable?:   boolean;

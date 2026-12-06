@@ -5,15 +5,17 @@
   import { copyFor } from '$lib/i18n';
   import { copyText } from '$lib/clipboard';
   import { app, openReportCanvas, awaitingUserGate } from '$lib/stores/app.svelte';
-  import { ws } from '$lib/stores/ws.svelte';
+  import { ws, retryUserMessage } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
   import { downloadFileName, matchArtifactLink } from '$lib/artifactLinks';
+  import { attachmentFromHref, turnAttachments, withAttachmentLinks } from '$lib/attachmentRefs';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
   import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
+  import { visibleAnswerText } from '$lib/visibleText';
   import { runningToolCall, formatToolProgress, secondsSince } from '$lib/toolProgress';
   import Citations from './Citations.svelte';
   import GenerationCard from './GenerationCard.svelte';
@@ -176,10 +178,32 @@
   function handleContentClick(event: MouseEvent, msg: ChatMessage) {
     const anchor = (event.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null;
     if (!anchor) return;
+    // A file of this turn the reply pointed at (`[Image 1]`, its own name): the
+    // same chip, opened the same way.
+    const attachment = attachmentFromHref(anchor.getAttribute('href'), turnAttachments(messages, msgIndex(msg)));
+    if (attachment) {
+      event.preventDefault();
+      clickAtt(attachment);
+      return;
+    }
     const match = matchArtifactLink(anchor.getAttribute('href'), msg.attachments);
     if (!match) return;
     event.preventDefault();
     clickAtt(match);
+  }
+
+  /** Where a message sits in the transcript: the attachments of a turn hang off
+   *  the user message above it, and that is the numbering a marker uses. */
+  function msgIndex(msg: ChatMessage): number {
+    return messages.indexOf(msg);
+  }
+
+  /** The reply as markdown, with the files it names already linked. */
+  function contentWithAttachmentLinks(msg: ChatMessage): string {
+    return withAttachmentLinks(
+      displayContent(msg),
+      turnAttachments(messages, msgIndex(msg)),
+    );
   }
 
   type CanvasCardInfo = {
@@ -254,6 +278,11 @@
       c = c.replace(/^\[CANVAS_ACTIVE\]\s*/, '');
     }
     c = c.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '');
+    // The stored answer carries the `<tool_call>` block the model re-reads on
+    // the next turn; the call itself is already a tool card. Hide it here, not
+    // in the store: the block may still be arriving (the same call runs on
+    // every chunk, and holds back a half tag), and a reload must hide it too.
+    if (msg.role === 'assistant') c = visibleAnswerText(c);
     return c.trim();
   }
 
@@ -487,7 +516,7 @@
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="bubble" onclick={(e) => handleContentClick(e, msg)}>
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderContent(displayContent(msg))}
+              {@html renderContent(contentWithAttachmentLinks(msg))}
             </div>
           {/if}
         {/if}
@@ -498,9 +527,16 @@
               <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
                 <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7.25 4.5a.75.75 0 0 1 1.5 0v4a.75.75 0 0 1-1.5 0v-4zM8 11.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
               </svg>
-              <span>{copy.providerError}</span>
+              <span>{msg.role === 'user' ? copy.sendFailed : copy.providerError}</span>
             </div>
             <div class="error-bubble-body">{msg.errorText}</div>
+            {#if msg.role === 'user'}
+              <!-- The message never left, or the turn it started never said
+                   anything: the same words go out again, in the same bubble. -->
+              <button class="error-retry" onclick={() => retryUserMessage(msg.id)}>
+                {copy.retrySend}
+              </button>
+            {/if}
           </div>
         {/if}
 
@@ -1353,6 +1389,21 @@
   max-height: 200px;
   overflow: auto;
 }
+/* The retry beside the sentence: same words, same bubble, one more try. */
+.error-retry {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 12px 10px;
+  padding: 5px 12px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.error-retry:hover { background: rgba(248, 113, 113, 0.14); }
 
 :global(.md-hr) {
   border: none;
