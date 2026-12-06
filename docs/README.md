@@ -75,6 +75,9 @@ in the project's private repository, and nothing below points at them.
 - [`remote-control.md`](remote-control.md) — `/remote`: offering a TUI session to
   the web, what the browser can do with it, the copy that survives the TUI
   (`/remote keep`), and the hand-over (`/take`)
+- [`peers.md`](peers.md) — sessions leaving each other messages: the
+  `list_sessions` and `send_message` tools, the `[peers] remote` policy for
+  messages from another machine, and the `/peers` held screen
 
 ## Guides
 
