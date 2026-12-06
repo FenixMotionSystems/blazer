@@ -112,7 +112,12 @@ fn own_cgroup_dir() -> Option<PathBuf> {
 /// The probe folder is unique per call: two jail commands run at once (the
 /// runner serves several workspaces, and the tests run in parallel), and a
 /// shared name made one of them see the other's folder and give up on the cap.
-fn prepare_base(base: &Path) -> bool {
+///
+/// The folder it used comes back with the answer: that is the only folder a
+/// caller may talk about. The rest of the machine's `blazer-probe-*` belongs to
+/// other probes running at the same moment, and counting those as leftovers is
+/// what made a test fail for a probe that had cleaned up perfectly (06-12).
+fn probe_base(base: &Path) -> (bool, PathBuf) {
     static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let our_dir = base.join(format!(
         "blazer-probe-{}-{}",
@@ -120,7 +125,7 @@ fn prepare_base(base: &Path) -> bool {
         PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     if std::fs::create_dir_all(&our_dir).is_err() {
-        return false;
+        return (false, our_dir);
     }
     // Controllers must be enabled in OUR subtree_control before children can
     // use them; failures here just mean they were enabled already or are
@@ -130,7 +135,13 @@ fn prepare_base(base: &Path) -> bool {
     let ok = std::fs::create_dir(&probe).is_ok() && probe.join("memory.max").exists();
     let _ = std::fs::remove_dir(&probe);
     let _ = std::fs::remove_dir(&our_dir);
-    ok
+    (ok, our_dir)
+}
+
+/// Whether a cgroup can be created under `base` with the controllers the caps
+/// need.
+fn prepare_base(base: &Path) -> bool {
+    probe_base(base).0
 }
 
 /// A machine that does not delegate a cgroup fails on every run, so its warning
@@ -270,6 +281,24 @@ fn counter(path: &Path, name: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// A probe of every candidate root, until one of them can hold a capped
+/// cgroup: the answer, and the folders the probe used on the way (each is
+/// removed before this returns). A test reads the folders so it can check the
+/// probe cleaned up the folders it made — not that the machine has no
+/// `blazer-probe-*`, which another probe at the same time still owns.
+#[cfg(test)]
+pub fn probe_availability() -> (bool, Vec<PathBuf>) {
+    let mut used = Vec::new();
+    for base in candidate_roots() {
+        let (capped, dir) = probe_base(&base);
+        used.push(dir);
+        if capped {
+            return (true, used);
+        }
+    }
+    (false, used)
+}
+
 /// Whether this machine lets the runner create a capped cgroup at all.
 ///
 /// Tests use it to skip with a loud line instead of asserting on a cap that
@@ -277,7 +306,7 @@ fn counter(path: &Path, name: &str) -> u64 {
 /// "the folder exists" is not the same as "the controller is here".
 #[cfg(test)]
 pub fn available() -> bool {
-    candidate_roots().iter().any(|base| prepare_base(base))
+    probe_availability().0
 }
 
 #[cfg(test)]
@@ -330,37 +359,28 @@ mod tests {
     /// The probe is the test's own skip condition, so it has to be honest: it
     /// must not leave the probe folders behind.
     ///
-    /// A second probe can be running at the same time — another worktree,
-    /// another Vibe, this suite with threads — and its folder is not a leftover
-    /// of ours. On 06-12, while 114/116/117 were merged, counting every
-    /// `blazer-probe-*` on the machine failed the test once for a probe that had
-    /// cleaned up perfectly.
+    /// Only the folders *this* call made are the test's business. A second probe
+    /// can be running at the same time — another worktree, another Vibe, this
+    /// suite with threads — and its folder is not a leftover of ours: counting
+    /// every `blazer-probe-*` on the machine (what this test did until 06-12)
+    /// failed for a probe that had cleaned up perfectly, once, while 114/116/117
+    /// were merged.
     #[test]
     fn the_probe_cleans_up_after_itself() {
-        let leftovers = || {
-            candidate_roots()
-                .into_iter()
-                .flat_map(|base| std::fs::read_dir(base).ok().into_iter().flatten())
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("blazer-probe-")
-                })
-                .count()
-        };
         let Some(base) = a_writable_base() else {
             eprintln!("skip: this machine lets no folder into cgroupfs");
             return;
         };
-        let before = leftovers();
         // The other probe starts: its folder lives as long as it works.
         let someone_else = base.join(format!("blazer-probe-{}-someone-else", std::process::id()));
         std::fs::create_dir(&someone_else).unwrap();
-        let _ = available();
-        let after = leftovers();
+        let (_, ours) = probe_availability();
+        let kept: Vec<&PathBuf> = ours.iter().filter(|dir| dir.exists()).collect();
         let _ = std::fs::remove_dir(&someone_else);
-        assert_eq!(before, after, "the probe left a folder behind");
+        assert!(kept.is_empty(), "the probe left {kept:?} behind");
+        assert!(
+            !ours.is_empty(),
+            "a probe always says which folder it used"
+        );
     }
 }
