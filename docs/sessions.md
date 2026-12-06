@@ -43,6 +43,12 @@ picker, where the row they act on is the one under the cursor.
 The picker lists this project's sessions, newest first, with the title, when it
 was last saved and a preview. The session you are in is the highlighted row.
 
+**The agents the MCP starts are not in this list.** `blazer mcp` runs them for
+whoever called `agent_start`, and they are throwaway: local, never offered for
+remote control, and read where they belong, with the MCP's own `agent_list` and
+`agent_read`. The subtitle says how many were left apart — not lost, only out of
+the way.
+
 | Key | What it does |
 |---|---|
 | type | Filters the list; the box takes a regular expression |
