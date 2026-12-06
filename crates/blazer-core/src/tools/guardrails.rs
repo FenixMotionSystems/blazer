@@ -180,6 +180,47 @@ fn protected_subtrees(ctx: &GuardContext) -> Vec<PathBuf> {
     out
 }
 
+/// The places under `home` the YOLO jail must not mount at all (P5, lote 105).
+///
+/// It is the same list this module already refuses to write and, for the
+/// credential store, to read: `~/.ssh`, `~/.gnupg`, `~/.blazer/auth.json`,
+/// `~/.codex/auth.json`, the `*.env` beside them, and the store
+/// `BLAZER_AUTH_FILE` may have moved elsewhere. Kept here, next to the
+/// predicates that decide them, so the jail and the guardrails cannot drift
+/// apart: a key folder protected by one and mounted by the other would be a
+/// hole with two owners.
+pub fn unmounted_in_jail(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for name in [".ssh", ".gnupg"] {
+        let path = home.join(name);
+        if path.exists() {
+            out.push(path);
+        }
+    }
+    for name in [".blazer", ".codex"] {
+        let dir = home.join(name);
+        let store = dir.join("auth.json");
+        if is_credential_store(&store) && store.exists() {
+            out.push(store);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_credential_store(&path) && path.exists() {
+                out.push(path);
+            }
+        }
+    }
+    if let Some(store) = blazer_common::auth::auth_store_path() {
+        if is_credential_store(&store) && store.exists() && !out.contains(&store) {
+            out.push(store);
+        }
+    }
+    out
+}
+
 fn protected_roots(ctx: &GuardContext) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/"), PathBuf::from("/home")];
     if cfg!(windows) {

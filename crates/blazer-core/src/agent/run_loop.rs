@@ -4028,6 +4028,12 @@ impl Agent {
                             } else {
                                 (call.arguments.clone(), None, None)
                             };
+                        // P5: the jail `bash` and `supershell_spawn` run in
+                        // depends on the mode, and the person can change it
+                        // between calls. Stamped here, at the one place every
+                        // call goes through.
+                        self.tool_executor
+                            .set_permission_mode(self.permission_mode.clone());
                         let result = match edited_refusal {
                             Some(reason) => Err(anyhow::anyhow!(reason)),
                             None => {
@@ -18516,10 +18522,15 @@ mod auto_reviewer_tests {
         std::fs::canonicalize(&dir).unwrap()
     }
 
-    /// `echo` writes one line into a file outside the workspace: classified
-    /// High (a write outside), and harmless wherever it lands.
+    /// High because it leaves the machine, and cheap because a folder with no
+    /// remote fails at once: `git push`.
+    ///
+    /// The write is the proof the call really ran, and since lote 105c it has to
+    /// be **inside** the agent's folder: `auto` runs in the jail, where a write
+    /// outside is refused — that is the jail doing its job, not the reviewer —
+    /// so a marker outside would say nothing about whether the call ran.
     fn high_command(marker: &std::path::Path) -> String {
-        format!("echo revisor-si > {}", marker.display())
+        format!("git push 2>/dev/null; echo revisor-si > {}", marker.display())
     }
 
     /// Rejects every approval request the turn makes and counts them, so the
@@ -18626,13 +18637,94 @@ mod auto_reviewer_tests {
         std::fs::remove_dir_all(&scratch).ok();
     }
 
+    /// Lote 105c, task `git-remoto`: in `auto` a `git push` is High, so the
+    /// reviewer sees it before anything leaves the machine, and a block stops
+    /// it. This is the whole chain in one test — classifier, matrix, reviewer —
+    /// because the jail is not what protects this one: the credentials are the
+    /// person's, and the reviewer is the only one looking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_git_push_in_auto_is_high_and_the_reviewer_blocks_it() {
+        let ws = tempfile::tempdir().unwrap();
+        let proyecto = ws.path().join("proyecto");
+        std::fs::create_dir_all(&proyecto).unwrap();
+        let remote = ws.path().join("remoto.git");
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(ws.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(&proyecto, &["init", "-q", "-b", "main"]);
+        std::fs::write(proyecto.join("a.txt"), "x").unwrap();
+        git(&proyecto, &["add", "a.txt"]);
+        git(&proyecto, &["commit", "-q", "-m", "uno"]);
+
+        let command = format!("git push {} HEAD:refs/heads/revisado", remote.display());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call("c1", "bash", serde_json::json!({ "command": command })),
+            vec![
+                StreamEvent::Token {
+                    content: "vale".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::blocking();
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id("review-push".into())
+            .workspace_dir(proyecto.clone())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("sube los cambios".into(), vec![])
+            .await
+            .unwrap();
+
+        let seen = reviewer.seen();
+        assert_eq!(seen.len(), 1, "the reviewer judged the push once");
+        assert!(
+            seen[0].arguments.to_string().contains("git push"),
+            "it is the push it judged: {:?}",
+            seen[0].arguments
+        );
+        let arrived = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "refs/heads/revisado"])
+            .current_dir(&remote)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        assert!(!arrived, "a blocked push must not leave the machine");
+    }
+
     /// El revisor deja pasar → la acción se ejecuta sin preguntar.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reviewer_allow_lets_the_action_run_without_asking() {
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         let scratch = scratch_dir("allow");
-        let marker = scratch.join("marker.txt");
+        // Inside the agent's folder: `auto` is jailed now (105c), and the write
+        // outside it would be refused by the jail rather than by the reviewer.
+        let marker = ws.path().join("proyecto").join("marker.txt");
         let provider = Arc::new(ScriptedProvider::new(vec![
             one_call(
                 "c1",
@@ -19007,12 +19099,16 @@ mod auto_reviewer_tests {
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         let scratch = scratch_dir("yolo");
         let marker = scratch.join("marker.txt");
+        // The outside write is what makes the call worth reviewing; the inside
+        // one is the proof it really ran (see the assertions below).
+        let inside = ws.path().join("proyecto").join("corrio.txt");
+        let command = format!(
+            "echo revisor-si > {}; echo dentro > {}",
+            marker.display(),
+            inside.display()
+        );
         let provider = Arc::new(ScriptedProvider::new(vec![
-            one_call(
-                "c1",
-                "bash",
-                serde_json::json!({ "command": high_command(&marker) }),
-            ),
+            one_call("c1", "bash", serde_json::json!({ "command": command })),
             vec![
                 StreamEvent::Token {
                     content: "hecho".into(),
@@ -19038,7 +19134,14 @@ mod auto_reviewer_tests {
             .await
             .unwrap();
 
-        assert!(marker.exists(), "yolo runs it");
+        // Since lote 105c `yolo` has no jail (decision of 06-12): it is
+        // everything approved and no cage, so the write outside the folder goes
+        // through too — that is what makes this call High, and no one is asked.
+        assert!(inside.exists(), "yolo runs it");
+        assert!(
+            marker.exists(),
+            "yolo has no jail: a write outside the folder goes through"
+        );
         assert!(reviewer.seen().is_empty(), "and never calls the reviewer");
         std::fs::remove_dir_all(&scratch).ok();
     }
@@ -19050,7 +19153,9 @@ mod auto_reviewer_tests {
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         let scratch = scratch_dir("no-reviewer");
-        let marker = scratch.join("marker.txt");
+        // Inside the agent's folder: `auto` is jailed now (105c), and the write
+        // outside it would be refused by the jail rather than by the reviewer.
+        let marker = ws.path().join("proyecto").join("marker.txt");
         let provider = Arc::new(ScriptedProvider::new(vec![
             one_call(
                 "c1",
@@ -19824,13 +19929,19 @@ mod subagent_policy_tests {
         ] {
             let ws = tempfile::tempdir_in(home_dir()).unwrap();
             std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
-            let outside = tempfile::tempdir_in(home_dir()).unwrap();
-            let marker = outside.path().join("dentro-del-encargo.txt");
+            // The action leaves the machine (`git push`), so it is off the
+            // child's list and the reviewer has to judge it against the brief.
+            // The write is the proof it ran, inside the folder: a child runs in
+            // `auto`, which since lote 105c runs in the jail (a write outside it
+            // would be refused by the jail and prove nothing).
+            let marker = ws.path().join("proyecto").join("dentro-del-encargo.txt");
             let provider = Arc::new(ScriptedProvider::new(vec![
                 super::native_loop_tests::one_call(
                     "c1",
                     "bash",
-                    serde_json::json!({ "command": format!("echo vale > {}", marker.display()) }),
+                    serde_json::json!({
+                        "command": format!("git push 2>/dev/null; echo vale > {}", marker.display())
+                    }),
                 ),
                 vec![
                     StreamEvent::Token {
@@ -19883,7 +19994,6 @@ mod subagent_policy_tests {
                 seen[0].person_messages.is_empty(),
                 "a child's review carries the brief, not the person's turn ({mode:?})"
             );
-            let _ = std::fs::remove_dir_all(&outside);
             let _ = std::fs::remove_dir_all(&ws);
         }
     }
@@ -20070,6 +20180,13 @@ mod subagent_policy_tests {
     /// Lote 87, tarea 3 — the person's own `allow` rule is the door for what a
     /// child's list does not cover: their turn would not have asked either, so
     /// the child leans on the same rule instead of being refused.
+    ///
+    /// The action leaves the machine (`git push`), so it does not fit the
+    /// child's list and no reviewer can vouch for it; only the rule can. The
+    /// push has no remote, so it fails at once, and the write is the proof the
+    /// call ran — inside the folder, because since lote 105c a child runs in
+    /// `auto` and `auto` runs in the jail (a write outside it would be refused
+    /// by the jail rather than by the policy).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_persons_own_rule_lets_a_child_do_what_it_allows() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
@@ -20077,16 +20194,19 @@ mod subagent_policy_tests {
         std::fs::create_dir_all(ws.path().join(".blazer")).unwrap();
         std::fs::write(
             ws.path().join(".blazer").join("permissions.json"),
-            r#"{"allow": ["bash(echo*)"]}"#,
+            // Both parts of the line: an `allow` only speaks for a compound
+            // command when every part of it is covered.
+            r#"{"allow": ["bash(git push*)", "bash(echo*)"]}"#,
         )
         .unwrap();
-        let outside = tempfile::tempdir_in(home_dir()).unwrap();
-        let marker = outside.path().join("permitido.txt");
+        let marker = ws.path().join("permitido.txt");
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo vale > {}", marker.display()) }),
+                serde_json::json!({
+                    "command": format!("git push 2>/dev/null; echo vale > {}", marker.display())
+                }),
             ),
             vec![
                 StreamEvent::Token {
@@ -21445,6 +21565,89 @@ mod plan_mode_tests {
         assert!(
             reasons.is_empty(),
             "the todo list is session state and must run: {reasons:?}"
+        );
+    }
+}
+
+/// P5 (lotes 105 and 105c): the jail is reached through the mode. Setting it on
+/// the tool executor is the run loop's job, and this is what proves the wiring:
+/// an `auto` turn's `bash` runs with the person's home read-only, and a `yolo`
+/// turn's does not, because `yolo` is everything approved with no cage.
+#[cfg(test)]
+mod auto_jail_tests {
+    use super::native_loop_tests::{done, one_call, ScriptedProvider};
+    use super::*;
+    use crate::test_support::blazer_home_guard;
+
+    /// Read-only probe: it says what `~` is and, if it ever manages to write
+    /// (no jail), it takes its own file away, so a broken run leaves the
+    /// person's home exactly as it found it.
+    const PROBE: &str = "if touch \"$HOME/blazer-jaula-probe\" 2>/dev/null; then \
+         echo HOME_WRITABLE; rm -f \"$HOME/blazer-jaula-probe\"; \
+         else echo HOME_READ_ONLY; fi > respuesta.txt";
+
+    async fn run_a_turn(mode: PermissionMode, session: &str) -> (tempfile::TempDir, String) {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call("c1", "bash", serde_json::json!({ "command": PROBE })),
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(session.into())
+            .workspace_dir(ws.path().join("proyecto"))
+            .permission_mode(mode)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("mira dónde puedes escribir".into(), vec![])
+            .await
+            .unwrap();
+        let answer = std::fs::read_to_string(ws.path().join("proyecto/respuesta.txt"))
+            .unwrap_or_else(|error| panic!("the command left no answer: {error}"));
+        (ws, answer)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_auto_turn_runs_its_command_inside_the_jail() {
+        if !blazer_common::sandbox::bubblewrap_supported() {
+            eprintln!(
+                "skipped: no bwrap on this machine, so there is no jail to test. \
+                 Install bubblewrap to run this one."
+            );
+            return;
+        }
+        let _home = blazer_home_guard();
+        let (_ws, answer) = run_a_turn(PermissionMode::BypassPermissions, "auto-jail").await;
+        assert!(
+            answer.contains("HOME_READ_ONLY"),
+            "auto must run inside the jail, where the home is read-only: {answer}"
+        );
+        assert!(
+            !blazer_common::env::home_dir().unwrap_or_default().join("blazer-jaula-probe").exists(),
+            "nothing may be left in the person's home"
+        );
+    }
+
+    /// The other side of the same coin, and the decision of 06-12 in one
+    /// assertion: the same turn in `yolo` runs as outside, so the probe can
+    /// write and takes its file away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_yolo_turn_runs_its_command_outside_the_jail() {
+        let _home = blazer_home_guard();
+        let (_ws, answer) = run_a_turn(PermissionMode::Yolo, "yolo-jail").await;
+        assert!(
+            answer.contains("HOME_WRITABLE"),
+            "yolo runs as outside, without bwrap: {answer}"
         );
     }
 }

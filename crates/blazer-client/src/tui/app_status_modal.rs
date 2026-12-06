@@ -83,10 +83,11 @@ pub struct StatusReport {
     // escalation to the person.
     pub reviewer: Option<String>,
     pub review_blocks: u32,
-    // `yolo` on a machine with no jail: the one sentence the mode owes there,
-    // for as long as it lasts. The card that said it once is gone
-    // (`jail_notice`, §5.2 of lot 102's report).
-    pub yolo_without_a_jail: bool,
+    /// P5 (105c): the jail `auto` runs its commands in. `None` when this
+    /// session is in another mode — the jail is `auto`'s, and `/status` says
+    /// nothing about a jail that is not supposed to be there. `yolo` has none by
+    /// decision: everything approved and no cage.
+    pub auto_jail: Option<blazer_core::tools::jail::JailStatus>,
 }
 
 #[derive(Clone)]
@@ -120,6 +121,18 @@ impl App {
     /// point the reviewer counters at a tempdir instead of the person's real
     /// one — the same seam `/goal` uses.
     pub(super) fn build_status_report_in(&self, sessions_dir: &std::path::Path) -> StatusReport {
+        let jail = blazer_core::tools::jail::status();
+        self.build_status_report_with(sessions_dir, &jail)
+    }
+
+    /// [`build_status_report_in`] with the jail's answer as an argument: the
+    /// probe is cached process-wide, and a test has to be able to show the
+    /// portrait of a machine without bwrap.
+    pub(super) fn build_status_report_with(
+        &self,
+        sessions_dir: &std::path::Path,
+        jail_status: &blazer_core::tools::jail::JailStatus,
+    ) -> StatusReport {
         // The pair the turn is actually sent with — the same one the header
         // and the relay request use. This row used to read the local
         // `[connection]` in every mode, so in server mode it announced the
@@ -232,7 +245,14 @@ impl App {
             calls: self.recent_call_lines(6),
             reviewer,
             review_blocks,
-            yolo_without_a_jail: self.display_mode_name() == "yolo" && self.host.has_no_jail(),
+            auto_jail: self
+                .active_session()
+                .map(|session| session.mode.clone())
+                .filter(|mode| {
+                    super::session_mode::permission_mode_for(mode)
+                        == blazer_core::PermissionMode::BypassPermissions
+                })
+                .map(|_| jail_status.clone()),
         }
     }
 }
@@ -313,6 +333,7 @@ fn build_status_lines(
     inner_width: u16,
     lang: &unic_langid::LanguageIdentifier,
     theme: &Theme,
+    host: crate::tui::jail_notice::Host,
 ) -> Vec<Line<'static>> {
     let dim = Style::default().fg(theme.fg_dim);
     let key = |s: &str| Span::styled(format!("{s:<11}"), dim);
@@ -337,13 +358,14 @@ fn build_status_lines(
         key(&t("status-row-mode")),
         Span::raw(report.mode.clone()),
     ]));
-    // `yolo` on a machine with no jail: said here for as long as the mode
-    // lasts. It belongs with the reviewer line below — both are about what a
-    // permission mode does with a call, not about where the turn is sent.
-    if report.yolo_without_a_jail {
+    // P5: `auto` is the mode where the reviewer answers and the person hardly
+    // intervenes, so the jail is what contains a command. Its row reads as a
+    // sentence, in both languages, and names the reason this machine has: no
+    // bwrap on Linux, no jail at all on macOS and Windows (`jail_notice`).
+    if let Some(jail) = &report.auto_jail {
         lines.push(Line::from(Span::styled(
-            i18n::t_simple(lang, "status-yolo-no-jail").to_string(),
-            Style::default().fg(theme.warning),
+            super::jail_notice::status_row(lang, host, jail),
+            dim,
         )));
     }
     // P4: the reviewer takes High actions in `auto`, so `/status` says whether
@@ -529,7 +551,7 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
     let outer = centered_rect(80, 85, f.area());
     let inner_width = outer.width.saturating_sub(2); // the two borders
-    let lines = build_status_lines(&modal.report, inner_width, &app.lang, theme);
+    let lines = build_status_lines(&modal.report, inner_width, &app.lang, theme, app.host);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Rows after wrapping, not lines: a long path takes several.
     let rows = paragraph.line_count(inner_width);
@@ -568,6 +590,121 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         (screen, area)
+    }
+
+    /// P5: `/status` has to say whether `yolo` is contained, in the person's
+    /// language — and say nothing about a jail that belongs to another mode.
+    #[test]
+    fn the_portrait_says_whether_auto_is_jailed() {
+        use blazer_core::tools::jail::JailStatus;
+
+        let mut app = App::default();
+        let sessions = std::path::PathBuf::from("/tmp/blazer-no-such-sessions");
+        app.sessions.clear();
+        let mut auto = crate::tui::session_state::TuiSessionState::new("k".into());
+        auto.mode = "auto".into();
+        app.sessions.insert("k".into(), auto);
+        app.active_session_id = Some("k".into());
+
+        let text_of = |report: &StatusReport| -> String {
+            build_status_lines(report, 78, &app.lang, &Theme::default(), app.host)
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<Vec<_>>()
+                .join("")
+        };
+
+        let ready = app.build_status_report_with(&sessions, &JailStatus::Ready);
+        assert_eq!(ready.auto_jail, Some(JailStatus::Ready));
+        assert!(
+            text_of(&ready).contains("bwrap"),
+            "the jail's row names bwrap: {}",
+            text_of(&ready)
+        );
+
+        let missing = app.build_status_report_with(&sessions, &JailStatus::Missing);
+        let portrait = text_of(&missing);
+        let expected = i18n::t_simple(&app.lang, "status-auto-jail-missing").to_string();
+        assert!(
+            portrait.contains(&expected),
+            "the row must be the locale's sentence, in both languages: {portrait}"
+        );
+
+        // Another mode: the jail is not its business and the row is not there.
+        app.sessions.get_mut("k").unwrap().mode = "ask".into();
+        let asked = app.build_status_report_with(&sessions, &JailStatus::Missing);
+        assert_eq!(asked.auto_jail, None);
+        assert!(
+            !text_of(&asked).contains(&expected),
+            "an ask session must not talk about the auto jail: {}",
+            text_of(&asked)
+        );
+
+        // And `yolo`, the decision of 06-12: no cage, so no row at all.
+        app.sessions.get_mut("k").unwrap().mode = "yolo".into();
+        let yolo = app.build_status_report_with(&sessions, &JailStatus::Ready);
+        assert_eq!(yolo.auto_jail, None, "yolo has no jail to talk about");
+        assert!(
+            !text_of(&yolo).contains("status-auto-jail"),
+            "a yolo session must not claim a jail: {}",
+            text_of(&yolo)
+        );
+    }
+
+    /// 105d: the row gives the reason that is true on this machine, not the one
+    /// that would be true on another. Linux is missing a package; Windows and
+    /// macOS never had a jail, and «no encuentro bwrap» there would send the
+    /// person looking for something that cannot help.
+    #[test]
+    fn the_portrait_gives_the_jail_reason_of_the_platform() {
+        use crate::tui::jail_notice::Host;
+        use blazer_core::tools::jail::JailStatus;
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let mut auto = crate::tui::session_state::TuiSessionState::new("k".into());
+        auto.mode = "auto".into();
+        app.sessions.insert("k".into(), auto);
+        app.active_session_id = Some("k".into());
+
+        let mut screen_of = |host: Host, jail: JailStatus| -> String {
+            app.host = host;
+            app.open_status_modal();
+            if let Some(AppModal::Status(modal)) = app.modal.as_mut() {
+                modal.report.auto_jail = Some(jail);
+            }
+            render_status(&mut app, 200, 50).0
+        };
+
+        // Linux without bwrap: the row names the package that is missing.
+        let linux = screen_of(Host::Linux, JailStatus::Missing);
+        assert!(
+            linux.contains("no encuentro bwrap"),
+            "Linux's reason: {linux:?}"
+        );
+
+        // Windows: there is no jail on that platform, and the row says that
+        // instead of blaming a package nobody there was going to install.
+        let windows = screen_of(Host::Windows, JailStatus::Missing);
+        assert!(
+            windows.contains("en Windows no hay jaula"),
+            "Windows' own reason: {windows:?}"
+        );
+        assert!(
+            !windows.contains("bwrap"),
+            "no bwrap on Windows: {windows:?}"
+        );
+
+        // `yolo` shows no jail row at all, on any platform: the decision of
+        // 06-12 is that it has no cage.
+        app.sessions.get_mut("k").unwrap().mode = "yolo".into();
+        app.host = Host::Windows;
+        app.open_status_modal();
+        let yolo = render_status(&mut app, 200, 50).0;
+        assert!(
+            !yolo.contains("Jaula de AUTO"),
+            "yolo must not claim a jail: {yolo:?}"
+        );
     }
 
     #[test]
@@ -645,53 +782,6 @@ mod tests {
         assert!(
             screen.contains("off in [notify] desktop"),
             "the switch as it stands: {screen}"
-        );
-    }
-
-    /// `yolo` on a machine with no jail: `/status` says it for as long as the
-    /// mode lasts, in both languages — and says nothing on a machine where the
-    /// jail is the next step (design 2026-11-13, «En la TUI no hay jaula»;
-    /// §5.2 of lot 102's report).
-    #[test]
-    fn the_status_modal_says_yolo_has_no_jail_where_there_is_none() {
-        use crate::tui::jail_notice::Host;
-
-        let mut app = App::default();
-        app.lang = crate::tui::i18n::lang_es();
-        app.host = Host::Windows;
-        app.set_active_session_mode("yolo");
-        app.open_status_modal();
-        let (screen, _) = render_status(&mut app, 120, 46);
-        assert!(
-            screen.contains("sin jaula en Windows"),
-            "the row must be there in Spanish: {screen:?}"
-        );
-
-        app.lang = crate::tui::i18n::lang_en();
-        app.open_status_modal();
-        let (screen, _) = render_status(&mut app, 120, 46);
-        assert!(
-            screen.contains("no sandbox on Windows"),
-            "the same row in English: {screen:?}"
-        );
-
-        // A machine that is getting the jail is told nothing, and leaving the
-        // mode takes the row away with it.
-        app.host = Host::WithAPlan;
-        app.open_status_modal();
-        let (screen, _) = render_status(&mut app, 120, 46);
-        assert!(
-            !screen.contains("sandbox on Windows"),
-            "a machine with a plan for a jail is not told: {screen:?}"
-        );
-
-        app.host = Host::Windows;
-        app.set_active_session_mode("edit");
-        app.open_status_modal();
-        let (screen, _) = render_status(&mut app, 120, 46);
-        assert!(
-            !screen.contains("no sandbox on Windows"),
-            "out of yolo the row goes: {screen:?}"
         );
     }
 

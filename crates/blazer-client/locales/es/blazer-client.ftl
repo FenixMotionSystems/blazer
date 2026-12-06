@@ -30,15 +30,26 @@ status-subagent-failed = Subagente caído
 status-error = Error
 status-offline = Modo offline activo
 
+# P5 (lotes 105, 105c y 105d): la jaula es de `auto`, el modo donde decide el
+# revisor y la persona apenas interviene; `yolo` va sin jaula, como en los demás
+# harnesses, y no se le avisa de nada. Cuando la jaula no se puede, la sesión lo
+# dice una vez y /status lo recuerda, con el motivo que es verdad en la máquina:
+# en Linux falta bwrap (o no arranca); en Windows y macOS no hay jaula en esa
+# plataforma, y la frase lo dice en vez de mandar a nadie a instalar nada. Las
+# dos primeras son las del encargo, palabra por palabra.
+auto-jail-missing = No encuentro bwrap: en AUTO los comandos corren sin aislar.
+auto-jail-cannot-start = bwrap no arranca en esta máquina: en AUTO los comandos corren sin aislar.
+auto-jail-no-platform = En { $platform }, AUTO no aísla los comandos: corren con tus permisos; el revisor sigue mirando lo arriesgado.
+status-auto-jail = Jaula de AUTO: activa (bwrap) · la carpeta se escribe, el resto se lee, sin llaves y con red; git y gh que hablan con el remoto corren fuera
+status-auto-jail-missing = Jaula de AUTO: no — no encuentro bwrap: los comandos corren sin aislar
+status-auto-jail-cannot-start = Jaula de AUTO: no — bwrap no arranca aquí: los comandos corren sin aislar
+status-auto-jail-no-platform = Jaula de AUTO: no — en { $platform } no hay jaula: los comandos corren con tus permisos
+status-auto-jail-off = Jaula de AUTO: apagada a mano (BLAZER_AUTO_JAIL=off)
+
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
 status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
-# YOLO en Windows: no hay jaula, y la persona lo sabe una vez por sesión al
-# entrar en el modo (jail_notice.rs). La fila de /status lo repite mientras el
-# modo dure.
-yolo-no-jail-title = YOLO sin jaula
-yolo-no-jail = En Windows, YOLO no aísla los comandos: corren con tus permisos.
-status-yolo-no-jail = yolo · sin jaula en Windows: los comandos corren con tus permisos
+
 # El retrato de /status (app_status_modal.rs). El relleno de las columnas
 # ({s:<11}, {label:<16}) es maquetación y vive en el código, no en el catálogo.
 status-modal-title = /status — detalle de la sesión

@@ -929,6 +929,48 @@ fn the_media_tools_carry_the_level_of_a_file_write() {
 
 /// A statement of the table's own coverage: adding a mode to `PermissionMode`
 /// has to be a decision here, not something that happens.
+/// The column the jail adds (P5, lotes 105 and 105c). It does not sit in
+/// `Row::design` because the jail is not an answer: it is *where* the answer
+/// lands. Every `auto` command runs inside it whatever its level — the reviewer
+/// answers High actions there, and the jail is what contains the rest — and no
+/// other mode has one at all, so it is one value per mode, not one per cell.
+///
+/// `yolo` is not jailed any more (decision of 06-12): it means everything
+/// approved and no cage, as in Codex, Claude Code, Vibe, Qwen and Gemini. A
+/// change that hands it back the jail has to change this line, the mode's
+/// meaning and the brief.
+///
+/// The design's row for it: `intern/diseno/2026-09-28-permisos-auto-yolo.md`,
+/// step 4, and P5 of `2026-11-13-tabla-de-permisos-y-modos.md` with the change
+/// of 06-12.
+const JAILED: [bool; 5] = [false, false, true, false, false];
+
+#[test]
+fn the_jail_column_says_auto_and_not_yolo() {
+    let dir = workspace();
+    let proyecto = dir.path().join("proyecto");
+    std::fs::create_dir_all(&proyecto).unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    for (column, mode) in MODES.iter().enumerate() {
+        let jail = crate::tools::jail::plan(
+            mode,
+            &crate::tools::jail::JailStatus::Ready,
+            true,
+            Some(&proyecto),
+            None,
+            Some(&home),
+        );
+        assert_eq!(
+            jail.is_some(),
+            JAILED[column],
+            "the jail column for {} — a mode change that hands the jail to another mode has to \
+             come through the table first",
+            COLUMNS[column]
+        );
+    }
+}
+
 #[test]
 fn the_table_speaks_about_every_mode() {
     fn name(mode: &PermissionMode) -> &'static str {

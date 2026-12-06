@@ -519,7 +519,7 @@ mod git_timeout_tests {
 /// If `read_after` is set, that command is run against the log and its output is returned.
 /// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
 pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
-    execute_bash_with_log_and_notify(args, None, None).await
+    execute_bash_with_log_and_notify(args, None, None, None).await
 }
 
 /// Extended form with an optional injection channel for background task notifications.
@@ -532,10 +532,15 @@ pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
 ///
 /// `cancel` is the turn's token: when the person stops the turn the whole
 /// command tree is stopped, not only the shell.
+///
+/// `jail` is the YOLO jail (P5) when this call has one: the command then runs
+/// wrapped in `bwrap`, with the person's home read-only and only the agent's
+/// folder writable. `None` — every other mode — runs exactly as before.
 pub async fn execute_bash_with_log_and_notify(
     args: &BashArgs,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
     // Reject empty/whitespace-only commands up front. Wrapping an empty command
     // as `( )` produces a bash syntax error ("...cerca del elemento inesperado
@@ -552,12 +557,19 @@ pub async fn execute_bash_with_log_and_notify(
     }
 
     if args.background {
-        return spawn_background_task(&args.command, log_path, injection_tx, args.cwd.as_deref())
-            .await;
+        return spawn_background_task(
+            &args.command,
+            log_path,
+            injection_tx,
+            args.cwd.as_deref(),
+            jail,
+        )
+        .await;
     }
 
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(args.timeout_ms);
-    let output = run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel).await?;
+    let output =
+        run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel, jail).await?;
     // A read of a file through the shell is the same read, one round trip and
     // no line numbers later. Say so once, at the moment it happens.
     Ok(match file_read_nudge(&args.command) {
@@ -634,6 +646,7 @@ async fn run_foreground_with_log(
     log_path: PathBuf,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
     // spawn_shell_child already chooses the platform shell and owns both log
     // file descriptors. Wrapping another shell/redirection here opened the
@@ -644,7 +657,7 @@ async fn run_foreground_with_log(
     // Spawn the child and wait with a timeout. On timeout the outcome depends
     // on who set the budget: the model's own timeout means "cut it", the
     // default means "it is taking long, move it to background".
-    let mut child = match spawn_shell_child(&shell_cmd, args.cwd.as_deref(), &log_path) {
+    let mut child = match spawn_shell_child(&shell_cmd, args.cwd.as_deref(), &log_path, jail) {
         Ok(child) => child,
         Err(e) => {
             return Err(e);
@@ -685,38 +698,10 @@ async fn run_foreground_with_log(
             // Bash uses the $1 positional trick to avoid double-interpreting metacharacters;
             // on other shells we embed the path directly.
             let child_result = {
-                let mut c = match ShellKind::detect() {
-                    ShellKind::Bash => {
-                        let mut c = tokio::process::Command::new("bash");
-                        c.args(["-c", &format!("{} \"$1\"", read_cmd), "--", log_str]);
-                        c
-                    }
-                    ShellKind::Pwsh => {
-                        let mut c = tokio::process::Command::new("pwsh");
-                        c.args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            &format!("{} '{}'", read_cmd, log_str),
-                        ]);
-                        c
-                    }
-                    ShellKind::PowerShell => {
-                        let mut c = tokio::process::Command::new("powershell");
-                        c.args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            &format!("{} '{}'", read_cmd, log_str),
-                        ]);
-                        c
-                    }
-                    ShellKind::Cmd => {
-                        let mut c = tokio::process::Command::new("cmd");
-                        c.args(["/C", &format!("{} \"{}\"", read_cmd, log_str)]);
-                        c
-                    }
-                };
+                // Through the same shell and the same jail as the command it
+                // filters: `read_after` is free-form shell too (`grep x > ~/f`),
+                // so leaving it outside would be a way around the jail.
+                let mut c = shell_command(read_after_args(read_cmd, log_str), args.cwd.as_deref(), jail);
                 #[cfg(target_os = "windows")]
                 c.creation_flags(super::process_tree::CREATE_NO_WINDOW);
                 // `output()` used to pipe both streams for us; the tree spawns
@@ -826,29 +811,9 @@ fn spawn_shell_child(
     cmd: &str,
     cwd: Option<&std::path::Path>,
     log_path: &std::path::Path,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<ChildTree> {
-    let mut command = match ShellKind::detect() {
-        ShellKind::Bash => {
-            let mut c = tokio::process::Command::new("bash");
-            c.arg("-c").arg(cmd);
-            c
-        }
-        ShellKind::Pwsh => {
-            let mut c = tokio::process::Command::new("pwsh");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
-            c
-        }
-        ShellKind::PowerShell => {
-            let mut c = tokio::process::Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
-            c
-        }
-        ShellKind::Cmd => {
-            let mut c = tokio::process::Command::new("cmd");
-            c.args(["/C", cmd]);
-            c
-        }
-    };
+    let mut command = shell_command(non_interactive_shell_args(cmd), cwd, jail);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -870,6 +835,69 @@ fn spawn_shell_child(
     Ok(ChildTree::spawn(command)?)
 }
 
+/// The shell's own arguments for a one-shot, non-interactive command.
+///
+/// One list for the plain run and for the jail: `bwrap` takes the program and
+/// its arguments at the end of its own argv, so both cases end with exactly
+/// these, and the command the model wrote is never re-quoted on the way.
+fn non_interactive_shell_args(cmd: &str) -> Vec<String> {
+    match ShellKind::detect() {
+        ShellKind::Bash => vec!["-c".to_string(), cmd.to_string()],
+        ShellKind::Pwsh | ShellKind::PowerShell => vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            cmd.to_string(),
+        ],
+        ShellKind::Cmd => vec!["/C".to_string(), cmd.to_string()],
+    }
+}
+
+/// The shell's arguments for `read_after`: the model's own filter applied to
+/// the log. Bash keeps the `$1` positional trick so a path with spaces or
+/// metacharacters is not interpreted twice; the other shells embed it.
+fn read_after_args(read_cmd: &str, log_str: &str) -> Vec<String> {
+    match ShellKind::detect() {
+        ShellKind::Bash => vec![
+            "-c".to_string(),
+            format!("{read_cmd} \"$1\""),
+            "--".to_string(),
+            log_str.to_string(),
+        ],
+        ShellKind::Pwsh | ShellKind::PowerShell => vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            format!("{read_cmd} '{log_str}'"),
+        ],
+        ShellKind::Cmd => vec!["/C".to_string(), format!("{read_cmd} \"{log_str}\"")],
+    }
+}
+
+/// The command that runs `shell_args` on this platform: the shell itself, or
+/// that same shell inside `bwrap` when the call has a jail (P5).
+fn shell_command(
+    shell_args: Vec<String>,
+    cwd: Option<&std::path::Path>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
+) -> Command {
+    let Some(jail) = jail else {
+        let program = match ShellKind::detect() {
+            ShellKind::Bash => "bash",
+            ShellKind::Pwsh => "pwsh",
+            ShellKind::PowerShell => "powershell",
+            ShellKind::Cmd => "cmd",
+        };
+        let mut command = Command::new(program);
+        command.args(&shell_args);
+        return command;
+    };
+    // Where the jail starts: the call's own folder, or the agent's folder.
+    let start = cwd.unwrap_or(&jail.workspace);
+    let invocation = blazer_common::sandbox::build_agent_jail(&shell_args, start, jail);
+    Command::from(invocation.into_std_command())
+}
+
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
 pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
     let id = uuid::Uuid::new_v4();
@@ -886,12 +914,13 @@ async fn spawn_background_task(
     log_path: PathBuf,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cwd: Option<&std::path::Path>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
     // The child owns stdout/stderr redirection in spawn_shell_child. Its exit
     // status is recorded in the task registry, so no shell-level redirection
     // or Add-Content trailer is needed here either.
     let shell_cmd = command.to_string();
-    let child = spawn_shell_child(&shell_cmd, cwd, &log_path)?;
+    let child = spawn_shell_child(&shell_cmd, cwd, &log_path, jail)?;
     Ok(register_background_child(child, command, log_path, injection_tx).await)
 }
 
@@ -1411,6 +1440,7 @@ mod tests {
             "( cat <<'PY'\nno terminator here\n ) > /dev/null 2>&1",
             None,
             &log_path,
+            None,
         );
         let mut child = child.expect("the shell must spawn");
         let _ = child.wait().await;
@@ -1716,7 +1746,7 @@ mod tests {
             timeout_ms: None,
         };
         let result =
-            run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None)
+            run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None, None)
                 .await
                 .expect("no configured timeout must fall to background, not error");
         assert!(
@@ -1856,8 +1886,15 @@ mod process_tree_tests {
     async fn an_expired_budget_takes_the_child_and_the_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let args = tree_args(dir.path(), Some(2000));
-        let err = run_foreground_with_log(&args, 2000, blazer_tmp_log_path().unwrap(), None, None)
-            .await
+        let err = run_foreground_with_log(
+            &args,
+            2000,
+            blazer_tmp_log_path().unwrap(),
+            None,
+            None,
+            None,
+        )
+        .await
             .expect_err("the tree must be cut at its configured budget");
         assert!(
             err.to_string().to_lowercase().contains("timed out"),
@@ -1887,6 +1924,7 @@ mod process_tree_tests {
             blazer_tmp_log_path().unwrap(),
             None,
             Some(cancel),
+            None,
         )
         .await
         .expect_err("a cancelled turn stops its command");
@@ -1945,7 +1983,7 @@ mod process_tree_tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("cmd.log");
         let command = "echo SID=$(ps -o sid= -p $$ | tr -d ' '); cat </dev/tty";
-        let mut child = spawn_shell_child(command, None, &log).expect("spawn");
+        let mut child = spawn_shell_child(command, None, &log, None).expect("spawn");
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
             .await
             .expect("a command that asks for the terminal must fail at once, not hang")

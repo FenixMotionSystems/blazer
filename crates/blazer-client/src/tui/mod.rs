@@ -485,8 +485,8 @@ pub struct App {
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
     /// The machine this process runs on, as far as a jail goes. A field and not
-    /// a `cfg!` read at the call site, so the Windows notice can be tested from
-    /// Linux (`jail_notice`).
+    /// a `cfg!` read at the call site, so the reason `auto` has no jail can be
+    /// tested from Linux (`jail_notice`).
     pub(crate) host: crate::tui::jail_notice::Host,
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D (or Ctrl+R on a row that cannot be renamed) restates one
@@ -2377,6 +2377,12 @@ impl App {
         } else {
             session_mode::permission_mode_for(mode_str.as_str())
         };
+        // P5: a session that was already `auto` when it was reopened has never
+        // heard that the jail is missing; the turn is the moment it does.
+        if let Some(key) = self.active_session_id.clone() {
+            let jail_status = blazer_core::tools::jail::status();
+            self.note_auto_jail(&key, &mode_str, &jail_status);
+        }
         // The same three folders every local surface uses, so a note saved by
         // `blazer run` or an MCP agent is in this prompt too.
         let memory_dirs = crate::memory_dirs::MemoryDirs::for_workspace(&workspace_dir);

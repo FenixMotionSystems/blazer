@@ -165,6 +165,7 @@ pub mod generate;
 pub(crate) mod git_backup;
 pub mod guardrails;
 pub mod image;
+pub mod jail;
 pub(crate) mod local_capabilities;
 pub(crate) mod mcp_job;
 pub mod memory;
@@ -404,6 +405,15 @@ pub struct ToolExecutor {
     /// owns the session (the TUI), and inherited by a child at birth.
     session_tools: std::sync::Mutex<SessionTools>,
     pub browser_session: BrowserSlot,
+    /// The permission mode of the turn that is running. Only the YOLO jail
+    /// reads it (P5): `bash` and `supershell_spawn` are wrapped in bubblewrap
+    /// when the mode is `yolo` on Linux, and run as outside everywhere else.
+    /// The agent loop stamps it before each call, because the person can change
+    /// modes mid-session.
+    permission_mode: std::sync::Mutex<crate::PermissionMode>,
+    /// The home the jail mounts read-only. `None` is the person's own (`$HOME`);
+    /// tests point it at a fixture so nothing they run can touch the real one.
+    jail_home: std::sync::Mutex<Option<PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1343,6 +1353,8 @@ impl ToolExecutor {
             mcp_live: None,
             session_tools: std::sync::Mutex::new(SessionTools::CLOSED),
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
+            jail_home: std::sync::Mutex::new(None),
         }
     }
 
@@ -1381,6 +1393,8 @@ impl ToolExecutor {
             mcp_live: None,
             session_tools: std::sync::Mutex::new(SessionTools::CLOSED),
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
+            jail_home: std::sync::Mutex::new(None),
         }
     }
 
@@ -1548,6 +1562,91 @@ impl ToolExecutor {
     pub fn set_probe_mode(&self, on: bool) {
         self.probe_mode
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The mode of the turn that is about to call a tool. The agent loop sets
+    /// it before every call: the jail depends on it and the person can change
+    /// modes without the agent being rebuilt.
+    pub fn set_permission_mode(&self, mode: crate::PermissionMode) {
+        *self.permission_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// The home the YOLO jail mounts read-only. `None` is the person's own.
+    /// A test points this at a fixture, so a command it runs can never reach
+    /// the real home even if the jail were not doing its job.
+    pub fn set_jail_home(&mut self, home: Option<PathBuf>) {
+        *self.jail_home.lock().unwrap_or_else(|e| e.into_inner()) = home;
+    }
+
+    /// The jail this call runs in, if any (P5, lotes 105 and 105c).
+    ///
+    /// `None` in every mode but `auto`, off Linux, when there is no working
+    /// `bwrap`, and when the call has no folder to work in. The decision is
+    /// `jail::plan`'s, so what runs here and what the tests pin are the same
+    /// function. A `supershell` has no command line yet — the person types into
+    /// it — so it asks for the jail alone.
+    fn jail_for(
+        &self,
+        cwd: Option<&std::path::Path>,
+        workspace: Option<&std::path::Path>,
+    ) -> Option<blazer_common::sandbox::AgentJail> {
+        self.call_plan(cwd, workspace, None).jail
+    }
+
+    /// The whole answer for one `bash` call (105c, task `git-remoto`): the jail,
+    /// and whether the line mixed a remote order with something else. The
+    /// command is what `jail::plan_command` looks at, and it is the same rule the
+    /// classifier used to give that order its level.
+    fn call_plan(
+        &self,
+        cwd: Option<&std::path::Path>,
+        workspace: Option<&std::path::Path>,
+        command: Option<&str>,
+    ) -> crate::tools::jail::CallPlan {
+        let mode = self
+            .permission_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let home = self.jail_home_path();
+        let linux = cfg!(target_os = "linux");
+        let status = crate::tools::jail::status();
+        match command {
+            Some(command) => crate::tools::jail::plan_command(
+                &mode,
+                &status,
+                linux,
+                workspace,
+                cwd,
+                home.as_deref(),
+                command,
+            ),
+            None => crate::tools::jail::CallPlan {
+                jail: crate::tools::jail::plan(
+                    &mode,
+                    &status,
+                    linux,
+                    workspace,
+                    cwd,
+                    home.as_deref(),
+                ),
+                mixed_remote: false,
+            },
+        }
+    }
+
+    /// The home the jail mounts: the person's own unless a test pointed it
+    /// somewhere else.
+    fn jail_home_path(&self) -> Option<PathBuf> {
+        self.jail_home
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+            })
     }
 
     fn is_probe(&self) -> bool {
@@ -1972,12 +2071,30 @@ impl ToolExecutor {
                         // of their business.
                         bash_args.cwd = workspace_dir.clone();
                     }
-                    bash::execute_bash_with_log_and_notify(
+                    // P5: in `auto` on Linux this is the jail, and the command
+                    // cannot leave the folder. Every other mode gets `None` and
+                    // runs exactly as it always did. A line that is one order to
+                    // a remote leaves the jail on purpose, and one that mixes it
+                    // with something else stays and says why (lote 105c).
+                    let plan = self.call_plan(
+                        bash_args.cwd.as_deref(),
+                        workspace_dir.as_deref(),
+                        Some(&bash_args.command),
+                    );
+                    let result = bash::execute_bash_with_log_and_notify(
                         &bash_args,
                         self.injection_tx.clone(),
                         cancel.clone(),
+                        plan.jail.as_ref(),
                     )
-                    .await
+                    .await;
+                    if plan.mixed_remote {
+                        result.map(|output| {
+                            format!("{output}\n\n{}", crate::tools::jail::MIXED_REMOTE_NOTE)
+                        })
+                    } else {
+                        result
+                    }
                 }
             }
             ToolType::Git => {
@@ -2640,11 +2757,13 @@ impl ToolExecutor {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 let cwd = workspace_dir.clone();
-                supershell::spawn_supershell_in_dir(
+                let jail = self.jail_for(cwd.as_deref(), cwd.as_deref());
+                supershell::spawn_supershell_in_jail(
                     name,
                     self.injection_tx.clone(),
                     cwd.as_deref(),
                     self.owner_session_id(),
+                    jail.as_ref(),
                 )
                 .await
                 .map(|handle| format!(

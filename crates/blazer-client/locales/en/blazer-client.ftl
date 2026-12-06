@@ -30,15 +30,27 @@ status-subagent-failed = Sub-agent crashed
 status-error = Error
 status-offline = Offline mode active
 
+# P5 (lotes 105, 105c and 105d): the jail belongs to `auto`, the mode where the
+# reviewer decides and the person hardly intervenes; `yolo` runs without one, as
+# in the other harnesses, and is told nothing. When the jail cannot be there the
+# session says it once and /status keeps it visible, with the reason that is
+# true on the machine: on Linux bwrap is missing (or does not start); on Windows
+# and macOS there is no jail on that platform, and the sentence says so instead
+# of sending anybody to install something. The first two are the brief's, word
+# for word.
+auto-jail-missing = bwrap not found: in AUTO commands run unsandboxed.
+auto-jail-cannot-start = bwrap does not start on this machine: in AUTO commands run unsandboxed.
+auto-jail-no-platform = On { $platform }, AUTO doesn't sandbox commands: they run with your permissions; the reviewer still checks risky ones.
+status-auto-jail = AUTO jail: active (bwrap) · the folder is writable, the rest readable, no keys, network open; git and gh talking to a remote run outside
+status-auto-jail-missing = AUTO jail: no — bwrap not found: commands run unsandboxed
+status-auto-jail-cannot-start = AUTO jail: no — bwrap does not start here: commands run unsandboxed
+status-auto-jail-no-platform = AUTO jail: no — no jail on { $platform }: commands run with your permissions
+status-auto-jail-off = AUTO jail: turned off by hand (BLAZER_AUTO_JAIL=off)
+
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
 status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
-# YOLO on Windows: there is no jail, and the person hears it once per session
-# when they switch into the mode (jail_notice.rs). The /status row says the same
-# for as long as the mode lasts.
-yolo-no-jail-title = YOLO without a sandbox
-yolo-no-jail = On Windows, YOLO doesn't sandbox commands: they run with your permissions.
-status-yolo-no-jail = yolo · no sandbox on Windows: commands run with your permissions
+
 # The /status portrait (app_status_modal.rs). The column padding
 # ({s:<11}, {label:<16}) is layout and lives in the code, not here.
 status-modal-title = /status — session detail

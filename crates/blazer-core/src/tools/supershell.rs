@@ -340,6 +340,33 @@ pub async fn spawn_supershell_in_dir(
     cwd: Option<&std::path::Path>,
     owner: Option<String>,
 ) -> anyhow::Result<SuperShellHandle> {
+    spawn_supershell_in_pty(name, injection_tx, cwd, owner, None).await
+}
+
+/// Same as [`spawn_supershell_in_dir`], inside the YOLO jail when there is one
+/// (P5, lote 105).
+///
+/// The jail is the shell's parent process (`bwrap`), so the PTY is what the
+/// person and the agent already talk to and nothing above this line has to
+/// know: keystrokes reach the shell inside the jail, and its output reaches the
+/// log.
+pub async fn spawn_supershell_in_jail(
+    name: Option<String>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cwd: Option<&std::path::Path>,
+    owner: Option<String>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
+) -> anyhow::Result<SuperShellHandle> {
+    spawn_supershell_in_pty(name, injection_tx, cwd, owner, jail).await
+}
+
+async fn spawn_supershell_in_pty(
+    name: Option<String>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cwd: Option<&std::path::Path>,
+    owner: Option<String>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
+) -> anyhow::Result<SuperShellHandle> {
     use blazer_common::sandbox::ShellKind;
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
@@ -355,25 +382,38 @@ pub async fn spawn_supershell_in_dir(
         pixel_height: 0,
     })?;
 
-    // Detect the platform shell and spawn it on the slave
+    // Detect the platform shell and spawn it on the slave. Inside the jail the
+    // same shell is the last thing on `bwrap`'s argv; the PTY is inherited all
+    // the way down, so an interactive shell is still interactive.
     let shell = ShellKind::detect();
-    let mut cmd = match shell {
-        ShellKind::Bash => {
-            let mut c = CommandBuilder::new("bash");
-            c.args(["--norc", "--noprofile"]);
+    let shell_args: Vec<String> = match shell {
+        ShellKind::Bash => vec!["--norc".into(), "--noprofile".into()],
+        ShellKind::Pwsh | ShellKind::PowerShell => {
+            vec!["-NoProfile".into(), "-NoLogo".into(), "-NoExit".into()]
+        }
+        ShellKind::Cmd => Vec::new(),
+    };
+    let mut cmd = match jail {
+        Some(jail) => {
+            let start = cwd.unwrap_or(&jail.workspace);
+            let invocation = blazer_common::sandbox::build_agent_jail(&shell_args, start, jail);
+            let mut c = CommandBuilder::new(&invocation.program);
+            c.args(&invocation.args);
             c
         }
-        ShellKind::Pwsh => {
-            let mut c = CommandBuilder::new("pwsh");
-            c.args(["-NoProfile", "-NoLogo", "-NoExit"]);
+        None => {
+            let program = match shell {
+                ShellKind::Bash => "bash",
+                ShellKind::Pwsh => "pwsh",
+                ShellKind::PowerShell => "powershell",
+                ShellKind::Cmd => "cmd",
+            };
+            let mut c = CommandBuilder::new(program);
+            if !shell_args.is_empty() {
+                c.args(&shell_args);
+            }
             c
         }
-        ShellKind::PowerShell => {
-            let mut c = CommandBuilder::new("powershell");
-            c.args(["-NoProfile", "-NoLogo", "-NoExit"]);
-            c
-        }
-        ShellKind::Cmd => CommandBuilder::new("cmd"),
     };
     if let Some(cwd) = cwd {
         cmd.cwd(cwd);
@@ -381,7 +421,9 @@ pub async fn spawn_supershell_in_dir(
     // A build under test owns no place in the person's history: the shell
     // listed `~/.bash_history` on every run of the suite (lote 37). A normal
     // build keeps the real one, which is the point of a shell the person uses.
-    if blazer_common::machine_guard::active() {
+    // Inside the jail the history belongs to the jail (`--clearenv` would drop
+    // this variable anyway, and the home it would write to is read-only).
+    if jail.is_none() && blazer_common::machine_guard::active() {
         let history = log_path.with_file_name(format!("{id}.history"));
         cmd.env("HISTFILE", history);
     }
