@@ -4749,6 +4749,20 @@ mod agent_folder_tests {
         );
     }
 
+    /// Whether a tool's answer names `dir`, whichever way the program spelled
+    /// it: `pwd` prints `C:\…`, `git rev-parse` prints `C:/…`, and Windows puts
+    /// a `\\?\` in front of a canonicalized folder. One spelling of both, or
+    /// the assertion fails over a separator (lote 130).
+    fn same_folder(output: &str, dir: &std::path::Path) -> bool {
+        let spelled = |text: &str| {
+            text.trim_start_matches(r"\\?\")
+                .replace('\\', "/")
+                .replace("//?/", "")
+        };
+        let dir = spelled(&dir.display().to_string());
+        spelled(output).contains(&dir)
+    }
+
     #[tokio::test]
     async fn two_agents_in_one_process_each_work_in_their_own_folder() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4807,7 +4821,7 @@ mod agent_folder_tests {
                 .await
                 .expect("bash pwd without cwd");
             assert!(
-                pwd.output.contains(&dir.display().to_string()),
+                same_folder(&pwd.output, dir),
                 "pwd ran outside the agent's folder: {}",
                 pwd.output
             );
@@ -4820,7 +4834,7 @@ mod agent_folder_tests {
                 .await
                 .expect("git without cwd");
             assert!(
-                toplevel.output.contains(&dir.display().to_string()),
+                same_folder(&toplevel.output, dir),
                 "git ran outside the agent's folder: {toplevel:?}"
             );
         }

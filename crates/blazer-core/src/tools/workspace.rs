@@ -1512,6 +1512,7 @@ mod tests {
 
     /// The notes a `workspace_exec` record hands the model, joined for reading
     /// like the model reads them.
+    #[cfg(unix)]
     fn notes_of(record: &str) -> String {
         let value: Value = serde_json::from_str(record).expect("the record is JSON");
         value["notes"]
@@ -1523,6 +1524,7 @@ mod tests {
             .join("\n")
     }
 
+    #[cfg(unix)]
     fn local_workspace() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         for sub in ["repo", "scratch", "artifacts", "logs", "attachments"] {
@@ -1536,6 +1538,11 @@ mod tests {
     // command already ran inside scratch/, so the file landed in
     // scratch/scratch/. The folder a command starts in has to be in the record
     // the model reads back — a note, not a bare field it can skim past.
+    // Unix only: the command is POSIX shell (`printf`, `mkdir -p`, `&&`), and
+    // on Windows the same field is written by PowerShell or `cmd`, which do not
+    // speak it. The notes are built from the paths the run created, so the
+    // logic under test is the same on every platform (lote 130).
+    #[cfg(unix)]
     #[tokio::test]
     async fn workspace_exec_says_which_folder_the_command_ran_in() {
         let (_dir, manifest) = local_workspace();
@@ -1570,6 +1577,7 @@ mod tests {
     // created scratch/scratch/frutas.csv and the record said nothing, so the
     // mistake went on unnoticed. The run still succeeds — it is a warning, not
     // a refusal.
+    #[cfg(unix)]
     #[tokio::test]
     async fn workspace_exec_warns_when_the_run_left_scratch_scratch() {
         let (_dir, manifest) = local_workspace();

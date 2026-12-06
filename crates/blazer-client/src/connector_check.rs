@@ -645,6 +645,7 @@ mod tests {
     /// the checker is driven against a real process. `card`, when it is not
     /// empty, goes into the handshake as the `_meta` block; `tools` is the
     /// `tools/list` answer.
+    #[cfg(unix)]
     fn stand_in(card: &str, tools: &str) -> String {
         format!(
             r#"
@@ -662,6 +663,7 @@ done
     }
 
     /// Write a script somewhere and answer with the target that runs it.
+    #[cfg(unix)]
     fn script(name: &str, body: &str) -> String {
         let path = blazer_common::machine_guard::unique_temp_path(&format!("connector-check-{name}"))
             .with_extension("sh");
@@ -671,6 +673,12 @@ done
 
     // Design of 01-12, lote 6 task 5: against a well-formed connector, the
     // check passes and says nothing has to be fixed.
+    // Unix only: the stand-in connector above is an `sh` script (`printf`,
+    // `sed`, `while read`). Windows has no `sh` to run it with, and the checker
+    // itself only splits the command line, which is why the check is exercised
+    // here rather than there (lote 130). The `python3` example below skips
+    // itself when the interpreter is not there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_well_formed_connector_passes_the_check() {
         let card = r#","_meta":{"dev.blazer/connector":{"api":1,"id":"dev.example.hello","version":"0.1.0","name":{"es":"Hola","en":"Hello"},"description":{"es":"Saluda.","en":"Greets."},"always_ask":["note"],"untrusted_output":[],"scope":"local","repository":"example/connector-hello"}}"#;
@@ -690,6 +698,7 @@ done
     }
 
     // And against one broken on purpose, it says what to fix and does not pass.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_broken_connector_is_named_and_does_not_pass() {
         // A card with an id that is not reverse-domain, and a tool whose schema

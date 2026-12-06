@@ -15488,6 +15488,7 @@ mod swarm_ask_tests {
         agent.running_subagents.close(&sid);
     }
 
+    #[cfg(unix)]
     fn peer_registry_with_two_sessions() -> std::sync::Arc<crate::peer_sessions::PeerSessions> {
         let peers = std::sync::Arc::new(crate::peer_sessions::PeerSessions::default());
         peers.register(crate::peer_sessions::PeerRegistration::local(
@@ -15506,6 +15507,10 @@ mod swarm_ask_tests {
     /// The rule that makes peer messages safe to deliver during work: a tool
     /// that is running is never interrupted, so the message reaches the model
     /// in the request that comes AFTER the tool result.
+    // Unix only: the marker that says the tool started is written by `touch`,
+    // and the second of waiting comes from `sleep`. The queue this exercises is
+    // the same one the peer tests below cover without a shell (lote 130).
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_peer_message_arrives_after_the_tool_that_was_running() {
         let dir = tempfile::tempdir().unwrap();
@@ -15574,6 +15579,7 @@ mod swarm_ask_tests {
 
     /// A peer message is information. Its own text cannot approve the tool the
     /// receiver is waiting on; only the person's answer does that.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_peer_message_never_approves_a_pending_permission() {
         let dir = tempfile::tempdir().unwrap();
@@ -20634,10 +20640,12 @@ mod subagent_policy_tests {
 
     /// A temp folder under the person's home, where a write is not scratch:
     /// the bash classifier and the guardrails both call `/tmp` inside.
+    ///
+    /// `HOME` first, but not only: Windows sets `USERPROFILE` and leaves `HOME`
+    /// to whoever installed a shell, so asking for `HOME` alone panicked there
+    /// before the test could say anything (lote 130).
     fn home_dir() -> std::path::PathBuf {
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .expect("the tests run with a home")
+        blazer_common::env::home_dir().expect("the tests run with a home")
     }
 
     /// Rejects every approval request the turn makes and counts them, so a red
@@ -21886,15 +21894,18 @@ mod plan_mode_tests {
 mod auto_jail_tests {
     use super::native_loop_tests::{done, one_call, ScriptedProvider};
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::test_support::blazer_home_guard;
 
     /// Read-only probe: it says what `~` is and, if it ever manages to write
     /// (no jail), it takes its own file away, so a broken run leaves the
     /// person's home exactly as it found it.
+    #[cfg(target_os = "linux")]
     const PROBE: &str = "if touch \"$HOME/blazer-jaula-probe\" 2>/dev/null; then \
          echo HOME_WRITABLE; rm -f \"$HOME/blazer-jaula-probe\"; \
          else echo HOME_READ_ONLY; fi > respuesta.txt";
 
+    #[cfg(target_os = "linux")]
     async fn run_a_turn(mode: PermissionMode, session: &str) -> (tempfile::TempDir, String) {
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
@@ -21926,6 +21937,10 @@ mod auto_jail_tests {
         (ws, answer)
     }
 
+    // The jail is bwrap, which is Linux only: `bubblewrap_supported()` answers
+    // false elsewhere and the probe below is a `sh` script about `$HOME`. On
+    // Windows there is no jail to be inside or outside of (lote 130).
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_auto_turn_runs_its_command_inside_the_jail() {
         if !blazer_common::sandbox::bubblewrap_supported() {
@@ -21950,6 +21965,7 @@ mod auto_jail_tests {
     /// The other side of the same coin, and the decision of 06-12 in one
     /// assertion: the same turn in `yolo` runs as outside, so the probe can
     /// write and takes its file away.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_yolo_turn_runs_its_command_outside_the_jail() {
         let _home = blazer_home_guard();
