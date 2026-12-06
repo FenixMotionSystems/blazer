@@ -97,12 +97,15 @@ and a daily order keeps its family spelling as a synonym (`/status recap` is
 | Family | Groups |
 |---|---|
 | `/compact` | `undo` |
-| `/model` | `models`, `effort`, `maxoutput`, `toolmode`, `generation` |
+| `/model` | `models`, `effort`, `context`, `maxoutput`, `toolmode`, `generation` |
 | `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
-| `/status` | `recap` |
+| `/status` | `status`, `usage`, `cost`, `recap` |
 | `/skills` | `pending` (the proposals), `on` / `off` (the switch, `/sk`) |
 | `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
+
+This table is `FAMILIES`, the one `docs/commands.md` publishes: when a family
+grows, both move with it.
 
 Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
 `/permisos`, `/todo`, `/theme`, `/lang`, `/matrix`, `/review` (the diff that is
