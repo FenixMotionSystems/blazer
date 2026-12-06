@@ -506,6 +506,13 @@ pub enum ToolType {
     /// semantic chunks). For when the agent needs the complete document.
     KnowledgeRead,
 
+    /// Read Blazer's own settings: the closed list of keys it may change, each
+    /// one's current value, the file it lives in, and whether it takes effect
+    /// now, next turn or at restart. Read-only. The writing half is
+    /// `set_config`, a separate tool because the modes are decided per tool
+    /// and a tool that sometimes writes is not a read.
+    ReadConfig,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -643,6 +650,7 @@ impl ToolType {
             Self::ActivateGoal => "activate_goal",
             Self::KnowledgeSearch => "knowledge_search",
             Self::KnowledgeRead => "knowledge_read",
+            Self::ReadConfig => "read_config",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -808,6 +816,7 @@ impl ToolType {
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
+            "read_config" | "ReadConfig" | "config" => Some(Self::ReadConfig),
             _ => None,
         }
     }
@@ -1004,6 +1013,7 @@ impl ToolType {
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop: each time you stop, the commands run and a judge reads the diff and your latest tool results, and you keep working until it is verifiably met, judged impossible, or you get stuck. Prefer hard conditions: they are proof. With none, the judge decides from the evidence you surfaced, so run the checks that show it.",
             Self::KnowledgeSearch => "Find WHERE something is documented in the project's knowledge base. Semantic search over document chunks; returns each chunk with the document it came from. Treat the result as a set of leads, not as the answer: when a chunk looks right, open the whole document with knowledge_read, because a chunk is a fragment and the section that actually answers you may be next to it. Two failure modes worth knowing — summaries and overview tables rank BELOW specific passages, so a broad question ('what kinds of X exist') often needs a higher top_k than a narrow one; and an exact identifier you already know (a filename, a format, an error string) is usually found faster with grep than with this tool. Finding nothing is not evidence the project lacks it: say so rather than concluding it does not exist.",
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
+            Self::ReadConfig => "Read Blazer's own settings: the closed list of keys it may change, each one's current value, the file it lives in, and whether it takes effect now, next turn or at restart. A key outside that list is edited by hand, and no credential ever comes back.",
         }
     }
 
@@ -1137,6 +1147,7 @@ impl ToolType {
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
+            Self::ReadConfig => "🛠",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -1196,6 +1207,7 @@ impl ToolType {
                 | Self::ListProjectAgents
                 | Self::KnowledgeSearch
                 | Self::KnowledgeRead
+                | Self::ReadConfig
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
                 | Self::SwarmList
@@ -1474,6 +1486,7 @@ impl ToolType {
             Self::ActivateGoal,
             Self::KnowledgeSearch,
             Self::KnowledgeRead,
+            Self::ReadConfig,
         ]
     }
 
@@ -3999,6 +4012,17 @@ impl ToolType {
                 },
                 "required": ["name"]
             }),
+            Self::ReadConfig => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional filter: key patterns, with `*` for anything (`ui.*`, `connection.model_context_sizes.*`). Leave it out for the whole list."
+                    }
+                },
+                "required": []
+            }),
         }
     }
 
@@ -4614,6 +4638,7 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
+            Self::ReadConfig => "keys?: [str]",
             Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str}] (min 1) — creates/returns a swarm_id",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -4757,6 +4782,7 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
+            Self::ReadConfig => "keys?: [str]",
             Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -4947,6 +4973,9 @@ impl ToolType {
             | Self::ActivateGoal
             | Self::ProposePlan
             | Self::OracleCall
+            // Reading the settings is the first step of setting one up: the
+            // closed list is what makes a `set_config` possible at all.
+            | Self::ReadConfig
             | Self::Lsp => "setting things up",
             _ => "other",
         }
@@ -6332,6 +6361,54 @@ mod tests {
         );
         assert!(models.is_read_only(), "list_models only reads");
         assert!(ToolType::all().contains(&models));
+    }
+
+    /// Lote 135b. `read_config` is the reading half of the pair the design
+    /// (§2.1) splits in two: a tool that sometimes reads and sometimes writes
+    /// cannot be «read-only», and the permission modes are decided per tool.
+    /// It therefore takes no required argument, changes nothing, and is never
+    /// offered as a way to write.
+    #[test]
+    fn read_config_roundtrips_and_only_reads() {
+        let tool = ToolType::ReadConfig;
+        assert_eq!(tool.name(), "read_config");
+        assert_eq!(ToolType::from_name("read_config"), Some(tool.clone()));
+        assert_eq!(
+            serde_json::from_str::<ToolType>("\"read_config\"").unwrap(),
+            tool
+        );
+        assert!(tool.is_read_only(), "read_config only reads");
+        assert!(
+            !tool.is_destructive(),
+            "a read that asks for approval is a read nobody uses"
+        );
+        assert!(
+            !tool.is_server_side(),
+            "the desk is the surface's: the TUI writes its own files, on the \
+             person's machine (AGENTS.md)"
+        );
+        assert!(ToolType::all().contains(&tool), "read_config is missing from all()");
+
+        // The filter is the one argument, and it is a list of globs, so a bare
+        // call is valid and asks for everything.
+        let schema = tool.parameters_schema();
+        assert!(schema["properties"]["keys"].is_object());
+        let required = schema["required"].as_array();
+        assert!(
+            required.is_none_or(|list| list.is_empty()),
+            "read_config asks for nothing"
+        );
+
+        // The description is what a text-mode prompt reads, so it has to say
+        // the three things the model cannot guess: that the list is closed,
+        // that the file is named, and that a credential never comes back.
+        let description = tool.description();
+        for needle in ["closed", "file", "credential"] {
+            assert!(
+                description.to_lowercase().contains(needle),
+                "read_config's description never says `{needle}`: {description}"
+            );
+        }
     }
 
     #[test]
