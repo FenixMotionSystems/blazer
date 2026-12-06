@@ -163,6 +163,7 @@ impl App {
                     access_client_id: None,
                     model_context_sizes: BTreeMap::new(),
                     model_output_tokens: BTreeMap::new(),
+                    model_tokenizers: BTreeMap::new(),
                     preserve_reasoning: current.as_ref().and_then(|cfg| cfg.preserve_reasoning),
                 }),
                 workspace: None,
@@ -720,6 +721,57 @@ mod prompt_profile_tests {
         assert!(
             !prompt.contains("Additional host instructions"),
             "the TUI's base prompt has no host extras:\n{prompt}"
+        );
+    }
+}
+
+/// Lote 116: how the person's model counts tokens, when the provider will not
+/// say. One path per model, `tokenizer.json` as Hugging Face writes it; absent
+/// means the estimate, exactly as before this key existed.
+#[cfg(test)]
+mod model_tokenizer_config_tests {
+    use super::*;
+
+    #[test]
+    fn a_tokenizer_belongs_to_the_model_it_is_written_under() {
+        let config: BlazerClientToml = toml::from_str(
+            "[connection]\nmode = \"direct\"\nmodel = \"qwen4-35b\"\n\
+             [connection.model_tokenizers]\n\
+             \"qwen4-35b\" = \"/models/qwen4/tokenizer.json\"\n",
+        )
+        .expect("client toml parses");
+        let connection = config.connection.expect("a connection");
+
+        assert_eq!(
+            connection.tokenizer_path("qwen4-35b").as_deref(),
+            Some(std::path::Path::new("/models/qwen4/tokenizer.json"))
+        );
+        assert_eq!(
+            connection.tokenizer_path("another-model"),
+            None,
+            "a tokenizer is for the model it was written for, never for every model"
+        );
+    }
+
+    #[test]
+    fn no_tokenizers_at_all_is_not_an_error() {
+        let config: BlazerClientToml =
+            toml::from_str("[connection]\nmode = \"direct\"\n").expect("client toml parses");
+        let connection = config.connection.expect("a connection");
+        assert!(connection.model_tokenizers.is_empty());
+        assert_eq!(connection.tokenizer_path("qwen4-35b"), None);
+    }
+
+    #[test]
+    fn an_empty_path_is_the_same_as_no_path() {
+        let config: BlazerClientToml = toml::from_str(
+            "[connection]\nmodel = \"qwen4-35b\"\n\
+             [connection.model_tokenizers]\n\"qwen4-35b\" = \"   \"\n",
+        )
+        .expect("client toml parses");
+        assert_eq!(
+            config.connection.expect("a connection").tokenizer_path("qwen4-35b"),
+            None
         );
     }
 }
