@@ -511,10 +511,13 @@ fn spawn_close(id: u32) {
 /// and nothing here makes it a reminder (04-12). Its copy in the Action Center
 /// is what the handle above exists to remove.
 ///
-/// **None of this can be compiled or run on Linux** (this worktree's machine):
-/// the WinRT activation, the AppUserModelID (`Blazer.TUI`) an unpackaged
-/// program needs before Windows will show its toasts, and the removal from the
-/// history are all still to be tried on a Windows desktop. See the report.
+/// **None of this can be compiled or run on Linux**, which is the machine this
+/// code was written on: the WinRT activation, the AppUserModelID (`Blazer.TUI`)
+/// an unpackaged program needs before Windows will show its toasts, and the
+/// removal from the history. Windows compiles it twice over — the release job
+/// builds the binary there, and `.github/workflows/windows-tests.yml` runs the
+/// suites — so the compiler has seen it. What has never been seen is a toast on
+/// a real desktop, which is not something a runner has. See the report.
 #[cfg(windows)]
 pub(crate) struct WindowsNotifier;
 

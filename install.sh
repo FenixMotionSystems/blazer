@@ -13,6 +13,8 @@
 #
 # Environment (all optional):
 #   BLAZER_REPO          owner/name          (default FenixMotionSystems/blazer)
+#                        the same name `blazer update` reads; BLAZER_UPDATE_REPO
+#                        is the name it used to read and still works
 #   BLAZER_VERSION       tag, e.g. v0.1.0    (default: the latest release)
 #   BLAZER_INSTALL_DIR   where the binary goes (default $HOME/.local/bin)
 #   BLAZER_API_BASE      release metadata base (default https://api.github.com)
@@ -23,7 +25,7 @@
 # server — can point somewhere else without editing this file.
 set -eu
 
-REPO="${BLAZER_REPO:-FenixMotionSystems/blazer}"
+REPO="${BLAZER_REPO:-${BLAZER_UPDATE_REPO:-FenixMotionSystems/blazer}}"
 VERSION="${BLAZER_VERSION:-}"
 INSTALL_DIR="${BLAZER_INSTALL_DIR:-$HOME/.local/bin}"
 API_BASE="${BLAZER_API_BASE:-https://api.github.com}"

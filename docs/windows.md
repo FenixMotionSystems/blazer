@@ -20,11 +20,14 @@ rights. The variables it reads (`BLAZER_VERSION`, `BLAZER_INSTALL_DIR`,
 are the ones in [`install.md`](install.md#options); every other variable Blazer
 reads is in [`environment.md`](environment.md).
 
-**Close Blazer before installing over it.** Windows will not let a file be
-replaced while a program is running, and the installer copies straight over
-`blazer.exe`: if one is open it stops and tells you to close it, rather than
-leaving half a copy behind. It checks the download against the release's
-`SHA256SUMS` first and installs nothing if the hash does not match.
+**Close Blazer before installing over it.** The installer stages the new file
+beside `blazer.exe` and renames it into place, the way `install.sh` does, so a
+run that dies halfway leaves the binary that worked. What Windows refuses is
+that last rename: a program that is running cannot be replaced. If one is open
+the installer stops, tells you to close it, and removes the staged copy it made
+— nothing is written over the `blazer.exe` you have. It checks the download
+against the release's `SHA256SUMS` before touching anything, and the staged copy
+again once it sits beside the target.
 
 From source, with the Rust toolchain and MSVC:
 
@@ -37,8 +40,11 @@ is a Linux program anyway.
 
 `blazer update --check` and `blazer update` are built for Windows too: the
 release carries `blazer-windows-x86_64.exe` next to `SHA256SUMS`, and an update
-verifies the download before swapping anything. A `blazer.old*.exe` left beside
-the binary by an older update is deleted the next time Blazer starts.
+verifies the download before swapping anything. The swap is the step Windows
+makes hard — it will not replace a program that is running — so the updater
+moves the running `blazer.exe` aside to `blazer.old-<pid>.exe` and renames the
+new one into its place. That leftover stays locked until the Blazer that was
+open exits, and the next start deletes it.
 
 ## What works
 
@@ -48,7 +54,7 @@ the binary by an older update is deleted the next time Blazer starts.
 | the TUI, server mode | yes: the server relays the model and keeps the book; your tools still run on your machine ([`connection-modes.md`](connection-modes.md)) |
 | the shell tools | `pwsh` if it is installed, else Windows PowerShell, else `cmd` — the agent is told which one it has and writes for it |
 | command hooks | run through that same shell, with `BLAZER_EVENT`, `BLAZER_TOOL_NAME`, `BLAZER_TOOL_ARGS`, `BLAZER_SESSION_ID` and `BLAZER_WORKSPACE_DIR` |
-| `blazer agents serve`, `blazer attach` | yes, over a named pipe instead of a Unix socket: `\\.\pipe\blazer-agents-<user>` |
+| `blazer agents serve`, `blazer attach` | yes, over a named pipe instead of a Unix socket: `\\.\pipe\blazer-agents-<user>-<hash>` |
 | clipboard | text and images through Win32 (`arboard`); `Ctrl+V` is usually the terminal's own paste, see [`terminal-keyboard-support.md`](terminal-keyboard-support.md) |
 | terminals | Windows Terminal and conhost both work; that page has the per-terminal story for `Shift+Enter`, paste and image paste |
 
@@ -110,7 +116,7 @@ TUI keeps working without it ([`notifications.md`](notifications.md)).
 |---|---|
 | the binary | `%LOCALAPPDATA%\Programs\Blazer\blazer.exe` |
 | everything Blazer keeps | `%USERPROFILE%\.blazer` — `client.toml`, the credential store, sessions, memory, the ledger, agents. `BLAZER_HOME` moves the whole folder |
-| the agents pipe | `\\.\pipe\blazer-agents-<user>`. It is per user, not per folder: one host per Windows account, wherever `BLAZER_AGENTS_DIR` points |
+| the agents pipe | `\\.\pipe\blazer-agents-<user>-<hash>`. The user and the folder's hash, the same hash the Unix socket path uses: two hosts with different `BLAZER_AGENTS_DIR` do not answer on one pipe |
 | a project's own files | `.blazer\permissions.json`, `providers.json` and its agents, inside the project |
 
 `~/.blazer` in the documentation means that folder: `%USERPROFILE%\.blazer`, or
@@ -120,16 +126,21 @@ TUI keeps working without it ([`notifications.md`](notifications.md)).
 
 Said plainly, because a promise nobody tested is worse than a limit:
 
-- **The test suite does not run on Windows.** The release job builds the binary
-  there; the `cargo test` suites run on Linux.
+- **The `cargo test` suites have only ever run on Linux.** There is a workflow
+  for Windows now — `.github/workflows/windows-tests.yml`, on GitHub's
+  `windows-latest` — and it has never been launched: until its first run comes
+  back green, everything this page calls unverified is exactly that. The release
+  job still only builds the binary.
 - **The toasts** have never been thrown on a Windows desktop (see above).
 - **Computer use** on Windows (see above).
-- **Replacing a running `blazer.exe`** is the step Windows refuses. The
-  installer handles it by asking you to close Blazer; `blazer update` stages the
-  new file beside the old one, and if the swap cannot happen the message says
-  where the staged file stayed.
+- **Replacing a running `blazer.exe`** is the step Windows refuses, and neither
+  path has been run on a Windows machine. The installer stages the new file and
+  asks you to close Blazer when the rename is refused; `blazer update` moves the
+  running binary to `blazer.old-<pid>.exe` first. Both are written for what
+  Windows documents, not observed there.
 - **`justfile`** mirrors the Unix quickstart (`./target/release/blazer`,
   `test -f`, `bash`); on Windows run the `cargo` lines it wraps.
 
 The PowerShell installer has a test of its own that runs on Windows:
-`scripts/tests/install-ps1.test.ps1`.
+`scripts/tests/install-ps1.test.ps1` — in the release workflow, and in the
+Windows one above.

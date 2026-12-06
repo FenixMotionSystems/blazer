@@ -13,11 +13,13 @@
     (crates/blazer-client/src/update.rs) and the same ones the release workflow
     uploads; a test in that file keeps the three lists equal.
 
-    Environment variables, all optional: BLAZER_REPO (owner/name),
-    BLAZER_VERSION (tag, e.g. v0.1.0), BLAZER_INSTALL_DIR, BLAZER_API_BASE and
+    Environment variables, all optional: BLAZER_REPO (owner/name), BLAZER_VERSION
+    (tag, e.g. v0.1.0), BLAZER_INSTALL_DIR, BLAZER_API_BASE and
     BLAZER_RELEASE_BASE (the last two for mirrors and the test suite), and
     BLAZER_GITHUB_TOKEN, only for a private repository: GitHub answers 404 to
-    everything else, which looks like "no release yet".
+    everything else, which looks like "no release yet". BLAZER_REPO is the name
+    `blazer update` reads too; BLAZER_UPDATE_REPO is the name it used to read on
+    its own and is still honoured.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1
@@ -34,6 +36,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+if (-not $Repo) { $Repo = $env:BLAZER_UPDATE_REPO }
 if (-not $Repo) { $Repo = 'FenixMotionSystems/blazer' }
 if (-not $ApiBase) { $ApiBase = 'https://api.github.com' }
 if (-not $ReleaseBase) { $ReleaseBase = "https://github.com/$Repo/releases/download" }
@@ -164,11 +167,34 @@ try {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $target = Join-Path $InstallDir 'blazer.exe'
 
-    # Windows refuses to overwrite a running image, and Blazer may be open in
-    # another window: say so instead of leaving half a copy behind.
+    # Staged inside the install folder and renamed over the target, the same way
+    # install.sh does it. Beside it, not in the temporary folder, so the last
+    # step is a rename inside one volume; and never over `blazer.exe` directly,
+    # so a run that dies halfway — a full disk, a killed window — leaves the
+    # binary that worked instead of half a program.
+    $staged = Join-Path $InstallDir ('.blazer.new.' + [Guid]::NewGuid().ToString('N') + '.exe')
     try {
-        Copy-Item -LiteralPath $downloaded -Destination $target -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $downloaded -Destination $staged -Force -ErrorAction Stop
     } catch {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        Fail "I cannot write in $InstallDir. ($($_.Exception.Message))"
+    }
+
+    # What is about to become `blazer.exe` is checked again: the copy that
+    # reaches the install folder is the one that has to match the release.
+    $stagedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower()
+    if ($stagedHash -ne $expected) {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        Fail "the copy in $InstallDir is not the file I downloaded: expected $expected, got $stagedHash. Nothing was installed."
+    }
+
+    # Windows refuses to replace a program that is running, and Blazer may be
+    # open in another window: the rename is refused, the old binary stays whole,
+    # and the person is told what to do.
+    try {
+        Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
         Fail "I cannot write $target. Close Blazer and run this again. ($($_.Exception.Message))"
     }
 

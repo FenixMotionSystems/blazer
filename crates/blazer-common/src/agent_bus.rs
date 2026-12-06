@@ -19,8 +19,12 @@
 //! inside the folder itself is what an embedded host given an explicit
 //! directory uses (tests, a host kept inside another program), never the
 //! installed one.
-//! On Windows there is no path at all: a named pipe, `\\.\pipe\blazer-agents-
-//! <user>` (`USERNAME`, or `default` when the variable is unset).
+//! On Windows there is no path at all: a named pipe whose name carries the user
+//! and the same hash of the folder — `\\.\pipe\blazer-agents-<user>-<hash>`
+//! (`USERNAME`, or `default` when the variable is unset). The folder decides
+//! the name on both platforms, so two hosts serving different folders never
+//! share one; the hash is `folder_hash` in `crates/blazer-client/src/host.rs`,
+//! which is where a client that is not `blazer` finds the rule.
 //!
 //! A client connects, writes one line and reads one line back. When nothing
 //! answers, `blazer` starts the host itself (`blazer agents serve --daemon`,

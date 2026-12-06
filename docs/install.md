@@ -70,13 +70,16 @@ Both scripts read the same environment variables. Nothing here is required.
 | Variable | Default | What it does |
 |---|---|---|
 | `BLAZER_VERSION` | the latest release | tag to install, e.g. `v0.1.0` |
-| `BLAZER_REPO` | `FenixMotionSystems/blazer` | where the releases live (a fork or a mirror) |
+| `BLAZER_REPO` | `FenixMotionSystems/blazer` | where the releases live (a fork or a mirror). `blazer update` reads this same name |
 | `BLAZER_INSTALL_DIR` | `~/.local/bin` (`%LOCALAPPDATA%\Programs\Blazer` on Windows) | where the binary goes |
 | `BLAZER_API_BASE` | `https://api.github.com` | release metadata; only for mirrors and the tests |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | where the assets are; only for mirrors and the tests |
 | `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only while the repository is private: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
 
-`blazer update` reads `BLAZER_UPDATE_REPO`, not `BLAZER_REPO`: a fork sets both.
+`blazer update` reads `BLAZER_REPO` too, so a fork sets one variable and both
+the installer and the updater use it. `BLAZER_UPDATE_REPO` is the name the
+updater read before this; it is still honoured, and `BLAZER_REPO` wins when both
+are set.
 Every other variable Blazer reads is in [`environment.md`](environment.md).
 
 ### Check the download yourself
@@ -131,8 +134,12 @@ file. Close and reopen it to use the new one. If the release carries no
 manifest, nothing is installed: a download nobody can vouch for is not worth
 the convenience.
 
-Running `install.sh` / `install.ps1` again does the same thing and is safe: the
-new file is staged beside the old one and renamed over it.
+Running `install.sh` / `install.ps1` again does the same thing and is safe on
+both: the new file is staged beside the old one and renamed over it, so a run
+that dies halfway leaves the binary that worked. On Windows the last step is the
+one the system refuses — a program that is running cannot be renamed over — so
+close Blazer first; the old `blazer.exe` is left whole and the installer says
+how to finish.
 
 Only the newest **published** release is visible. A draft or a pre-release
 does not exist as far as `update` is concerned.

@@ -110,7 +110,7 @@ What the jail mounts, and why it is not the whole home:
 | `/tmp` | its own, a tmpfs of 512 MB by default | what a command writes there dies with it |
 | `/proc`, `/dev` | the jail's own | almost every program asks for them |
 | the network | **open** | `auto` installs dependencies |
-| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` and every `BLAZER_*` variable are *not* passed: a key agent, a window to type into or the caller's token have nothing to do inside a cage |
+| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are *not* passed: a key agent or a window to type into has nothing to do inside a cage. Of the `BLAZER_*` variables, only the six the jail sets for the folders of the workspace and the profile it runs under: `BLAZER_WORKSPACE_ROOT`, `BLAZER_ATTACHMENTS_DIR`, `BLAZER_ARTIFACTS_DIR`, `BLAZER_SCRATCH_DIR`, `BLAZER_LOGS_DIR` and `BLAZER_WORKSPACE_EXEC_PROFILE`. Every other `BLAZER_*` — the caller's token included — is left behind (`crates/blazer-common/src/sandbox.rs`) |
 
 A `cwd` outside the working folder is writable too when a call asks to start
 there — a build in another checkout is a real thing — and nothing else is.
