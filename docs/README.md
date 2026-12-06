@@ -42,6 +42,8 @@ in the project's private repository, and nothing below points at them.
 - [`configuration.md`](configuration.md) — where `client.toml` lives, and the
   settings that are not written for you: `[recap]`, the per-model tokenizers and
   `[chatgpt] signin`
+- [`environment.md`](environment.md) — every `BLAZER_*` variable: what it does,
+  its default, and where it is read
 - [`status.md`](status.md) — what `/status` measures, where each token figure
   comes from, and how to give a model its `tokenizer.json`
 - [`permissions.md`](permissions.md) — `permissions.json`, the modes, the
@@ -60,6 +62,9 @@ in the project's private repository, and nothing below points at them.
 
 - [`how-it-learns.md`](how-it-learns.md) — memory and the skills that write,
   score and prune themselves
+- [`spending.md`](spending.md) — what it cost: the spending ledger, `/cost` and
+  its seven views, the CSV, the accounts, `/usage`, and where every price comes
+  from
 - [`connectors.md`](connectors.md) — the "Conector Blazer v1" contract, in
   English and Spanish: what a connector is, the card Blazer reads, permissions,
   versioning and the licence of the examples
@@ -97,6 +102,8 @@ in the project's private repository, and nothing below points at them.
   that reach it, the families, and what happens when you type one mid-turn
 - [`install.md`](install.md) — installing, updating and uninstalling the terminal
   UI, and the server (compose and example configs)
+- [`windows.md`](windows.md) — what the Windows build has and has not: the
+  installer, the jail that does not exist there, and what needs a Linux server
 - [`PROMPTING.md`](PROMPTING.md) — how the system prompt is assembled, layer by
   layer
 - [`QUICKSTART.md`](QUICKSTART.md) — from a config file to a running TUI, built

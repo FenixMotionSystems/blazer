@@ -15,6 +15,9 @@ Two places, and the nearest one wins:
   `$BLAZER_HOME` moves that whole directory (auth store, sessions, providers
   and this file) somewhere else.
 
+The environment is the other half of the configuration: every variable Blazer
+reads, with its default, is in [`environment.md`](environment.md).
+
 The TUI re-serialises the file when it saves a setting from its interface, so a
 key it does not know is kept but a comment you wrote is not. Settings you only
 ever write by hand — like the table below — are never touched unless the
