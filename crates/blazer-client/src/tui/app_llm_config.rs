@@ -1423,3 +1423,116 @@ mod tests {
         assert!(config.tool_mode.is_none());
     }
 }
+
+/// The block is configuration, so it has to behave like configuration: read
+/// from the provider entry, and read again when the file changes. Both halves
+/// are the point of the lot — a value that needed a rebuild to change would be
+/// the same problem the card had.
+#[cfg(test)]
+mod model_sampling_tests {
+    use super::*;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One providers.json for the whole test, through the variable the
+    /// catalogue itself reads. The lock is shared with every other test that
+    /// redirects it, because the variable is process-global.
+    fn with_providers_file<T>(run: impl FnOnce(&std::path::Path) -> T) -> T {
+        let _lock = lock();
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("providers.json");
+        write_providers(&path, 0.4);
+        let previous = std::env::var_os("BLAZER_PROVIDERS_FILE");
+        std::env::set_var("BLAZER_PROVIDERS_FILE", &path);
+        let value = run(&path);
+        match previous {
+            Some(previous) => std::env::set_var("BLAZER_PROVIDERS_FILE", previous),
+            None => std::env::remove_var("BLAZER_PROVIDERS_FILE"),
+        }
+        value
+    }
+
+    fn write_providers(path: &std::path::Path, temperature: f32) {
+        let text = format!(
+            r#"{{"providers":[{{
+                "id":"local",
+                "label":"Local",
+                "source":"local",
+                "baseUrl":"http://127.0.0.1:8081",
+                "defaultModel":"qwen4-35b-a3b",
+                "models":["qwen4-35b-a3b"],
+                "provider":"llamacpp",
+                "contextSize":262144,
+                "modelSampling":{{"qwen4-35b-a3b":{{"temperature":{temperature},"top_k":20}}}}
+            }}]}}"#
+        );
+        std::fs::write(path, text).expect("write providers.json");
+    }
+
+    fn connection() -> BlazerClientTomlConnection {
+        BlazerClientTomlConnection {
+            provider: Some("local".into()),
+            model: Some("qwen4-35b-a3b".into()),
+            base_url: Some("http://127.0.0.1:8081".into()),
+            ..BlazerClientTomlConnection::default()
+        }
+    }
+
+    #[test]
+    fn the_model_block_reaches_a_direct_turn() {
+        with_providers_file(|_| {
+            // Through the constructor the turn itself uses, not through the
+            // step: a step nobody calls configures nothing.
+            let config = App::resolved_direct_provider_config_for(
+                &connection(),
+                &ResolvedLlmConfig {
+                    endpoint: "http://127.0.0.1:8081".into(),
+                    model: "qwen4-35b-a3b".into(),
+                    api_key: None,
+                    reasoning_effort: None,
+                    preserve_reasoning: None,
+                },
+            );
+            let block = config.model_sampling.for_mode(true);
+            assert_eq!(block.temperature, Some(0.4));
+            assert_eq!(block.top_k, Some(20));
+        });
+    }
+
+    /// Edited on disk, read on the next turn: the catalogue is asked every
+    /// time, and its fingerprint is what notices the file moved.
+    #[test]
+    fn an_edit_on_disk_is_read_without_a_restart() {
+        with_providers_file(|path| {
+            let mut config = ProviderConfig::default();
+            App::apply_model_sampling(&connection(), "qwen4-35b-a3b", &mut config);
+            assert_eq!(config.model_sampling.for_mode(true).temperature, Some(0.4));
+
+            // A different length, so a size-based fingerprint cannot miss it.
+            write_providers(path, 0.85);
+            let mut again = ProviderConfig::default();
+            App::apply_model_sampling(&connection(), "qwen4-35b-a3b", &mut again);
+            assert_eq!(
+                again.model_sampling.for_mode(true).temperature,
+                Some(0.85),
+                "the file in force is the one that answers"
+            );
+        });
+    }
+
+    /// A provider whose entry says nothing about this model keeps the layers
+    /// below it: the empty block is not a block of zeroes.
+    #[test]
+    fn a_model_without_a_block_gets_an_empty_one() {
+        with_providers_file(|_| {
+            let mut config = ProviderConfig::default();
+            App::apply_model_sampling(&connection(), "some-other-model", &mut config);
+            assert!(config.model_sampling.is_empty());
+        });
+    }
+}
