@@ -125,6 +125,19 @@ impl PeerSession {
         }
     }
 
+    /// `machine/name` even when it is a session of this instance — what an
+    /// address has to say once it crosses to another machine, where "here" is
+    /// not the same here. A session whose machine is unknown keeps the bare
+    /// name: a dangling slash says less than a name.
+    pub fn qualified_address(&self) -> String {
+        let machine = self.machine.trim();
+        if machine.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{machine}/{}", self.name)
+        }
+    }
+
     pub fn is_local(&self) -> bool {
         self.home == PeerHome::Instance
     }
@@ -207,6 +220,11 @@ pub enum PeerSend {
     Woken { id: String },
     /// Waiting for the person's yes (`peers.remote = ask`).
     Held { id: String },
+    /// The target lives on another machine: this process cannot hand it over,
+    /// and a queue here would be a delivery that never happens. The surface
+    /// takes the message to the server ([`PeerSessions::relay`]) and reports
+    /// what the server said.
+    Outbound { message: PeerMessage },
     /// Nothing was delivered, and why.
     Refused { reason: String },
     /// Dropped on purpose: a repeat, or a queue already full.
@@ -220,10 +238,28 @@ impl PeerSend {
             | PeerSend::Queued { id }
             | PeerSend::Woken { id }
             | PeerSend::Held { id } => Some(id),
+            PeerSend::Outbound { message } => Some(&message.id),
             PeerSend::Refused { .. } | PeerSend::Suppressed { .. } => None,
         }
     }
 }
+
+/// One message for another machine, waiting for the surface that owns the
+/// server connection: it posts it and answers with the machine the server
+/// handed it to, or with why it did not.
+///
+/// The server only carries peer messages; whether one enters is the
+/// destination's own `peers.remote`, applied on that machine. So an `Ok` here
+/// is a hand-over, never a delivery.
+pub struct OutgoingPeer {
+    pub message: PeerMessage,
+    pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
+/// How long the surface has to say whether the server took the message. One
+/// round trip to a server that is there; a server that is not must not hold a
+/// tool call open longer than this.
+const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What this instance does with a message that comes from another machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +317,9 @@ struct Inner {
 pub struct PeerSessions {
     inner: Mutex<Inner>,
     remote: Mutex<RemoteInbound>,
+    /// Where a message for another machine leaves: the surface that holds the
+    /// server connection installs it, and nothing else needs it.
+    relay: Mutex<Option<UnboundedSender<OutgoingPeer>>>,
 }
 
 impl Default for PeerSessions {
@@ -288,6 +327,7 @@ impl Default for PeerSessions {
         Self {
             inner: Mutex::new(Inner::default()),
             remote: Mutex::new(RemoteInbound::Ask),
+            relay: Mutex::new(None),
         }
     }
 }
@@ -306,7 +346,45 @@ impl PeerSessions {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
             remote: Mutex::new(policy),
+            relay: Mutex::new(None),
         })
+    }
+
+    /// The surface's way out: the process that runs the sessions is also the
+    /// one that holds the server address and the credential, so it installs
+    /// the route and takes each [`OutgoingPeer`] to the server.
+    pub fn set_relay(&self, tx: UnboundedSender<OutgoingPeer>) {
+        *self.relay.lock().unwrap() = Some(tx);
+    }
+
+    /// Take one message for another machine to the server and say what it
+    /// said. `Ok(machine)` is a hand-over to that owner link, not a delivery:
+    /// the destination's `peers.remote` still decides there.
+    pub async fn relay(&self, message: PeerMessage) -> Result<String, String> {
+        let route = self.relay.lock().unwrap().clone();
+        let Some(route) = route else {
+            return Err(
+                "this surface has no server to reach another machine through".to_string(),
+            );
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if route
+            .send(OutgoingPeer {
+                message,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return Err("the server connection of this window is gone".to_string());
+        }
+        match tokio::time::timeout(RELAY_TIMEOUT, rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err("the server connection closed before answering".to_string()),
+            Err(_) => Err(format!(
+                "the server did not answer in {} seconds",
+                RELAY_TIMEOUT.as_secs()
+            )),
+        }
     }
 
     pub fn remote_policy(&self) -> RemoteInbound {
@@ -503,12 +581,20 @@ impl PeerSessions {
                 reason: format!("«{}» está desconectada", to.address()),
             };
         }
+        // A message that leaves the instance names its sender with the machine
+        // it is on: on the other side "fix-build" alone does not say where.
         let from = {
             let inner = self.inner.lock().unwrap();
             inner
                 .peers
                 .get(from_id)
-                .map(|entry| entry.info.address())
+                .map(|entry| {
+                    if to.home == PeerHome::Instance {
+                        entry.info.address()
+                    } else {
+                        entry.info.qualified_address()
+                    }
+                })
                 .unwrap_or_else(|| from_id.to_string())
         };
         // The policy is about what THIS instance accepts, so it looks at where
@@ -532,6 +618,13 @@ impl PeerSessions {
             wake,
             ts: crate::session::now_ts(),
         };
+
+        // It lives somewhere else: handing it to a queue here would be a
+        // delivery that never happens. The surface takes it to the server
+        // (`relay`) and the server says what it did with it.
+        if to.home != PeerHome::Instance {
+            return PeerSend::Outbound { message };
+        }
 
         if from_another_machine {
             match self.remote_policy() {
@@ -597,7 +690,9 @@ impl PeerSessions {
             from_id: message.from_id,
             from: message.from,
             to_id: to.id.clone(),
-            to: to.address(),
+            // Qualified for the same reason as the sender's: the answer to
+            // this message says where the session that holds it is.
+            to: to.qualified_address(),
             text: text.to_string(),
             reply_to: message.reply_to,
             wake: message.wake,
@@ -629,6 +724,40 @@ impl PeerSessions {
     /// Messages from other machines waiting for the person's yes.
     pub fn held(&self) -> Vec<PeerMessage> {
         self.inner.lock().unwrap().held.clone()
+    }
+
+    /// Whether this machine refuses messages from other machines before it
+    /// holds anything (`peers.remote = off`).
+    pub fn refuses_remote_messages(&self) -> bool {
+        self.remote_policy() == RemoteInbound::Off
+    }
+
+    /// The answer a sender is owed when this machine does not take messages
+    /// from other machines (`peers.remote = off`): a peer message that says
+    /// why, answering the refused one (`reply_to`), on its way back by the
+    /// route that brought it — so the sender reads it under its own rules.
+    ///
+    /// `None` when this machine does take them (the message is then held or
+    /// delivered), or when the session it was for is not here: then nobody is
+    /// owed anything. The words come from the surface, which is what knows the
+    /// language the person reads.
+    pub fn remote_refusal(
+        &self,
+        to_id: &str,
+        message: &RemotePeerMessage,
+        text: &str,
+    ) -> Option<serde_json::Value> {
+        if !self.refuses_remote_messages() {
+            return None;
+        }
+        let to = self.get(to_id)?;
+        Some(serde_json::json!({
+            "to": message.from_id,
+            "from": to.qualified_address(),
+            "from_id": to.id,
+            "text": text,
+            "reply_to": message.id,
+        }))
     }
 
     /// The person said yes to a held message.
@@ -1086,5 +1215,119 @@ mod tests {
         let rendered = message.render_for_model();
         assert_eq!(peer_message_body(&rendered), "texto para la persona");
         assert_eq!(peer_message_body("un mensaje normal"), "un mensaje normal");
+    }
+
+    /// A session on another machine is not a mailbox here: the message has to
+    /// leave by the server. Left in a local queue it was a delivery that never
+    /// happened — `Queued` to a session nobody in this process reads.
+    #[test]
+    fn a_message_for_another_machine_leaves_by_the_server_and_not_into_a_queue() {
+        let registry = registry();
+        local(&registry, "a", "workstation");
+        registry.register(PeerRegistration {
+            id: "b".into(),
+            name: "diseno".into(),
+            project: "landing".into(),
+            machine: "oficina".into(),
+            home: PeerHome::Server,
+            state: PeerState::Idle,
+        });
+
+        let outcome = registry.send("a", "oficina/diseno", "traigo un parche", false, None);
+
+        let PeerSend::Outbound { message } = outcome else {
+            panic!("a session on another machine is not a local destination: {outcome:?}");
+        };
+        assert_eq!(message.to_id, "b");
+        assert_eq!(message.to, "oficina/diseno");
+        assert_eq!(message.from, "workstation");
+        assert_eq!(message.text, "traigo un parche");
+        // Nothing was put in the destination's queue: a turn here would read
+        // it for a session that is not here.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.bind_live("b", tx);
+        assert!(rx.try_recv().is_err(), "nothing waits here for another machine");
+    }
+
+    /// What the server said is what the sender is told: a hand-over, or why it
+    /// did not leave. The surface installs the route; without one, a message
+    /// for another machine is refused, never queued.
+    #[tokio::test]
+    async fn the_server_answer_is_what_the_sender_gets_and_no_route_refuses() {
+        let registry = registry();
+        local(&registry, "a", "workstation");
+        registry.register(PeerRegistration {
+            id: "b".into(),
+            name: "diseno".into(),
+            project: "landing".into(),
+            machine: "oficina".into(),
+            home: PeerHome::Server,
+            state: PeerState::Idle,
+        });
+        let PeerSend::Outbound { message } =
+            registry.send("a", "oficina/diseno", "traigo un parche", false, None)
+        else {
+            panic!("it has to leave");
+        };
+        assert!(
+            registry.relay(message).await.is_err(),
+            "no server route, no delivery"
+        );
+
+        let (route_tx, mut route_rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.set_relay(route_tx);
+        let PeerSend::Outbound { message } =
+            registry.send("a", "oficina/diseno", "otra cosa", false, None)
+        else {
+            panic!("it has to leave");
+        };
+        let waiting = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move { registry.relay(message).await }
+        });
+        let outgoing = route_rx.recv().await.expect("the surface gets it");
+        assert_eq!(outgoing.message.to, "oficina/diseno");
+        outgoing
+            .reply
+            .send(Ok("oficina".to_string()))
+            .expect("the surface answers");
+
+        assert_eq!(waiting.await.unwrap(), Ok("oficina".to_string()));
+    }
+
+    /// `off` is not silence: the sender is owed an answer that says why, on its
+    /// way back by the route that brought the message. `ask` and `allow` owe
+    /// nothing: the message is then held or delivered.
+    #[test]
+    fn a_machine_that_says_off_answers_the_sender_with_the_reason() {
+        let registry = Arc::new(PeerSessions::with_remote(RemoteInbound::Off));
+        local(&registry, "a", "workstation");
+        let message = RemotePeerMessage {
+            id: "m-1".into(),
+            from_id: "b".into(),
+            from: "casa/fix-build".into(),
+            text: "traigo un parche".into(),
+            reply_to: None,
+            wake: false,
+            ts: "2026-12-06T00:00:00Z".into(),
+        };
+
+        let answer = registry
+            .remote_refusal("a", &message, "aquí no entra sin un sí de la persona")
+            .expect("off owes an answer");
+
+        assert_eq!(answer["to"], "b", "it goes to the session that wrote");
+        assert_eq!(answer["from"], "workstation");
+        assert_eq!(answer["from_id"], "a");
+        assert_eq!(answer["reply_to"], "m-1", "it answers the refused one");
+        assert_eq!(answer["text"], "aquí no entra sin un sí de la persona");
+
+        registry.set_remote_policy(RemoteInbound::Ask);
+        assert!(
+            registry
+                .remote_refusal("a", &message, "no")
+                .is_none(),
+            "ask holds it: nobody is owed an answer yet"
+        );
     }
 }

@@ -38,6 +38,11 @@ offered."*
 `/rem` is the same order. A session that is offered shows it in the status bar:
 `remote: live` while the link is up, `remote: offline` while it is not.
 
+Offering is also what makes a session a **peer** for your other computers: the
+same announcement is the list another machine reads to say `oficina/fix-build`.
+A session nobody is offering has no link for a message to cross, so it is not a
+destination — see [`peers.md`](peers.md).
+
 Only the owner of a session can offer it. A session you are reading because
 another window has it is read-only here, and `/remote live` answers *"Another
 window owns this session: here you can only watch it."*

@@ -1060,6 +1060,8 @@ peer-held-refused = No ha entrado: { $reason }
 peer-held-gone = Ese mensaje ya no estaba esperando.
 peer-held-rejected = Rechazado. Avisando a { $from } de que no ha entrado.
 peer-held-reply = Rechacé tu mensaje para «{ $session }»: aquí no entra sin un sí de la persona. No lo repitas.
+peer-off-reply = Rechacé tu mensaje para «{ $session }»: esta máquina no acepta mensajes de otras (`peers.remote = off`). No lo repitas.
+peer-relay-no-server = no hay servidor por el que llegar a otra máquina
 peer-held-told = { $from } ya sabe que su mensaje no ha entrado.
 peer-held-not-told = No he podido avisar a { $from }: { $reason }. El mensaje no ha entrado igualmente.
 peer-held-no-server = no hay servidor con el que avisar
