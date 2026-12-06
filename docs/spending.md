@@ -76,11 +76,15 @@ so) because a body that grows with the years is one that times out one day.
 
 ```
 /cost                 the screen
+/cost month           the same (and /cost mes): it opens on the month
 /cost session         the screen, on this conversation
 /cost conversation    the same
 /cost accounts        the screen, on the accounts
 /cost csv [all] [path]  export without opening anything
 ```
+
+A word the order does not take is answered with that word and the list above;
+it never opens the screen on a guess.
 
 ### The screen
 
