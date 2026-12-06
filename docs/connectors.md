@@ -64,7 +64,7 @@ can carry it. It looks like this, whole:
     "always_ask": ["mail_send", "mail_reply"],
     "untrusted_output": ["mail_read", "mail_thread"],
     "scope": "server",
-    "repository": "example/blazer-mail"
+    "repository": "example/mail-connector"
   }
 }
 ```
@@ -433,7 +433,7 @@ puede llevarla. Entera, es así:
     "always_ask": ["mail_send", "mail_reply"],
     "untrusted_output": ["mail_read", "mail_thread"],
     "scope": "server",
-    "repository": "example/blazer-mail"
+    "repository": "example/mail-connector"
   }
 }
 ```
