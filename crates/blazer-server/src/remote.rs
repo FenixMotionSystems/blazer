@@ -1,7 +1,6 @@
 //! Sessions whose owner is somewhere else: the remote-control relay.
 //!
-//! A TUI (today) or the headless host (later) owns the session and does all the
-//! work on the user's own computer. This module is the server's side of that
+//! A TUI owns the session and does all the work on the user's own computer. This module is the server's side of that
 //! link, and it only relays: it executes nothing and calls no model for these
 //! sessions (`AGENTS.md`). Two WebSockets meet here:
 //!

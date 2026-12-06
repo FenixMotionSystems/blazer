@@ -1,8 +1,8 @@
 //! Remote control of a session that runs somewhere else.
 //!
-//! A session's owner — the TUI today, the headless host later — announces it
-//! here, sends each finished step already translated to `ServerMessage`, and
-//! answers orders that arrive from a browser. The server only relays: it
+//! A session's owner — the TUI, the only surface that offers one — announces
+//! it here, sends each finished step already translated to `ServerMessage`,
+//! and answers orders that arrive from a browser. The server only relays: it
 //! executes nothing and calls no model for these sessions (`AGENTS.md`).
 //!
 //! Two directions, two enums:

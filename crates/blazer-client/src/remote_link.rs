@@ -1,9 +1,10 @@
 //! The link between a session's owner and the server, for remote control.
 //!
-//! The owner is the process that does the work: the TUI today, the headless
-//! host later. This module is deliberately not part of the TUI — one connection
-//! carries every session the process offers, so a host running twenty agents
-//! uses the same link the TUI uses for its open tabs.
+//! The owner is the TUI: it does the work and it is the only surface that
+//! offers a session (30-11, 07-12 — the host's agents are local and throwaway,
+//! so nobody announces them, and `agent_list` is where they are seen). This
+//! module is deliberately not part of the TUI — one connection carries every
+//! session the process offers, so the TUI's open tabs share one link.
 //!
 //! What crosses here is steps, not tokens: each finished step (a whole message,
 //! a tool with its result, a question, a permission, a change of state) leaves
@@ -586,7 +587,6 @@ mod tests {
 
     /// Over a real socket: the link offers, sends steps, receives orders — and
     /// when the server goes away it comes back and says again what it offers.
-    /// The same link the headless host will use for its agents.
     #[tokio::test]
     async fn the_link_offers_sends_and_listens_and_says_again_what_it_offers() {
         use futures::{SinkExt, StreamExt};
