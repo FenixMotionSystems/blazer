@@ -7,6 +7,7 @@
   import { modelPrefs } from '$lib/stores/modelFavorites.svelte';
   import { menuModels, sameModel } from '$lib/modelFavorites';
   import { formatModelLabel } from '$lib/modelLabel';
+  import { activeModelMissing } from '$lib/modelCatalog';
   import { effortOptions, effortLabelOf, modelRefFor, refsForMode, serverEffortLadder, storedEffort } from '$lib/modelSelection';
   import ModelSelector from '$lib/components/ModelSelector.svelte';
 
@@ -35,6 +36,17 @@
   const effortModel = $derived(isServerMode ? (activeProvider?.activeModel || activeModel) : '');
   const effortValue = $derived(storedEffort(activeProvider?.modelReasoningEfforts, effortModel));
   const activeRef = $derived(modelRefFor(isServerMode, activeProvider?.id, activeModel));
+  /** The saved pair the endpoint says it does not serve (06-12). The chip is
+   *  the one thing always on screen: it is where the warning has to be, not
+   *  only inside the picker. */
+  const ghost = $derived(activeProvider ? activeModelMissing(activeProvider) : null);
+  const ghostNote = $derived(
+    ghost
+      ? copy.servedModelMissing
+          .replace('{model}', ghost.active)
+          .replace('{served}', ghost.served.slice(0, 3).join(', ') || '—')
+      : '',
+  );
 
   const menu = $derived.by(() => {
     const m = menuModels(refsForMode(isServerMode, modelPrefs.favorites), refsForMode(isServerMode, modelPrefs.recents));
@@ -147,6 +159,9 @@
     onclick={() => void toggle('model')}
   >
     <span class="dot {statusClass}"></span>
+    {#if ghost}
+      <span class="ghost-mark" title={ghostNote} aria-label={ghostNote}>!</span>
+    {/if}
     <span class="nm">{formatModelLabel(activeModel) || copy.selectModel}</span>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
   </button>
@@ -232,6 +247,16 @@
 .dot-ok { background: var(--green); }
 .dot-busy { background: var(--yellow); }
 .dot-error { background: var(--red); }
+/* El modelo guardado que el servidor ya no sirve: una marca pequeña y su
+   explicación en el `title`, sin abrir nada. */
+.ghost-mark {
+  display: grid; place-items: center;
+  width: 14px; height: 14px; flex: none;
+  border-radius: 50%;
+  font-size: 10px; font-weight: 700; line-height: 1;
+  color: var(--warn, #d08b2c);
+  border: 1px solid currentColor;
+}
 
 .pop {
   position: absolute; right: 0; bottom: calc(100% + 8px);

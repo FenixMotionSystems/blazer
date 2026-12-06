@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  activeModelMissing,
   buildRow,
   CAPABILITY_LABELS,
   capabilityForWord,
@@ -224,5 +225,45 @@ describe('de dónde salen las capacidades y el contexto de una fila', () => {
     const row = buildRow(bare, 'codestral-latest');
     expect(row.context).toBeUndefined();
     expect(row.capabilities).toEqual([]);
+  });
+});
+
+// 06-12: el selector seguía ofreciendo `inkling-2-mini` como activo del
+// proveedor local aunque llama-server ya sirviera `qwen4-35b-a3b`. Lo que el
+// servidor publica sale de `providers.json` y nada lo borra cuando el de detrás
+// se reinicia con otro modelo; lo que sirve de verdad lo dice su `/v1/models`.
+describe('lo que el servidor sirve de verdad', () => {
+  const local: ProviderModelData = {
+    id: 'local',
+    label: 'Local',
+    activeModel: 'inkling-2-mini',
+    servedModels: ['qwen4-35b-a3b'],
+  };
+
+  test('una fila que el servidor no sirve lo dice, y no se ofrece para charlar', () => {
+    expect(buildRow(local, 'inkling-2-mini').served).toBe(false);
+    expect(buildRow(local, 'qwen4-35b-a3b').served).toBe(true);
+    const rows = ['inkling-2-mini', 'qwen4-35b-a3b'].map((model) => buildRow(local, model));
+    expect(chatModelRows(rows).map((row) => row.id)).toEqual(['qwen4-35b-a3b']);
+    // «Mostrar todos» la devuelve, marcada: no se borra, se deja de ofrecer.
+    expect(visibleModelRows(rows, true).map((row) => row.id)).toEqual(['inkling-2-mini', 'qwen4-35b-a3b']);
+  });
+
+  test('el activo guardado que ya no está se avisa, con lo que sí está', () => {
+    expect(activeModelMissing(local)).toEqual({ active: 'inkling-2-mini', served: ['qwen4-35b-a3b'] });
+    expect(activeModelMissing({ ...local, activeModel: 'qwen4-35b-a3b' })).toBeNull();
+  });
+
+  test('un proveedor que no contesta, o que no es local, no avisa de nada', () => {
+    // Sin `servedModels` nadie ha preguntado: «—» es honesto, una lista vacía no.
+    expect(buildRow({ id: 'local' }, 'inkling-2-mini').served).toBeUndefined();
+    expect(activeModelMissing({ id: 'local', activeModel: 'inkling-2-mini' })).toBeNull();
+    expect(chatModelRows([buildRow({ id: 'local' }, 'inkling-2-mini')])).toHaveLength(1);
+  });
+
+  test('una lista servida vacía es un servidor que no contesta, no un catálogo muerto', () => {
+    const silent: ProviderModelData = { id: 'local', activeModel: 'x', servedModels: [] };
+    expect(buildRow(silent, 'x').served).toBeUndefined();
+    expect(activeModelMissing(silent)).toBeNull();
   });
 });
