@@ -22,6 +22,8 @@
 //! repetition is a symptom, and the model is the only party that can choose a
 //! different approach.
 
+use super::helpers::strip_named_tag_blocks;
+
 /// Consecutive-identical-call counts at which the model is told, each louder
 /// than the last.
 const THRESHOLDS: [u32; 3] = [3, 5, 8];
@@ -167,26 +169,16 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
 /// a model stuck on one line inside a fence is still cut. Only the digit folding
 /// is what code shapes defeat, so only it steps around code.
 fn prose_tail(text: &str, max_chars: usize) -> String {
-    let window = tail_chars(text, max_chars);
-    let window_start = text.len() - window.len();
-    // Fences are whole lines, and a window that begins mid-line begins with a
-    // fragment of one: start at the next break so no marker is read in halves.
-    let start = if window_start > 0 && !text[..window_start].ends_with('\n') {
-        text[window_start..]
-            .find('\n')
-            .map_or(text.len(), |at| window_start + at + 1)
-    } else {
-        window_start
-    };
+    let (start, window) = tail_window(text, max_chars);
+    let before = &text[..start];
+    let judged = judged_window(window, before);
     // The window can open inside a fence whose marker is thousands of characters
     // above it — a long table has no ``` in its last few KB at all — so the
     // state comes from the text before the window. `contains` first: a long
     // reply with no code in it is the common case and that scan is vectorised.
-    let before = &text[..start];
-    let mut inside = before.contains("```")
-        && before.lines().filter(|line| is_fence_line(line)).count() % 2 == 1;
-    let mut prose = String::with_capacity(text.len() - start);
-    for line in text[start..].split_inclusive('\n') {
+    let mut inside = fence_open_before(before);
+    let mut prose = String::with_capacity(judged.len());
+    for line in judged.split_inclusive('\n') {
         if is_fence_line(line) {
             inside = !inside;
             continue;
@@ -198,6 +190,106 @@ fn prose_tail(text: &str, max_chars: usize) -> String {
         }
     }
     prose
+}
+
+/// The tail of `text` a check reads, and where it starts.
+///
+/// Whole lines only: a window that begins mid-line begins with a fragment of
+/// one, and a fence marker or a block boundary read in halves is read wrong.
+fn tail_window(text: &str, max_chars: usize) -> (usize, &str) {
+    let window = tail_chars(text, max_chars);
+    let window_start = text.len() - window.len();
+    let start = if window_start > 0 && !text[..window_start].ends_with('\n') {
+        text[window_start..]
+            .find('\n')
+            .map_or(text.len(), |at| window_start + at + 1)
+    } else {
+        window_start
+    };
+    (start, &text[start..])
+}
+
+/// Whether the text before the window leaves a fenced code block open.
+fn fence_open_before(before: &str) -> bool {
+    before.contains("```") && before.lines().filter(|line| is_fence_line(line)).count() % 2 == 1
+}
+
+/// The part of the stream the degeneracy checks are allowed to read.
+///
+/// `full_response` is what the provider streamed, and it carries two things that
+/// are not an answer:
+///
+/// - **the reasoning**, wrapped in `<think>…</think>` by the providers that
+///   report it (see `blazer-common/src/llm.rs`). A model thinking out loud
+///   restates the same paragraph while it works something out, and Qwen4 does it
+///   in English at length: judging it cut a call before the answer had been
+///   written, for being a thought (web chat, 2026-12-06 19:00). The block still
+///   open is the ordinary case while streaming — everything after its opening
+///   tag is reasoning;
+/// - **the calls it wrote**, `<tool_call>…</tool_call>`. Three calls in a row
+///   that differ only in a number are three artifacts, not one block over and
+///   over — the digit folding is what turns them into a loop.
+///
+/// A call that never closes is NOT left out: `<tool_call>` and nothing else,
+/// thousands of lines, is a model stuck and the reason this guard exists
+/// (session 7dd89161).
+///
+/// The reasoning (and an open call) may have started above the window, so its
+/// state comes from the text before it. A fence inside a reasoning block is not
+/// counted: reasoning is dropped before fences are looked at.
+fn judged_window(window: &str, before: &str) -> String {
+    let mut judged = String::with_capacity(window.len() + 12);
+    // What was open above the window, restated as a tag of its own, so the same
+    // stripper that handles a block starting inside the window handles this one.
+    if opens_before(before, "<think", "</think") {
+        judged.push_str(" thinking");
+    } else if opens_before(before, "<tool_call", "</tool_call")
+        || opens_before(before, "<tool_action", "</tool_action>")
+    {
+        judged.push_str("<tool_call>");
+    }
+    judged.push_str(window);
+    // Longest tag first: `</thinking>` does not close a ` think`, and asking for
+    // the shorter one first would truncate the answer that follows it.
+    let judged = strip_named_tag_blocks(&judged, "thinking");
+    let judged = strip_named_tag_blocks(&judged, "think");
+    without_closed_calls(&judged)
+}
+
+/// Whether a block opened in `before` has not been closed in it yet — counted,
+/// not ordered: a chain of thought outruns a 4 KB window and only the balance
+/// says whether one is still open at its end.
+fn opens_before(before: &str, open: &str, close: &str) -> bool {
+    before.matches(open).count() > before.matches(close).count()
+}
+
+/// `text` with every call that closes taken out, and an unclosed one left where
+/// it is (see [`judged_window`]).
+fn without_closed_calls(text: &str) -> String {
+    const CALLS: [(&str, &str); 2] = [
+        ("<tool_call", "</tool_call>"),
+        ("<tool_action", "</tool_action>"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = CALLS
+            .iter()
+            .filter_map(|(open, close)| rest.find(open).map(|at| (at, *close)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, close)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        let Some(close_at) = rest[at..].find(close) else {
+            // Never closed: not a call yet, and the flood of an opening tag is
+            // exactly what the line check is for. Keep the rest as it is.
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..at]);
+        rest = &rest[at + close_at + close.len()..];
+    }
 }
 
 /// Whether `line` is a markdown fence marker, language tag and all.
@@ -257,7 +349,9 @@ fn copies_ending_at(flat: &[char], block: usize) -> usize {
 /// see at all: with a two-line block the lines alternate, so no two adjacent
 /// lines are ever equal and the streak stayed at one forever.
 pub(super) fn is_degenerate_repetition(text: &str) -> bool {
-    one_line_repeated_to_degeneracy(text) || block_repeated_to_degeneracy(text)
+    let (start, window) = tail_window(text, DEGENERATE_TAIL_BYTES);
+    let judged = judged_window(window, &text[..start]);
+    one_line_repeated_to_degeneracy(&judged) || block_repeated_to_degeneracy(&judged)
 }
 
 fn block_repeated_to_degeneracy(text: &str) -> bool {
@@ -826,6 +920,87 @@ mod tests {
         );
     }
 
+    /// The reasoning is not the reply. Qwen4 thinks in English and out loud, and
+    /// a model working through a problem restates the same paragraph while it
+    /// gets somewhere — here with the clock of the paragraph ticking, which is
+    /// exactly the shape the digit folding reads as a loop. The provider writes
+    /// that reasoning into the same token stream, wrapped in ` thinking`, so the
+    /// check was cutting the CALL for something the model had not yet said, and
+    /// discarding an answer it had not written (web chat, 2026-12-06 19:00).
+    #[test]
+    fn reasoning_still_arriving_is_not_a_loop() {
+        let text = thinking_loop(41..=45);
+        assert!(
+            circulating_block_repetition(&text).is_none(),
+            "an open reasoning block hides what is inside it:\n{text}"
+        );
+        assert!(!is_degenerate_repetition(&text));
+    }
+
+    /// And closed reasoning does not hide a loop in the ANSWER: the answer is
+    /// still the answer, however the model arrived at it.
+    #[test]
+    fn a_loop_in_the_answer_is_still_a_loop_after_closed_reasoning() {
+        let mut text = thinking_loop(41..=45);
+        text.push_str("</think");
+        text.push('>');
+        text.push_str("\n\n");
+        let paragraph = "La habitación seguía igual, el reloj de la pared marcaba las 3:39 y la \
+                         lluvia no paraba de golpear la ventana; Marta contó las baldosas otra vez.";
+        for minute in 39..45 {
+            text.push_str(&paragraph.replace("3:39", &format!("3:{minute}")));
+            text.push_str("\n\n");
+        }
+        assert!(
+            circulating_block_repetition(&text).is_some(),
+            "the reasoning is skipped, not the reply:\n{text}"
+        );
+    }
+
+    /// A call is not prose either. Three calls in a row that differ only in a
+    /// number are three artifacts, not a loop — and the digit folding made them
+    /// one block written over and over, so the check cut a call that was making
+    /// progress (the web chat of 2026-12-06 asked for a ZIP opening and a PDF
+    /// read, one call per artifact).
+    #[test]
+    fn three_tool_calls_that_differ_only_in_a_number_are_not_a_loop() {
+        let mut text = String::from("Voy a mirar los tres.\n\n");
+        for index in 1..=3 {
+            text.push_str(&tool_call(
+                &format!("unzip -l paquete-{index}.zip && pdftotext -layout informe-{index}.pdf -"),
+            ));
+            text.push('\n');
+        }
+        assert!(
+            circulating_block_repetition(&text).is_none(),
+            "one call per artifact is progress:\n{text}"
+        );
+        assert!(!is_degenerate_repetition(&text));
+    }
+
+    /// And the same call three times is the repeat guard's business, not this
+    /// one's: the guard advises, the model chooses another route. Cutting the
+    /// call throws away everything the turn had done.
+    #[test]
+    fn the_same_tool_call_three_times_is_the_repeat_guards_business() {
+        let call = tool_call("unzip -l paquete.zip && pdftotext -layout informe.pdf -");
+        let text = [call.clone(), call.clone(), call].join("\n") + "\n";
+        assert!(circulating_block_repetition(&text).is_none(), "{text}");
+        assert!(!is_degenerate_repetition(&text));
+    }
+
+    /// The half that keeps it honest: a reply that opens a call and never
+    /// closes it is not a call, it is the model stuck. Session 7dd89161 wrote
+    /// `<tool_call>` and nothing else until the output limit; that is still
+    /// degeneracy, and it is still cut.
+    #[test]
+    fn an_unclosed_tool_call_written_over_and_over_is_still_a_loop() {
+        let text = (0..DEGENERATE_REPEAT_LINES)
+            .map(|_| "<tool_call>\n")
+            .collect::<String>();
+        assert!(is_degenerate_repetition(&text), "{text}");
+    }
+
     /// Streaming: the model has opened a fence and the closing marker has not
     /// arrived yet. Everything after an opening marker is code until it closes,
     /// so a half-written table must not cut the call.
@@ -894,6 +1069,29 @@ mod tests {
             circulating_block_repetition(&text).is_some(),
             "trailing code must not swallow the loop above it:\n{text}"
         );
+    }
+
+    /// One model thinking out loud: the same paragraph again and again, its
+    /// clock ticking once per copy. Qwen4 reasons in English and restates
+    /// itself while it gets somewhere (web chat, 2026-12-06 19:00).
+    fn thinking_loop(minutes: std::ops::RangeInclusive<u32>) -> String {
+        let block = "Let me look at the archive again. The listing shows the same folder at \
+                     {clock}, the PDF is inside it and the manifest has not been read yet; I \
+                     should check the manifest before running anything else.";
+        let mut text = String::from("<think");
+        text.push('>');
+        for minute in minutes {
+            text.push_str(&block.replace("{clock}", &format!("10:{minute}")));
+            text.push_str("\n\n");
+        }
+        text
+    }
+
+    /// A text-mode tool call, as a model writes it into the answer.
+    fn tool_call(command: &str) -> String {
+        format!(
+            "<tool_call>{{\"name\":\"workspace_exec\",\"arguments\":{{\"command\":\"{command}\"}}}}</tool_call>"
+        )
     }
 
     /// `n` rows of one records table — the shape a model writes to report a
