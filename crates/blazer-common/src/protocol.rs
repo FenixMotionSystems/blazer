@@ -838,7 +838,8 @@ pub struct ChatAttachment {
 }
 
 /// The user-facing name a published artifact should carry: the human label the
-/// agent chose, but always ending in the stored file's real extension.
+/// agent chose, but always ending in the stored file's real extension — one
+/// extension, at the end, whatever the label carries in the middle.
 ///
 /// The label is frequently chosen with no extension (e.g. "PowerToys
 /// Components Overview"), while the stored file always keeps one. A name built
@@ -855,23 +856,81 @@ pub fn artifact_download_name(label: Option<&str>, stored_name: &str) -> String 
         .filter(|value| !value.is_empty())
         .unwrap_or(stored_name)
         .replace('"', "");
-    let ext = std::path::Path::new(stored_name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    if ext.is_empty() {
+    let Some(ext) = stored_extension(stored_name) else {
+        return base;
+    };
+    // The name already ends in the file's own extension: nothing to add.
+    if ends_with_extension(&base, ext) {
         return base;
     }
-    let already_has_ext = std::path::Path::new(&base)
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.eq_ignore_ascii_case(ext))
-        .unwrap_or(false);
-    if already_has_ext {
-        base
-    } else {
-        format!("{base}.{ext}")
+    // The extension is not at the end, so something is written after it — the
+    // title a person reads, which is not part of a filename. What comes before
+    // it, extension included, is the file's own name.
+    if let Some(cut) = extension_position(&base, ext) {
+        return base[..cut].to_string();
     }
+    format!("{base}.{ext}")
+}
+
+/// The extension the stored file really carries.
+///
+/// `Path::extension` takes everything after the LAST dot, and a stored name is
+/// `<id>-<sanitized label>`: the label's own dots survive, and so do the
+/// underscores a sanitizer leaves behind. So `…alumno.ipynb__Opci_n_B__…` has an
+/// "extension" of `ipynb__Opci_n_B__…` by that rule — not an extension at all,
+/// which is what made the download name grow a second one.
+///
+/// What counts instead is a dotted run of 1 to 8 ASCII alphanumerics closed by
+/// something that is not one (the `_`, a space, or the end of the name). The
+/// LAST of those is the file's, because a name may carry a version before it
+/// (`informe-v1.2.md`).
+fn stored_extension(stored_name: &str) -> Option<&str> {
+    let bytes = stored_name.as_bytes();
+    let mut found = None;
+    for (dot, byte) in bytes.iter().enumerate() {
+        if *byte != b'.' {
+            continue;
+        }
+        let mut end = dot + 1;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let length = end - dot - 1;
+        if (1..=8).contains(&length) {
+            found = Some(&stored_name[dot + 1..end]);
+        }
+    }
+    found
+}
+
+fn ends_with_extension(name: &str, ext: &str) -> bool {
+    if name.len() < ext.len() + 1 || !name.is_char_boundary(name.len() - ext.len()) {
+        return false;
+    }
+    let split = name.len() - ext.len();
+    name[split..].eq_ignore_ascii_case(ext) && name[..split].ends_with('.')
+}
+
+/// Where `.ext` ends, when it appears with something after it.
+///
+/// Only a closed run counts, so `nota.md5` is not a note and `(v1.2` is not an
+/// extension ending in `2`; the search takes the first place the file's own
+/// extension is really written, which is where the title begins.
+fn extension_position(name: &str, ext: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    while start + 1 + ext.len() <= bytes.len() {
+        if bytes[start] == b'.'
+            && bytes[start + 1..start + 1 + ext.len()].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            let end = start + 1 + ext.len();
+            if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                return Some(end);
+            }
+        }
+        start += 1;
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1075,6 +1134,62 @@ mod tests {
         assert_eq!(
             artifact_download_name(Some("   "), "uuid-report.pdf"),
             "uuid-report.pdf",
+        );
+    }
+
+    // Reported live 06-12: a notebook published with the title
+    // "M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)"
+    // downloaded as "…alumno.ipynb (Opción B…).ipynb": the label carried the
+    // file's own extension in the middle, and the stored name's last "."
+    // segment was the whole parenthetical with underscores in it, so the
+    // extension test said "not the extension" and added a second one.
+    #[test]
+    fn download_name_keeps_the_file_extension_and_drops_the_title_after_it() {
+        assert_eq!(
+            artifact_download_name(
+                Some("M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)"),
+                "uuid-M11_EC_ejercicio_LLM_alumno.ipynb__Opci_n_B__validado_en_simulaci_n_",
+            ),
+            "M11_EC_ejercicio_LLM_alumno.ipynb",
+        );
+    }
+
+    // The same mess with nobody to ask: the stored name is the only name left.
+    #[test]
+    fn download_name_cuts_a_stored_name_at_its_own_extension() {
+        assert_eq!(
+            artifact_download_name(
+                None,
+                "uuid-M11_EC_ejercicio_LLM_alumno.ipynb__Opci_n_B__validado_en_simulaci_n_",
+            ),
+            "uuid-M11_EC_ejercicio_LLM_alumno.ipynb",
+        );
+    }
+
+    // The cut is anchored on the stored file's real extension, not on "the last
+    // dotted run in the label": a version number inside the title is not one.
+    #[test]
+    fn download_name_does_not_mistake_a_version_in_the_title_for_an_extension() {
+        assert_eq!(
+            artifact_download_name(
+                Some("codigo.ipynb (v1.2, revisado)"),
+                "uuid-codigo.ipynb__v1_2__revisado_",
+            ),
+            "codigo.ipynb",
+        );
+    }
+
+    // A label that ends in its own extension and carries another one earlier
+    // keeps the whole of it: nothing follows the extension it ends with.
+    #[test]
+    fn download_name_leaves_a_label_that_already_ends_in_the_extension_alone() {
+        assert_eq!(
+            artifact_download_name(Some("informe-final.md"), "uuid-informe-final.md"),
+            "informe-final.md",
+        );
+        assert_eq!(
+            artifact_download_name(Some("v2 informe.pdf"), "uuid-v2 informe.pdf"),
+            "v2 informe.pdf",
         );
     }
 
