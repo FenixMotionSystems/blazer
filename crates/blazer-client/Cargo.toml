@@ -102,9 +102,16 @@ tokio-rustls = "0.26"
 libc = "0.2"
 
 # Clipboard on Windows: the Win32 API through `arboard` (text and images, no
-# PowerShell subprocess). macOS shells out to `pbpaste`/`pbcopy` and Linux to
-# `wl-copy`/`xclip`/`xsel`, so nothing else needs it. Windows only, because
-# Cargo 1.100 reports a dependency with no use in the target as unused — and
-# the other platforms were compiling arboard for nothing.
+# PowerShell subprocess). macOS shells out to `pbpaste`/`pbcopy`; Linux used to
+# read its text with `wl-paste`/`xclip`/`xsel` and now reads it through
+# `arboard` too, in-process, on both Wayland (data-control) and X11 (lot 138).
+# The programs stay as the fallback of a session arboard cannot reach, so every
+# platform has a clipboard and Cargo has a use for arboard on each of them.
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
+
+# Linux: text only — the image keeps going through `wl-paste`/`xclip`, which
+# hand over the encoded file as it is. `wayland-data-control` is what makes
+# arboard prefer the compositor, and it falls back to X11 by itself.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
