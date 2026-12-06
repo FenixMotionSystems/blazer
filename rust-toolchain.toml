@@ -1,0 +1,6 @@
+# The toolchain every machine in this project builds with: the desktops, the
+# CI workflows and the images in deploy/ (both Dockerfiles FROM rust:1.100).
+# 1.100 is where Cargo got the minimum publish age this workspace turns on in
+# .cargo/config.toml, so a 1.99 toolchain would resolve as if it were not set.
+[toolchain]
+channel = "1.100"

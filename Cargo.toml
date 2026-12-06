@@ -17,6 +17,8 @@ exclude = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# The toolchain pinned in rust-toolchain.toml and in deploy/'s two Dockerfiles.
+rust-version = "1.100"
 authors = ["Fenix Motion Systems"]
 license = "AGPL-3.0-only"
 
