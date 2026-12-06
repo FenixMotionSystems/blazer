@@ -1545,6 +1545,14 @@ impl App {
                 let message = self.fork_session_command(&parts[1..]);
                 self.push_system_message(message);
             }
+            SyncCommand::Btw => {
+                // A refusal is a line in the conversation that stays; opening
+                // the margin is a toast, because the margin's transcript is the
+                // conversation and not a place for the app's notes.
+                if let Some(message) = self.btw_command(&parts[1..]) {
+                    self.push_system_message(message);
+                }
+            }
             SyncCommand::Ask => match parse_ask_command(cmd) {
                 Ok((profile, question)) => {
                     let message = build_ask_message(&profile, &question);

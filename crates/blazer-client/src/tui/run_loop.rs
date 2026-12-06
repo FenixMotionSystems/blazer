@@ -2187,6 +2187,14 @@ where
                                     app.clear_selection();
                                     continue;
                                 }
+                                // In the margin, Ctrl+C is "go back and discard"
+                                // before it is "quit": the copy is not a session
+                                // to say goodbye to. Same conditions as Esc.
+                                if app.margin_key_available() {
+                                    app.leave_the_margin();
+                                    needs_redraw = true;
+                                    continue;
+                                }
                                 if app
                                     .exit_prompt_until
                                     .map_or(false, |t| Instant::now() < t)
@@ -2358,6 +2366,18 @@ where
                                     // says what Esc means right now. It never
                                     // eats what was written before it started.
                                     if app.esc_takes_the_dictation() {
+                                        needs_redraw = true;
+                                        continue;
+                                    }
+
+                                    // In the margin, Esc is the way back:
+                                    // Codex's side conversation, where the copy
+                                    // is discarded and the main is exactly as it
+                                    // was. Before the turn, because a margin that
+                                    // is still answering is left, not stopped in
+                                    // place.
+                                    if app.margin_key_available() {
+                                        app.leave_the_margin();
                                         needs_redraw = true;
                                         continue;
                                     }

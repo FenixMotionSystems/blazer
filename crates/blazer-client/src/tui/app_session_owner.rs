@@ -127,6 +127,12 @@ impl App {
         let Some(key) = self.active_session_id.clone() else {
             return true;
         };
+        // The margin is this process's own copy, born and discarded inside it:
+        // there is no second window that could hold it, and its folder is a
+        // temp one that must not grow an owner lock.
+        if self.in_the_margin() {
+            return true;
+        }
         if self.active_session_is_read_only() {
             if !silent {
                 self.push_read_only_session_notice();

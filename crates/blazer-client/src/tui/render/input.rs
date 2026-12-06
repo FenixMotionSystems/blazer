@@ -429,6 +429,24 @@ pub fn render_mode_line_on_the_border(f: &mut Frame, input_area: Rect, app: &App
 /// it, and the key that changes it. One line, both halves, always together: a
 /// mode nobody knows how to change is a mode you are stuck in.
 fn mode_line(app: &App, theme: &Theme) -> Line<'static> {
+    // Inside the margin the line says the one thing that matters there: that
+    // this is a copy, and the key that goes back and throws it away. While it
+    // answers, it also says who is waiting — with a local model the margin
+    // rides in the main conversation's slot, and one slot is one generation.
+    if app.in_the_margin() {
+        let busy = app
+            .active_session()
+            .is_some_and(|state| state.is_agent_running);
+        let key = if busy {
+            "btw-mode-line-busy"
+        } else {
+            "btw-mode-line"
+        };
+        return Line::from(Span::styled(
+            crate::tui::i18n::t_simple(&app.lang, key).to_string(),
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
     let (label, colour) = crate::tui::chrome::mode_label_and_color(app, theme);
     Line::from(vec![
         Span::styled(

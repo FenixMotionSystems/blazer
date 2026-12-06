@@ -136,6 +136,13 @@ pub struct TuiSessionState {
     pub is_agent_running: bool,
     pub suppress_next_empty_stream_warning: bool,
 
+    // The margin (`/btw`)
+    /// This panel is a margin: a fork of another conversation that is thrown
+    /// away when the person goes back, never listed and never saved.
+    pub is_btw: bool,
+    /// The panel key of the conversation the margin was copied from.
+    pub btw_parent: Option<String>,
+
     // Sub-agent tracking
     pub is_subagent: bool,
     /// The session that spawned this sub-agent (V1-a). Sub-agent cards are scoped
@@ -293,6 +300,8 @@ impl TuiSessionState {
             command_queue: CommandQueue::new(),
             is_agent_running: false,
             suppress_next_empty_stream_warning: false,
+            is_btw: false,
+            btw_parent: None,
             is_subagent: false,
             parent_session_id: None,
             sub_agent_name: None,

@@ -93,6 +93,7 @@ pub enum SyncCommand {
     Sessions,
     Rewind,
     Fork,
+    Btw,
     Models,
     Generation,
     Agents,
@@ -407,6 +408,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Fork),
+    },
+    // Codex's `/side`, under the name it also answers to: a fork that is not
+    // kept. `Immediate` and not `WaitTurn` — asking the margin something while
+    // the main is working is the case this exists for.
+    CommandSpec {
+        name: "btw",
+        short: "btw",
+        aliases: &[],
+        desc: "cmddesc-btw",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Btw),
     },
     CommandSpec {
         name: "ask",

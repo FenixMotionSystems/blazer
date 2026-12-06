@@ -7,6 +7,13 @@ impl App {
     /// Los datos se serializan en el hilo TUI (rápido, sin I/O) y los writes al disco
     /// se delegan a un hilo de background para no bloquear el event loop en Windows.
     pub(super) fn save_history(&mut self) {
+        // A margin (`/btw`) is not a session: its transcript lives in the temp
+        // folder and dies with it. Saving it here would make the copy the
+        // "current session" of the folder, and the next run would open the
+        // margin instead of the conversation it came from.
+        if self.active_session().is_some_and(|state| state.is_btw) {
+            return;
+        }
         self.sync_session_metadata();
 
         let s = match self.active_session() {

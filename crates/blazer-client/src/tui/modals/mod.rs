@@ -1958,6 +1958,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-btw-title",
+            summary_key: "help-cmd-btw-summary",
+            detail_key: "help-cmd-btw-detail",
+            command: Some("/btw"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-take-title",
             summary_key: "help-cmd-take-summary",
             detail_key: "help-cmd-take-detail",

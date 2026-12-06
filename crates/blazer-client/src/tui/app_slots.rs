@@ -28,10 +28,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use blazer_common::llm::{
-    create_provider, load_direct_provider_catalog_shared, DirectProviderCatalogEntry, LlmProvider,
-    ProviderConfig,
+    create_provider, load_direct_provider_catalog_shared, ChatInput, DirectProviderCatalogEntry,
+    LlmHealth, LlmProvider, ProviderConfig, StreamEvent,
 };
 use blazer_common::slots::{pinned_provider, SlotConfig, SlotScheduler};
+use tokio_util::sync::CancellationToken;
 
 /// The slots one direct provider declares, keyed by the id it is configured
 /// under. `None` when nothing its endpoint matches declares any.
@@ -125,6 +126,65 @@ fn direct_provider_with(
     }
 }
 
+/// The margin's (`/btw`) provider: the conversation's own, with every request
+/// naming the conversation it was taken from.
+///
+/// The slot a request lands in is chosen from the session it names (lote 140),
+/// so a margin answering under an id of its own would reserve a second main
+/// slot and send a second copy of a long prefix — the exact cost the margin
+/// exists to avoid. Naming the parent leaves it riding in the slot that already
+/// holds the conversation's KV cache, and that is also why the main conversation
+/// rereads nothing when the person comes back: the prefix never left.
+///
+/// Nothing else is touched. A provider that declares no slots is not pinned at
+/// all, so two API calls still run in parallel, and on a relay the server keeps
+/// doing its own bookkeeping.
+pub(crate) fn btw_provider(
+    config: ProviderConfig,
+    parent_session_id: impl Into<String>,
+) -> Arc<dyn LlmProvider> {
+    btw_provider_with(direct_provider(config), parent_session_id.into())
+}
+
+/// `btw_provider` over an already built provider: the pure half, so the slot a
+/// margin's request lands in is pinned by a test against a fake llama-server.
+fn btw_provider_with(inner: Arc<dyn LlmProvider>, parent_session_id: String) -> Arc<dyn LlmProvider> {
+    Arc::new(BtwProvider {
+        inner,
+        parent_session_id,
+    })
+}
+
+struct BtwProvider {
+    inner: Arc<dyn LlmProvider>,
+    parent_session_id: String,
+}
+
+impl LlmProvider for BtwProvider {
+    fn health(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<LlmHealth>> + Send + '_>,
+    > {
+        self.inner.health()
+    }
+
+    fn stream_completion(
+        &self,
+        mut input: ChatInput,
+        cancel: CancellationToken,
+    ) -> tokio::sync::mpsc::Receiver<StreamEvent> {
+        // The conversation this margin was copied from: slot affinity, and the
+        // session header a provider may want, are the parent's.
+        input.session_id = Some(self.parent_session_id.clone());
+        self.inner.stream_completion(input, cancel)
+    }
+
+    fn stream_limits(&self) -> Option<blazer_common::stream_guard::StreamLimits> {
+        self.inner.stream_limits()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +234,49 @@ mod tests {
             .get(index)
             .and_then(|body| body.get("id_slot").cloned())
             .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The margin (`/btw`) answers from the conversation's own slot: its
+    /// request names the parent, so llama-server finds the prefix already in
+    /// that slot's cache instead of paying for a second copy of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_margin_rides_in_the_slot_of_the_conversation_it_came_from() {
+        let fake = FakeLlama::start().await;
+        let conversation = direct_provider_with(config_for(&fake), slots(vec![0, 1], Some(2)));
+        let _main = open_request(&conversation, &fake, Some("conv-a"), CallKind::Session).await;
+
+        // The margin has an id of its own on screen and on disk, and asks for
+        // the parent's slot anyway.
+        let margin = btw_provider_with(
+            direct_provider_with(config_for(&fake), slots(vec![0, 1], Some(2))),
+            "conv-a".to_string(),
+        );
+        let _aside = open_request(&margin, &fake, Some("margen-b"), CallKind::Session).await;
+
+        assert_eq!(slot_of(&fake, 0), 0, "the conversation keeps slot 0");
+        assert_eq!(
+            slot_of(&fake, 1),
+            0,
+            "and the margin answers from the same one: no second prefix"
+        );
+    }
+
+    /// With an API provider nothing declares slots, so nothing is pinned: the
+    /// margin and the conversation are two ordinary calls, in parallel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_margin_on_an_api_provider_is_not_pinned_at_all() {
+        let fake = FakeLlama::start().await;
+        let conversation = direct_provider_with(config_for(&fake), None);
+        let _main = open_request(&conversation, &fake, Some("conv-a"), CallKind::Session).await;
+        let margin = btw_provider_with(direct_provider_with(config_for(&fake), None), "conv-a".into());
+        let _aside = open_request(&margin, &fake, Some("margen-b"), CallKind::Session).await;
+
+        assert_eq!(slot_of(&fake, 0), serde_json::Value::Null);
+        assert_eq!(
+            slot_of(&fake, 1),
+            serde_json::Value::Null,
+            "no id_slot travels: the provider has no slots to share"
+        );
     }
 
     /// The whole point of the lote in direct mode: two conversations open at
