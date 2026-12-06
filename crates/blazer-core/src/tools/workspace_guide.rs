@@ -940,7 +940,10 @@ mod tests {
             history.iter().any(|message| message.contains(candidate))
         });
         assert!(!second.contains(GUIDE_HEADER), "{second}");
-        assert!(second.starts_with('{'), "the result survives whole: {second}");
+        assert!(
+            second.starts_with('{'),
+            "the result survives whole: {second}"
+        );
 
         // The conversation does not have it: the block stays.
         let first = strip_repeated_guide(result.clone(), |_| false);
@@ -952,10 +955,7 @@ mod tests {
         assert!(changed.starts_with(GUIDE_HEADER), "{changed}");
 
         // A result that carries no guide is left alone.
-        assert_eq!(
-            strip_repeated_guide("plain".to_string(), |_| true),
-            "plain"
-        );
+        assert_eq!(strip_repeated_guide("plain".to_string(), |_| true), "plain");
     }
 
     #[test]

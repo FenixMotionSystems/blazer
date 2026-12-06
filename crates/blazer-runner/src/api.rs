@@ -582,10 +582,9 @@ mod tests {
         let relative = spill_if_long(dir.path(), "stdout", &long).expect("a long stream spills");
         assert!(relative.starts_with("logs/"), "{relative}");
         assert!(relative.ends_with("-stdout.log"), "{relative}");
-        let written = std::fs::read_to_string(dir.path().join(
-            relative.trim_start_matches("logs/"),
-        ))
-        .expect("the file is there, in the folder the model can read");
+        let written =
+            std::fs::read_to_string(dir.path().join(relative.trim_start_matches("logs/")))
+                .expect("the file is there, in the folder the model can read");
         assert_eq!(written, long);
     }
 

@@ -174,7 +174,10 @@ mod tests {
             Language::English
         ));
         // A short reply is names and numbers: never worth a second request.
-        assert!(!is_in_the_wrong_language("Done. See artifacts/x.pdf", Language::Spanish));
+        assert!(!is_in_the_wrong_language(
+            "Done. See artifacts/x.pdf",
+            Language::Spanish
+        ));
     }
 
     #[test]
@@ -191,7 +194,10 @@ mod tests {
     fn text_without_enough_words_says_nothing() {
         assert_eq!(detect(""), None);
         assert_eq!(detect("artifacts/report.pdf"), None);
-        assert_eq!(detect("Acierto sentimiento: 80% · tema: 30% · 58.304 tokens"), None);
+        assert_eq!(
+            detect("Acierto sentimiento: 80% · tema: 30% · 58.304 tokens"),
+            None
+        );
     }
 
     #[test]
@@ -201,10 +207,7 @@ mod tests {
             "Vale, y ¿cómo lo valido sin gastar cuota?",
             "Perfecto, entonces lo dejamos así. Gracias.",
         ];
-        assert_eq!(
-            conversation_language(person),
-            Some(Language::Spanish)
-        );
+        assert_eq!(conversation_language(person), Some(Language::Spanish));
         let english = [
             "Hi, I have to hand in the assignment and I do not know where to start.",
             "Ok, and how do I validate it without spending quota?",

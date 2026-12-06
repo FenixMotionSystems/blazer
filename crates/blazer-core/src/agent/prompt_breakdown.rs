@@ -233,6 +233,7 @@ const BASE_SECTIONS: &[&str] = &[
     "## Acting with care",
     "## Prove what you build",
     "## Talking to the person",
+    "## Keys, tokens and passwords",
 ];
 
 /// The blocks `build_tool_definitions_for_mode_on` writes, in one file.
@@ -642,10 +643,19 @@ mod tests {
     /// fails here instead of shipping.
     const PIECE_CEILINGS_TOKENS: &[(&str, usize)] = &[
         ("## How this host works", 810),
-        ("## Prove what you build", 340),
+        // Lote 148: the stand-in that must not be tuned until its numbers look
+        // good is one bullet, and it lives here, with the fakes the prompt
+        // already tells the model to build.
+        ("## Prove what you build", 420),
         ("## Honesty about what happened", 215),
         ("## Acting with care", 195),
-        ("## Talking to the person", 165),
+        // Lote 148: the language rule names the parts that went wrong (the
+        // closing summary, headings, tables, code comments), which is worth a
+        // longer sentence than "reply in their language".
+        ("## Talking to the person", 235),
+        // Lote 148: keys are their own block because a key in a reply cannot be
+        // taken back, and because the report of 06-12 found the rule scattered.
+        ("## Keys, tokens and passwords", 230),
         ("## Look before you assert", 140),
         ("base: identidad y cómo trabajar", 95),
         ("## Using tools", 640),
