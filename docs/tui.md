@@ -1,0 +1,152 @@
+# The TUI: keys, mouse, paste
+
+Blazer's terminal UI is one screen with four parts and a stack of modals on top:
+
+- **The top bar** — the session's title, its permission mode, the tail of the
+  folder it runs in, and on the right what this conversation has spent, the
+  plan windows, and the context meter with its figures.
+- **The transcript** — the messages, the tool calls with their results, the
+  thinking blocks and the compaction markers.
+- **The composer** — where you type, with a count of attached files above it.
+- **The status bar** — what is happening, and the keys that matter in that
+  state, most useful first.
+
+The same table of keys is inside the app: `/help` (`/h`, `/?`) opens it, and it
+filters as you type, so `/help paste` answers "which key pastes an image here".
+
+## Typing and sending
+
+| Key | What it does |
+|---|---|
+| `Enter` | Sends the message; with a picker or a menu open, chooses the highlighted row |
+| `Shift+Enter`, `Ctrl+J` | A line break inside the message |
+| `\` then `Enter` | The same line break, for terminals that send a plain Enter for Shift+Enter |
+| `Ctrl+Enter` | Sends "now": the message waits in the queue and the agent reads it at the next safe step, without cutting the turn |
+| `Ctrl+Shift+Enter` | Steers: cancels the current turn and sends the text as a direction change |
+| `!steer ⟨text⟩`, `!reminder ⟨text⟩` | The same two things typed as a prefix, which always works |
+| `↑` `↓` | Move inside what you are writing; past the top and the bottom, the message history |
+| `Ctrl+R` | Reverse search of that history: type, `Ctrl+R` or `↑` older, `Enter` accept, `Esc` give the draft back |
+| `Ctrl+↑`, `Ctrl+↓` | Scroll the transcript one line |
+| `PageUp`, `PageDown` | Scroll the transcript a page |
+| `Tab` | Completes the highlighted `/` order or accepts the highlighted `@` file |
+| `@` | Lists the project's files: an image is attached, another file is cited, and what you pick has its marker written into the message |
+| `Ctrl+V` | Paste: text wins, and an empty text falls through to the clipboard image |
+| `Alt+V` | Attach the clipboard image, whatever else the clipboard carries |
+| `Ctrl+A`, `Ctrl+X` | Select all, cut |
+| `Ctrl+Z`, `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo, redo |
+| `Ctrl+W`, `Ctrl+Backspace` | Delete the word before the cursor |
+| `Ctrl+Delete` | Delete the word after the cursor |
+| `Ctrl+←`, `Ctrl+→` | Move the cursor word by word |
+| `Shift`+arrows, `Shift+Home`, `Shift+End` | Select text |
+| `Home`, `End` | Start and end of the message |
+| `F2` | A prompt that appeared while you were typing takes the keyboard now, instead of waiting for you to pause |
+
+A prompt never steals a keystroke mid-sentence: one that appears while you are
+typing waits about two seconds after your last key, and `F2` ends the wait. Enter
+that arrives in that window is yours, not an approval.
+
+## Answering the agent
+
+| Key | What it does |
+|---|---|
+| `1`, `2`, `3` | A tool approval: allow once, allow for this session, deny |
+| `1` … `9` | A question with options: answer with that option's number |
+| `↑` `↓` | Move the highlight of the question or of the approval |
+| `Enter` | Answer with the highlighted option, or send the denial's reason |
+
+## The turn, the queue and the panes
+
+| Key | What it does |
+|---|---|
+| `Esc` | Stops the turn in progress: the agent is cancelled and what you had queued comes back to the box |
+| `Alt+↑` | Moves the topmost queued message between "at the end of the turn" and "now" |
+| `Ctrl+T` | Brings the next queued message back into the box to edit it |
+| `Ctrl+Shift+T` | Brings every queued message of yours back into the box, in the order they would have left |
+| `Alt+W` | The sub-agent grid, and back to the coordinator |
+| `Alt+0`, `Alt+1` … `Alt+9` | Jump to the coordinator, or to that sub-agent |
+| `Tab`, `Shift+Tab` | Move focus between the sub-agent panes; `Shift+Tab` also walks them full screen |
+
+The queue keys are the ones the status bar names while something waits: a
+message or an order that arrived during a turn is not lost, it is shown as
+`N queued` and can be edited or promoted before it leaves.
+
+## The screen, when there is nothing to type
+
+| Key | What it does |
+|---|---|
+| `Esc` | Dismisses the newest toast; then closes the open menu or popup; then removes the last attached file; with the box empty and a swarm on screen, pauses the swarm |
+| `Esc` twice on a written message | Cleans the box, leaving an undo behind: one press only arms it |
+| `Ctrl+C` | Copies the selection; with nothing selected, asks to leave — a second press within two seconds leaves |
+| `Ctrl+L` | Repaints the screen, the way every terminal program does |
+| `Ctrl+M` | The permission-mode picker |
+| `Ctrl+Shift+N` | A new session, next to the others |
+
+Leaving prints the command that reopens the session: `blazer --resume <id>`.
+
+## Pickers and modals
+
+Every filterable list behaves the same way — the model picker, the effort
+picker, the providers, the sessions, the MCP hub, the themes, the agent profiles
+— and so do `/help` and the cost screen:
+
+| Key | What it does |
+|---|---|
+| type | Filters the list; the box takes a regular expression |
+| `↑` `↓`, `Tab`, `Shift+Tab` | Move the highlight |
+| `PgUp`, `PgDn` | Move a page |
+| `Enter` | Chooses, opens or runs the highlighted row |
+| `Esc` | Closes; a click outside the modal does the same |
+| `q` | Closes the screens that only read: a tool's result, `/status`, `/cost`, the image preview, the rewind list, the `/tools` panel and `/peers`. Where a letter is text — a filter box, a form, a secret — `q` is a `q` |
+
+Some modals have keys of their own, and their footer says which: `Ctrl+R`
+renames and `Ctrl+D` deletes in `/sessions`, `Ctrl+E` runs the highlighted
+order in `/help`, `Ctrl+K` edits the provider's key in the provider picker.
+
+## Mouse
+
+| Action | What it does |
+|---|---|
+| Wheel | Scrolls whatever is under the pointer: the transcript, a picker's list, a sub-agent panel |
+| Click | On a tool call, opens its result; on a thinking block, folds it; on a skill proposal, saves or drops it; on an attached file, previews it |
+| Click outside a modal | The same as `Esc` |
+| Click on a sub-agent header | Gives that pane the keyboard |
+| Drag | Selects text in the transcript; releasing copies it |
+| Drag on the scrollbar | Scrolls, keeping the grab point where you took it |
+| Hover | A list takes its highlight from the pointer, once the pointer has moved; a resting pointer never drags it along |
+
+## Paste and attach
+
+Text wins over images, always: a paste that carries text is typed, and only an
+empty paste looks at the clipboard for a picture.
+
+| How | What arrives |
+|---|---|
+| `Ctrl+V` or the terminal's own paste | The text, or the image when there is no text |
+| `Alt+V` | The clipboard image, even when the clipboard also carries text |
+| Dragging a file into the window | The terminal pastes its path; a paste whose every token is an image, audio or video file that exists is attached whole |
+| `/attach ⟨path⟩` | That file, from the keyboard |
+| `/attach` with no argument | The clipboard |
+
+- **A long paste is folded.** More than ten lines, or more than a thousand
+  characters, becomes a chip in the box — `[Pasted 120 lines]` — with the text
+  kept beside it, and a notice saying so. Paste the same text again with the
+  cursor right after the chip and it unfolds. The model always receives the
+  text, never the chip.
+- **Attachments are files, not text.** Images, audio and video, up to 36 MB,
+  because the file travels whole inside the request. What is attached shows as
+  a chip above the composer with its name; clicking it previews an image or
+  says what the file is.
+- **Anything else is a citation.** A PDF or a zip is not an attachment: cite it
+  with `@` and up to 12,000 characters of its text travel inside the message
+  (ten cited files at most), with the whole file still on disk for the agent's
+  own tools.
+
+Which of these your terminal can actually deliver — and what to do when it
+keeps `Ctrl+V` for itself, or cannot tell `Shift+Enter` from `Enter` — is in
+[`terminal-keyboard-support.md`](terminal-keyboard-support.md).
+
+## Where the rest is
+
+The orders themselves are in [`commands.md`](commands.md), the ones that move
+between conversations in [`sessions.md`](sessions.md), and what the numbers in
+the top bar mean in [`status.md`](status.md).

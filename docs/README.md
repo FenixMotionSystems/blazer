@@ -69,6 +69,8 @@ in the project's private repository, and nothing below points at them.
 - [`local-model-reasoning.md`](local-model-reasoning.md) — the card Blazer keeps
   for a local model: its effort ladder, whether its thinking is replayed, the two
   token budgets, and the sampling each mode uses
+- [`tui.md`](tui.md) — the screen, its keys, the mouse, paste, and what an
+  attachment is
 - [`ocr-endpoint.md`](ocr-endpoint.md) — `POST /api/ocr` for images and PDFs,
   with no agent loop
 - [`terminal-keyboard-support.md`](terminal-keyboard-support.md) — what
