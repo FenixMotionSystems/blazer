@@ -44,6 +44,12 @@ status-auto-jail-off = AUTO jail: turned off by hand (BLAZER_AUTO_JAIL=off)
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
 status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
+# YOLO on Windows: there is no jail, and the person hears it once per session
+# when they switch into the mode (jail_notice.rs). The /status row says the same
+# for as long as the mode lasts.
+yolo-no-jail-title = YOLO without a sandbox
+yolo-no-jail = On Windows, YOLO doesn't sandbox commands: they run with your permissions.
+status-yolo-no-jail = yolo · no sandbox on Windows: commands run with your permissions
 # The /status portrait (app_status_modal.rs). The column padding
 # ({s:<11}, {label:<16}) is layout and lives in the code, not here.
 status-modal-title = /status — session detail
@@ -830,7 +836,7 @@ fork-done = Session forked: { $title } ({ $id }). The original is as it was.
 fork-default-title = Copy of a session
 fork-failed = The session could not be forked: { $error }
 tools-title = Tool switches
-tools-subtitle = Enter turns the highlighted one on or off · Esc closes
+tools-subtitle = Enter turns the highlighted one on or off · Esc closes · browser and computer use belong to this session and are forgotten when it closes
 tools-nav-hint = ↑↓ move · Enter change · Esc close
 tools-state-on = on
 tools-state-off = off
@@ -1057,8 +1063,8 @@ theme-picker-subtitle = ↑/↓ previews live · Enter keeps · Esc restores
 cmd-rename-set = Title set: { $title }
 cmd-rename-save-failed = Could not save the title: { $error }
 cmd-rename-open-failed = Could not open the session: { $error }
-cmd-browser-disabled = Browser tools DISABLED.
-cmd-browser-enabled = Browser tools ENABLED (browser_open, browser_screenshot, browser_click, …).
+cmd-browser-disabled = Browser OFF in this session.
+cmd-browser-enabled = Browser ON in this session (browser_open, browser_screenshot, browser_click, …). Forgotten when the session closes.
 cmd-exa-key-deleted = Exa key deleted.
 cmd-exa-key-saved = Exa key saved ({ $mask }). Applies on the next turn.
 cmd-exa-key-save-failed = Could not save the Exa key: { $error }
@@ -1317,6 +1323,7 @@ cmd-skills-save-failed = Could not save the skills setting: { $error }
 mcp-toast-lost = It went down. Trying to recover it…
 mcp-toast-recovered = It is back.
 mcp-toast-dead = Down: no longer retrying. Restart it with /mcp restart.
+mcp-sign-in-notice = Connector { $name } needs you to sign in. Press Enter to open your browser.
 mcp-local-header = MCP on this machine:
 mcp-local-none = No MCP configured on this machine. Add them in { $path } and apply with /mcp reload.
 mcp-local-footer = Use /mcp restart|connect|disconnect <name>, /mcp reload or /mcp file.
@@ -1495,12 +1502,14 @@ help-cmd-tools-summary = The tool switches, in one panel.
 help-cmd-tools-detail =
     `/tools` gathers the switches that used to be loose orders:
     `/tools computer-use` (also `/computer-use`) turns mouse, keyboard and
-    screenshots on or off; `/tools browser` (also `/browser`) the browser;
-    `/tools extras` (also `/extras`) the connectors (YouTube);
-    `/tools thinking` (also `/thinking`) the thinking block; and
-    `/tools coauthor` (also `/coauthor`) signing commits as Blazer. With no
-    argument it opens the panel, where Enter flips them; a bare `/tools` sends
-    nothing to the model.
+    screenshots on or off; `/tools browser` (also `/browser`) the browser.
+    Those two belong to the session you are in: every session starts with them
+    off, they change only for it, and closing it forgets them (nothing is
+    written down). `/tools extras` (also `/extras`) keeps the connectors
+    (YouTube); `/tools thinking` (also `/thinking`) the thinking block; and
+    `/tools coauthor` (also `/coauthor`) signing commits as Blazer, which is
+    saved with the session. With no argument it opens the panel, where Enter
+    flips them; a bare `/tools` sends nothing to the model.
 
 help-cmd-coauthor-title = /coauthor
 help-cmd-coauthor-summary = Sign commits as Blazer (on by default).
@@ -1512,7 +1521,7 @@ help-cmd-ask-detail = Sends a question to the oracle provider as a sub-agent que
 
 help-cmd-computer-use-title = /computer-use, /cu
 help-cmd-computer-use-summary = Toggle computer-use tools (screenshot, mouse, keyboard).
-help-cmd-computer-use-detail = Enables or disables desktop automation tools. Also available as --computer-use flag at launch.
+help-cmd-computer-use-detail = Turns desktop automation on or off in the session you are in. Every session starts with it off and nothing is saved: closing the session forgets it.
 
 help-cmd-goal-title = /goal, /g
 help-cmd-goal-summary = Set an objective the agent works toward until it's verifiably met.
@@ -1523,7 +1532,7 @@ help-cmd-extras-detail = Connectors are groups of tools for one outside service 
 
 help-cmd-browser-title = /browser, /br
 help-cmd-browser-summary = Toggle browser tools (headed Chromium automation).
-help-cmd-browser-detail = Enables or disables browser automation tools. Also available as --browser flag at launch.
+help-cmd-browser-detail = Turns browser automation on or off in the session you are in. Every session starts with it off and nothing is saved: closing the session forgets it.
 
 help-cmd-lang-title = /lang, /language
 help-cmd-lang-summary = Switch language between English and Spanish.
@@ -2305,8 +2314,8 @@ ask-usage = Usage: /ask <profile> <question>
 exa-status = Exa: { $state }.  Usage: /exa <api-key>  |  /exa clear
 exa-configured = configured
 exa-not-configured = not configured
-cmd-computer-use-enabled = Computer-use tools ENABLED (screenshot, mouse, keyboard).
-cmd-computer-use-disabled = Computer-use tools DISABLED (screenshot, mouse, keyboard).
+cmd-computer-use-enabled = Computer use ON in this session (screenshots, mouse, keyboard). Forgotten when the session closes.
+cmd-computer-use-disabled = Computer use OFF in this session (screenshots, mouse, keyboard).
 provider-models-direct-header = Models available at { $url }:\n{ $preview }{ $suffix }\n\nUse /model <id> to change.
 provider-models-direct-failed = Could not query models: { $error }
 provider-not-configured-error = Configure the provider first: { $error }

@@ -665,15 +665,33 @@ pub(crate) struct McpFilterQuery {
     server: Option<String>,
 }
 
+/// Key of "an autonomous job needs a project". The words live in the web's
+/// `i18n.ts` (`serverCoderNoProject`); the sentence beside it is the fallback
+/// for a client that does not know the key.
+const CODER_NO_PROJECT: &str = "coder_no_project";
+
+/// The launch refusal for an autonomous job that arrived with no project.
+///
+/// A coder job clones, branches and pushes, so it has to know whose repository
+/// it is working on. There is no default: the folder the server was started in
+/// is its own, and guessing it would hand somebody else's project a branch it
+/// never asked for (107 report §6.4).
+fn coder_no_project_refusal(session_id: &str) -> ServerMessage {
+    ServerMessage::Error {
+        message: "An autonomous job needs a project: none arrived and the session has none."
+            .to_string(),
+        session_id: session_id.to_string(),
+        code: Some(CODER_NO_PROJECT.to_string()),
+    }
+}
+
 async fn ensure_autonomous_repo_context(
     config: &Config,
+    project_root: &std::path::Path,
     session_id: &str,
     task_description: &str,
 ) -> Result<Option<AutonomousRepoContext>> {
-    let Some(project_root) = current_project_root() else {
-        return Ok(None);
-    };
-    if !is_git_repo(&project_root) {
+    if !is_git_repo(project_root) {
         return Ok(None);
     }
 
@@ -690,7 +708,7 @@ async fn ensure_autonomous_repo_context(
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
 
-    let manager = WorktreeManager::new(&project_root);
+    let manager = WorktreeManager::new(project_root);
     let base_ref = manager
         .current_branch()?
         .unwrap_or_else(|| "HEAD".to_string());
@@ -699,11 +717,15 @@ async fn ensure_autonomous_repo_context(
     Ok(Some(AutonomousRepoContext { repo_dir }))
 }
 
-fn cleanup_autonomous_repo_context(config: &Config, session_id: &str) {
-    let Some(project_root) = current_project_root() else {
+fn cleanup_autonomous_repo_context(
+    config: &Config,
+    project_root: Option<&std::path::Path>,
+    session_id: &str,
+) {
+    let Some(project_root) = project_root else {
         return;
     };
-    if !is_git_repo(&project_root) {
+    if !is_git_repo(project_root) {
         return;
     }
 
@@ -714,7 +736,7 @@ fn cleanup_autonomous_repo_context(config: &Config, session_id: &str) {
     }
 
     let branch = git_branch(&repo_dir).unwrap_or_else(|| format!("blazer/{}", session_id));
-    let manager = WorktreeManager::new(&project_root);
+    let manager = WorktreeManager::new(project_root);
     let worktree = Worktree {
         branch: branch.clone(),
         base_branch: "HEAD".to_string(),
@@ -732,7 +754,7 @@ fn cleanup_autonomous_repo_context(config: &Config, session_id: &str) {
             error
         );
     }
-    let _ = run_git(&project_root, &["branch", "-D", &branch]);
+    let _ = run_git(project_root, &["branch", "-D", &branch]);
 }
 
 fn migrate_sessions_base_dir(
@@ -2384,6 +2406,11 @@ fn forward_mcp_status(
                     state: "down".to_string(),
                     detail: error,
                 },
+                // A connector asking for a sign-in is a TUI's news for now: the
+                // browser comes back to a loopback port of the person's machine,
+                // and the web has no route of its own to return to yet (the
+                // plan is written down in the lote's report).
+                Ok(_) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
@@ -2746,9 +2773,11 @@ fn prompt_for(
         execution_mode,
         additional_instructions: config.agent.system_prompt.clone(),
     };
-    let cwd = std::env::current_dir().ok();
-    let prompt =
-        build_system_prompt_with_options(&profile, workspace_root.or(cwd.as_deref()), false);
+    // No fallback to the process's folder: a turn with no project has no
+    // project block and no project `AGENTS.md`. The server is one process for
+    // every conversation it answers, so its own folder is its configuration's,
+    // never a session's (107 report §6.4).
+    let prompt = build_system_prompt_with_options(&profile, workspace_root, false);
     if !include_memory_prompt {
         return (prompt, None);
     }
@@ -2780,7 +2809,7 @@ fn prompt_for(
         let _ = std::fs::create_dir_all(&root.path);
     }
     let memory_prompt = build_memory_prompt_with_options(
-        workspace_root.or(cwd.as_deref()),
+        workspace_root,
         &extra_memory_roots,
         &[],
         config.agent.claude_code_skills_enabled,
@@ -3283,13 +3312,22 @@ async fn handle_client_message(
             // (setChatSessionMetadata) resurrects it as a "ghost" entry.
             state.session_manager.cancel(&id).await;
             let dir = sessions_dir_for_surface(&state.config, surface);
-            cleanup_autonomous_repo_context(&state.config, &id);
+            // The worktree an autonomous job made lives in ITS project, which is
+            // the one the transcript records — the same resolution the turn
+            // used to create it. No project, nothing to remove here.
+            let deleted_project = resolve_turn_project(state, &dir, Some(&id), None);
+            let deleted_project_root =
+                project_root_for_slug(&agentes::projects_root(&state), deleted_project.as_deref());
+            cleanup_autonomous_repo_context(&state.config, deleted_project_root.as_deref(), &id);
             let sess_dir = blazer_core::session_dir(&dir, &id);
             if sess_dir.exists() {
                 let _ = std::fs::remove_dir_all(&sess_dir);
             }
             let _ = blazer_core::remove_from_session_index_in_dir(&dir, &id);
             let _ = blazer_core::cleanup_tool_output_session(&id);
+            // The conversation is gone, so its swarm entry is too (unless a
+            // member is still alive): the process map is not a session index.
+            blazer_core::swarm_registry::forget_session(&id);
             let _ = tx.send(WsMessage::Text(
                 serde_json::to_string(&ServerMessage::SessionDeleted { id })?.into(),
             ));
@@ -4199,11 +4237,12 @@ async fn handle_client_message(
 
             // Project for THIS chat turn: the session's project slug (server is
             // per-session — `agentes-phase3-knowledge-rag.md`: knowledge_search
-            // resolves from "the session's current project"). Falls back to the
-            // CWD project only for the local/standalone TUI path.
-            let current_project_root =
-                project_root_for_slug(&agentes::projects_root(&state), project.as_deref())
-                    .or_else(current_project_root);
+            // resolves from "the session's current project"). A turn with no
+            // project has none: no prompt block, no project `AGENTS.md`, no
+            // project connectors. The folder the server was started in is its
+            // configuration's, never a conversation's (107 report §6.4).
+            let turn_project_root =
+                project_root_for_slug(&agentes::projects_root(&state), project.as_deref());
             // The agent of a whole conversation, not of one message (P15). The
             // web names the agent when it opens the chat and then stops sending
             // it, so every turn after the first used to fall back to the
@@ -4217,7 +4256,7 @@ async fn handle_client_message(
                     .and_then(|id| agentes::recorded_agent_slug(&session_store_dir_for_agent, id));
                 agentes::turn_agent_slug(agent_slug.as_deref(), recorded.as_deref())
             };
-            let project_agent = current_project_root
+            let project_agent = turn_project_root
                 .as_ref()
                 .and_then(|p| agentes::load_project_agent_by_slug(p, agent_slug.as_deref()));
 
@@ -4580,7 +4619,23 @@ async fn handle_client_message(
 
             let autonomous_repo_context = if matches!(resolved_workload, PromptWorkload::Autonomous)
             {
-                ensure_autonomous_repo_context(&state.config, &session_id, &content).await?
+                // A coder job clones, branches and pushes. With no project there
+                // is no repository to do that in, and the folder the server was
+                // started in is not an answer: the job is refused, in words the
+                // web says in the reader's language.
+                let Some(project_root) = turn_project_root.as_deref() else {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&coder_no_project_refusal(&session_id))?.into(),
+                    ));
+                    return Ok(());
+                };
+                ensure_autonomous_repo_context(
+                    &state.config,
+                    project_root,
+                    &session_id,
+                    &content,
+                )
+                .await?
             } else {
                 None
             };
@@ -4603,7 +4658,7 @@ async fn handle_client_message(
                 autonomous_repo_context
                     .as_ref()
                     .map(|ctx| ctx.repo_dir.as_path())
-                    .or_else(|| current_project_root.as_deref())
+                    .or(turn_project_root.as_deref())
             };
 
             let (base_prompt, memory_prompt) = prompt_for(
@@ -4629,7 +4684,7 @@ async fn handle_client_message(
                 agentes::compose_agent_system_prompt(
                     system_prompt,
                     project_agent.as_ref(),
-                    current_project_root.as_deref(),
+                    turn_project_root.as_deref(),
                 )
             };
 
@@ -4787,7 +4842,7 @@ async fn handle_client_message(
                 autonomous_repo_context
                     .as_ref()
                     .map(|ctx| ctx.repo_dir.clone())
-                    .or_else(|| current_project_root.clone())
+                    .or_else(|| turn_project_root.clone())
             };
 
             // The designer's draft lives here now, not in the browser: the tools
@@ -5045,7 +5100,7 @@ async fn handle_client_message(
             // name both sides have is the project's: it is the one the person
             // working there is looking at.
             let project_mcp: Option<Arc<dyn blazer_core::agent::McpToolExecutor>> = match
-                current_project_root.as_deref()
+                turn_project_root.as_deref()
             {
                 Some(root) => state
                     .project_mcp
@@ -5130,7 +5185,7 @@ async fn handle_client_message(
                     ),
                 ));
             }
-            if let Some(ref proj_root) = current_project_root {
+            if let Some(ref proj_root) = turn_project_root {
                 let slug = proj_root
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -7531,6 +7586,124 @@ mod recap_http_tests {
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
             serde_json::json!({ "reason": "too_short" })
+        );
+    }
+}
+
+/// The server's own folder is never a session's folder.
+///
+/// A turn that arrives with no project (a chat outside any project, an old
+/// client that sends nothing) used to take the prompt's project block — and its
+/// `AGENTS.md` — from wherever the server was started. The server is one
+/// process for every conversation: its folder is its configuration's, not the
+/// agent's (109, from the 107 report §6.4).
+#[cfg(test)]
+mod the_server_never_guesses_a_project {
+    use super::*;
+
+    /// The folder the old fallback would have used: the process's, resolved to
+    /// its project root as `current_dir()`-based code did.
+    fn the_servers_own_folder() -> PathBuf {
+        let cwd = std::env::current_dir().expect("the test process has a folder");
+        blazer_core::find_project_root(Some(&cwd)).unwrap_or(cwd)
+    }
+
+    fn a_config_with_a_temporary_storage() -> (Config, tempfile::TempDir) {
+        let storage = tempfile::tempdir().expect("a temporary worktrees root");
+        let mut config = Config::default();
+        config.storage.worktrees_dir = storage.path().display().to_string();
+        (config, storage)
+    }
+
+    #[test]
+    fn a_turn_with_no_project_carries_no_project_block() {
+        let (config, _storage) = a_config_with_a_temporary_storage();
+        let (prompt, memory) = prompt_for(
+            &config,
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            PromptExecutionMode::Server,
+            None,
+            true,
+        );
+        let servers_folder = the_servers_own_folder().display().to_string();
+        assert!(
+            !prompt.contains(&servers_folder),
+            "the prompt names the server's folder:\n{prompt}"
+        );
+        let memory = memory.unwrap_or_default();
+        assert!(
+            !memory.contains(&servers_folder),
+            "the project block came from the server's folder:\n{memory}"
+        );
+    }
+
+    /// The other half: a turn that DOES bring a project still gets its block, so
+    /// the fix is not "never include one".
+    #[test]
+    fn a_turn_with_a_project_still_carries_its_block() {
+        let (config, _storage) = a_config_with_a_temporary_storage();
+        let project = tempfile::tempdir().expect("a project folder");
+        std::fs::write(
+            project.path().join("AGENTS.md"),
+            "Este proyecto se llama ZORRO-109.\n",
+        )
+        .expect("the project's instructions");
+        let (_, memory) = prompt_for(
+            &config,
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            PromptExecutionMode::Server,
+            Some(project.path()),
+            true,
+        );
+        let memory = memory.expect("a project with AGENTS.md has a block");
+        assert!(
+            memory.contains("ZORRO-109"),
+            "the project's own instructions never arrived:\n{memory}"
+        );
+    }
+
+    /// The coder half: no project, no job. The refusal carries a key, not a
+    /// sentence, because the words belong to whoever is reading — and both
+    /// sides have to agree on the key, which is what this checks.
+    #[test]
+    fn an_autonomous_job_with_no_project_is_refused_with_a_key_the_web_knows() {
+        let refusal = coder_no_project_refusal("sess-coder-109");
+        let ServerMessage::Error {
+            message,
+            session_id,
+            code,
+        } = refusal
+        else {
+            panic!("a launch refusal is an error frame");
+        };
+        assert_eq!(session_id, "sess-coder-109");
+        assert_eq!(
+            code.as_deref(),
+            Some(CODER_NO_PROJECT),
+            "the frame has to say which refusal it is"
+        );
+        assert!(
+            message.to_lowercase().contains("project"),
+            "the fallback sentence has to name the missing thing: {message}"
+        );
+
+        // The web says it in the reader's language: the code is mapped, and the
+        // sentence exists twice (Spanish and English). Read at run time, not
+        // `include_str!`: a build without `web/` must still compile.
+        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/src/lib");
+        let map = std::fs::read_to_string(web.join("serverText.ts"))
+            .expect("the web's server-text map");
+        assert!(
+            map.contains(&format!("{CODER_NO_PROJECT}:")),
+            "the web does not know the key {CODER_NO_PROJECT}"
+        );
+        let words = std::fs::read_to_string(web.join("i18n.ts")).expect("the web's words");
+        assert_eq!(
+            words.matches("serverCoderNoProject:").count(),
+            2,
+            "serverCoderNoProject must exist in both languages"
         );
     }
 }

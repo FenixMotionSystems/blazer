@@ -64,6 +64,10 @@ pub struct AgentBuilder {
     /// Whether this agent's `git` commits carry the co-author line. Unset (the
     /// TUI) keeps `BLAZER_COAUTHOR`'s answer.
     coauthor: Option<bool>,
+    /// The browser and computer-use doors of THIS agent (lote 110). Closed
+    /// unless the session that builds it says otherwise; a child is handed
+    /// what its parent had at the moment it was born.
+    session_tools: crate::tools::SessionTools,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn super::McpToolExecutor>>,
@@ -163,6 +167,7 @@ impl AgentBuilder {
             durable_event_root: None,
             workspace_root: None,
             coauthor: None,
+            session_tools: crate::tools::SessionTools::CLOSED,
             plans_scope: PlansScope::default(),
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
@@ -388,6 +393,15 @@ impl AgentBuilder {
     /// Unset keeps the environment's answer, which is what the TUI does.
     pub fn coauthor(mut self, sign: Option<bool>) -> Self {
         self.coauthor = sign;
+        self
+    }
+
+    /// The browser and computer-use doors this agent is born with. A session
+    /// that never says anything gets both closed, which is what a new or
+    /// reopened conversation is; a child gets its parent's, handed over at
+    /// birth (lote 110).
+    pub fn session_tools(mut self, switches: crate::tools::SessionTools) -> Self {
+        self.session_tools = switches;
         self
     }
 
@@ -769,6 +783,7 @@ impl AgentBuilder {
             durable_event_root,
             workspace_root,
             coauthor,
+            session_tools,
             plans_scope,
             compaction_config,
             hooks,
@@ -1285,6 +1300,7 @@ impl AgentBuilder {
         let mut prompt_tools = crate::tools::system_prompt::prompt_tools_from_host_manifest_for(
             host_capabilities_manifest.as_deref(),
             &connectors_seen,
+            session_tools,
         );
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
@@ -1566,6 +1582,7 @@ impl AgentBuilder {
                 );
                 te.injection_tx = Some(tool_tx);
                 te.set_offered_tools(&offered_tools);
+                te.set_session_tools(session_tools);
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
                 te.set_ledger_user(account.clone());
@@ -1919,6 +1936,53 @@ mod tests {
             .pending_system_reminders
             .iter()
             .any(|note| note.contains("nunca push sin validar")));
+    }
+
+    /// Lote 110 — the session's two doors reach the agent twice: the executor
+    /// that answers the call, and the prompt the model reads. The host
+    /// manifest below offers every tool, so what is missing was filtered by
+    /// the switch and by nothing else.
+    #[test]
+    fn the_sessions_switches_reach_the_executor_and_the_prompt() {
+        let store = tempfile::TempDir::new().unwrap();
+        let build = |switches: crate::tools::SessionTools| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let available: Vec<_> = ToolType::all()
+                .iter()
+                .filter(|t| !matches!(t, ToolType::Canvas | ToolType::CanvasEdit))
+                .map(|t| serde_json::json!({ "id": t.name() }))
+                .collect();
+            let manifest = serde_json::json!({
+                "runtime": { "surface": "tui", "workload": "coding" },
+                "tools": { "available": available },
+            })
+            .to_string();
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id("switches".into())
+                .host_capabilities_manifest(manifest)
+                .session_tools(switches)
+                .build(event_tx)
+                .expect("agent builds")
+        };
+
+        let closed = build(crate::tools::SessionTools::CLOSED);
+        assert_eq!(closed.tool_executor.session_tools(), crate::tools::SessionTools::CLOSED);
+        assert!(!closed.combined_system_prompt().contains("browser_open"));
+        assert!(!closed.combined_system_prompt().contains("desktop_ui"));
+
+        let opened = build(crate::tools::SessionTools {
+            browser: true,
+            computer_use: true,
+        });
+        assert!(opened.tool_executor.browser_enabled());
+        assert!(opened.tool_executor.computer_use_enabled());
+        let prompt = opened.combined_system_prompt();
+        assert!(prompt.contains("browser_open"), "{prompt}");
+        assert!(prompt.contains("desktop_ui"), "{prompt}");
     }
 
     /// A TUI in `server` mode must hand its ACCOUNT credential to the agent:

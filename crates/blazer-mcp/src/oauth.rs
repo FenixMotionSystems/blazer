@@ -159,6 +159,17 @@ pub fn auth_state(config: &McpServerConfig) -> McpAuthState {
     }
 }
 
+/// Whether a failure is a server asking for a token: the 401 of a protected
+/// resource (RFC 9728 §3.1), which is the MCP's way of saying "sign in".
+///
+/// The transport writes the status into its message and every layer above keeps
+/// it as text, so this is what the manager reads. Deliberately narrow: a 403 is
+/// a key that is wrong or a server that takes none, and a 500 is a server
+/// having a bad day — neither is a login to offer.
+pub fn is_token_challenge(text: &str) -> bool {
+    text.contains("401 Unauthorized")
+}
+
 // ---------------------------------------------------------------------------
 // PKCE and random identifiers
 // ---------------------------------------------------------------------------

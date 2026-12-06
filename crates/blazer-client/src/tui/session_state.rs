@@ -89,6 +89,12 @@ pub struct TuiSessionState {
     /// answer is saved with the session (`SessionEntry::Coauthor`), so a
     /// reopened session is signed the way it was left.
     pub coauthor: bool,
+    /// This session's browser and computer-use doors (lote 110). Born shut,
+    /// `/tools` flips them, and nothing is written down: closing the session
+    /// forgets them, and the next one — or the same one reopened — starts
+    /// shut. Deliberately not on disk: one process runs several sessions and
+    /// a switch belongs to the one you are in.
+    pub session_tools: blazer_core::tools::SessionTools,
     pub pending_approvals: Vec<PendingApproval>,
     pub pending_user_question: Option<PendingUserQuestion>,
     pub streaming_response: Option<StreamingResponse>,
@@ -111,6 +117,10 @@ pub struct TuiSessionState {
     /// flash on the ✓ icon (render/animation). Pruned on insert.
     pub tool_completed_at: HashMap<String, Instant>,
     pub session_approved: HashSet<String>,
+    /// This session has already been told that `yolo` has no jail on this
+    /// machine (`jail_notice`). Per session because it is a property of the
+    /// mode, not of one switch: heard once, and `/status` remembers the rest.
+    pub yolo_jail_notice_shown: bool,
     pub pending_images: Vec<ImageAttachment>,
     /// Documents the person attached with `@`: their text travels inside the
     /// message (see `blazer_core::citations`), and the `[File N]` marker in the
@@ -246,6 +256,7 @@ impl TuiSessionState {
             last_max_scroll: 0,
             show_thinking: true,
             coauthor: true,
+            session_tools: blazer_core::tools::SessionTools::CLOSED,
             pending_approvals: vec![],
             pending_user_question: None,
             streaming_response: None,
@@ -260,6 +271,7 @@ impl TuiSessionState {
             tool_start_times: HashMap::new(),
             tool_completed_at: HashMap::new(),
             session_approved: HashSet::new(),
+            yolo_jail_notice_shown: false,
             pending_images: vec![],
             pending_citations: vec![],
             injection_box: std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default()),

@@ -712,7 +712,10 @@ impl App {
                 .map_or("chat".to_string(), |s| s.mode.clone())
                 .as_str(),
         );
-        let prompt_tools = prompt_tools_from_host_manifest(None);
+        // The tools this session would actually be given, its two doors
+        // included (lote 110).
+        let prompt_tools =
+            prompt_tools_from_host_manifest(None, self.session_tools_setting());
         Some(format!(
             "{}\n\n{}\n\n{}\n\n{}",
             build_tool_definitions(None, &prompt_tools),

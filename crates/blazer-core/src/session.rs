@@ -1430,6 +1430,10 @@ pub fn delete_session_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> an
         removed |= index_removed;
     }
 
+    // A deleted conversation is not a coordinator this process has to keep a
+    // place for: its swarm entry goes with it, unless a member is still alive.
+    crate::swarm_registry::forget_session(session_id);
+
     Ok(removed)
 }
 

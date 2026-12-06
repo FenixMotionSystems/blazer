@@ -34,6 +34,21 @@ impl App {
             return;
         }
 
+        // The executor is this window's, and this window carries several
+        // sessions in several folders: the tool runs where the session that
+        // asked for it works, not where the process was started. A session no
+        // panel here holds leaves the folder unset, and the executor refuses
+        // the relative paths it cannot place instead of guessing.
+        self.tool_executor
+            .set_workspace_dir(self.tool_workspace_dir_of_disk_id(&session_id));
+        // The two session doors, for the same reason: this executor is the
+        // window's and the session that asked is the one whose switch counts
+        // (lote 110).
+        self.tool_executor.set_session_tools(
+            self.state_holding_disk_id(&session_id)
+                .map(|session| session.session_tools)
+                .unwrap_or(blazer_core::tools::SessionTools::CLOSED),
+        );
         let executor = Arc::clone(&self.tool_executor);
         tokio::spawn(async move {
             tracing::debug!(tool = %tool_name, id = %tool_id, "local tool execution starting");
@@ -1191,5 +1206,123 @@ mod prompt_answer_tests {
         let session = app.active_session().unwrap();
         assert!(!session.pending_user_question.as_ref().unwrap().freeform_active);
         assert_eq!(session.input, "");
+    }
+}
+
+#[cfg(test)]
+mod server_mode_tool_tests {
+    use super::*;
+    use blazer_core::SessionIndexEntry;
+
+    /// A window with one session that lives in `folder` under the id `disk_id`.
+    fn app_in(folder: &std::path::Path, disk_id: &str) -> App {
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        let state = app.sessions.get_mut(&key).expect("the panel");
+        state.workspace_dir = Some(folder.to_path_buf());
+        state.session = Some(SessionIndexEntry {
+            id: disk_id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: Some(folder.display().to_string()),
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: "2026-12-04T00:00:00Z".into(),
+            last_updated: "2026-12-04T00:00:00Z".into(),
+        });
+        app
+    }
+
+    /// In server mode the window runs the tool itself, and one window carries
+    /// several sessions in several folders: a relative path lands in the folder
+    /// of the session that asked, not in the one the process was started from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_mode_tool_writes_in_the_folder_of_its_session() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let project = tempfile::TempDir::new().unwrap();
+        let project_dir = std::fs::canonicalize(project.path()).unwrap();
+        let process_cwd = std::env::current_dir().unwrap();
+        assert_ne!(
+            project_dir.as_path(),
+            process_cwd.as_path(),
+            "the test proves nothing if the session's folder is the process's"
+        );
+        let app = app_in(&project_dir, "sesion-107");
+
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.execute_or_forward_server_tool(
+            ws_tx,
+            ToolType::WriteFile,
+            "call-1".into(),
+            "write_file".into(),
+            serde_json::json!({"path": "escrito.txt", "content": "hola\n"}),
+            "approved_by_user".into(),
+            "sesion-107".into(),
+        );
+
+        let message = ws_rx.recv().await.expect("the window answers the server");
+        let WsMessage::Text(text) = message else {
+            panic!("a tool result is a text frame, got {message:?}");
+        };
+        let answer: serde_json::Value =
+            serde_json::from_str(text.as_str()).expect("the frame is the tool result");
+        assert_eq!(
+            answer.get("is_error").and_then(|value| value.as_bool()),
+            Some(false),
+            "the tool must not be refused: {answer}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("escrito.txt")).unwrap_or_default(),
+            "hola\n",
+            "the file belongs to the session's folder {}",
+            project_dir.display()
+        );
+        assert!(
+            !process_cwd.join("escrito.txt").exists(),
+            "nothing may land in the folder the process was started in ({})",
+            process_cwd.display()
+        );
+    }
+
+    /// A session no panel here holds has no folder this window knows. The tool
+    /// is not run in the process's folder instead: it is refused, and says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tool_for_a_session_the_window_does_not_hold_is_refused() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let app = App::default();
+
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.execute_or_forward_server_tool(
+            ws_tx,
+            ToolType::WriteFile,
+            "call-2".into(),
+            "write_file".into(),
+            serde_json::json!({"path": "nadie.txt", "content": "hola\n"}),
+            "approved_by_user".into(),
+            "una-sesion-que-no-esta".into(),
+        );
+
+        let message = ws_rx.recv().await.expect("the window answers the server");
+        let WsMessage::Text(text) = message else {
+            panic!("a tool result is a text frame, got {message:?}");
+        };
+        let answer: serde_json::Value =
+            serde_json::from_str(text.as_str()).expect("the frame is the tool result");
+        assert_eq!(
+            answer.get("is_error").and_then(|value| value.as_bool()),
+            Some(true),
+            "a relative path with no known folder is refused: {answer}"
+        );
+        assert!(
+            answer
+                .get("output")
+                .and_then(|value| value.as_str())
+                .is_some_and(|output| output.contains("carpeta") && output.contains("folder")),
+            "the refusal has to say the folder is missing: {answer}"
+        );
+        assert!(!std::path::Path::new("nadie.txt").exists());
     }
 }

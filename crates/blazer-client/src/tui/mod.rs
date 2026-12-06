@@ -231,6 +231,7 @@ mod list_view;
 #[cfg(test)]
 mod machine_guard_tests;
 mod machine_guard;
+pub(crate) mod jail_notice;
 pub mod messages;
 mod platform;
 pub(crate) mod session_mode;
@@ -464,6 +465,11 @@ pub struct App {
     /// session of this TUI. Started on the first session that wants them.
     pub(crate) local_mcp: Option<Arc<blazer_mcp::McpConnectionManager>>,
     pub(crate) local_mcp_events: Option<tokio::sync::broadcast::Receiver<blazer_mcp::McpEvent>>,
+    /// The remote connectors that answered 401 and are waiting for the person
+    /// to sign in, in the order they asked. A line above the input says who,
+    /// and a bare Enter opens the browser: the login finishes on its own when
+    /// it comes back, so nothing else has to happen here.
+    pub(crate) mcp_sign_ins: Vec<String>,
 
     /// The connectors the server owns, whose keys and address live there: the
     /// one exception in AGENTS.md. `server_mcp_key` is the address and
@@ -478,6 +484,10 @@ pub struct App {
     /// conversation — persisted, re-rendered on every scroll, and uploaded by
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
+    /// The machine this process runs on, as far as a jail goes. A field and not
+    /// a `cfg!` read at the call site, so the Windows notice can be tested from
+    /// Linux (`jail_notice`).
+    pub(crate) host: crate::tui::jail_notice::Host,
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D (or Ctrl+R on a row that cannot be renamed) restates one
     /// message instead of stacking four.
@@ -1054,9 +1064,11 @@ impl Default for App {
             connection_snapshot: BlazerClientTomlConnection::default(),
             local_mcp: None,
             local_mcp_events: None,
+            mcp_sign_ins: Vec::new(),
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),
+            host: crate::tui::jail_notice::Host::here(),
             session_picker_toast: None,
             history_hint_toast: None,
             last_arrow_up: None,
@@ -1327,6 +1339,21 @@ impl App {
     /// by the inner id, across every panel.
     pub(super) fn session_workspace_dir_of_disk_id(&self, session_id: &str) -> PathBuf {
         Self::workspace_dir_of(self.state_holding_disk_id(session_id))
+    }
+
+    /// The folder a tool this window runs for the server belongs to: the one
+    /// the asking session works in, and `None` when no panel here holds that
+    /// session.
+    ///
+    /// Not the folder the panel was opened from, and never the one the process
+    /// was started in: one process carries several sessions, and a tool that
+    /// guessed has written in the wrong project. `None` is the honest answer,
+    /// and the executor refuses relative paths it cannot place (see
+    /// `path_that_needs_a_folder`).
+    pub(super) fn tool_workspace_dir_of_disk_id(&self, session_id: &str) -> Option<PathBuf> {
+        self.state_holding_disk_id(session_id)
+            .and_then(|state| state.workspace_dir.clone())
+            .filter(|dir| dir.is_dir())
     }
 
     fn state_holding_disk_id(
@@ -1815,6 +1842,20 @@ impl App {
     }
 
     async fn handle_submit(&mut self) {
+        // A bare Enter while a connector waits for a sign-in is the answer to
+        // the line above the input ("Pulsa Enter para abrir el navegador").
+        // Text in the box is a message and goes the normal way: nobody loses
+        // what they were typing because a connector asked for a login.
+        let blank = self
+            .active_session()
+            .map_or(true, |session| session.input.trim().is_empty());
+        if blank {
+            if let Some(name) = self.mcp_sign_ins.first().cloned() {
+                let started = self.local_mcp_login(&name).await;
+                self.push_system_message(started);
+                return;
+            }
+        }
         self.handle_submit_kind(SubmitKind::Typed).await;
     }
 
@@ -2524,6 +2565,10 @@ impl App {
             // 44's per-agent setting), not the environment's, so two agents in
             // one process can differ.
             .coauthor(self.coauthor_setting())
+            // The browser and computer-use doors: this session's, born shut,
+            // and they travel to the prompt with the tool list they filter
+            // (lote 110).
+            .session_tools(self.session_tools_setting())
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

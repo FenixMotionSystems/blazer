@@ -27,6 +27,24 @@ pub(crate) const PROVIDER_CUT_MARK: &str = "_[Turno cortado: el proveedor falló
 /// nothing rather than one that was cut.
 pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
 
+/// Why a `/goal` check could not run: a goal is judged on a project's files
+/// and its own diff, and this session has no folder.
+///
+/// One process carries several sessions in several folders, so the folder the
+/// process was started in is not this session's project: judged against it, a
+/// goal could pass on another project's work or run its commands there. The
+/// goal stays set and waits for a folder.
+pub(crate) const GOAL_WITHOUT_A_FOLDER: &str = "esta sesión no tiene carpeta, así que el \
+     objetivo no se puede comprobar contra un proyecto / this session has no folder, so the goal \
+     cannot be checked against a project";
+
+/// What the person reads when that happens: the goal was not dropped.
+const GOAL_PAUSED_WITHOUT_A_FOLDER: &str = "Objetivo en pausa: esta sesión no tiene carpeta, \
+     así que el objetivo no se puede comprobar contra un proyecto. El objetivo sigue puesto; \
+     abre la sesión en una carpeta y tu siguiente mensaje lo retoma. / Goal paused: this session \
+     has no folder, so the goal cannot be checked against a project. The goal is still set; open \
+     the session in a folder and your next message resumes it.";
+
 /// How much of a reply the loop detector cut is kept in the transcript. The
 /// first lines are the evidence (they are what repeats); the rest is the same
 /// line again, and copying thousands of them is what the brake exists to avoid.
@@ -2580,21 +2598,43 @@ impl Agent {
                         .clone()
                         .filter(|_| !self.has_running_subagents())
                     {
-                        let workspace_dir = self
-                            .workspace_dir
-                            .clone()
-                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                        let evidence = super::goal::evidence_text(&self.goal_evidence);
-                        let verdict = super::goal::check_goal_completion(
-                            &goal,
-                            &workspace_dir,
-                            &self.goal_judge(),
-                            &evidence,
-                            &visible_response,
-                            self.cancel.clone(),
-                        )
-                        .await;
+                        let verdict = match self.workspace_dir.clone() {
+                            Some(workspace_dir) => {
+                                let evidence = super::goal::evidence_text(&self.goal_evidence);
+                                super::goal::check_goal_completion(
+                                    &goal,
+                                    &workspace_dir,
+                                    &self.goal_judge(),
+                                    &evidence,
+                                    &visible_response,
+                                    self.cancel.clone(),
+                                )
+                                .await
+                            }
+                            // Judged on this session's project, never on the one
+                            // the process runs in (see [`GOAL_WITHOUT_A_FOLDER`]).
+                            None => {
+                                super::goal::Verdict::NotYet(GOAL_WITHOUT_A_FOLDER.to_string())
+                            }
+                        };
                         match verdict {
+                            // Nothing this agent does can change the answer:
+                            // the folder is missing. Said once, and the goal
+                            // waits where the person left it.
+                            super::goal::Verdict::NotYet(reason)
+                                if reason == GOAL_WITHOUT_A_FOLDER =>
+                            {
+                                let mut goal = goal;
+                                goal.last_reason = Some(reason);
+                                self.goal_store().save(&goal);
+                                self.active_goal = Some(goal);
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::Error {
+                                        message: GOAL_PAUSED_WITHOUT_A_FOLDER.to_string(),
+                                    })
+                                    .await;
+                            }
                             super::goal::Verdict::NotYet(reason) => {
                                 let mut goal = goal;
                                 goal.checks += 1;
@@ -2947,25 +2987,18 @@ impl Agent {
                         &guard_ctx,
                     )
                     .or_else(|| {
-                        // YOLO: nobody reviews the shell, so git that can lose
-                        // work must go through the git tool, which saves a
-                        // recovery point first.
-                        if self.permission_mode != PermissionMode::Yolo {
-                            return None;
-                        }
-                        let command = match tool_type {
-                            ToolType::Bash | ToolType::WorkspaceExec => {
-                                call.arguments.get("command")
-                            }
-                            ToolType::SuperShellSpawn | ToolType::SuperShellWrite => {
-                                call.arguments.get("text")
-                            }
-                            _ => None,
-                        }?
-                        .as_str()?;
-                        crate::tools::guardrails::destructive_git_in_shell(command).map(|sub| {
+                        // Git that would lose work never runs in the shell, in
+                        // any mode: the git tool saves a recovery point first,
+                        // and the shell does not. It used to be consulted only
+                        // in YOLO, so `auto` ran `git reset --hard` with no
+                        // backup at all (report of lot 102, §5.8).
+                        crate::tools::guardrails::loses_work_in_shell(
+                            &tool_type,
+                            &call.arguments,
+                        )
+                        .map(|sub| {
                             format!(
-                                "In YOLO mode, `git {sub}` must go through the git tool, which saves a recovery point first. Call the git tool with subcommand \"{sub}\" instead of running it in the shell."
+                                "`git {sub}` by shell must go through the git tool, which saves a recovery point first. Call the git tool with subcommand \"{sub}\" instead of running it in the shell."
                             )
                         })
                     });
@@ -3122,21 +3155,14 @@ impl Agent {
                         );
                     let level = match &bash_level {
                         Some(level) => Some(level.clone()),
-                        None if matches!(
-                            tool_type,
-                            ToolType::WriteFile
-                                | ToolType::EditFile
-                                | ToolType::MoveFile
-                                | ToolType::CopyFile
-                        ) =>
-                        {
-                            Some(if writes_outside_the_project {
-                                crate::tools::RiskLevel::High
-                            } else {
-                                crate::tools::RiskLevel::Low
-                            })
-                        }
-                        None => None,
+                        // One question, asked in one place: `file_write_risk`
+                        // is also what the permission matrix asks, so the two
+                        // can never disagree about which tools get a level.
+                        None => crate::tools::guardrails::file_write_risk(
+                            &tool_type,
+                            &tool_request_args,
+                            &guard_ctx,
+                        ),
                     };
                     // Lote 75, tarea 4, and lote 87 — a child never asks the
                     // person, and what it may do with nobody's permission is
@@ -4244,11 +4270,14 @@ impl Agent {
                             self.cancel.clone(),
                         )));
                     }
-                    let workspace_dir = self
-                        .workspace_dir
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    let diff = super::goal::current_git_diff(&workspace_dir).await;
+                    // The diff this session's work shows, and none when the
+                    // session has no folder: the process's folder is another
+                    // project's (one process, several sessions), and reading
+                    // its diff here would watch someone else's work.
+                    let diff = match self.workspace_dir.clone() {
+                        Some(workspace_dir) => super::goal::current_git_diff(&workspace_dir).await,
+                        None => String::new(),
+                    };
                     push_signature(&mut self.recent_goal_diffs, diff);
                     // A naive substring check is enough here since this only
                     // feeds a stop condition, not a hard gate; false
@@ -5306,6 +5335,10 @@ pub(crate) mod native_loop_tests {
             .main_provider(provider)
             .session_store_dir(dir.path().to_path_buf())
             .session_id("goal-resume".into())
+            // A goal is judged on the session's own project, so the session
+            // needs one: a judge with no folder now waits instead of reading
+            // the process's.
+            .workspace_dir(dir.path().to_path_buf())
             .permission_mode(PermissionMode::BypassPermissions)
             .build(event_tx)
             .expect("agent builds");
@@ -5331,6 +5364,71 @@ pub(crate) mod native_loop_tests {
         assert!(super::super::goal::GoalStore::in_state_dir(&state)
             .load()
             .is_none());
+    }
+
+    /// The judge of a `/goal` reads a project: its files, its git diff, and the
+    /// hard conditions' commands in it. A session with no folder used to be
+    /// judged against the folder the process was started in — another project's,
+    /// since one process carries several sessions — so the goal could pass on
+    /// work this agent never did. It now waits, set, and says why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_goal_without_a_folder_is_not_judged_against_the_process_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("done, I think"),
+            answer("PASS: the process's project shows the work"),
+        ]));
+        let state = crate::session::session_state_dir(dir.path(), "goal-sin-carpeta");
+        super::super::goal::GoalStore::in_state_dir(&state).save(&super::super::goal::Goal {
+            objective: "the server answers on :8080".into(),
+            ..Default::default()
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("goal-sin-carpeta".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("go on".into(), vec![]).await.unwrap();
+
+        let mut finished = None;
+        let mut said = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                AgentMessage::GoalFinished { achieved, .. } => finished = Some(achieved),
+                AgentMessage::Error { message } => said.push(message),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            finished, None,
+            "a goal the judge never checked must not come back met"
+        );
+        assert!(
+            said.iter()
+                .any(|message| message.contains("no folder") && message.contains("still set")),
+            "the person has to read why the goal is waiting: {said:?}"
+        );
+        let saved = super::super::goal::GoalStore::in_state_dir(&state)
+            .load()
+            .expect("the goal is still set");
+        assert!(
+            saved
+                .last_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no folder")),
+            "the goal remembers why it could not be checked: {saved:?}"
+        );
     }
 
     /// Compaction used to send its own system prompt and the history pasted
@@ -10471,6 +10569,85 @@ pub(crate) mod native_loop_tests {
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
             "unsaved work\n",
             "the shell reset must not have run"
+        );
+        let mut redirected = false;
+        while let Ok(msg) = event_rx.try_recv() {
+            if let AgentMessage::ToolCompleted { result, .. } = msg {
+                if result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("git tool"))
+                {
+                    redirected = true;
+                }
+            }
+        }
+        assert!(redirected, "the model must be told to use the git tool");
+    }
+
+    /// The same in `auto`: the check that sends destructive shell git to the
+    /// git tool used to run only in `yolo`, so `auto` — «aprueba lo alto, lo
+    /// mira el revisor» — ran `git reset --hard` with no recovery point at all
+    /// (report of lot 102, §5.8). The design's sentence has no mode in it.
+    #[tokio::test]
+    async fn auto_sends_destructive_shell_git_to_the_git_tool_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+        };
+        if git(&["--version"]).is_err() {
+            return;
+        }
+        git(&["init", "-q"]).unwrap();
+        git(&["config", "user.name", "t"]).unwrap();
+        git(&["config", "user.email", "t@t"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&["add", "a.txt"]).unwrap();
+        git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "unsaved work\n").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "b1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({
+                        "command": "git reset --hard",
+                        "cwd": repo.display().to_string(),
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(repo.to_path_buf())
+            .session_id("auto-shell-git".into())
+            .workspace_dir(repo.to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("reset".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "unsaved work\n",
+            "the shell reset must not have run in auto either"
         );
         let mut redirected = false;
         while let Ok(msg) = event_rx.try_recv() {

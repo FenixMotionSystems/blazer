@@ -1177,6 +1177,17 @@ const EMPTY_TURN_REPORT: &str =
 const SILENT_DEATH_REPORT: &str =
     "sub_agent error: the sub-agent stopped without reporting a result";
 
+/// A parent with no folder has no folder to hand its children.
+///
+/// One process runs several sessions in several folders, so the folder it was
+/// started in belongs to none of them. A child that fell back to it wrote one
+/// project's files into another's; refusing the spawn says so instead of
+/// guessing.
+const CHILD_WITHOUT_A_FOLDER: &str = "esta sesión no tiene carpeta, así que no hay ninguna \
+     que darle al hijo; ábrela en una carpeta y vuelve a intentarlo (no se lanzó nada) / this \
+     session has no folder, so there is none to hand the child; open it in one and try again \
+     (nothing was started)";
+
 /// Turn a member's finished turn into its typed terminal event and persist the
 /// member's terminal state. Ordering is the whole contract:
 ///
@@ -5827,6 +5838,29 @@ impl Agent {
         Ok(())
     }
 
+    /// The two doors a child is born with: the ones this agent has at the
+    /// moment of the spawn (lote 110).
+    ///
+    /// The switch belongs to the session, so a child is a session of its own
+    /// that starts where its parent is and moves on its own afterwards: closing
+    /// the browser in the parent does not close it under the child.
+    fn inherited_session_tools(&self) -> crate::tools::SessionTools {
+        self.tool_executor.session_tools()
+    }
+
+    /// The folder a child works in: the parent's, and nothing else.
+    ///
+    /// A child inherits where its parent works, because that is the project
+    /// the task is about. When the parent has no folder there is nothing to
+    /// inherit, and the spawn refuses: the folder the process was started in
+    /// is not the agent's, and a child that took it wrote another project's
+    /// files.
+    fn child_workspace(&self) -> Result<std::path::PathBuf, String> {
+        self.workspace_dir
+            .clone()
+            .ok_or_else(|| CHILD_WITHOUT_A_FOLDER.to_string())
+    }
+
     async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
         let profile_name = args.get("profile").and_then(|v| v.as_str());
         let agent_type_str = if let Some(pname) = profile_name {
@@ -5910,10 +5944,10 @@ impl Agent {
             tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
         // Extract data before async to avoid holding &mut borrow across await
-        let workspace = self
-            .workspace_dir
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let workspace = match self.child_workspace() {
+            Ok(workspace) => workspace,
+            Err(error) => return format!("sub_agent: {error}"),
+        };
         let launch = self.launch_spec_for_runtime(
             &runtime,
             child_provider_config
@@ -5970,6 +6004,10 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // Lote 110 — the browser and computer-use doors travel with the
+            // child: what this session has is what it hands over, and nothing
+            // else opens them.
+            .session_tools(self.inherited_session_tools())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             // One result and done: this child's single answer is what the
@@ -6511,10 +6549,10 @@ impl Agent {
                         return format!("sub_agent_resume: could not resolve runtime: {error}")
                     }
                 };
-                let workspace = self
-                    .workspace_dir
-                    .clone()
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let workspace = match self.child_workspace() {
+                    Ok(workspace) => workspace,
+                    Err(error) => return format!("sub_agent_resume: {error}"),
+                };
                 let provider_config = self.provider_catalog.get(runtime.provider_id.as_str());
                 let launch = self.launch_spec_for_runtime(
                     &runtime,
@@ -6532,9 +6570,10 @@ impl Agent {
             Err(error) => return format!("sub_agent_resume: {error}"),
         };
         let workspace = if launch.workspace_path.as_os_str().is_empty() {
-            self.workspace_dir
-                .clone()
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            match self.child_workspace() {
+                Ok(workspace) => workspace,
+                Err(error) => return format!("sub_agent_resume: {error}"),
+            }
         } else {
             launch.workspace_path.clone()
         };
@@ -6596,6 +6635,9 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // Lote 110 — a resumed member is rebuilt, and the session it is
+            // rebuilt into is the one that has the parent's doors now.
+            .session_tools(self.inherited_session_tools())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
             .resolved_runtime(&runtime)
@@ -7678,12 +7720,18 @@ impl Agent {
             effort: runtime.generation.reasoning_effort.clone(),
         };
 
-        let workspace = member
+        // A member works where its coordinator does, or where the team said
+        // when it named one. No folder at all is a refusal, not the process's:
+        // see [`Agent::child_workspace`].
+        let workspace = match member
             .workspace
             .as_deref()
             .map(std::path::PathBuf::from)
             .or_else(|| self.workspace_dir.clone())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        {
+            Some(workspace) => workspace,
+            None => return Err(CHILD_WITHOUT_A_FOLDER.to_string()),
+        };
 
         let subagent_dir = crate::session::blazer_dir()
             .join("sessions")
@@ -7754,6 +7802,10 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // Lote 110 — the browser and computer-use doors travel with the
+            // child: what this session has is what it hands over, and nothing
+            // else opens them.
+            .session_tools(self.inherited_session_tools())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
@@ -14738,6 +14790,136 @@ mod spawn_model_tests {
         assert!(answer.starts_with("sub_agent: "), "{answer}");
         assert!(answer.contains("máximo"), "{answer}");
     }
+
+    /// The file the child writes, removed from the process's folder when a red
+    /// run leaves it there: the crate it runs from must stay clean.
+    struct ChildFile(&'static str);
+
+    impl Drop for ChildFile {
+        fn drop(&mut self) {
+            if let Ok(cwd) = std::env::current_dir() {
+                let _ = std::fs::remove_file(cwd.join(self.0));
+            }
+        }
+    }
+
+    /// The whole point of «one process»: a parent in its own project launches a
+    /// child while the process runs somewhere else, and the child's files land
+    /// in the parent's project. Falling back to the process's folder put them
+    /// in a project neither of them was working on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_works_in_the_folder_its_parent_works_in() {
+        use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
+        use blazer_common::llm::StreamEvent;
+
+        const WRITTEN: &str = "hijo-de-la-carpeta-del-padre.txt";
+        let _litter = ChildFile(WRITTEN);
+
+        let sessions = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().unwrap();
+        let project_dir = std::fs::canonicalize(project.path()).unwrap();
+        let process_cwd = std::env::current_dir().unwrap();
+        assert_ne!(
+            project_dir.as_path(),
+            process_cwd.as_path(),
+            "the test proves nothing if the parent's folder is the process's"
+        );
+        let _home = blazer_home_guard();
+
+        // The child's one turn: it writes a file with a relative path, which is
+        // where the folder it was built for decides.
+        let write = format!(
+            "<tool_call>{{\"name\": \"write_file\", \"arguments\": {{\"path\": \"{WRITTEN}\", \
+             \"content\": \"hola\\n\"}}}}</tool_call>"
+        );
+        let done = || StreamEvent::Done {
+            tokens_predicted: 1,
+            tokens_evaluated: 1,
+            duration_ms: 1,
+            finish_reason: None,
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token { content: write },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
+        ]));
+
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let parent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(project_dir.clone())
+            .provider_id("openai".into())
+            .model_name("gpt-5.6-sol".into())
+            .provider_catalog(catalog())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("the parent builds");
+
+        let answer = parent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "escribe un fichero",
+                "mode": "blocking",
+            }))
+            .await;
+
+        assert!(
+            project_dir.join(WRITTEN).exists(),
+            "the child must work in the parent's folder {}: {answer}",
+            project_dir.display()
+        );
+        assert!(
+            !process_cwd.join(WRITTEN).exists(),
+            "the child wrote in the folder the process runs in ({}), which belongs to no agent",
+            process_cwd.display()
+        );
+    }
+
+    /// A parent with no folder has none to hand down, and the spawn says so
+    /// instead of borrowing the process's. Nothing is started: a child with the
+    /// wrong folder is worse than a child that was not born.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_without_a_folder_refuses_to_spawn_a_child() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let parent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .provider_id("openai".into())
+            .model_name("gpt-5.6-sol".into())
+            .provider_catalog(catalog())
+            .build(event_tx)
+            .expect("the parent builds");
+
+        let answer = parent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+            }))
+            .await;
+
+        assert!(answer.starts_with("sub_agent: "), "{answer}");
+        assert!(
+            answer.contains("carpeta") && answer.contains("folder"),
+            "the refusal must say the folder is missing, in both languages: {answer}"
+        );
+    }
 }
 
 /// Whose conversation a sub-agent's call is, at the level where the child is
@@ -14965,6 +15147,65 @@ mod subagent_relay_identity_tests {
             .expect("the parent agent builds");
         let events = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
         (agent, events)
+    }
+
+    /// Lote 110 — a child is born with the two doors its parent has at that
+    /// moment, and its own prompt is what carries them to the model.
+    ///
+    /// The parent's browser is on and its desktop is not; the child's first
+    /// call to the relay is read here, and the tool block in it must say
+    /// exactly that. Reading the body is the point: a switch that only lives
+    /// in the executor would leave the model blind, and one that only lives in
+    /// the prompt would refuse the call it was taught.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_is_born_with_the_switches_its_parent_had() {
+        let (base_url, bodies) = relay_socket().await;
+        let store = tempfile::TempDir::new().unwrap();
+        let _home = crate::test_support::blazer_home_guard();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let parent = AgentBuilder::new()
+            .main_provider(Arc::new(blazer_common::llm::OpenAiCompatClient::new(
+                relay_config(base_url, serde_json::json!({})),
+            )))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id(PARENT.into())
+            .workspace_dir(store.path().to_path_buf())
+            .provider_id("local".into())
+            .model_name(MODEL.into())
+            .session_tools(crate::tools::SessionTools {
+                browser: true,
+                computer_use: false,
+            })
+            .build(event_tx)
+            .expect("the parent agent builds");
+
+        let _ = parent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "blocking",
+            }))
+            .await;
+
+        let bodies = bodies.lock().unwrap();
+        let body = bodies
+            .first()
+            .expect("the child's first turn reached the relay");
+        let system = body
+            .get("messages")
+            .and_then(|messages| messages.as_array())
+            .and_then(|messages| messages.first())
+            .and_then(|message| message.get("content"))
+            .and_then(|content| content.as_str())
+            .unwrap_or_else(|| panic!("no system prompt in the child's call: {body}"));
+        assert!(
+            system.contains("browser_open"),
+            "the child inherits the browser its parent had on"
+        );
+        assert!(
+            !system.contains("desktop_ui"),
+            "and not the door its parent kept shut"
+        );
     }
 
     /// The child `handle_subagent_call` builds: its own session id, the

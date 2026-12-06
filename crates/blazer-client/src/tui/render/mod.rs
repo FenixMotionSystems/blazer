@@ -189,7 +189,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         .min(4)
         .max(1) as u16;
     let queue_extra: u16 = if app.command_queue().is_empty() { 0 } else { 1 };
-    let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border; images shown as floating modal
+    // A connector waiting for a sign-in gets one row of its own, above the box
+    // and never inside it: the sentence has to be readable whole, and the box
+    // keeps the rows the person is typing into.
+    let sign_in_extra: u16 = if app.mcp_sign_ins.is_empty() { 0 } else { 1 };
+    let input_height = text_lines + 2 + queue_extra + sign_in_extra; // +2 for top/bottom border; images shown as floating modal
 
     // Session tabs strip removed (cluttered the header). Switch sessions via the
     // /sessions picker, which shows an animated spinner for in-progress ones.
@@ -741,6 +745,71 @@ mod swarm_spawn_approval_render_tests {
         assert!(
             screen.contains("[x]"),
             "selected checkbox should be visible in the modal viewport",
+        );
+    }
+}
+
+/// The connector that wants a sign-in says so on the screen, in the words the
+/// person reads: one row above the input, in the language in force. Nothing
+/// opens a browser here — the test only looks at the frame.
+#[cfg(test)]
+mod mcp_sign_in_render_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn screen_with(lang: unic_langid::LanguageIdentifier) -> String {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app.lang = lang;
+        app.mcp_sign_ins = vec!["linear".to_string()];
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn the_notice_is_on_the_screen_and_asks_for_the_browser_in_both_languages() {
+        let spanish = screen_with(crate::tui::i18n::lang_es());
+        assert!(
+            spanish.contains(
+                "El conector linear pide iniciar sesión. Pulsa Enter para abrir el navegador."
+            ),
+            "the Spanish notice is not on the screen:\n{spanish}"
+        );
+
+        let english = screen_with(crate::tui::i18n::lang_en());
+        assert!(
+            english.contains(
+                "Connector linear needs you to sign in. Press Enter to open your browser."
+            ),
+            "the English notice is not on the screen:\n{english}"
+        );
+    }
+
+    #[test]
+    fn no_connector_waiting_means_no_extra_row() {
+        let mut app = App::default();
+        app.startup_complete = true;
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let quiet: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            !quiet.contains("pide iniciar sesión"),
+            "a notice nobody asked for:\n{quiet}"
         );
     }
 }

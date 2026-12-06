@@ -33,16 +33,19 @@ impl App {
                 blazer_common::connectors::ConnectorsConfig::load_from(&path).is_enabled("youtube")
             })
             .unwrap_or(false);
+        // The two doors are the session in front's, never the program's: the
+        // panel reads the panel you are looking at (lote 110).
+        let session_tools = self.session_tools_setting();
         vec![
             ToolsSwitch {
                 id: "computer-use",
                 label_key: "tools-label-computer-use",
-                on: blazer_core::tools::computer_use::is_computer_use_enabled(),
+                on: session_tools.computer_use,
             },
             ToolsSwitch {
                 id: "browser",
                 label_key: "tools-label-browser",
-                on: blazer_core::tools::browser::is_browser_enabled(),
+                on: session_tools.browser,
             },
             ToolsSwitch {
                 id: "extras",
@@ -114,22 +117,22 @@ impl App {
     ) -> String {
         match id {
             "computer-use" => {
-                if on {
-                    blazer_core::tools::computer_use::enable_computer_use();
-                    crate::tr!(self, "cmd-computer-use-enabled").to_string()
+                self.set_session_tools_field(|switches| switches.computer_use = on);
+                let key = if on {
+                    "cmd-computer-use-enabled"
                 } else {
-                    blazer_core::tools::computer_use::disable_computer_use();
-                    crate::tr!(self, "cmd-computer-use-disabled").to_string()
-                }
+                    "cmd-computer-use-disabled"
+                };
+                crate::tui::i18n::t_simple(&self.lang, key).to_string()
             }
             "browser" => {
-                if on {
-                    blazer_core::tools::browser::enable_browser();
-                    crate::tr!(self, "cmd-browser-enabled").to_string()
+                self.set_session_tools_field(|switches| switches.browser = on);
+                let key = if on {
+                    "cmd-browser-enabled"
                 } else {
-                    blazer_core::tools::browser::disable_browser();
-                    crate::tr!(self, "cmd-browser-disabled").to_string()
-                }
+                    "cmd-browser-disabled"
+                };
+                crate::tui::i18n::t_simple(&self.lang, key).to_string()
             }
             "extras" => {
                 let action = if on { "on" } else { "off" };
@@ -151,6 +154,26 @@ impl App {
             }
             "coauthor" => self.set_coauthor_in(sessions_dir, on),
             _ => String::new(),
+        }
+    }
+
+    /// This session's two doors, as the panel, the builder and the `/tools`
+    /// subcommands read them. No session in front means both shut: there is
+    /// nobody to open them for.
+    pub(super) fn session_tools_setting(&self) -> blazer_core::tools::SessionTools {
+        self.active_session()
+            .map(|session| session.session_tools)
+            .unwrap_or(blazer_core::tools::SessionTools::CLOSED)
+    }
+
+    /// Flip one of this session's doors. Nothing is saved: the value dies with
+    /// the panel (lote 110).
+    fn set_session_tools_field(
+        &mut self,
+        change: impl FnOnce(&mut blazer_core::tools::SessionTools),
+    ) {
+        if let Some(session) = self.active_session_mut() {
+            change(&mut session.session_tools);
         }
     }
 
@@ -316,6 +339,45 @@ mod tests {
         assert!(app.cancel_tools_modal());
         assert!(app.modal.is_none());
         assert!(!app.cancel_tools_modal(), "nothing to cancel");
+    }
+
+    /// Lote 110 — the browser switch belongs to the session in front. Turning
+    /// it on in one conversation must not turn it on in the next one.
+    #[test]
+    fn the_browser_switch_belongs_to_the_session_it_was_flipped_in() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_session("una");
+        app.toggle_tool_switch_in(dir.path(), "browser", true);
+        assert!(
+            app.tools_switches()[1].on,
+            "the panel reads the session's own value"
+        );
+
+        app.new_session();
+        assert!(
+            !app.tools_switches()[1].on,
+            "a new session is born with the browser off, not with its neighbour's answer"
+        );
+        let _ = home;
+    }
+
+    /// `/computer-use` is the same switch, and it is forgotten with the session
+    /// it was flipped in.
+    #[test]
+    fn the_computer_use_switch_is_forgotten_with_the_session() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_session("una");
+        app.toggle_tool_switch_in(dir.path(), "computer-use", true);
+        assert!(app.tools_switches()[0].on);
+
+        app.start_new_session(None);
+        assert!(
+            !app.tools_switches()[0].on,
+            "nothing is saved, so the next session starts with computer use off"
+        );
+        let _ = home;
     }
 
     #[test]

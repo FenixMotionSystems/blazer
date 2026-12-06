@@ -39,15 +39,32 @@ impl Language {
             .and_then(Self::from_extension)
     }
 
+    /// The program that serves this language, whether or not it is installed.
+    ///
+    /// The registry keys a live server by folder + this name, and a log line
+    /// says it: a server is one program on one project, never one language in
+    /// general.
+    pub fn server_name(&self) -> &'static str {
+        match self {
+            Self::Rust => "rust-analyzer",
+            Self::TypeScript => "typescript-language-server",
+            Self::Python => "pyright-langserver",
+            Self::C => "clangd",
+            Self::Go => "gopls",
+            Self::Lua => "lua-language-server",
+        }
+    }
+
     /// Returns (binary, args). Returns None if binary not found in PATH.
     pub fn server_command(&self) -> Option<(&'static str, &'static [&'static str])> {
-        let (bin, args): (&'static str, &'static [&'static str]) = match self {
-            Self::Rust => ("rust-analyzer", &[]),
-            Self::TypeScript => ("typescript-language-server", &["--stdio"]),
-            Self::Python => ("pyright-langserver", &["--stdio"]),
-            Self::C => ("clangd", &[]),
-            Self::Go => ("gopls", &[]),
-            Self::Lua => ("lua-language-server", &[]),
+        let bin = self.server_name();
+        let args: &'static [&'static str] = match self {
+            Self::Rust => &[],
+            Self::TypeScript => &["--stdio"],
+            Self::Python => &["--stdio"],
+            Self::C => &[],
+            Self::Go => &[],
+            Self::Lua => &[],
         };
         // Only return if binary exists in PATH
         if which_binary(bin) {
