@@ -772,6 +772,13 @@ attach-too-big = { $path } ocupa { $size } MB y /attach admite hasta { $max } MB
 # ==============================================================================
 welcome-hint = Escribe lo que necesitas en lenguaje natural.\nEscribe / para ver los comandos disponibles.
 
+# Una variable heredada de la herramienta de la que esto creció sigue apuntando
+# el catálogo de proveedores. Funciona, y el nombre de Blazer gana cuando están
+# las dos; esto lo dice una vez por proceso, porque nada en pantalla enseñaría
+# qué fichero ganó.
+providers-alias-title = Nombre de variable viejo
+providers-alias-body = { $name } apunta el catálogo de proveedores. Su nombre es BLAZER_PROVIDERS_FILE, y gana cuando están las dos: renombra la tuya cuando puedas.
+
 # ==============================================================================
 # Sub-agent results
 # ==============================================================================

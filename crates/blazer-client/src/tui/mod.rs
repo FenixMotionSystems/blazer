@@ -493,6 +493,11 @@ pub struct App {
     /// conversation — persisted, re-rendered on every scroll, and uploaded by
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
+    /// Whether this process has already said that the provider catalogue comes
+    /// from `CODEX_PROVIDERS_FILE`, the name of the tool this grew out of. Once
+    /// per process: the variable is process-wide, so a second session has
+    /// nothing new to hear (124).
+    pub(crate) providers_alias_said: bool,
     /// The machine this process runs on, as far as a jail goes. A field and not
     /// a `cfg!` read at the call site, so the reason `auto` has no jail can be
     /// tested from Linux (`jail_notice`).
@@ -1092,6 +1097,7 @@ impl Default for App {
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),
+            providers_alias_said: false,
             host: crate::tui::jail_notice::Host::here(),
             session_picker_toast: None,
             history_hint_toast: None,

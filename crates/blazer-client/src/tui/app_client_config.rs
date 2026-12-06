@@ -406,6 +406,89 @@ impl App {
             });
         }
         self.status = status;
+        self.note_the_old_providers_name();
+    }
+
+    /// The provider catalogue can be pointed by a variable inherited from the
+    /// tool this grew out of. It still works, and the Blazer name wins when both
+    /// are set, but a person who set the old one is one rename away from a file
+    /// nobody else reads: said once, as a card over the chat, not as a system
+    /// message — this is news about the process, not part of the conversation.
+    fn note_the_old_providers_name(&mut self) {
+        if self.providers_alias_said {
+            return;
+        }
+        let Some(name) = blazer_common::llm::old_providers_file_in_use() else {
+            return;
+        };
+        self.providers_alias_said = true;
+        let body = i18n::t(&self.lang, "providers-alias-body", &[("name", &name)]).to_string();
+        let title = i18n::t_simple(&self.lang, "providers-alias-title").to_string();
+        self.toasts
+            .push(crate::tui::toast::ToastKind::Warning, title, body);
+    }
+}
+
+#[cfg(test)]
+mod providers_alias_notice_tests {
+    use super::*;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn with_alias<T>(run: impl FnOnce() -> T) -> T {
+        let _lock = lock();
+        let previous_blazer = std::env::var_os("BLAZER_PROVIDERS_FILE");
+        let previous_codex = std::env::var_os("CODEX_PROVIDERS_FILE");
+        std::env::remove_var("BLAZER_PROVIDERS_FILE");
+        std::env::set_var("CODEX_PROVIDERS_FILE", "/tmp/desde-otra-herramienta.json");
+        let value = run();
+        match previous_blazer {
+            Some(value) => std::env::set_var("BLAZER_PROVIDERS_FILE", value),
+            None => std::env::remove_var("BLAZER_PROVIDERS_FILE"),
+        }
+        match previous_codex {
+            Some(value) => std::env::set_var("CODEX_PROVIDERS_FILE", value),
+            None => std::env::remove_var("CODEX_PROVIDERS_FILE"),
+        }
+        value
+    }
+
+    /// The other tool's variable still points the catalogue, so the session
+    /// says so — once, in the language on screen, and it names the Blazer one.
+    /// The log alone is where a TUI's person never looks (124, point 9).
+    #[test]
+    fn a_session_says_when_the_catalogue_comes_from_the_old_name() {
+        with_alias(|| {
+            let mut app = App::default();
+            app.lang = crate::tui::i18n::lang_es();
+            app.add_welcome_message();
+            let said: Vec<String> = app.toasts.iter().map(|t| t.body.clone()).collect();
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].contains("CODEX_PROVIDERS_FILE")
+                    && said[0].contains("BLAZER_PROVIDERS_FILE"),
+                "{}",
+                said[0]
+            );
+        });
+    }
+
+    /// One notice per process: `/new` opens another session and must not say
+    /// it again.
+    #[test]
+    fn the_notice_is_said_once_per_process() {
+        with_alias(|| {
+            let mut app = App::default();
+            app.add_welcome_message();
+            let after_first = app.toasts.iter().count();
+            app.start_new_session(None);
+            assert_eq!(app.toasts.iter().count(), after_first, "said once");
+        });
     }
 }
 

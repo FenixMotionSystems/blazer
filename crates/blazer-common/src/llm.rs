@@ -1335,13 +1335,45 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
     },
 ];
 
+/// The providers file the environment names, if it names one.
+///
+/// `BLAZER_PROVIDERS_FILE` is the name; `CODEX_PROVIDERS_FILE` is kept as an
+/// alias so an install that came from the tool this grew out of keeps the
+/// catalogue it wrote. The alias used to win over the documented variable in
+/// the read path, which let a leftover from another tool point a running
+/// install somewhere else; now it loses, and [`old_providers_file_in_use`] is
+/// how a surface says it is the one being followed — the same thing `auth.rs`
+/// did for the credential store.
+fn providers_file_env() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_PROVIDERS_FILE").map(PathBuf::from) {
+        return Some(explicit);
+    }
+    let alias = std::env::var_os("CODEX_PROVIDERS_FILE").map(PathBuf::from)?;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "CODEX_PROVIDERS_FILE is set: it is an alias of BLAZER_PROVIDERS_FILE, and the \
+             Blazer name wins when both are set"
+        );
+    });
+    Some(alias)
+}
+
+/// The other tool's name for the providers file, when it is the one in force.
+///
+/// `Some("CODEX_PROVIDERS_FILE")` only while `BLAZER_PROVIDERS_FILE` is unset:
+/// with both set there is nothing to warn about, because the Blazer name wins.
+pub fn old_providers_file_in_use() -> Option<&'static str> {
+    if std::env::var_os("BLAZER_PROVIDERS_FILE").is_some() {
+        return None;
+    }
+    std::env::var_os("CODEX_PROVIDERS_FILE").map(|_| "CODEX_PROVIDERS_FILE")
+}
+
 fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
-    if let Some(explicit) = std::env::var_os("CODEX_PROVIDERS_FILE")
-        .or_else(|| std::env::var_os("BLAZER_PROVIDERS_FILE"))
-        .map(PathBuf::from)
-    {
+    if let Some(explicit) = providers_file_env() {
         paths.push(explicit);
     }
 
@@ -1385,10 +1417,8 @@ fn writable_config_dir() -> Option<PathBuf> {
 /// barrier's own directory under test). None only if there is no home dir and
 /// no override (writes are then impossible).
 pub fn writable_providers_path() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("BLAZER_PROVIDERS_FILE")
-        .or_else(|| std::env::var_os("CODEX_PROVIDERS_FILE"))
-    {
-        return Some(PathBuf::from(explicit));
+    if let Some(explicit) = providers_file_env() {
+        return Some(explicit);
     }
     writable_config_dir().map(|dir| dir.join("providers.json"))
 }
@@ -11201,6 +11231,73 @@ mod stream_limit_tests {
             ("aura", "aura"), // blazer-lint: private-name: read back as written, never renamed
             "an id belongs to the file it came from"
         );
+    }
+}
+
+#[cfg(test)]
+mod providers_file_env_tests {
+    use super::*;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::auth::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Both names move the catalogue, and the one Blazer documents has to win.
+    ///
+    /// The read path took `CODEX_PROVIDERS_FILE` first while the write path
+    /// took `BLAZER_PROVIDERS_FILE` first, so a variable inherited from another
+    /// tool pointed the catalogue of a running install somewhere else and only
+    /// said so by the file it read (124, point 9).
+    #[test]
+    fn the_blazer_name_wins_over_the_one_it_grew_out_of() {
+        let _lock = lock();
+        let previous_blazer = std::env::var_os("BLAZER_PROVIDERS_FILE");
+        let previous_codex = std::env::var_os("CODEX_PROVIDERS_FILE");
+        let dir = tempfile::tempdir().unwrap();
+        let blazer = dir.path().join("blazer.json");
+        let codex = dir.path().join("codex.json");
+
+        std::env::set_var("CODEX_PROVIDERS_FILE", &codex);
+        std::env::set_var("BLAZER_PROVIDERS_FILE", &blazer);
+        assert_eq!(
+            provider_catalog_paths(None).first().cloned(),
+            Some(blazer.clone()),
+            "the Blazer name wins the read"
+        );
+        assert_eq!(
+            writable_providers_path(),
+            Some(blazer.clone()),
+            "and it already won the write"
+        );
+
+        // Alone, the old name is still followed: an install that came from the
+        // other tool keeps the catalogue it wrote.
+        std::env::remove_var("BLAZER_PROVIDERS_FILE");
+        assert_eq!(
+            provider_catalog_paths(None).first().cloned(),
+            Some(codex.clone()),
+            "the alias still works"
+        );
+        assert_eq!(
+            old_providers_file_in_use(),
+            Some("CODEX_PROVIDERS_FILE"),
+            "and it is named, so the TUI can say it"
+        );
+
+        // Nobody named it: nothing to say.
+        std::env::remove_var("CODEX_PROVIDERS_FILE");
+        assert_eq!(old_providers_file_in_use(), None);
+
+        match previous_blazer {
+            Some(value) => std::env::set_var("BLAZER_PROVIDERS_FILE", value),
+            None => std::env::remove_var("BLAZER_PROVIDERS_FILE"),
+        }
+        match previous_codex {
+            Some(value) => std::env::set_var("CODEX_PROVIDERS_FILE", value),
+            None => std::env::remove_var("CODEX_PROVIDERS_FILE"),
+        }
     }
 }
 

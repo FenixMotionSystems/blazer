@@ -16,8 +16,10 @@ A value can come from three places, and the first one wins:
 
 None of those files overrides your shell: a variable already set in the process
 stays. The `CODEX_*` names of the tool this grew out of are *not* a general
-fallback — `CODEX_PROVIDERS_FILE` is still read, and it wins over
-`BLAZER_PROVIDERS_FILE`; `CODEX_AUTH_FILE` is not read at all.
+fallback — `CODEX_PROVIDERS_FILE` is still read, as an **alias** of
+`BLAZER_PROVIDERS_FILE`: the Blazer name wins when both are set, and a session
+says so once when the old one is the only one there. `CODEX_AUTH_FILE` is not
+read at all.
 
 ## Where things live
 
