@@ -723,6 +723,10 @@
                     >Desconectar</button>
                   {:else}
                     {#if mcpNeedsLogin(server.oauth)}
+                      <!-- The 401 itself says which connector wants a person: a
+                           token on disk that the server refuses is not a
+                           logged-in connector (lote 119). -->
+                      <span class="mcp-needs-login">{copy.mcpSignInRow}</span>
                       <button
                         class="preset-btn"
                         onclick={() => logInMcpServer(server.name)}
@@ -1166,6 +1170,9 @@
 .s-panel :global(.mcp-server-name) { font-weight: 600; color: var(--text); }
 .s-panel :global(.mcp-server-status) { color: var(--text-3); }
 .s-panel :global(.mcp-server-tools) { margin-left: auto; color: var(--text-3); font-size: 11px; }
+/* A connector waiting for a person, in the row itself: the warning colour
+   is the same one the tool cards use for "this needs you". */
+.s-panel :global(.mcp-needs-login) { color: var(--warning, #d08770); font-size: 11px; }
 
 .s-panel :global(.backend-grid) {
   display: grid;

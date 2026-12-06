@@ -192,7 +192,14 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     // A connector waiting for a sign-in gets one row of its own, above the box
     // and never inside it: the sentence has to be readable whole, and the box
     // keeps the rows the person is typing into.
-    let sign_in_extra: u16 = if app.mcp_sign_ins.is_empty() { 0 } else { 1 };
+    // The row belongs to the line, not to one of the two places a waiting
+    // connector can come from: this machine's (a browser here) and the
+    // server's (a browser there) get the same row above the box.
+    let sign_in_extra: u16 = if app.mcp_sign_in_notice().is_some() {
+        1
+    } else {
+        0
+    };
     let input_height = text_lines + 2 + queue_extra + sign_in_extra; // +2 for top/bottom border; images shown as floating modal
 
     // Session tabs strip removed (cluttered the header). Switch sessions via the
@@ -761,10 +768,21 @@ mod mcp_sign_in_render_tests {
     use ratatui::{backend::TestBackend, Terminal};
 
     fn screen_with(lang: unic_langid::LanguageIdentifier) -> String {
+        screen_of(lang, vec!["linear".to_string()], Vec::new())
+    }
+
+    /// The screen of a session with one connector waiting: this machine's, the
+    /// server's, or one of each.
+    fn screen_of(
+        lang: unic_langid::LanguageIdentifier,
+        local: Vec<String>,
+        remote: Vec<String>,
+    ) -> String {
         let mut app = App::default();
         app.startup_complete = true;
         app.lang = lang;
-        app.mcp_sign_ins = vec!["linear".to_string()];
+        app.mcp_sign_ins = local;
+        app.mcp_server_sign_ins = remote;
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| ui(f, &mut app)).unwrap();
@@ -793,6 +811,60 @@ mod mcp_sign_in_render_tests {
                 "Connector linear needs you to sign in. Press Enter to open your browser."
             ),
             "the English notice is not on the screen:\n{english}"
+        );
+    }
+
+    /// A connector of the server's is waiting for a browser on the server, so
+    /// the line says where the login is done instead of offering Enter — that
+    /// key opens nothing here (lote 119).
+    #[test]
+    fn a_connector_of_the_server_says_the_login_is_done_in_the_web_in_both_languages() {
+        let spanish = screen_of(
+            crate::tui::i18n::lang_es(),
+            Vec::new(),
+            vec!["cloudflare".to_string()],
+        );
+        assert!(
+            spanish.contains(
+                "El conector cloudflare del servidor pide iniciar sesión. Se hace desde la web: Ajustes → MCP."
+            ),
+            "the Spanish notice of a server connector is not on the screen:\n{spanish}"
+        );
+        assert!(
+            !spanish.contains("Pulsa Enter"),
+            "a server connector was offered a browser this machine cannot open:\n{spanish}"
+        );
+
+        let english = screen_of(
+            crate::tui::i18n::lang_en(),
+            Vec::new(),
+            vec!["cloudflare".to_string()],
+        );
+        assert!(
+            english.contains(
+                "Connector cloudflare of the server needs you to sign in. That is done in the web: Settings → MCP."
+            ),
+            "the English notice of a server connector is not on the screen:\n{english}"
+        );
+        assert!(
+            !english.contains("Press Enter"),
+            "a server connector was offered a browser this machine cannot open:\n{english}"
+        );
+    }
+
+    /// One line, and this machine's connector is the one it names: that is the
+    /// one Enter can act on.
+    #[test]
+    fn the_local_connector_is_the_one_that_gets_the_line() {
+        let screen = screen_of(
+            crate::tui::i18n::lang_es(),
+            vec!["linear".to_string()],
+            vec!["cloudflare".to_string()],
+        );
+        assert!(screen.contains("El conector linear pide iniciar sesión"), "{screen}");
+        assert!(
+            !screen.contains("cloudflare del servidor"),
+            "two notices on one line:\n{screen}"
         );
     }
 

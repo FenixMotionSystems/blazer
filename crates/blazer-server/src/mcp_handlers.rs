@@ -1310,6 +1310,53 @@ mod oauth_tests {
     use serde_json::json;
     use std::collections::HashMap;
 
+    /// A credential store of this test's own, with the binary's env lock held
+    /// for as long as it lives.
+    ///
+    /// `BLAZER_AUTH_FILE` is process-wide and the backend tests of this same
+    /// binary point it at files of theirs; without the lock, a login here writes
+    /// its token wherever another test happened to be pointing at that moment,
+    /// and then reads it back from somewhere else. That is not a theory: with
+    /// the whole suite, this test found no token at all.
+    struct OwnStore {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+        path: std::path::PathBuf,
+    }
+
+    impl OwnStore {
+        fn in_dir(dir: &std::path::Path) -> Self {
+            let guard = crate::test_env::env_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = dir.join("auth.json");
+            let previous = std::env::var_os("BLAZER_AUTH_FILE");
+            // SAFETY: the binary's env lock is held, which is how every test in
+            // this binary touches the environment.
+            unsafe {
+                std::env::set_var("BLAZER_AUTH_FILE", &path);
+            }
+            Self {
+                _guard: guard,
+                previous,
+                path,
+            }
+        }
+    }
+
+    impl Drop for OwnStore {
+        fn drop(&mut self) {
+            // SAFETY: the lock is still held here — `drop` runs before the
+            // fields, and the guard is one of them.
+            unsafe {
+                match self.previous.take() {
+                    Some(previous) => std::env::set_var("BLAZER_AUTH_FILE", previous),
+                    None => std::env::remove_var("BLAZER_AUTH_FILE"),
+                }
+            }
+        }
+    }
+
     /// An authorization server that describes itself and takes a code back:
     /// the two things the callback route needs to finish a login.
     async fn spawn_auth_server() -> String {
@@ -1404,6 +1451,8 @@ mod oauth_tests {
     /// is exchanged and the token is kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_callback_with_a_real_state_keeps_the_token() {
+        let dir = tempfile::tempdir().expect("no temp dir");
+        let _store = OwnStore::in_dir(dir.path());
         let auth_base = spawn_auth_server().await;
         let name = format!("callback-{}", std::process::id());
         let manager = manager_with(&name, &format!("{auth_base}/mcp"));
@@ -1433,6 +1482,121 @@ mod oauth_tests {
             token.refresh_token.as_deref(),
             Some("refresh-from-the-callback-test"),
             "the refresh token was thrown away"
+        );
+    }
+
+    /// The whole way round, as a browser walks it: the login button asks the
+    /// start route at the address the person is actually on, the browser is sent
+    /// to the authorization server with that same address to come back to, and
+    /// the way back finishes the login — **with no bearer token at all**, because
+    /// it is a navigation across origins and not a fetch of this app.
+    ///
+    /// That last part is what had to be fixed: the callback sat behind the
+    /// account check like every other route, so the one request the browser
+    /// makes without a token was the one request answered `401` (lote 119).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_browser_with_no_token_of_this_app_finishes_the_login() {
+        use tower::ServiceExt;
+
+        let auth_base = spawn_auth_server().await;
+        let dir = tempfile::tempdir().expect("no temp dir");
+        let store = OwnStore::in_dir(dir.path());
+        let state = crate::project_root_tests::test_state_with_outbound(dir.path(), true);
+        let name = format!("way-back-{}", std::process::id());
+        let manager = Arc::new(manager_with(&name, &format!("{auth_base}/mcp")));
+        *state.mcp_manager.write().await = Some(Arc::clone(&manager));
+        let state = Arc::new(state);
+
+        // Behind the proxy of a real deployment, which is where the address the
+        // browser dialled comes from.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("blazer.example.com"),
+        );
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let (status, body) = body_of(
+            mcp_oauth_start_handler(Path(name.clone()), State(Arc::clone(&state)), headers).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: serde_json::Value = serde_json::from_str(&body).expect("the start is not JSON");
+        assert_eq!(
+            start["redirectUri"],
+            "https://blazer.example.com/api/mcp/oauth/callback",
+            "{start}"
+        );
+        let authorize = start["authorizeUrl"]
+            .as_str()
+            .expect("the start answered no address to open");
+        assert!(
+            authorize.contains(
+                "redirect_uri=https%3A%2F%2Fblazer.example.com%2Fapi%2Fmcp%2Foauth%2Fcallback"
+            ),
+            "the authorization server is not told where to send the person back: {authorize}"
+        );
+        let minted = start["state"]
+            .as_str()
+            .expect("the start answered no state")
+            .to_string();
+
+        // The browser comes back the way an authorization server sends it: a
+        // plain GET, following a redirect, with no Authorization header.
+        let app = crate::browser_routes().with_state(Arc::clone(&state));
+        let request = axum::http::Request::builder()
+            .uri(format!("/api/mcp/oauth/callback?code=the-code&state={minted}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app
+            .oneshot(request)
+            .await
+            .expect("the way back answered nothing");
+        let (status, page) = body_of(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the browser that came back was turned away: {page}"
+        );
+        assert!(
+            page.contains(&format!("Conectado: {name}")) && page.contains("Connected"),
+            "the page is not in both languages: {page}"
+        );
+
+        // And the server kept what it went out for, with the permissions of a
+        // secret: the browser never sees it, the page above carries no code and
+        // no token.
+        let token = blazer_mcp::oauth::get_mcp_token(&name)
+            .expect("the token did not reach the credential store");
+        assert_eq!(token.access_token, "access-from-the-callback-test");
+        assert_eq!(
+            token.refresh_token.as_deref(),
+            Some("refresh-from-the-callback-test"),
+            "the refresh token was thrown away: the token could not be renewed"
+        );
+        assert!(
+            !page.contains("the-code") && !page.contains("access-from"),
+            "the page gives the token away: {page}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&store.path)
+                .expect("the credential store was not written")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "the token is not a secret on disk: {:o}",
+                mode & 0o777
+            );
+        }
+
+        // The screen stops offering the button once the connector is in.
+        assert_eq!(
+            build_mcp_server_view(&name, &manager).oauth,
+            "authenticated",
+            "the connector that just logged in is still shown as waiting"
         );
     }
 

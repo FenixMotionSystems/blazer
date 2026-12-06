@@ -76,6 +76,12 @@ struct CallAnswer {
     output: String,
     #[serde(default)]
     error: Option<String>,
+    /// The connector of the server that answered 401, when that is why the call
+    /// failed. Its login happens in the web — the token lives there and the
+    /// browser comes back to the server's own callback — so this is how a TUI
+    /// says where instead of showing a bare status (lote 119).
+    #[serde(default, rename = "signInRequired")]
+    sign_in_required: Option<String>,
 }
 
 /// The server's connectors and the call that reaches them. Shared by every turn
@@ -85,6 +91,10 @@ pub struct ServerMcpCatalog {
     token: Option<String>,
     client: reqwest::Client,
     connectors: Mutex<Vec<ServerConnector>>,
+    /// Connectors of the server that answered "sign in" and nobody has signed
+    /// in since. The screen reads them: the login is the web's, and this is
+    /// what the person has to be told here.
+    sign_ins: Mutex<Vec<String>>,
 }
 
 impl ServerMcpCatalog {
@@ -97,7 +107,24 @@ impl ServerMcpCatalog {
             // is another TLS connector and another read of the CA store.
             client: blazer_common::llm::shared_http_client(),
             connectors: Mutex::new(Vec::new()),
+            sign_ins: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The connectors of the server that are waiting for a sign-in right now.
+    ///
+    /// Not a queue to be drained: the screen keeps the line up for as long as
+    /// the connector is waiting, and a call that works takes the name off the
+    /// list, so the line goes away by itself when the person has signed in from
+    /// the web (lote 119).
+    pub fn sign_ins(&self) -> Vec<String> {
+        let mut waiting = self
+            .sign_ins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        waiting.sort();
+        waiting
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ServerConnector>> {
@@ -186,6 +213,22 @@ impl McpToolExecutor for ServerMcpCatalog {
             )
         })?;
         if !answer.success {
+            // A connector of the server's that answered 401 is not this call's
+            // failure: the token lives on the server and the browser that
+            // finishes the login comes back to the server's own callback. So
+            // the TUI says who is waiting, and that the login is the web's.
+            if let Some(server) = answer.sign_in_required {
+                let mut waiting = self
+                    .sign_ins
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !waiting.iter().any(|name| name == &server) {
+                    waiting.push(server.clone());
+                }
+                return Err(anyhow::anyhow!(
+                    "Connector '{server}' of the server needs you to sign in: the login is done in the web, in Settings → MCP, with its login button. It works again on the next call."
+                ));
+            }
             return Err(anyhow::anyhow!(
                 "{}",
                 answer.error.unwrap_or_else(|| format!(
@@ -194,6 +237,11 @@ impl McpToolExecutor for ServerMcpCatalog {
                 ))
             ));
         }
+        // It answers again: whatever login this was, it happened.
+        self.sign_ins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|name| name != server_name);
         Ok(answer.output)
     }
 
@@ -385,6 +433,62 @@ mod tests {
         // The arguments reach the connector untouched: the server does not
         // reinterpret them, it hands them over.
         assert_eq!(sent["args"]["arguments"]["folder"], "inbox");
+    }
+
+    /// A connector of the server's that answers 401 is not a call that failed:
+    /// the token lives there, the browser comes back to that server's own
+    /// callback, and the login is finished in the web. What this machine can do
+    /// is say who is waiting and where — and stop saying it once the connector
+    /// answers again.
+    #[tokio::test]
+    async fn a_connector_of_the_server_that_asks_for_a_login_says_so_and_where() {
+        let (base, _seen) = fake_server(vec![
+            ("/api/mcp/tools", ONE_CONNECTOR),
+            (
+                "/api/tools/execute",
+                r#"{"success":false,"output":"","error":"Connector 'correo' needs you to sign in","signInRequired":"correo"}"#,
+            ),
+        ])
+        .await;
+        let catalog = ServerMcpCatalog::new(&base, None);
+        catalog.refresh().await.unwrap();
+
+        let error = catalog
+            .call_mcp_tool("correo", "mail_read", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("Settings → MCP"),
+            "the answer does not say where the login is done: {error}"
+        );
+        assert!(error.contains("correo"), "{error}");
+        assert_eq!(
+            catalog.sign_ins(),
+            vec!["correo".to_string()],
+            "the connector waiting for a person never reached the screen"
+        );
+        // Still one name, however many calls this connector fails: the screen
+        // holds a set, not a queue of news.
+        assert_eq!(catalog.sign_ins(), vec!["correo".to_string()]);
+
+        // The login happened in the web: the next call works and the line goes.
+        let (base, _seen) = fake_server(vec![
+            ("/api/mcp/tools", ONE_CONNECTOR),
+            ("/api/tools/execute", r#"{"success":true,"output":"un correo"}"#),
+        ])
+        .await;
+        let working = ServerMcpCatalog::new(&base, None);
+        working.refresh().await.unwrap();
+        working
+            .call_mcp_tool("correo", "mail_read", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            working.sign_ins().is_empty(),
+            "a connector that answers again is still announced as waiting"
+        );
     }
 
     /// A server that has no connectors the first time it is asked and the mail

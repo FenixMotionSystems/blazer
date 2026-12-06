@@ -303,6 +303,7 @@ pub(crate) async fn handle_put_attachment_tool(
                 error: Some(
                     "workspace_put_attachment needs session_id and attachment_id".to_string(),
                 ),
+                sign_in_required: None,
             }),
         );
     }
@@ -335,6 +336,7 @@ pub(crate) async fn handle_put_attachment_tool(
                         success: true,
                         output: format!("Copied '{name}' into the workspace at attachments/{name}"),
                         error: None,
+                        sign_in_required: None,
                     }),
                 ),
                 Err(e) => (
@@ -343,6 +345,7 @@ pub(crate) async fn handle_put_attachment_tool(
                         success: false,
                         output: String::new(),
                         error: Some(format!("put_attachment failed: {e}")),
+                        sign_in_required: None,
                     }),
                 ),
             }
@@ -353,6 +356,7 @@ pub(crate) async fn handle_put_attachment_tool(
                 success: false,
                 output: String::new(),
                 error: Some(format!("attachment not found: {e}")),
+                sign_in_required: None,
             }),
         ),
     }
@@ -378,6 +382,7 @@ pub(crate) async fn handle_ocr_tool(
                 success: false,
                 output: String::new(),
                 error: Some("ocr needs session_id and attachment_id".to_string()),
+                sign_in_required: None,
             }),
         );
     }
@@ -398,6 +403,7 @@ pub(crate) async fn handle_ocr_tool(
                     success: false,
                     output: String::new(),
                     error: Some(format!("attachment not found: {e}")),
+                    sign_in_required: None,
                 }),
             )
         }
@@ -411,6 +417,7 @@ pub(crate) async fn handle_ocr_tool(
                     success: false,
                     output: String::new(),
                     error: Some(format!("cannot read attachment: {e}")),
+                    sign_in_required: None,
                 }),
             )
         }
@@ -424,6 +431,7 @@ pub(crate) async fn handle_ocr_tool(
                     success: false,
                     output: String::new(),
                     error: Some(format!("could not stage for OCR: {e}")),
+                    sign_in_required: None,
                 }),
             )
         }
@@ -437,6 +445,7 @@ pub(crate) async fn handle_ocr_tool(
                 success: true,
                 output: ocr.markdown_result.trim().to_string(),
                 error: None,
+                sign_in_required: None,
             }),
         ),
         Ok(_) => (
@@ -445,6 +454,7 @@ pub(crate) async fn handle_ocr_tool(
                 success: false,
                 output: String::new(),
                 error: Some("OCR returned an empty result".to_string()),
+                sign_in_required: None,
             }),
         ),
         Err(e) => (
@@ -453,6 +463,7 @@ pub(crate) async fn handle_ocr_tool(
                 success: false,
                 output: String::new(),
                 error: Some(format!("OCR failed: {e}")),
+                sign_in_required: None,
             }),
         ),
     }
@@ -488,6 +499,7 @@ pub(crate) async fn handle_read_attachment_pages_tool(
                     "read_attachment_pages needs session_id, attachment_id and 1-based pages with start <= end"
                         .to_string(),
                 ),
+                sign_in_required: None,
             }),
         );
     }
@@ -511,6 +523,7 @@ pub(crate) async fn handle_read_attachment_pages_tool(
                 success: true,
                 output: text,
                 error: None,
+                sign_in_required: None,
             }),
         ),
         Err(error) => (
@@ -519,6 +532,7 @@ pub(crate) async fn handle_read_attachment_pages_tool(
                 success: false,
                 output: String::new(),
                 error: Some(format!("cannot read those pages: {error}")),
+                sign_in_required: None,
             }),
         ),
     }
@@ -605,6 +619,7 @@ pub(crate) async fn handle_render_pdf_pages_tool(
                 success: false,
                 output: String::new(),
                 error: Some(msg.into()),
+                sign_in_required: None,
             }),
         )
     }
@@ -755,6 +770,7 @@ pub(crate) async fn handle_render_pdf_pages_tool(
             success: true,
             output,
             error: None,
+            sign_in_required: None,
         }),
     )
 }
@@ -790,6 +806,7 @@ async fn deny_stale_runner_workspace(
                 success: false,
                 output: String::new(),
                 error: Some(reason),
+                sign_in_required: None,
             }),
         ))
     };
@@ -870,6 +887,7 @@ pub(crate) async fn handle_runner_artifact_tool(
                 success: false,
                 output: String::new(),
                 error: Some(msg.into()),
+                sign_in_required: None,
             }),
         )
     }
@@ -973,6 +991,7 @@ pub(crate) async fn handle_runner_artifact_tool(
                 success: true,
                 output,
                 error: None,
+                sign_in_required: None,
             }),
         ),
         Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -990,6 +1009,7 @@ pub(crate) async fn handle_workspace_manage_tool(
                 success: true,
                 output,
                 error: None,
+                sign_in_required: None,
             }),
         )
     }
@@ -1003,6 +1023,7 @@ pub(crate) async fn handle_workspace_manage_tool(
                 success: false,
                 output: String::new(),
                 error: Some(msg.into()),
+                sign_in_required: None,
             }),
         )
     }
@@ -1417,6 +1438,7 @@ async fn mcp_call_to_a_connector_of_ours(
                     success: false,
                     output: String::new(),
                     error: Some(error),
+                    sign_in_required: None,
                 }),
             )
         }
@@ -1428,6 +1450,7 @@ async fn mcp_call_to_a_connector_of_ours(
                 success: false,
                 output: String::new(),
                 error: Some(error),
+                sign_in_required: None,
             }),
         )
     };
@@ -1471,6 +1494,22 @@ async fn mcp_call_to_a_connector_of_ours(
                 success: true,
                 output,
                 error: None,
+                sign_in_required: None,
+            }),
+        ),
+        Err(error) if blazer_mcp::oauth::is_token_challenge(&error.to_string()) => (
+            // Not this call's failure: the connector wants a person. The
+            // token lives on this server and the browser comes back to this
+            // server's own callback, so the login happens in the web — and
+            // saying so is the whole answer (lote 119).
+            StatusCode::BAD_GATEWAY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!(
+                    "Connector '{server_name}' needs you to sign in: the token of '{tool_name}' was refused (401). Start the login in the web, in Settings → MCP, with the login button of '{server_name}'; the connector works again on the next call."
+                )),
+                sign_in_required: Some(server_name),
             }),
         ),
         Err(error) => (
@@ -1479,6 +1518,7 @@ async fn mcp_call_to_a_connector_of_ours(
                 success: false,
                 output: String::new(),
                 error: Some(error.to_string()),
+                sign_in_required: None,
             }),
         ),
     }
@@ -1495,6 +1535,7 @@ pub(crate) async fn remote_tool_execute_handler(
                 success: false,
                 output: String::new(),
                 error: Some(format!("Unknown tool '{}'", request.tool_name)),
+                sign_in_required: None,
             }),
         );
     };
@@ -1564,6 +1605,7 @@ pub(crate) async fn remote_tool_execute_handler(
                     "Tool '{}' is not eligible for remote server-side execution",
                     tool_type.name()
                 )),
+                sign_in_required: None,
             }),
         );
     }
@@ -1578,6 +1620,7 @@ pub(crate) async fn remote_tool_execute_handler(
                     "Remote server-side network tools are disabled because backend.allow_outbound_api is false"
                         .to_string(),
                 ),
+                sign_in_required: None,
             }),
         );
     }
@@ -1610,6 +1653,7 @@ pub(crate) async fn remote_tool_execute_handler(
                         success: false,
                         output: String::new(),
                         error: Some("invalid session or research run id".to_string()),
+                        sign_in_required: None,
                     }),
                 );
             };
@@ -1730,6 +1774,7 @@ pub(crate) async fn remote_tool_execute_handler(
                     success: result.success,
                     output: result.output,
                     error: result.error,
+                    sign_in_required: None,
                 }),
             )
         }
@@ -1739,6 +1784,7 @@ pub(crate) async fn remote_tool_execute_handler(
                 success: false,
                 output: String::new(),
                 error: Some(error.to_string()),
+                sign_in_required: None,
             }),
         ),
     }
@@ -1761,6 +1807,7 @@ async fn research_web_fetch(
                     success: false,
                     output: String::new(),
                     error: Some(error.to_string()),
+                    sign_in_required: None,
                 }),
             )
         }
@@ -1776,6 +1823,7 @@ async fn research_web_fetch(
                 success: false,
                 output: String::new(),
                 error: Some(blazer_core::tools::web::NO_BROWSER_RENDER.to_string()),
+                sign_in_required: None,
             }),
         );
     }
@@ -1885,6 +1933,7 @@ async fn research_web_fetch(
             success: true,
             output: outputs.join("\n---\n"),
             error: None,
+            sign_in_required: None,
         }),
     )
 }
@@ -2011,6 +2060,7 @@ async fn handle_knowledge_read_tool(
                 success: false,
                 output: String::new(),
                 error: Some("name parameter is required".to_string()),
+                sign_in_required: None,
             }),
         );
     }
@@ -2026,6 +2076,7 @@ async fn handle_knowledge_read_tool(
                 success: false,
                 output: String::new(),
                 error: Some("invalid project".to_string()),
+                sign_in_required: None,
             }),
         );
     }
@@ -2038,6 +2089,7 @@ async fn handle_knowledge_read_tool(
                 success: true,
                 output: content,
                 error: None,
+                sign_in_required: None,
             }),
         ),
         Ok(None) => (
@@ -2050,6 +2102,7 @@ async fn handle_knowledge_read_tool(
                      to search across documents."
                 ),
                 error: None,
+                sign_in_required: None,
             }),
         ),
         Err(error) => (
@@ -2058,6 +2111,7 @@ async fn handle_knowledge_read_tool(
                 success: true,
                 output: format!("knowledge_read error: {error}"),
                 error: None,
+                sign_in_required: None,
             }),
         ),
     }
@@ -2085,6 +2139,7 @@ async fn handle_knowledge_search_tool(
                 success: false,
                 output: String::new(),
                 error: Some("query parameter is required".to_string()),
+                sign_in_required: None,
             }),
         );
     }
@@ -2105,6 +2160,7 @@ async fn handle_knowledge_search_tool(
                             success: true,
                             output: "No relevant knowledge found for this query.".to_string(),
                             error: None,
+                            sign_in_required: None,
                         }),
                     );
                 }
@@ -2121,6 +2177,7 @@ async fn handle_knowledge_search_tool(
                         success: true,
                         output,
                         error: None,
+                        sign_in_required: None,
                     }),
                 )
             }
@@ -2133,6 +2190,7 @@ async fn handle_knowledge_search_tool(
                         e
                     ),
                     error: None,
+                    sign_in_required: None,
                 }),
             ),
         },
@@ -2142,6 +2200,7 @@ async fn handle_knowledge_search_tool(
                 success: true,
                 output: "Knowledge search is not configured. No embeddings route is available. You can read knowledge files directly using the read_file tool.".to_string(),
                 error: None,
+                sign_in_required: None,
             }),
         ),
     }
@@ -2436,6 +2495,123 @@ done
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         let error = body["error"].as_str().unwrap_or_default();
         assert!(error.contains("nope"), "{error}");
+    }
+
+    /// An MCP server over http that says hello and then refuses every call with
+    /// 401 — a token revoked in the middle of a session, which is the case no
+    /// amount of waiting fixes and only a person can.
+    async fn spawn_connector_that_refuses_calls() -> String {
+        use axum::{routing::post, Router};
+
+        async fn mcp(Json(body): Json<serde_json::Value>) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let id = body["id"].clone();
+            let answer = match body["method"].as_str().unwrap_or("") {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": blazer_mcp::PROTOCOL_VERSION,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "refuses", "version": "1" }
+                    }
+                }),
+                "notifications/initialized" => {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": [{
+                        "name": "mail_read",
+                        "description": "Reads the inbox",
+                        "inputSchema": { "type": "object" }
+                    }] }
+                }),
+                "tools/call" => return (StatusCode::UNAUTHORIZED, "").into_response(),
+                other => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("no {other} here") }
+                }),
+            };
+            axum::Json(answer).into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("no local port");
+        let address = listener.local_addr().expect("no address").to_string();
+        let app = Router::new().route("/mcp", post(mcp));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/mcp")
+    }
+
+    /// A 401 from a connector of the server's is not "this call failed": it is a
+    /// person's turn, and the browser that finishes it comes back to **this**
+    /// server's callback. The answer has to say that, and name the connector, so
+    /// a TUI in server mode can tell the person where the login is done instead
+    /// of showing a bare status (lote 119).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connector_of_the_server_that_wants_a_login_says_where_it_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = spawn_connector_that_refuses_calls().await;
+        let state = crate::project_root_tests::test_state_with_outbound(dir.path(), true);
+        let config = McpServerConfig {
+            name: "remoto".to_string(),
+            server_type: "http".to_string(),
+            url: Some(url),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            trust_read_only_hints: false,
+            oauth: None,
+        };
+        let manager = Arc::new(McpConnectionManager::new(HashMap::from([(
+            "remoto".to_string(),
+            config,
+        )])));
+        let switches = dir.path().join("connectors.json");
+        let mut switched = blazer_common::connectors::ConnectorsConfig::default();
+        switched.set_mcp_enabled("remoto", true);
+        switched.save_to(&switches).unwrap();
+        manager.set_connectors_path(Some(switches));
+        manager.set_outbound_allowed(true);
+        manager.connect("remoto").await.expect("the handshake failed");
+        *state.mcp_manager.write().await = Some(manager.clone());
+        let state = Arc::new(state);
+
+        let (status, body) = call(
+            Arc::clone(&state),
+            "mcp_call",
+            json!({"server_name": "remoto", "tool_name": "mail_read", "arguments": {}}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["success"], false, "{body}");
+        assert_eq!(
+            body["signInRequired"], "remoto",
+            "the answer does not say which connector wants a person: {body}"
+        );
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("Settings → MCP"),
+            "the answer does not say where the login is done: {error}"
+        );
+        assert!(error.contains("remoto"), "{error}");
+        // And the settings screen offers the button from now on.
+        let view = crate::mcp_handlers::build_mcp_server_view("remoto", &manager);
+        assert_eq!(
+            view.oauth, "required",
+            "a connector that refused the token is still shown as signed in: {}",
+            view.oauth
+        );
     }
 
     #[tokio::test]

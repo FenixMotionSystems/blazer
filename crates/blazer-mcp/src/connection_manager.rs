@@ -122,6 +122,12 @@ struct ServerState {
     /// server's state is read from: a screen asking "what does this connector
     /// ask of me" asks the manager.
     card: Option<crate::card::ConnectorCard>,
+    /// This connector answered 401 and nobody has signed in since. Kept apart
+    /// from the credential store on purpose: a token can be on disk and be
+    /// refused (revoked, or issued to another account), and then the screen
+    /// has to offer the login anyway. A token that exists is not a token that
+    /// works.
+    login_required: bool,
 }
 
 struct Inner {
@@ -287,6 +293,10 @@ impl Inner {
             server.client = Some(Arc::clone(&client));
             server.status = McpServerStatus::Connected { tool_count };
             server.card = card;
+            // A connection that carries a token the server accepted is the end
+            // of a login, whoever started it: the connector is not waiting for
+            // a person any more.
+            server.login_required = false;
             let demands = Self::demands_of(server);
             let mut accepted = lock(&self.accepted);
             if let Some(demands) = demands {
@@ -443,6 +453,9 @@ impl Inner {
     /// name the login will need.
     fn needs_a_login(&self, name: &str, error: String) {
         info!(server = %name, "MCP server wants a sign-in");
+        if let Some(server) = lock(&self.servers).get_mut(name) {
+            server.login_required = true;
+        }
         self.set_status(name, McpServerStatus::Dead { error });
         self.emit(McpEvent::AuthRequired {
             server: name.to_string(),
@@ -556,6 +569,7 @@ impl McpConnectionManager {
             client: None,
             last_error: None,
             card: None,
+            login_required: false,
         }
     }
 
@@ -687,11 +701,33 @@ impl McpConnectionManager {
 
     /// What OAuth makes of this server: not needed, a token still good, or a
     /// login waiting to be started.
+    ///
+    /// A connector that answered 401 is waiting for a login even when a token
+    /// is on disk: the store says what was kept, not what the server accepts.
     pub fn oauth_state(&self, name: &str) -> crate::oauth::McpAuthState {
+        let waiting = lock(&self.inner.servers)
+            .get(name)
+            .is_some_and(|server| server.login_required);
+        if waiting {
+            return crate::oauth::McpAuthState::Required;
+        }
         match self.inner.config_of(name) {
             Some(config) => crate::oauth::auth_state(&config),
             None => crate::oauth::McpAuthState::NotRequired,
         }
+    }
+
+    /// The connectors that answered 401 and are waiting for a person, with the
+    /// reason they gave. For telling someone who connects after the event went
+    /// by — and they are not "down": nothing retries them.
+    pub fn sign_in_servers(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock(&self.inner.servers)
+            .iter()
+            .filter(|(_, server)| server.login_required)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     /// Starts a login for a remote server. `redirect_uri` is where the person's
@@ -827,9 +863,13 @@ impl McpConnectionManager {
 
     /// Servers that gave up, with why. For telling someone who connects after
     /// the event went by.
+    ///
+    /// A connector waiting for a sign-in is not one of these: it did not give
+    /// up, it is the person's turn, and `sign_in_servers` is where it is said.
     pub fn down_servers(&self) -> Vec<(String, String)> {
         lock(&self.inner.servers)
             .iter()
+            .filter(|(_, server)| !server.login_required)
             .filter_map(|(name, server)| match &server.status {
                 McpServerStatus::Dead { error } => Some((name.clone(), error.clone())),
                 _ => None,

@@ -1178,6 +1178,11 @@ where
         if app.drain_local_mcp_events() {
             needs_redraw = true;
         }
+        // A connector of the server's that asked for a sign-in: the line above
+        // the input says so and names the web.
+        if app.drain_server_mcp_sign_ins() {
+            needs_redraw = true;
+        }
 
         // Drain unified session events channel (all running agents)
         {

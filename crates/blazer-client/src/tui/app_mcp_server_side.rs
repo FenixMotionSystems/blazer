@@ -47,6 +47,33 @@ impl App {
         }
         (!catalog.connectors().is_empty()).then_some(catalog)
     }
+
+    /// What the server's connectors say they need, turned into the line above
+    /// the input. True when the line changed and the screen has to be redrawn.
+    ///
+    /// The login a server connector needs is not this machine's: the token lives
+    /// on the server and the browser comes back to the server's own callback, so
+    /// what a TUI in server mode can do is say who is waiting and where it is
+    /// done. That is the whole of it — no browser is opened from here — and the
+    /// line goes away when the connector answers again, which is what a login
+    /// done in the web looks like from here (lote 119).
+    pub(super) fn drain_server_mcp_sign_ins(&mut self) -> bool {
+        let Some(catalog) = self.server_mcp.clone() else {
+            return false;
+        };
+        self.sync_server_mcp_sign_ins(catalog.sign_ins())
+    }
+
+    /// The line follows the server's answer instead of remembering it: a set,
+    /// not a queue, so a connector that works again stops being named without
+    /// anybody pressing anything.
+    fn sync_server_mcp_sign_ins(&mut self, waiting: Vec<String>) -> bool {
+        if waiting == self.mcp_server_sign_ins {
+            return false;
+        }
+        self.mcp_server_sign_ins = waiting;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +126,32 @@ mod tests {
             *asked.lock().unwrap(),
             0,
             "a direct-mode session sent a request to a server it is not using"
+        );
+    }
+
+    /// The line above the input names a connector of the server's for as long as
+    /// that connector is waiting, and stops naming it the moment it answers
+    /// again — which is what a login finished in the web looks like from here
+    /// (lote 119).
+    #[test]
+    fn the_line_of_a_server_connector_follows_the_server_and_not_a_memory() {
+        let mut app = App::default();
+
+        assert!(
+            app.sync_server_mcp_sign_ins(vec!["cloudflare".to_string()]),
+            "a connector waiting for a person did not reach the line"
+        );
+        assert_eq!(app.mcp_server_sign_ins, vec!["cloudflare".to_string()]);
+        assert!(!app.sync_server_mcp_sign_ins(vec!["cloudflare".to_string()]));
+
+        assert!(
+            app.sync_server_mcp_sign_ins(Vec::new()),
+            "the connector answers again and the line stayed up"
+        );
+        assert!(
+            app.mcp_server_sign_ins.is_empty(),
+            "a connector that works again is still named: {:?}",
+            app.mcp_server_sign_ins
         );
     }
 }

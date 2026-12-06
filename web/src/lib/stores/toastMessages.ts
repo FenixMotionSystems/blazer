@@ -12,10 +12,15 @@ interface McpStatusCopy {
   mcpLost: string;
   mcpRecovered: string;
   mcpDown: string;
+  mcpSignIn: string;
+  mcpSignedIn: string;
 }
 
 /** The `mcp_status` frame as a toast. The detail can carry the server's whole
- *  output: the card takes its first line, and Settings has the rest. */
+ *  output: the card takes its first line, and Settings has the rest. A connector
+ *  waiting for a sign-in stays on screen: it is the person's turn, and a notice
+ *  that scrolls away leaves them with a connector that answers 401 and no way to
+ *  learn why (lote 119). */
 export function mcpStatusToast(
   status: { server: string; state: string; detail: string },
   copy: McpStatusCopy,
@@ -32,6 +37,12 @@ export function mcpStatusToast(
       return { kind: 'success', title, body: copy.mcpRecovered, sticky: false };
     case 'down':
       return { kind: 'error', title, body: withReason(copy.mcpDown), sticky: true };
+    // The server's own connector answered 401. The browser that finishes it is
+    // this one, so the news is here and not only in the TUI.
+    case 'signin':
+      return { kind: 'warning', title, body: copy.mcpSignIn, sticky: true };
+    case 'authenticated':
+      return { kind: 'success', title, body: copy.mcpSignedIn, sticky: false };
     default:
       return null;
   }

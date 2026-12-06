@@ -360,7 +360,10 @@ pub enum ServerMessage {
     SessionUpdated {
         session: Session,
     },
-    // An MCP server changed state; not tied to a session — { "type": "mcp_status", "server": "...", "state": "lost" | "recovered" | "down", "detail": "..." }
+    // An MCP server changed state; not tied to a session — { "type": "mcp_status", "server": "...", "state": "lost" | "recovered" | "down" | "signin" | "authenticated", "detail": "..." }
+    // `signin` is a connector the server owns that answered 401: the browser
+    // that finishes it comes back to this server's `/api/mcp/oauth/callback`
+    // (lote 119).
     McpStatus {
         server: String,
         state: String,

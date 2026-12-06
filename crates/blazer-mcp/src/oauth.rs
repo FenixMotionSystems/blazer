@@ -558,6 +558,17 @@ pub struct ClientRegistration {
     /// good there.
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    /// The address this client was registered to come back to.
+    ///
+    /// An authorization server refuses a `redirect_uri` it does not know, and
+    /// the two surfaces come back to different ones: the TUI to a port of
+    /// `127.0.0.1`, the server to its own `/api/mcp/oauth/callback`. Reusing a
+    /// registration made for the other one sends the browser to a page the
+    /// server never accepts, so the address is part of what the registration is
+    /// for. A file written before this field existed answers `None`, which is
+    /// not the address asked for and registers again — once.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 /// A name a server's own files can be called: anything that is not a letter or
@@ -654,6 +665,7 @@ async fn register_client(
         client_secret: body["client_secret"].as_str().map(str::to_string),
         authorization_endpoint: authorization_endpoint.to_string(),
         token_endpoint: token_endpoint.to_string(),
+        redirect_uri: Some(redirect_uri.to_string()),
     };
     store_client(server_name, &registration)?;
     Ok(registration)
@@ -687,13 +699,17 @@ async fn client_for(
                     .filter(|secret| !secret.trim().is_empty()),
                 authorization_endpoint: authorization_endpoint.to_string(),
                 token_endpoint: token_endpoint.to_string(),
+                redirect_uri: Some(redirect_uri.to_string()),
             });
         }
     }
 
     if let Some(previous) = get_client(server_name) {
+        // The same server, and the same way back: a client registered for
+        // another address is refused at the browser, so it is not reusable.
         let same_server = previous.authorization_endpoint == authorization_endpoint
-            && previous.token_endpoint == token_endpoint;
+            && previous.token_endpoint == token_endpoint
+            && previous.redirect_uri.as_deref() == Some(redirect_uri);
         if same_server {
             return Ok(previous);
         }

@@ -521,6 +521,11 @@ struct RemoteToolExecuteResponse {
     output: String,
     #[serde(default)]
     error: Option<String>,
+    /// The connector of this server that answered 401, when that is why the
+    /// call failed: the login that fixes it happens in the web, so a client has
+    /// to be able to say where instead of showing a bare status (lote 119).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sign_in_required: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1328,6 +1333,48 @@ fn cors_layer(allowed_origins: &[String]) -> Option<CorsLayer> {
     )
 }
 
+/// The routes that stand in front of the account check: a browser reaches them
+/// carrying no bearer token of its own, so the layer that guards the rest of
+/// the API cannot be what guards these.
+///
+/// - the health check, for whatever watches this server;
+/// - the auth bootstrap, because the web needs to know which screen to show
+///   before anybody is signed in;
+/// - the two WebSocket handshakes, which carry their token in the query;
+/// - and the way back from an authorization server, which is a navigation
+///   across origins and carries nothing at all (lote 119).
+///
+/// Kept as a function of its own so a test can send a request through it
+/// without building the server.
+fn browser_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/health", get(health_handler))
+        // Auth bootstrap — always reachable (outside the protected layer): the web
+        // needs status to know which screen to show, and setup/login to get in.
+        .route("/api/auth/status", get(auth_status_handler))
+        .route("/api/auth/setup", post(auth_setup_handler))
+        .route("/api/auth/login", post(auth_login_handler))
+        .route("/ws/chat", get(ws_chat_handler))
+        // Remote control: the owner's link and one browser per session. Both
+        // authenticate on the handshake's token, exactly like /ws/chat.
+        .route(
+            blazer_common::remote_session::REMOTE_OWNER_PATH,
+            get(remote::ws_remote_owner_handler),
+        )
+        .route(
+            "/ws/remote/watch/{session_id}",
+            get(remote::ws_remote_watch_handler),
+        )
+        // A connector's login ends here. The browser arrives from somebody
+        // else's server following a redirect: no Authorization header, and a
+        // token in the query would be one in a log and in the browser's
+        // history. What guards it is what the flow is built on — the `state`,
+        // minted here, single use, fifteen minutes, and the PKCE verifier that
+        // never leaves this process — which is also why the account check in
+        // front of every other route cannot be what guards this one (lote 119).
+        .route("/api/mcp/oauth/callback", get(mcp_oauth_callback_handler))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // The filter used to be this literal string, which meant two things nobody
@@ -1994,10 +2041,9 @@ async fn main() -> Result<()> {
         .route("/api/mcp/resources", get(mcp_resources_handler))
         .route("/api/mcp/prompts", get(mcp_prompts_handler))
         // A login a browser has to finish: the start answers with the url to
-        // open, and the callback is where the authorization server sends the
-        // person back.
+        // open. The way back is not here — it is registered with the routes a
+        // browser reaches without a token, because that is what it is.
         .route("/api/mcp/oauth/start/{name}", post(mcp_oauth_start_handler))
-        .route("/api/mcp/oauth/callback", get(mcp_oauth_callback_handler))
         // The connectors the server owns, for a client whose agent has to call
         // them (AGENTS.md, the one exception): tools, schemas, annotations and
         // each server's guide.
@@ -2243,24 +2289,7 @@ async fn main() -> Result<()> {
             api_auth::require_token,
         ));
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        // Auth bootstrap — always reachable (outside the protected layer): the web
-        // needs status to know which screen to show, and setup/login to get in.
-        .route("/api/auth/status", get(auth_status_handler))
-        .route("/api/auth/setup", post(auth_setup_handler))
-        .route("/api/auth/login", post(auth_login_handler))
-        .route("/ws/chat", get(ws_chat_handler))
-        // Remote control: the owner's link and one browser per session. Both
-        // authenticate on the handshake's token, exactly like /ws/chat.
-        .route(
-            blazer_common::remote_session::REMOTE_OWNER_PATH,
-            get(remote::ws_remote_owner_handler),
-        )
-        .route(
-            "/ws/remote/watch/{session_id}",
-            get(remote::ws_remote_watch_handler),
-        )
+    let app = browser_routes()
         .merge(protected)
         // Fallback: anything not matched above → static files
         .fallback_service(serve_dir)
@@ -2366,8 +2395,8 @@ struct WebSocketAuthQuery {
 }
 
 /// Tells this connection about MCP servers changing state, for as long as it is
-/// open. A server already down is told at once: that event went by before
-/// anyone was connected to hear it.
+/// open. A server already down is told at once, and so is one waiting for a
+/// sign-in: those events went by before anyone was connected to hear them.
 fn forward_mcp_status(
     manager: &blazer_mcp::McpConnectionManager,
     tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
@@ -2383,6 +2412,16 @@ fn forward_mcp_status(
                 server,
                 state: "down".to_string(),
                 detail,
+            },
+        );
+    }
+    for server in manager.sign_in_servers() {
+        send(
+            &tx,
+            ServerMessage::McpStatus {
+                server,
+                state: "signin".to_string(),
+                detail: String::new(),
             },
         );
     }
@@ -2409,11 +2448,20 @@ fn forward_mcp_status(
                     state: "down".to_string(),
                     detail: error,
                 },
-                // A connector asking for a sign-in is a TUI's news for now: the
-                // browser comes back to a loopback port of the person's machine,
-                // and the web has no route of its own to return to yet (the
-                // plan is written down in the lote's report).
-                Ok(_) => continue,
+                // The server's own connectors come back to this server's
+                // `/api/mcp/oauth/callback`, so a sign-in is this browser's news
+                // too: the Connectors screen offers the button the moment the
+                // 401 arrives, instead of at the next reload (lote 119).
+                Ok(blazer_mcp::McpEvent::AuthRequired { server }) => ServerMessage::McpStatus {
+                    server,
+                    state: "signin".to_string(),
+                    detail: String::new(),
+                },
+                Ok(blazer_mcp::McpEvent::Authenticated { server }) => ServerMessage::McpStatus {
+                    server,
+                    state: "authenticated".to_string(),
+                    detail: String::new(),
+                },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
@@ -6123,9 +6171,21 @@ mod project_root_tests {
     /// Minimal `AppState` for tests that only need `state.config.storage.worktrees_dir`
     /// to point at a given directory — mirrors `agentes.rs`'s `test_state_with_worktrees_dir`.
     pub(crate) fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
+        // Closed, which is what `Config::default()` says: a backend that may not
+        // go out. A test about reaching a connector over the network asks for
+        // the open one.
+        test_state_with_outbound(worktrees_dir, false)
+    }
+
+    /// The same, with the closed mode as the test needs it (`backend.allow_outbound_api`).
+    pub(crate) fn test_state_with_outbound(
+        worktrees_dir: &std::path::Path,
+        allow_outbound: bool,
+    ) -> crate::AppState {
         use tokio::sync::RwLock;
 
         let mut config = crate::config::Config::default();
+        config.backend.allow_outbound_api = allow_outbound;
         config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
         // Sessions too: a test that writes one (a remote copy, an import) must
         // not land in `./data/sessions` under the crate, where the next test

@@ -1353,6 +1353,7 @@ mcp-toast-lost = Se ha caído. Intentando recuperarlo…
 mcp-toast-recovered = Ha vuelto.
 mcp-toast-dead = Caído: ya no se reintenta. Reinícialo con /mcp restart.
 mcp-sign-in-notice = El conector { $name } pide iniciar sesión. Pulsa Enter para abrir el navegador.
+mcp-sign-in-notice-web = El conector { $name } del servidor pide iniciar sesión. Se hace desde la web: Ajustes → MCP.
 mcp-local-header = MCP de este equipo:
 mcp-local-none = Este equipo no tiene MCP configurados. Se añaden en { $path } y se aplican con /mcp reload.
 mcp-local-footer = Usa /mcp restart|connect|disconnect <nombre>, /mcp reload o /mcp file.
