@@ -582,7 +582,6 @@ cost-session-title = Esta sesión: { $calls } llamadas · { $cost } · caché { 
 cost-session-empty = Esta sesión aún no tiene llamadas apuntadas.
 cost-csv-done = Exportado a { $path } ({ $rows } llamadas).
 cost-csv-failed = No se pudo escribir { $path }: { $error }
-cost-usage = Uso: /cost  ·  /cost session  ·  /cost csv [all] [path]
 cost-off = El libro de gasto no está activo en esta ejecución.
 cache-note-tools = las definiciones de herramientas cambiaron
 cache-note-system = el system prompt cambió

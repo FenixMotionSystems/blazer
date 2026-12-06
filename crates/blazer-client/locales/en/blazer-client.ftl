@@ -583,7 +583,6 @@ cost-session-title = This session: { $calls } calls · { $cost } · cache { $hit
 cost-session-empty = This session has no recorded calls yet.
 cost-csv-done = Exported to { $path } ({ $rows } calls).
 cost-csv-failed = Could not write { $path }: { $error }
-cost-usage = Usage: /cost  ·  /cost session  ·  /cost csv [all] [path]
 cost-off = The spending ledger is not active in this run.
 cache-note-tools = the tool definitions changed
 cache-note-system = the system prompt changed

@@ -355,7 +355,9 @@ impl App {
                     .to_string(),
                 }
             }
-            Some(_) => tr!(self, "cost-usage").to_string(),
+            Some(other) => {
+                i18n::t(&self.lang, "cmd-cost-unknown-arg", &[("arg", &other)]).to_string()
+            }
         }
     }
 
@@ -740,6 +742,18 @@ mod tests {
         assert!(app
             .spend_command_with(&["bogus"], &entries, "2026-10")
             .contains("/cost"));
+    }
+
+    /// An argument the order does not have is answered with the argument that
+    /// was typed and what the order does take. `cost-usage` was a second usage
+    /// line that echoed nothing, and nothing could reach it: the dispatcher
+    /// answers an unknown argument itself (124, point 3).
+    #[test]
+    fn an_unknown_argument_names_itself() {
+        let app = app_in_session("sess");
+        let text = app.spend_command_with(&["bogus"], &[], "2026-10");
+        assert!(text.contains("bogus"), "{text}");
+        assert!(text.contains("/cost"), "{text}");
     }
 
     #[test]
