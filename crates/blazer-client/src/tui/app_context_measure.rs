@@ -96,20 +96,27 @@ impl App {
         }
     }
 
-    /// Which counter this session has, in the order the ladder puts them:
-    /// the provider's own `/tokenize` when it is on this machine or the local
+    /// The counters this session has, in the order the ladder puts them: the
+    /// provider's own `/tokenize` when it is on this machine or the local
     /// network (the body is this process's whole prompt, and it must not
     /// travel anywhere it would not have travelled anyway), then the
-    /// vocabulary the person pointed at for this model. `None` is the
+    /// vocabulary the person pointed at for this model. An empty list is the
     /// estimate.
-    pub(super) fn prompt_counter(&self) -> Option<PromptCounter> {
+    ///
+    /// Both can be present, and that is the point: a local endpoint that
+    /// answers 404 (vLLM, ollama, anything that is not llama.cpp) must fall
+    /// through to the file instead of leaving the session estimating.
+    pub(super) fn prompt_counters(&self) -> Vec<PromptCounter> {
+        let mut counters = Vec::new();
         if let Some(base_url) = self.measure_endpoint() {
             if blazer_common::stream_guard::endpoint_is_local(&base_url) {
-                return Some(PromptCounter::Provider(base_url));
+                counters.push(PromptCounter::Provider(base_url));
             }
         }
-        self.model_tokenizer_path_for_active_model()
-            .map(PromptCounter::Vocabulary)
+        if let Some(path) = self.model_tokenizer_path_for_active_model() {
+            counters.push(PromptCounter::Vocabulary(path));
+        }
+        counters
     }
 
     /// The vocabulary configured for the model the turn is sent with, in either
@@ -170,9 +177,10 @@ impl App {
                 return;
             }
         }
-        let Some(counter) = self.prompt_counter() else {
+        let counters = self.prompt_counters();
+        if counters.is_empty() {
             return;
-        };
+        }
         // `Handle::current()` PANICS outside a runtime, and `/status` is also
         // opened from sync tests and from the title pass. No runtime, no
         // measurement: the breakdown keeps estimating, which is the old
@@ -182,33 +190,45 @@ impl App {
         };
         let cell = self.prompt_measure.clone();
         handle.spawn(async move {
-            let (counted, source) = match counter {
-                PromptCounter::Provider(base_url) => (
-                    blazer_common::context_tokens::count_prompt_tokens(&base_url, &prompt).await,
-                    PromptCountSource::Provider,
-                ),
-                PromptCounter::Vocabulary(path) => {
-                    // Parsing a 7-20 MB vocabulary is a second of CPU: off the
-                    // async workers, on the blocking pool.
-                    let counted = tokio::task::spawn_blocking(move || {
-                        model_tokenizer::count(&path, &prompt)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|counted| counted);
-                    (counted, PromptCountSource::ModelTokenizer)
+            // Down the ladder until somebody counts: the provider first, the
+            // file when the provider cannot.
+            for counter in counters {
+                let (counted, source) = match counter {
+                    PromptCounter::Provider(base_url) => (
+                        blazer_common::context_tokens::count_prompt_tokens(&base_url, &prompt)
+                            .await,
+                        PromptCountSource::Provider,
+                    ),
+                    PromptCounter::Vocabulary(path) => {
+                        let text = prompt.clone();
+                        // Parsing a 7-20 MB vocabulary is a second of CPU: off
+                        // the async workers, on the blocking pool.
+                        let counted =
+                            tokio::task::spawn_blocking(move || model_tokenizer::count(&path, &text))
+                                .await
+                                .map_err(|error| error.to_string())
+                                .and_then(|counted| counted);
+                        (counted, PromptCountSource::ModelTokenizer)
+                    }
+                };
+                let Ok(tokens) = counted else {
+                    continue;
+                };
+                if tokens == 0 {
+                    continue;
                 }
-            };
-            let Ok(mut cell) = cell.lock() else {
+                let Ok(mut cell) = cell.lock() else {
+                    return;
+                };
+                cell.tokens = Some(tokens);
+                cell.source = Some(source);
+                cell.corpus_len = Some(len);
                 return;
-            };
-            match counted {
-                Ok(tokens) if tokens > 0 => {
-                    cell.tokens = Some(tokens);
-                    cell.source = Some(source);
-                    cell.corpus_len = Some(len);
-                }
-                _ => cell.refused = true,
+            }
+            // Nobody counted: remember it, so `/status` does not ask again for
+            // the life of the process.
+            if let Ok(mut cell) = cell.lock() {
+                cell.refused = true;
             }
         });
     }
@@ -414,14 +434,13 @@ mod tests {
     fn the_provider_answers_first_and_the_file_answers_when_it_is_far_away() {
         let local = app_in_server_mode("http://127.0.0.1:8081");
         assert!(matches!(
-            local.prompt_counter(),
-            Some(PromptCounter::Provider(_))
+            local.prompt_counters().as_slice(),
+            [PromptCounter::Provider(_)]
         ));
 
         let far = app_in_server_mode("https://api.example.com/v1");
-        assert_eq!(
-            far.prompt_counter(),
-            None,
+        assert!(
+            far.prompt_counters().is_empty(),
             "nothing local and no file configured: the estimate"
         );
 
@@ -431,11 +450,22 @@ mod tests {
             "/models/inkling/tokenizer.json".into(),
         );
         assert_eq!(
-            with_file.prompt_counter(),
-            Some(PromptCounter::Vocabulary(std::path::PathBuf::from(
+            with_file.prompt_counters(),
+            vec![PromptCounter::Vocabulary(std::path::PathBuf::from(
                 "/models/inkling/tokenizer.json"
-            )))
+            ))]
         );
+
+        // Both: the provider answers first, the file is there when it cannot.
+        let mut both = app_in_server_mode("http://127.0.0.1:8081");
+        both.connection_snapshot.model_tokenizers.insert(
+            "inkling-2-mini".into(),
+            "/models/inkling/tokenizer.json".into(),
+        );
+        assert!(matches!(
+            both.prompt_counters().as_slice(),
+            [PromptCounter::Provider(_), PromptCounter::Vocabulary(_)]
+        ));
     }
 
     // A vocabulary belongs to the model it was written for. Configuring one
@@ -448,6 +478,6 @@ mod tests {
             "/models/other/tokenizer.json".into(),
         );
         assert_eq!(app.model_tokenizer_path_for_active_model(), None);
-        assert_eq!(app.prompt_counter(), None);
+        assert!(app.prompt_counters().is_empty());
     }
 }

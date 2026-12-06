@@ -104,6 +104,7 @@ pub(crate) fn count(path: &Path, text: &str) -> std::result::Result<u64, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::App;
 
     /// Badge: the vocabularies of two real models, run by hand — they are
     /// megabytes and live outside the repo (see the lote 116 report):
@@ -119,6 +120,102 @@ mod tests {
         let tokens = count(Path::new(&path), "Hola, mundo. ¿Cuánto pesa esto?").expect("it counts");
         assert!(tokens > 0, "a real tokenizer counts something: {tokens}");
         println!("{path}: {tokens} tokens");
+    }
+
+    /// Two real vocabularies on one prompt, and the estimator beside them.
+    /// Run by hand, because the files are megabytes and do not live here
+    /// (lote 116, task 4 — the numbers are in the report):
+    ///
+    /// ```text
+    /// BLAZER_TEST_TOKENIZERS=/models/deepseek/tokenizer.json,/models/glm/tokenizer.json \
+    ///   cargo test -p blazer-client --bin blazer two_vocabularies_on_one_prompt \
+    ///   -- --ignored --nocapture
+    /// ```
+    ///
+    /// The prompt is the real system prompt this build would send, not a toy:
+    /// the same 30-40 kB that `/status` weighs and that the estimator read 1.7×
+    /// low on 2026-11-30.
+    #[test]
+    #[ignore]
+    fn two_vocabularies_on_one_prompt() {
+        let paths = std::env::var("BLAZER_TEST_TOKENIZERS").expect("BLAZER_TEST_TOKENIZERS");
+        let prompt = App::default()
+            .current_system_prompt_for_metrics()
+            .expect("this build has a system prompt");
+        let estimate = blazer_core::estimate_tokens(&prompt);
+        println!(
+            "prompt: {} bytes · estimate {} tokens",
+            prompt.len(),
+            estimate
+        );
+        for path in paths.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let path = std::path::Path::new(path);
+            let counted = count(path, &prompt).expect("a real vocabulary counts");
+            println!(
+                "{}: {counted} tokens · x{:.2} the estimate · {:.2} tokens per byte",
+                path.display(),
+                counted as f64 / estimate as f64,
+                counted as f64 / prompt.len() as f64,
+            );
+        }
+    }
+
+    /// The two models this machine runs through the Mistral API, counted with
+    /// their own vocabularies and against the `usage` the provider returns for
+    /// the same prompt (lote 116, task 4). Ignored: it needs a key and spends
+    /// money. The key comes from the environment, never from a file:
+    ///
+    /// ```text
+    /// MISTRAL_API_KEY=... BLAZER_TEST_TOKENIZERS=/a/tokenizer.json,/b/tokenizer.json \
+    /// BLAZER_TEST_MISTRAL_MODELS=deepseek-v4.1-flash,glm-5.3-flash \
+    ///   cargo test -p blazer-client --bin blazer the_providers_own_usage \
+    ///   -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore]
+    async fn the_providers_own_usage_decides_which_method_is_close() {
+        let Ok(key) = std::env::var("MISTRAL_API_KEY") else {
+            println!("MISTRAL_API_KEY is not set: nothing to compare against, nothing spent");
+            return;
+        };
+        let paths = std::env::var("BLAZER_TEST_TOKENIZERS").expect("BLAZER_TEST_TOKENIZERS");
+        let models = std::env::var("BLAZER_TEST_MISTRAL_MODELS")
+            .unwrap_or_else(|_| "deepseek-v4.1-flash,glm-5.3-flash".to_string());
+        let prompt = "Explica en dos frases qué mide un tokenizador y por qué dos modelos                       parten el mismo texto de forma distinta. Usa alguna cifra."
+            .to_string();
+        let client = reqwest::Client::new();
+        for model in models.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": prompt }],
+                "max_tokens": 1,
+                "temperature": 0.0,
+            });
+            let response = client
+                .post("https://api.mistral.ai/v1/chat/completions")
+                .bearer_auth(&key)
+                .json(&body)
+                .send()
+                .await
+                .expect("the provider answers");
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if !status.is_success() {
+                println!("{model}: HTTP {status}: {text}");
+                continue;
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&text).expect("a JSON body");
+            let usage = parsed
+                .get("usage")
+                .and_then(|usage| usage.get("prompt_tokens"))
+                .and_then(serde_json::Value::as_u64);
+            println!("{model}: usage.prompt_tokens = {usage:?}");
+            for path in paths.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let counted = count(std::path::Path::new(path), &prompt).expect("it counts");
+                let error = usage.map(|usage| counted as i64 - usage as i64);
+                println!("  {path}: {counted} tokens ({error:+?} vs the provider)");
+            }
+        }
     }
 
     /// GPT-2's byte-level alphabet: the characters a byte becomes so that any

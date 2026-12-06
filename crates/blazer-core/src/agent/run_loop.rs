@@ -1016,8 +1016,9 @@ impl Agent {
                 // other side of the ratio a correction factor is learned from,
                 // and comparing anything narrower (the conversation alone)
                 // against a whole prompt would learn the system prompt's
-                // weight as if it were this model's bias (lote 116).
-                last_call_estimated_prompt_tokens =
+                // weight as if it were this model's bias (lote 116). Measured
+                // here, while `input` is still ours: the call consumes it.
+                let estimated_prompt_tokens_for_this_call =
                     crate::context_metrics::estimate_chat_input_tokens(&input).unwrap_or(0) as u64;
 
                 // 3. Stream completion. The provider gets a per-call CHILD
@@ -1111,7 +1112,7 @@ impl Agent {
                 // the call before it).
                 last_call_input_tokens = 0;
                 last_call_output_tokens = 0;
-                last_call_estimated_prompt_tokens = 0;
+                last_call_estimated_prompt_tokens = estimated_prompt_tokens_for_this_call;
                 // Native tool turns must never route/drop/cut text at a
                 // tool tag: their calls come through the API, so a literal
                 // tag in the stream can only be prose about the format.
