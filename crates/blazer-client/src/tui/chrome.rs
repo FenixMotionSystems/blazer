@@ -243,16 +243,10 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
 
     // Repo path next to the clock, so the user can tell which project this
     // agent is operating on. Trimmed to the space left in the left section.
-    //
-    // Beside it, when `[ui.bar] branch = true` asks for it, the branch of that
-    // folder (lote 135e). The name painted here is what the loop last read: the
-    // frame never runs `git`, which is why a branch that moves takes a couple of
-    // seconds to show and a test can paint one without a repository anywhere
-    // near it. The branch keeps its room by making the path shorter — a trimmed
-    // path still points at the right folder, a trimmed branch name reads as a
-    // different branch.
-    let branch = app.bar.shown_branch().map(str::to_string);
-    if !app.project_label.is_empty() || branch.is_some() {
+    // The branch of that folder is not painted here: lote 135g moved it, with
+    // its commits up and down, to the status bar at the bottom, where there is
+    // room for it (06-12).
+    if !app.project_label.is_empty() {
         let sep = " · ";
         let used = display_width(&title_block)
             + 2
@@ -262,29 +256,13 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
             + 2
             + display_width(&time_str)
             + display_width(sep);
-        let mut avail = (sections[0].width as usize)
+        let avail = (sections[0].width as usize)
             .saturating_sub(used)
             .saturating_sub(1);
-        // No room for the whole name: nothing is painted, rather than the half
-        // of a name that would read as another branch.
-        let branch = match branch {
-            Some(name) if display_width(&format!("⎇ {name}")) <= avail => {
-                avail = avail.saturating_sub(display_width(&format!("{sep}⎇ {name}")));
-                Some(name)
-            }
-            _ => None,
-        };
-        let mut tail: Vec<String> = Vec::new();
         let path = fit_path_tail(&app.project_label, avail);
         if !path.is_empty() {
-            tail.push(path);
-        }
-        if let Some(name) = branch {
-            tail.push(format!("⎇ {name}"));
-        }
-        if !tail.is_empty() {
             spans.push(Span::styled(sep, Style::default().fg(theme.fg_dim)));
-            spans.push(Span::styled(tail.join(sep), Style::default().fg(theme.fg_dim)));
+            spans.push(Span::styled(path, Style::default().fg(theme.fg_dim)));
         }
     }
 
@@ -493,11 +471,44 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
             Style::default().fg(theme.warning),
         ));
     }
+    // The branch of the folder and how far it is from the one it tracks
+    // (lote 135g): `⎇ main ↑2 ↓1`. It lives down here because this bar has the
+    // room the top one did not (06-12), and it is the loop that reads it —
+    // `Bar::branch_label` only cuts the label to the columns left. The figures
+    // leave before the name, and the name leaves whole, so nothing here is
+    // painted half.
+    let used: usize = status_spans
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum();
+    let branch_width = match app
+        .bar
+        .branch_label((area.width as usize).saturating_sub(used + 3))
+    {
+        Some(label) => {
+            let text = format!(" · {label}");
+            let width = display_width(&text);
+            status_spans.push(Span::styled(text, Style::default().fg(theme.fg_dim)));
+            width
+        }
+        None => 0,
+    };
     // P5b — right-side shortcuts as chips (bg = theme.bg_alt,
     // fg = theme.bg) so the eye reads them as actionable tags
     // instead of dim prose. Split on whitespace: each non-empty
     // token becomes a chip; tokens that start with '/' stay
     // fg_dim as before (they're commands, not keybinds).
+    //
+    // They give way before the branch does: a legend teaches a key, the branch
+    // says where you are, and the room this bar has is the reason the branch
+    // moved here. A group of the legend that does not fit is not painted at all.
+    let queue_width = if queue_hint.is_empty() {
+        0
+    } else {
+        display_width(&queue_hint) + 2
+    };
+    let reserved = used + branch_width + queue_width;
+    let shortcuts = fit_shortcuts(&shortcuts, (area.width as usize).saturating_sub(reserved));
     status_spans.extend(chip_spans(shortcuts.as_str(), theme));
     if !queue_hint.is_empty() {
         status_spans.push(Span::styled(
@@ -520,6 +531,41 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
                 });
         }
     }
+}
+
+/// The key legend cut to `room` columns, whole groups only: `Esc cancelar ·
+/// ⇧Tab subagentes · /help` loses `/help` first, then the rest, and never half a
+/// word — a truncated key teaches the wrong key.
+fn fit_shortcuts(text: &str, room: usize) -> String {
+    let mut taken: Vec<&str> = Vec::new();
+    let mut width = 0usize;
+    for group in text
+        .split('·')
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+    {
+        // `chip_spans` puts " · " between groups.
+        let extra = legend_width(group) + if taken.is_empty() { 0 } else { 3 };
+        if width + extra > room {
+            break;
+        }
+        width += extra;
+        taken.push(group);
+    }
+    taken.join(" · ")
+}
+
+/// How wide `chip_spans` paints one legend group: its tokens one space apart,
+/// which is exactly what that renderer does with them.
+fn legend_width(group: &str) -> usize {
+    let mut width = 0usize;
+    for (index, token) in group.split_whitespace().enumerate() {
+        if index > 0 {
+            width += 1;
+        }
+        width += display_width(token);
+    }
+    width
 }
 
 /// P5b — render the right-side shortcut list as chips. Each token
@@ -1056,6 +1102,7 @@ mod compacting_status_tests {
 #[cfg(test)]
 mod narrow_header_tests {
     use super::*;
+    use crate::tui::app_bar::BranchDeltas;
     use crate::tui::app_session_spend::SessionSpend;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1100,33 +1147,98 @@ mod narrow_header_tests {
             .collect()
     }
 
-    /// Lote 135e — `[ui.bar] branch = true` paints the branch of the folder
-    /// beside its path. The render paints what the loop last read and never the
-    /// repository the process happens to sit in: this test runs inside a git
-    /// checkout, and nothing may appear without `branch = true` AND a name.
+    /// The bar at the bottom, painted from an app the test built: the branch
+    /// lives here since lote 135g (06-12), not beside the folder at the top.
+    fn status_bar(app: &mut App, width: u16) -> String {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|f| render_status_bar(f, f.area(), app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// Lote 135g — `[ui.bar] branch = true` paints the branch of the folder with
+    /// how far it is from its upstream, `⎇ main ↑2 ↓1`, on the status bar at the
+    /// bottom; the top bar keeps the path and nothing else. Both still paint
+    /// only what the loop last read: this test runs inside a git checkout, and
+    /// nothing may appear without `branch = true` AND a name.
     #[test]
-    fn the_branch_paints_beside_the_folder_only_when_asked() {
+    fn the_branch_paints_in_the_status_bar_with_its_figures_only_when_asked() {
         let mut app = App::default();
         app.project_label = "~/proyectos/blazer".to_string();
         assert!(
-            !screen(&mut app, 120).contains('⎇'),
+            !status_bar(&mut app, 120).contains('⎇'),
             "the frame reads no repository: nothing has been read yet"
         );
 
         app.bar.prefs.branch = true;
         assert!(
-            !screen(&mut app, 120).contains('⎇'),
+            !status_bar(&mut app, 120).contains('⎇'),
             "asked for, but the read has not answered"
         );
 
-        app.bar.branch = Some("fix/lote135e".to_string());
-        let painted = screen(&mut app, 120);
-        assert!(painted.contains("⎇ fix/lote135e"), "{painted}");
+        app.bar.branch = Some("fix/lote135g".to_string());
+        app.bar.deltas = BranchDeltas {
+            ahead: 2,
+            behind: 1,
+        };
+        let painted = status_bar(&mut app, 120);
+        assert!(painted.contains("⎇ fix/lote135g ↑2 ↓1"), "{painted}");
+
+        // The top bar went back to the bar of before 135e: the branch is not
+        // there any more, however much it was asked for.
+        let top = screen(&mut app, 120);
+        assert!(!top.contains('⎇'), "{top}");
+        assert!(!top.contains("fix/lote135g"), "{top}");
 
         // Off means off, even with a name already in hand.
         app.bar.prefs.branch = false;
-        let off = screen(&mut app, 120);
-        assert!(!off.contains("fix/lote135e"), "{off}");
+        let off = status_bar(&mut app, 120);
+        assert!(!off.contains("fix/lote135g"), "{off}");
+    }
+
+    /// Lote 135g — the status bar is short. When it runs out, the legend on the
+    /// right is what gives way, and it gives way whole: the branch keeps every
+    /// column it needs to be read, and a key that no longer fits is not painted
+    /// half a word.
+    #[test]
+    fn the_shortcuts_go_before_the_branch_when_the_room_runs_out() {
+        let mut app = App::default();
+        app.project_label = "~/proyectos/blazer".to_string();
+        app.bar.prefs.branch = true;
+        app.bar.branch = Some("fix/lote135g".to_string());
+        app.bar.deltas = BranchDeltas {
+            ahead: 2,
+            behind: 1,
+        };
+
+        let wide = status_bar(&mut app, 120);
+        assert!(wide.contains("⎇ fix/lote135g ↑2 ↓1"), "{wide}");
+        assert!(wide.contains("/help"), "there is room for both: {wide}");
+
+        // The mode and the agent's state hold nineteen columns and the branch
+        // twenty-two with its figures, so 45 is the width where the branch is
+        // painted whole and the legend is gone.
+        let narrow = status_bar(&mut app, 45);
+        assert!(narrow.contains("⎇ fix/lote135g ↑2 ↓1"), "{narrow}");
+        assert!(!narrow.contains("/help"), "the legend gave way: {narrow}");
+
+        // Narrower still: the figures are what leaves first, never half a name.
+        let tighter = status_bar(&mut app, 38);
+        assert!(tighter.contains("⎇ fix/lote135g"), "{tighter}");
+        assert!(!tighter.contains('↑'), "the figures went first: {tighter}");
+
+        // And when not even the whole name fits, nothing at all: `⎇ fix/lo…`
+        // would read as a branch that does not exist.
+        let too_narrow = status_bar(&mut app, 30);
+        assert!(!too_narrow.contains('⎇'), "{too_narrow}");
     }
 
     /// Lote 135e — `[ui.bar] spend = false` takes the money out of the bar, and

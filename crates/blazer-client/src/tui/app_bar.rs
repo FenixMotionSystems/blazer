@@ -1,9 +1,10 @@
-//! `[ui.bar]` — what the top bar paints, and the one figure on it that has to
-//! be asked for (lote 135e).
+//! `[ui.bar]` — what the bar paints, and the two figures on it that have to be
+//! asked for (lotes 135e and 135g).
 //!
 //! The bar already showed what a conversation has cost. This adds the branch of
-//! the folder beside its path, and one switch per figure, so somebody who does
-//! not want the money on screen can say so:
+//! the folder on the status bar at the bottom, with how far it is from the one
+//! it tracks (`⎇ main ↑2 ↓1`), and one switch per figure, so somebody who does
+//! not want either on screen can say so:
 //!
 //! ```toml
 //! [ui.bar]
@@ -28,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{effective_workspace_dir, find_client_config_path, App, BlazerClientToml};
+use crate::tui::messages::display_width;
 
 /// How often the bar is allowed to look at the world.
 ///
@@ -93,33 +95,93 @@ impl BarPrefs {
 }
 
 /// What one background read found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BarRead {
     /// `None` for no repository, a detached `HEAD`, or no git on this machine.
     /// All three are painted the same way: nothing.
     branch: Option<String>,
+    /// How far this branch is from the one it tracks, when it tracks one.
+    deltas: BranchDeltas,
 }
 
-/// The live state of the bar: the settings as last read, and the branch the last
-/// read found.
+/// How far the branch is from its upstream, in the order git prints it: the
+/// commits to send, then the commits to bring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BranchDeltas {
+    /// Here but not there: what a `push` would send.
+    pub ahead: usize,
+    /// There but not here: what a `pull` would bring.
+    pub behind: usize,
+}
+
+impl BranchDeltas {
+    /// The figures as the bar paints them, or `None` when there is nothing to
+    /// say: level with the upstream is a name and no figures, and a zero is not
+    /// a figure — `main ↑0 ↓0` is noise beside a name that already says it.
+    pub(crate) fn text(&self) -> Option<String> {
+        match (self.ahead, self.behind) {
+            (0, 0) => None,
+            (ahead, 0) => Some(format!("↑{ahead}")),
+            (0, behind) => Some(format!("↓{behind}")),
+            (ahead, behind) => Some(format!("↑{ahead} ↓{behind}")),
+        }
+    }
+}
+
+/// Two figures, ahead first, as git prints them: `2\t1`. Anything else is no
+/// answer at all, so the bar paints the name without a figure rather than with
+/// a number nobody counted.
+pub(crate) fn parse_deltas(text: &str) -> Option<BranchDeltas> {
+    let mut figures = text.split_whitespace();
+    let ahead = figures.next()?.parse().ok()?;
+    let behind = figures.next()?.parse().ok()?;
+    if figures.next().is_some() {
+        return None;
+    }
+    Some(BranchDeltas { ahead, behind })
+}
+
+/// The label the status bar may paint in `room` columns: the branch with its
+/// figures when the whole thing fits, the branch alone when only that does, and
+/// nothing when not even that. A trimmed branch name reads as another branch,
+/// which is worse than no branch at all.
+fn fit_branch_label(name: &str, deltas: BranchDeltas, room: usize) -> Option<String> {
+    let alone = format!("⎇ {name}");
+    let whole = match deltas.text() {
+        Some(figures) => format!("{alone} {figures}"),
+        None => alone.clone(),
+    };
+    if display_width(&whole) <= room {
+        return Some(whole);
+    }
+    (display_width(&alone) <= room).then_some(alone)
+}
+
+/// The live state of the bar: the settings as last read, and what the last read
+/// found.
 #[derive(Default)]
 pub(crate) struct Bar {
     pub prefs: BarPrefs,
     /// Painted only when [`BarPrefs::branch`] says so — see
-    /// [`Bar::shown_branch`].
+    /// [`Bar::branch_label`].
     pub branch: Option<String>,
+    /// The figures that came with [`Bar::branch`], if it tracks anything.
+    pub deltas: BranchDeltas,
     next_read: Option<Instant>,
     read_in_flight: bool,
     inbox: Arc<Mutex<Option<BarRead>>>,
 }
 
 impl Bar {
-    /// The branch the header may paint. One place, so "off in the file" cannot
-    /// be remembered by the render and forgotten by the next reader.
-    pub(crate) fn shown_branch(&self) -> Option<&str> {
+    /// The branch the status bar may paint, cut to `room` columns. One place, so
+    /// "off in the file" cannot be remembered by the render and forgotten by the
+    /// next reader.
+    pub(crate) fn branch_label(&self, room: usize) -> Option<String> {
         if !self.prefs.branch {
             return None;
         }
-        self.branch.as_deref().filter(|name| !name.is_empty())
+        let name = self.branch.as_deref().filter(|name| !name.is_empty())?;
+        fit_branch_label(name, self.deltas, room)
     }
 }
 
@@ -131,6 +193,29 @@ pub(crate) fn current_branch(dir: &std::path::Path) -> Option<String> {
         .ok()
         .map(|branch| branch.trim().to_string())
         .filter(|branch| !branch.is_empty())
+}
+
+/// The branch of `dir` and how far it is from the branch it tracks. Blocking —
+/// two processes at most — so it runs on the blocking pool and never in a frame.
+///
+/// The second question is asked only when the first has an answer, and it is
+/// never a `fetch`: the bar reads the refs a fetch already left on this disk, so
+/// it costs no network and moves nobody's branch.
+fn read_branch(dir: &std::path::Path) -> BarRead {
+    let Some(branch) = current_branch(dir) else {
+        return BarRead::default();
+    };
+    let deltas = blazer_core::run_git(
+        dir,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    )
+    .ok()
+    .and_then(|printed| parse_deltas(&printed))
+    .unwrap_or_default();
+    BarRead {
+        branch: Some(branch),
+        deltas,
+    }
 }
 
 impl App {
@@ -166,6 +251,7 @@ impl App {
         if !self.bar.prefs.branch {
             // Off: a name the last read left is not painted anywhere any more.
             changed |= self.bar.branch.take().is_some();
+            self.bar.deltas = BranchDeltas::default();
             return changed;
         }
         if self.bar.read_in_flight {
@@ -181,12 +267,11 @@ impl App {
         let dir = effective_workspace_dir();
         let inbox = self.bar.inbox.clone();
         handle.spawn(async move {
-            let branch = tokio::task::spawn_blocking(move || current_branch(&dir))
+            let read = tokio::task::spawn_blocking(move || read_branch(&dir))
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or_default();
             if let Ok(mut slot) = inbox.lock() {
-                *slot = Some(BarRead { branch });
+                *slot = Some(read);
             }
         });
         changed
@@ -203,10 +288,11 @@ impl App {
             return false;
         };
         self.bar.read_in_flight = false;
-        if self.bar.branch == read.branch {
+        if self.bar.branch == read.branch && self.bar.deltas == read.deltas {
             return false;
         }
         self.bar.branch = read.branch;
+        self.bar.deltas = read.deltas;
         true
     }
 }
@@ -291,6 +377,129 @@ mod tests {
         );
     }
 
+    /// Lote 135g — the worker asks git the second question too: how far this
+    /// branch is from the one it tracks. The remote here is a folder on this
+    /// disk, which is the whole point: the bar reads the refs a `fetch` already
+    /// left and never fetches itself.
+    #[test]
+    fn the_worker_counts_the_commits_both_ways_against_the_tracking_branch() {
+        let Some((_root, work)) = tracked_clone(2, 1) else {
+            return;
+        };
+        let read = read_branch(&work);
+        assert_eq!(read.branch.as_deref(), Some("main"), "{read:?}");
+        assert_eq!(
+            read.deltas,
+            BranchDeltas {
+                ahead: 2,
+                behind: 1
+            },
+            "two commits to send and one to bring: {read:?}"
+        );
+
+        // A branch nobody published, or a folder that is not a repository: the
+        // name when there is one, and no figures at all. Never `↑0 ↓0`.
+        let Some(plain) = tiny_repo() else {
+            return;
+        };
+        let read = read_branch(plain.path());
+        assert_eq!(read.branch.as_deref(), Some("main"), "{read:?}");
+        assert_eq!(
+            read.deltas,
+            BranchDeltas::default(),
+            "no upstream, no figures: {read:?}"
+        );
+
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read_branch(elsewhere.path()), BarRead::default());
+    }
+
+    /// Lote 135g — the two figures are painted whole or not at all, and a zero
+    /// is not a figure: `main ↑0 ↓0` would be noise beside a name that already
+    /// says everything. `↑2` is "send two", `↓1` is "bring one".
+    #[test]
+    fn a_figure_that_is_zero_is_not_painted() {
+        let at = |ahead, behind| BranchDeltas { ahead, behind }.text();
+        assert_eq!(at(0, 0), None, "level with the upstream: the name alone");
+        assert_eq!(at(2, 0).as_deref(), Some("↑2"), "only what is ahead");
+        assert_eq!(at(0, 1).as_deref(), Some("↓1"), "only what is behind");
+        assert_eq!(at(2, 1).as_deref(), Some("↑2 ↓1"), "both, ahead first");
+    }
+
+    /// Lote 135g — when the room runs out the figures go first and then the
+    /// whole branch: `⎇ fix/lote` is a different branch, so half a name is worse
+    /// than no name. Nothing is ever painted cut.
+    #[test]
+    fn the_figures_go_before_the_name_and_the_name_before_half_of_it() {
+        let deltas = BranchDeltas {
+            ahead: 2,
+            behind: 1,
+        };
+        // `⎇ main ↑2 ↓1` is twelve columns.
+        assert_eq!(
+            fit_branch_label("main", deltas, 40).as_deref(),
+            Some("⎇ main ↑2 ↓1"),
+            "room to spare: everything"
+        );
+        assert_eq!(
+            fit_branch_label("main", deltas, 12).as_deref(),
+            Some("⎇ main ↑2 ↓1"),
+            "exactly the whole thing still fits"
+        );
+        assert_eq!(
+            fit_branch_label("main", deltas, 11).as_deref(),
+            Some("⎇ main"),
+            "one column short: the figures go"
+        );
+        assert_eq!(
+            fit_branch_label("main", deltas, 6).as_deref(),
+            Some("⎇ main"),
+            "the name exactly fits, so it is painted"
+        );
+        assert_eq!(
+            fit_branch_label("main", deltas, 5),
+            None,
+            "no room for the name: nothing, never `⎇ mai`"
+        );
+        // The switch is the file's, and it comes before the width: a bar that
+        // was never asked for a branch paints none, however much room it has.
+        let mut bar = Bar {
+            branch: Some("main".to_string()),
+            deltas,
+            ..Default::default()
+        };
+        assert_eq!(bar.branch_label(80), None, "`branch` is off by default");
+        bar.prefs.branch = true;
+        assert_eq!(bar.branch_label(80).as_deref(), Some("⎇ main ↑2 ↓1"));
+        bar.branch = None;
+        assert_eq!(bar.branch_label(80), None, "nothing read, nothing painted");
+    }
+
+    /// The same figures, as git prints them: two numbers separated by a tab,
+    /// ahead on the left. Anything else is no answer, so the name is painted
+    /// without them rather than with a number nobody counted.
+    #[test]
+    fn the_figures_are_read_from_what_git_prints() {
+        assert_eq!(
+            parse_deltas("2\t1"),
+            Some(BranchDeltas {
+                ahead: 2,
+                behind: 1
+            })
+        );
+        assert_eq!(parse_deltas("0\t0"), Some(BranchDeltas::default()));
+        assert_eq!(
+            parse_deltas("12  34"),
+            Some(BranchDeltas {
+                ahead: 12,
+                behind: 34
+            })
+        );
+        assert_eq!(parse_deltas(""), None);
+        assert_eq!(parse_deltas("fatal: no upstream"), None);
+        assert_eq!(parse_deltas("2"), None, "one number is not two figures");
+    }
+
     /// The switch applies with no runtime around (a test, an embedder): the
     /// settings are read, nothing is spawned and nothing panics. The file is the
     /// one `find_client_config_path` resolves — never `~` mounted by hand —
@@ -315,30 +524,56 @@ mod tests {
         );
     }
 
-    /// `git` for the fixture, without the machine's own config (the same rule
-    /// `app_review`'s fixture follows).
-    fn git(dir: &std::path::Path, args: &[&str]) -> bool {
+    /// Whether this machine has git at all. Without it the fixtures below
+    /// return `None` and the tests that need one step aside: no git is not the
+    /// business of the bar.
+    fn has_git() -> bool {
         std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// `git` for the fixture, without the machine's own config (the same rule
+    /// `app_review`'s fixture follows) and with an identity of its own, so a
+    /// commit works on a machine that never configured one.
+    fn git_out(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
             .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// The same, for the commands whose output nobody reads.
+    fn git(dir: &std::path::Path, args: &[&str]) -> bool {
+        git_out(dir, args).is_some()
+    }
+
+    /// One commit of its own file, so nothing depends on what was there.
+    fn commit(dir: &std::path::Path, message: &str) {
+        let name = format!("{}.txt", message.replace(' ', "-"));
+        std::fs::write(dir.join(name), message).expect("the file the commit adds");
+        git(dir, &["add", "-A"]);
+        assert!(git(dir, &["commit", "-q", "-m", message]), "{message}");
     }
 
     /// A repository on `main` with one commit. `None` when this machine has no
     /// git at all, which is not this test's business.
     fn tiny_repo() -> Option<tempfile::TempDir> {
-        if !std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .map(|out| out.status.success())
-            .unwrap_or(false)
-        {
+        if !has_git() {
             return None;
         }
         let dir = tempfile::tempdir().expect("tempdir");
@@ -363,5 +598,64 @@ mod tests {
             return None;
         }
         Some(dir)
+    }
+
+    /// A clone whose `main` tracks a branch on a remote that is a folder on
+    /// this disk: `ahead` commits here, `behind` commits there, and the
+    /// remote-tracking ref moved by hand to what a `fetch` would have left —
+    /// the bar never fetches, so the fixture must not need to either.
+    ///
+    /// `None` when this machine has no git, which is not this test's business.
+    fn tracked_clone(
+        ahead: usize,
+        behind: usize,
+    ) -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+        if !has_git() {
+            return None;
+        }
+        let root = tempfile::tempdir().expect("tempdir");
+        let origin = root.path().join("origin.git");
+        std::fs::create_dir(&origin).ok()?;
+        if !git(&origin, &["init", "-q", "--bare", "-b", "main"]) {
+            return None;
+        }
+        // The repository that publishes the first commit.
+        let seed = root.path().join("seed");
+        std::fs::create_dir(&seed).ok()?;
+        if !git(&seed, &["init", "-q", "-b", "main"]) {
+            return None;
+        }
+        commit(&seed, "uno");
+        let address = origin.to_str()?;
+        if !git(&seed, &["remote", "add", "origin", address]) {
+            return None;
+        }
+        if !git(&seed, &["push", "-q", "-u", "origin", "main"]) {
+            return None;
+        }
+        // The clone the bar reads: `clone` is what writes the upstream.
+        let work = root.path().join("work");
+        if !git(root.path(), &["clone", "-q", address, work.to_str()?]) {
+            return None;
+        }
+        for step in 0..ahead {
+            commit(&work, &format!("aqui {step}"));
+        }
+        for step in 0..behind {
+            commit(&seed, &format!("lejos {step}"));
+        }
+        if behind > 0 {
+            if !git(&seed, &["push", "-q", "origin", "main"]) {
+                return None;
+            }
+            let published = git_out(&seed, &["rev-parse", "main"])?;
+            if !git(
+                &work,
+                &["update-ref", "refs/remotes/origin/main", &published],
+            ) {
+                return None;
+            }
+        }
+        Some((root, work))
     }
 }
