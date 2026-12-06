@@ -949,7 +949,9 @@ fn placement_notes(relative_cwd: &str, nested_scratch: bool) -> Vec<String> {
     let folder = relative_cwd.trim_end_matches('/');
     // An absolute cwd (a caller that passed a host path) is left unremarked:
     // naming it would invite the model to reuse it, and that path is not stable.
-    if !folder.is_empty() && folder != "." && !Path::new(folder).is_absolute() {
+    // `has_root`, not `is_absolute`: on Windows `/workspaces/w/scratch` has a
+    // root and is not absolute, and the note would name a host path (lote 130).
+    if !folder.is_empty() && folder != "." && !Path::new(folder).has_root() {
         notes.push(format!(
             "cwd: `{folder}/` — this command ran inside `{folder}/` (relative to the workspace root), not at \
              the root: a bare file name like `frutas.csv` already lands there, and a path that repeats the \

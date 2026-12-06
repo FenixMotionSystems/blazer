@@ -441,12 +441,15 @@ fn the_claude_memory_switch_reaches_the_whole_tui_prompt() {
     let on = tui_agent_prompt(project.path(), true);
     let off = tui_agent_prompt(project.path(), false);
 
+    // The prompt names the file with the platform's separator, and both
+    // spellings are the same claim (lote 130).
+    let named = [".claude/CLAUDE.md", r".claude\CLAUDE.md"];
     assert!(
-        on.contains(".claude/CLAUDE.md"),
+        named.iter().any(|file| on.contains(file)),
         "with the switch on the user memory must be in the prompt"
     );
     assert!(
-        !off.contains(".claude/CLAUDE.md"),
+        !named.iter().any(|file| off.contains(file)),
         "with the switch off no copy of `~/.claude/CLAUDE.md` may survive:\n{off}"
     );
 }
