@@ -4063,6 +4063,19 @@ impl Agent {
                     };
 
                     self.current_tool_cancel = None;
+                    // The guide for a tool used for the first time, and for the
+                    // tools a `tool_search` has just introduced. Both go down
+                    // the tail as reminders: the system prompt is the session's
+                    // cached prefix and is never rebuilt mid-turn (P1, lote
+                    // 115).
+                    for guide in crate::tools::system_prompt::guides_for_tool(&tool_type) {
+                        self.deliver_guide(guide);
+                    }
+                    if tool_type == ToolType::ToolSearch {
+                        for guide in crate::tools::system_prompt::guides_named_in(&result_str) {
+                            self.deliver_guide(guide);
+                        }
+                    }
                     if let Some(watch) = host_watch {
                         let (host_rx, received) = watch.finish().await;
                         self.host_rx = host_rx;

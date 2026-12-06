@@ -356,6 +356,39 @@ fn the_inventory_shows_one_tui_prompt_and_no_relay_paragraph() {
     );
 }
 
+/// P7, lote 115: the sections that describe the server's sandbox are for the
+/// agents that have one. The TUI runs its tools on the person's own machine —
+/// `workspace_exec` and `artifact_publish` are not in its list — so the prompt
+/// must not describe a sandbox it cannot reach, exactly as `## Canvas` only
+/// appears where a canvas is offered. Measured, not assumed: the premise of the
+/// proposal was that the TUI's manifest carried those two tools, and it does
+/// not (`should_expose_in_prompt` drops them for surface `tui`).
+#[test]
+fn the_tui_prompt_does_not_describe_a_server_sandbox() {
+    let _home = crate::test_support::home_guard();
+    let project = tempfile::TempDir::new().expect("project dir");
+    let prompt = tui_agent_prompt(project.path(), true);
+
+    assert!(
+        !prompt.contains("## Server workspace and published files"),
+        "the TUI runs on the person's machine and has no workspace sandbox"
+    );
+    assert!(
+        !prompt.contains("## Canvas (live preview panel)"),
+        "canvas is filtered out of the TUI's tool list, and the section goes with it"
+    );
+    // The counterparts: a surface that does have the sandbox gets the rules.
+    let web = crate::tools::system_prompt::prompt_tools_from_host_manifest(
+        Some(
+            r#"{"runtime":{"surface":"web","workload":"chat"},"tools":{"available":[{"id":"workspace_exec"},{"id":"artifact_publish"}]}}"#,
+        ),
+        crate::tools::SessionTools::CLOSED,
+    );
+    assert!(web.contains(&ToolType::WorkspaceExec), "{web:?}");
+    assert!(crate::tools::system_prompt::build_tool_definitions(None, &web)
+        .contains("## Server workspace and published files"));
+}
+
 /// A project with an `AGENTS.md` and a home with `~/.claude/CLAUDE.md`: one
 /// file for the copy that was doubled, one for the switch that only turned off
 /// half of it.

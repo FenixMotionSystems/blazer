@@ -3383,12 +3383,16 @@ mod browser_dispatch_tests {
                 "2026-01-01",
             )
         };
+        // Behind `tool_search` the tool's own line is not in the prompt, but the
+        // rules for acting in the person's name are — and only where the door
+        // is open. That is what a switch that changed nothing was losing
+        // (P1/P2, lote 115).
         assert!(
-            prompt(&first_tools).contains("browser_open"),
-            "the session that turned it on must read it in its prompt"
+            prompt(&first_tools).contains("Acting on the person's behalf"),
+            "the session that turned it on must read the rules in its prompt"
         );
         assert!(
-            !prompt(&second_tools).contains("browser_open"),
+            !prompt(&second_tools).contains("Acting on the person's behalf"),
             "and the other must not"
         );
 

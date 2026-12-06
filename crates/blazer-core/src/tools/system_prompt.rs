@@ -2,6 +2,7 @@ use super::bash::environment_info;
 use super::is_knowledge_search_available;
 use super::SessionTools;
 use blazer_common::llm::ToolMode;
+use blazer_common::tools::tool_families_behind_search;
 use blazer_common::{PromptWorkload, ToolType};
 
 fn is_computer_use_tool(tool: &ToolType) -> bool {
@@ -598,6 +599,14 @@ pub fn build_tool_definitions_for_mode_on(
         available_tools.to_vec()
     };
     let native = matches!(mode, ToolMode::Native);
+    // Is a tool in the list the model actually reads this turn? Native mode
+    // carries every schema through the API, an agent with no `tool_search` has
+    // no other door and keeps the whole list, and the rest see the daily set
+    // spelled out with everything else behind the search tool (P2, lote 115).
+    let discovery = tool_list.contains(&ToolType::ToolSearch);
+    fn is_listed(tool: ToolType, native: bool, discovery: bool) -> bool {
+        native || !discovery || tool.is_daily()
+    }
     // The agent designer is not a working agent: two tools about one draft, no
     // files, no shell, no machine to plan or escalate in. "Using tools" is
     // about SuperShell, git and reading files; "Modes & escalation" invites
@@ -651,27 +660,58 @@ Rules for `canvas_edit`:
     } else {
         ""
     };
-    // Only when the parent can actually spawn: push a subagent-first workflow.
-    let delegation_rules = if tool_list
+    // Only when the parent can actually delegate: push a subagent-first
+    // workflow. The two halves arrive separately (P6, lote 115). A swarm is a
+    // mode whose members talk to each other, and it is explained only where
+    // `swarm_spawn` is in the list the model reads this turn — not merely in
+    // the manifest it cannot see behind a short list.
+    let offers_sub_agent = tool_list.iter().any(|t| matches!(t, ToolType::SubAgent));
+    let offers_swarm = tool_list
         .iter()
-        .any(|t| matches!(t, ToolType::SubAgent | ToolType::SwarmSpawn))
-    {
-        r#"
-## Delegation
-You are the parent agent — work subagent-first to keep your own context small.
-
-**Two different things, and the choice is yours before you pick a tool.** A `sub_agent` is delegation: one worker, working alone, that report back to you and to nobody else — use it to keep a task out of your own context. A swarm is a team whose members talk to each other while they work, with you coordinating — use it only when the members genuinely need to, not merely because there are several of them. Each family has its own tools and they are not interchangeable: `sub_agent`, `sub_agent_inject` and `sub_agent_resume` on one side; `swarm_spawn`, `swarm_add`, `swarm_message` and `swarm_close` on the other.
-
-- Delegate broad exploration (type=investigate/explore), plan generation (type=plan), implementation (type=execute), and review (type=review) to a `sub_agent` instead of doing it all yourself.
-- Several independent tasks at once are still sub-agents, one per task — that is not a swarm.
-- For a team that does need to talk, use ONE `swarm_spawn` batch call (members array) rather than adding members one by one.
-- Workers stay reachable after their turn ends: relaunch one with fresh instructions rather than spawning a duplicate — `sub_agent_inject` for one you spawned yourself, `swarm_message` for a member of your swarm.
-- A closed worker whose saved context already covers the task is cheaper and better than starting from zero: relaunch it with `sub_agent_resume` — spawn fresh only for unrelated work.
-- Default to subagent-first for broad work, but OFFER the choice: for a task the user may want to watch inline, ask "inline or hand it to a subagent?" unless they already said which.
-- For very large tool output already spilled to a file, prefer handing the path to an explore subagent (grep + read) over reading it all linearly yourself.
-"#
+        .any(|t| matches!(t, ToolType::SwarmSpawn))
+        && is_listed(ToolType::SwarmSpawn, native, discovery);
+    let delegation_rules = if !offers_sub_agent && !offers_swarm {
+        String::new()
     } else {
-        ""
+        // `sub_agent` on its own, or both workforces side by side: the
+        // paragraph that separates them has nothing to separate when the
+        // prompt already sent swarms behind `tool_search`.
+        let contrast = match (offers_sub_agent, offers_swarm) {
+            (true, true) => "**Two different things, and the choice is yours before you pick a tool.** A `sub_agent` is delegation: one worker, working alone, that reports back to you and to nobody else — use it to keep a task out of your own context. A swarm is a team whose members talk to each other while they work, with you coordinating — use it only when the members genuinely need to, not merely because there are several of them. Each family has its own tools and they are not interchangeable: `sub_agent`, `sub_agent_inject` and `sub_agent_resume` on one side; `swarm_spawn`, `swarm_add`, `swarm_message` and `swarm_close` on the other.",
+            (true, false) => "A `sub_agent` is delegation: one worker, working alone, that reports back to you and to nobody else — use it to keep a task out of your own context.",
+            _ => "A swarm is a team whose members talk to each other while they work, with you coordinating — use it only when the members genuinely need to, not merely because there are several of them.",
+        };
+        let parent_line = if offers_sub_agent {
+            "\nYou are the parent agent — work subagent-first to keep your own context small.\n"
+        } else {
+            ""
+        };
+        // The bullets keep the order they always had, and each one is dropped
+        // where the tool it names is not in the list: sending a sub-agent-only
+        // build to `swarm_message` is naming a tool it cannot call.
+        let mut bullets = String::new();
+        if offers_sub_agent {
+            bullets.push_str("- Delegate broad exploration (type=investigate/explore), plan generation (type=plan), implementation (type=execute), and review (type=review) to a `sub_agent` instead of doing it all yourself.\n");
+        }
+        if offers_swarm {
+            bullets.push_str("- Several independent tasks at once are still sub-agents, one per task — that is not a swarm.\n");
+            bullets.push_str("- For a team that does need to talk, use ONE `swarm_spawn` batch call (members array) rather than adding members one by one.\n");
+        } else if offers_sub_agent {
+            bullets.push_str("- Several independent tasks at once are sub-agents, one per task.\n");
+        }
+        match (offers_sub_agent, offers_swarm) {
+            (true, true) => bullets.push_str("- Workers stay reachable after their turn ends: relaunch one with fresh instructions rather than spawning a duplicate — `sub_agent_inject` for one you spawned yourself, `swarm_message` for a member of your swarm.\n"),
+            (true, false) => bullets.push_str("- A worker you spawned stays reachable after its turn ends: relaunch it with fresh instructions through `sub_agent_inject` rather than spawning a duplicate.\n"),
+            // A swarm without sub-agents still has workers whose turn ends, and
+            // the same rule about relaunching instead of duplicating them.
+            _ => bullets.push_str("- Workers stay reachable after their turn ends: relaunch one with fresh instructions rather than spawning a duplicate — `swarm_message` for a member of your swarm.\n"),
+        }
+        if offers_sub_agent {
+            bullets.push_str("- A closed worker whose saved context already covers the task is cheaper and better than starting from zero: relaunch it with `sub_agent_resume` — spawn fresh only for unrelated work.\n");
+            bullets.push_str("- Default to subagent-first for broad work, but OFFER the choice: for a task the user may want to watch inline, ask \"inline or hand it to a subagent?\" unless they already said which.\n");
+            bullets.push_str("- For very large tool output already spilled to a file, prefer handing the path to an explore subagent (grep + read) over reading it all linearly yourself.\n");
+        }
+        format!("\n## Delegation\n{parent_line}\n{contrast}\n\n{bullets}")
     };
     // Todo lists: teach WHEN to track multi-step work — only when the CRUD todo
     // tools are actually in the manifest for this surface.
@@ -744,11 +784,57 @@ You are the parent agent — work subagent-first to keep your own context small.
     } else {
         ""
     };
-    let tools = tool_list
+    // The list the prompt spells out: the daily tools only, with every
+    // parameter, when this agent has `tool_search` to reach the rest. An agent
+    // with no door to the others — the designer, a definition that blocked the
+    // tool — keeps the whole list, because a hidden tool it cannot discover is
+    // a tool it does not have (P2, lote 115).
+    let listed = tool_list
         .iter()
+        .filter(|tool| !discovery || tool.is_daily())
+        .collect::<Vec<_>>();
+    let listed_count = listed.len();
+    let tools = listed
+        .into_iter()
         .map(ToolType::prompt_description)
         .collect::<Vec<_>>()
         .join("\n");
+    // The families behind `tool_search`, named so the model knows what is
+    // there before it looks. Nothing to name in native mode (the API carries
+    // every schema) and nothing to name when every tool is already listed.
+    let families = if discovery && !native {
+        tool_families_behind_search(&tool_list)
+    } else {
+        Vec::new()
+    };
+    let families_line = if families.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The families behind it, right now: {}.",
+            families
+                .iter()
+                .map(|(family, _)| *family)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    // What `## Using tools` says about finding a tool. Only where a short list
+    // is actually on screen: native mode sends every schema through the API, so
+    // a sentence about a list above would describe something the model cannot
+    // see (P2, lote 115).
+    let discovery_rules = if !discovery || native {
+        String::new()
+    } else {
+        format!(
+            "- The list above is the {listed_count} tools this session uses every day, with their parameters. Everything else is one call away: when you want something you do not see (generate an image or video, drive a browser, reach an MCP server), run `tool_search` with a few words about the job or the family, and do so before telling the person you cannot; it searches by purpose as well as by name, shows each tool's parameters, and `tool_search(\"select:<name>\")` hands the whole schema.{families_line} Call a tool only after it is listed above or shows up in `tool_search`.\n"
+        )
+    };
+    let host_capabilities_rules = if tool_list.contains(&ToolType::HostCapabilities) {
+        "- `host_capabilities` describes where you are running and what you have (attachments, memory, the image and video levels when you can generate); call it only when an answer depends on one of those, not to start a task.\n"
+    } else {
+        ""
+    };
     let runtime_hint_block = runtime_hint
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -837,17 +923,16 @@ Tools available here:
             r#"
 ## Using tools
 - Give every call a `description` argument: one short sentence saying what this call does and why ({{"command": "cargo build", "description": "Build to check the change compiles"}}). It is the only part of the call the person sees in the interface, so write it for them.
-- Prefer a dedicated tool to the shell when one fits (read_file, grep, glob, edit_file, git); keep the shell for what only a shell can do. Commits go through `git`, never `git commit` in the shell: only the tool signs them.
 - Look narrowly before reading broadly: `list_dir`, `glob` and `grep` to find the spot, then `read_file` with `offset`/`limit` for the part you need. `read_file` returns a window by default; ask for the next window rather than the whole of a large file.
-- Calls that do not depend on each other can go in the same reply and run together. Calls that need an earlier result go one after another.
 - When you have the cause and the plan, carry it out: do not reopen questions you have already settled.
 - Identifiers (task ids, shell ids, session ids, file ids) come only from tool results or from the person. Never invent or edit one; if one fails, look it up again.
-- The tools listed are not always every tool you have. When you want something you do not see (generate an image or video, drive a browser, reach an MCP server), run `tool_search` with a few words about what you want to do, and do so before telling the person you cannot; it searches by purpose as well as by name and shows each tool's parameters. `host_capabilities` describes where you are running and what you have (attachments, memory, the image and video levels when you can generate); call it only when an answer depends on one of those, not to start a task. Call a tool only after it is listed above or shows up in `tool_search`.
-- Credentials are not yours to read. Never open the credential store (`~/.blazer/auth.json`) or print keys from the environment: whatever you print is sent to the model provider and kept in the logs. If a key is missing, tell the person which environment variable to set, or to run `/gen key <service>` (for example `/gen key fal`) in Blazer, which opens a private field; never ask them to paste a key into the chat.
+{discovery_rules}{host_capabilities_rules}- Credentials are not yours to read. Never open the credential store (`~/.blazer/auth.json`) or print keys from the environment: whatever you print is sent to the model provider and kept in the logs. If a key is missing, tell the person which environment variable to set, or to run `/gen key <service>` (for example `/gen key fal`) in Blazer, which opens a private field; never ask them to paste a key into the chat.
 - SuperShell is sequential: call `super_shell_spawn` alone, wait for its `shell_id`, then `super_shell_write`, then `super_shell_read` before deciding the next write.
 - `read_task_output`, `wait_task` and `kill_task` take background task ids, not sub-agent session ids. Sub-agent results arrive on their own as notifications; do not poll for them.
 {final_reminder}
-{install_rules}"#
+{install_rules}"#,
+            discovery_rules = discovery_rules,
+            host_capabilities_rules = host_capabilities_rules,
         )
     };
 
@@ -870,7 +955,21 @@ Current local date: {today}
     )
 }
 
-fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
+/// The guides that ride in the prompt for this tool list.
+///
+/// `acting-for-the-person` is safety text — what acting in somebody's name
+/// means, and which actions need a yes — so it goes out before the mechanic
+/// that makes it possible, whether or not the mechanic has been used yet. The
+/// rest are prose about a browser, a screen or a connector the session may
+/// never touch: 15 kB in a build that has all three, in every request of every
+/// conversation (P1, lote 115). Those travel on the first use of their tool
+/// ([`guides_for_tool`]) or with the `tool_search` that names it
+/// ([`guides_named_in`]), and always at the tail of the conversation so a
+/// cached prefix is never rewritten.
+///
+/// An agent with no `tool_search` has no door to ask for a guide, so it keeps
+/// the whole set, exactly as before.
+pub fn prompt_guides(tool_list: &[ToolType]) -> Vec<&'static str> {
     let mut guides = Vec::new();
     // Once, ahead of either guide: what a browser and a screen share is that
     // the agent acts in the person's name, so the rules on planted
@@ -879,41 +978,119 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
         .iter()
         .any(|t| is_computer_use_tool(t) || is_browser_tool(t))
     {
-        guides.push(ACTING_FOR_THE_PERSON.trim());
+        guides.push(ACTING_FOR_THE_PERSON);
+    }
+    if tool_list.contains(&ToolType::ToolSearch) {
+        return guides;
     }
     if tool_list.iter().any(is_computer_use_tool) {
-        guides.push(COMPUTER_USE_SKILL.trim());
+        guides.push(COMPUTER_USE_SKILL);
     }
     if tool_list.iter().any(is_browser_tool) {
-        guides.push(BROWSER_USE_SKILL.trim());
+        guides.push(BROWSER_USE_SKILL);
     }
     // Only when the model can actually produce a URL. Observed 2026-08-20: it
     // answered with three bare addresses, which the renderer showed as dead
     // text until asked to wrap them. The renderer now links bare URLs anyway —
     // this is about the text being readable, not about it being clickable.
     if tool_list.iter().any(is_web_tool) {
-        guides.push(WEB_LINKS_SKILL.trim());
+        guides.push(WEB_LINKS_SKILL);
     }
     if tool_list.iter().any(is_youtube_tool) {
-        guides.push(YOUTUBE_SKILL.trim());
+        guides.push(YOUTUBE_SKILL);
     }
     if tool_list.iter().any(is_storage_tool) {
-        guides.push(STORAGE_SKILL.trim());
+        guides.push(STORAGE_SKILL);
     }
     if tool_list.iter().any(is_contacts_tool) {
-        guides.push(CONTACTS_SKILL.trim());
+        guides.push(CONTACTS_SKILL);
     }
     if tool_list.iter().any(is_github_tool) {
-        guides.push(GITHUB_SKILL.trim());
+        guides.push(GITHUB_SKILL);
     }
     if tool_list.iter().any(is_figma_tool) {
-        guides.push(FIGMA_SKILL.trim());
+        guides.push(FIGMA_SKILL);
     }
     if tool_list.iter().any(is_mail_tool) {
-        guides.push(MAIL_SKILL.trim());
+        guides.push(MAIL_SKILL);
     }
+    guides
+}
+
+/// The guides a tool needs read before it is worth using, best first.
+///
+/// Empty for the tools that have none: files, shell, git, todos, plans, and
+/// everything else whose parameters say all there is to say.
+pub fn guides_for_tool(tool: &ToolType) -> Vec<&'static str> {
+    let mut guides = Vec::new();
+    if is_computer_use_tool(tool) {
+        guides.push(COMPUTER_USE_SKILL);
+    }
+    if is_browser_tool(tool) {
+        guides.push(BROWSER_USE_SKILL);
+    }
+    // A YouTube tool hands back URLs too, so the link guide rides with it.
+    if is_web_tool(tool) {
+        guides.push(WEB_LINKS_SKILL);
+    }
+    if is_youtube_tool(tool) {
+        guides.push(YOUTUBE_SKILL);
+    }
+    if is_storage_tool(tool) {
+        guides.push(STORAGE_SKILL);
+    }
+    if is_contacts_tool(tool) {
+        guides.push(CONTACTS_SKILL);
+    }
+    if is_github_tool(tool) {
+        guides.push(GITHUB_SKILL);
+    }
+    if is_figma_tool(tool) {
+        guides.push(FIGMA_SKILL);
+    }
+    if is_mail_tool(tool) {
+        guides.push(MAIL_SKILL);
+    }
+    guides
+        .into_iter()
+        .filter(|guide| !guide.trim().is_empty())
+        .collect()
+}
+
+/// The guides for whichever tools `answer` names, deduplicated, for the
+/// `tool_search` result that just introduced them: the model should not have
+/// to spend a call on a tool and *then* be told how to drive it.
+///
+/// Matched on the two shapes a search answer uses — the `name(args)` line and
+/// the `"name": "…"` of a schema — never on a bare substring, so `read_file`
+/// cannot be read out of `read_file_pages`.
+pub fn guides_named_in(answer: &str) -> Vec<&'static str> {
+    let mut guides = Vec::new();
+    for tool in ToolType::all() {
+        let line = format!("{}(", tool.name());
+        let json = format!("\"name\": \"{}\"", tool.name());
+        if !answer.contains(&line) && !answer.contains(&json) {
+            continue;
+        }
+        for guide in guides_for_tool(&tool) {
+            if !guides.contains(&guide) {
+                guides.push(guide);
+            }
+        }
+    }
+    guides
+}
+
+fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
+    let mut guides = prompt_guides(tool_list)
+        .into_iter()
+        .map(str::trim)
+        .filter(|guide| !guide.is_empty())
+        .collect::<Vec<_>>();
     // The tiers as they are when the session starts. A change later arrives
     // as a note (Agent::note_generation_tier_changes), not as a new prompt.
+    // It is not on-demand: the model has to know which tier it is buying
+    // *before* it asks for the image, not after.
     let generation = tool_list
         .iter()
         .any(|t| matches!(t, ToolType::GenerateImage | ToolType::GenerateVideo))
@@ -1101,7 +1278,18 @@ mod tests {
         assert!(tools.contains(&ToolType::GenerateImage), "{tools:?}");
         assert!(tools.contains(&ToolType::GenerateVideo), "{tools:?}");
         let prompt = build_tool_definitions(None, &tools);
-        assert!(prompt.contains("generate_image("), "listed with the tools");
+        // The tool reaches the parser and the executor — that was the bug —
+        // but since lote 115 it no longer keeps a line in the prompt: the
+        // model is told generation is one `tool_search` away, by family, and
+        // still reads the tiers it is buying before it asks for the picture.
+        assert!(
+            !prompt.contains("generate_image("),
+            "a rare tool travels behind `tool_search` now: {prompt}"
+        );
+        assert!(
+            prompt.contains("The families behind it, right now:") && prompt.contains("media"),
+            "generation is named as a family the model can search: {prompt}"
+        );
         assert!(
             prompt.contains("## Generating images and video"),
             "tiers described"
@@ -1624,7 +1812,12 @@ mod tests {
         let with_sub = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SubAgent]);
         assert!(with_sub.contains("## Delegation"));
         assert!(with_sub.contains("sub_agent_inject"));
-        assert!(with_sub.contains("swarm_spawn"));
+        // The half about swarms is gone (P6, lote 115): this build has no
+        // `swarm_spawn` in its list, so teaching it the batch call would be
+        // teaching a verb it cannot say. (`sub_agent`'s own description still
+        // says when to prefer a swarm, which is the one line worth keeping:
+        // the model has to know the other family exists to ask for it.)
+        assert!(!with_sub.contains("swarm_spawn` batch call"));
 
         let with_swarm = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SwarmSpawn]);
         assert!(with_swarm.contains("## Delegation"));
@@ -1632,6 +1825,8 @@ mod tests {
             with_swarm.contains("duplicate"),
             "relaunching beats spawning a second worker for the same job"
         );
+        // And the swap: no sub-agent in this list, so no `sub_agent_resume`.
+        assert!(!with_swarm.contains("sub_agent_resume"));
     }
 
     #[test]
@@ -1926,6 +2121,188 @@ mod tests {
         assert_eq!(
             on.contains(&ToolType::YoutubeSearch),
             crate::EXTRAS_COMPILED
+        );
+    }
+
+    /// A manifest with everything this build can offer, plus the two tools the
+    /// list is supposed to be short about.
+    fn a_tui_sized_list() -> Vec<ToolType> {
+        vec![
+            ToolType::ReadFile,
+            ToolType::EditFile,
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::TodoCreate,
+            ToolType::AskUser,
+            ToolType::SubAgent,
+            ToolType::ToolSearch,
+            ToolType::HostCapabilities,
+            ToolType::GenerateVideo,
+            ToolType::BrowserOpen,
+            ToolType::SwarmSpawn,
+            ToolType::MailWrite,
+        ]
+    }
+
+    // P2: 115 lines of prose in every request was the heaviest single block of
+    // the prompt, and most of it described tools the session would not touch.
+    // The daily set keeps its parameters; everything else is one `tool_search`
+    // away, and `## Using tools` names the families so "I cannot" is not the
+    // answer.
+    #[test]
+    fn the_list_is_the_daily_tools_and_the_families_behind_the_search() {
+        let prompt = build_tool_definitions(None, &a_tui_sized_list());
+
+        assert!(
+            prompt.contains(&ToolType::ReadFile.prompt_description()),
+            "a daily tool keeps its line and its parameters"
+        );
+        assert!(
+            !prompt.contains(&ToolType::GenerateVideo.prompt_description())
+                && !prompt.contains("generate_video("),
+            "a rare tool is not spelled out: {prompt}"
+        );
+        assert!(
+            prompt.contains("The families behind it, right now:"),
+            "the prompt names what is behind `tool_search`: {prompt}"
+        );
+        for family in ["media", "browser", "teams", "connectors"] {
+            assert!(
+                prompt.contains(family),
+                "the `{family}` family has to be named for the model to ask for it"
+            );
+        }
+    }
+
+    /// With no `tool_search` there is no door: a tool hidden from a list the
+    /// model cannot search is a tool it does not have.
+    #[test]
+    fn without_a_search_tool_every_offered_tool_keeps_its_line() {
+        let mut tools = a_tui_sized_list();
+        tools.retain(|tool| *tool != ToolType::ToolSearch);
+        let prompt = build_tool_definitions(None, &tools);
+
+        assert!(prompt.contains("generate_video("), "{prompt}");
+        assert!(!prompt.contains("The families behind it"), "{prompt}");
+        assert!(
+            !prompt.contains("run `tool_search`"),
+            "an agent without the tool is not told to use it: {prompt}"
+        );
+    }
+
+    /// Native mode sends every schema through the API: there is no list above
+    /// to describe, so the prompt must not describe one.
+    #[test]
+    fn a_native_prompt_does_not_describe_a_list_it_does_not_send() {
+        let prompt = build_tool_definitions_for_mode(None, &a_tui_sized_list(), ToolMode::Native);
+        assert!(
+            !prompt.contains("The list above is the"),
+            "native mode carries no prose list: {prompt}"
+        );
+        assert!(!prompt.contains("The families behind it"), "{prompt}");
+    }
+
+    /// P6: a swarm is a mode, and the paragraph that explains it is worth its
+    /// bytes only where `swarm_spawn` is in the list the model reads. The
+    /// subagent half of `## Delegation` stays: it is the workflow the prompt
+    /// asks for on every broad task.
+    #[test]
+    fn delegation_explains_swarms_only_where_the_model_can_see_them() {
+        let prompt = build_tool_definitions(None, &a_tui_sized_list());
+        assert!(prompt.contains("## Delegation"), "{prompt}");
+        assert!(
+            prompt.contains("work subagent-first"),
+            "the subagent half stays: {prompt}"
+        );
+        assert!(
+            !prompt.contains("swarm_spawn` batch call"),
+            "swarms travel behind `tool_search` in text mode: {prompt}"
+        );
+
+        // Native mode sends every schema, so the swarm is visible and gets
+        // explained again.
+        let native =
+            build_tool_definitions_for_mode(None, &a_tui_sized_list(), ToolMode::Native);
+        assert!(native.contains("swarm_spawn` batch call"), "{native}");
+
+        // A build with no `tool_search` also sees it.
+        let mut tools = a_tui_sized_list();
+        tools.retain(|tool| *tool != ToolType::ToolSearch);
+        let without_search = build_tool_definitions(None, &tools);
+        assert!(
+            without_search.contains("swarm_spawn` batch call"),
+            "{without_search}"
+        );
+    }
+
+    /// P1: a browser guide is worth 2.3 kB of every request whether or not the
+    /// session ever opens a page. The safety text stays; the mechanics wait for
+    /// the tool.
+    #[test]
+    fn a_guide_waits_for_its_tool_and_the_safety_text_does_not() {
+        let prompt = build_tool_definitions(None, &a_tui_sized_list());
+        assert!(
+            prompt.contains("Acting on the person's behalf"),
+            "the safety text goes out with the capability: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Browser Use Skill"),
+            "the browser guide waits for the first browser call: {prompt}"
+        );
+        assert!(
+            !prompt.contains("# Sharing links"),
+            "the link guide waits for the first tool that hands back a URL: {prompt}"
+        );
+
+        // And it is there for the tool that needs it, when it is used.
+        assert!(guides_for_tool(&ToolType::BrowserOpen)
+            .iter()
+            .any(|guide| guide.contains("Browser Use Skill")));
+        assert!(!guides_for_tool(&ToolType::ReadFile)
+            .iter()
+            .any(|guide| !guide.trim().is_empty()));
+
+        // Without `tool_search` there is nowhere to ask: the whole set rides
+        // along, as it used to.
+        let mut tools = a_tui_sized_list();
+        tools.retain(|tool| *tool != ToolType::ToolSearch);
+        let carried = build_tool_definitions(None, &tools);
+        assert!(carried.contains("Browser Use Skill"), "{carried}");
+    }
+
+    /// A `tool_search` answer that introduces a tool comes with its guide, and
+    /// only with the guide of a tool it actually named.
+    #[test]
+    fn a_search_answer_brings_the_guide_of_the_tools_it_names() {
+        let answer = "browser_open(url: str) [w]  —  Open a page\nmail_send(...)";
+        let guides = guides_named_in(answer);
+        assert!(
+            guides.iter().any(|guide| guide.contains("Browser Use Skill")),
+            "{guides:?}"
+        );
+        assert!(
+            !guides.iter().any(|guide| guide.contains("Computer Use Skill")),
+            "no screen tool was named: {guides:?}"
+        );
+        // A name that merely contains another name does not count.
+        assert!(
+            guides_named_in("read_file_pages(10)").is_empty(),
+            "`read_file_pages` is not `read_file`"
+        );
+    }
+
+    /// P4: `base.md` already says both of these, and the prompt paid for them
+    /// twice.
+    #[test]
+    fn using_tools_does_not_repeat_what_the_base_prompt_says() {
+        let prompt = build_tool_definitions(None, &a_tui_sized_list());
+        assert!(
+            !prompt.contains("Prefer a dedicated tool to the shell when one fits"),
+            "base.md already sends the model to the dedicated tool"
+        );
+        assert!(
+            !prompt.contains("Calls that do not depend on each other can go in the same reply"),
+            "base.md already batches independent calls"
         );
     }
 }
