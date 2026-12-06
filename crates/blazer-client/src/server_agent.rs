@@ -59,15 +59,26 @@ pub(crate) fn http_base(server_url: &str) -> String {
 /// watchdogs — so a single Enter rebuilt the system CA store hundreds of times
 /// (333 `rustls_platform_verifier` lines, 4 s of frozen screen, 2026-12-02).
 /// The pool is shared too, which is where the round trips speed up.
+///
+/// The credential is **both** halves: the bearer this call passes and the
+/// Cloudflare Access service token in force right now. The second one is a
+/// process global that `/server access` rewrites mid-session, and a client is
+/// born with the headers it was built with — keyed by the bearer alone, the
+/// first client built before Access was configured kept answering without the
+/// `CF-Access-*` headers (lote 121).
 pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
     use std::sync::Mutex;
-    static CACHE: std::sync::OnceLock<Mutex<Vec<(Option<String>, reqwest::Client)>>> =
+    type Key = (Option<String>, Option<blazer_common::access::AccessToken>);
+    static CACHE: std::sync::OnceLock<Mutex<Vec<(Key, reqwest::Client)>>> =
         std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    let key = token
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string);
+    let key: Key = (
+        token
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string),
+        blazer_common::access::current(),
+    );
     let mut cached = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -75,7 +86,7 @@ pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
         return client.clone();
     }
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = key.as_deref() {
+    if let Some(token) = key.0.as_deref() {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
