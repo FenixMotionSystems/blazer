@@ -221,7 +221,10 @@ mod tests {
     /// GPT-2's byte-level alphabet: the characters a byte becomes so that any
     /// byte — a broken UTF-8 sequence included — has a token of its own.
     fn byte_level_alphabet() -> Vec<(u8, String)> {
-        let mut bytes: Vec<u8> = (b'!'..=b'~').chain(0xA1..=0xAC).chain(0xAE..=0xFF).collect();
+        let mut bytes: Vec<u8> = (b'!'..=b'~')
+            .chain(0xA1..=0xAC)
+            .chain(0xAE..=0xFF)
+            .collect();
         let mut chars: Vec<u32> = bytes.iter().map(|byte| *byte as u32).collect();
         let mut extra = 0u32;
         for byte in 0..=255u8 {
@@ -260,12 +263,7 @@ mod tests {
                 serde_json::json!(alphabet.len() + offset),
             );
         }
-        let merges = serde_json::json!([
-            ["h", "e"],
-            ["he", "l"],
-            ["hel", "l"],
-            ["hell", "o"],
-        ]);
+        let merges: Vec<[&str; 2]> = vec![["h", "e"], ["he", "l"], ["hel", "l"], ["hell", "o"]];
         serde_json::json!({
             "version": "1.0",
             "truncation": null,
