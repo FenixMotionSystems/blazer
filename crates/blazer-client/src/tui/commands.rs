@@ -1443,6 +1443,12 @@ impl App {
                     self.open_cost_modal(super::app_cost_modal::CostView::Conversation)
                 }
                 Some("accounts") => self.open_cost_modal(super::app_cost_modal::CostView::Accounts),
+                // `/cost` already opens on the month, and `spend_command_with`
+                // answers both spellings; the dispatcher refused them as if
+                // they did not exist, so `/cost month` was unreachable (123).
+                Some("month") | Some("mes") => {
+                    self.open_cost_modal(super::app_cost_modal::CostView::Models)
+                }
                 Some(other) => {
                     let message = crate::tr!(self, "cmd-cost-unknown-arg", arg = other).to_string();
                     self.push_system_message(message);
@@ -2319,6 +2325,22 @@ mod argument_error_tests {
         let text = last_system_message(&app);
         assert!(text.contains("inventado"), "{text}");
         assert!(text.contains("/cost"), "{text}");
+    }
+
+    /// `/cost month` and `/cost mes` are the spellings `spend_command_with`
+    /// answers with the month report, and the screen already opens on the
+    /// month. The dispatcher refused both as if they did not exist (lote 123,
+    /// point 3), so the spelling was unreachable from the prompt.
+    #[test]
+    fn cost_month_is_a_spelling_that_opens_the_screen() {
+        for spelling in ["/cost month", "/cost mes"] {
+            let mut app = App::default();
+            app.handle_command(spelling);
+            assert!(
+                matches!(app.modal, Some(crate::tui::modals::AppModal::Cost(_))),
+                "{spelling} must open the spending screen, not answer an error"
+            );
+        }
     }
 
     #[test]
