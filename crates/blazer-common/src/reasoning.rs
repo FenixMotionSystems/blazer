@@ -344,6 +344,16 @@ impl ModeSampling {
     }
 }
 
+/// The one place Blazer departs from Qwen's card (which says `min_p` 0.0):
+/// a 5 % floor in both modes. On 06-12, in a 131k-token session on the
+/// 4-bit local quant, temperature 1.0 with no floor let rare tail tokens
+/// through: a Chinese token mid-word («分隔ores» for «separadores»), doubled
+/// letters («repasso»), a stray English word. DFlash2 was ruled out (exact
+/// verification). A floor of 5 % of the top token's probability drops that
+/// tail and leaves ordinary choices alone; it costs no speed. A request-level
+/// or profile `min_p` still wins over this.
+const QWEN4_MIN_P: f32 = 0.05;
+
 /// Qwen4's four rungs: `off`, `low`, `high`, `xhigh`. There is no `medium`.
 const QWEN4_TIERS: &[&str] = &["low", "high", "xhigh"];
 const QWEN4_CARD: ReasoningCard = ReasoningCard {
@@ -362,14 +372,14 @@ const QWEN4_CARD: ReasoningCard = ReasoningCard {
         temperature: Some(1.0),
         top_p: Some(0.95),
         top_k: Some(20),
-        min_p: Some(0.0),
+        min_p: Some(QWEN4_MIN_P),
         presence_penalty: Some(0.0),
     },
     plain: ModeSampling {
         temperature: Some(0.7),
         top_p: Some(0.8),
         top_k: Some(20),
-        min_p: Some(0.0),
+        min_p: Some(QWEN4_MIN_P),
         presence_penalty: Some(1.5),
     },
 };
@@ -1441,13 +1451,15 @@ mod tests {
         assert_eq!(thinking.temperature, Some(1.0));
         assert_eq!(thinking.top_p, Some(0.95));
         assert_eq!(thinking.top_k, Some(20));
-        assert_eq!(thinking.min_p, Some(0.0));
+        // Not the card's 0.0: a 5 % floor (06-12), see `QWEN4_MIN_P`.
+        assert_eq!(thinking.min_p, Some(0.05));
         assert_eq!(thinking.presence_penalty, Some(0.0));
 
         let plain = sampling_for_mode("qwen4-35b-a3b", false).expect("the card speaks");
         assert_eq!(plain.temperature, Some(0.7));
         assert_eq!(plain.top_p, Some(0.8));
         assert_eq!(plain.top_k, Some(20));
+        assert_eq!(plain.min_p, Some(0.05));
         assert_eq!(plain.presence_penalty, Some(1.5));
 
         // The two are not the same answer, which is the whole point.
