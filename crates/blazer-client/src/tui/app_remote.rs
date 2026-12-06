@@ -1259,7 +1259,7 @@ impl App {
     /// The address and credential the offer would travel on. `None` when there
     /// is no server to offer to — the order then says so and does nothing
     /// else, whatever the connection mode.
-    fn remote_endpoint(&self) -> Option<(String, String)> {
+    pub(super) fn remote_endpoint(&self) -> Option<(String, String)> {
         let url = self
             .connection_snapshot
             .server_url

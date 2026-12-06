@@ -51,6 +51,8 @@ pub enum AppModal {
     Cost(crate::tui::app_cost_modal::CostModal),
     KeyEntry(crate::tui::app_key_entry::KeyEntryModal),
     RemotePrompt(crate::tui::app_remote::RemotePromptModal),
+    /// A message from another machine, held until the person says yes or no.
+    PeerHeld(crate::tui::app_peers::PeerHeldModal),
 }
 
 /// P13 — theme picker with live preview. Themes themselves live in
@@ -1953,6 +1955,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
             summary_key: "help-cmd-take-summary",
             detail_key: "help-cmd-take-detail",
             command: Some("/take"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
+            title_key: "help-cmd-peers-title",
+            summary_key: "help-cmd-peers-summary",
+            detail_key: "help-cmd-peers-detail",
+            command: Some("/peers"),
         },
         HelpEntry {
             category: HelpCategory::Comando,

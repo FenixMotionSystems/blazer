@@ -13,6 +13,10 @@
 //! * the **swarm-spawn approval**: a checkbox list whose rows wrap, so a screen
 //!   row is not an item and the fixed-height geometry of the shared list does
 //!   not describe it (see `swarm_row_at`).
+//!
+//! The held message of the peers (lote 118) joins them: two rows of answers
+//! under a body that scrolls, which is exactly the shape the shared list
+//! describes.
 
 use super::modals::AppModal;
 use super::App;
@@ -36,6 +40,9 @@ fn draw(app: &mut App) {
             }
             Some(AppModal::GenerationTiers(_)) => {
                 crate::tui::app_generation_tiers_modal::render_generation_tiers_modal(f, app, &theme)
+            }
+            Some(AppModal::PeerHeld(_)) => {
+                crate::tui::app_peers::render_peer_held_modal(f, app, &theme)
             }
             _ => panic!("not one of the audited panels"),
         })
@@ -76,6 +83,25 @@ fn remote_prompt() -> AppModal {
         ],
         selected: 0,
     })
+}
+
+fn held_peer() -> AppModal {
+    use crate::tui::app_peers::PeerHeldModal;
+    AppModal::PeerHeld(PeerHeldModal {
+        id: "m-1".into(),
+        from: "casa/fix-build".into(),
+        session: "sesion-1".into(),
+        text: "traigo un parche".into(),
+        selected: 1,
+        waiting: 0,
+    })
+}
+
+fn held_selected(app: &App) -> usize {
+    match app.modal.as_ref() {
+        Some(AppModal::PeerHeld(modal)) => modal.selected,
+        _ => panic!("the held message is not open"),
+    }
 }
 
 fn remote_selected(app: &App) -> usize {
@@ -193,6 +219,46 @@ async fn the_generation_tiers_answer_the_pointer_and_one_click_changes_the_colum
     assert_eq!(tiers_row(&app), 3, "and it did not move the row off the click");
 }
 
+/// The held message says where its two rows were drawn, the pointer picks one,
+/// and a click answers what Enter answers.
+#[test]
+fn the_held_message_says_where_its_rows_were_drawn() {
+    let mut app = bare_app();
+    app.modal = Some(held_peer());
+    assert_says_where_its_rows_are(&mut app, "held message");
+}
+
+#[tokio::test]
+async fn the_held_message_answers_the_pointer_and_one_click_runs_the_row() {
+    let _home = HomeGuard::new();
+    let mut app = bare_app();
+    app.modal = Some(held_peer());
+    draw(&mut app);
+
+    let (x, y) = point_at(&app, 0);
+    assert!(app.handle_modal_hover(x, y), "the highlight follows the pointer");
+    assert_eq!(held_selected(&app), 0, "the accepting row");
+
+    let (x, y) = point_at(&app, 1);
+    app.handle_click(x, y);
+    app.answer_pending_modal_click().await;
+    assert!(app.modal.is_none(), "the click answered it");
+
+    // And it answered what Enter answers: the same row, the same words.
+    let mut by_key = bare_app();
+    by_key.modal = Some(held_peer());
+    assert!(by_key
+        .handle_modal_enter(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter
+        ))
+        .await);
+    assert_eq!(
+        last_notice(&app),
+        last_notice(&by_key),
+        "a click on a row is Enter on that row"
+    );
+}
+
 /// A long list is scrolled by the wheel; these two fit, so the notch steps the
 /// highlight instead of moving a `modal_scroll` nobody read.
 #[test]
@@ -210,6 +276,12 @@ fn the_wheel_moves_the_highlight_of_the_audited_panels() {
     draw(&mut tiers);
     assert!(tiers.wheel_modal_list(3), "the tiers own the wheel");
     assert_eq!(tiers_row(&tiers), 1);
+
+    let mut held = bare_app();
+    held.modal = Some(held_peer());
+    draw(&mut held);
+    assert!(held.wheel_modal_list(-3), "the held message owns the wheel");
+    assert_eq!(held_selected(&held), 0, "and the notch steps its answers");
 }
 
 /// A click outside is the way out of both, as it is of every other picker.
@@ -230,5 +302,14 @@ fn a_click_outside_closes_the_audited_panels() {
     assert!(
         tiers.modal.is_none(),
         "generation tiers: a click outside saves and closes"
+    );
+
+    let mut held = bare_app();
+    held.modal = Some(held_peer());
+    draw(&mut held);
+    held.handle_click(0, 0);
+    assert!(
+        held.modal.is_none(),
+        "held message: a click outside closes it and answers nothing"
     );
 }

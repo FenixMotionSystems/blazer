@@ -259,6 +259,22 @@ async fn new_with_the_remote_prompt_open_is_never_sent_as_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn new_with_the_held_peer_screen_open_is_never_sent_as_text() {
+    let mut app = app_with_composer_new();
+    // A message from another machine waiting for the person's yes: two rows,
+    // and Enter answers one of them.
+    app.modal = Some(AppModal::PeerHeld(crate::tui::app_peers::PeerHeldModal {
+        id: "m-1".into(),
+        from: "casa/fix-build".into(),
+        session: "sesion-1".into(),
+        text: "traigo un parche".into(),
+        selected: 1,
+        waiting: 0,
+    }));
+    enter_never_sends_new_as_text(&mut app, "PeerHeld").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_with_the_tools_modal_open_is_never_sent_as_text() {
     let mut app = app_with_composer_new();
     app.modal = Some(AppModal::Tools(ToolsModal { selected: 0 }));

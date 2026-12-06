@@ -1033,6 +1033,30 @@ remote-prompt-folder-here = Seguir en { $folder }
 remote-prompt-folder-manual = Otra carpeta, escrita a mano (`/remote folder <ruta>`)
 remote-prompt-keys = ↑↓ elegir · Enter confirmar · Esc cerrar. Las órdenes siguen valiendo.
 remote-prompt-closed = Nada cambió. La misma respuesta, escrita: `/take yes` o `/remote folder <ruta>`.
+peer-held-notice-title = Mensaje de otra máquina
+peer-held-notice-body = { $from } quiere hablar con «{ $session }». `/peers` para verlo y decidir.
+peer-held-notice-more = { $count } mensajes de otras máquinas esperando tu sí. `/peers` los enseña uno a uno.
+
+cmddesc-peers = Mensajes de otras máquinas esperando tu sí (/peers)
+peer-held-title = Mensaje de otra máquina
+peer-held-from = De { $from } · para «{ $session }»
+peer-held-accept = Aceptar y entregar
+peer-held-reject = Rechazar y avisar al remitente
+peer-held-keys = ↑↓ elegir · Enter confirmar · PgUp/PgDn leer · Esc cerrar y dejarlo esperando
+peer-held-keys-more = ↑↓ elegir · Enter confirmar · PgUp/PgDn leer · Esc cerrar. Y { $count } más esperando.
+peer-held-accepted = Entregado a «{ $session }»: lo leerá entre dos herramientas.
+peer-held-accepted-woken = Entregado a «{ $session }», que estaba parada: empieza un turno.
+peer-held-refused = No ha entrado: { $reason }
+peer-held-gone = Ese mensaje ya no estaba esperando.
+peer-held-rejected = Rechazado. Avisando a { $from } de que no ha entrado.
+peer-held-reply = Rechacé tu mensaje para «{ $session }»: aquí no entra sin un sí de la persona. No lo repitas.
+peer-held-told = { $from } ya sabe que su mensaje no ha entrado.
+peer-held-not-told = No he podido avisar a { $from }: { $reason }. El mensaje no ha entrado igualmente.
+peer-held-no-server = no hay servidor con el que avisar
+peer-held-closed = Sigue esperando: `/peers` lo vuelve a abrir.
+peers-none = No hay ningún mensaje de otra máquina esperando tu sí.
+peers-unknown = No hay ningún mensaje esperando con ese id.
+peers-usage = Uso: `/peers` para verlos, `/peers accept [id]` o `/peers reject [id]`.
 
 local-take-waiting = Pidiendo el control a la otra ventana… esperando a que suelte la sesión.
 local-take-taken = Sesión tomada: sigues aquí y se lee del disco lo que ya estaba hecho.
@@ -1493,6 +1517,9 @@ help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.
 help-cmd-fork-detail = Crea una sesión nueva con un id nuevo y copia en ella el historial, el título y los ajustes (modelo, proveedor, modo, pensamiento) de la que tienes delante, y la abre. La original se queda como está, en la lista de sesiones. Con `/fork <nombre>` la copia nace con ese título, fijado para que el titulado automático no lo pise. No es `/rewind`: el punto de partida es el final de ahora, no un mensaje anterior.
 
+help-cmd-peers-title = /peers
+help-cmd-peers-summary = Los mensajes que otras máquinas quieren dejar aquí, esperando tu sí.
+help-cmd-peers-detail = Con `[peers] remote = "ask"` en `client.toml` (lo que viene de fábrica), un mensaje de otra máquina no entra: se queda retenido y esta pantalla lo enseña, con la máquina y la sesión de donde viene y lo que dice. «Aceptar y entregar» lo mete en la conversación como mensaje de ese par, marcado como suyo; el agente lo lee entre dos herramientas, nunca a mitad de un comando, y no puede aprobar permisos ni cambiar el modo. «Rechazar» lo descarta y avisa al remitente con una respuesta, para que no se quede esperando. Esc cierra y lo deja esperando: `/peers` lo vuelve a abrir. Con `remote = "allow"` entran solos; con `off` ni se retienen. También se contestan escritos: `/peers accept [id]` y `/peers reject [id]`.
 help-cmd-take-title = /take
 help-cmd-take-summary = Tomar esta sesión para esta ventana o este equipo.
 help-cmd-take-detail = El traspaso de una sesión es cosa de la sesión, no del control remoto: se pide con `/take`. Entre dos ventanas del mismo PC, la otra suelta la sesión y esta pasa a escribirla; entre dos equipos, el servidor pide a la dueña que suelte y suba lo último que tenía, y esta se trae esa copia. Si la dueña no está conectada no hay a quién preguntar: el primer `/take` dice quién la tiene y desde cuándo, y `/take yes` la toma con lo último que subió (si le quedaba trabajo sin subir, se queda allí aparte). Solo la dueña puede ofrecer una sesión en remoto; pedir el traspaso lo puede hacer cualquiera que vea la copia.

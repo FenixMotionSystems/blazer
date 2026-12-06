@@ -498,6 +498,12 @@ impl App {
                 let len = m.choices.len();
                 wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta)
             }
+            // The held message: two rows that fit, so the notch steps the
+            // answer instead of moving a window nobody reads.
+            Some(AppModal::PeerHeld(m)) => {
+                let len = crate::tui::app_peers::PeerHeldChoice::ALL.len();
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta)
+            }
             Some(AppModal::GenerationTiers(m)) => {
                 let len = m.rows();
                 wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta)
