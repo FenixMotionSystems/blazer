@@ -4,8 +4,9 @@
 //! so the reviewer is built here too: direct mode dials the chosen provider's
 //! `/v1/systemone`, server mode posts to the server's `/api/decision` route
 //! (the server is the model hub — the decision model's credentials stay there).
-//! No row configured means no reviewer, which keeps exactly the behaviour of
-//! before P4: a High action in `auto` passes.
+//! No row configured means no reviewer, and then `auto` does not pass a High
+//! action: it asks the person, the row `edit` has for that level (§5.6 of lot
+//! 104's report, decided 06-12).
 
 use std::sync::Arc;
 
@@ -91,7 +92,7 @@ impl ActionReviewer for SystemOneReviewer {
 /// The reviewer this turn's agent gets, from the two things that decide it:
 /// the `[workloads]` row in direct mode, and the server's own decision route in
 /// server mode. `None` means "no reviewer configured" — the caller injects
-/// nothing and `auto` keeps the pre-P4 behaviour.
+/// nothing and `auto` asks the person for what it cannot have reviewed.
 ///
 /// Pure on purpose (no file reads, no network): the wire is exercised by the
 /// tests in this module against a local listener.

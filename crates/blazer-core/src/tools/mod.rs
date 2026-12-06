@@ -194,8 +194,8 @@ use blazer_extras::{contacts, figma, github, mail, storage, youtube};
 pub use ask_user::*;
 pub use bash::*;
 pub use bash_classifier::{
-    classify_bash_command, classify_bash_command_in, decision_for, risk_warning, Decision,
-    RiskContext, RiskLevel,
+    classify_bash_command, classify_bash_command_in, decision_for, decision_without_a_reviewer,
+    risk_warning, Decision, RiskContext, RiskLevel,
 };
 pub use file::*;
 pub use image::*;
@@ -502,6 +502,16 @@ impl HostPathPolicy {
         self.surface.as_deref() == Some("web")
     }
 
+    /// Whether a `workspace_exec` on this host is contained by the server's
+    /// runner. The web surface is the one the runner serves — bubblewrap when
+    /// the server has it, a constrained process rooted in the session workspace
+    /// when it does not — and it approves its commands on purpose. Every other
+    /// surface would run the command with the process's own permissions, so it
+    /// has to be graded (lote 114, §5.3).
+    fn commands_run_in_the_jail(&self) -> bool {
+        self.is_web_surface()
+    }
+
     fn read_roots(&self) -> Vec<PathBuf> {
         [
             self.repo_dir.clone(),
@@ -766,6 +776,42 @@ fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
         text.clone()
     } else {
         "sin mensaje / no message".to_string()
+    }
+}
+
+/// Lote 114, §5.3 — the one question that separates a `workspace_exec` the
+/// jail already contains (the web surface, with bubblewrap) from every other
+/// place a command runs with the process's own permissions.
+#[cfg(test)]
+mod server_jail_tests {
+    use super::*;
+
+    fn policy(surface: &str) -> HostPathPolicy {
+        let manifest = serde_json::json!({
+            "runtime": { "surface": surface, "workload": "coding" },
+            "workspace": { "root": "/tmp/blazer-jail-test" }
+        })
+        .to_string();
+        HostPathPolicy::from_manifest(Some(&manifest)).expect("a manifest")
+    }
+
+    /// The web surface is the jail. Everything else — the TUI, an MCP or CLI
+    /// host — runs the command with its own permissions, so it is graded.
+    #[test]
+    fn only_the_web_surface_is_the_jail() {
+        assert!(
+            policy("web").commands_run_in_the_jail(),
+            "the web's commands run in the runner"
+        );
+        assert!(
+            !policy("tui").commands_run_in_the_jail(),
+            "the TUI executes on the person's machine"
+        );
+        assert!(!policy("mcp").commands_run_in_the_jail());
+        assert!(
+            HostPathPolicy::from_manifest(None).is_none(),
+            "no manifest is the TUI: no jail"
+        );
     }
 }
 
@@ -1455,6 +1501,17 @@ impl ToolExecutor {
     pub fn is_web_surface(&self) -> bool {
         HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
             .map_or(false, |policy| policy.is_web_surface())
+    }
+
+    /// Whether this host's `workspace_exec` runs inside the server's own jail.
+    ///
+    /// It is the line the design draws for that tool (lote 104, §5.3): a
+    /// command the runner's bubblewrap already contains does not need a risk
+    /// level — the web chat approves it on purpose — and a command that runs
+    /// with the process's own permissions does.
+    pub fn runs_in_the_server_jail(&self) -> bool {
+        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+            .map_or(false, |policy| policy.commands_run_in_the_jail())
     }
 
     /// Where this run lives, for the spending ledger: what the host said (the

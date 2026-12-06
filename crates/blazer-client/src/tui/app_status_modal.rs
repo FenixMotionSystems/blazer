@@ -809,6 +809,10 @@ mod tests {
             screen.contains("Revisor del modo auto: no"),
             "no reviewer must be stated, not omitted: {screen:?}"
         );
+        assert!(
+            screen.contains("las acciones de riesgo alto te preguntan a ti"),
+            "and it says what auto does instead of reviewing: {screen:?}"
+        );
 
         if let Some(AppModal::Status(modal)) = app.modal.as_mut() {
             modal.report.reviewer = Some("d1-2B".to_string());
@@ -831,6 +835,28 @@ mod tests {
             "the same row in English: {screen:?}"
         );
         assert!(screen.contains("session blocks: 4"), "{screen:?}");
+    }
+
+    /// §5.6 of lot 104's report, decided 06-12: with no reviewer, `auto` asks
+    /// what it would have reviewed, so `/status` says so where the missing
+    /// reviewer is named — the person reading it is the one who will be asked.
+    #[test]
+    fn the_status_row_says_that_auto_without_a_reviewer_asks_you() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 120, 44);
+        assert!(
+            screen.contains("las acciones de riesgo alto te preguntan a ti, como en edit"),
+            "{screen:?}"
+        );
+
+        app.lang = crate::tui::i18n::lang_en();
+        let (screen, _) = render_status(&mut app, 120, 44);
+        assert!(
+            screen.contains("high-risk actions ask you, as in edit"),
+            "{screen:?}"
+        );
     }
 
     /// The report reads the counters the agent persists, so `/status` and the

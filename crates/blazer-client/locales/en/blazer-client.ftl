@@ -49,7 +49,7 @@ status-auto-jail-off = AUTO jail: turned off by hand (BLAZER_AUTO_JAIL=off)
 
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
-status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
+status-auto-reviewer-none = Auto-mode reviewer: no · high-risk actions ask you, as in edit · session blocks: { $blocks }
 
 # The /status portrait (app_status_modal.rs). The column padding
 # ({s:<11}, {label:<16}) is layout and lives in the code, not here.

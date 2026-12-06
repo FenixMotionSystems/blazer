@@ -644,8 +644,9 @@ impl AgentBuilder {
         self
     }
 
-    /// The `auto`-mode reviewer (P4), injected by the surface. Unset keeps the
-    /// pre-P4 behaviour: a High action in `auto` passes without a review.
+    /// The `auto`-mode reviewer (P4), injected by the surface. Unset means
+    /// there is nobody to review: a High action in `auto` asks the person, the
+    /// row `edit` has for that level (§5.6 of lot 104's report, 06-12).
     pub fn action_reviewer(mut self, reviewer: Arc<dyn crate::reviewer::ActionReviewer>) -> Self {
         self.action_reviewer = Some(reviewer);
         self

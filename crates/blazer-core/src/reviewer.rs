@@ -307,7 +307,7 @@ fn child_verdict_from_response(
 pub enum ReviewOutcome {
     /// Run it without asking the person. The origin labels the approval for
     /// the record ("approved_by_reviewer", or the unchanged mode origin when
-    /// no reviewer is configured).
+    /// the mode itself allowed the call).
     Allow { origin: String },
     /// Do not run it; this reason is the tool's result, so the model can find
     /// another path.

@@ -48,7 +48,7 @@ status-auto-jail-off = Jaula de AUTO: apagada a mano (BLAZER_AUTO_JAIL=off)
 
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
-status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
+status-auto-reviewer-none = Revisor del modo auto: no · las acciones de riesgo alto te preguntan a ti, como en edit · bloqueos de la sesión: { $blocks }
 
 # El retrato de /status (app_status_modal.rs). El relleno de las columnas
 # ({s:<11}, {label:<16}) es maquetación y vive en el código, no en el catálogo.

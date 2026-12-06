@@ -600,7 +600,7 @@ pub struct ServerBackendStateView {
     #[serde(default)]
     pub configured_title_model: Option<String>,
     /// The `auto`-mode reviewer's route (P4). `None` on a server with no
-    /// decision provider — which is also "no reviewer", the pre-P4 behaviour.
+    /// decision provider — which is also "no reviewer": `auto` asks the person.
     #[serde(default)]
     pub configured_decision_provider_id: Option<String>,
     #[serde(default)]

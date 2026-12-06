@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -180,6 +180,10 @@ pub struct SuperShellHandle {
     pub owner: Option<String>,
     /// Ordered list of commands sent to this shell
     pub exec_index: Arc<Mutex<Vec<ExecEntry>>>,
+    /// The half-typed line: what has been sent since the last Enter. The risk
+    /// classifier reads it, so a line split across two writes is graded as one
+    /// (lote 114, §5.3).
+    pub typed: Arc<Mutex<TypedLine>>,
     /// Set when blocking detector fires; cleared when SuperShellWrite is called
     pub waiting_for_input: Arc<AtomicBool>,
     /// Custom patterns to watch for in output. When matched, triggers an active
@@ -454,6 +458,7 @@ async fn spawn_supershell_in_pty(
         started_at: Utc::now(),
         owner,
         exec_index: Arc::clone(&exec_index),
+        typed: Arc::new(Mutex::new(TypedLine::default())),
         waiting_for_input: Arc::clone(&waiting_for_input),
         watch_patterns: Arc::new(Mutex::new(Vec::new())),
         stdin_writer: Arc::new(Mutex::new(writer)),
@@ -562,6 +567,217 @@ pub fn submitted_text(text: &str, submit: bool) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// What has been typed into a shell since the last Enter, as far as SuperShell
+/// can tell.
+///
+/// A shell takes keystrokes, not commands. `super_shell_write` may type half a
+/// line and press Enter in a later call, so the line that will run is the one
+/// typed before it plus the one this write carries — and that whole line is
+/// what the classifier grades. `unclear` means a key moved the cursor or asked
+/// the shell to complete text SuperShell never wrote (an arrow, a Tab): the
+/// buffer is no longer the line, and the caller grades it as hidden.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypedLine {
+    text: String,
+    unclear: bool,
+}
+
+/// What one write does to the shell: nothing runs yet, or the line (or lines)
+/// it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteRuns {
+    Nothing,
+    Runs {
+        line: String,
+        unclear: bool,
+    },
+}
+
+impl TypedLine {
+    /// The line this write runs, and the line the shell is left with.
+    ///
+    /// `wire` is the text exactly as it goes to the terminal, Enter included
+    /// (LF on Unix, CR on Windows — both end a line here). `answering` is
+    /// whether the shell's last line is a question: then the first line of this
+    /// write is the answer to it, not command text, and it is not kept — a
+    /// password must not sit in a buffer the reviewer or the session record
+    /// could read.
+    pub fn after_write(&self, wire: &str, answering: bool) -> (WriteRuns, TypedLine) {
+        let mut line = if answering {
+            String::new()
+        } else {
+            self.text.clone()
+        };
+        let mut line_unclear = !answering && self.unclear;
+        let mut runs: Vec<String> = Vec::new();
+        let mut unclear = false;
+        // Only the first line of a write can be the answer to a question.
+        let mut first_line = true;
+
+        for piece in wire.split_inclusive(['\n', '\r']) {
+            let ends_the_line = piece.ends_with('\n') || piece.ends_with('\r');
+            let body = if ends_the_line {
+                &piece[..piece.len() - 1]
+            } else {
+                piece
+            };
+            let this_line_is_an_answer = answering && first_line;
+
+            if !this_line_is_an_answer {
+                // An escape sequence is a key of its own (an arrow, Home, a
+                // function key): it moved the cursor, so the line is not ours
+                // any more. The sequence's own bytes are not text.
+                if body.contains('\u{1b}') {
+                    line_unclear = true;
+                }
+                for ch in strip_ansi(body).chars() {
+                    match ch {
+                        // Ctrl-C abandons what was half typed; Ctrl-D closes
+                        // the shell. Neither runs anything.
+                        '\u{3}' | '\u{4}' => {
+                            line.clear();
+                            line_unclear = false;
+                        }
+                        // The one edit we can follow: one character back.
+                        '\u{7f}' | '\u{8}' => {
+                            line.pop();
+                        }
+                        // The shell completed text we never wrote.
+                        '\t' => line_unclear = true,
+                        ch if ch.is_control() => line_unclear = true,
+                        ch => line.push(ch),
+                    }
+                }
+            }
+
+            if ends_the_line {
+                if !this_line_is_an_answer && (line_unclear || !line.trim().is_empty()) {
+                    runs.push(std::mem::take(&mut line));
+                    unclear |= line_unclear;
+                } else {
+                    line.clear();
+                }
+                line_unclear = false;
+                first_line = false;
+            }
+        }
+
+        let runs = if runs.is_empty() {
+            WriteRuns::Nothing
+        } else {
+            WriteRuns::Runs {
+                line: runs.join("\n"),
+                unclear,
+            }
+        };
+        (
+            runs,
+            TypedLine {
+                text: line,
+                unclear: line_unclear,
+            },
+        )
+    }
+}
+
+impl WriteRuns {
+    /// The level of the line this write runs: the classifier's own, and at
+    /// least `High` when the line could not be read. What hides itself is
+    /// graded up — the design's own rule for `powershell -EncodedCommand` and
+    /// `base64 -d | sh`, and an arrow key is the same move: a command written
+    /// where the classifier cannot see it.
+    pub fn risk(&self, workspace_root: Option<&Path>) -> Option<crate::tools::RiskLevel> {
+        use crate::tools::RiskLevel;
+        match self {
+            WriteRuns::Nothing => None,
+            WriteRuns::Runs { line, unclear } => {
+                let level = crate::tools::classify_bash_command_in(line, workspace_root, None);
+                Some(if *unclear {
+                    level.max(RiskLevel::High)
+                } else {
+                    level
+                })
+            }
+        }
+    }
+}
+
+/// Whether a line, the last the shell wrote, asks for an **answer** — a
+/// password, a `[y/N]`, a `Continue?` — instead of the rest of a command.
+///
+/// Two kinds of line are the shell talking to itself, not asking: its own
+/// prompt (a bare `$ `, `# `, `❯`) and SuperShell's own `[EXEC …]` marker. And
+/// the continuation prompt is the opposite of an answer: bash's `> ` and
+/// PowerShell's `>> ` mean the command is half sent, so what is typed there is
+/// still command text and must be graded.
+fn asks_for_an_answer(line: &str, executions: &[ExecEntry]) -> bool {
+    let clean = strip_ansi(line);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || trimmed.ends_with('>') {
+        return false;
+    }
+    line_waits_for_input(&clean, executions)
+}
+
+/// Whether the shell's last line is a question it wants an answer to.
+///
+/// Read from the shell's own log: the PTY echo is the only place a prompt
+/// exists, and the tool has no other way to know that `sudo` is now asking for
+/// a password. An answer to that question is neither graded nor kept, which is
+/// what keeps a password out of a reviewer's request and out of the session
+/// record.
+async fn the_shell_is_asking(handle: &SuperShellHandle) -> bool {
+    let Ok(log) = tokio::fs::read_to_string(&handle.log_path).await else {
+        return false;
+    };
+    let last = log
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    if is_exec_marker(last) {
+        return false;
+    }
+    let executions = handle
+        .exec_index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    asks_for_an_answer(last, &executions)
+}
+
+/// The level a `super_shell_write` will be judged by: the line it runs, with
+/// the half-typed line before it. `None` when nothing runs yet (a partial line,
+/// an answer to a question the shell is asking) and when the shell is not there
+/// to ask — that write fails on its own.
+pub async fn write_risk(
+    shell_id: &str,
+    text: &str,
+    submit: bool,
+    workspace_root: Option<&Path>,
+) -> Option<crate::tools::RiskLevel> {
+    let handle = global_shell_registry().get(shell_id)?;
+    let answering = the_shell_is_asking(&handle).await;
+    let wire = submitted_text(text, submit);
+    let typed = handle
+        .typed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (runs, _) = typed.after_write(&wire, answering);
+    runs.risk(workspace_root)
+}
+
+/// Keep what this write typed. The write and the risk read share one function
+/// (`TypedLine::after_write`), so what is graded and what the shell remembers
+/// cannot drift apart.
+async fn note_what_was_typed(handle: &SuperShellHandle, wire: &str) {
+    let answering = the_shell_is_asking(handle).await;
+    let mut typed = handle.typed.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, next) = typed.after_write(wire, answering);
+    *typed = next;
+}
+
 /// Write text to a running shell's stdin.
 /// If text ends with '\n' (i.e., a submitted command), inserts an execution
 /// marker into the log and records it in exec_index. Clears waiting_for_input.
@@ -650,6 +866,7 @@ pub async fn supershell_write(
             writer.write_all(wire_text.as_bytes())?;
             writer.flush()?;
         }
+        note_what_was_typed(&handle, text).await;
 
         Ok(format!(
             "Written to shell {} (exec #{}).",
@@ -662,6 +879,7 @@ pub async fn supershell_write(
             writer.write_all(text.as_bytes())?;
             writer.flush()?;
         }
+        note_what_was_typed(&handle, text).await;
         Ok(format!(
             "Written {} bytes to shell {}.",
             text.len(),
@@ -1876,6 +2094,238 @@ mod tests {
         assert_eq!(
             exited.state(),
             Some(SuperShellState::Exited { exit_code: 1 })
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Lote 114, §5.3 — the line a write runs, which is what the classifier
+    // grades. A live terminal takes keystrokes, not commands: nothing runs
+    // until the Enter, and the line is read as one piece with what was already
+    // typed. These are the cases the brief named when it said «supershell es
+    // tricky».
+    // -----------------------------------------------------------------------
+
+    /// Typing is not running. The Enter is what submits, and it submits the
+    /// whole line, including the half that arrived in an earlier write.
+    #[test]
+    fn nothing_runs_until_the_enter_and_then_the_whole_line_runs() {
+        let (runs, typed) = TypedLine::default().after_write("echo hola", false);
+        assert_eq!(runs, WriteRuns::Nothing, "typing is not running");
+
+        let (runs, typed) = typed.after_write("\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "echo hola".into(),
+                unclear: false,
+            }
+        );
+        assert_eq!(
+            typed,
+            TypedLine::default(),
+            "the line ran: the shell is back at its prompt"
+        );
+    }
+
+    /// `sudo` and its order typed as two writes is one line, and it is graded
+    /// as one: never the half that arrived first.
+    #[test]
+    fn a_line_split_across_writes_is_graded_as_one_line() {
+        let (runs, typed) = TypedLine::default().after_write("sudo ", false);
+        assert_eq!(runs, WriteRuns::Nothing);
+        let (runs, _) = typed.after_write("rm -rf /", false);
+        assert_eq!(runs, WriteRuns::Nothing, "still typing");
+        let (runs, _) = typed.after_write("rm -rf /\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "sudo rm -rf /".into(),
+                unclear: false,
+            }
+        );
+    }
+
+    /// An Enter of its own submits what was typed before it: the write that
+    /// presses Enter may carry no text at all.
+    #[test]
+    fn a_bare_enter_submits_what_was_typed_before_it() {
+        let (_, typed) = TypedLine::default().after_write("sudo rm -rf /", false);
+        let (runs, _) = typed.after_write("\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "sudo rm -rf /".into(),
+                unclear: false,
+            }
+        );
+    }
+
+    /// Ctrl-C abandons the line: nothing runs, and the abandoned half is
+    /// forgotten, so the next Enter finds no order waiting.
+    #[test]
+    fn ctrl_c_abandons_what_was_typed() {
+        let (_, typed) = TypedLine::default().after_write("sudo ", false);
+        let (runs, typed) = typed.after_write("\u{3}", false);
+        assert_eq!(runs, WriteRuns::Nothing, "Ctrl-C runs nothing");
+        assert_eq!(
+            typed,
+            TypedLine::default(),
+            "the abandoned line is forgotten"
+        );
+        let (runs, _) = typed.after_write("\n", false);
+        assert_eq!(runs, WriteRuns::Nothing, "there is nothing left to run");
+    }
+
+    /// An arrow recalls history and a Tab completes text we never wrote: the
+    /// line is no longer what SuperShell typed, and it says so.
+    #[test]
+    fn an_edit_key_or_a_completion_makes_the_line_unreadable() {
+        // Up arrow: a command from the shell's history, which we cannot see.
+        let (runs, typed) = TypedLine::default().after_write("\u{1b}[A", false);
+        assert_eq!(runs, WriteRuns::Nothing);
+        assert!(typed.unclear, "an arrow key leaves the line unreadable");
+        let (runs, _) = typed.after_write("\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: String::new(),
+                unclear: true,
+            }
+        );
+
+        // Tab: the shell completes `rm -rf /ho` into something we did not write.
+        let (runs, _) = TypedLine::default().after_write("rm -rf /ho\tme\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "rm -rf /home".into(),
+                unclear: true,
+            }
+        );
+    }
+
+    /// Backspace is the one edit we can follow: it takes one character back,
+    /// so a typo does not turn a line into an unknown one.
+    #[test]
+    fn a_backspace_takes_one_character_back() {
+        // `sudp`, one backspace, `o ls`: the line is `sudo ls`, not a mystery.
+        let (_, typed) = TypedLine::default().after_write("sudp", false);
+        let (_, typed) = typed.after_write("\u{7f}", false);
+        let (runs, _) = typed.after_write("o ls\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "sudo ls".into(),
+                unclear: false,
+            }
+        );
+    }
+
+    /// A question gets an answer, not a command. The answer is not kept — a
+    /// password must not sit in a buffer that a reviewer or the session record
+    /// could read — and it runs nothing.
+    #[test]
+    fn an_answer_to_a_question_is_neither_kept_nor_graded() {
+        for answer in ["hunter2\n", "y\n"] {
+            let (runs, typed) = TypedLine::default().after_write(answer, true);
+            assert_eq!(runs, WriteRuns::Nothing, "{answer:?} is an answer");
+            assert_eq!(
+                typed,
+                TypedLine::default(),
+                "the answer is not remembered: {answer:?}"
+            );
+        }
+    }
+
+    /// Only the line the question asked for is an answer: a second line in the
+    /// same write is command text again.
+    #[test]
+    fn the_second_line_of_an_answer_write_is_a_command_again() {
+        let (runs, _) = TypedLine::default().after_write("hunter2\nls\n", true);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "ls".into(),
+                unclear: false,
+            }
+        );
+    }
+
+    /// What is a question and what is the shell talking to itself. The
+    /// continuation prompt matters most: at `> ` what is typed is still the
+    /// rest of a command and has to be graded.
+    #[test]
+    fn the_shell_asks_for_an_answer_and_not_for_the_rest_of_a_command() {
+        let asks = |line: &str| asks_for_an_answer(line, &[]);
+        assert!(asks("[sudo] password for sol: "));
+        assert!(asks("Do you want to continue? [Y/n] "));
+        assert!(asks("Enter passphrase for key: "));
+        // The shell's own prompt: the next thing typed is an order.
+        assert!(!asks("bash-5.3$ "));
+        assert!(!asks("ana@casa:~/src$ "));
+        assert!(!asks("C:\\Users\\ana>"));
+        // PS2, and PowerShell's `>> `: the rest of a command, still graded.
+        assert!(!asks("> "));
+        assert!(!asks(">> "));
+        // A full-screen program repaints over the line; its status bar is not
+        // a question, so what is typed goes in as text (unknown → Medium).
+        assert!(!asks("\"nota.txt\" 10L, 200B"));
+        // SuperShell's own bookkeeping, while an order runs.
+        assert!(!asks("[EXEC 1 | 2026-12-06T10:00:00Z | echo listo]"));
+        // The echo of an order that itself ends like a question is the order,
+        // not a question about it.
+        let executions = vec![ExecEntry {
+            number: 1,
+            line: 0,
+            command: "echo Proceed?".to_string(),
+            timestamp: chrono::Utc::now(),
+        }];
+        assert!(!asks_for_an_answer("bash-5.3$ echo Proceed?", &executions));
+    }
+
+    /// The level a write carries: the line's own, and at least `High` when the
+    /// line could not be read. What hides itself is graded up, like
+    /// `powershell -EncodedCommand` in the design's own table.
+    #[test]
+    fn the_level_of_a_write_is_the_level_of_the_line_it_runs() {
+        let workspace = std::path::Path::new("/home/ana/proyecto");
+        let level = |wire: &str, answering: bool| {
+            TypedLine::default()
+                .after_write(wire, answering)
+                .0
+                .risk(Some(workspace))
+        };
+        let same_as_the_classifier = |line: &str| {
+            Some(crate::tools::classify_bash_command_in(
+                line,
+                Some(workspace),
+                None,
+            ))
+        };
+
+        assert_eq!(level("echo hola", false), None, "typing runs nothing");
+        assert_eq!(level("y\n", true), None, "an answer runs nothing");
+        for line in ["ls -la", "rm nota.txt", "git push", "sudo apt update"] {
+            assert_eq!(
+                level(&format!("{line}\n"), false),
+                same_as_the_classifier(line),
+                "a write is graded exactly like the same line through bash: {line}"
+            );
+        }
+        assert_eq!(
+            level("sudo apt update\n", false),
+            Some(crate::tools::RiskLevel::Critical),
+            "sudo is critical in the table"
+        );
+        assert_eq!(
+            level("\u{1b}[A\n", false),
+            Some(crate::tools::RiskLevel::High),
+            "a line we cannot read is at least High"
+        );
+        // A line that is both hidden and dangerous keeps the worse level.
+        assert_eq!(
+            level("sudo \u{1b}[A\n", false),
+            Some(crate::tools::RiskLevel::Critical)
         );
     }
 }

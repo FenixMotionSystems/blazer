@@ -238,8 +238,9 @@ pub struct Agent {
     /// next message says it. The reads-before-concluding note is for the first
     /// kind only.
     concludes_once: bool,
-    /// The `auto`-mode reviewer (P4), injected by the surface. `None` keeps the
-    /// pre-P4 behaviour: a High action in `auto` passes without a review.
+    /// The `auto`-mode reviewer (P4), injected by the surface. `None` means
+    /// there is nobody to review: a High action in `auto` asks the person, the
+    /// row `edit` has for that level (§5.6 of lot 104's report, 06-12).
     action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
     /// Block counters, loaded from the session sidecar and updated in place so
     /// escalation survives the per-turn rebuilds.
@@ -2148,10 +2149,15 @@ impl Agent {
     ///
     /// It sees the person's own messages from this session (trimmed) and the
     /// tool call; never tool results, so a hostile file or page cannot steer
-    /// the verdict. No reviewer configured keeps today's behaviour (the action
-    /// passes); a failed or silent reviewer fails closed to the person; after
-    /// three consecutive blocks (or twenty in the session) the next action goes
-    /// to the person instead. Every verdict lands in the session record.
+    /// the verdict. A failed or silent reviewer fails closed to the person;
+    /// after three consecutive blocks (or twenty in the session) the next action
+    /// goes to the person instead. Every verdict lands in the session record.
+    ///
+    /// With no reviewer at all the answer is the person's too (§5.6 of lot 104's
+    /// report, decided 06-12): the run loop never asks this question without one
+    /// (`decision_without_a_reviewer` already turned `Review` into `Ask`), so
+    /// reaching here means a caller forgot, and a silent allow would be the
+    /// wrong answer for a promise nobody is keeping.
     async fn auto_review(
         &mut self,
         tool_name: &str,
@@ -2159,9 +2165,7 @@ impl Agent {
     ) -> crate::reviewer::ReviewOutcome {
         use crate::reviewer::ReviewOutcome;
         let Some(reviewer) = self.action_reviewer.clone() else {
-            return ReviewOutcome::Allow {
-                origin: format!("autoapproved_by_mode:{}", self.permission_mode.as_str()),
-            };
+            return ReviewOutcome::AskPerson;
         };
         if self.reviewer_state.should_escalate() {
             self.reviewer_state.record_escalation();
