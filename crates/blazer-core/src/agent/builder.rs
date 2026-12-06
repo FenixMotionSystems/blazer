@@ -129,6 +129,10 @@ pub struct AgentBuilder {
     /// The configuration designer's workbench (lote 40): `probe_provider` and
     /// the three draft tools run against these two files and this session.
     config_desk: Option<Arc<crate::agent::config_designer::Desk>>,
+    /// Where `read_config` reads Blazer's own settings (lote 135b). The surface
+    /// that owns the session fills it; without one the tool is not offered and,
+    /// if it is called anyway, it says so.
+    config_keys_desk: Option<Arc<dyn crate::tools::config::ConfigDesk>>,
     /// A trial run of a draft agent: its tools are real, but a call that would
     /// leave Blazer is answered instead of made.
     probe_mode: bool,
@@ -203,6 +207,7 @@ impl AgentBuilder {
             knowledge_search: None,
             designer_desk: None,
             config_desk: None,
+            config_keys_desk: None,
             probe_mode: false,
             project_slug: None,
             swarm_events_tx: None,
@@ -529,6 +534,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Where `read_config` reads the person's settings from (lote 135b): the
+    /// TUI's own `client.toml` desk, or the server's. Without one the tool is
+    /// not part of the turn — it is not offered and then denied; it is not
+    /// offered.
+    pub fn config_keys_desk(mut self, desk: Arc<dyn crate::tools::config::ConfigDesk>) -> Self {
+        self.config_keys_desk = Some(desk);
+        self
+    }
+
     /// Build the trial run of a draft agent («Probar», `test_agent`): the same
     /// prompt, model and tools, with every call that would leave Blazer
     /// answered instead of made.
@@ -820,6 +834,7 @@ impl AgentBuilder {
             knowledge_search,
             designer_desk,
             config_desk,
+            config_keys_desk,
             probe_mode,
             project_slug,
             swarm_events_tx,
@@ -1610,6 +1625,7 @@ impl AgentBuilder {
                 te.set_designer_desk(designer_desk);
                 te.set_model_choices(model_choices.clone());
                 te.set_config_desk(config_desk);
+                te.set_config_keys_desk(config_keys_desk);
                 te.set_project_slug(project_slug);
                 te.set_probe_mode(probe_mode);
                 te.set_mcp_tools(mcp_tools);

@@ -230,6 +230,7 @@ mod prompt_history;
 pub mod chrome;
 mod clipboard;
 mod command_families;
+mod config_desk;
 pub(crate) mod config_paths;
 mod image_utils;
 mod list_filter;
@@ -2809,7 +2810,11 @@ impl App {
                 session_id.clone(),
             )))
             .with_hook(LspDiagnosticsHook::new(lsp_hook_dir, 3, 3000))
-            .with_hook(Arc::new(user_hooks));
+            .with_hook(Arc::new(user_hooks))
+            // Lote 135b: where `read_config` reads the person's own settings
+            // from. The file is resolved on every call, so a project
+            // `blazer-client.toml` is seen the turn after it appears.
+            .config_keys_desk(Arc::new(crate::tui::config_desk::ClientDesk));
         // A model that cannot see delegates to a vision helper: when the
         // vision row resolves, install the runtime so the builder's
         // `filter_image_analysis_tool` gate (helper configured + model blind)

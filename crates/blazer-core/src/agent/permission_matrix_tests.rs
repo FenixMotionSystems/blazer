@@ -472,6 +472,24 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass],
             &[],
         ),
+        // Lote 135b, §2.5 of the design: reading the settings reads. It passes
+        // wherever reading passes, `plan` included, and it asks only in `ask`,
+        // where everything asks. The writing half (`set_config`, lote 135c)
+        // takes the other column of the same table: it asks in every mode
+        // because it is in `always_requires_approval`, and `plan` and `swarm`
+        // refuse it instead.
+        row(
+            "leer la configuración de Blazer (`read_config`)",
+            Call::Plain(T::ReadConfig),
+            [
+                Outcome::Ask,
+                Outcome::Pass,
+                Outcome::Pass,
+                Outcome::Pass,
+                Outcome::Pass,
+            ],
+            &[],
+        ),
         row(
             "la lista de tareas",
             Call::Plain(T::TodoCreate),

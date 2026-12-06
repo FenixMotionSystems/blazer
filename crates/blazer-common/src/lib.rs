@@ -8,6 +8,7 @@ pub mod balance;
 pub mod cache_diag;
 pub mod chatgpt_oauth;
 pub mod client_identity;
+pub mod config_keys;
 pub mod connectors;
 pub mod context_tokens;
 pub mod cost;

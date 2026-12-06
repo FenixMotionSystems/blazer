@@ -694,6 +694,10 @@ fn allows_tool_without_host_approval_for(
                 | ToolType::Canvas
                 // Looking at the other sessions changes nothing.
                 | ToolType::ListSessions
+                // Reading the person's own settings changes nothing either, and
+                // the design's §2.5 says this mode lets it through: the tool
+                // that writes them is the one that always asks (135c).
+                | ToolType::ReadConfig
         ),
         // A read-only mode permits reading, and `is_read_only` is where that
         // classification already lives — web_search and web_fetch included,
