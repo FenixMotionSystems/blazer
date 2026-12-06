@@ -28,6 +28,11 @@ const SERVER_TEXT_KEYS = {
   compact_needs_session: 'serverCompactNeedsSession',
   compact_busy: 'serverCompactBusy',
   compact_nothing: 'serverCompactNothing',
+  // A turn that carried no words and no attachment, and a turn whose loop
+  // failed after starting. Both leave the message that asked on screen with
+  // nothing after it, so the chat offers the retry (lote 147).
+  empty_message: 'serverEmptyMessage',
+  turn_failed: 'serverTurnFailed',
   // A session another window of Blazer holds: the core carries who and since
   // when, the reader gets the sentence in their language.
   session_open_elsewhere: 'sessionOpenElsewhere',

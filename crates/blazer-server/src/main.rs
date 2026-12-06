@@ -2559,6 +2559,14 @@ async fn handle_socket(
                     .await
                     {
                         warn!("Error handling message: {}", e);
+                        // The order's session has to hear that it failed: the
+                        // tab wrote the message and would otherwise wait for an
+                        // answer that no turn will produce (lote 147).
+                        if let Some((session_id, frame)) =
+                            order_failed_frame(&text, &e.to_string())
+                        {
+                            let _ = state.live_sinks.deliver(&session_id, &frame, &tx).await;
+                        }
                     }
                 }
             }
@@ -3064,6 +3072,43 @@ pub(crate) fn chat_order(
         return Err(OrderRefusal::CompactBusy);
     }
     Ok(ChatOrder::Compact)
+}
+
+/// Whether a turn carries anything at all: words, an uploaded attachment or a
+/// legacy inline one. An attachment alone is a message ("mira esto" not
+/// needed), and `/compact` is an order with no message behind it at all.
+pub(crate) fn is_empty_turn(
+    content: &str,
+    attachment_ids: &[String],
+    attachments: &[String],
+    compact: bool,
+) -> bool {
+    !compact && content.trim().is_empty() && attachment_ids.is_empty() && attachments.is_empty()
+}
+
+/// The frame that tells the chat an order was not carried out, addressed to the
+/// session the order named.
+///
+/// Every `?` inside `handle_client_message` used to end in a `tracing::warn!`
+/// and nowhere else: the person had written the message, the server had read
+/// the frame, and no answer and no error ever came back. The session id is read
+/// back from the frame itself, because the handler took the parsed message.
+pub(crate) fn order_failed_frame(text: &str, error: &str) -> Option<(String, ServerMessage)> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let session_id = value.get("session_id")?.as_str()?.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    Some((
+        session_id.to_string(),
+        ServerMessage::Error {
+            message: format!("The order could not be carried out: {error}"),
+            session_id: session_id.to_string(),
+            // A failure the chat already has words for keeps its own key; the
+            // rest travel as "the turn failed", which the chat also translates.
+            code: Some(chat_error_code(error).unwrap_or("turn_failed").to_string()),
+        },
+    ))
 }
 
 /// The frame that tells the Coder form its launch was refused.
@@ -4299,6 +4344,20 @@ async fn handle_client_message(
                 ));
                 return Ok(());
             }
+            // A turn with no words and no attachment asks nothing. The web's
+            // composer already disables Send for it; this is the door that
+            // costs a model call (18:59:59, five minutes for an empty message).
+            if is_empty_turn(&content, &attachment_ids, &attachments, compact) {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
+                        message: "Empty message: write something or attach a file.".to_string(),
+                        session_id: session_id.clone().unwrap_or_default(),
+                        code: Some("empty_message".to_string()),
+                    })?
+                    .into(),
+                ));
+                return Ok(());
+            }
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
             // A turn that carries no project still belongs to the one its
@@ -5386,6 +5445,13 @@ async fn handle_client_message(
             } else {
                 let session_mgr = Arc::clone(&state.session_manager);
                 let sid = session_id.clone();
+                // Lote 147: a turn whose loop returns an error used to end with
+                // one line in the log and NOTHING on screen — no answer, no
+                // frame, and the tab kept waiting. The error is delivered to
+                // whoever watches the session, with a key the chat translates,
+                // so the message can be sent again.
+                let sinks = state.live_sinks.clone();
+                let error_tx = tx.clone();
                 tokio::spawn(async move {
                     let mut agent = agent;
                     let run_result = if native_vision_images.is_empty() {
@@ -5405,6 +5471,12 @@ async fn handle_client_message(
                     };
                     if let Err(e) = run_result {
                         warn!("Agent execution failed: {}", e);
+                        let frame = ServerMessage::Error {
+                            message: format!("The turn could not be completed: {e}"),
+                            session_id: sid.clone(),
+                            code: Some("turn_failed".to_string()),
+                        };
+                        let _ = sinks.deliver(&sid, &frame, &error_tx).await;
                     }
                     session_mgr.remove(&sid).await;
                 });
@@ -7520,6 +7592,122 @@ mod compact_order_tests {
             Some("session_open_elsewhere")
         );
         assert_eq!(chat_error_code("the provider said no"), None);
+    }
+}
+
+/// A turn with nothing in it: the web chat accepted one (18:59:59) and spent a
+/// model turn on it. The refusal happens before the session is touched, and it
+/// travels with the key the chat translates.
+#[cfg(test)]
+mod empty_turn_tests {
+    use super::*;
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+    use axum::extract::ws::Message as WsMessage;
+
+    fn message(content: &str, attachment_ids: Vec<String>, compact: bool) -> ClientMessage {
+        ClientMessage::Message {
+            content: content.into(),
+            session_id: Some("s-empty".into()),
+            mode: None,
+            attachments: Vec::new(),
+            attachment_ids,
+            surface: None,
+            workload: None,
+            ephemeral: false,
+            client_context: None,
+            provider_id: None,
+            model: None,
+            builder_mode: false,
+            config_designer: false,
+            project: None,
+            agent_slug: None,
+            reasoning_effort: None,
+            deep_research: None,
+            compact,
+        }
+    }
+
+    #[test]
+    fn nothing_typed_and_nothing_attached_is_no_turn() {
+        assert!(is_empty_turn("", &[], &[], false));
+        assert!(is_empty_turn("  \n\t ", &[], &[], false));
+    }
+
+    #[test]
+    fn an_attachment_is_a_turn_of_its_own() {
+        assert!(!is_empty_turn("", &["f1".into()], &[], false));
+        assert!(!is_empty_turn(
+            "",
+            &[],
+            &["data:image/png;base64,AA".into()],
+            false
+        ));
+    }
+
+    #[test]
+    fn words_are_a_turn() {
+        assert!(!is_empty_turn("hola", &[], &[], false));
+    }
+
+    #[test]
+    fn a_compaction_carries_no_message_and_is_not_refused() {
+        assert!(!is_empty_turn("", &[], &[], true));
+    }
+
+    #[test]
+    fn a_handler_error_is_answered_in_the_session_that_asked() {
+        let frame = r#"{"type":"message","content":"hola","session_id":"s-9"}"#;
+        let (session_id, message) =
+            order_failed_frame(frame, "the provider is not configured").expect("an answer");
+        assert_eq!(session_id, "s-9");
+        match message {
+            ServerMessage::Error {
+                session_id,
+                code,
+                message,
+            } => {
+                assert_eq!(session_id, "s-9");
+                assert_eq!(code.as_deref(), Some("turn_failed"));
+                assert!(
+                    message.contains("the provider is not configured"),
+                    "{message}"
+                );
+            }
+            other => panic!("not an error frame: {other:?}"),
+        }
+        // Nothing to address, nothing to answer: a frame with no session is
+        // not silently redirected to whichever chat is open.
+        assert!(order_failed_frame(r#"{"type":"list_sessions"}"#, "boom").is_none());
+        assert!(order_failed_frame(r#"{"type":"message","session_id":"  "}"#, "boom").is_none());
+        assert!(order_failed_frame("not json", "boom").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_empty_turn_is_refused_with_the_key_the_chat_translates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tool_tx, _tool_rx) = mpsc::unbounded_channel();
+        let mut client_executes_tools = false;
+        handle_client_message(
+            &state,
+            message("   ", Vec::new(), false),
+            &tx,
+            &mut client_executes_tools,
+            &tool_tx,
+            None,
+        )
+        .await
+        .expect("the order is handled");
+
+        let frame = rx.try_recv().expect("the refusal answers the socket");
+        let WsMessage::Text(text) = frame else {
+            panic!("not a text frame: {frame:?}");
+        };
+        let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["code"], "empty_message");
+        assert_eq!(value["session_id"], "s-empty");
     }
 }
 
