@@ -299,8 +299,8 @@ pub const KEYS: &[ConfigKey] = &[
         gate: Gate::Asks,
         note: None,
         doc: "The provider that runs one task: `{mode}` is `server` or `direct`, `{task}` is title, \
-              web_filter, vision, recap, review, compaction or decision — and `voice`, the reading \
-              voice, which is one model more and lands in its own lot.",
+              web_filter, vision, recap, review, compaction, decision or default — and `voice`, the \
+              reading voice, which is one model more and lands in its own lot.",
     },
     ConfigKey {
         key: "workloads.{mode}.{task}.model",
