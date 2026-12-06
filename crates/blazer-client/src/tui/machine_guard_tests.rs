@@ -12,7 +12,7 @@
 //! `PATH` is process-global, so a guard holds the same lock the `HOME`-moving
 //! tests hold: one test at a time owns the environment.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
@@ -73,11 +73,15 @@ impl Sentinels {
                 .expect("an executable shim");
         }
         let previous_path = std::env::var_os("PATH");
-        let mut path = OsString::from(bin.as_os_str());
-        path.push(OsStr::new(":"));
+        // Joined with the platform's separator: Windows splits on `;`, and a `:`
+        // there makes one malformed entry — the shim folder is never searched
+        // and the first real entry of the old PATH is lost while the guard
+        // lives, which is a way to break every other test that spawns a program.
+        let mut entries = vec![bin.clone()];
         if let Some(previous) = &previous_path {
-            path.push(previous);
+            entries.extend(std::env::split_paths(previous));
         }
+        let path = std::env::join_paths(entries).expect("a PATH to set");
         std::env::set_var("PATH", path);
         Self {
             _lock: lock,

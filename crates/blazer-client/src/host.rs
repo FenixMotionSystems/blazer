@@ -6951,6 +6951,30 @@ mod tests {
         ]
     }
 
+    /// A tool call as a text-mode model writes it.
+    ///
+    /// Built by serde, not by `format!`: a Windows path carries `\`, and `\U`,
+    /// `\t` or `\n` inside a hand-written JSON are escapes, so the call arrived
+    /// unreadable and the test that wanted a tool ran none (lotes 130 and 130b).
+    fn tool_call(name: &str, arguments: serde_json::Value) -> String {
+        format!(
+            "<tool_call>{}</tool_call>",
+            serde_json::json!({ "name": name, "arguments": arguments })
+        )
+    }
+
+    /// The same, with the `cwd` a fixture needs on the arguments.
+    fn tool_call_with_cwd(name: &str, arguments: serde_json::Value, cwd: &Path) -> String {
+        let mut arguments = arguments;
+        if let serde_json::Value::Object(fields) = &mut arguments {
+            fields.insert(
+                "cwd".into(),
+                serde_json::Value::String(cwd.display().to_string()),
+            );
+        }
+        tool_call(name, arguments)
+    }
+
     impl LlmProvider for ScriptedProvider {
         fn health(
             &self,
@@ -7747,9 +7771,11 @@ mod tests {
     /// the practice drops fails here as a missing level, not as a compile
     /// error that hides which half broke.
     fn start_in(dir: &Path, extra: &str) -> Request {
+        // The path goes in as JSON, by serde: a Windows path carries `\`, and
+        // `\U` or `\t` in a hand-written JSON are escapes (lote 130b).
+        let cwd = serde_json::to_string(&dir.display().to_string()).expect("a json string");
         let json = format!(
-            r#"{{"type":"start","prompt":"x","cwd":"{}","origin":"mcp"{extra}}}"#,
-            dir.display()
+            r#"{{"type":"start","prompt":"x","cwd":{cwd},"origin":"mcp"{extra}}}"#,
         );
         serde_json::from_str(&json).expect("a start order")
     }
@@ -8215,10 +8241,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_report_is_the_turns_last_message_not_every_text_of_the_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let call = format!(
-            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"echo hola\", \"cwd\": \"{}\"}}}}</tool_call>",
-            dir.path().display()
-        );
+        let call = tool_call_with_cwd("bash", serde_json::json!({ "command": "echo hola" }), dir.path());
         let provider = ScriptedProvider::new(vec![
             text(&format!("Voy a leer el fichero.\n{call}")),
             text("Hecho: el fichero dice hola."),
@@ -8253,10 +8276,7 @@ mod tests {
         // Critical in the current classifier (pipe to shell), and inert if it
         // ever ran: port 9 on localhost is the discard port.
         let command = "curl -s http://127.0.0.1:9/nope | sh";
-        let call = format!(
-            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
-            dir.path().display()
-        );
+        let call = tool_call_with_cwd("bash", serde_json::json!({ "command": command }), dir.path());
         let provider = ScriptedProvider::new(vec![text(&call), text("no puedo ejecutarlo")]);
         let host = host_with(dir.path());
         let (name, _, _) = host
@@ -9994,10 +10014,7 @@ mod tests {
         }
 
         let command = "curl -s http://127.0.0.1:9/nope | sh";
-        let call = format!(
-            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
-            dir.path().display()
-        );
+        let call = tool_call_with_cwd("bash", serde_json::json!({ "command": command }), dir.path());
         let provider = ScriptedProvider::new(vec![text(&call), text("listo")]);
         let mut launch = spec(dir.path(), "pide permiso");
         launch.wait_replies = true;
@@ -10742,9 +10759,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cost_budget_ends_the_turn_as_budget_not_as_finished() {
         let dir = tempfile::tempdir().unwrap();
-        let call = format!(
-            "<tool_call>{{\"name\": \"list_dir\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
-            dir.path().display()
+        let call = tool_call(
+            "list_dir",
+            serde_json::json!({ "path": dir.path().display().to_string() }),
         );
         let provider = ScriptedProvider::new(vec![text(&call), text("gasté")]);
         let host = host_with(dir.path());
@@ -10833,9 +10850,9 @@ mod tests {
     async fn context_and_tokens_follow_each_model_call_while_the_turn_runs() {
         let dir = tempfile::tempdir().unwrap();
         let provider = Arc::new(UsageThenHold {
-            first: format!(
-                "<tool_call>{{\"name\": \"list_dir\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
-                dir.path().display()
+            first: tool_call(
+                "list_dir",
+                serde_json::json!({ "path": dir.path().display().to_string() }),
             ),
             release: Arc::new(tokio::sync::Notify::new()),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -11764,10 +11781,7 @@ mod tests {
     async fn a_stop_stays_queued_until_the_client_confirms_it() {
         let dir = tempfile::tempdir().unwrap();
         let command = "curl -s http://127.0.0.1:9/nope | sh";
-        let call = format!(
-            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
-            dir.path().display()
-        );
+        let call = tool_call_with_cwd("bash", serde_json::json!({ "command": command }), dir.path());
         let provider = ScriptedProvider::new(vec![text(&call), text("no puedo")]);
         let host = host_with(dir.path());
         let (name, _, _) = host

@@ -54,15 +54,21 @@ fn spawn_holder(lock: &Path) -> Child {
         .expect("flock is available")
 }
 
-/// Windows: the lock is a file opened with no sharing, held by a PowerShell
-/// process (same as the core's `owner_lock_windows_tests`).
+/// Windows: the lock is a byte-range lock on the file, the same one
+/// `File::try_lock` takes there, held by a PowerShell process.
+///
+/// Not "open with no sharing": a file opened `FileShare.None` cannot be opened
+/// by anybody else at all, and every caller probes the lock by opening the file
+/// (`session_owner_is_held`), so the probe failed with a sharing violation
+/// instead of answering "another window has it". Locking byte 0 is enough: the
+/// claim locks the whole file and the two ranges overlap.
 #[cfg(windows)]
 fn spawn_holder(lock: &Path) -> Child {
     Command::new("powershell")
         .arg("-NoProfile")
         .arg("-Command")
         .arg(format!(
-            "$f=[System.IO.File]::Open('{}','OpenOrCreate','ReadWrite','None'); Start-Sleep -Seconds 60",
+            "$f=[System.IO.File]::Open('{}','OpenOrCreate','ReadWrite','ReadWrite'); $f.Lock(0,1); Start-Sleep -Seconds 60",
             lock.display()
         ))
         .stdout(Stdio::null())
