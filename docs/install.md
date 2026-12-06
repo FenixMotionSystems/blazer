@@ -76,6 +76,9 @@ Both scripts read the same environment variables. Nothing here is required.
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | where the assets are; only for mirrors and the tests |
 | `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only while the repository is private: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
 
+`blazer update` reads `BLAZER_UPDATE_REPO`, not `BLAZER_REPO`: a fork sets both.
+Every other variable Blazer reads is in [`environment.md`](environment.md).
+
 ### Check the download yourself
 
 Every release carries a `SHA256SUMS` file next to the binaries:
