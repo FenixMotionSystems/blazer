@@ -1412,11 +1412,11 @@ help-cmd-compact-detail = Summarizes older messages to free up context space and
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.
-help-cmd-mcp-detail = Manages Model Context Protocol servers. Subcommands: status, connect, disconnect, restart, registry, resources, prompts.
+help-cmd-mcp-detail = Manages Model Context Protocol servers. Subcommands: status, connect, disconnect, restart, login, registry, resources, prompts. `/mcp login <name>` starts the OAuth sign-in of a remote server, and a server that answers 401 asks for it above the input: Enter with an empty box opens the browser.
 
 help-cmd-mode-title = /mode, /m
 help-cmd-mode-summary = Change mode or open the mode picker.
-help-cmd-mode-detail = Switches the agent's permission mode: chat, ask, edit, auto, or plan. Without arguments opens the mode picker. Current mode affects what tools require approval.
+help-cmd-mode-detail = Switches the agent's permission mode: ask, edit, auto, yolo, plan or chat. Without arguments it opens the mode picker. `auto` sends high-risk actions to the reviewer and, on Linux, runs shell commands in a bubblewrap jail; `yolo` asks nothing and is not jailed. Every session starts in `chat`.
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Change this session's model on the fly (other sessions keep theirs).
