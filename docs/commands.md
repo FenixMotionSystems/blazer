@@ -117,9 +117,9 @@ own name: `/model effort high` **is** `/effort high`.
 
 A family typed on its own never becomes a message for the model: it lists what
 it holds, or opens its panel. A word that is not one of its subcommands gets
-that list back instead of being sent, except in `/model`, `/provider` and
-`/server`, where a second word is the argument those orders take
-(`/model gpt-5`).
+that list back instead of being sent — except in `/compact`, `/model`,
+`/provider`, `/server` and `/status`, whose orders take a free-form argument, so
+a second word is passed through to them (`/model gpt-5`).
 
 There is no `/session` family: `/ses…` completes to `/sessions`, the picker.
 
