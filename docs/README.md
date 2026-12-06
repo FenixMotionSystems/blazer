@@ -91,6 +91,8 @@ in the project's private repository, and nothing below points at them.
 
 ## Reference
 
+- [`commands.md`](commands.md) — every slash order, what it does, the spellings
+  that reach it, the families, and what happens when you type one mid-turn
 - [`install.md`](install.md) — installing, updating and uninstalling the terminal
   UI, and the server (compose and example configs)
 - [`PROMPTING.md`](PROMPTING.md) — how the system prompt is assembled, layer by
