@@ -10,6 +10,7 @@ use blazer_common::llm::{
     create_provider, fetch_openai_compat_models, fetch_openai_compat_models_with_context,
     DirectProviderCatalogEntry, LlmProvider, ProviderModelsHttpError, DIRECT_PROVIDER_PRESETS,
 };
+use blazer_common::file_stamp::file_stamp;
 use blazer_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
 use crate::config::{Config, LlmConfig, ProviderSource};
@@ -3976,15 +3977,7 @@ fn persist_provider_patch(
     Ok(())
 }
 
-/// Size and mtime of a file, or `None` when it does not exist. Two identical
-/// stamps mean "probably the same bytes"; a rename that preserves both would
-/// fool it, and the next real edit fixes it.
-fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
-    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
-    Some((meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)))
-}
-
-fn providers_file_stamp() -> Option<(u64, std::time::SystemTime)> {
+fn providers_file_stamp() -> Option<blazer_common::file_stamp::FileStamp> {
     blazer_common::llm::writable_providers_path().and_then(|path| file_stamp(&path))
 }
 

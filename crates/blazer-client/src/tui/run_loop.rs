@@ -974,6 +974,10 @@ where
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
     let mut last_attach_refresh = Instant::now();
+    // `client.toml` edited by hand — this window's or another's: the theme and
+    // the language follow the file without a restart. One `stat` a second, the
+    // same pace as the attach refresh above and for the same reason.
+    let mut last_settings_watch = Instant::now();
     let mut last_modal_was_image_preview = false;
     let mut last_terminal_title: Option<String> = None;
     // The clock the top bar is showing, and whether a countdown was running on
@@ -1312,6 +1316,16 @@ where
         {
             last_attach_refresh = Instant::now();
             if app.refresh_attached_session() {
+                needs_redraw = true;
+            }
+        }
+        // The file a person edits by hand: a theme or a language saved into
+        // `client.toml` reaches the screen on this tick, not on the next run.
+        // Once a second, like the attach refresh above; the tick itself is one
+        // `stat` and a comparison when nothing was saved.
+        if last_settings_watch.elapsed() >= Duration::from_secs(1) {
+            last_settings_watch = Instant::now();
+            if app.tick_settings_watch() {
                 needs_redraw = true;
             }
         }

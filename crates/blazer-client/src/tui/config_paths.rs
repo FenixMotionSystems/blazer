@@ -64,6 +64,12 @@ pub fn find_client_config_path() -> Option<std::path::PathBuf> {
         // worst of them: it sat where a reader would look for tool limits
         // while enforcing none. Real tool permissions live in
         // `~/.blazer/permissions.json` (`/permisos`).
+        //
+        // No `lang`: the file is read again while the TUI runs (`settings_watch`),
+        // and a starter file that said `lang = "es"` would decide the language
+        // of every new installation before the system's own locale had a word —
+        // the language rung is the person's, so it starts unnamed and the
+        // comment says how to pin it.
         let default_config = r#"[connection]
 mode = "direct"
 provider = "custom"
@@ -71,8 +77,8 @@ base_url = "http://localhost:11434/v1"
 model = "llama3"
 
 [ui]
-lang = "es"
 theme = "default"
+# lang = "en"   # es | en; without it the system's language is used
 "#;
         let _ = std::fs::write(&global, default_config);
     }
@@ -123,13 +129,10 @@ pub fn find_themes_dir() -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod default_config_tests {
-    /// The config written for a first-time user must be one the TUI can read
-    /// back. It used to carry four sections nothing read; a starter file that
-    /// teaches settings which do nothing is worse than a short one.
-    #[test]
-    fn the_written_default_contains_only_readable_sections() {
-        // Same source string the writer uses, kept in sync by construction:
-        // if the writer's TOML changes shape this test reads the new shape.
+    /// The starter file as the writer spells it. Same source string the writer
+    /// uses, kept in sync by construction: if the writer's TOML changes shape
+    /// these tests read the new shape.
+    fn written_default() -> toml::Table {
         let source = include_str!("config_paths.rs");
         let start = source
             .find("let default_config = r#\"")
@@ -138,10 +141,15 @@ mod default_config_tests {
         let end = body
             .find("\"#;")
             .expect("unterminated default config literal");
-        let toml_text = &body[..end];
+        toml::from_str(&body[..end]).expect("the default config is not valid TOML")
+    }
 
-        let table: toml::Table =
-            toml::from_str(toml_text).expect("the default config is not valid TOML");
+    /// The config written for a first-time user must be one the TUI can read
+    /// back. It used to carry four sections nothing read; a starter file that
+    /// teaches settings which do nothing is worse than a short one.
+    #[test]
+    fn the_written_default_contains_only_readable_sections() {
+        let table = written_default();
 
         for section in table.keys() {
             assert!(
@@ -153,6 +161,23 @@ mod default_config_tests {
         assert!(
             table.contains_key("connection"),
             "the default config must at least say how to connect"
+        );
+    }
+
+    /// A language is the person's, and the file is asked before the system's
+    /// locale: a starter that wrote `lang` would answer for every new
+    /// installation before anything asked what language they read. The key is
+    /// named in a comment instead, where it teaches without deciding.
+    #[test]
+    fn the_written_default_does_not_choose_a_language() {
+        let table = written_default();
+        let lang = table
+            .get("ui")
+            .and_then(|ui| ui.as_table())
+            .and_then(|ui| ui.get("lang"));
+        assert_eq!(
+            lang, None,
+            "the starter file must not pin the language: the system's locale is the last rung that still speaks for a new user"
         );
     }
 }
