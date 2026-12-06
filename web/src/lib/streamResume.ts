@@ -170,3 +170,47 @@ export function applyStreamCatchup(
   }
   return target;
 }
+
+/** Catch-ups that arrived for a conversation whose transcript was not in
+ *  place yet, keyed by session id.
+ *
+ *  Two frames decide whether a tab that opens a conversation mid-answer paints
+ *  what is already written: the snapshot (the transcript, which carries no reply
+ *  until the turn ends) and the catch-up (the reply so far). The server sends
+ *  them in that order on one socket, and the tab is not obliged to do anything
+ *  else — but a frame that arrives while the conversation is still being opened
+ *  (another chat on screen, a hydration that has not run) used to be dropped,
+ *  and the machine that joined mid-turn then watched nothing until the end. What
+ *  arrives early waits here, and the snapshot applies it when it lands.
+ */
+export type PendingCatchups = Record<string, StreamCatchup>;
+
+/** Hold a catch-up until the transcript it belongs to is on screen. */
+export function rememberCatchup(
+  pending: PendingCatchups,
+  sessionId: string | undefined,
+  catchup: StreamCatchup,
+): void {
+  if (!sessionId) return;
+  pending[sessionId] = catchup;
+}
+
+/** Take the catch-up waiting for this session, if any. Once, and never twice:
+ *  the words replace what the reply holds, and applying them after the turn has
+ *  written more would cut the answer back to where it was. */
+export function takeCatchup(
+  pending: PendingCatchups,
+  sessionId: string | undefined,
+): StreamCatchup | undefined {
+  if (!sessionId) return undefined;
+  const found = pending[sessionId];
+  delete pending[sessionId];
+  return found;
+}
+
+/** Forget whatever was waiting for a session: its turn ended, and the
+ *  transcript now carries the reply in full. */
+export function forgetCatchup(pending: PendingCatchups, sessionId: string | undefined): void {
+  if (!sessionId) return;
+  delete pending[sessionId];
+}

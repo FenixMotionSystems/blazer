@@ -4292,6 +4292,16 @@ async fn handle_client_message(
             } else {
                 normalize_client_mode(mode.as_deref())
             };
+            // Whether the person named a mode for this turn (the composer's
+            // chip, `/mode`, or the tab's remembered choice) rather than the
+            // frame merely arriving without one. It decides whether the agent's
+            // profile may speak over them: a mode saved in an agent file is a
+            // default, never an override of the person's own answer to "how
+            // much do you want to be asked here".
+            let client_named_mode = mode
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|named| !named.is_empty());
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
@@ -5057,7 +5067,12 @@ async fn handle_client_message(
                 _ => builder,
             };
             if let Some(ref agent) = project_agent {
-                if agent.permission_mode != PermissionMode::Default {
+                // The agent's own mode is a default for a turn that names none.
+                // With the chat's chip sending one, the person already answered
+                // the question the profile was answering — and a profile saved
+                // as `edit` used to make the chip look broken: every write asked
+                // in `auto` because this line put the profile back on top.
+                if !client_named_mode && agent.permission_mode != PermissionMode::Default {
                     builder = builder.permission_mode(agent.permission_mode.clone());
                 }
                 builder = builder.profile_generation_override(agent.generation.clone());
@@ -5610,13 +5625,20 @@ async fn handle_client_message(
                     }
 
                     // Deep Research card events ride ahead of the event that
-                    // produced them (the plan card precedes its gate ask).
+                    // produced them (the plan card precedes its gate ask). Every
+                    // device watching this conversation gets them, not only the
+                    // one that started the turn: the card is the run's state,
+                    // and the machine that opened the chat mid-run drew nothing.
                     for mut event in research_events {
                         if let ServerMessage::ResearchCard(card) = &mut event {
                             card.session_id = session_id_c.clone();
                         }
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let _ = tx_c.send(WsMessage::Text(json.into()));
+                        if let Err(e) = state_c
+                            .live_sinks
+                            .broadcast(&session_id_c, &event, &tx_c)
+                            .await
+                        {
+                            warn!("Failed to serialize a research event: {}", e);
                         }
                     }
 
@@ -5685,13 +5707,16 @@ async fn handle_client_message(
                                         &inner_sid,
                                     )
                                 {
-                                    let _ = inner_tx.send(WsMessage::Text(
-                                        serde_json::to_string(&ServerMessage::SessionUpdated {
-                                            session,
-                                        })
-                                        .unwrap_or_default()
-                                        .into(),
-                                    ));
+                                    // To every device watching: the title is the
+                                    // same news in all of them.
+                                    let _ = inner_state
+                                        .live_sinks
+                                        .broadcast(
+                                            &inner_sid,
+                                            &ServerMessage::SessionUpdated { session },
+                                            &inner_tx,
+                                        )
+                                        .await;
                                 }
                             });
                         }

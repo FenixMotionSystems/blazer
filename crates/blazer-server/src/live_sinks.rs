@@ -1,9 +1,16 @@
 //! Where a session's live turn is being written to, and what it has written.
 //!
 //! A run lives on the server, not in the tab: reloading the page replaces the
-//! connection while the agent keeps working. So the destination is looked up per
-//! message instead of captured once, and a client that asks for a session claims
-//! its stream.
+//! connection while the agent keeps working. So the destinations are looked up
+//! per message instead of captured once, and a client that asks for a session
+//! joins its stream.
+//!
+//! Joining, not claiming. A person has more than one device, and the second one
+//! to open the conversation used to take the stream away from the first: one
+//! destination per session meant the machine that arrived last watched the
+//! answer being written and the other one waited for the turn to end and the
+//! transcript to be saved (06-12). Every open connection is a destination now,
+//! and the one that arrives late is told what is already written.
 //!
 //! Claiming it is only half of what a reload needs. A connection that arrives
 //! mid-answer has missed every chunk already written, and the transcript on disk
@@ -45,13 +52,41 @@ impl LiveCatchup {
     }
 }
 
-/// One session's live destination and the reply it is writing.
+/// One session's live destinations and the reply they are being written.
+///
+/// A session outlives a connection — and a person has more than one device. The
+/// list is every connection currently watching this turn, not one: the machine
+/// that opened the chat while the answer was already being written joins the
+/// ones already there instead of taking the stream from them (06-12:
+/// two PCs in one conversation, and the second one left the first blind until
+/// the turn ended).
 struct LiveSession {
-    sink: UnboundedSender<WsMessage>,
+    sinks: Vec<UnboundedSender<WsMessage>>,
     written: LiveCatchup,
 }
 
-/// The socket a running session is currently speaking to.
+impl LiveSession {
+    /// Add one connection to the ones watching, unless it is already there.
+    ///
+    /// The same tab asks twice for the same session — a click on the chat it is
+    /// already showing, a re-`load_session` after a reload — and a channel that
+    /// appears twice in the list would receive every step twice.
+    fn watch(&mut self, tx: &UnboundedSender<WsMessage>) {
+        if !self.sinks.iter().any(|sink| sink.same_channel(tx)) {
+            self.sinks.push(tx.clone());
+        }
+    }
+
+    /// Drop the connections whose reader has gone away, and say whether any is
+    /// left. A closed channel is a tab that was reloaded or closed; keeping it
+    /// would grow the list for the life of the process.
+    fn prune(&mut self) -> bool {
+        self.sinks.retain(|sink| !sink.is_closed());
+        !self.sinks.is_empty()
+    }
+}
+
+/// The socket (or sockets) a running session is currently speaking to.
 ///
 /// Capturing the sender once, when the run starts, is what made a mid-run
 /// refresh go black — every chunk after the reload was written into a channel
@@ -65,21 +100,28 @@ pub struct LiveSinks(Arc<RwLock<HashMap<String, LiveSession>>>);
 impl LiveSinks {
     /// A turn is starting: point its events at this connection, and forget
     /// whatever the previous turn had written.
+    ///
+    /// The connections that were watching the previous turn are forgotten with
+    /// it: a turn belongs to the surface that started it, and any device that
+    /// wants this one joins by asking for the session (`attach`).
     pub async fn bind(&self, session_id: &str, tx: UnboundedSender<WsMessage>) {
         if session_id.is_empty() {
             return;
         }
         let written = LiveCatchup::default();
-        self.0
-            .write()
-            .await
-            .insert(session_id.to_string(), LiveSession { sink: tx, written });
+        self.0.write().await.insert(
+            session_id.to_string(),
+            LiveSession {
+                sinks: vec![tx],
+                written,
+            },
+        );
     }
 
-    /// Move a live run's stream to this connection, and hand it what the run
-    /// has written so far as the FIRST frame it receives from it.
+    /// Add a connection to a live run's watchers, and hand it what the run has
+    /// written so far as a frame of its own.
     ///
-    /// The frame goes out under the same lock that moves the sink. Sent after
+    /// The frame goes out under the same lock that adds the sink. Sent after
     /// releasing it, a step written in between reached the new socket before
     /// the catch-up and was then overwritten by it — the words replace what the
     /// reply holds, so that step was simply lost, which is the bug the catch-up
@@ -97,7 +139,8 @@ impl LiveSinks {
         let Some(entry) = map.get_mut(session_id) else {
             return Ok(false);
         };
-        entry.sink = tx.clone();
+        entry.watch(&tx);
+        entry.prune();
         if !entry.written.is_empty() {
             let frame = serde_json::to_string(&entry.written.frame(session_id))?;
             let _ = tx.send(WsMessage::Text(frame.into()));
@@ -110,26 +153,29 @@ impl LiveSinks {
         self.0.write().await.remove(session_id);
     }
 
-    /// The sender to use for this session, if one is bound and still open.
+    /// One open connection watching this session, if any: the newest one, which
+    /// is the one that just asked for it. For callers that need *a* socket — an
+    /// answer meant for whoever claims the session — not every socket; the
+    /// frames of the turn itself go through [`Self::deliver`].
     pub async fn sender_for(&self, session_id: &str) -> Option<UnboundedSender<WsMessage>> {
         let bound = self
             .0
             .read()
             .await
             .get(session_id)
-            .map(|l| l.sink.clone())?;
-        (!bound.is_closed()).then_some(bound)
+            .and_then(|live| live.sinks.iter().rev().find(|sink| !sink.is_closed()).cloned())?;
+        Some(bound)
     }
 
-    /// Send one step of a live turn to whoever is watching it, keeping what the
-    /// step says about the reply in flight.
+    /// Send one step of a live turn to every device watching it, keeping what
+    /// the step says about the reply in flight.
     ///
-    /// One call, not two on purpose. The connection that watches and the words
+    /// One call, not two on purpose. The connections that watch and the words
     /// kept are read under the same lock: reading them apart leaves a window
     /// where a tab that reloads is told the words written *before* a step and
-    /// then never receives that step at all, because it went to the socket that
-    /// had already left. That is the lost-sentence-mid-answer this exists to
-    /// prevent.
+    /// then never receives that step at all, because it went to the sockets
+    /// that were listed at that moment. That is the lost-sentence-mid-answer
+    /// this exists to prevent.
     pub async fn deliver(
         &self,
         session_id: &str,
@@ -137,22 +183,77 @@ impl LiveSinks {
         fallback: &UnboundedSender<WsMessage>,
     ) -> Result<(), serde_json::Error> {
         let frame = serde_json::to_string(step)?;
-        let sink = {
+        let sinks = {
             let mut map = self.0.write().await;
             match map.get_mut(session_id) {
                 Some(live) => {
                     live.keep(step);
-                    if live.sink.is_closed() {
-                        fallback.clone()
-                    } else {
-                        live.sink.clone()
-                    }
+                    live.prune();
+                    (!live.sinks.is_empty()).then(|| live.sinks.clone())
                 }
-                None => fallback.clone(),
+                None => None,
             }
         };
-        let _ = sink.send(WsMessage::Text(frame.into()));
+        match sinks {
+            Some(sinks) => {
+                for sink in sinks {
+                    let _ = sink.send(WsMessage::Text(frame.clone().into()));
+                }
+            }
+            // Nobody is watching — or nobody that would hear it: the turn still
+            // talks to the connection that started it, which is what a closed
+            // tab's run has always done.
+            None => {
+                let _ = fallback.send(WsMessage::Text(frame.into()));
+            }
+        }
         Ok(())
+    }
+
+    /// Send a frame to every device watching this session, without touching the
+    /// catch-up: what a tab that joins later is told is the reply's words, and
+    /// only the reply's words.
+    pub async fn broadcast(
+        &self,
+        session_id: &str,
+        step: &ServerMessage,
+        fallback: &UnboundedSender<WsMessage>,
+    ) -> Result<(), serde_json::Error> {
+        let frame = serde_json::to_string(step)?;
+        let sinks = {
+            let mut map = self.0.write().await;
+            match map.get_mut(session_id) {
+                Some(live) => {
+                    let listening = live.prune();
+                    listening.then(|| live.sinks.clone())
+                }
+                None => None,
+            }
+        };
+        match sinks {
+            Some(sinks) => {
+                for sink in sinks {
+                    let _ = sink.send(WsMessage::Text(frame.clone().into()));
+                }
+            }
+            None => {
+                let _ = fallback.send(WsMessage::Text(frame.into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// How many devices are listening to this session right now. A connection
+    /// whose reader has gone away is not one of them.
+    async fn destinations(&self, session_id: &str) -> usize {
+        let mut map = self.0.write().await;
+        match map.get_mut(session_id) {
+            Some(live) => {
+                live.prune();
+                live.sinks.len()
+            }
+            None => 0,
+        }
     }
 }
 
@@ -237,10 +338,10 @@ mod tests {
         assert_eq!(catchup["thinking"], "miro el fichero");
     }
 
-    /// The connection that just arrived is the one the rest of the answer goes
-    /// to, and the one that left hears nothing more.
+    /// The connection that just arrived is told the words first and the rest of
+    /// the answer after them, in that order — a catch-up is not a chunk.
     #[tokio::test]
-    async fn the_next_chunk_goes_to_the_connection_that_just_arrived() {
+    async fn the_connection_that_just_arrived_is_told_the_words_then_the_rest() {
         let sinks = LiveSinks::default();
         let (started, mut old) = socket();
         sinks.bind("s1", started.clone()).await;
@@ -262,7 +363,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(old.try_recv().is_err(), "the reloaded socket is gone");
         assert_eq!(frame(&mut new)["content"], "despues");
     }
 
@@ -355,6 +455,96 @@ mod tests {
 
         let (next, _next_rx) = socket();
         assert!(!sinks.attach("s1", next).await.expect("no run"));
+    }
+
+    /// 06-12: two machines in the same conversation. The second one to
+    /// open the chat used to TAKE the stream (`attach` replaced the sink), so
+    /// the first watched nothing until the turn ended. Every connection open to
+    /// the session sees it now, and neither of them steals it from the other.
+    #[tokio::test]
+    async fn every_connection_open_to_the_session_sees_the_turn() {
+        let sinks = LiveSinks::default();
+        let (laptop, mut laptop_rx) = socket();
+        let (desktop, mut desktop_rx) = socket();
+        sinks.bind("s1", laptop.clone()).await;
+        assert!(sinks.attach("s1", desktop.clone()).await.expect("live"));
+
+        sinks
+            .deliver("s1", &chunk("Hola a los dos"), &laptop)
+            .await
+            .unwrap();
+
+        assert_eq!(frame(&mut laptop_rx)["content"], "Hola a los dos");
+        assert_eq!(frame(&mut desktop_rx)["content"], "Hola a los dos");
+    }
+
+    /// The one that arrives late is told what is already written, once, and
+    /// both devices see the rest of the turn from the same place.
+    #[tokio::test]
+    async fn the_device_that_joins_mid_answer_is_caught_up_and_the_turn_goes_on_for_both() {
+        let sinks = LiveSinks::default();
+        let (laptop, mut laptop_rx) = socket();
+        sinks.bind("s1", laptop.clone()).await;
+        sinks
+            .deliver("s1", &chunk("La respuesta va por"), &laptop)
+            .await
+            .unwrap();
+        assert_eq!(frame(&mut laptop_rx)["content"], "La respuesta va por");
+
+        let (phone, mut phone_rx) = socket();
+        assert!(sinks.attach("s1", phone.clone()).await.expect("live"));
+        let catchup = frame(&mut phone_rx);
+        assert_eq!(catchup["type"], "stream_catchup");
+        assert_eq!(catchup["text"], "La respuesta va por");
+
+        sinks
+            .deliver("s1", &chunk(" la mitad."), &laptop)
+            .await
+            .unwrap();
+
+        // The device that was already watching is not told its own words
+        // again: it has them. It only gets the step.
+        assert_eq!(frame(&mut laptop_rx)["content"], " la mitad.");
+        assert_eq!(frame(&mut phone_rx)["content"], " la mitad.");
+    }
+
+    /// A device that closed its tab does not become a hole: its channel is
+    /// dropped from the list the next time a step is written, and the others
+    /// keep receiving.
+    #[tokio::test]
+    async fn a_device_that_went_away_stops_being_a_destination() {
+        let sinks = LiveSinks::default();
+        let (laptop, _laptop_rx) = socket();
+        let (phone, mut phone_rx) = socket();
+        sinks.bind("s1", laptop.clone()).await;
+        assert!(sinks.attach("s1", phone.clone()).await.expect("live"));
+        // The laptop's tab is gone: its receiver is dropped.
+        drop(_laptop_rx);
+
+        sinks.deliver("s1", &chunk("sigue"), &phone).await.unwrap();
+        assert_eq!(frame(&mut phone_rx)["content"], "sigue");
+
+        // And the dead one is no longer listed.
+        assert_eq!(sinks.destinations("s1").await, 1);
+    }
+
+    /// Asking for the same session twice from the same connection (a click on
+    /// the chat it is already showing) does not make it receive every step
+    /// twice.
+    #[tokio::test]
+    async fn the_same_connection_is_not_added_twice() {
+        let sinks = LiveSinks::default();
+        let (laptop, mut laptop_rx) = socket();
+        sinks.bind("s1", laptop.clone()).await;
+        assert!(sinks.attach("s1", laptop.clone()).await.expect("live"));
+        assert_eq!(sinks.destinations("s1").await, 1);
+
+        sinks.deliver("s1", &chunk("una vez"), &laptop).await.unwrap();
+        assert_eq!(frame(&mut laptop_rx)["content"], "una vez");
+        assert!(
+            laptop_rx.try_recv().is_err(),
+            "one step, one frame, one socket"
+        );
     }
 
     /// The words are a catch-up, not a delta: the frame says they replace what

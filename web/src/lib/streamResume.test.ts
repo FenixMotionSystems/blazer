@@ -4,8 +4,12 @@ import {
   appendBackgroundToolCall,
   applyStreamCatchup,
   closeBackgroundReply,
+  forgetCatchup,
   mergeInFlightAssistant,
+  rememberCatchup,
   settleBackgroundToolCall,
+  takeCatchup,
+  type PendingCatchups,
 } from './streamResume';
 import type { ChatMessage } from '$lib/types';
 
@@ -272,5 +276,57 @@ describe('applyStreamCatchup', () => {
     const target = applyStreamCatchup(messages, { text: 'Hola', thinking: '' }, fresh);
     expect(messages.at(-1)).toBe(target);
     expect(target?.done).toBe(false);
+  });
+});
+
+// Two machines in one conversation (06-12). The one that opens the chat while
+// the answer is being written gets the transcript and then the catch-up; the
+// one that opened it a moment earlier is already on screen. A catch-up that
+// arrives while the conversation is still being opened must not be dropped.
+describe('pending catch-ups', () => {
+  test('a catch-up that arrived before its transcript waits for it', () => {
+    const pending: PendingCatchups = {};
+    rememberCatchup(pending, 's1', { text: 'Hola, est', thinking: '' });
+    expect(takeCatchup(pending, 's1')?.text).toBe('Hola, est');
+    expect(takeCatchup(pending, 's1')).toBeUndefined();
+  });
+
+  test('each conversation keeps its own', () => {
+    const pending: PendingCatchups = {};
+    rememberCatchup(pending, 's1', { text: 'una', thinking: '' });
+    rememberCatchup(pending, 's2', { text: 'otra', thinking: '' });
+    expect(takeCatchup(pending, 's2')?.text).toBe('otra');
+    expect(takeCatchup(pending, 's1')?.text).toBe('una');
+  });
+
+  test('a later catch-up for the same turn replaces the one waiting', () => {
+    const pending: PendingCatchups = {};
+    rememberCatchup(pending, 's1', { text: 'Hola', thinking: '' });
+    rememberCatchup(pending, 's1', { text: 'Hola, est', thinking: '' });
+    expect(takeCatchup(pending, 's1')?.text).toBe('Hola, est');
+  });
+
+  test('the turn ending leaves nothing to replay over the transcript', () => {
+    const pending: PendingCatchups = {};
+    rememberCatchup(pending, 's1', { text: 'Hola', thinking: '' });
+    forgetCatchup(pending, 's1');
+    expect(takeCatchup(pending, 's1')).toBeUndefined();
+  });
+
+  test('a frame with no conversation is not remembered', () => {
+    const pending: PendingCatchups = {};
+    rememberCatchup(pending, undefined, { text: 'Hola', thinking: '' });
+    expect(Object.keys(pending)).toHaveLength(0);
+  });
+
+  test('the words it holds fill the bubble the snapshot left empty', () => {
+    const pending: PendingCatchups = {};
+    rememberCatchup(pending, 's1', { text: 'La respuesta va por la mitad.', thinking: '' });
+    // The snapshot lands: the turn, with no reply in it.
+    const messages: ChatMessage[] = [{ id: 'u1', role: 'user', content: 'sigue', timestamp: 't' }];
+    const late = takeCatchup(pending, 's1');
+    const fresh = (): ChatMessage => ({ id: 'a1', role: 'assistant', content: '', timestamp: 't', done: false });
+    if (late) applyStreamCatchup(messages, late, fresh);
+    expect(messages.at(-1)?.content).toBe('La respuesta va por la mitad.');
   });
 });
