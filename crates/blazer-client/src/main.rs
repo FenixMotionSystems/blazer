@@ -95,8 +95,12 @@ mod tests {
 
 /// The spending ledger: one line per model call in ~/.blazer/ledger (`/cost`
 /// reads it). Off in tests and library use; on in every process that calls
-/// models — the TUI and the headless host alike.
+/// models — the TUI and the headless host alike — unless `BLAZER_LEDGER` says
+/// off, which is the same switch the server obeys.
 fn activate_spending_ledger() {
+    if !blazer_common::ledger::ledger_enabled() {
+        return;
+    }
     if let Some(dir) = blazer_common::ledger::default_dir() {
         blazer_common::ledger::activate(dir);
     }

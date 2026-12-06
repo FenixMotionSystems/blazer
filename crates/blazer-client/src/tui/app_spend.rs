@@ -814,4 +814,44 @@ mod tests {
         assert!(!message.is_empty());
         assert!(!message.contains("```"), "{message}");
     }
+
+    /// `BLAZER_LEDGER=off` is the one switch the book has, and the TUI never
+    /// read it: it activated a ledger in every process, so the variable only
+    /// worked for the server. `ledger_enabled()` says what the two surfaces
+    /// both obey (124, point 1).
+    #[test]
+    fn the_tui_keeps_no_book_when_the_process_says_off() {
+        let _switch = LEDGER_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        let _book = blazer_common::ledger::activation_lock().blocking_lock();
+        let previous_dir = std::env::var("BLAZER_LEDGER_DIR").ok();
+        let previous_flag = std::env::var("BLAZER_LEDGER").ok();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BLAZER_LEDGER_DIR", dir.path());
+        ledger::deactivate();
+
+        std::env::set_var("BLAZER_LEDGER", "off");
+        crate::activate_spending_ledger();
+        assert!(
+            ledger::active().is_none(),
+            "BLAZER_LEDGER=off must leave the TUI without a book"
+        );
+
+        std::env::remove_var("BLAZER_LEDGER");
+        crate::activate_spending_ledger();
+        assert_eq!(
+            ledger::active().map(|ledger| ledger.dir().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            "with nothing said, the book is on and where the variable points"
+        );
+
+        ledger::deactivate();
+        match previous_flag {
+            Some(value) => std::env::set_var("BLAZER_LEDGER", value),
+            None => std::env::remove_var("BLAZER_LEDGER"),
+        }
+        match previous_dir {
+            Some(value) => std::env::set_var("BLAZER_LEDGER_DIR", value),
+            None => std::env::remove_var("BLAZER_LEDGER_DIR"),
+        }
+    }
 }
