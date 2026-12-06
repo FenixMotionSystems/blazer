@@ -98,6 +98,22 @@ it needs glibc 2.39 or newer. On an older distribution — Debian 12, Ubuntu
 When the repository goes public, the release job moves to GitHub's
 `ubuntu-22.04` and that floor drops with it.
 
+### What it looks for at runtime
+
+The binary installs alone; it uses these if the machine has them, and says so
+when one is missing.
+
+| What | For | Without it |
+|---|---|---|
+| `bwrap` (bubblewrap), Linux | the jail that `auto` runs shell commands in: your folder writable, the home read-only, the credential stores hidden | `auto` works and runs commands unsandboxed; the session says it once and `/status` keeps it visible. Install it with `apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`. Inside a container, user namespaces have to be allowed, or the jail will not come up and `auto` says so |
+| a Chromium-based browser | `/tools browser` | the browser tools have nothing to open; every other tool works |
+| an X11 or Wayland session | `/tools computer-use` | the computer-use tools have no screen to look at |
+
+The jail comes up by itself in `auto` when `bwrap` is there; the browser and
+computer-use tools do not: they are switched on per session. See
+[`permissions.md`](permissions.md) and
+[`guides/power-users/browser-drivers.md`](guides/power-users/browser-drivers.md).
+
 ## Update
 
 ```bash

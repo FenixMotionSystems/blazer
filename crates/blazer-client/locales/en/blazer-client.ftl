@@ -1440,11 +1440,11 @@ help-cmd-compact-detail = Summarizes older messages to free up context space and
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.
-help-cmd-mcp-detail = Manages Model Context Protocol servers. Subcommands: status, connect, disconnect, restart, registry, resources, prompts.
+help-cmd-mcp-detail = Manages Model Context Protocol servers. Subcommands: status, connect, disconnect, restart, login, registry, resources, prompts. `/mcp login <name>` starts the OAuth sign-in of a remote server, and a server that answers 401 asks for it above the input: Enter with an empty box opens the browser.
 
 help-cmd-mode-title = /mode, /m
 help-cmd-mode-summary = Change mode or open the mode picker.
-help-cmd-mode-detail = Switches the agent's permission mode: chat, ask, edit, auto, or plan. Without arguments opens the mode picker. Current mode affects what tools require approval.
+help-cmd-mode-detail = Switches the agent's permission mode: ask, edit, auto, yolo, plan or chat. Without arguments it opens the mode picker. `auto` sends high-risk actions to the reviewer and, on Linux, runs shell commands in a bubblewrap jail; `yolo` asks nothing and is not jailed.
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Change this session's model on the fly (other sessions keep theirs).
@@ -1595,7 +1595,7 @@ help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), s
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Session detail: context, windows and cache.
-help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money. It also says whether auto mode carries a reviewer, which model judges and how many blocks the session has accumulated.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
+help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money. It also says whether auto mode carries a reviewer, which model judges and how many blocks the session has accumulated, and — in auto — whether its shell commands are jailed and why not.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Recap of where you left off.
 help-cmd-recap-detail = Drops a short card into the chat with the conversation's goal, what has been done, what is stuck and the next step. A separate call writes it with this session's model — the same provider-and-model pair the bar shows — so it spends none of the agent's context and never shows up in what the main model reads. If you want a different model for it, set one on purpose in /models (the "Recap" slot), and then the card says which model is writing it. When you reopen a session after closing the TUI it appears only if you turned it on: it is off by default, because it is a model call nobody asked for and nothing here can know whether a provider is safe or has quota left. Turn it on in /models (the "Recap" row, by choosing a model; "Off" turns it off) or with `[recap] enabled = true` in client.toml, and then it arrives with a notice that names that model, reusing the last saved one if the conversation has not moved. With the TUI open it never fires on its own, and a typed /recap always works, on or off.

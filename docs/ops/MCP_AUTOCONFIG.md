@@ -20,9 +20,67 @@ A remote server is supervised like a local one: when it stops answering the
 call fails, the chat is told that it went down, and the manager retries with a
 growing wait; when it comes back, the chat is told that too.
 
-**OAuth is not in yet.** A server that needs a browser authorization flow
-(with token refresh) cannot be used yet. What is available is a static key,
-which is what this guide covers.
+**OAuth is in, for a remote server that asks for it.** When the server answers
+`401` with a `WWW-Authenticate` hint, Blazer reads the protected-resource and
+authorization-server metadata (`/.well-known/oauth-protected-resource`, then
+`oauth-authorization-server` or `openid-configuration`), registers itself as a
+client called «Blazer» through dynamic registration (RFC 7591) when the server
+allows it, and runs the authorization-code flow with PKCE and `state`. The
+browser comes back to `http://127.0.0.1:<free port>/callback` in the TUI, and to
+`/api/mcp/oauth/callback` in the web. Nothing has to be configured to try it.
+
+### When a connector asks you to sign in
+
+In the TUI the request is a line of its own above the input, where a message
+you were writing cannot hide it:
+
+```text
+Connector linear needs you to sign in. Press Enter to open your browser.
+```
+
+- **Enter with the box empty** starts the login and opens the browser. With text
+  in the box, Enter sends the message as always.
+- When the browser comes back, the manager reconnects the server by itself and
+  the line goes away; a toast says it recovered. Nothing else to press.
+- Two connectors waiting are named one at a time, in the order they asked; the
+  same connector three times is still one line.
+- `/mcp login <name>` starts the same flow by hand, for a server that has not
+  asked yet or whose notice you dismissed by reconnecting.
+- In the web, Settings → MCP shows the same request and offers the same sign-in.
+
+Where it lands on disk: the access and refresh tokens go to the credential store
+(`~/.blazer/auth.json`, namespace `mcp`, one entry per server, `0600`) — not to
+`mcp.json`, not to a log, not to an error. The half-finished login (PKCE
+verifier, `state`, client registration) lives in `~/.blazer/mcp-oauth/`, also
+`0600`, and expires after fifteen minutes, once.
+
+A `401` in the middle of a call renews the token once with the refresh token,
+opens a new connection and retries once. If that is impossible — no refresh
+token, the server revoked the grant — the token is dropped and the sign-in
+notice comes back. Only `401` walks this path: a `403` is a wrong key and a
+`500` is a server having a bad day.
+
+#### An `oauth` block, when the server will not register clients
+
+Dynamic registration is not mandatory, and a server that refuses it needs to be
+told which client is asking. That is the only reason for this block; it is not
+what turns the login on:
+
+```json
+{
+  "mcpServers": {
+    "linear": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "oauth": { "clientId": "the-id-the-server-gave-you" }
+    }
+  }
+}
+```
+
+`clientSecret` and `scopes` are optional and only for the servers that want
+them; `"oauth": {}` is the empty form, and an entry without the block still
+logs in if the server registers dynamically.
 
 ## A remote server with a key
 
@@ -174,6 +232,7 @@ The persistent configuration lives in:
 - `/mcp connect <name>`
 - `/mcp disconnect <name>`
 - `/mcp restart <name>`
+- `/mcp login <name>` — start the OAuth sign-in of a remote server
 - `/mcp resources [name]`
 - `/mcp prompts [name]`
 

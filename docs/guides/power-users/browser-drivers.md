@@ -2,6 +2,33 @@
 
 This page says what Blazer needs to drive browsers other than Chrome/Chromium.
 
+## Turning it on: a switch of the session, off at the start
+
+Driving a browser and driving your mouse are the two tools that reach outside
+the conversation, so neither is on when a session starts. They are turned on from
+the TUI, in the session you are in:
+
+```text
+/tools browser        # or /browser
+/tools computer-use   # or /computer-use
+```
+
+- **Every session starts with both off.** A new session, another window, a
+  session you resume: off.
+- **The switch belongs to that session and to nothing else.** Turning the
+  browser on in one session does not turn it on in another, and a sub-agent
+  inherits it from the turn that spawned it.
+- **Nothing is written down.** The switch is not saved in `client.toml`, not in
+  the session file, and not in the environment: closing the session forgets it,
+  and a reopened session starts closed again. That is the point — a setting that
+  survives is a browser that opens itself one day without anybody asking.
+- A bare `/tools` opens the panel, where Enter flips a row; the panel also holds
+  the connectors switch, the thinking block and the commit co-author.
+
+Until the switch is on, a call to `browser_open` or to the computer-use tools is
+refused, and the refusal says where to turn it on. The model does not get to
+enable them by asking.
+
 ## Selection
 
 Blazer keeps one `browser_*` tool interface. The model does not choose the

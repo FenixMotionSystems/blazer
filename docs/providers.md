@@ -95,6 +95,41 @@ The web can also set a route per workload, with `POST /api/backend/routes`; that
 is stored in `routes.json`, beside `providers.json`, and wins over the TOML
 defaults on the next start.
 
+## Tool calling: native or text
+
+Blazer can ask a model for a tool call in two ways, and the difference is not
+cosmetic:
+
+- **native** — the tools travel in the request's own field (`tools` in Chat
+  Completions, `tool_use` in Anthropic's, the function block in Responses) and the
+  model answers with a call of its own. This is what a model trained for tool
+  calling expects.
+- **text** — the tools are described in the prompt and the model is asked to
+  write a `<tool_call>` block. It is the way to reach a model whose endpoint has
+  no native channel, and it is a convention the model may simply ignore.
+
+**The order that decides**, first that answers:
+
+1. `[connection] tool_mode` in `client.toml`, when you forced it
+   (`native`, `text`, or `auto` to hand the decision back);
+2. the catalogue's word for the model — its per-model entry, then the `toolCall`
+   flag models.dev publishes;
+3. the API format, when the provider is not in the catalogue at all: Responses
+   speaks native, the rest default to text.
+
+`/toolmode` (`/tm`) prints the mode in force **and why** — a manual setting, the
+catalogue, or the API format — and `/toolmode native|text|auto` changes it for
+the session's model. In server mode the setting is stored per model on the
+server and takes effect on the next turn.
+
+**Forcing text on a model the catalogue says advertises native tool calling
+prints a warning**, and it is not a nag: in text mode that model will not call a
+tool. It answers in prose and the turn ends. Measured against two models with
+native tool calling served by the same API: in text mode, no prompt — longer,
+with examples, with the instruction repeated — produced a usable `<tool_call>`.
+`/toolmode native` gives the model its tools back. If a tool is never used while
+the prompt clearly asks for one, read `/toolmode` before rewriting the prompt.
+
 ## Checking what the server resolved
 
 `GET /api/capabilities` answers with the model chosen per workload

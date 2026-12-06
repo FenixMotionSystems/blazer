@@ -37,7 +37,10 @@ in the project's private repository, and nothing below points at them.
 - [`providers.md`](providers.md) — a provider block, the all-or-nothing parse,
   where the key comes from, and the per-workload routes
 - [`configuration.md`](configuration.md) — where `client.toml` lives, and the
-  settings that are not written for you: `[recap]`, and `[chatgpt] signin`
+  settings that are not written for you: `[recap]`, the per-model tokenizers and
+  `[chatgpt] signin`
+- [`status.md`](status.md) — what `/status` measures, where each token figure
+  comes from, and how to give a model its `tokenizer.json`
 - [`permissions.md`](permissions.md) — `permissions.json`, the modes, the
   `auto`-mode reviewer and the sandbox
 - [`connection-modes.md`](connection-modes.md) — `direct`, `server` and

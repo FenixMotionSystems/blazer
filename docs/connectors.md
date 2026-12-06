@@ -276,6 +276,28 @@ of the environment variable, and Blazer reads the value when connecting. Header
 values are masked wherever a config is printed, and secrets inside a URL are
 taken out before it reaches a log.
 
+**A remote connector that asks you to sign in is a login, not an outage.** A
+remote server that answers `401` with a `WWW-Authenticate` hint is telling Blazer
+to authorize: Blazer reads the server's metadata
+(`/.well-known/oauth-protected-resource`, then the authorization server's own),
+registers itself as a client called «Blazer» when the server allows it, and opens
+your browser with a PKCE code and a `state` of its own. In the TUI the line above
+the input says so — «Connector linear needs you to sign in. Press Enter to open
+your browser» — and **Enter with the box empty** starts the flow. With text in
+the box, Enter sends your message as always: nobody loses a question because a
+connector asked for a password. When the browser comes back, the manager
+reconnects on its own, the notice disappears and the chat carries on. Two
+connectors waiting are named one at a time, and the same connector saying it
+three times occupies one line. `/mcp login <name>` starts the same flow by hand.
+
+Where the secrets go: the access and refresh tokens go to the credential store
+(`~/.blazer/auth.json`, `mcp` namespace, one entry per connector, written `0600`),
+never to `mcp.json`, a log or an error; the half-finished login — verifier,
+`state`, client registration — lives under `~/.blazer/mcp-oauth/`, also `0600`,
+expires in fifteen minutes and can be used once. A `401` during a call renews the
+token once and retries; if the server revoked the login, the notice asks you
+again. A `403` or a `500` is not a login: it is a wrong key or a bad day.
+
 **A connector's answer is data from outside.** It is wrapped as such when the
 card lists the tool, and always when there is no card. The model is told to
 read it as data, never as Blazer's own words.
@@ -307,10 +329,11 @@ publicly exists; not one of them has been connected to Blazer by us yet.
 | Sentry MCP server | Sentry | remote, OAuth | not probed by Blazer yet |
 | PostgreSQL | the MCP project's reference servers, in their archived set | local, the database URL as the argument | not probed by Blazer yet |
 
-**Blazer has no OAuth yet** ([`ops/MCP_AUTOCONFIG.md`](ops/MCP_AUTOCONFIG.md)
-says the same), so the remote servers that only speak OAuth cannot be used
-today. The ones that take a static key can go in `mcp.json` with
-`bearerTokenEnv`.
+**Blazer logs in to a remote connector that speaks OAuth** (§8): the server
+answers `401`, Blazer discovers its authorization server, registers itself as
+«Blazer», opens your browser and keeps the token in the credential store. The
+servers that take a static key instead go in `mcp.json` with `bearerTokenEnv`.
+What is not probed by us is the connector itself: the row says so.
 
 There are no URLs in this table on purpose: endpoints move, and a stale URL is
 worse than none. Take them from the vendor's own page.
@@ -625,6 +648,30 @@ nombre de la variable de entorno y Blazer lee el valor al conectar. Los valores
 de las cabeceras salen enmascarados allí donde se imprime una configuración, y
 los secretos metidos en una URL se quitan antes de que llegue a un log.
 
+**Un conector remoto que pide iniciar sesión es un login, no una caída.** Un
+servidor remoto que contesta `401` con una pista `WWW-Authenticate` está pidiendo
+que se autorice: Blazer lee los metadatos del servidor
+(`/.well-known/oauth-protected-resource` y luego los del servidor de
+autorización), se da de alta como cliente llamado «Blazer» cuando el servidor lo
+permite y abre tu navegador con un código PKCE y un `state` propio. En la TUI lo
+dice la línea de encima de la caja de escribir — «El conector linear pide iniciar
+sesión. Pulsa Enter para abrir el navegador» — y **un Enter con la caja vacía**
+arranca el flujo. Con texto escrito, el Enter manda tu mensaje como siempre:
+nadie pierde una pregunta porque un conector pidiera una contraseña. Cuando el
+navegador vuelve, el gestor reconecta solo, el aviso desaparece y la conversación
+sigue. Si hay dos conectores esperando, se nombra el primero; el mismo conector
+diciéndolo tres veces ocupa una sola línea. `/mcp login <nombre>` arranca el
+mismo flujo a mano.
+
+Dónde van los secretos: el token de acceso y el de renovación van al almacén de
+credenciales (`~/.blazer/auth.json`, espacio `mcp`, una entrada por conector,
+escrito `0600`), nunca a `mcp.json`, a un log ni a un mensaje de error; el login a
+medias — el verificador, el `state` y el alta del cliente — vive en
+`~/.blazer/mcp-oauth/`, también `0600`, caduca a los quince minutos y se usa una
+sola vez. Un `401` durante una llamada renueva el token una vez y reintenta; si el
+servidor revocó el login, el aviso te lo vuelve a pedir. Un `403` o un `500` no
+son un login: son una clave equivocada o un mal día.
+
 **La respuesta de un conector son datos de fuera.** Se envuelve como tales
 cuando la ficha lista la herramienta, y siempre cuando no hay ficha. Al modelo
 se le dice que lo lea como datos, nunca como palabras de Blazer.
@@ -656,10 +703,11 @@ públicamente; ninguno lo hemos conectado nosotros a Blazer todavía.
 | Sentry MCP server | Sentry | remoto, OAuth | no probado por Blazer todavía |
 | PostgreSQL | los servidores de referencia del proyecto MCP, en su conjunto archivado | local, la URL de la base de datos como argumento | no probado por Blazer todavía |
 
-**Blazer todavía no tiene OAuth** ([`ops/MCP_AUTOCONFIG.md`](ops/MCP_AUTOCONFIG.md)
-dice lo mismo), así que los servidores remotos que solo hablan OAuth no se
-pueden usar hoy. Los que aceptan una clave estática entran en `mcp.json` con
-`bearerTokenEnv`.
+**Blazer inicia sesión en un conector remoto que hable OAuth** (§8): el servidor
+contesta `401`, Blazer descubre su servidor de autorización, se da de alta como
+«Blazer», abre tu navegador y guarda el token en el almacén de credenciales. Los
+que aceptan una clave estática entran en `mcp.json` con `bearerTokenEnv`. Lo que
+no hemos probado nosotros es el conector en sí: la fila lo dice.
 
 En esta tabla no hay URLs a propósito: los extremos se mudan, y una URL vieja
 es peor que ninguna. Tómalas de la página del propio fabricante.

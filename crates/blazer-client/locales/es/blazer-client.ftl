@@ -1440,11 +1440,11 @@ help-cmd-compact-detail = Resume los mensajes más viejos para liberar espacio d
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = Hub MCP con picker, registry y acciones del server.
-help-cmd-mcp-detail = Gestiona servidores Model Context Protocol. Subcomandos: status, connect, disconnect, restart, registry, resources, prompts.
+help-cmd-mcp-detail = Gestiona servidores Model Context Protocol. Subcomandos: status, connect, disconnect, restart, login, registry, resources, prompts. `/mcp login <nombre>` arranca el inicio de sesión OAuth de un servidor remoto, y un servidor que contesta 401 lo pide encima de la caja de escribir: un Enter con la caja vacía abre el navegador.
 
 help-cmd-mode-title = /mode, /m
 help-cmd-mode-summary = Cambiar modo o abrir el picker de modos.
-help-cmd-mode-detail = Cambia el modo de permisos del agente: chat, ask, edit, auto o plan. Sin argumentos abre el selector de modos. El modo actual afecta qué tools requieren aprobación.
+help-cmd-mode-detail = Cambia el modo de permisos del agente: ask, edit, auto, yolo, plan o chat. Sin argumentos abre el selector de modos. `auto` manda las acciones de riesgo alto al revisor y, en Linux, corre los comandos en una jaula de bubblewrap; `yolo` no pregunta nada y no va enjaulado.
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Cambiar el modelo de esta sesión en caliente (las demás sesiones no cambian).
@@ -1594,7 +1594,7 @@ help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la 
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Detalle de la sesión: contexto, ventanas y caché.
-help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero. También dice si el modo auto lleva revisor, con qué modelo y cuántos bloqueos acumula la sesión.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
+help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero. También dice si el modo auto lleva revisor, con qué modelo y cuántos bloqueos acumula la sesión, y —en auto— si sus comandos van enjaulados y por qué no.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Resumen de dónde lo dejaste.
 help-cmd-recap-detail = Pone en el chat una tarjeta corta con la meta de la conversación, lo que ya se ha avanzado, lo que está atascado y el siguiente paso. La escribe en una llamada aparte el modelo de esta sesión —la misma pareja de proveedor y modelo que enseña la barra—, así que no gasta contexto del agente ni aparece en lo que el modelo principal lee. Si quieres otro modelo para ella, se fija a propósito en /models (hueco «Recap»), y entonces la tarjeta lo dice con cuál se está escribiendo. Al reabrir una sesión tras cerrar la TUI sale solo si la has encendido: está apagada por defecto, porque es una llamada al modelo que nadie ha pedido y desde aquí no se sabe si un proveedor es seguro o le queda cuota. Se enciende en /models (la fila «Recap», eligiendo un modelo; «Apagado» la apaga) o con `[recap] enabled = true` en client.toml, y entonces sale con un aviso mientras llega que nombra ese modelo, reutilizando el último guardado si la conversación no ha avanzado. Con la TUI abierta no salta nunca sola, y /recap escrito a mano funciona siempre, esté encendida o no.
