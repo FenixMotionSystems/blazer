@@ -287,6 +287,41 @@ pub struct BlazerClientTomlUi {
     /// never enters the system prompt, so the agent does not know skills
     /// exist at all — this is the switch, not a filter.
     pub skills_enabled: Option<bool>,
+    /// Which figures the top bar paints. See [`BlazerClientTomlBar`]. Absent is
+    /// the bar that has always been here: the money in, the branch out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar: Option<BlazerClientTomlBar>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+/// `[ui.bar]` — what the top bar paints (lote 135e).
+///
+/// The bar shows what a conversation has spent and, on request, the git branch
+/// of the folder it is working on:
+///
+/// ```toml
+/// [ui.bar]
+/// spend = false
+/// branch = true
+/// ```
+///
+/// Both are taste about the person's own screen, so they live with the other
+/// `[ui]` preferences and nothing on the server reads them. Absent is not a
+/// third value: it is today's bar (`spend` on, `branch` off), so an upgrade
+/// never rearranges a header somebody already likes.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlBar {
+    /// `spend = false` takes what this conversation has cost out of the bar. The
+    /// columns it held go back to the title and the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<bool>,
+    /// `branch = true` paints the branch of the folder beside its path. It is
+    /// read in the background every two seconds — the frame never runs `git`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<bool>,
+    /// A key from a later build (`tokens`, tomorrow) is kept: the TUI
+    /// re-serialises the whole file whenever it saves any other setting.
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }

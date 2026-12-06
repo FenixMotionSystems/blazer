@@ -85,6 +85,13 @@ fn fit_path_tail(path: &str, max: usize) -> String {
 /// and the windows are what the bar shows beside this (decided 03-12). When the
 /// provider announces none, the bar says what the plan is instead of a price.
 fn spend_text_for_the_bar(app: &App) -> Option<String> {
+    // `[ui.bar] spend = false`: nothing about money on the bar. This is the one
+    // question `right_needed` asks too, so the columns the figure was holding go
+    // back to the title and the folder instead of being kept for something
+    // nobody paints (the same bug the 03-12 subscription fix closed).
+    if !app.bar.prefs.spend {
+        return None;
+    }
     let (provider, _model) = app.active_provider_and_model();
     if blazer_common::usage::is_subscription_provider(&provider) {
         return if app.usage_windows_of_this_pair().is_empty() {
@@ -236,7 +243,16 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
 
     // Repo path next to the clock, so the user can tell which project this
     // agent is operating on. Trimmed to the space left in the left section.
-    if !app.project_label.is_empty() {
+    //
+    // Beside it, when `[ui.bar] branch = true` asks for it, the branch of that
+    // folder (lote 135e). The name painted here is what the loop last read: the
+    // frame never runs `git`, which is why a branch that moves takes a couple of
+    // seconds to show and a test can paint one without a repository anywhere
+    // near it. The branch keeps its room by making the path shorter — a trimmed
+    // path still points at the right folder, a trimmed branch name reads as a
+    // different branch.
+    let branch = app.bar.shown_branch().map(str::to_string);
+    if !app.project_label.is_empty() || branch.is_some() {
         let sep = " · ";
         let used = display_width(&title_block)
             + 2
@@ -246,13 +262,29 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
             + 2
             + display_width(&time_str)
             + display_width(sep);
-        let avail = (sections[0].width as usize)
+        let mut avail = (sections[0].width as usize)
             .saturating_sub(used)
             .saturating_sub(1);
+        // No room for the whole name: nothing is painted, rather than the half
+        // of a name that would read as another branch.
+        let branch = match branch {
+            Some(name) if display_width(&format!("⎇ {name}")) <= avail => {
+                avail = avail.saturating_sub(display_width(&format!("{sep}⎇ {name}")));
+                Some(name)
+            }
+            _ => None,
+        };
+        let mut tail: Vec<String> = Vec::new();
         let path = fit_path_tail(&app.project_label, avail);
         if !path.is_empty() {
+            tail.push(path);
+        }
+        if let Some(name) = branch {
+            tail.push(format!("⎇ {name}"));
+        }
+        if !tail.is_empty() {
             spans.push(Span::styled(sep, Style::default().fg(theme.fg_dim)));
-            spans.push(Span::styled(path, Style::default().fg(theme.fg_dim)));
+            spans.push(Span::styled(tail.join(sep), Style::default().fg(theme.fg_dim)));
         }
     }
 
@@ -1049,6 +1081,101 @@ mod narrow_header_tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    /// The same header, painted from an app the test built: the width decides
+    /// the room and `[ui.bar]` decides what asks for it.
+    fn screen(app: &mut App, width: u16) -> String {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// Lote 135e — `[ui.bar] branch = true` paints the branch of the folder
+    /// beside its path. The render paints what the loop last read and never the
+    /// repository the process happens to sit in: this test runs inside a git
+    /// checkout, and nothing may appear without `branch = true` AND a name.
+    #[test]
+    fn the_branch_paints_beside_the_folder_only_when_asked() {
+        let mut app = App::default();
+        app.project_label = "~/proyectos/blazer".to_string();
+        assert!(
+            !screen(&mut app, 120).contains('⎇'),
+            "the frame reads no repository: nothing has been read yet"
+        );
+
+        app.bar.prefs.branch = true;
+        assert!(
+            !screen(&mut app, 120).contains('⎇'),
+            "asked for, but the read has not answered"
+        );
+
+        app.bar.branch = Some("fix/lote135e".to_string());
+        let painted = screen(&mut app, 120);
+        assert!(painted.contains("⎇ fix/lote135e"), "{painted}");
+
+        // Off means off, even with a name already in hand.
+        app.bar.prefs.branch = false;
+        let off = screen(&mut app, 120);
+        assert!(!off.contains("fix/lote135e"), "{off}");
+    }
+
+    /// Lote 135e — `[ui.bar] spend = false` takes the money out of the bar, and
+    /// the columns it was reserving go back to the left side: `right_needed`
+    /// asks `spend_text_for_the_bar`, so a figure nobody paints cannot keep
+    /// squeezing the title and the folder (the same bug the 03-12 subscription
+    /// fix closed, one switch further out).
+    #[test]
+    fn the_money_leaves_the_bar_when_the_file_says_so() {
+        let folder = "~/proyectos/blazer/intern/relevos/lote-135e";
+        let mut app = App::default();
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0086,
+            calls: 2,
+            ..Default::default()
+        });
+        app.project_label = folder.to_string();
+
+        // The folder is what comes after the clock and before the gap the
+        // right-aligned figures leave. How much of it survives is the measure of
+        // the room the money is holding.
+        let tail = |screen: &str| -> String {
+            screen
+                .split(" · ")
+                .nth(1)
+                .unwrap_or_default()
+                .split("  ")
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+
+        let with_money = screen(&mut app, 100);
+        assert!(with_money.contains("$0.0086"), "{with_money}");
+        assert!(
+            !with_money.contains(folder),
+            "the folder gives way to the price: {with_money}"
+        );
+        let squeezed = tail(&with_money);
+
+        app.bar.prefs.spend = false;
+        let without = screen(&mut app, 100);
+        assert!(!without.contains('$'), "no price at all: {without}");
+        let roomier = tail(&without);
+        assert!(
+            roomier.chars().count() > squeezed.chars().count(),
+            "the room the price held is the folder's again: {squeezed:?} -> {roomier:?}"
+        );
     }
 
     // The screenshot case: a narrow terminal. The money used to be the first

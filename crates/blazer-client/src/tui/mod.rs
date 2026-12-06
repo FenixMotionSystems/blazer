@@ -82,6 +82,7 @@ pub(crate) fn image_picker() -> ratatui_image::picker::Picker {
         .flatten()
         .unwrap_or_else(ratatui_image::picker::Picker::halfblocks)
 }
+mod app_bar;
 mod app_compaction;
 mod app_peers;
 mod app_compaction_helpers;
@@ -1038,6 +1039,10 @@ pub struct App {
     /// `/take` between two windows of this machine (D2): the request this
     /// window left, and the request it has to answer. See [`app_local_take`].
     pub(crate) local_take: app_local_take::LocalTake,
+    /// What the top bar paints — `[ui.bar] spend`, `branch` — and the branch the
+    /// background read last found. The header reads this and never a repository:
+    /// see [`app_bar`].
+    pub(crate) bar: app_bar::Bar,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -1133,6 +1138,11 @@ impl Default for App {
             pending_remote_copy: None,
             pending_take: None,
             local_take: Default::default(),
+            // Like `connection_snapshot`: `Default` does not read the file, so a
+            // test that builds an `App` gets today's bar and not whatever
+            // `[ui.bar]` sits in this repo. `App::new` reads it (see
+            // `load_bar_prefs`), and the loop keeps it fresh every two seconds.
+            bar: Default::default(),
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
             ledger_sync: Default::default(),
@@ -1306,6 +1316,10 @@ impl App {
         if let Ok(path) = Self::client_config_path_for_write() {
             app.connection_snapshot = Self::connection_snapshot_at(&path);
         }
+        // Which figures the top bar paints (`[ui.bar]`). Read once here so the
+        // very first frame is the bar the file asks for; the loop re-reads it
+        // every two seconds after this.
+        app.load_bar_prefs();
         // What this client does with a peer message from another machine
         // (`[peers] remote`). Read here, once, with the rest of the settings;
         // the registry starts asking and only a file saying otherwise moves it.

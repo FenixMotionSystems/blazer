@@ -1297,6 +1297,12 @@ where
         if app.tick_price_refresh() {
             needs_redraw = true;
         }
+        // The header's own clock (lote 135e): `[ui.bar]` and, when it asks for
+        // it, the branch of the folder. Every two seconds and off the frame —
+        // the read itself happens in a task; this only decides when.
+        if app.tick_bar_task() {
+            needs_redraw = true;
+        }
         // `blazer attach`: the headless agent writes the session file from
         // another process. Re-reading it once a second is what makes an
         // attached window show what the agent is doing without inventing a
