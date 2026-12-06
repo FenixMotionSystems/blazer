@@ -5,7 +5,7 @@ This page says what Blazer needs to drive browsers other than Chrome/Chromium.
 ## Turning it on: a switch of the session, off at the start
 
 Driving a browser and driving your mouse are the two tools that reach outside
-the conversation, so neither is on when Blazer starts. They are turned on from
+the conversation, so neither is on when a session starts. They are turned on from
 the TUI, in the session you are in:
 
 ```text
