@@ -464,11 +464,12 @@ fn path_matches_spelled(pattern: &str, path: &str, ctx: &RuleContext, windows: b
                 forms.push(rel);
             }
         } else {
-            forms.push(format!(
-                "{}/{}",
-                root.trim_end_matches('/'),
-                written.trim_start_matches('/')
-            ));
+            let root = root.trim_end_matches('/');
+            forms.push(if root.is_empty() {
+                written.clone()
+            } else {
+                format!("{root}/{}", written.trim_start_matches('/'))
+            });
         }
     }
     forms.iter().any(|f| {
@@ -675,7 +676,7 @@ mod tests {
         }
         // `dir` still covers what is below it, with either separator.
         assert!(path_matches_spelled(
-            r"edit_file(config)",
+            "config",
             r"config\app.toml",
             &windows_root,
             true
