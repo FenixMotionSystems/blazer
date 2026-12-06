@@ -816,7 +816,7 @@ impl ToolType {
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
-            "read_config" | "ReadConfig" | "config" => Some(Self::ReadConfig),
+            "read_config" | "ReadConfig" => Some(Self::ReadConfig),
             _ => None,
         }
     }
@@ -1147,7 +1147,7 @@ impl ToolType {
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
-            Self::ReadConfig => "🛠",
+            Self::ReadConfig => "🧾",
             Self::Search => "🔍", // Legacy alias
         }
     }
