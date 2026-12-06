@@ -1178,8 +1178,8 @@ mod paste_shortcut_tests {
 #[cfg(test)]
 mod clipboard_read_tests {
     use super::*;
-    use crossterm::event::KeyEvent;
     use crate::tui::keymap::InputAction;
+    use crossterm::event::KeyEvent;
 
     /// A clipboard that says what a test wants and counts what was asked.
     struct Fake {
@@ -1320,11 +1320,15 @@ mod clipboard_read_tests {
     #[test]
     fn the_door_a_paste_goes_through_is_applied_before_it_returns() {
         let mut app = app_ready();
-        let mut clipboard = ClipboardRead::read_with(PasteRead::TextThenImage, &mut Fake::with_text("ya está"));
+        let mut clipboard =
+            ClipboardRead::read_with(PasteRead::TextThenImage, &mut Fake::with_text("ya está"));
         let applied: bool = app.apply_input_action(InputAction::PasteClipboard, &mut clipboard);
         assert!(applied, "the paste is applied by the time the call returns");
         assert_eq!(app.active_session().unwrap().input, "ya está");
-        let _ = KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+        let _ = KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
     }
 }
 
@@ -1355,7 +1359,10 @@ mod paste_clock_tests {
         assert!(app.paste_in_flight(), "the Enter waits from here");
 
         app.paste_landed();
-        assert!(!app.paste_in_flight(), "and it is free again once the paste lands");
+        assert!(
+            !app.paste_in_flight(),
+            "and it is free again once the paste lands"
+        );
     }
 
     #[test]

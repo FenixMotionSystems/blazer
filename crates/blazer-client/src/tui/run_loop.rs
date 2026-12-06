@@ -520,7 +520,8 @@ where
     async fn next(&mut self) -> Option<StampedEvent> {
         if let Some(stamped) = self.queued.pop_front() {
             return Some(stamped);
-        }        let event = self.stream.next().await?.ok()?;
+        }
+        let event = self.stream.next().await?.ok()?;
         let arrived_at = Instant::now();
         self.queued.push_back(StampedEvent { event, arrived_at });
         // Drain what else is already waiting, giving it the same instant: it
@@ -764,9 +765,9 @@ impl PasteDesk {
 
     /// How long the read in flight has been going.
     fn waited(&self, now: Instant) -> Duration {
-        self.current
-            .as_ref()
-            .map_or(Duration::ZERO, |job| now.saturating_duration_since(job.started_at))
+        self.current.as_ref().map_or(Duration::ZERO, |job| {
+            now.saturating_duration_since(job.started_at)
+        })
     }
 
     /// The paste an answer belongs to, when it is the one being waited for.
@@ -864,8 +865,12 @@ mod paste_desk_tests {
         desk.ask(&image(), t0);
 
         assert!(desk.waited(t0 + Duration::from_millis(10)) < PASTE_NOTICE_AFTER);
-        assert!(desk.waited(t0 + PASTE_NOTICE_AFTER + Duration::from_millis(1)) >= PASTE_NOTICE_AFTER);
-        assert!(desk.waited(t0 + PASTE_GIVE_UP_AFTER + Duration::from_millis(1)) > PASTE_GIVE_UP_AFTER);
+        assert!(
+            desk.waited(t0 + PASTE_NOTICE_AFTER + Duration::from_millis(1)) >= PASTE_NOTICE_AFTER
+        );
+        assert!(
+            desk.waited(t0 + PASTE_GIVE_UP_AFTER + Duration::from_millis(1)) > PASTE_GIVE_UP_AFTER
+        );
     }
 }
 
