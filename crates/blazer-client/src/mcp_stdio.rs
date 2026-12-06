@@ -364,7 +364,7 @@ async fn call_tool(
                     .get("max_steps")
                     .and_then(Value::as_u64)
                     .map(|steps| steps as usize),
-                origin: "mcp".into(),
+                origin: blazer_core::MCP_ORIGIN.into(),
                 // The whole point of the MCP face: a permission waits for the
                 // caller instead of being silently refused.
                 wait_replies: true,

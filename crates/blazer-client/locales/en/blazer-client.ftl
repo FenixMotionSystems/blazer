@@ -241,6 +241,7 @@ session-rename-nothing = No session is selected.
 session-rename-remote = That session belongs to another computer: its title is changed there, not from here.
 session-rename-empty = The title cannot be empty.
 no-saved-sessions = No saved sessions. Use /new to create one.
+no-saved-sessions-only-mcp = No conversations of your own: the { $count } in this project are MCP agents, and agent_list shows them.
 no-title = Untitled
 session-loaded = Session loaded: { $title }
 
@@ -798,6 +799,7 @@ agent-status-force-closed = Someone stopped this agent
 # Session picker
 # ==============================================================================
 session-picker-subtitle = { $count } saved for this project
+session-picker-mcp-agents = { $count } from the MCP, kept apart (agent_list)
 session-picker-no-preview = No preview
 session-picker-read-error = Could not read sessions: { $error }
 

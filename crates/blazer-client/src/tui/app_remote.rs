@@ -15,8 +15,10 @@
 //!   this client opens is offered from birth, and the ones already open are
 //!   offered too. `/remote all off` clears it.
 //!
-//! The link itself (`crate::remote_link`) knows nothing about the TUI, so the
-//! headless host will offer its agents the same way.
+//! The link itself (`crate::remote_link`) knows nothing about the TUI; it is
+//! still the TUI's channel. Nothing else offers sessions: the agents the host
+//! starts are local and throwaway (30-11, 07-12), they are never announced,
+//! and `agent_list` is where they are seen.
 
 use super::*;
 use crate::remote_link::RemoteLink;

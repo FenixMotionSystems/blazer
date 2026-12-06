@@ -24,6 +24,10 @@ impl App {
         }
         match blazer_core::load_session_index_in_dir(&sessions_dir) {
             Ok(entries) => {
+                // An agent the MCP started is not one of the person's
+                // conversations: it is read with `agent_list` / `agent_read`,
+                // and the rows here are the person's own (07-12).
+                let (entries, mcp_agents) = split_person_sessions(entries);
                 // Copies of another computer's sessions come from the server,
                 // next to the local ones: same picker, one row per session.
                 self.refresh_remote_copies();
@@ -31,7 +35,18 @@ impl App {
                     with_remote_copies(order_picker_entries(entries), &self.remote_copies);
 
                 if entries.is_empty() {
-                    return i18n::t_simple(&self.lang, "no-saved-sessions").to_string();
+                    return if mcp_agents == 0 {
+                        i18n::t_simple(&self.lang, "no-saved-sessions").to_string()
+                    } else {
+                        // Saying "no saved sessions" here would deny what is on
+                        // disk: say what the project holds and where it is read.
+                        i18n::t(
+                            &self.lang,
+                            "no-saved-sessions-only-mcp",
+                            &[("count", &mcp_agents.to_string())],
+                        )
+                        .to_string()
+                    };
                 }
 
                 let selected = self
@@ -44,14 +59,28 @@ impl App {
                 self.release_idle_session_owners();
                 let held_elsewhere = self.sessions_held_elsewhere(&entries, &sessions_dir);
 
+                let subtitle = i18n::t(
+                    &self.lang,
+                    "session-picker-subtitle",
+                    &[("count", &entries.len().to_string())],
+                )
+                .to_string();
+                let subtitle = if mcp_agents == 0 {
+                    subtitle
+                } else {
+                    format!(
+                        "{subtitle} · {}",
+                        i18n::t(
+                            &self.lang,
+                            "session-picker-mcp-agents",
+                            &[("count", &mcp_agents.to_string())],
+                        )
+                    )
+                };
+
                 self.modal = Some(AppModal::SessionPicker(SessionPickerModal {
                     title: i18n::t_simple(&self.lang, "session-picker-title").to_string(),
-                    subtitle: i18n::t(
-                        &self.lang,
-                        "session-picker-subtitle",
-                        &[("count", &entries.len().to_string())],
-                    )
-                    .to_string(),
+                    subtitle,
                     filtered_indices: (0..entries.len()).collect(),
                     entries,
                     filter: String::new(),
@@ -754,6 +783,28 @@ pub(super) fn order_picker_entries(mut entries: Vec<SessionIndexEntry>) -> Vec<S
     entries
 }
 
+/// The picker's rows and how many agents it left out.
+///
+/// An agent `blazer mcp` started (`origin = mcp`) is not one of the person's
+/// conversations: decided on 07-12, those agents are throwaway tools read with
+/// the MCP's own `agent_list` and `agent_read`, and mixing them with what the
+/// person opened made `/sessions` look like somebody else's desk. The count is
+/// returned instead of dropped in silence: the subtitle says where they went.
+pub(super) fn split_person_sessions(
+    entries: Vec<SessionIndexEntry>,
+) -> (Vec<SessionIndexEntry>, usize) {
+    let mut conversations = Vec::with_capacity(entries.len());
+    let mut agents = 0;
+    for entry in entries {
+        if blazer_core::is_mcp_agent_session(&entry) {
+            agents += 1;
+        } else {
+            conversations.push(entry);
+        }
+    }
+    (conversations, agents)
+}
+
 /// The local rows plus a row for each copy of another computer's session that
 /// is not here already. The copy's row says where it runs and when its owner
 /// last saved it; opening it brings the session here read-only.
@@ -785,7 +836,7 @@ pub(super) fn with_remote_copies(
 
 #[cfg(test)]
 mod listing_tests {
-    use super::{order_picker_entries, with_remote_copies};
+    use super::{order_picker_entries, split_person_sessions, with_remote_copies};
     use crate::tui::app_remote::RemoteCopyRow;
     use blazer_core::SessionIndexEntry;
 
@@ -868,6 +919,30 @@ mod listing_tests {
         // The local row is untouched: its origin is still its own.
         let local = rows.iter().find(|row| row.id == "aqui").expect("the local");
         assert!(local.origin.is_none());
+    }
+
+    /// An agent the MCP started is not one of the person's conversations
+    /// (decided 07-12: those are throwaway, they are read with the MCP's own
+    /// `agent_list` / `agent_read`, and the picker never mixes them in). It is
+    /// counted, though: a session that silently disappears is worse than one
+    /// listed under its own heading.
+    #[test]
+    fn the_mcps_agents_are_left_apart_from_the_persons_conversations() {
+        let mut agent = entry("agente", "arregla el lote 131", "2026-11-18T13:00:00Z");
+        agent.origin = Some(blazer_core::MCP_ORIGIN.to_string());
+        let mut second = entry("agente-2", "otro encargo", "2026-11-18T09:00:00Z");
+        second.origin = Some(blazer_core::MCP_ORIGIN.to_string());
+
+        let (rows, apart) = split_person_sessions(vec![
+            entry("persona", "La de la persona", "2026-11-18T12:00:00Z"),
+            agent,
+            entry("cli", "blazer run", "2026-11-18T11:00:00Z"),
+            second,
+        ]);
+
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["persona", "cli"], "every non-MCP row stays");
+        assert_eq!(apart, 2, "and the MCP's are counted, not dropped in silence");
     }
 }
 
@@ -1356,6 +1431,129 @@ mod rename_tests {
         assert!(
             !screen.contains("aplazar"),
             "sanity: the screen is the picker"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mcp_agent_tests {
+    use super::*;
+    use crate::tui::modals::AppModal;
+    use crate::tui::test_env::HomeGuard;
+
+    fn entry(id: &str, title: &str, origin: Option<&str>) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: Some(title.to_string()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: origin.map(str::to_string),
+            created_at: "2026-11-18T10:00:00Z".to_string(),
+            last_updated: "2026-11-18T10:00:00Z".to_string(),
+        }
+    }
+
+    /// `/sessions` in a project where `blazer mcp` started an agent: the row
+    /// is the person's conversation, the agent is not in the list, and the
+    /// subtitle says where it went. Drawn, in both languages, because this is
+    /// what the person reads.
+    #[test]
+    fn the_picker_never_mixes_the_mcps_agents_with_the_persons_conversations() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = vec![
+            entry("persona", "Mi conversacion", None),
+            entry("agente", "Encargo del MCP", Some(blazer_core::MCP_ORIGIN)),
+        ];
+        std::fs::write(dir.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+
+        for (lang, apart) in [
+            (crate::tui::i18n::lang_es(), "aparte"),
+            (crate::tui::i18n::lang_en(), "apart"),
+        ] {
+            let mut app = App::default();
+            app.lang = lang;
+            assert!(
+                app.open_session_picker().is_empty(),
+                "the picker opens on a project with one agent and one conversation"
+            );
+
+            let modal = match app.modal.as_ref() {
+                Some(AppModal::SessionPicker(modal)) => modal,
+                _ => panic!("no session picker"),
+            };
+            let ids: Vec<&str> = modal.entries.iter().map(|row| row.id.as_str()).collect();
+            assert_eq!(ids, ["persona"], "only the person's row is listed");
+            assert!(
+                modal.subtitle.contains('1'),
+                "the subtitle counts the one row that is listed: {}",
+                modal.subtitle
+            );
+            assert!(
+                modal.subtitle.contains(apart),
+                "the subtitle does not say the MCP agent is kept apart: {}",
+                modal.subtitle
+            );
+
+            let theme = crate::tui::theme::Theme::default();
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::tui::modals::render_session_picker_modal(frame, &mut app, &theme)
+                })
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                screen.contains("Mi conversacion"),
+                "the person's conversation is missing:\n{screen}"
+            );
+            assert!(
+                !screen.contains("Encargo del MCP"),
+                "an MCP agent is drawn among the conversations:\n{screen}"
+            );
+            assert!(
+                screen.contains(apart),
+                "the screen does not say the agent is apart:\n{screen}"
+            );
+        }
+    }
+
+    /// A project where every session came from the MCP has no conversation to
+    /// list, and saying "no saved sessions" alone would deny what is on disk:
+    /// the answer names them and the tool that shows them.
+    #[test]
+    fn a_project_with_only_mcp_agents_says_where_they_are() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = vec![entry("agente", "Encargo del MCP", Some(blazer_core::MCP_ORIGIN))];
+        std::fs::write(dir.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let message = app.open_session_picker();
+
+        assert!(app.modal.is_none(), "there is no row to open a picker on");
+        assert!(
+            message.contains("agent_list"),
+            "the answer does not say where the agents are: {message}"
+        );
+        assert!(
+            !message.contains("No hay sesiones guardadas. Usa /new"),
+            "it claims there is nothing at all: {message}"
         );
     }
 }
