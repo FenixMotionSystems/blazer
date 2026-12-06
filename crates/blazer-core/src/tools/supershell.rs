@@ -400,7 +400,7 @@ async fn spawn_supershell_in_pty(
     let mut cmd = match jail {
         Some(jail) => {
             let start = cwd.unwrap_or(&jail.workspace);
-            let invocation = blazer_common::sandbox::build_agent_jail(&shell_args, start, jail);
+            let invocation = blazer_common::sandbox::build_agent_jail(&shell_args, start, jail)?;
             let mut c = CommandBuilder::new(&invocation.program);
             c.args(&invocation.args);
             c

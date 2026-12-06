@@ -168,7 +168,14 @@ pub fn plan(
         return None;
     }
     let workspace = workspace.filter(|dir| dir.is_dir())?;
-    let home = home.filter(|dir| dir.is_dir())?;
+    // The home is not required to exist (lote 132). When it is gone — another
+    // test's temporary one, a folder on a disk that went away — the jail still
+    // comes up with no home mounted: dropping the cage instead would run the
+    // command in `auto` with nothing containing it, silently. Only a machine
+    // with no `HOME` at all gets no jail here. The folder the command works in
+    // is the one the jail cannot do without, and the builder says so in a
+    // sentence when it is missing.
+    let home = home?;
     // The folder the call asked to start in is writable too when it is not
     // inside the working folder: `bash` takes a `cwd`, and a build that has to
     // run in another checkout is a real thing. Nothing else is.
@@ -546,6 +553,109 @@ mod tests {
         assert!(
             result.output.contains("FUERA_FALLA") && !home.join("fuera.txt").exists(),
             "the rest of the home must stay read-only: {}",
+            result.output
+        );
+    }
+
+    // --- Task `ruta-que-ya-no-existe` (lote 132): what the jail does when a
+    //     folder it mounts is gone by the time it runs ------------------- //
+
+    /// A folder that is gone is a sentence, not `bwrap: Can't chdir to …`.
+    ///
+    /// A person's machine can lose the folder a call asked to start in — a
+    /// temporary one, a disk that went away — and the command then has nowhere
+    /// to start. Before this, bwrap's own text was the whole answer: no pid, no
+    /// file, no hint, and `bash` looked like it had simply not started.
+    #[tokio::test]
+    async fn a_folder_that_is_gone_is_a_sentence_and_not_bwrap_text() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let executor = executor(PermissionMode::BypassPermissions, &home);
+        let gone = home.join("proyecto/desaparecida");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        let error = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({ "command": "echo HOLA", "cwd": gone }),
+            )
+            .await
+            .expect_err("the jail has nowhere to start, so the command cannot run");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("desaparecida"),
+            "the sentence has to name the folder: {text}"
+        );
+        assert!(
+            !text.contains("bwrap:"),
+            "and never be bwrap's own text: {text}"
+        );
+    }
+
+    /// The home is the other kind of mount: optional. When it is gone — a
+    /// temporary home another test removed, a folder on a disk that went away —
+    /// the command has to run **inside the jail** with no home mounted, because
+    /// dropping the cage instead would be a silent hole in `auto`.
+    ///
+    /// The probe is a write outside the folder and outside the home: it lands
+    /// only when there is no jail at all.
+    #[tokio::test]
+    async fn in_auto_a_home_that_is_gone_does_not_stop_the_command() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (tmp, home) = fixture();
+        let mut executor = executor(PermissionMode::BypassPermissions, &home);
+        let gone_home = tmp.path().join("un-home-que-ya-no-esta");
+        std::fs::create_dir_all(&gone_home).unwrap();
+        std::fs::remove_dir_all(&gone_home).unwrap();
+        // The decision first, on its own: a home that is gone still gets a
+        // jail, or the rest of this test would be measuring nothing.
+        assert!(
+            plan(
+                &PermissionMode::BypassPermissions,
+                &JailStatus::Ready,
+                true,
+                Some(&home.join("proyecto")),
+                None,
+                Some(&gone_home),
+            )
+            .is_some(),
+            "a home that is gone must not take the jail with it"
+        );
+        executor.set_jail_home(Some(gone_home));
+        // A folder of its own, outside the fixture and outside the jail's own
+        // `/tmp`: a write there lands only when there is no jail at all. (The
+        // fixture root is no good for this — bwrap recreates the parents of the
+        // mounts it is given, and a file written there would be in the jail's
+        // tmpfs, not on the disk.)
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("fuera-de-la-jaula");
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": format!(
+                        "echo x > \"{}\" 2>/dev/null && echo ESCRIBIO_FUERA\n\
+                         touch dentro.txt && echo DENTRO",
+                        outside.display()
+                    )
+                }),
+            )
+            .await
+            .expect("bash runs");
+
+        assert!(
+            !result.output.contains("ESCRIBIO_FUERA") && !outside.exists(),
+            "a home that is gone must not take the jail with it: {}",
+            result.output
+        );
+        assert!(
+            home.join("proyecto/dentro.txt").exists(),
+            "and a write inside the folder still has to work: {}",
             result.output
         );
     }
