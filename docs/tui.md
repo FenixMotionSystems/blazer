@@ -87,7 +87,7 @@ Leaving prints the command that reopens the session: `blazer --resume <id>`.
 
 Every filterable list behaves the same way — the model picker, the effort
 picker, the providers, the sessions, the MCP hub, the themes, the agent profiles
-— and so do `/help` and the cost screen:
+— and so does `/help`:
 
 | Key | What it does |
 |---|---|

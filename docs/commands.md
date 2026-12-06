@@ -164,7 +164,6 @@ With no argument, the rules in place, in a picker: choosing one changes which
 list it is in. With arguments, the same thing from the keyboard:
 
 ```
-/permisos
 /permisos deny|ask|allow ⟨rule⟩
 /permisos project deny|ask|allow ⟨rule⟩
 /permisos remove ⟨rule⟩
@@ -179,7 +178,7 @@ The rules sit above the session mode — see [`permissions.md`](permissions.md).
 
 Attaches an image, audio or video file to the next message: up to 36 MB, since
 the file travels whole inside the request. With no argument it takes the
-clipboard. It refuses anything else on purpose — for another kind of file, write
-its path with `@` and let the agent read it with its tools.
+clipboard. It refuses anything else on purpose: another kind of file is cited
+with `@`, which carries its text, or opened by the agent with its own tools.
 
-Those keys are in [`tui.md`](tui.md).
+Those keys, and what a paste or a citation does, are in [`tui.md`](tui.md).

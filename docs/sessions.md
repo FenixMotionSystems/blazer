@@ -2,9 +2,9 @@
 
 A session is one conversation and everything that belongs to it: the messages,
 the model and provider it is on, its permission mode, its todo list, its memory
-and the file snapshots taken while it worked. Six orders move between
-conversations — `/sessions`, `/new`, `/fork`, `/take`, `/rewind`, `/clear` — and
-`/compact` folds one in place.
+and the file snapshots taken while it worked. Six orders move a conversation
+around — `/sessions`, `/new`, `/fork`, `/take`, `/rewind`, `/clear` — and a
+seventh, `/compact`, folds one in place.
 
 ## Where a conversation lives
 
@@ -50,7 +50,7 @@ was last saved and a preview. The session you are in is the highlighted row.
 | `Enter` | Opens the highlighted session |
 | `Ctrl+R` | Renames it — the session you are in included |
 | `Ctrl+D` | Deletes it, on a second `Ctrl+D` on the same row |
-| `Esc` (or `q`) | Closes the picker |
+| `Esc` (or a click outside) | Closes the picker. `q` does not: the box has the keyboard, so a `q` is a `q` |
 
 **Renaming** is `Ctrl+R` on the row, then `Enter` to save or `Esc` to cancel.
 The title is stored with the session and locked: the automatic namer never
@@ -119,9 +119,9 @@ disk and carries on.
 ## `/clear` — the screen, not the context
 
 `/clear` empties the transcript on screen and leaves the conversation, its
-context and its file exactly as they were: the next turn still carries
-everything said before. It is for a screen that has become unreadable, not a way
-to start over — that is `/new`.
+context and its file untouched: the next turn still carries everything said
+before. It is for a screen that has become unreadable, not a way to start over —
+that is `/new`.
 
 ## `/compact` — a smaller history, same session
 
@@ -140,7 +140,7 @@ operation on demand.
 
 ## What this page is not
 
-It is not the reference for the other orders: `commands.md` lists all of them.
-The spending screens, the token figures and the session portraits have their own
-pages in [`status.md`](status.md), and the keys of the TUI are in
+It is not the reference for the other orders: [`commands.md`](commands.md) lists
+all of them, the spending screen included. The token figures and the session's
+portrait are in [`status.md`](status.md), and the keys of the TUI are in
 [`tui.md`](tui.md).
