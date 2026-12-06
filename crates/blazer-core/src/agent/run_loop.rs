@@ -1339,6 +1339,17 @@ impl Agent {
                                 let block_repeat = circulating_block_repetition(&full_response);
                                 if block_repeat.is_some() || is_degenerate_repetition(&full_response)
                                 {
+                                    // What was judged, for the next time somebody has to tell a
+                                    // stuck model from a guard that cut a thought or a call: the
+                                    // text itself stays out of the log (it is discarded anyway),
+                                    // the shape of the repetition does not.
+                                    tracing::warn!(
+                                        target: "blazer::agent",
+                                        round = call_index,
+                                        block_chars = block_repeat.map(|(chars, _)| chars),
+                                        copies = block_repeat.map(|(_, copies)| copies),
+                                        "the reply degenerated into a repetition: call cut, retrying"
+                                    );
                                     degenerate_block = block_repeat;
                                     degenerate_repeat = true;
                                     call_cancel.cancel();
