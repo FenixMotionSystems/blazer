@@ -804,19 +804,24 @@ fn the_modes_outside_the_design_say_what_they_do() {
 
 /// A statement of the table's own coverage: adding a mode to `PermissionMode`
 /// has to be a decision here, not something that happens.
-/// The column the jail adds (P5, lote 105). It does not sit in `Row::design`
-/// because the jail is not an answer: it is *where* the answer lands. Every
-/// `yolo` command runs inside it whatever its level, and no other mode has one
-/// at all — so it is one value per mode, not one per cell, and writing it into
-/// 200 cells would suggest it can differ between them.
+/// The column the jail adds (P5, lotes 105 and 105c). It does not sit in
+/// `Row::design` because the jail is not an answer: it is *where* the answer
+/// lands. Every `auto` command runs inside it whatever its level — the reviewer
+/// answers High actions there, and the jail is what contains the rest — and no
+/// other mode has one at all, so it is one value per mode, not one per cell.
+///
+/// `yolo` is not jailed any more (decision of 06-12): it means everything
+/// approved and no cage, as in Codex, Claude Code, Vibe, Qwen and Gemini. A
+/// change that hands it back the jail has to change this line, the mode's
+/// meaning and the brief.
 ///
 /// The design's row for it: `intern/diseno/2026-09-28-permisos-auto-yolo.md`,
-/// step 4 («bwrap para bash y supershell en YOLO (Linux)»), and P5 of
-/// `2026-11-13-tabla-de-permisos-y-modos.md`.
-const JAILED: [bool; 5] = [false, false, false, true, false];
+/// step 4, and P5 of `2026-11-13-tabla-de-permisos-y-modos.md` with the change
+/// of 06-12.
+const JAILED: [bool; 5] = [false, false, true, false, false];
 
 #[test]
-fn the_jail_column_says_yolo_and_only_yolo() {
+fn the_jail_column_says_auto_and_not_yolo() {
     let dir = workspace();
     let proyecto = dir.path().join("proyecto");
     std::fs::create_dir_all(&proyecto).unwrap();

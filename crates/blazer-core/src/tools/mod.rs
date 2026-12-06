@@ -1455,31 +1455,61 @@ impl ToolExecutor {
         *self.jail_home.lock().unwrap_or_else(|e| e.into_inner()) = home;
     }
 
-    /// The jail this call runs in, if any (P5, lote 105).
+    /// The jail this call runs in, if any (P5, lotes 105 and 105c).
     ///
-    /// `None` in every mode but `yolo`, off Linux, when there is no working
+    /// `None` in every mode but `auto`, off Linux, when there is no working
     /// `bwrap`, and when the call has no folder to work in. The decision is
     /// `jail::plan`'s, so what runs here and what the tests pin are the same
-    /// function.
+    /// function. A `supershell` has no command line yet — the person types into
+    /// it — so it asks for the jail alone.
     fn jail_for(
         &self,
         cwd: Option<&std::path::Path>,
         workspace: Option<&std::path::Path>,
     ) -> Option<blazer_common::sandbox::AgentJail> {
+        self.call_plan(cwd, workspace, None).jail
+    }
+
+    /// The whole answer for one `bash` call (105c, task `git-remoto`): the jail,
+    /// and whether the line mixed a remote order with something else. The
+    /// command is what `jail::plan_command` looks at, and it is the same rule the
+    /// classifier used to give that order its level.
+    fn call_plan(
+        &self,
+        cwd: Option<&std::path::Path>,
+        workspace: Option<&std::path::Path>,
+        command: Option<&str>,
+    ) -> crate::tools::jail::CallPlan {
         let mode = self
             .permission_mode
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let home = self.jail_home_path();
-        crate::tools::jail::plan(
-            &mode,
-            &crate::tools::jail::status(),
-            cfg!(target_os = "linux"),
-            workspace,
-            cwd,
-            home.as_deref(),
-        )
+        let linux = cfg!(target_os = "linux");
+        let status = crate::tools::jail::status();
+        match command {
+            Some(command) => crate::tools::jail::plan_command(
+                &mode,
+                &status,
+                linux,
+                workspace,
+                cwd,
+                home.as_deref(),
+                command,
+            ),
+            None => crate::tools::jail::CallPlan {
+                jail: crate::tools::jail::plan(
+                    &mode,
+                    &status,
+                    linux,
+                    workspace,
+                    cwd,
+                    home.as_deref(),
+                ),
+                mixed_remote: false,
+            },
+        }
     }
 
     /// The home the jail mounts: the person's own unless a test pointed it
@@ -1918,17 +1948,30 @@ impl ToolExecutor {
                         // of their business.
                         bash_args.cwd = workspace_dir.clone();
                     }
-                    // P5: in `yolo` on Linux this is the jail, and the
-                    // command cannot leave the folder. Every other mode gets
-                    // `None` and runs exactly as it always did.
-                    let jail = self.jail_for(bash_args.cwd.as_deref(), workspace_dir.as_deref());
-                    bash::execute_bash_with_log_and_notify(
+                    // P5: in `auto` on Linux this is the jail, and the command
+                    // cannot leave the folder. Every other mode gets `None` and
+                    // runs exactly as it always did. A line that is one order to
+                    // a remote leaves the jail on purpose, and one that mixes it
+                    // with something else stays and says why (lote 105c).
+                    let plan = self.call_plan(
+                        bash_args.cwd.as_deref(),
+                        workspace_dir.as_deref(),
+                        Some(&bash_args.command),
+                    );
+                    let result = bash::execute_bash_with_log_and_notify(
                         &bash_args,
                         self.injection_tx.clone(),
                         cancel.clone(),
-                        jail.as_ref(),
+                        plan.jail.as_ref(),
                     )
-                    .await
+                    .await;
+                    if plan.mixed_remote {
+                        result.map(|output| {
+                            format!("{output}\n\n{}", crate::tools::jail::MIXED_REMOTE_NOTE)
+                        })
+                    } else {
+                        result
+                    }
                 }
             }
             ToolType::Git => {

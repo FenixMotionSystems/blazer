@@ -1,27 +1,46 @@
-//! P5 (lote 105): the jail `yolo` runs its commands in.
+//! P5 (lotes 105 and 105c): the jail `auto` runs its commands in.
 //!
 //! In every other mode the permission table decides what runs, and it is the
-//! table that protects the person. In `yolo` nothing asks, so on Linux `bash`
-//! and `supershell_spawn` are wrapped in the same bubblewrap jail the runner
-//! already uses (`blazer_common::sandbox`): the person's home read-only, the
-//! agent's folder read-write, a `/tmp` of its own, the keys not there at all,
-//! and the network open because yolo installs dependencies.
+//! table that protects the person. `auto` is the mode where the reviewer
+//! answers High actions and the person hardly ever sees a question, so on Linux
+//! `bash` and `supershell_spawn` are wrapped in the same bubblewrap jail the
+//! runner already uses (`blazer_common::sandbox`): the person's home read-only,
+//! the agent's folder read-write, a `/tmp` of its own, the keys not there at all,
+//! and the network open because auto installs dependencies.
+//!
+//! `yolo` has no jail: it is "everything approved, nothing asked", the meaning
+//! it has in Codex, Claude Code, Vibe, Qwen and Gemini, and the only row that
+//! still refuses anything is the forbidden one (decision of 06-12).
 //!
 //! The one exception inside the home is the toolchain caches
 //! (`blazer_common::sandbox::agent_jail_caches`, lote 105b): `cargo`,
 //! `bun`, `npm`, `pip`, `go` and `uv` write there on their own, and without
-//! them `yolo` cannot add a dependency. They are data a tool rebuilds, not the
+//! them `auto` cannot add a dependency. They are data a tool rebuilds, not the
 //! person's work, so they are mounted read-write and nothing else is.
 //!
-//! macOS and Windows have no bwrap. `yolo` keeps working there, unjailed, and
+//! A command that talks with a remote (`git push`, `git fetch`, `gh …`) runs
+//! outside the jail and in the person's own session, keyring and all, because
+//! the token lives in their desktop keyring and a jailed `gh` cannot reach it
+//! (lote 105c, task `git-remoto`). It goes through the reviewer like any other
+//! High action, so `auto` still sees it.
+//!
+//! macOS and Windows have no bwrap. `auto` keeps working there, unjailed, and
 //! the TUI says so once per session and in `/status`: the difference between
-//! "nothing is approving" and "nothing is containing" has to be visible.
+//! "the reviewer is deciding" and "nothing is containing" has to be visible.
 
 use std::path::Path;
 
 use blazer_common::sandbox::AgentJail;
 
 use crate::PermissionMode;
+
+/// What the model reads when a remote order had to stay inside the jail.
+///
+/// Model-facing, one sentence and one example, like `bash::file_read_nudge`: a
+/// note in the result is the one place the agent will look. It says what
+/// happened, why the line could not go out, and what to do — the agent is the
+/// one who can split the line, the jail cannot.
+pub const MIXED_REMOTE_NOTE: &str = "Note: that line mixes an order that talks with a remote (`git push`, `git pull`, `git fetch`, `git clone <url>`, `gh …`) with something else, so the whole line ran inside the jail, where there are no credentials: the remote order failed. A line that mixes them cannot go out — a wrapper would hide the rest. Run the remote order alone, in a call of its own (`git push origin main`), and it runs outside the jail with the person's credentials; run the rest apart.";
 
 /// Whether a command can be contained on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +52,7 @@ pub enum JailStatus {
     /// `bwrap` is installed and a jail does not come up: a container without
     /// user namespaces, a seccomp profile that forbids it, a broken install.
     CannotStart(String),
-    /// The person turned it off with `BLAZER_YOLO_JAIL=off`. Their choice, so
+    /// The person turned it off with `BLAZER_AUTO_JAIL=off`. Their choice, so
     /// it is not a warning.
     Disabled,
 }
@@ -65,12 +84,12 @@ pub fn status() -> JailStatus {
 
 /// The answer from the environment and the machine, without the cache.
 ///
-/// `BLAZER_YOLO_JAIL` pins it: `off` (or `0`/`false`) turns the jail off for
+/// `BLAZER_AUTO_JAIL` pins it: `off` (or `0`/`false`) turns the jail off for
 /// someone who does not want it; anything else probes. There is no `on`,
 /// because "on" cannot invent a working bwrap: a machine where the jail cannot
 /// start runs unjailed and says so.
 pub fn probe() -> JailStatus {
-    if switch_says_off(std::env::var("BLAZER_YOLO_JAIL").ok().as_deref()) {
+    if switch_says_off(std::env::var("BLAZER_AUTO_JAIL").ok().as_deref()) {
         return JailStatus::Disabled;
     }
     if !cfg!(target_os = "linux") {
@@ -120,7 +139,7 @@ pub fn probe() -> JailStatus {
     }
 }
 
-/// The one reading of `BLAZER_YOLO_JAIL`: off, `0` or `false` — anything else
+/// The one reading of `BLAZER_AUTO_JAIL`: off, `0` or `false` — anything else
 /// (and nothing at all) leaves the probe in charge.
 fn switch_says_off(raw: Option<&str>) -> bool {
     matches!(
@@ -145,7 +164,7 @@ pub fn plan(
     cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<AgentJail> {
-    if !linux || *mode != PermissionMode::Yolo || *status != JailStatus::Ready {
+    if !linux || *mode != PermissionMode::BypassPermissions || *status != JailStatus::Ready {
         return None;
     }
     let workspace = workspace.filter(|dir| dir.is_dir())?;
@@ -164,6 +183,62 @@ pub fn plan(
         hidden: crate::tools::guardrails::unmounted_in_jail(home),
         extra_rw,
     })
+}
+
+/// What one call of `bash` gets: where it runs, and whether the model has to be
+/// told something about it.
+#[derive(Debug, Clone)]
+pub struct CallPlan {
+    /// The jail to run in, or `None` to run as outside.
+    pub jail: Option<AgentJail>,
+    /// The line mixes an order that talks with a remote with something else, so
+    /// it ran inside the jail and the remote part failed. The result carries
+    /// [`MIXED_REMOTE_NOTE`], because only the agent can split the line.
+    pub mixed_remote: bool,
+}
+
+impl CallPlan {
+    fn outside() -> Self {
+        Self {
+            jail: None,
+            mixed_remote: false,
+        }
+    }
+}
+
+/// [`plan`] for one command line (lote 105c, task `git-remoto`).
+///
+/// Inside the jail there is no keyring, and the person's token lives in the
+/// desktop one. So in `auto`, a line that is **one** order to a remote — `git
+/// push`, `git pull`, `git fetch`, `git ls-remote`, a `clone` of a remote, any
+/// `gh` — runs as outside, in their session, and goes through the reviewer like
+/// any other High action (`bash_classifier` gives it that level with the same
+/// rule). A line that mixes it with anything else stays inside the jail: what
+/// follows the first segment is what a wrapper hides, and the note tells the
+/// agent to run the order alone.
+pub fn plan_command(
+    mode: &PermissionMode,
+    status: &JailStatus,
+    linux: bool,
+    workspace: Option<&Path>,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    command: &str,
+) -> CallPlan {
+    let Some(jail) = plan(mode, status, linux, workspace, cwd, home) else {
+        return CallPlan::outside();
+    };
+    match crate::tools::bash_classifier::remote_talk(command) {
+        crate::tools::bash_classifier::RemoteTalk::Alone => CallPlan::outside(),
+        crate::tools::bash_classifier::RemoteTalk::Mixed => CallPlan {
+            jail: Some(jail),
+            mixed_remote: true,
+        },
+        crate::tools::bash_classifier::RemoteTalk::None => CallPlan {
+            jail: Some(jail),
+            mixed_remote: false,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -196,10 +271,10 @@ mod tests {
     }
 
     #[test]
-    fn yolo_on_linux_with_a_working_bwrap_gets_the_jail() {
+    fn auto_on_linux_with_a_working_bwrap_gets_the_jail() {
         let (_tmp, home) = fixture();
-        let jail = plan_in(&home, PermissionMode::Yolo, JailStatus::Ready)
-            .expect("yolo on Linux with a working bwrap must be jailed");
+        let jail = plan_in(&home, PermissionMode::BypassPermissions, JailStatus::Ready)
+            .expect("auto on Linux with a working bwrap must be jailed");
         assert_eq!(jail.home, home);
         assert_eq!(jail.workspace, home.join("proyecto"));
         assert!(
@@ -214,26 +289,30 @@ mod tests {
         );
     }
 
+    /// `yolo` is the one to read twice: it approves everything and has no jail,
+    /// the meaning it has in Codex, Claude Code, Vibe, Qwen and Gemini (decision
+    /// of 06-12). A mode change that hands the jail back to it fails here.
     #[test]
     fn every_other_mode_runs_as_outside_because_the_table_decides_there() {
         let (_tmp, home) = fixture();
         for mode in [
             PermissionMode::Ask,
             PermissionMode::AcceptEdits,
-            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
             PermissionMode::Plan,
             PermissionMode::Default,
             PermissionMode::Swarm,
         ] {
             assert!(
                 plan_in(&home, mode.clone(), JailStatus::Ready).is_none(),
-                "{mode:?} must not be jailed: the permission table decides there"
+                "{mode:?} must not be jailed: the permission table decides there, and YOLO is \
+                 \"everything approved\" with no cage"
             );
         }
     }
 
     #[test]
-    fn without_a_working_bwrap_yolo_runs_as_outside() {
+    fn without_a_working_bwrap_auto_runs_as_outside() {
         let (_tmp, home) = fixture();
         for status in [
             JailStatus::Missing,
@@ -241,7 +320,7 @@ mod tests {
             JailStatus::Disabled,
         ] {
             assert!(
-                plan_in(&home, PermissionMode::Yolo, status.clone()).is_none(),
+                plan_in(&home, PermissionMode::BypassPermissions, status.clone()).is_none(),
                 "there is no jail to run in with {status:?}"
             );
             assert!(
@@ -266,7 +345,7 @@ mod tests {
     fn macos_and_windows_never_get_a_jail() {
         let (_tmp, home) = fixture();
         assert!(plan(
-            &PermissionMode::Yolo,
+            &PermissionMode::BypassPermissions,
             &JailStatus::Ready,
             false,
             Some(&home.join("proyecto")),
@@ -282,14 +361,14 @@ mod tests {
         let elsewhere = home.join("otro-sitio");
         std::fs::create_dir_all(&elsewhere).unwrap();
         let jail = plan(
-            &PermissionMode::Yolo,
+            &PermissionMode::BypassPermissions,
             &JailStatus::Ready,
             true,
             Some(&home.join("proyecto")),
             Some(&elsewhere),
             Some(&home),
         )
-        .expect("yolo is jailed");
+        .expect("auto is jailed");
         assert_eq!(
             jail.extra_rw,
             vec![elsewhere],
@@ -300,14 +379,14 @@ mod tests {
         let inside = home.join("proyecto/src");
         std::fs::create_dir_all(&inside).unwrap();
         let jail = plan(
-            &PermissionMode::Yolo,
+            &PermissionMode::BypassPermissions,
             &JailStatus::Ready,
             true,
             Some(&home.join("proyecto")),
             Some(&inside),
             Some(&home),
         )
-        .expect("yolo is jailed");
+        .expect("auto is jailed");
         assert!(
             jail.extra_rw.is_empty(),
             "a cwd inside the folder adds no bind: {:?}",
@@ -352,15 +431,15 @@ mod tests {
         true
     }
 
-    /// The person's test, verbatim: in `yolo` a command cannot leave a file
+    /// The person's test, verbatim: in `auto` a command cannot leave a file
     /// outside the folder although it tries, and it can inside.
     #[tokio::test]
-    async fn in_yolo_a_command_cannot_write_outside_the_folder() {
+    async fn in_auto_a_command_cannot_write_outside_the_folder() {
         if skips_without_bwrap() {
             return;
         }
         let (_tmp, home) = fixture();
-        let executor = executor(PermissionMode::Yolo, &home);
+        let executor = executor(PermissionMode::BypassPermissions, &home);
         let outside = home.join("fuera.txt");
         let result = executor
             .execute(
@@ -393,13 +472,14 @@ mod tests {
     }
 
     /// The same command in every other mode goes where it always went: there
-    /// is no jail there, because the permission table is what decides.
+    /// is no jail there, because the permission table is what decides. `yolo`
+    /// is in the list on purpose (105c): everything approved, no cage.
     #[tokio::test]
-    async fn outside_yolo_the_same_command_is_not_jailed() {
+    async fn outside_auto_the_same_command_is_not_jailed() {
         for mode in [
             PermissionMode::Ask,
             PermissionMode::AcceptEdits,
-            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
             PermissionMode::Plan,
         ] {
             let (_tmp, home) = fixture();
@@ -422,19 +502,19 @@ mod tests {
         }
     }
 
-    /// Lote 105b: in `yolo` the toolchain caches are writable — that is what
+    /// Lote 105b: in `auto` the toolchain caches are writable — that is what
     /// `cargo` with a new dependency and `bun install` need — and the rest of
     /// the home still is not. Through the tool the agent actually calls, so the
     /// list has to reach the builder all the way from `plan`.
     #[tokio::test]
-    async fn in_yolo_the_caches_are_writable_and_the_home_is_not() {
+    async fn in_auto_the_caches_are_writable_and_the_home_is_not() {
         if skips_without_bwrap() {
             return;
         }
         let (_tmp, home) = fixture();
         std::fs::create_dir_all(home.join(".cargo/registry")).unwrap();
         std::fs::create_dir_all(home.join(".bun/install/cache")).unwrap();
-        let executor = executor(PermissionMode::Yolo, &home);
+        let executor = executor(PermissionMode::BypassPermissions, &home);
         let result = executor
             .execute(
                 ToolType::Bash,
@@ -449,12 +529,12 @@ mod tests {
 
         assert!(
             result.output.contains("CARGO_CACHE"),
-            "~/.cargo/registry must be writable in yolo: {}",
+            "~/.cargo/registry must be writable in auto: {}",
             result.output
         );
         assert!(
             result.output.contains("BUN_CACHE"),
-            "~/.bun/install/cache must be writable in yolo: {}",
+            "~/.bun/install/cache must be writable in auto: {}",
             result.output
         );
         assert!(
@@ -468,6 +548,273 @@ mod tests {
             "the rest of the home must stay read-only: {}",
             result.output
         );
+    }
+
+    // --- Task `git-remoto` (105c): what talks with a remote ---------------- //
+
+    /// A workspace with one commit and a bare remote **outside** it. The remote
+    /// is not mounted in the jail, so a push that arrives is a push that ran
+    /// outside it: that is the evidence these tests read.
+    fn repo_with_a_remote_outside(home: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let workspace = home.join("proyecto");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let remote = home.join("remoto.git");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(home, &["init", "--bare", remote.to_str().unwrap()]);
+        git(&workspace, &["init", "-q", "-b", "main"]);
+        std::fs::write(workspace.join("a.txt"), "x").unwrap();
+        git(&workspace, &["add", "a.txt"]);
+        git(&workspace, &["commit", "-q", "-m", "uno"]);
+        (workspace, remote)
+    }
+
+    /// Whether the bare remote has that ref: a push that arrived.
+    fn remote_has(remote: &Path, reference: &str) -> bool {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", reference])
+            .current_dir(remote)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Task `git-remoto` (105c): in `auto`, an order that talks with a remote
+    /// runs in the person's session, outside the jail, where their keyring and
+    /// the remote are. The bare remote lives outside the agent's folder, so a
+    /// push that arrives is the proof.
+    #[tokio::test]
+    async fn a_remote_order_in_auto_runs_outside_the_jail() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let (_workspace, remote) = repo_with_a_remote_outside(&home);
+        let executor = executor(PermissionMode::BypassPermissions, &home);
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": format!(
+                        "git push {} HEAD:refs/heads/desde-auto",
+                        remote.display()
+                    ),
+                    "timeout_ms": 60_000,
+                }),
+            )
+            .await
+            .expect("bash runs");
+
+        assert!(
+            remote_has(&remote, "refs/heads/desde-auto"),
+            "the push must arrive: it has to run outside the jail, where the remote is: {}",
+            result.output
+        );
+    }
+
+    /// The other half of the same decision: a line that mixes the remote order
+    /// with anything else goes **inside** the jail — a compound line can hide
+    /// anything after the first segment — and the result says so, because the
+    /// agent is the one who can run the order alone.
+    #[tokio::test]
+    async fn a_line_that_mixes_a_remote_order_stays_in_the_jail() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let (_workspace, remote) = repo_with_a_remote_outside(&home);
+        let executor = executor(PermissionMode::BypassPermissions, &home);
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": format!(
+                        "git push {} HEAD:refs/heads/mezcla; echo FIN_DE_LA_LINEA",
+                        remote.display()
+                    ),
+                    "timeout_ms": 60_000,
+                }),
+            )
+            .await
+            .expect("bash runs");
+
+        assert!(
+            result.output.contains("FIN_DE_LA_LINEA"),
+            "the rest of the line runs: {}",
+            result.output
+        );
+        assert!(
+            !remote_has(&remote, "refs/heads/mezcla"),
+            "inside the jail the remote is not there, so nothing arrives: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains(MIXED_REMOTE_NOTE),
+            "the result has to tell the agent to run the order alone: {}",
+            result.output
+        );
+    }
+
+    /// Task `colgarse` (105c): inside the jail a credential lookup has to fail
+    /// fast with a sentence. It used to hang until the tool's budget ran out,
+    /// because `gh`'s credential helper waits for a session bus that is not
+    /// there (§11 of the 105 report).
+    ///
+    /// It mounts the person's real home on purpose: their `.gitconfig` and their
+    /// helper chain are exactly what used to hang.
+    #[tokio::test]
+    async fn git_credentials_fail_fast_inside_the_jail() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let Some(home) = blazer_common::env::home_dir() else {
+            eprintln!("skipped: no home folder, so there is no git configuration to look up");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("proyecto");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut executor = ToolExecutor::new();
+        executor.set_workspace_dir(Some(workspace));
+        executor.set_permission_mode(PermissionMode::BypassPermissions);
+        executor.set_jail_home(Some(home));
+
+        let started = std::time::Instant::now();
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": "printf 'protocol=https\\nhost=github.com\\n\\n' \
+                                 | git credential fill 2>&1 \
+                                 | sed 's/^password=.*/password=REDACTED/'",
+                    "timeout_ms": 20_000,
+                }),
+            )
+            .await;
+        let took = started.elapsed();
+        let output = match result {
+            Ok(result) => result.output,
+            Err(error) => format!("{error}"),
+        };
+
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "a credential lookup must not eat the whole budget: took {took:?}"
+        );
+        assert!(
+            !output.contains("timed out"),
+            "it must fail, not hang: {output}"
+        );
+        assert!(
+            output.contains("could not read Username")
+                || output.contains("terminal prompts disabled")
+                || output.contains("Requires authentication")
+                || output.contains("could not read Password"),
+            "and say why, in a sentence: {output}"
+        );
+        assert!(
+            !output.contains("password="),
+            "and never print the credential it did not find: {output}"
+        );
+    }
+
+    /// The decision itself, pinned case by case: in `auto` one remote order
+    /// leaves the jail, a line that mixes it stays, and nothing else moves.
+    /// Guards, not reds — the two tests above are what was seen failing.
+    #[test]
+    fn only_one_remote_order_leaves_the_jail() {
+        let (_tmp, home) = fixture();
+        let workspace = home.join("proyecto");
+        let decide = |mode: PermissionMode, command: &str| {
+            plan_command(
+                &mode,
+                &JailStatus::Ready,
+                true,
+                Some(&workspace),
+                None,
+                Some(&home),
+                command,
+            )
+        };
+
+        for command in [
+            "git push",
+            "git push origin main",
+            "git push origin main",
+            "git pull --rebase",
+            "git fetch --all",
+            "git ls-remote origin",
+            "git clone https://github.com/octocat/Hello-World",
+            "git clone git@github.com:octocat/Hello-World.git",
+            "git -C /tmp/otro fetch",
+            "gh pr list",
+            "gh api user",
+        ] {
+            let plan = decide(PermissionMode::BypassPermissions, command);
+            assert!(plan.jail.is_none(), "{command} runs outside the jail");
+            assert!(
+                !plan.mixed_remote,
+                "{command} is on its own, nothing to explain"
+            );
+        }
+
+        for command in [
+            "git status",
+            "git commit -m x",
+            "git clone ../otro-repo",
+            "cargo test",
+        ] {
+            let plan = decide(PermissionMode::BypassPermissions, command);
+            assert!(plan.jail.is_some(), "{command} stays inside the jail");
+            assert!(!plan.mixed_remote, "{command} has no remote order in it");
+        }
+
+        for command in [
+            "git push origin main && cargo test",
+            "git fetch; git status",
+            "git push > /tmp/salida",
+            "echo $(git push)",
+        ] {
+            let plan = decide(PermissionMode::BypassPermissions, command);
+            assert!(
+                plan.jail.is_some(),
+                "{command}: a line that mixes goes inside, where the jail sees it"
+            );
+            assert!(plan.mixed_remote, "{command} has to be explained");
+        }
+
+        // `yolo` has no jail at all, so there is nothing to explain either.
+        let yolo = decide(PermissionMode::Yolo, "git push origin main && cargo test");
+        assert!(yolo.jail.is_none() && !yolo.mixed_remote);
+
+        // And a machine without bwrap does not refuse the command: it runs as
+        // outside, as every other mode does.
+        let no_bwrap = plan_command(
+            &PermissionMode::BypassPermissions,
+            &JailStatus::Missing,
+            true,
+            Some(&workspace),
+            None,
+            Some(&home),
+            "git status",
+        );
+        assert!(no_bwrap.jail.is_none() && !no_bwrap.mixed_remote);
     }
 
     /// The four commands the person asked for by hand, through the same code
@@ -493,7 +840,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let mut executor = ToolExecutor::new();
         executor.set_workspace_dir(Some(workspace.clone()));
-        executor.set_permission_mode(PermissionMode::Yolo);
+        executor.set_permission_mode(PermissionMode::BypassPermissions);
         executor.set_jail_home(Some(home.clone()));
 
         let probe = home.join(format!("blazer-jaula-probe-{}", std::process::id()));
@@ -545,14 +892,14 @@ mod tests {
         let workspace = home.join("proyecto");
         std::fs::create_dir_all(&workspace).unwrap();
         let jail = plan(
-            &PermissionMode::Yolo,
+            &PermissionMode::BypassPermissions,
             &JailStatus::Ready,
             true,
             Some(&workspace),
             Some(&workspace),
             Some(&home),
         )
-        .expect("yolo is jailed");
+        .expect("auto is jailed");
         let handle = spawn_supershell_in_jail(None, None, Some(&workspace), None, Some(&jail))
             .await
             .expect("the shell spawns");

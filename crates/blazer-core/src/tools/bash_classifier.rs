@@ -90,6 +90,101 @@ pub fn decision_for(level: RiskLevel, mode: &PermissionMode) -> Decision {
     }
 }
 
+/// What a whole line says about the remote (lote 105c, task `git-remoto`).
+///
+/// The `auto` jail keeps a command in the agent's folder and away from the
+/// person's keyring, and a remote order needs the opposite: their credentials,
+/// which on this machine are behind D-Bus. So the line is asked one question
+/// before it is run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteTalk {
+    /// One simple command, and it talks with a remote: it can run outside the
+    /// jail, in the person's session, with their keyring.
+    Alone,
+    /// The line has a remote order and something else. The jail keeps the whole
+    /// line — what follows the first segment is what a wrapper hides — and the
+    /// result says so, because the agent is the one who can split it.
+    Mixed,
+    /// Nothing here talks with a remote.
+    None,
+}
+
+/// Does this line talk with a remote, and is it the whole line?
+///
+/// It uses the same splitter as the classifier, so "one command" means what the
+/// permission table means by it: `;`, `&&`, `||`, pipes, newlines and
+/// `$(…)`/backticks all make more than one. A redirect also counts as a second
+/// thing the line does — `git push > ~/f` writes outside the folder — so a line
+/// with one stays inside. Wrappers (`bash -c "git push"`, `xargs git push`) are
+/// **not** looked through: what is hidden stays where the jail can see it.
+pub fn remote_talk(command: &str) -> RemoteTalk {
+    let segments = split_segments(command);
+    if !segments
+        .iter()
+        .any(|segment| talks_with_a_remote(&segment.words))
+    {
+        return RemoteTalk::None;
+    }
+    let alone = segments.len() == 1 && segments[0].redirects.is_empty();
+    if alone {
+        RemoteTalk::Alone
+    } else {
+        RemoteTalk::Mixed
+    }
+}
+
+/// Whether one simple command talks with a remote: a `git` subcommand that
+/// does, or any `gh` order.
+pub fn talks_with_a_remote(words: &[String]) -> bool {
+    let words = strip_leading_assignments(words);
+    let Some(prog) = words.first().map(|word| normalize_program(word)) else {
+        return false;
+    };
+    match prog.as_str() {
+        "gh" => true,
+        "git" => {
+            let args = git_args_without_globals(&words[1..]);
+            git_subcommand_talks_with_a_remote(args.first().map(String::as_str), &args[1..])
+        }
+        _ => false,
+    }
+}
+
+/// The `git` subcommands that reach out: they send or collect commits, or ask a
+/// remote what it has. A `clone` only counts when its target is a remote, not a
+/// folder on this machine.
+fn git_subcommand_talks_with_a_remote(sub: Option<&str>, rest: &[String]) -> bool {
+    match sub {
+        Some("push" | "pull" | "fetch" | "ls-remote") => true,
+        Some("clone") => rest
+            .iter()
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(|target| is_a_remote_target(target)),
+        _ => false,
+    }
+}
+
+/// A remote in git's sense: something with a scheme, or the scp-like
+/// `user@host:path` GitHub hands out. A path — relative, absolute, `.`/`~` — is
+/// a folder, and a folder is not a remote.
+fn is_a_remote_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    if [
+        "http://", "https://", "ssh://", "git://", "ftp://", "ftps://",
+    ]
+    .iter()
+    .any(|scheme| lower.starts_with(scheme))
+    {
+        return true;
+    }
+    // `git@github.com:owner/repo.git`: a colon after the host, not a path.
+    let (before, after) = match target.split_once(':') {
+        Some((before, after)) => (before, after),
+        None => return false,
+    };
+    before.contains('@') && !before.contains('/') && !after.is_empty()
+}
+
 /// Everything needed to decide *where* a command acts. Relative paths resolve
 /// against `cwd` (or the workspace), and temporary directories count as
 /// inside: an agent cleaning `/tmp/fmtchk` is not leaving the project.
@@ -896,6 +991,10 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
             }
         }
         "git" => git_level(args),
+        // Every `gh` order is an order to GitHub with the person's token on
+        // it, and in `auto` it runs outside the jail, in their session, where
+        // the keyring is (lote 105c). The reviewer sees it, like any High.
+        "gh" => RiskLevel::High,
         _ => RiskLevel::Medium,
     }
 }
@@ -981,8 +1080,9 @@ fn registry_level(args: &[String]) -> RiskLevel {
     }
 }
 
-fn git_level(args: &[String]) -> RiskLevel {
-    // Skip git's global options (`-C dir`, `-c k=v`, `--no-pager`).
+/// `args` without git's global options (`-C dir`, `-c k=v`, `--no-pager`), so
+/// the subcommand is where the table expects it.
+fn git_args_without_globals(args: &[String]) -> &[String] {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         if matches!(args[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
@@ -990,10 +1090,15 @@ fn git_level(args: &[String]) -> RiskLevel {
         }
         i += 1;
     }
-    let Some(sub) = args.get(i).map(|s| s.as_str()) else {
+    &args[i.min(args.len())..]
+}
+
+fn git_level(args: &[String]) -> RiskLevel {
+    let args = git_args_without_globals(args);
+    let Some(sub) = args.first().map(|s| s.as_str()) else {
         return RiskLevel::Safe;
     };
-    let rest = &args[i + 1..];
+    let rest = &args[1..];
     match sub {
         "status" | "log" | "diff" | "show" | "blame" | "tag" | "stash" | "remote" => {
             RiskLevel::Safe
@@ -1008,6 +1113,18 @@ fn git_level(args: &[String]) -> RiskLevel {
                 RiskLevel::High
             }
         }
+        // What leaves the machine is High, and `auto` hands it to the reviewer
+        // (lote 105c, task `git-remoto`): `pull`, `fetch`, `ls-remote` and a
+        // clone of a remote all need the person's credentials. A clone of a
+        // folder is a copy inside the disk and stays Low.
+        "pull" | "fetch" | "ls-remote" => RiskLevel::High,
+        "clone" => {
+            if git_subcommand_talks_with_a_remote(Some("clone"), rest) {
+                RiskLevel::High
+            } else {
+                RiskLevel::Low
+            }
+        }
         "reset" | "clean" => RiskLevel::Medium,
         "branch" => {
             if rest
@@ -1019,10 +1136,8 @@ fn git_level(args: &[String]) -> RiskLevel {
                 RiskLevel::Safe
             }
         }
-        "add" | "commit" | "switch" | "checkout" | "merge" | "rebase" | "pull" | "fetch"
-        | "clone" | "init" | "restore" | "mv" | "rm" | "apply" | "cherry-pick" | "config" => {
-            RiskLevel::Low
-        }
+        "add" | "commit" | "switch" | "checkout" | "merge" | "rebase" | "init" | "restore"
+        | "mv" | "rm" | "apply" | "cherry-pick" | "config" => RiskLevel::Low,
         _ => RiskLevel::Low,
     }
 }
@@ -1630,6 +1745,91 @@ mod tests {
     /// without a person looking at it.
     fn auto(cmd: &str, mode: &PermissionMode) -> bool {
         decision_for(level(cmd), mode) == Decision::Pass
+    }
+
+    /// Lote 105c (task `git-remoto`): what talks with a remote is High, so in
+    /// `auto` the reviewer sees it and in `edit` the person does. `git commit`,
+    /// `status`, `diff`, `log` do not leave the machine and stay Low.
+    #[test]
+    fn a_git_order_that_talks_with_a_remote_is_high() {
+        for command in [
+            "git push",
+            "git push origin main",
+            "git pull",
+            "git fetch",
+            "git fetch --all --prune",
+            "git ls-remote https://github.com/FenixMotionSystems/blazer",
+            "git clone https://github.com/octocat/Hello-World",
+            "git clone git@github.com:octocat/Hello-World.git",
+        ] {
+            assert_eq!(
+                level(command),
+                RiskLevel::High,
+                "{command} speaks with a remote: it goes to the reviewer in auto"
+            );
+        }
+        // A clone of a folder is not a remote, and neither is the rest of git.
+        for command in [
+            "git clone ../otro-repo",
+            "git clone /tmp/repo",
+            "git status",
+            "git log --oneline",
+            "git diff",
+            "git commit -m x",
+            "git add .",
+        ] {
+            assert!(
+                level(command) <= RiskLevel::Low,
+                "{command} stays in the project: {:?}",
+                level(command)
+            );
+        }
+        // A force push is still the worst thing git can do without asking.
+        assert_eq!(level("git push --force"), RiskLevel::Critical);
+    }
+
+    /// `gh` is an order to GitHub: every one of them needs the token, so every
+    /// one of them is High and goes through the reviewer in `auto`.
+    #[test]
+    fn a_gh_order_is_high() {
+        for command in ["gh pr list", "gh api user", "gh release create v1", "gh"] {
+            assert_eq!(level(command), RiskLevel::High, "{command} needs the token");
+        }
+    }
+
+    /// The line-level question the jail asks: is the whole line one remote
+    /// order (it can leave the jail), does it mix one with something else (it
+    /// stays, and says so), or is there nothing remote in it?
+    #[test]
+    fn a_remote_order_is_alone_only_when_it_is_the_whole_line() {
+        assert_eq!(remote_talk("git push origin main"), RemoteTalk::Alone);
+        assert_eq!(
+            remote_talk("git -C /tmp/repo fetch origin"),
+            RemoteTalk::Alone,
+            "git's global options do not hide the subcommand"
+        );
+        assert_eq!(remote_talk("gh pr create --fill"), RemoteTalk::Alone);
+
+        assert_eq!(remote_talk("git status"), RemoteTalk::None);
+        assert_eq!(remote_talk("cargo test"), RemoteTalk::None);
+        assert_eq!(
+            remote_talk("git clone https://x/y && ls"),
+            RemoteTalk::Mixed
+        );
+        assert_eq!(
+            remote_talk("git push origin main; git status"),
+            RemoteTalk::Mixed
+        );
+        assert_eq!(remote_talk("git fetch | tee log"), RemoteTalk::Mixed);
+        assert_eq!(
+            remote_talk("git push origin main > salida.txt"),
+            RemoteTalk::Mixed,
+            "a redirect is a second thing the line does, and it decides where it can write"
+        );
+        // A wrapper hides what it runs, and the jail keeps anything it cannot
+        // see: these are not "alone" and stay inside.
+        assert_eq!(remote_talk(r#"bash -c "git push""#), RemoteTalk::None);
+        assert_eq!(remote_talk("xargs git push"), RemoteTalk::None);
     }
 
     #[test]
