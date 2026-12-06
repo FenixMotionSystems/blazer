@@ -1856,13 +1856,6 @@ where
                                 continue;
                             }
                             match (key.code, key.modifiers) {
-                                // Ctrl+R runs the order the help is showing.
-                                (KeyCode::Char('r'), KeyModifiers::CONTROL)
-                                    if matches!(app.modal, Some(AppModal::Help(_))) =>
-                                {
-                                    app.run_selected_help_entry();
-                                    continue;
-                                }
                                 // Ctrl+R renames the row under the cursor and
                                 // Ctrl+D (twice, on the same row) deletes it.
                                 // Both have to be modifiers: the picker filters

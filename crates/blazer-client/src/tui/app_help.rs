@@ -833,6 +833,44 @@ mod tests {
         assert!(app.help_detail_open(), "nothing to run: read it instead");
     }
 
+    /// `Ctrl+R` has two meanings and the help is neither of them: it searches
+    /// the input history backwards in the composer, and renames the highlighted
+    /// session in `/sessions`. Inside `/help` it used to run the highlighted
+    /// order too — a third meaning the footer never taught, and a second key
+    /// for what the 03-12 decision gives to `Ctrl+E` (124, point 5).
+    #[test]
+    fn ctrl_r_is_not_a_help_key() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+
+        assert!(!app.handle_help_key(ctrl('r')));
+        assert!(
+            !matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
+            "Ctrl+R must not run the row"
+        );
+        assert!(!app.help_detail_open(), "and it must not read it either");
+    }
+
+    /// The composer's reverse search has a row of its own, in both languages:
+    /// the key the docs page teaches was nowhere in the help.
+    #[test]
+    fn the_reverse_search_is_taught_in_both_languages() {
+        let entries = crate::tui::modals::help_entries();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.title_key == "help-key-ctrl-r-title")
+            .expect("no Ctrl+R row in the help");
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            for key in [entry.title_key, entry.summary_key, entry.detail_key] {
+                let text = crate::tui::i18n::t_simple(&lang, key).to_string();
+                assert!(
+                    !text.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {text}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_help_keys_leave_everything_else_alone() {
         let mut app = App::default();

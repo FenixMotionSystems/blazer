@@ -2111,6 +2111,10 @@ mod tests {
                 "/api/peers/send",
                 axum::routing::post(send_peer_handler),
             )
+            .route(
+                "/api/sessions",
+                axum::routing::get(crate::sessions::list_sessions_handler),
+            )
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2609,5 +2613,263 @@ mod tests {
             .await
             .expect("the bad id request");
         assert_eq!(bad_id.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    /// One machine's session, as its owner announces it: the title is the name
+    /// its `list_sessions` gives it, and the machine is where it really runs.
+    fn owner_info(session_id: &str, title: &str, machine: &str, install_id: &str) -> RemoteSessionInfo {
+        RemoteSessionInfo {
+            session_id: session_id.into(),
+            title: title.into(),
+            machine: machine.into(),
+            workspace: "/home/javi/proyectos/blazer".into(),
+            model: None,
+            permission_mode: "ask".into(),
+            install_id: install_id.into(),
+            owner_epoch: 0,
+            state: RemoteSessionState::Idle,
+        }
+    }
+
+    /// Connect an owner link and announce what it offers, the way the TUI does
+    /// with `/remote live`.
+    async fn connect_owner(
+        addr: std::net::SocketAddr,
+        token: &str,
+        session: RemoteSessionInfo,
+    ) -> Socket {
+        let mut socket = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}{REMOTE_OWNER_PATH}?token={token}"
+        ))
+        .await
+        .expect("the owner connects")
+        .0;
+        send(
+            &mut socket,
+            &RemoteOwnerMessage::Announce { session },
+        )
+        .await;
+        match next_frame::<RemoteOwnerCommand>(&mut socket).await {
+            RemoteOwnerCommand::Epoch { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        socket
+    }
+
+    /// Two TUIs simulated on two machines, over the real router: **A** asks the
+    /// server what the other machines offer, **B**'s session is in that list
+    /// under its own machine name, and a message from A to `oficina/fix-build`
+    /// leaves by the server and arrives on B's owner link. What happens next is
+    /// B's own `peers.remote`: `ask` holds it for B's person, `allow` hands it
+    /// to the turn that is open, and `off` refuses it and tells A why.
+    #[tokio::test]
+    async fn a_peer_message_crosses_from_one_machine_to_the_other_and_its_person_decides() {
+        use blazer_common::peer_relay::Relay;
+        use blazer_core::peer_sessions::{
+            PeerHome, PeerRegistration, PeerSend, PeerSessions, PeerState, RemoteInbound,
+        };
+
+        let (addr, _state, token, _dir) = live_server().await;
+        let base = format!("http://{addr}");
+
+        // Machine B (`oficina`): one session on offer, and a turn open, which is
+        // what a working session looks like from the registry.
+        let b = Arc::new(PeerSessions::default());
+        b.set_remote_policy(RemoteInbound::Ask);
+        b.register(PeerRegistration {
+            machine: "oficina".into(),
+            ..PeerRegistration::local("b-session", "fix-build", "blazer")
+        });
+        let (live_tx, mut live_rx) = mpsc::unbounded_channel();
+        b.bind_live("b-session", live_tx);
+        let mut owner_b = connect_owner(
+            addr,
+            &token,
+            owner_info("b-session", "fix-build", "oficina", "inst-oficina"),
+        )
+        .await;
+
+        // Machine A (`casa`): its own session, and the discovery the remote
+        // control already makes — the server's list of what is on offer.
+        let a = Arc::new(PeerSessions::default());
+        a.register(PeerRegistration {
+            machine: "casa".into(),
+            ..PeerRegistration::local("a-session", "workstation", "web")
+        });
+        let mut owner_a = connect_owner(
+            addr,
+            &token,
+            owner_info("a-session", "workstation", "casa", "inst-casa"),
+        )
+        .await;
+        let relay = Relay::new(&base, &token);
+        let offered = relay
+            .offered(std::time::Duration::from_secs(5))
+            .await
+            .expect("the listing");
+        let offered_b = offered
+            .iter()
+            .find(|row| row.id == "b-session")
+            .expect("the other machine's session is in the list");
+        assert_eq!(offered_b.address(), "oficina/fix-build");
+        assert_eq!(offered_b.project, "blazer");
+        // And B sees A the same way: one listing, every machine's own session.
+        let offered_a = offered
+            .iter()
+            .find(|row| row.id == "a-session")
+            .expect("the other way round too");
+        assert_eq!(offered_a.address(), "casa/workstation");
+        a.register(PeerRegistration {
+            id: offered_b.id.clone(),
+            name: offered_b.name.clone(),
+            project: offered_b.project.clone(),
+            machine: offered_b.machine.clone(),
+            home: PeerHome::Server,
+            state: PeerState::Idle,
+        });
+
+        // A writes to `oficina/fix-build`: the registry hands it out, the server
+        // hands it to B's owner link.
+        let PeerSend::Outbound { message } = a.send(
+            "a-session",
+            "oficina/fix-build",
+            "traigo un parche, ¿lo miras?",
+            false,
+            None,
+        ) else {
+            panic!("a session on another machine has to leave by the server");
+        };
+        assert_eq!(
+            message.from, "casa/workstation",
+            "the sender says which machine it writes from"
+        );
+        assert_eq!(
+            relay.send("b-session", &relayed_for(&message)).await,
+            Ok("oficina".to_string())
+        );
+        let RemoteOwnerCommand::Peer {
+            session_id,
+            message,
+        } = next_frame::<RemoteOwnerCommand>(&mut owner_b).await
+        else {
+            panic!("B's owner link gets the message");
+        };
+        assert_eq!(session_id, "b-session");
+        assert_eq!(message.text, "traigo un parche, ¿lo miras?");
+
+        // `ask` (the default): it waits for B's person and nothing enters.
+        assert!(matches!(
+            b.receive_remote("b-session", message.clone()),
+            PeerSend::Held { .. }
+        ));
+        assert!(live_rx.try_recv().is_err(), "nobody said yes yet");
+        let held = b.held();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].from, "casa/workstation");
+
+        // The person says yes: it enters the turn that is open.
+        assert!(matches!(
+            b.accept_held(&held[0].id.clone()),
+            Some(PeerSend::Delivered { .. })
+        ));
+        let delivered = live_rx.try_recv().expect("the turn reads it");
+        assert!(
+            delivered.render_for_model().contains("not by the user"),
+            "the receiver reads it as information"
+        );
+
+        // `allow`: the same road with no question.
+        b.set_remote_policy(RemoteInbound::Allow);
+        let PeerSend::Outbound { message } = a.send(
+            "a-session",
+            "oficina/fix-build",
+            "y otra cosa más",
+            false,
+            None,
+        ) else {
+            panic!("it has to leave");
+        };
+        relay
+            .send("b-session", &relayed_for(&message))
+            .await
+            .expect("the server takes it");
+        let RemoteOwnerCommand::Peer { message, .. } =
+            next_frame::<RemoteOwnerCommand>(&mut owner_b).await
+        else {
+            panic!("B's owner link gets it");
+        };
+        assert!(matches!(
+            b.receive_remote("b-session", message),
+            PeerSend::Delivered { .. }
+        ));
+        assert_eq!(
+            live_rx.try_recv().expect("straight into the turn").text,
+            "y otra cosa más"
+        );
+        assert!(b.held().is_empty());
+
+        // `off`: refused before it is held, and A is told why — on the link A
+        // itself is offering its session on, so the answer reaches it.
+        b.set_remote_policy(RemoteInbound::Off);
+        let PeerSend::Outbound { message } = a.send(
+            "a-session",
+            "oficina/fix-build",
+            "¿y esto?",
+            false,
+            None,
+        ) else {
+            panic!("it has to leave");
+        };
+        let outbound = relayed_for(&message);
+        relay
+            .send("b-session", &outbound)
+            .await
+            .expect("the server carries it to B");
+        let RemoteOwnerCommand::Peer { message, .. } =
+            next_frame::<RemoteOwnerCommand>(&mut owner_b).await
+        else {
+            panic!("B's owner link gets it");
+        };
+        assert!(matches!(
+            b.receive_remote("b-session", message.clone()),
+            PeerSend::Refused { .. }
+        ));
+        assert!(live_rx.try_recv().is_err(), "off means it does not enter");
+        let answer = b
+            .remote_refusal("b-session", &message, "aquí no entra sin un sí de la persona")
+            .expect("off owes the sender an answer");
+        let posted = reqwest::Client::new()
+            .post(format!("{base}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&answer)
+            .send()
+            .await
+            .expect("the answer goes back");
+        assert_eq!(posted.status(), reqwest::StatusCode::OK);
+        let RemoteOwnerCommand::Peer {
+            session_id,
+            message: refusal,
+        } = next_frame::<RemoteOwnerCommand>(&mut owner_a).await
+        else {
+            panic!("A gets the refusal");
+        };
+        assert_eq!(session_id, "a-session");
+        assert_eq!(refusal.from, "oficina/fix-build");
+        assert_eq!(refusal.reply_to.as_deref(), Some(outbound.id.as_str()));
+        assert!(refusal.text.contains("aquí no entra"), "{}", refusal.text);
+    }
+
+    /// The message as the client's relay carries it: the registry's message
+    /// minus the half the destination fills in.
+    fn relayed_for(message: &blazer_core::peer_sessions::PeerMessage) -> RemotePeerMessage {
+        RemotePeerMessage {
+            id: message.id.clone(),
+            from_id: message.from_id.clone(),
+            from: message.from.clone(),
+            text: message.text.clone(),
+            reply_to: message.reply_to.clone(),
+            wake: message.wake,
+            ts: message.ts.clone(),
+        }
     }
 }

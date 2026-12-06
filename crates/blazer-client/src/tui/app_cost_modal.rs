@@ -5,9 +5,10 @@
 //! and the header can never disagree: they add up the same lines.
 //!
 //! Period across the top (today · week · month · quarter · year · all), a view
-//! under it (per model, per day, per kind, per provider, this conversation,
-//! accounts), scrolling for the long ones. Accounts asks the providers that
-//! publish a balance, when that view is opened — never in the background.
+//! under it (per model, per day, per kind, per provider, per surface, this
+//! conversation, accounts), scrolling for the long ones. Accounts asks the
+//! providers that publish a balance, when that view is opened — never in the
+//! background.
 //!
 //! Spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`.
 

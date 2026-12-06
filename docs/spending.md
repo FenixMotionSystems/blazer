@@ -45,11 +45,12 @@ which run their own loop on the server.
 | Variable | Default | What it does |
 |---|---|---|
 | `BLAZER_LEDGER_DIR` | `~/.blazer/ledger` | where the book lives, for the TUI and the server |
-| `BLAZER_LEDGER` | on | `off`, `0`, `false` or `no` turns the ledger off — read by `blazer-server` at startup |
+| `BLAZER_LEDGER` | on | `off`, `0`, `false` or `no` turns the ledger off, in the TUI and in `blazer run` as well as in `blazer-server` |
 
-On the server the ledger is on by default: the server is the one book every
-surface's spend ends up in, and a server that keeps none is how a TUI's calls
-went unrecorded for months. There is no switch per session. A headless run can
+In every process that calls models the ledger is on by default: the server is
+the one book every surface's spend ends up in, and a server that keeps none is
+how a TUI's calls went unrecorded for months. `BLAZER_LEDGER=off` is the only
+switch, and every surface obeys it. There is no switch per session. A headless run can
 carry a ceiling of its own — `blazer run "…" --max-cost 0.50` stops the agent
 when it reaches it, and `--max-steps` counts steps — but the TUI's screen does
 not: it shows what was spent, it does not stop a turn.
@@ -75,11 +76,15 @@ so) because a body that grows with the years is one that times out one day.
 
 ```
 /cost                 the screen
+/cost month           the same (and /cost mes): it opens on the month
 /cost session         the screen, on this conversation
 /cost conversation    the same
 /cost accounts        the screen, on the accounts
 /cost csv [all] [path]  export without opening anything
 ```
+
+A word the order does not take is answered with that word and the list above;
+it never opens the screen on a guess.
 
 ### The screen
 

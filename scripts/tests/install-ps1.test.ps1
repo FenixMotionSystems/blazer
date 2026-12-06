@@ -203,6 +203,25 @@ try {
     if ($result.Output -match 'Installed:') { Ok 'dice dónde lo dejó' } else { NotOk 'dice dónde lo dejó' }
     if ($result.Output -match 'not in your PATH') { Ok 'avisa de que la carpeta no está en PATH' } else { NotOk 'avisa de que la carpeta no está en PATH' }
 
+    # ---- running it again, over the binary that is already there ---------
+
+    # The replace is a rename of a staged copy, not a copy over the target, and
+    # a rename has to win over a `blazer.exe` that already exists. A second run
+    # is the cheapest way to say so, and no staged file may survive it.
+    $result = Invoke-Installer -ReleaseBase $downloadBase -InstallDir $bin
+    if ($result.Code -eq 0) { Ok 'una segunda pasada sustituye el binario que ya estaba' } else { NotOk "una segunda pasada (salió $($result.Code)): $($result.Output)" }
+    if ((Get-FileHash -LiteralPath $target).Hash -eq (Get-FileHash -LiteralPath $exe).Hash) {
+        Ok 'y lo que queda son los bytes de la release'
+    } else {
+        NotOk 'y lo que queda son los bytes de la release'
+    }
+    $staged = @(Get-ChildItem -LiteralPath $bin -Filter '.blazer.new.*' -Force)
+    if ($staged.Count -eq 0) {
+        Ok 'no deja copias preparadas en la carpeta'
+    } else {
+        NotOk "no deja copias preparadas en la carpeta: $($staged.Name -join ', ')"
+    }
+
     Stop-FakeServer
 
     # ---- a hash that does not match --------------------------------------

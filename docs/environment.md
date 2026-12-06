@@ -16,8 +16,10 @@ A value can come from three places, and the first one wins:
 
 None of those files overrides your shell: a variable already set in the process
 stays. The `CODEX_*` names of the tool this grew out of are *not* a general
-fallback — `CODEX_PROVIDERS_FILE` is still read, and it wins over
-`BLAZER_PROVIDERS_FILE`; `CODEX_AUTH_FILE` is not read at all.
+fallback — `CODEX_PROVIDERS_FILE` is still read, as an **alias** of
+`BLAZER_PROVIDERS_FILE`: the Blazer name wins when both are set, and a session
+says so once when the old one is the only one there. `CODEX_AUTH_FILE` is not
+read at all.
 
 ## Where things live
 
@@ -87,7 +89,7 @@ you set them.
 
 | Variable | Default | What it does | Read in |
 |---|---|---|---|
-| `BLAZER_LEDGER` | on | `off`, `0`, `false` or `no` turns the spending ledger off. Read by `blazer-server` at startup | `blazer-common/src/ledger.rs` |
+| `BLAZER_LEDGER` | on | `off`, `0`, `false` or `no` turns the spending ledger off, in the TUI and in the headless runs as well as in `blazer-server` | `blazer-common/src/ledger.rs` |
 | `BLAZER_LEDGER_DIR` | `$BLAZER_HOME/ledger` | where the book lives, for the TUI and for the server | `blazer-common/src/ledger.rs` |
 | `BLAZER_PRICE_BOOK` | `$BLAZER_HOME/prices.json` | the prices a provider published about itself, recorded by `/probe` and the periodic refresh | `blazer-common/src/price_book.rs` |
 | `BLAZER_PRICE_REFRESH_HOURS` | `6` | hours between reads of each provider's price table; `0` turns the reading off | `blazer-client/src/tui/app_probe.rs` |
@@ -182,10 +184,10 @@ These point a request somewhere else. A normal install leaves every one unset.
 |---|---|---|---|
 | `BLAZER_VERSION` | the latest published release | the tag `install.sh` / `install.ps1` installs | `install.sh`, `install.ps1` |
 | `BLAZER_INSTALL_DIR` | `~/.local/bin`, `%LOCALAPPDATA%\Programs\Blazer` on Windows | where the scripts put the binary | `install.sh`, `install.ps1` |
-| `BLAZER_REPO` | `FenixMotionSystems/blazer` | the repository the scripts read releases from | `install.sh`, `install.ps1` |
+| `BLAZER_REPO` | `FenixMotionSystems/blazer` | the repository the releases are read from: the installers and `blazer update` alike | `install.sh`, `install.ps1`, `blazer-client/src/update.rs` |
 | `BLAZER_API_BASE` | `https://api.github.com` | the release metadata base, for a mirror | `install.sh`, `install.ps1` |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | the asset base, for a mirror | `install.sh`, `install.ps1` |
-| `BLAZER_UPDATE_REPO` | `FenixMotionSystems/blazer` | the repository `blazer update` reads. **Not** the same name as `BLAZER_REPO`: a fork sets both or the installer and the updater disagree | `blazer-client/src/update.rs` |
+| `BLAZER_UPDATE_REPO` | unset | the name `blazer update` read on its own before it read `BLAZER_REPO`; still honoured, and `BLAZER_REPO` wins when both are set — it is not a second repository | `blazer-client/src/update.rs` |
 | `BLAZER_GITHUB_TOKEN` | unset | a GitHub token for a repository the world cannot read; read by both the scripts and `blazer update`, and the last fallback of the GitHub tools (`GITHUB_TOKEN`, then `GH_TOKEN`) | `blazer-client/src/update.rs` |
 
 ## Not yours to set

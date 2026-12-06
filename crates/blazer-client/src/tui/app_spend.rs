@@ -355,7 +355,9 @@ impl App {
                     .to_string(),
                 }
             }
-            Some(_) => tr!(self, "cost-usage").to_string(),
+            Some(other) => {
+                i18n::t(&self.lang, "cmd-cost-unknown-arg", &[("arg", &other)]).to_string()
+            }
         }
     }
 
@@ -742,6 +744,18 @@ mod tests {
             .contains("/cost"));
     }
 
+    /// An argument the order does not have is answered with the argument that
+    /// was typed and what the order does take. `cost-usage` was a second usage
+    /// line that echoed nothing, and nothing could reach it: the dispatcher
+    /// answers an unknown argument itself (124, point 3).
+    #[test]
+    fn an_unknown_argument_names_itself() {
+        let app = app_in_session("sess");
+        let text = app.spend_command_with(&["bogus"], &[], "2026-10");
+        assert!(text.contains("bogus"), "{text}");
+        assert!(text.contains("/cost"), "{text}");
+    }
+
     #[test]
     fn csv_export_writes_the_month_and_says_where() {
         let dir = tempfile::tempdir().unwrap();
@@ -799,5 +813,45 @@ mod tests {
         let message = app_in_session("sess").spend_command(&[]);
         assert!(!message.is_empty());
         assert!(!message.contains("```"), "{message}");
+    }
+
+    /// `BLAZER_LEDGER=off` is the one switch the book has, and the TUI never
+    /// read it: it activated a ledger in every process, so the variable only
+    /// worked for the server. `ledger_enabled()` says what the two surfaces
+    /// both obey (124, point 1).
+    #[test]
+    fn the_tui_keeps_no_book_when_the_process_says_off() {
+        let _switch = LEDGER_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        let _book = blazer_common::ledger::activation_lock().blocking_lock();
+        let previous_dir = std::env::var("BLAZER_LEDGER_DIR").ok();
+        let previous_flag = std::env::var("BLAZER_LEDGER").ok();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("BLAZER_LEDGER_DIR", dir.path());
+        ledger::deactivate();
+
+        std::env::set_var("BLAZER_LEDGER", "off");
+        crate::activate_spending_ledger();
+        assert!(
+            ledger::active().is_none(),
+            "BLAZER_LEDGER=off must leave the TUI without a book"
+        );
+
+        std::env::remove_var("BLAZER_LEDGER");
+        crate::activate_spending_ledger();
+        assert_eq!(
+            ledger::active().map(|ledger| ledger.dir().to_path_buf()),
+            Some(dir.path().to_path_buf()),
+            "with nothing said, the book is on and where the variable points"
+        );
+
+        ledger::deactivate();
+        match previous_flag {
+            Some(value) => std::env::set_var("BLAZER_LEDGER", value),
+            None => std::env::remove_var("BLAZER_LEDGER"),
+        }
+        match previous_dir {
+            Some(value) => std::env::set_var("BLAZER_LEDGER_DIR", value),
+            None => std::env::remove_var("BLAZER_LEDGER_DIR"),
+        }
     }
 }

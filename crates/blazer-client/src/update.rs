@@ -58,8 +58,23 @@ pub enum UpdateStatus {
 }
 
 /// The repository releases are read from.
+///
+/// One name for every surface: `BLAZER_REPO` is what `install.sh` and
+/// `install.ps1` read, so it is what this reads too — a fork that sets it
+/// installs from the fork and then watches the fork for updates. The name this
+/// function used on its own for a while, `BLAZER_UPDATE_REPO`, is still read
+/// second, for a shell that already carries it; a value that is empty or only
+/// spaces is not a repository and falls through.
 pub fn repo() -> String {
-    std::env::var("BLAZER_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_string())
+    ["BLAZER_REPO", "BLAZER_UPDATE_REPO"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
 }
 
 /// An optional token, for a repository the world cannot read.
@@ -274,7 +289,9 @@ fn asset_url(body: &serde_json::Value, wanted: &str) -> Option<String> {
 /// installing a build while the interface was open — but it is perfectly happy
 /// to replace a directory entry. The running process keeps the old inode and
 /// the next launch gets the new one, so an update never corrupts a session
-/// that is already open.
+/// that is already open. Windows does refuse to replace a running image, which
+/// is why the swap has a second step there; [`swap_into_place`] is the only
+/// place that knows.
 ///
 /// The download lands next to the target rather than in `/tmp` so the rename
 /// stays inside one filesystem; across filesystems it would fall back to a
@@ -350,15 +367,68 @@ pub async fn install(release: &Release) -> Result<PathBuf> {
         .with_context(|| format!("no se pudo escribir en {}", staged.display()))?;
     make_executable(&staged)?;
 
-    std::fs::rename(&staged, &target).with_context(|| {
+    swap_into_place(&staged, &target)?;
+
+    Ok(target)
+}
+
+/// Put the staged binary where the running one is.
+///
+/// A rename is enough everywhere except Windows, which keeps the image of a
+/// running program open and refuses to replace it. It does allow moving *that
+/// file itself* aside, so the swap is a dance there: the old binary becomes
+/// `blazer.old-<pid>.exe` — locked until this process ends, which is why it
+/// cannot simply be deleted — and the new one takes its name.
+/// [`sweep_old_executables`] deletes those leftovers at the next start.
+fn swap_into_place(staged: &Path, target: &Path) -> Result<Option<PathBuf>> {
+    let refusal = match std::fs::rename(staged, target) {
+        Ok(()) => return Ok(None),
+        Err(error) => error,
+    };
+    if !cfg!(windows) {
+        return Err(refusal).with_context(|| {
+            format!(
+                "no se pudo poner el binario nuevo en {} (se queda en {})",
+                target.display(),
+                staged.display()
+            )
+        });
+    }
+
+    let leftover = old_executable_sibling(target, std::process::id());
+    std::fs::rename(target, &leftover).with_context(|| {
         format!(
-            "no se pudo poner el binario nuevo en {} (se queda en {})",
+            "no se pudo apartar {} ({refusal}); el binario nuevo se queda en {}",
             target.display(),
             staged.display()
         )
     })?;
+    std::fs::rename(staged, target).with_context(|| {
+        format!(
+            "no se pudo poner el binario nuevo en {} (se queda en {}; el viejo está en {})",
+            target.display(),
+            staged.display(),
+            leftover.display()
+        )
+    })?;
+    Ok(Some(leftover))
+}
 
-    Ok(target)
+/// Where the binary being replaced is moved to on Windows.
+///
+/// Named so [`old_executable_paths`] sees it: the updater and the sweep are one
+/// rule, and a name only one of them knows is a file left in the folder for
+/// good.
+fn old_executable_sibling(target: &Path, pid: u32) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "blazer".into());
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) => (stem.to_string(), format!(".{extension}")),
+        None => (name, String::new()),
+    };
+    target.with_file_name(format!("{stem}.old-{pid}{extension}"))
 }
 
 /// `blazer update` / `blazer update --check`.
@@ -425,11 +495,12 @@ fn make_executable(_path: &Path) -> Result<()> {
 
 /// The leftovers a previous update left beside the running binary.
 ///
-/// Windows refuses to overwrite a running image, so the updater renames the old
-/// binary to `blazer.old.exe` and copies the new one into its place; that file
-/// stays locked until its process ends. `exe_name` is the running executable's
-/// own name, so `blazer.exe` matches `blazer.old.exe`, `blazer.old-2.exe` and
-/// friends — and nothing else in the folder.
+/// Windows refuses to replace the image of a program that is running, so
+/// [`swap_into_place`] moves the old binary to `blazer.old-<pid>.exe` and
+/// renames the new one into its place; that file stays locked until the process
+/// that was running it ends. `exe_name` is the running executable's own name,
+/// so `blazer.exe` matches exactly those leftovers — `blazer.old.exe`,
+/// `blazer.old-4242.exe` and friends — and nothing else in the folder.
 #[cfg(any(windows, test))]
 fn old_executable_paths(dir: &Path, exe_name: &str) -> Vec<PathBuf> {
     let stem = exe_name
@@ -526,13 +597,39 @@ mod tests {
         assert!(!name.ends_with(".exe"), "{name}");
     }
 
+    /// One repository, one name. `install.sh` and `install.ps1` read
+    /// `BLAZER_REPO`; `blazer update` read `BLAZER_UPDATE_REPO`, so a fork that
+    /// set the first one installed from the fork and then watched for releases
+    /// of the original. The old name is still read, because a shell may already
+    /// carry it, but the name the installers read is the one that decides.
     #[test]
-    fn the_repository_can_be_pointed_elsewhere() {
-        // Not asserting on the default while the env var may be set by the
-        // surrounding shell: what matters is that the override is read.
-        std::env::set_var("BLAZER_UPDATE_REPO", "alguien/otro");
-        assert_eq!(repo(), "alguien/otro");
+    fn the_repository_is_one_name_for_the_installers_and_the_updater() {
+        // Not asserting on the default while the environment may carry one:
+        // what matters is which name wins.
         std::env::remove_var("BLAZER_UPDATE_REPO");
+        std::env::set_var("BLAZER_REPO", "un/fork");
+        assert_eq!(
+            repo(),
+            "un/fork",
+            "el nombre que leen los instaladores no llega al actualizador"
+        );
+
+        // The name this function used on its own for a while still works.
+        std::env::remove_var("BLAZER_REPO");
+        std::env::set_var("BLAZER_UPDATE_REPO", "viejo/fork");
+        assert_eq!(repo(), "viejo/fork");
+
+        // With both in the environment, the one the installers read wins.
+        std::env::set_var("BLAZER_REPO", "un/fork");
+        assert_eq!(repo(), "un/fork");
+
+        // A variable set to nothing is not a repository: it would build
+        // `/repos//releases/latest`, which answers 404 like "nothing published".
+        std::env::remove_var("BLAZER_UPDATE_REPO");
+        std::env::set_var("BLAZER_REPO", "   ");
+        assert_eq!(repo(), DEFAULT_REPO);
+
+        std::env::remove_var("BLAZER_REPO");
     }
 
     /// The public channel needs no credentials; a private repository answers
@@ -654,6 +751,110 @@ mod tests {
         ] {
             assert!(text.contains(CHECKSUMS_ASSET), "{file} no nombra {CHECKSUMS_ASSET}");
         }
+    }
+
+    /// Installing again has to be safe on both platforms, and "safe" is one
+    /// rule: the new file is prepared beside the target and renamed over it, so
+    /// a run that dies halfway never leaves half a program where the working
+    /// one was. `install.sh` does that (`.blazer.new.$$` and `mv -f`); the
+    /// PowerShell one used to copy straight onto `blazer.exe`, and no reader of
+    /// the script could tell. It is a rule about the text of two scripts, so it
+    /// is read here.
+    #[test]
+    fn both_installers_stage_beside_the_target_instead_of_writing_over_it() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shell = std::fs::read_to_string(root.join("install.sh")).unwrap();
+        let powershell = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+
+        assert!(
+            shell.contains(".blazer.new.") && shell.contains("mv -f"),
+            "install.sh dejó de preparar el binario al lado y renombrarlo"
+        );
+
+        // `Copy-Item` sobre `$target` escribe mientras copia: si falla a mitad,
+        // el `blazer.exe` que funcionaba ya no está. Solo un rename puede tocar
+        // el binario instalado.
+        for (number, line) in powershell.lines().enumerate() {
+            if line.contains("Copy-Item") && line.contains("$target") {
+                panic!(
+                    "install.ps1 escribe sobre $target con Copy-Item (línea {}): {line}",
+                    number + 1
+                );
+            }
+        }
+        assert!(
+            powershell.contains("Move-Item"),
+            "install.ps1 no renombra el fichero preparado sobre el destino"
+        );
+    }
+
+    /// The fallback the updater needs on Windows — move the running binary
+    /// aside, put the new one where it was — leaves a file in the user's
+    /// folder, and `sweep_old_executables` is what deletes it at the next
+    /// start. A name the updater makes and the sweep cannot see is a file that
+    /// stays there forever, so the two are checked together.
+    #[test]
+    fn the_leftover_the_updater_makes_is_one_the_sweep_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("blazer.exe");
+        std::fs::write(&target, b"el que estaba").unwrap();
+
+        let leftover = old_executable_sibling(&target, 4242);
+        assert_eq!(leftover.file_name().unwrap(), "blazer.old-4242.exe");
+        std::fs::write(&leftover, b"el que estaba").unwrap();
+
+        let swept = old_executable_paths(dir.path(), "blazer.exe");
+        assert!(swept.contains(&leftover), "{swept:?} no incluye {leftover:?}");
+    }
+
+    /// And the swap itself: the staged file ends up as the binary, whatever the
+    /// system allows, and on the platforms where one rename is enough it says
+    /// it moved nothing aside.
+    #[test]
+    fn the_staged_binary_takes_the_place_of_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("blazer");
+        std::fs::write(&target, b"el viejo").unwrap();
+        let staged = dir.path().join(".blazer-update-1");
+        std::fs::write(&staged, b"el nuevo").unwrap();
+
+        let leftover = swap_into_place(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"el nuevo");
+        assert!(!staged.exists());
+        if !cfg!(windows) {
+            assert!(leftover.is_none());
+        }
+    }
+
+    /// Windows is the platform this repository ships a binary for and never
+    /// tests: `release.yml` builds `blazer-windows-x86_64.exe` at tag time and
+    /// no suite runs there, so a Windows-only mistake reached a release with
+    /// nobody having run it. The job that fixes that has one rule to keep —
+    /// this repository is public, and a public repository never runs on our own
+    /// machines, because a pull request would execute somebody else's code on a
+    /// personal computer. GitHub's `windows-latest` only.
+    #[test]
+    fn the_windows_tests_run_on_githubs_runners_and_never_on_ours() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join(".github/workflows/windows-tests.yml");
+        let workflow = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("no hay pruebas de Windows en CI ({}): {error}", path.display())
+        });
+
+        assert!(
+            workflow.contains("windows-latest"),
+            "el workflow de Windows no pide windows-latest"
+        );
+        assert!(
+            !workflow.contains("self-hosted"),
+            "el workflow de Windows pide un runner propio; el repositorio es público y \
+             nunca corre en nuestras máquinas"
+        );
+        // A workflow that runs nothing is a green tick nobody earned.
+        assert!(
+            workflow.contains("cargo test"),
+            "el workflow de Windows no ejecuta ninguna suite"
+        );
     }
 
     /// `asset_name_for` and `asset_name` are one rule: the platform pairs the

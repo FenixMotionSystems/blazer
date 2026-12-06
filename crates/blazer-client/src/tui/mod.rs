@@ -493,6 +493,11 @@ pub struct App {
     /// conversation — persisted, re-rendered on every scroll, and uploaded by
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
+    /// Whether this process has already said that the provider catalogue comes
+    /// from `CODEX_PROVIDERS_FILE`, the name of the tool this grew out of. Once
+    /// per process: the variable is process-wide, so a second session has
+    /// nothing new to hear (124).
+    pub(crate) providers_alias_said: bool,
     /// The machine this process runs on, as far as a jail goes. A field and not
     /// a `cfg!` read at the call site, so the reason `auto` has no jail can be
     /// tested from Linux (`jail_notice`).
@@ -882,6 +887,21 @@ pub struct App {
     peer_wake_tx: tokio::sync::mpsc::UnboundedSender<blazer_core::peer_sessions::PeerMessage>,
     pub(crate) peer_wake_rx:
         tokio::sync::mpsc::UnboundedReceiver<blazer_core::peer_sessions::PeerMessage>,
+    /// A message for another machine, on its way to the server: the registry
+    /// hands it over here and the loop posts it (see `app_peers`).
+    peer_relay_tx: tokio::sync::mpsc::UnboundedSender<blazer_core::peer_sessions::OutgoingPeer>,
+    peer_relay_rx:
+        tokio::sync::mpsc::UnboundedReceiver<blazer_core::peer_sessions::OutgoingPeer>,
+    /// The sessions other machines are offering, as the server last listed
+    /// them. The fetch runs on the runtime and lands here; the frame that
+    /// paints never waits on the network.
+    peer_offered_inbox: std::sync::Arc<
+        std::sync::Mutex<Vec<blazer_common::peer_relay::OfferedSession>>,
+    >,
+    /// When the last listing was asked for: remote sessions appear and go, so
+    /// one fetch every few seconds is enough, and a server that is away is not
+    /// asked on every frame.
+    peer_offered_at: Option<std::time::Instant>,
     /// The card that says a message from another machine is held: kept so a
     /// second arrival refreshes it, and dismissed when the person answers.
     peer_held_notice: Option<u64>,
@@ -1075,6 +1095,7 @@ impl Default for App {
         let (theme, active_theme_name, available_themes) = Self::startup_themes();
         let session_peers = std::sync::Arc::new(blazer_core::PeerSessions::default());
         let (peer_wake_tx, peer_wake_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (peer_relay_tx, peer_relay_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = Self {
             mode_menu_selected: None,
             status: AppStatus::Starting,
@@ -1092,6 +1113,7 @@ impl Default for App {
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),
+            providers_alias_said: false,
             host: crate::tui::jail_notice::Host::here(),
             session_picker_toast: None,
             history_hint_toast: None,
@@ -1254,6 +1276,10 @@ impl Default for App {
             session_peers,
             peer_wake_tx,
             peer_wake_rx,
+            peer_relay_tx,
+            peer_relay_rx,
+            peer_offered_inbox: std::sync::Arc::default(),
+            peer_offered_at: None,
             peer_held_notice: None,
             peer_reply_out: Vec::new(),
             peer_reply_inbox: std::sync::Arc::default(),
@@ -1285,6 +1311,11 @@ impl App {
         // the registry starts asking and only a file saying otherwise moves it.
         app.session_peers
             .set_remote_policy(Self::peers_remote_policy());
+        // The way out for a message to another machine. This window is what
+        // holds the server address and the credential, so the registry hands
+        // each one here and the loop posts it; a session on another machine is
+        // never a local queue.
+        app.session_peers.set_relay(app.peer_relay_tx.clone());
         // What this client does with a peer message from another machine
         // (`[peers] remote`). Read here, once, with the rest of the settings;
         // the registry starts asking and only a file saying otherwise moves it.

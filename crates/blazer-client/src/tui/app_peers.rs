@@ -25,6 +25,15 @@ use blazer_core::peer_sessions::{
 };
 use ratatui::Frame;
 
+/// How often the sessions other machines offer are asked for. They appear and
+/// go with their owners' links, so a handful of seconds is enough and it never
+/// runs on the drawing thread.
+const OFFERED_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long that request waits. A LAN or a tunnel answers in milliseconds, and
+/// a server that is away must not keep a task (or the list) hanging.
+const OFFERED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the person can answer on a held message. The order here is the
 /// screen's order, and the one a stray Enter lands on is the one that lets
 /// nothing in.
@@ -64,6 +73,21 @@ pub struct PeerHeldModal {
     pub selected: usize,
     /// How many others wait behind this one.
     pub waiting: usize,
+}
+
+/// A peer message as the server's relay carries it: the id travels, so the
+/// destination's duplicate guard sees the same message twice as one and an
+/// answer can name it.
+pub(crate) fn relayed_message(message: &PeerMessage) -> RemotePeerMessage {
+    RemotePeerMessage {
+        id: message.id.clone(),
+        from_id: message.from_id.clone(),
+        from: message.from.clone(),
+        text: message.text.clone(),
+        reply_to: message.reply_to.clone(),
+        wake: message.wake,
+        ts: message.ts.clone(),
+    }
 }
 
 /// A message that answers a held one, on its way back to the sender.
@@ -138,6 +162,15 @@ impl App {
         message: RemotePeerMessage,
     ) -> PeerSend {
         let from = message.from.clone();
+        let sender_id = message.from_id.clone();
+        // `off` is a refusal, not silence: this machine owes the sender an
+        // answer that says why, on its way back by the route that brought the
+        // message. The registry composes it; the post below takes it out.
+        let refusal = self.session_peers.remote_refusal(
+            session_id,
+            &message,
+            &blazer_core::peer_sessions::off_refusal_text(&self.session_label(session_id)),
+        );
         let outcome = self.session_peers.receive_remote(session_id, message);
         match &outcome {
             PeerSend::Held { .. } => {
@@ -158,7 +191,23 @@ impl App {
             ),
             _ => {}
         }
+        if let Some(body) = refusal {
+            self.peer_reply_out.push(PeerReply {
+                to: sender_id,
+                from,
+                body,
+            });
+        }
         outcome
+    }
+
+    /// The name this window calls a session by, for a line that says which one
+    /// a peer message was for.
+    pub(super) fn session_label(&self, session_id: &str) -> String {
+        self.sessions
+            .get(session_id)
+            .map(|session| peer_name(session_id, session))
+            .unwrap_or_else(|| session_id.to_string())
     }
 
     /// Say on screen that a message from another machine waits, and where it
@@ -481,13 +530,20 @@ impl App {
     /// right now. Called once per frame: a handful of hash lookups, and it
     /// keeps names honest after renaming from the picker and `/new` without threading
     /// a call through every command.
+    ///
+    /// The sessions other machines offer are not touched here: the listing owns
+    /// that half ([`App::adopt_offered_peers`]), and a frame that paints must
+    /// not wait on the network.
     pub(super) fn sync_peer_sessions(&mut self) {
+        // This computer's name: a message that leaves for another machine has
+        // to say where it came from, and `here` is not the same here.
+        let machine = blazer_common::client_identity::machine_name();
         for (id, session) in &self.sessions {
             let registration = PeerRegistration {
                 id: id.clone(),
                 name: peer_name(id, session),
                 project: peer_project(session),
-                machine: String::new(),
+                machine: machine.clone(),
                 home: PeerHome::Instance,
                 state: if session.is_agent_running {
                     PeerState::Working
@@ -507,6 +563,143 @@ impl App {
         }
     }
 
+    /// What the other machines are offering, registered as destinations, or the
+    /// sessions that stopped being offered, taken out.
+    ///
+    /// This is the advertisement the remote control already makes
+    /// (`RemoteSessionInfo`, `remote_link.rs`): a session with `/remote live` or
+    /// `/remote all` announces itself to the server, the server lists it while
+    /// its owner is connected, and that listing is the discovery peers need.
+    /// Nothing else is announced — a session that is not on offer has no link
+    /// for a message to cross, and fase 3 of the design keeps cross-machine
+    /// peers to the sessions with `/remote` on.
+    ///
+    /// A session of this machine announced by **another** installation (another
+    /// TUI, the host) is `PeerHome::Machine`; one on another computer is
+    /// `PeerHome::Server`. Our own announcements are skipped: those sessions are
+    /// already registered as this instance's own.
+    pub(super) fn adopt_offered_peers(
+        &mut self,
+        offered: Vec<blazer_common::peer_relay::OfferedSession>,
+    ) {
+        let own_install = blazer_common::client_identity::install_id();
+        let own_machine = blazer_common::client_identity::machine_name();
+        let mut still_offered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in offered {
+            if row.install_id == own_install {
+                continue;
+            }
+            let registered = self.session_peers.register(PeerRegistration {
+                id: row.id,
+                name: row.name,
+                project: row.project,
+                machine: row.machine.clone(),
+                home: if row.machine == own_machine {
+                    PeerHome::Machine
+                } else {
+                    PeerHome::Server
+                },
+                state: if row.working {
+                    PeerState::Working
+                } else {
+                    PeerState::Idle
+                },
+            });
+            still_offered.insert(registered.id);
+        }
+        // One that is not in the listing any more is not a destination: its
+        // owner stopped offering it, or went away.
+        for peer in self.session_peers.list() {
+            if peer.home != PeerHome::Instance && !still_offered.contains(&peer.id) {
+                self.session_peers.unregister(&peer.id);
+            }
+        }
+    }
+
+    /// Ask the server what the other machines offer, on the runtime and no more
+    /// often than [`OFFERED_REFRESH`]: the answer lands in `peer_offered_inbox`
+    /// and the next frame registers it. A server that is away is asked again
+    /// later, and the destinations already known stay — a stale one is refused
+    /// with words, which is better than a list that blinks.
+    fn ask_offered_peers(&mut self) {
+        if self
+            .peer_offered_at
+            .is_some_and(|asked| asked.elapsed() < OFFERED_REFRESH)
+        {
+            return;
+        }
+        let Some((url, token)) = self.remote_endpoint() else {
+            return;
+        };
+        self.peer_offered_at = Some(std::time::Instant::now());
+        let inbox = std::sync::Arc::clone(&self.peer_offered_inbox);
+        let client = crate::server_agent::http_client(Some(&token));
+        tokio::spawn(async move {
+            let relay = blazer_common::peer_relay::Relay::with_client(&url, &token, client);
+            let Ok(offered) = relay.offered(OFFERED_TIMEOUT).await else {
+                return;
+            };
+            if let Ok(mut queue) = inbox.lock() {
+                queue.extend(offered);
+            }
+        });
+    }
+
+    /// Register what the last listing brought. True when there was something,
+    /// so the loop redraws.
+    pub(super) fn poll_peer_offered_inbox(&mut self) -> bool {
+        let offered = self
+            .peer_offered_inbox
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        if offered.is_empty() {
+            return false;
+        }
+        self.adopt_offered_peers(offered);
+        true
+    }
+
+    /// Take the messages for other machines to the server, each on its own
+    /// task, and answer the tool call that left it with what the server said.
+    /// The request never holds a frame: a tool call waits on its answer, the
+    /// screen does not.
+    fn post_peer_relay(&mut self) {
+        if self.peer_relay_rx.is_empty() {
+            return;
+        }
+        let endpoint = self.remote_endpoint();
+        let (base, token, client) = match &endpoint {
+            Some((url, token)) => (
+                blazer_common::normalize_http_base_url(url),
+                token.clone(),
+                crate::server_agent::http_client(Some(token)),
+            ),
+            // No server, nothing to reach another machine with. Said here and
+            // not left hanging: the sender reads it as a delivery that did not
+            // happen.
+            None => {
+                let reason = blazer_core::peer_sessions::NO_SERVER_ROUTE.to_string();
+                while let Ok(outgoing) = self.peer_relay_rx.try_recv() {
+                    let _ = outgoing.reply.send(Err(reason.clone()));
+                }
+                return;
+            }
+        };
+        while let Ok(outgoing) = self.peer_relay_rx.try_recv() {
+            let to = outgoing.message.to_id.clone();
+            let relayed = relayed_message(&outgoing.message);
+            let reply = outgoing.reply;
+            let base = base.clone();
+            let token = token.clone();
+            let client = client.clone();
+            tokio::spawn(async move {
+                let relay = blazer_common::peer_relay::Relay::with_client(&base, &token, client);
+                let _ = reply.send(relay.send(&to, &relayed).await);
+            });
+        }
+    }
+
     /// Start the turns other sessions asked for. A stopped session only runs
     /// because its sender set `wake`; the message itself is already in the
     /// registry's queue and goes down the turn's channel when it starts.
@@ -517,6 +710,9 @@ impl App {
     pub(super) async fn peer_wake_pump(&mut self) {
         self.sync_peer_sessions();
         self.post_peer_replies();
+        self.post_peer_relay();
+        self.ask_offered_peers();
+        self.poll_peer_offered_inbox();
         let mut wakes: Vec<PeerMessage> = Vec::new();
         while let Ok(message) = self.peer_wake_rx.try_recv() {
             wakes.push(message);
@@ -920,7 +1116,7 @@ mod tests {
     /// from which machine, which session here it is for, and what it says.
     #[test]
     fn the_held_screen_names_the_machine_the_session_and_what_it_says() {
-        let (mut app, _id) = held_app();
+        let (mut app, id) = held_app();
         assert!(app.open_peer_held(None), "/peers opens the oldest one");
 
         let modal = held_modal(&app);
@@ -928,8 +1124,13 @@ mod tests {
         assert_eq!(modal.text, "traigo un parche");
         assert_eq!(
             modal.session,
-            app.session_peers.held()[0].to,
+            app.session_label(&id),
             "the session here it is addressed to, by the name it answers to"
+        );
+        assert!(
+            !modal.session.contains('/'),
+            "here it answers to its name, not to the machine's address: {}",
+            modal.session
         );
         assert_eq!(modal.waiting, 0);
         assert_eq!(
@@ -1208,5 +1409,176 @@ mod tests {
             session.agent_run_active.is_none(),
             "a wake must not run a turn over the one in flight"
         );
+    }
+
+    fn offered(
+        id: &str,
+        name: &str,
+        project: &str,
+        machine: &str,
+        install: &str,
+        working: bool,
+    ) -> blazer_common::peer_relay::OfferedSession {
+        blazer_common::peer_relay::OfferedSession {
+            id: id.into(),
+            name: name.into(),
+            project: project.into(),
+            machine: machine.into(),
+            install_id: install.into(),
+            working,
+        }
+    }
+
+    /// The discovery peers need is the announcement the remote control already
+    /// makes: a session another machine offers is a destination here, under
+    /// `machine/name`, and one that stops being offered stops being one. Our
+    /// own announcements are not destinations — those sessions are already this
+    /// window's.
+    #[test]
+    fn the_sessions_another_machine_offers_are_destinations_by_machine_and_name() {
+        let mut app = App::default();
+        let own = blazer_common::client_identity::install_id();
+        let here = blazer_common::client_identity::machine_name();
+
+        app.adopt_offered_peers(vec![
+            offered("s-1", "Arreglar el build", "blazer", "oficina", "inst-oficina", true),
+            offered("s-2", "Otra ventana", "web", &here, "inst-vecina", false),
+            offered("s-3", "La de aquí", "blazer", &here, &own, false),
+        ]);
+
+        let peers = app.session_peers.list();
+        let remote = peers.iter().find(|peer| peer.id == "s-1").expect("listed");
+        assert_eq!(remote.home, PeerHome::Server);
+        assert_eq!(remote.address(), "oficina/Arreglar el build");
+        assert_eq!(remote.state, PeerState::Working);
+        assert_eq!(
+            app.session_peers
+                .lookup("oficina/Arreglar el build")
+                .expect("a destination by machine and name")
+                .id,
+            "s-1"
+        );
+
+        let window = peers.iter().find(|peer| peer.id == "s-2").expect("listed");
+        assert_eq!(
+            window.home,
+            PeerHome::Machine,
+            "the same computer, another installation"
+        );
+
+        assert!(
+            peers.iter().all(|peer| peer.id != "s-3"),
+            "our own announcement is not a destination: {peers:?}"
+        );
+
+        // One that is no longer offered is no longer a destination.
+        app.adopt_offered_peers(vec![offered(
+            "s-2",
+            "Otra ventana",
+            "web",
+            &here,
+            "inst-vecina",
+            false,
+        )]);
+        assert!(app.session_peers.get("s-1").is_none(), "{:?}", app.session_peers.list());
+        assert!(app.session_peers.get("s-2").is_some());
+    }
+
+    /// `off` is a refusal with words: the machine that says no tells the sender
+    /// why, instead of dropping the message in silence. `ask` owes nothing yet —
+    /// the person's answer is what travels back.
+    #[test]
+    fn a_machine_that_says_off_answers_the_sender_instead_of_dropping_it() {
+        let mut app = App::default();
+        app.session_peers =
+            blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Off);
+        app.sync_peer_sessions();
+        let id = app.active_session_id.clone().unwrap();
+
+        let outcome = app.receive_remote_peer(&id, relayed("m-1", "casa/fix-build", "traigo un parche"));
+
+        assert!(matches!(outcome, PeerSend::Refused { .. }), "{outcome:?}");
+        assert_eq!(app.peer_reply_out.len(), 1, "the sender is owed an answer");
+        let reply = &app.peer_reply_out[0];
+        assert_eq!(reply.to, "b", "it goes to the session that wrote");
+        assert_eq!(reply.body["to"], "b");
+        assert_eq!(reply.body["reply_to"], "m-1", "it answers the refused one");
+        assert_eq!(reply.body["from_id"], id);
+        let from = reply.body["from"].as_str().unwrap().to_string();
+        assert!(
+            from.ends_with(&app.session_label(&id)),
+            "the answer says which session refused it: {from}"
+        );
+        assert!(
+            reply.body["text"]
+                .as_str()
+                .unwrap()
+                .contains("peers.remote = off"),
+            "{}",
+            reply.body["text"]
+        );
+
+        let mut asking_app = asking();
+        let asking_id = asking_app.active_session_id.clone().unwrap();
+        asking_app.receive_remote_peer(&asking_id, relayed("m-2", "casa/fix-build", "otra cosa"));
+        assert!(
+            asking_app.peer_reply_out.is_empty(),
+            "ask holds it: the answer is the person's, not the machine's"
+        );
+    }
+
+    /// The body of that answer crosses to another machine and is read by the
+    /// model there, so it is English even from a window in Spanish: this side
+    /// cannot know the reader's language, and every tool result the model sees
+    /// is English.
+    #[test]
+    fn the_refusal_that_crosses_is_english_even_from_a_spanish_window() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.session_peers =
+            blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Off);
+        app.sync_peer_sessions();
+        let id = app.active_session_id.clone().unwrap();
+
+        app.receive_remote_peer(&id, relayed("m-3", "casa/fix-build", "traigo un parche"));
+
+        let body = app.peer_reply_out[0].body["text"]
+            .as_str()
+            .expect("the answer carries words")
+            .to_string();
+        assert!(
+            body.contains("this machine does not take messages from other machines"),
+            "the sender's model reads English: {body}"
+        );
+        assert!(
+            body.is_ascii() && !body.contains('«') && !body.contains('»'),
+            "no Spanish punctuation in what the model reads: {body}"
+        );
+    }
+
+    /// What crosses is the message the registry built: the id too, so the
+    /// destination sees a repeated relay as one message and an answer can name
+    /// it.
+    #[test]
+    fn a_message_leaves_for_another_machine_with_who_wrote_it_and_its_id() {        let message = PeerMessage {
+            id: "m-1".into(),
+            from_id: "a".into(),
+            from: "casa/workstation".into(),
+            to_id: "b".into(),
+            to: "oficina/fix-build".into(),
+            text: "traigo un parche".into(),
+            reply_to: Some("m-0".into()),
+            wake: true,
+            ts: "2026-12-06T00:00:00Z".into(),
+        };
+
+        let relayed = relayed_message(&message);
+
+        assert_eq!(relayed.id, "m-1");
+        assert_eq!(relayed.from, "casa/workstation");
+        assert_eq!(relayed.from_id, "a");
+        assert_eq!(relayed.text, "traigo un parche");
+        assert_eq!(relayed.reply_to.as_deref(), Some("m-0"));
+        assert!(relayed.wake);
     }
 }

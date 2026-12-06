@@ -29,6 +29,7 @@ pub mod llm;
 pub mod machine_guard;
 pub mod model_search;
 pub mod models_dev;
+pub mod peer_relay;
 pub mod permission_rules;
 pub mod price_book;
 pub mod probe;

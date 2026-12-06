@@ -9319,6 +9319,10 @@ impl Agent {
     /// The other live sessions, as `list_sessions` shows them. Read-only: the
     /// registry holds names, projects and states, never another session's
     /// history.
+    ///
+    /// The sessions other machines offer are in it too, under the machine that
+    /// runs them (`oficina/fix-build`), because a message to one leaves through
+    /// the server. English: this is what the model reads.
     async fn handle_list_sessions(&self, _args: &serde_json::Value) -> String {
         let Some(peers) = &self.session_peers else {
             return format!("list_sessions: {}", crate::peer_sessions::NO_REGISTRY);
@@ -9334,6 +9338,10 @@ impl Agent {
 
     /// Leave a message for another session. Every outcome is reported: a
     /// message that did not reach anyone must not look like one that did.
+    ///
+    /// One for another machine cannot be handed over here: the surface takes
+    /// it to the server (`PeerSessions::relay`), and what comes back is the
+    /// server's word — a hand-over, never a delivery.
     async fn handle_send_message(&self, args: &serde_json::Value) -> String {
         let Some(peers) = &self.session_peers else {
             return format!("send_message: {}", crate::peer_sessions::NO_REGISTRY);
@@ -9363,6 +9371,11 @@ impl Agent {
             .and_then(|value| value.as_str())
             .filter(|value| !value.trim().is_empty());
         let outcome = peers.send(self.session.session_id(), to, text, wake, reply_to);
+        if let crate::peer_sessions::PeerSend::Outbound { message } = outcome {
+            let id = message.id.clone();
+            let answer = peers.relay(message).await;
+            return crate::peer_sessions::outbound_outcome(to, &id, answer);
+        }
         crate::peer_sessions::send_outcome(to, &outcome)
     }
 

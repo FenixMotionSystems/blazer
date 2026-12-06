@@ -11,7 +11,9 @@
 //! gets all of them, including the lines written before the field existed,
 //! which are the administrator's by definition.
 //!
-//! Off unless `BLAZER_LEDGER_DIR` names a directory (see `main`).
+//! On by default, like every book in Blazer: `BLAZER_LEDGER_DIR` says where it
+//! lives (`~/.blazer/ledger` otherwise) and only `BLAZER_LEDGER=off` turns it
+//! off (see `main`).
 
 use axum::{
     extract::{Path, Query, State},

@@ -583,7 +583,6 @@ cost-session-title = This session: { $calls } calls · { $cost } · cache { $hit
 cost-session-empty = This session has no recorded calls yet.
 cost-csv-done = Exported to { $path } ({ $rows } calls).
 cost-csv-failed = Could not write { $path }: { $error }
-cost-usage = Usage: /cost  ·  /cost session  ·  /cost csv [all] [path]
 cost-off = The spending ledger is not active in this run.
 cache-note-tools = the tool definitions changed
 cache-note-system = the system prompt changed
@@ -773,6 +772,12 @@ attach-too-big = { $path } is { $size } MB and /attach takes up to { $max } MB: 
 # Welcome message
 # ==============================================================================
 welcome-hint = Write what you need in natural language.\nType / to see available commands.
+
+# A variable inherited from the tool this grew out of still points the provider
+# catalogue. It works, and the Blazer name wins when both are set; this says so
+# once per process, because nothing on screen would ever show which file won.
+providers-alias-title = Old variable name
+providers-alias-body = { $name } points the provider catalogue. Its name is BLAZER_PROVIDERS_FILE, and it wins when both are set: rename yours when you can.
 
 # ==============================================================================
 # Sub-agent results
@@ -1323,7 +1328,7 @@ cmddesc-computer-use = Toggle computer-use tools (screenshot, mouse, keyboard)
 cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configure the Exa API key (web search)
 cmddesc-context = View/declare the active model's context (tokens)
-cmddesc-usage = Subscription usage and context for the active provider
+cmddesc-usage = Spend, subscription windows and context used
 cmddesc-status = Session detail: context, windows and cache
 cmddesc-recap = Recap of where you left off, with this session's model
 cmddesc-review = Review the current diff of the repo
@@ -1428,8 +1433,8 @@ help-cmd-clear-summary = Clear the visual buffer (agent keeps its context).
 help-cmd-clear-detail = Clears the terminal display but the agent retains its full conversation context. Useful when the screen gets cluttered.
 
 help-cmd-new-title = /new, /n
-help-cmd-new-summary = Create a new session (asks for confirmation if messages exist).
-help-cmd-new-detail = Starts a fresh session. If the current session has messages, you'll be asked to confirm before losing unsaved work.
+help-cmd-new-summary = Start an empty conversation, in a panel of its own.
+help-cmd-new-detail = Puts a new, empty conversation beside the one you are in. Nothing is lost and nothing asks first: the conversation you were in keeps its panel, its transcript and its place in /sessions, and the new one inherits its mode and its provider/model pair. /sessions is how you go back.
 
 help-cmd-sessions-title = /sessions, /ls, /resume
 help-cmd-sessions-summary = Open the saved sessions picker.
@@ -1605,7 +1610,7 @@ help-cmd-review-summary = Review the repository's current diff.
 help-cmd-review-detail = Asks a model to review what the repository carries right now: the uncommitted changes (staged, unstaged and the list of new files) and, when there are none, the last commit. It reads the diff in a separate call and the answer lands in the chat as an ordinary assistant message, so the next turn can talk about it ("fix the second finding"): it does not run the agent loop and does not block the screen. The model is this session's unless you pin another in /models (the "Review" row).
 help-cmd-cost-title = /cost, /spend
 help-cmd-cost-summary = The spending screen.
-help-cmd-cost-detail = Opens a screen over the spending ledger, where every model reply, image and video is recorded with its tokens, cache share, latency and cost. Across the top choose the period (today, week, month, quarter, year, all: ←→ or 1-6); Tab changes the view: per model, per day, per kind (language/image/video), per provider, this conversation call by call (it says whether a lost cache was our change or the provider's), and accounts, which asks the providers that publish a balance (OpenRouter, DeepSeek) what is left. In server mode the server's calls are added. `e` exports the period to CSV, `r` reloads. `/cost csv [all] [path]` still exports without opening the screen. A cost with "~" is a maximum and "+?" means some call has no known price: it is never shown as 0.
+help-cmd-cost-detail = Opens a screen over the spending ledger, where every model reply, image and video is recorded with its tokens, cache share, latency and cost. Across the top choose the period (today, week, month, quarter, year, all: ←→ or 1-6); Tab changes the view: per model, per day, per kind (language/image/video), per provider, per surface (the TUI, the web, and the agents an MCP launched while you were away), this conversation call by call (it says whether a lost cache was our change or the provider's), and accounts, which asks the providers that publish a balance (OpenRouter, DeepSeek) what is left. `/cost session` and `/cost accounts` open it straight on that view, `/cost month` (or `/cost mes`) on the month. In server mode the server's calls are added. `e` exports the period to CSV, `r` reloads. `/cost csv [all] [path]` still exports without opening the screen. A cost with "~" is a maximum and "+?" means some call has no known price: it is never shown as 0.
 help-cmd-probe-title = /probe, /pb
 help-cmd-probe-summary = Ask the provider its prices and measure a call.
 help-cmd-probe-detail = Probes the active provider in direct mode: reads the price table it publishes (a LiteLLM proxy such as PrimaLabs) and saves it, so the spending ledger uses the provider's literal price instead of the catalogue's; makes one minimal call and measures first token, speed, who served the reply and the cost the provider reports against tokens × price; and warns when the catalogue differs. With OpenRouter it also lists the model's endpoints from cheapest to dearest. /probe endpoints <model> does that for any OpenRouter model whatever your provider, and /probe forget deletes the saved prices of the active provider.
@@ -1667,8 +1672,8 @@ help-cmd-agents-summary = Agent profiles: list, create, edit and delete.
 help-cmd-agents-detail = With no arguments it opens the profile list. `/agents new` creates one (name, prompt, model), `/agents delete <name>` removes it. Profiles are stored on disk and survive restarts; the active agent is switched from the list.
 
 help-cmd-workspace-title = /workspace, /ws
-help-cmd-workspace-summary = Declare the agent's working folder.
-help-cmd-workspace-detail = Sets the folder the agent works from, where it reads and writes files. With no arguments it shows the current one. The setting is stored in the configuration and applies to the following turns.
+help-cmd-workspace-summary = List the runner's workspaces, or attach this session to one.
+help-cmd-workspace-detail = Needs a server: a workspace belongs to the machine that runs commands for the web and for the coder, not to this one. With no argument it lists them — id, name, kind, and whether each one is busy right now — and prints the form of the order. `/workspace attach <id>` binds this conversation to that workspace, which is where what the server runs for it lands. Your own files, shell and git are not affected: the TUI runs those on your machine, in the folder it was started in.
 
 help-cmd-theme-title = /theme, /th
 help-cmd-theme-summary = List/switch color theme (no args: picker).
@@ -1718,7 +1723,7 @@ footer-keys-subagents = Shift+Tab sub-agents
 
 help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
-help-key-ctrl-d-summary = In the session picker: delete the highlighted session.
+help-key-ctrl-d-summary = In the session picker: delete the highlighted session (Ctrl+D twice).
 help-key-ctrl-d-detail =
     Inside /sessions, Ctrl+D arms the highlighted session and a second Ctrl+D
     on that same row deletes it: its folder and its index entry both go.
@@ -1773,6 +1778,10 @@ help-key-up-down-detail = With a menu or picker open, they move the selection. I
 help-key-ctrl-up-down-title = Ctrl+Up/Down arrows
 help-key-ctrl-up-down-summary = Move the screen one line at a time.
 help-key-ctrl-up-down-detail = Scrolls the transcript a line at a time, leaving the cursor and the history alone. For bigger jumps use PageUp / PageDown.
+
+help-key-ctrl-r-title = Ctrl+R
+help-key-ctrl-r-summary = Search your input history backwards.
+help-key-ctrl-r-detail = Opens a search over what you have already typed. Type to filter; Ctrl+R or the up arrow go to an older match, Enter takes the line into the input, and Esc gives back the draft you had. Any other key keeps the match and does there what it always does. In /sessions the same key renames the highlighted session instead, and the picker's own footer says so.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Approve / Approve session / Deny tool, or choose an option of a question.
