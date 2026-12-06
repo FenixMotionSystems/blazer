@@ -86,11 +86,16 @@ its answers above a threshold blocks the call.
 ## The jail in `auto`, on Linux
 
 The TUI executes its own tools, as you, on your machine — so `auto` is the one
-mode that puts a cage around them. In `auto` and only in `auto`, on Linux and
-with a `bwrap` that actually starts, `bash` (background tasks included) and
+mode where the shell has a cage. In `auto` and only in `auto`, on Linux and with
+a `bwrap` that actually starts, `bash` (background tasks included) and
 `supershell_spawn` run inside the same **bubblewrap** jail the runner already
 uses (`crates/blazer-common/src/sandbox.rs`). Children inherit it: a sub-agent
 runs in `auto`, so its commands are jailed too.
+
+The **file** tools are not in that cage and do not need to be: a write that
+leaves the working folder is graded `High`, so in `auto` it goes to the reviewer
+and with no reviewer it asks you. The jail is what a shell command cannot talk
+its way out of.
 
 What the jail mounts, and why it is not the whole home:
 
