@@ -95,6 +95,31 @@ fn default_permission_mode() -> String {
     "chat".to_string()
 }
 
+/// A message from a session on another machine, as the server relays it.
+///
+/// The server only carries it: whether it may enter is the destination
+/// machine's own `peers.remote` policy, applied there when the owner receives
+/// this frame. Only the destination knows how its session is called and
+/// registered, so the `to_*` half is filled in there, never here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePeerMessage {
+    /// The sender's id for the message. Kept, so a reply can name it and the
+    /// receiving side's duplicate guard sees the same message twice as one.
+    pub id: String,
+    /// The sending session's id on its own machine.
+    pub from_id: String,
+    /// `machine/name`, the sender's address as its `list_sessions` shows it.
+    pub from: String,
+    pub text: String,
+    /// The message this one answers, when it answers one.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Whether the sender wants a stopped session started.
+    #[serde(default)]
+    pub wake: bool,
+    pub ts: String,
+}
+
 /// Frames the owner sends. One connection carries every session that owner is
 /// offering: the TUI announces its open ones, the host will announce its
 /// agents.
@@ -185,6 +210,16 @@ pub enum RemoteOwnerCommand {
     /// there is one, upload the copy as it stands, and answer with
     /// [`RemoteOwnerMessage::Released`]. From then on this owner only reads.
     Release { session_id: String },
+    /// A message from a session on another machine, for one of the sessions
+    /// this owner has on offer.
+    ///
+    /// Not an order: the server only relays it, and the owner applies its own
+    /// `peers.remote` policy (`ask`, `allow`, `off`) before it reaches the
+    /// agent, exactly as it does for a message from a local peer.
+    Peer {
+        session_id: String,
+        message: RemotePeerMessage,
+    },
     /// This offer lost: since this process last held the session, ownership
     /// moved to another computer. The session is read-only here now, and the
     /// steps that never left this computer are offered as a session of their
@@ -364,6 +399,43 @@ mod tests {
         assert_eq!(refused["type"], "not_owner");
         assert_eq!(refused["epoch"], 2);
         assert_eq!(refused["machine"], "portatil");
+    }
+
+    /// A peer message crosses as a frame of its own, never as an order from
+    /// the person: the owner is what applies `peers.remote`, and the web has
+    /// no words for it.
+    #[test]
+    fn a_peer_message_crosses_as_its_own_frame() {
+        let frame = RemoteOwnerCommand::Peer {
+            session_id: "s1".into(),
+            message: RemotePeerMessage {
+                id: "m-1".into(),
+                from_id: "b".into(),
+                from: "casa/fix-build".into(),
+                text: "traigo un parche".into(),
+                reply_to: Some("m-0".into()),
+                wake: true,
+                ts: "2026-12-06T00:00:00Z".into(),
+            },
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(value["type"], "peer");
+        assert_eq!(value["session_id"], "s1");
+        assert_eq!(value["message"]["from"], "casa/fix-build");
+        assert_eq!(value["message"]["reply_to"], "m-0");
+
+        let back: RemoteOwnerCommand = serde_json::from_value(value).expect("deserialize");
+        match back {
+            RemoteOwnerCommand::Peer {
+                session_id,
+                message,
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(message.text, "traigo un parche");
+                assert!(message.wake);
+            }
+            other => panic!("a peer message is not an order: {other:?}"),
+        }
     }
 
     /// An offer from an owner that predates the number says nothing about it,

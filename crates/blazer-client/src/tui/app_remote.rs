@@ -1634,6 +1634,15 @@ impl App {
                     }
                 }
                 RemoteOwnerCommand::Pong => {}
+                // A message from a session on another machine, relayed by the
+                // server: this client's own `peers.remote` decides what to do
+                // with it, exactly as it does for a local peer.
+                RemoteOwnerCommand::Peer {
+                    session_id,
+                    message,
+                } => {
+                    self.receive_remote_peer(&session_id, message);
+                }
                 // Another computer is taking the session (`/take`): let go of
                 // it as the web's stop would, upload what there is, and answer.
                 RemoteOwnerCommand::Release { session_id } => {

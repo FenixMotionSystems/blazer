@@ -31,8 +31,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use blazer_common::protocol::{ChatMessage, ClientMessage, ServerMessage, Session};
 use blazer_common::remote_session::{
-    RemoteOwnerCommand, RemoteOwnerMessage, RemoteSessionInfo, RemoteSessionState,
-    ALREADY_RESOLVED_REASON, STALE_OWNER_REASON,
+    RemoteOwnerCommand, RemoteOwnerMessage, RemotePeerMessage, RemoteSessionInfo,
+    RemoteSessionState, ALREADY_RESOLVED_REASON, STALE_OWNER_REASON,
 };
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -127,6 +127,18 @@ pub enum OrderOutcome {
     AlreadyResolved(String),
     /// The owner is not connected, so nothing can be done with it.
     NoOwner,
+}
+
+/// What became of a peer message from another machine.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerOutcome {
+    /// Handed to the destination's owner link. Whether it enters is that
+    /// owner's `peers.remote` policy, applied there: the server never decides.
+    Handed { machine: String },
+    /// The session is known but its owner is not connected.
+    NoOwner,
+    /// No session on offer with that id.
+    Unknown,
 }
 
 /// Every remote session this server knows about, and who is watching it.
@@ -645,6 +657,32 @@ impl RemoteSessions {
         match owner {
             Some(tx) if tx.send(command).is_ok() => true,
             _ => false,
+        }
+    }
+
+    /// A message from a session on another machine, on its way to the
+    /// destination's owner over the same link orders use.
+    ///
+    /// The server does not judge it: it has no `peers.remote` of its own. The
+    /// owner applies its setting when the frame arrives, so a message the
+    /// server handed over may still be held or refused there, and the words
+    /// the caller gets say only what the server did.
+    pub fn deliver_peer(&self, session_id: &str, message: RemotePeerMessage) -> PeerOutcome {
+        let Some(session) = self.session(session_id) else {
+            return PeerOutcome::Unknown;
+        };
+        if !session.connected.load(Ordering::SeqCst) {
+            return PeerOutcome::NoOwner;
+        }
+        let machine = session.info.read().expect("remote info poisoned").machine.clone();
+        let command = RemoteOwnerCommand::Peer {
+            session_id: session_id.to_string(),
+            message,
+        };
+        if self.send_to_owner(&session, command) {
+            PeerOutcome::Handed { machine }
+        } else {
+            PeerOutcome::NoOwner
         }
     }
 
@@ -1205,6 +1243,112 @@ pub async fn take_session_handler(
     }
 }
 
+// =============================================================================
+// A message for a session on another machine
+// =============================================================================
+
+/// What a sender posts to hand a peer message to another machine's session.
+#[derive(Deserialize)]
+pub struct SendPeerRequest {
+    /// The destination session id, as the remote list shows it.
+    pub to: String,
+    /// `machine/name`, the sending session's address.
+    pub from: String,
+    /// The sending session's id on its own machine.
+    pub from_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub wake: bool,
+    /// The sender's id for the message. Absent: one is made here, so a caller
+    /// that does not keep ids still gets one it can name in a reply.
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// `POST /api/peers/send` — a session on one machine leaves a message for a
+/// session another machine has on offer.
+///
+/// The answer is about the relay, not about the message: `handed` means it
+/// reached the destination's owner link. Whether it enters (or waits for the
+/// person, or is refused) is that machine's `peers.remote`, applied there.
+/// Words here are the server's, so the caller does not report a decision it
+/// cannot see.
+pub async fn send_peer_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Json(request): Json<SendPeerRequest>,
+) -> impl IntoResponse {
+    let to = request.to.trim();
+    let from = request.from.trim();
+    let text = request.text.trim();
+    if !blazer_core::is_safe_session_id(to) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid destination session id" })),
+        )
+            .into_response();
+    }
+    if from.is_empty() || request.from_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "a peer message has to say who wrote it" })),
+        )
+            .into_response();
+    }
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "an empty message is not a message" })),
+        )
+            .into_response();
+    }
+    let message = RemotePeerMessage {
+        id: request
+            .id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        from_id: request.from_id.trim().to_string(),
+        from: from.to_string(),
+        text: text.to_string(),
+        reply_to: request
+            .reply_to
+            .map(|reply| reply.trim().to_string())
+            .filter(|reply| !reply.is_empty()),
+        wake: request.wake,
+        ts: chrono::Utc::now().to_rfc3339(),
+    };
+    match state.remote.deliver_peer(to, message) {
+        PeerOutcome::Handed { machine } => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "handed": true,
+                "session_id": to,
+                "machine": machine,
+                "decided_by": "the destination's peers.remote",
+            })),
+        )
+            .into_response(),
+        PeerOutcome::NoOwner => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "handed": false,
+                "error": "that session is on offer but its owner is not connected",
+            })),
+        )
+            .into_response(),
+        PeerOutcome::Unknown => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "handed": false,
+                "error": "no session on offer with that id",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1563,6 +1707,67 @@ mod tests {
         assert!(live.list().is_empty());
     }
 
+    // ── A message from another machine (peers, fase 3) ──────────────────────
+
+    fn remote_peer() -> RemotePeerMessage {
+        RemotePeerMessage {
+            id: "m-1".into(),
+            from_id: "b".into(),
+            from: "casa/fix-build".into(),
+            text: "traigo un parche".into(),
+            reply_to: None,
+            wake: false,
+            ts: "2026-12-06T00:00:00Z".into(),
+        }
+    }
+
+    /// The message reaches the destination's own link, in the frame its owner
+    /// already reads. The server does not decide anything: the owner's
+    /// `peers.remote` will.
+    #[test]
+    fn a_peer_message_is_handed_to_the_destinations_owner_link() {
+        let (registry, mut owner) = registry_with_owner();
+
+        let outcome = registry.deliver_peer("s1", remote_peer());
+
+        assert_eq!(
+            outcome,
+            PeerOutcome::Handed {
+                machine: "workstation".into()
+            }
+        );
+        match owner.try_recv().expect("the owner got it") {
+            RemoteOwnerCommand::Peer {
+                session_id,
+                message,
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(message.from, "casa/fix-build");
+                assert_eq!(message.text, "traigo un parche");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A session nobody has on offer, and one whose owner is away: neither is
+    /// a delivery, and the answer says which.
+    #[test]
+    fn a_peer_message_to_a_session_nobody_offers_is_not_a_delivery() {
+        let (registry, _owner) = registry_with_owner();
+        assert_eq!(
+            registry.deliver_peer("nadie", remote_peer()),
+            PeerOutcome::Unknown
+        );
+
+        // With a copy the session stays known after its owner leaves.
+        registry.copy_stored("s1");
+        registry.owner_gone("s1");
+        assert_eq!(
+            registry.deliver_peer("s1", remote_peer()),
+            PeerOutcome::NoOwner
+        );
+    }
+
     // ── Taking the session from another computer (D7) ───────────────────────
 
     /// The owner is here: it is asked to let go, and the number moves only when
@@ -1901,6 +2106,10 @@ mod tests {
             .route(
                 "/api/remote/take/{session_id}",
                 axum::routing::post(take_session_handler),
+            )
+            .route(
+                "/api/peers/send",
+                axum::routing::post(send_peer_handler),
             )
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2295,5 +2504,110 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `/api/peers/send` over the real router: an authenticated caller hands
+    /// a message to a session another machine offers, the owner's socket gets
+    /// the frame, and the answer says who decides about it — the destination,
+    /// not the server.
+    #[tokio::test]
+    async fn a_peer_message_crosses_the_endpoint_to_the_owners_socket() {
+        let (addr, _state, token, _dir) = live_server().await;
+        let mut owner = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}{REMOTE_OWNER_PATH}?token={token}"
+        ))
+        .await
+        .expect("the owner connects")
+        .0;
+        send(
+            &mut owner,
+            &RemoteOwnerMessage::Announce {
+                session: info(RemoteSessionState::Working),
+            },
+        )
+        .await;
+        match next_frame::<RemoteOwnerCommand>(&mut owner).await {
+            RemoteOwnerCommand::Epoch { .. } => {}
+            other => panic!("{other:?}"),
+        }
+
+        let client = reqwest::Client::new();
+        let answer = client
+            .post(format!("http://{addr}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "to": "s1",
+                "from": "casa/fix-build",
+                "from_id": "b",
+                "text": "traigo un parche",
+                "wake": true,
+            }))
+            .send()
+            .await
+            .expect("the peer request");
+        assert_eq!(answer.status(), reqwest::StatusCode::OK);
+        let answer: serde_json::Value = answer.json().await.expect("an answer");
+        assert_eq!(answer["handed"], true);
+        assert_eq!(answer["machine"], "workstation");
+        assert_eq!(answer["decided_by"], "the destination's peers.remote");
+
+        match next_frame::<RemoteOwnerCommand>(&mut owner).await {
+            RemoteOwnerCommand::Peer {
+                session_id,
+                message,
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(message.from, "casa/fix-build");
+                assert_eq!(message.from_id, "b");
+                assert_eq!(message.text, "traigo un parche");
+                assert!(message.wake);
+                assert!(!message.id.is_empty(), "a message without an id gets one");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A session nobody offers, an empty message and an id that is not an
+        // id are refused with words, never half-delivered.
+        let unknown = client
+            .post(format!("http://{addr}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "to": "nadie",
+                "from": "casa/fix-build",
+                "from_id": "b",
+                "text": "hola",
+            }))
+            .send()
+            .await
+            .expect("the unknown request");
+        assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let empty = client
+            .post(format!("http://{addr}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "to": "s1",
+                "from": "casa/fix-build",
+                "from_id": "b",
+                "text": "   ",
+            }))
+            .send()
+            .await
+            .expect("the empty request");
+        assert_eq!(empty.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let bad_id = client
+            .post(format!("http://{addr}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "to": "../../etc",
+                "from": "casa/fix-build",
+                "from_id": "b",
+                "text": "hola",
+            }))
+            .send()
+            .await
+            .expect("the bad id request");
+        assert_eq!(bad_id.status(), reqwest::StatusCode::BAD_REQUEST);
     }
 }

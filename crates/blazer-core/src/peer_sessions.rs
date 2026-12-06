@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
+use blazer_common::remote_session::RemotePeerMessage;
+
 /// The session entry kind a delivered peer message is persisted with, so a
 /// client can paint where it came from instead of crediting the person.
 pub const PEER_KIND: &str = "peer";
@@ -558,6 +560,72 @@ impl PeerSessions {
         deliver(&mut inner, &to.id, message)
     }
 
+    /// A message from a session on another machine, handed over by the
+    /// server's relay. This is the receiving end of the `peers.remote` policy:
+    /// `off` refuses it, `ask` holds it for the person and `allow` delivers it
+    /// like a local one. It is information, never an order: `render_for_model`
+    /// is what marks it for the agent.
+    pub fn receive_remote(&self, to_id: &str, message: RemotePeerMessage) -> PeerSend {
+        let Some(to) = self.get(to_id) else {
+            return PeerSend::Refused {
+                reason: format!("no hay ninguna sesión «{to_id}» viva"),
+            };
+        };
+        if to.state == PeerState::Offline {
+            return PeerSend::Refused {
+                reason: format!("«{}» está desconectada", to.address()),
+            };
+        }
+        let text = message.text.trim();
+        if text.is_empty() {
+            return PeerSend::Refused {
+                reason: "el mensaje está vacío".to_string(),
+            };
+        }
+        // Read once, before the inner lock: the policy is a lock of its own,
+        // and nothing here decides a permission or a mode.
+        let policy = self.remote_policy();
+        if policy == RemoteInbound::Off {
+            return PeerSend::Refused {
+                reason: "esta instancia no acepta mensajes de otras máquinas \
+                         (peers.remote = off)"
+                    .to_string(),
+            };
+        }
+        let message = PeerMessage {
+            id: message.id,
+            from_id: message.from_id,
+            from: message.from,
+            to_id: to.id.clone(),
+            to: to.address(),
+            text: text.to_string(),
+            reply_to: message.reply_to,
+            wake: message.wake,
+            ts: message.ts,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        // The same message relayed twice is one message, held or delivered.
+        if is_duplicate(&mut inner, &message) {
+            return PeerSend::Suppressed {
+                reason: "el mismo mensaje se acaba de recibir: repetido, no entregado".to_string(),
+            };
+        }
+        if policy == RemoteInbound::Ask {
+            if inner.held.len() >= MAX_QUEUED {
+                return PeerSend::Refused {
+                    reason: format!(
+                        "hay {MAX_QUEUED} mensajes de otras máquinas esperando un sí: \
+                         no se acepta otro hasta que se lean"
+                    ),
+                };
+            }
+            let id = message.id.clone();
+            inner.held.push(message);
+            return PeerSend::Held { id };
+        }
+        deliver(&mut inner, &to.id, message)
+    }
+
     /// Messages from other machines waiting for the person's yes.
     pub fn held(&self) -> Vec<PeerMessage> {
         self.inner.lock().unwrap().held.clone()
@@ -865,6 +933,107 @@ mod tests {
         assert_eq!(RemoteInbound::from_setting(Some(" OFF ")), RemoteInbound::Off);
         assert_eq!(RemoteInbound::from_setting(None), RemoteInbound::Ask);
         assert_eq!(RemoteInbound::from_setting(Some("allowed?")), RemoteInbound::Ask);
+    }
+
+    fn relayed(from_id: &str, from: &str, text: &str) -> RemotePeerMessage {
+        RemotePeerMessage {
+            id: format!("remote-{from_id}-{text}"),
+            from_id: from_id.into(),
+            from: from.into(),
+            text: text.into(),
+            reply_to: None,
+            wake: true,
+            ts: "2026-12-06T00:00:00Z".into(),
+        }
+    }
+
+    /// A message that crossed machines is what the receiver's own
+    /// `peers.remote` says it is: with `ask`, it waits for the person, and
+    /// only then does it reach the destination and start its turn.
+    #[test]
+    fn a_relayed_message_with_ask_waits_for_the_person() {
+        let registry = PeerSessions::with_remote(RemoteInbound::Ask);
+        local(&registry, "a", "workstation");
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.set_waker("a", wake_tx);
+
+        let outcome = registry.receive_remote("a", relayed("b", "casa/fix-build", "traigo un parche"));
+
+        assert!(matches!(outcome, PeerSend::Held { .. }), "{outcome:?}");
+        assert!(wake_rx.try_recv().is_err(), "nothing runs before the yes");
+        let held = registry.held();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].to_id, "a", "the destination is this machine's id");
+        assert_eq!(held[0].to, "workstation");
+        assert_eq!(held[0].from, "casa/fix-build");
+        let accepted = registry.accept_held(&held[0].id).expect("accepted");
+        assert!(matches!(accepted, PeerSend::Woken { .. }), "{accepted:?}");
+        assert!(registry.held().is_empty());
+        assert_eq!(
+            wake_rx.try_recv().expect("the yes starts it").text,
+            "traigo un parche"
+        );
+    }
+
+    /// `allow` is the person saying yes once, for every message: it enters
+    /// through the same door a local one does.
+    #[test]
+    fn a_relayed_message_with_allow_enters_like_a_local_one() {
+        let registry = PeerSessions::with_remote(RemoteInbound::Allow);
+        local(&registry, "a", "workstation");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.bind_live("a", tx);
+
+        let outcome = registry.receive_remote("a", relayed("b", "casa/fix-build", "hola"));
+
+        assert!(matches!(outcome, PeerSend::Delivered { .. }), "{outcome:?}");
+        let message = rx.try_recv().expect("delivered");
+        assert_eq!(message.from, "casa/fix-build");
+        assert_eq!(message.to, "workstation");
+        assert!(registry.held().is_empty());
+    }
+
+    /// `off` refuses before anything is held: a message from another machine
+    /// leaves no trace to accept later.
+    #[test]
+    fn a_relayed_message_with_off_is_refused_before_it_is_held() {
+        let registry = PeerSessions::with_remote(RemoteInbound::Off);
+        local(&registry, "a", "workstation");
+
+        let outcome = registry.receive_remote("a", relayed("b", "casa/fix-build", "hola"));
+
+        assert!(matches!(outcome, PeerSend::Refused { .. }), "{outcome:?}");
+        assert!(registry.held().is_empty());
+    }
+
+    /// The relay is addressed to a session id of the destination machine: an
+    /// id that is not here is refused, never parked for a session that is not
+    /// coming back.
+    #[test]
+    fn a_relayed_message_to_a_session_that_is_not_here_is_refused() {
+        let registry = PeerSessions::with_remote(RemoteInbound::Allow);
+
+        let outcome = registry.receive_remote("nadie", relayed("b", "casa/fix-build", "hola"));
+
+        assert!(matches!(outcome, PeerSend::Refused { .. }), "{outcome:?}");
+        assert!(registry.held().is_empty());
+    }
+
+    /// Held messages are not a place to flood either: past the same ceiling
+    /// the live queue uses, the relay is refused and the person is not asked
+    /// to read an endless list.
+    #[test]
+    fn held_messages_have_the_same_ceiling_as_the_queue() {
+        let registry = PeerSessions::with_remote(RemoteInbound::Ask);
+        local(&registry, "a", "workstation");
+        for index in 0..MAX_QUEUED {
+            registry.receive_remote("a", relayed("b", "casa/fix-build", &format!("m{index}")));
+        }
+
+        let outcome = registry.receive_remote("a", relayed("b", "casa/fix-build", "uno más"));
+
+        assert!(matches!(outcome, PeerSend::Refused { .. }), "{outcome:?}");
+        assert_eq!(registry.held().len(), MAX_QUEUED);
     }
 
     #[test]

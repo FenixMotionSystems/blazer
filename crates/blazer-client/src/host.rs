@@ -195,6 +195,26 @@ fn client_config_candidates(cwd: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+/// `[peers] remote` from the config the launcher reads: what a host does with
+/// a message from a session on another machine. The first file that has the
+/// table answers; a file that cannot be read is skipped, and a value this
+/// build does not know keeps asking (`RemoteInbound::from_setting`).
+pub fn peers_remote_from_config(cwd: Option<&Path>) -> blazer_core::peer_sessions::RemoteInbound {
+    use blazer_core::peer_sessions::RemoteInbound;
+    for path in client_config_candidates(cwd) {
+        let Some(config) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| toml::from_str::<ClientToml>(&text).ok())
+        else {
+            continue;
+        };
+        if let Some(peers) = config.peers {
+            return RemoteInbound::from_setting(peers.remote.as_deref());
+        }
+    }
+    RemoteInbound::Ask
+}
+
 /// The ceilings `agents serve` starts with.
 pub fn provider_limits_for_daemon() -> BTreeMap<String, usize> {
     provider_limits_from_sources(
@@ -942,6 +962,15 @@ struct ClientToml {
     /// with neither, no ceiling.
     #[serde(default)]
     agent_limits: Option<BTreeMap<String, usize>>,
+    /// `[peers] remote`: what this host does with a message from a session on
+    /// another machine. Only the one key; the TUI keeps the same table.
+    #[serde(default)]
+    peers: Option<PeersToml>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct PeersToml {
+    remote: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1948,7 +1977,12 @@ impl desktop_notice::DesktopNotifier for SilentDesktop {
 impl Host {
     pub fn new(max_concurrent: usize) -> Self {
         let (broadcast, _) = broadcast::channel(512);
-        let peers = Arc::new(blazer_core::peer_sessions::PeerSessions::default());
+        // What this host does with a peer message from another machine, from
+        // the same config the launcher reads. `ask` unless a file says
+        // otherwise: the host never opens the door by itself.
+        let peers = blazer_core::peer_sessions::PeerSessions::with_remote(
+            peers_remote_from_config(std::env::current_dir().ok().as_deref()),
+        );
         let (peer_wake_tx, peer_wakes) = mpsc::unbounded_channel();
         Self {
             state: Arc::new(Mutex::new(HostState {
@@ -10120,6 +10154,52 @@ mod tests {
         )
         .unwrap();
         assert!(agent_limits_from_config(Some(&broken)).is_empty());
+    }
+
+    /// `[peers] remote` comes from the same file and the same order as the
+    /// rest of the host config: the first file with the table answers, and
+    /// anything but allow/off keeps asking.
+    #[test]
+    fn the_peers_remote_policy_is_read_from_the_client_config() {
+        use blazer_core::peer_sessions::RemoteInbound;
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("proyecto");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("blazer-client.toml"),
+            "[connection]\nmode = \"direct\"\n\n[peers]\nremote = \"allow\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            peers_remote_from_config(Some(&project)),
+            RemoteInbound::Allow
+        );
+
+        let off = home.path().join("off");
+        std::fs::create_dir_all(&off).unwrap();
+        std::fs::write(
+            off.join("blazer-client.toml"),
+            "[peers]\nremote = \"off\"\n",
+        )
+        .unwrap();
+        assert_eq!(peers_remote_from_config(Some(&off)), RemoteInbound::Off);
+
+        // No table at all, a table with no value and a value nobody knows:
+        // all three keep the safe answer.
+        for (name, body) in [
+            ("sin-tabla", "[connection]\nmode = \"direct\"\n"),
+            ("sin-valor", "[peers]\n"),
+            ("raro", "[peers]\nremote = \"allowed?\"\n"),
+        ] {
+            let dir = home.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("blazer-client.toml"), body).unwrap();
+            assert_eq!(
+                peers_remote_from_config(Some(&dir)),
+                RemoteInbound::Ask,
+                "{name} must keep asking"
+            );
+        }
     }
 
     /// What `agents serve` starts with: the environment on top of the file.

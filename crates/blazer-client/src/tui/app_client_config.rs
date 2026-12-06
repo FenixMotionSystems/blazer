@@ -169,6 +169,10 @@ impl App {
                 ui: None,
                 workloads: None,
                 remote: None,
+                // A brand-new file says nothing about peers from other
+                // machines: the registry starts asking, and only a person
+                // writes the table.
+                peers: None,
                 deck: None,
                 agent_limits: None,
                 // A brand-new file says nothing about the automatic recap: it

@@ -2011,6 +2011,9 @@ async fn main() -> Result<()> {
             "/api/remote/take/{session_id}",
             post(remote::take_session_handler),
         )
+        // A session on another machine leaving a message for a session this
+        // server has on offer: relayed to its owner, decided there.
+        .route("/api/peers/send", post(remote::send_peer_handler))
         .route("/api/sessions/{id}", delete(delete_session_handler))
         // What the chat's `/status` card shows: the session's context, its mode
         // and where compaction fires. Measured, never written.

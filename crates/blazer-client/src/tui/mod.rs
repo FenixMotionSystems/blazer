@@ -1253,6 +1253,14 @@ impl App {
         if let Ok(path) = Self::client_config_path_for_write() {
             app.connection_snapshot = Self::connection_snapshot_at(&path);
         }
+        // What this client does with a peer message from another machine
+        // (`[peers] remote`). Read here, once, with the rest of the settings;
+        // the registry starts asking and only a file saying otherwise moves it.
+        app.session_peers
+            .set_remote_policy(Self::peers_remote_policy());
+        // What this client does with a peer message from another machine
+        // (`[peers] remote`). Read here, once, with the rest of the settings;
+        // the registry starts asking and only a file saying otherwise moves it.
         // The Cloudflare Access service token, if this installation has one:
         // every outbound request to the server has to carry it from the first
         // one onwards (the login included).

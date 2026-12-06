@@ -113,6 +113,10 @@ pub struct BlazerClientToml {
     /// [`BlazerClientTomlRemote`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<BlazerClientTomlRemote>,
+    /// `[peers]` — what this client does with a message from a session on
+    /// another machine. See [`BlazerClientTomlPeers`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<BlazerClientTomlPeers>,
     /// The Fenix Deck's view of the sessions this client has open. See
     /// [`BlazerClientTomlDeck`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,6 +225,22 @@ pub struct BlazerClientTomlDeck {
 pub struct BlazerClientTomlRemote {
     #[serde(default)]
     pub all: bool,
+}
+
+/// `[peers]` — what this client does with a message from a session that runs
+/// on another machine.
+///
+/// `remote = "ask"` (the default, also what an absent or misspelled value
+/// means) holds those messages until the person accepts them; `"allow"`
+/// delivers them like a local one; `"off"` refuses them before they are held.
+/// The server only relays, so the decision has to live here, with the person's
+/// own client, and never on the wire.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlPeers {
+    /// `ask` | `allow` | `off`. Kept as text so a value this build does not
+    /// know falls back to asking instead of failing to read the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// `[workloads]` — which model this TUI asks for, per task.

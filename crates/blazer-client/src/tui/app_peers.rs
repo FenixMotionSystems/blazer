@@ -9,9 +9,69 @@
 //! arrives here is the `wake` of a session that had nothing running.
 
 use super::{App, SubmitKind};
-use blazer_core::peer_sessions::{PeerHome, PeerMessage, PeerRegistration, PeerState};
+use blazer_common::remote_session::RemotePeerMessage;
+use blazer_core::peer_sessions::{
+    PeerHome, PeerMessage, PeerRegistration, PeerSend, PeerState, RemoteInbound,
+};
 
 impl App {
+    /// `[peers] remote` from the client config, read once at startup: what
+    /// this client does with a message from a session on another machine. A
+    /// file that cannot be read, or a value this build does not know, keeps
+    /// asking — the answer that moves nothing without the person.
+    pub(super) fn peers_remote_policy() -> RemoteInbound {
+        crate::tui::config_paths::find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<super::models::BlazerClientToml>(&content).ok())
+            .map(|config| Self::peers_remote_in(&config))
+            .unwrap_or(RemoteInbound::Ask)
+    }
+
+    /// The policy a parsed config names. Split from the file read so the three
+    /// answers and the typo rule are pinned without touching a real file.
+    pub(super) fn peers_remote_in(config: &super::models::BlazerClientToml) -> RemoteInbound {
+        RemoteInbound::from_setting(
+            config
+                .peers
+                .as_ref()
+                .and_then(|peers| peers.remote.as_deref()),
+        )
+    }
+
+    /// A message from a session on another machine, handed over by the
+    /// server's relay. The client's `peers.remote` decides: `off` refuses it,
+    /// `ask` holds it for the person and `allow` delivers it like a local one.
+    ///
+    /// The screen that shows a held message and asks yes or no is not here
+    /// yet (PENDIENTES, «Sesiones entre pares, fases 2 y 3»): until it lands,
+    /// a held message waits in the registry, capped, and the log says so. It
+    /// is never dropped on the floor and never enters without the policy.
+    pub(super) fn receive_remote_peer(
+        &mut self,
+        session_id: &str,
+        message: RemotePeerMessage,
+    ) -> PeerSend {
+        let from = message.from.clone();
+        let outcome = self.session_peers.receive_remote(session_id, message);
+        match &outcome {
+            PeerSend::Held { .. } => tracing::info!(
+                target: "blazer::peers",
+                session = %session_id,
+                %from,
+                "a peer message from another machine is held until the person answers"
+            ),
+            PeerSend::Refused { reason } => tracing::warn!(
+                target: "blazer::peers",
+                session = %session_id,
+                %from,
+                %reason,
+                "a peer message from another machine did not enter"
+            ),
+            _ => {}
+        }
+        outcome
+    }
+
     /// Register every session of this window, by name, with the state it is in
     /// right now. Called once per frame: a handful of hash lookups, and it
     /// keeps names honest after renaming from the picker and `/new` without threading
@@ -104,6 +164,118 @@ fn peer_project(session: &super::session_state::TuiSessionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three answers, and the one a typo gets: asking. The value is text
+    /// so a build that does not know it still reads the rest of the file.
+    #[test]
+    fn the_peers_remote_answer_comes_from_the_client_config() {
+        let allow: super::super::models::BlazerClientToml =
+            toml::from_str("[peers]\nremote = \"allow\"\n").expect("client toml");
+        assert_eq!(App::peers_remote_in(&allow), RemoteInbound::Allow);
+
+        let off: super::super::models::BlazerClientToml =
+            toml::from_str("[peers]\nremote = \"off\"\n").expect("client toml");
+        assert_eq!(App::peers_remote_in(&off), RemoteInbound::Off);
+
+        let absent: super::super::models::BlazerClientToml =
+            toml::from_str("[connection]\nmode = \"direct\"\n").expect("client toml");
+        assert_eq!(
+            App::peers_remote_in(&absent),
+            RemoteInbound::Ask,
+            "absent means ask"
+        );
+
+        let typo: super::super::models::BlazerClientToml =
+            toml::from_str("[peers]\nremote = \"allowed?\"\n").expect("client toml");
+        assert_eq!(
+            App::peers_remote_in(&typo),
+            RemoteInbound::Ask,
+            "a typo never opens the door"
+        );
+    }
+
+    /// Read from the file the rest of the settings come from, and a file that
+    /// is not there keeps asking.
+    #[test]
+    fn the_peers_policy_is_read_from_the_client_config_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("client.toml");
+        std::fs::write(&path, "[peers]\nremote = \"off\"\n").expect("config");
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+        assert_eq!(App::peers_remote_policy(), RemoteInbound::Off);
+
+        std::fs::write(&path, "[peers]\nremote = \"allow\"\n").expect("config");
+        assert_eq!(App::peers_remote_policy(), RemoteInbound::Allow);
+
+        std::fs::write(&path, "[peers]\nremote = \"vete\"\n").expect("config");
+        assert_eq!(App::peers_remote_policy(), RemoteInbound::Ask);
+
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(
+            App::peers_remote_policy(),
+            RemoteInbound::Ask,
+            "no file is not a yes"
+        );
+    }
+
+    /// A started TUI hands the policy to the registry it will use, so the
+    /// answer is not something `/remote` has to remember to apply.
+    #[test]
+    fn a_started_tui_takes_its_peers_policy_from_the_config() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("client.toml");
+        std::fs::write(
+            &path,
+            "[connection]\nmode = \"direct\"\nprovider = \"custom\"\nmodel = \"llama3\"\n\n\
+             [peers]\nremote = \"off\"\n",
+        )
+        .expect("config");
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path);
+
+        let app = App::new();
+
+        assert_eq!(app.session_peers.remote_policy(), RemoteInbound::Off);
+    }
+
+    /// The frame the server relays is not delivered by the server: it is this
+    /// client's own `peers.remote` that says allow, ask or off, here where the
+    /// person's config lives.
+    #[test]
+    fn a_relayed_message_follows_this_clients_policy() {
+        let relayed = || RemotePeerMessage {
+            id: "m-1".into(),
+            from_id: "b".into(),
+            from: "casa/fix-build".into(),
+            text: "traigo un parche".into(),
+            reply_to: None,
+            wake: false,
+            ts: "2026-12-06T00:00:00Z".into(),
+        };
+        let mut app = App::default();
+        let id = app.active_session_id.clone().unwrap();
+
+        app.session_peers =
+            blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Allow);
+        app.sync_peer_sessions();
+        let outcome = app.receive_remote_peer(&id, relayed());
+        assert!(matches!(outcome, PeerSend::Queued { .. }), "{outcome:?}");
+
+        app.session_peers =
+            blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Ask);
+        app.sync_peer_sessions();
+        let outcome = app.receive_remote_peer(&id, relayed());
+        assert!(matches!(outcome, PeerSend::Held { .. }), "{outcome:?}");
+        assert_eq!(app.session_peers.held().len(), 1);
+
+        app.session_peers =
+            blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Off);
+        app.sync_peer_sessions();
+        let outcome = app.receive_remote_peer(&id, relayed());
+        assert!(matches!(outcome, PeerSend::Refused { .. }), "{outcome:?}");
+    }
 
     #[test]
     fn every_session_of_this_window_is_in_the_registry_and_nothing_else_is() {
