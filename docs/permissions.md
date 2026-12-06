@@ -40,13 +40,23 @@ is here:
 | `chat` | `default` | reading passes; anything that changes something asks |
 | `ask` | `ask` | everything asks, reading included — the mode for a conversation you want to watch call by call |
 | `edit` | `accept_edits` | reading, edits, moves and its own notes pass; the rest asks |
-| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer, a `Critical` one still asks |
+| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer, a `Critical` one still asks, and on Linux the commands run inside a jail. With no reviewer, `High` asks you as in `edit` |
 | `plan` | `plan` | read-only: reading and the plan file pass, everything else is refused instead of asked |
 | `swarm` | `swarm` | nobody is there to answer: critical actions are refused, the rest passes |
-| `yolo` | `yolo` | asks nothing; only the hard refusals and the always-ask tools stop a call. User-chosen only: the model cannot switch into it |
+| `yolo` | `yolo` | asks nothing and contains nothing: only the hard refusals and the always-ask tools stop a call. User-chosen only: the model cannot switch into it |
+
+The picker shows `ask`, `edit`, `auto`, `yolo`, `plan` and `chat`, in that order.
 
 `swarm` is not a `/mode` choice: a session enters it when it becomes the
 coordinator of a team, and leaves it with the team.
+
+**`auto` and `yolo` are not two spellings of the same thing.** `auto` keeps a
+net behind the word "approved": the reviewer reads every `High` action, and on
+Linux a jail contains what the reviewer lets through. `yolo` has no reviewer and
+no jail — everything approved means exactly that, as in Codex, Claude Code, Vibe,
+Qwen and Gemini, and the hard refusals below are its only boundary. Choose
+`yolo` when you mean it; choose `auto` when you want the work to go on without
+you but not past a decision nobody made.
 
 Every shell command is graded before any of this (`Safe`, `Low`, `Medium`,
 `High`, `Critical`, `Forbidden`), and a write that leaves the working folder is
@@ -62,35 +72,95 @@ direct mode, or the server's `POST /api/decision` route. It is the *Auto-mode
 reviewer* row of `/models` (`decision_provider_id` on the server). The mean of
 its answers above a threshold blocks the call.
 
-- No reviewer configured: the action passes, as it did before the reviewer
-  existed. That is the one setting where "unset" is not a safe default, so choose
-  one if you use `auto`.
+- **No reviewer configured, no review.** A `High` action asks **you**, exactly as
+  it would in `edit`: a moderator that is not there cannot vouch for anything.
+  `/status` says so in the same row that names the reviewer — «Auto-mode
+  reviewer: no · high-risk actions ask you, as in edit · session blocks: N» —
+  so an `auto` session is never quietly approving what nobody judged. Configure a
+  reviewer if you want `auto` to go on without you.
 - A reviewer that fails or times out asks you instead of guessing.
 - A sub-agent never asks you: an action of its own that is off its list goes to
   the same reviewer, and no reviewer there is a refusal. See
   [`guides/subagents.md`](guides/subagents.md).
 
-## What the jail covers, and what it does not
+## The jail in `auto`, on Linux
 
-The sandbox is `blazer-runner`, and its jail is built on **bubblewrap**
-(`crates/blazer-common/src/sandbox.rs`): a read-only system, only the workspace
-folders writable, `HOME` and `/tmp` pointed at the workspace's scratch, a
-wall-clock timeout per command, and memory, process and CPU caps per run through
-cgroup v2 where the host allows it
-(`crates/blazer-runner/src/cgroup.rs`). Where cgroups are not writable — a dev
-box with no delegated cgroup — the run goes ahead without those caps and logs
-it; the container's own limits stay.
+The TUI executes its own tools, as you, on your machine — so `auto` is the one
+mode that puts a cage around them. In `auto` and only in `auto`, on Linux and
+with a `bwrap` that actually starts, `bash` (background tasks included) and
+`supershell_spawn` run inside the same **bubblewrap** jail the runner already
+uses (`crates/blazer-common/src/sandbox.rs`). Children inherit it: a sub-agent
+runs in `auto`, so its commands are jailed too.
 
-What that covers: the **web chat's** `workspace_exec`, and the **coder jobs**
-that run in the same jail. What it does not cover:
+What the jail mounts, and why it is not the whole home:
 
-- **The TUI.** It executes its own tools, as you, on your machine, so there is
-  no jail between the agent and your files. The rules and the modes above are
-  the boundary; `plan` and a narrow `allow` list are the answer today.
+| What | How it enters | Why |
+|---|---|---|
+| the agent's folder | **read-write** | the only place a command may leave a file |
+| your home, `~` | **read-only** | a build has to read `~/.cargo`, `~/.rustup`, `~/.config/git`; `~/.blazer` is read-only with it |
+| the toolchain caches | **read-write**, on top of the read-only home | `cargo`, `bun`, `npm`, `pip`, `go` and `uv` write there on their own, and without a writable cache `auto` cannot add a dependency at all: the ten entries are `~/.cargo/registry`, `~/.cargo/git`, `~/.cargo/.package-cache`, `~/.bun/install/cache`, `~/.npm`, `~/.cache/pip`, `~/.cache/uv`, `~/go/pkg/mod`, `~/.rustup/downloads` and `~/.rustup/tmp`. A cache that does not exist is dropped, never created |
+| `~/.ssh`, `~/.gnupg` | **not mounted**: the folder shows up empty | they are what the guardrails already protect, and the list is the guardrails' own (`crates/blazer-core/src/tools/guardrails.rs`) |
+| `~/.blazer/auth.json`, `~/.codex/auth.json`, the `*.env` beside them, `BLAZER_AUTH_FILE` | **not mounted** (a `/dev/null` on top) | it is the credential store: the guardrails refuse to read it, and the jail agrees |
+| `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/opt` and each `PATH` entry | read-only | without them there is no shell and no compiler |
+| `/tmp` | its own, a tmpfs of 512 MB by default | what a command writes there dies with it |
+| `/proc`, `/dev` | the jail's own | almost every program asks for them |
+| the network | **open** | `auto` installs dependencies |
+| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS` and every `BLAZER_*` variable are *not* passed: a key agent, a window to type into or the caller's token have nothing to do inside a cage |
+
+A `cwd` outside the working folder is writable too when a call asks to start
+there — a build in another checkout is a real thing — and nothing else is.
+
+**Orders that talk to a remote are the exception, and they are the point.** A
+`git push`, `git pull`, `git fetch`, `git ls-remote`, a `clone` of a remote URL
+and any `gh …` need your credentials, and those live behind your desktop
+keyring, which the jail does not mount. So when such an order is **the whole
+line**, it runs outside the jail, in your own session, and goes through the
+reviewer like any other `High` action (`crates/blazer-core/src/tools/bash_classifier.rs`
+grades it). A line that mixes it with something else — `git push && cargo test`
+— stays inside, because what follows the first segment is what a wrapper would
+hide; the tool's result then tells the model to run the remote order alone. A
+`clone` of a local folder is not a remote: it stays in.
+
+Inside the jail, a remote order fails in milliseconds instead of hanging: the
+jail declares that there is no session bus and no terminal (`GIT_TERMINAL_PROMPT`,
+`GIT_ASKPASS`, `SSH_ASKPASS`, `GH_PROMPT_DISABLED`, `DBUS_SESSION_BUS_ADDRESS`).
+
+**Turning it off.** `BLAZER_AUTO_JAIL=off` disables it (`0` and `false` too);
+anything else, including unset, leaves the probe in charge — there is no `on`,
+because "on" cannot invent a working `bwrap`. It is a choice made once for the
+whole process, not a per-session switch.
+
+**When the jail cannot be there**, `auto` still works and you are told:
+
+- no `bwrap` on `PATH`, or one that does not come up (a container without user
+  namespaces, a seccomp profile that forbids it): the commands run unsandboxed,
+  the session says it **once**, and `/status` keeps it visible — «AUTO jail: no —
+  bwrap not found: commands run unsandboxed»;
+- Windows and macOS: there is no bubblewrap, so there is no jail on those
+  platforms at all, and the sentence says so instead of sending you to install
+  something — «On Windows, AUTO doesn't sandbox commands: they run with your
+  permissions; the reviewer still checks risky ones»;
+- turned off by hand: `/status` says that, and it is not a warning.
+
+`/status` also states the positive case while the jail is up: «AUTO jail: active
+(bwrap) · the folder is writable, the rest readable, no keys, network open; git
+and gh talking to a remote run outside».
+
+**`yolo` has no jail at all**, on any platform, and is told nothing about one:
+that is the decision, not a failure. `BLAZER_AUTO_JAIL` changes nothing there.
+
+## What is not jailed
+
+- **The web chat and the coder jobs** run in `blazer-runner`'s jail, which is
+  the one above with a workspace instead of a home, plus memory, process and CPU
+  caps per run through cgroup v2 where the host allows it
+  (`crates/blazer-runner/src/cgroup.rs`). Where cgroups are not writable — a dev
+  box with no delegated cgroup — the run goes ahead without those caps and logs
+  it; the container's own limits stay.
 - **A local MCP connector.** Blazer starts it as your user; it can read what you
   read. See [`connectors.md`](connectors.md).
-- **Windows.** The jail is bubblewrap, which is Linux. Isolation on Windows is
-  planned and not built.
+- **Windows and macOS.** Isolation there is planned and not built; `auto` runs
+  unjailed and says so.
 
 The hard refusals come first, in every mode and before any reviewer is asked.
 They are `hard_block_reason` in `crates/blazer-core/src/tools/guardrails.rs`:
