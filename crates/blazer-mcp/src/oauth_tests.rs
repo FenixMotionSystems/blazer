@@ -1000,6 +1000,9 @@ async fn an_expired_token_is_renewed_with_its_refresh_token() {
             client_secret: None,
             authorization_endpoint: format!("{auth_base}/authorize"),
             token_endpoint: format!("{auth_base}/token"),
+            // A client written by hand, as a file from before the way back was
+            // part of the registration; renewing a token does not need one.
+            redirect_uri: None,
         },
     )
     .expect("the client was not stored");
@@ -1049,6 +1052,9 @@ async fn a_refused_refresh_forgets_the_dead_token() {
             client_secret: None,
             authorization_endpoint: format!("{auth_base}/authorize"),
             token_endpoint: format!("{auth_base}/token"),
+            // A client written by hand, as a file from before the way back was
+            // part of the registration; renewing a token does not need one.
+            redirect_uri: None,
         },
     )
     .expect("the client was not stored");
@@ -1441,6 +1447,21 @@ async fn a_login_ends_with_the_connector_back_and_the_event_that_says_so() {
             server: name.clone()
         }
     );
+    // And the screen has nothing left to offer: the login that worked is the
+    // end of the sign-in, not one more thing waiting beside it.
+    assert!(
+        matches!(
+            manager.oauth_state(&name),
+            oauth::McpAuthState::Authenticated { .. }
+        ),
+        "a login that worked left the connector asking to sign in: {:?}",
+        manager.oauth_state(&name)
+    );
+    assert!(
+        manager.sign_in_servers().is_empty(),
+        "the connector is still waiting after its login: {:?}",
+        manager.sign_in_servers()
+    );
     let seen: Vec<String> = fake
         .seen
         .lock()
@@ -1487,6 +1508,9 @@ async fn a_call_refused_with_401_renews_once_and_retries() {
             client_secret: None,
             authorization_endpoint: format!("{auth_base}/authorize"),
             token_endpoint: format!("{auth_base}/token"),
+            // A client written by hand, as a file from before the way back was
+            // part of the registration; renewing a token does not need one.
+            redirect_uri: None,
         },
     )
     .expect("the client was not stored");
@@ -1550,6 +1574,125 @@ fn only_a_401_is_a_sign_in() {
     assert!(!oauth::is_token_challenge(
         "MCP server at http://127.0.0.1:1/mcp answered 'initialize' with 500 Internal Server Error"
     ));
+}
+
+/// A client is registered for the address the browser comes back to, and a
+/// login that comes back somewhere else registers again.
+///
+/// The TUI comes back to a port of `127.0.0.1` and the server to its own
+/// `/api/mcp/oauth/callback`. An authorization server refuses a `redirect_uri`
+/// it does not know, so reusing the registration of the other surface sends the
+/// person to a page that can never finish: the browser is the one place where
+/// this cannot be worked around afterwards.
+#[tokio::test]
+async fn the_client_is_registered_for_the_address_the_person_comes_back_to() {
+    let (auth_base, auth) = spawn_auth_server().await;
+    let (mcp_url, _) = spawn_resource(&[auth_base.clone()], Publishes::UnderThePath).await;
+    let server = unique("two-ways-back");
+
+    let tui = oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback", None)
+        .await
+        .expect("the first login did not start");
+    let kept = oauth::get_client(&server).expect("the registration was not kept");
+    assert_eq!(
+        kept.redirect_uri.as_deref(),
+        Some("http://127.0.0.1:9/callback"),
+        "the registration does not say which way back it was made for"
+    );
+
+    let web = oauth::begin_login(
+        &server,
+        &mcp_url,
+        "https://blazer.example.com/api/mcp/oauth/callback",
+        None,
+    )
+    .await
+    .expect("the login for the web did not start");
+
+    let registrations = auth.registrations();
+    assert_eq!(
+        registrations.len(),
+        2,
+        "the client of the other surface was reused for an address it was never registered for"
+    );
+    assert_eq!(
+        registrations[1]["redirect_uris"][0],
+        "https://blazer.example.com/api/mcp/oauth/callback",
+        "the second registration did not name the address the browser is sent back to"
+    );
+    assert!(
+        web.auth_url.contains(
+            &urlencoding::encode("https://blazer.example.com/api/mcp/oauth/callback").to_string()
+        ),
+        "the authorization url does not carry the web's way back: {}",
+        web.auth_url
+    );
+    let pending = oauth::take_pending(&web.state).expect("the login state was not kept");
+    assert_eq!(
+        pending.redirect_uri, "https://blazer.example.com/api/mcp/oauth/callback",
+        "the code would be exchanged naming another address than the one it came back to"
+    );
+    // And the first login is still answerable on its own: registering again did
+    // not throw the login that was already waiting away.
+    assert!(
+        oauth::take_pending(&tui.state).is_some(),
+        "the login that was waiting lost its state"
+    );
+}
+
+/// A token on disk is not a token the server takes. When a connector answers
+/// 401 with a token that looks fine in the store — revoked, or issued to
+/// another account — the surface has to offer the login anyway: the store says
+/// what was kept, and only the server says what it accepts.
+#[tokio::test]
+async fn a_refused_token_on_disk_is_still_a_sign_in() {
+    let _turns = store_lock();
+    let (auth_base, _auth) = spawn_auth_server().await;
+    let (url, _fake) = spawn_login_mcp(&auth_base).await;
+    let name = unique("refused-token");
+
+    oauth::store_mcp_token(&oauth::McpToken {
+        access_token: "a-token-the-server-revoked".to_string(),
+        refresh_token: Some("a-refresh-the-server-revoked".to_string()),
+        expires_at: Some(oauth::now() + 3600),
+        server_name: name.clone(),
+    })
+    .expect("the test's token was not stored");
+
+    let configs = HashMap::from([(name.clone(), remote_config(&name, &url))]);
+    let manager = crate::McpConnectionManager::new(configs);
+    let mut events = manager.subscribe();
+    assert!(
+        matches!(
+            manager.oauth_state(&name),
+            oauth::McpAuthState::Authenticated { .. }
+        ),
+        "this test is not about a token the store already distrusts"
+    );
+
+    manager.connect_all().await.expect("connect_all");
+    assert_eq!(
+        next_event(&mut events).await,
+        crate::McpEvent::AuthRequired {
+            server: name.clone()
+        }
+    );
+
+    assert_eq!(
+        manager.oauth_state(&name),
+        oauth::McpAuthState::Required,
+        "a connector that refused the token on disk was left saying it is logged in"
+    );
+    assert_eq!(
+        manager.sign_in_servers(),
+        vec![name.clone()],
+        "the connector waiting for a person is not the one reported"
+    );
+    assert!(
+        manager.down_servers().is_empty(),
+        "a connector waiting for a sign-in is reported as one that gave up: {:?}",
+        manager.down_servers()
+    );
 }
 
 // ---------------------------------------------------------------------------
