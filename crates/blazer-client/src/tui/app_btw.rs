@@ -481,6 +481,64 @@ mod tests {
         assert!(!app.leave_the_margin(), "there is nothing else to leave");
     }
 
+    /// Keeping it is `/fork`, and it costs nothing: inside the margin the fork
+    /// lands where sessions live, with the margin's own turns — the copy stops
+    /// being a copy because the person said so.
+    #[test]
+    fn a_margin_kept_as_a_fork_lands_in_the_sessions_folder_with_its_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_conversation(dir.path(), i18n::lang_es());
+        let id = open_margin(&mut app);
+        // A margin's turn as the turn runner leaves it: on screen and in its own
+        // transcript, which is the one `/fork` copies.
+        let (margin_dir, margin_id) = {
+            let margin = app.active_session_mut().expect("the margin");
+            margin.messages.push(message(MessageRole::User, "¿por qué fallaba?"));
+            margin
+                .messages
+                .push(message(MessageRole::Assistant, "por un `?` de más"));
+            (margin.store_dir.clone().unwrap(), margin.id.clone())
+        };
+        let mut store = blazer_core::SessionStore::new_in_dir(&margin_dir, &margin_id).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "¿por qué fallaba?".to_string(),
+                ts: "2026-12-06T10:01:00Z".to_string(),
+                kind: None,
+            })
+            .unwrap();
+
+        let answer = app.fork_session_command(&[]);
+        assert!(!answer.trim().is_empty(), "it answers: {answer}");
+        let fork = app.active_session().expect("the fork is on screen");
+        assert!(!fork.is_btw, "a fork is a session, not a margin");
+        let fork_id = fork.id.clone();
+        let fork_dir = fork.store_dir.clone().expect("its own folder");
+        assert!(
+            !fork_dir.starts_with(dir.path().join("margenes")),
+            "in a sessions folder, never where margins live: {fork_dir:?}"
+        );
+        assert_eq!(
+            fork_dir.file_name().map(|name| name.to_string_lossy().to_string()),
+            Some("sessions".to_string()),
+            "the fork is a session: {fork_dir:?}"
+        );
+        let kept = std::fs::read_to_string(blazer_core::session_file_path(&fork_dir, &fork_id))
+            .expect("the fork has its transcript");
+        assert!(
+            kept.contains("arregla el parser"),
+            "the inherited conversation came along: {kept}"
+        );
+        assert!(
+            kept.contains("¿por qué fallaba?"),
+            "and what was said in the margin: {kept}"
+        );
+        assert!(
+            app.sessions.contains_key(&id),
+            "and the margin is still there to be left"
+        );
+    }
+
     /// One at a time: the margin is a fork of the conversation in front of the
     /// person, and a second copy of it would answer from another state of it.
     #[test]

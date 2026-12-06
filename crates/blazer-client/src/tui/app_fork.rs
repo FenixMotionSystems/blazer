@@ -10,7 +10,15 @@ use std::path::Path;
 
 impl App {
     pub(super) fn fork_session_command(&mut self, args: &[&str]) -> String {
-        let sessions_dir = self.session_store_dir();
+        // Inside a margin (`/btw`), `/fork` is how the person keeps it: the copy
+        // stops being a copy and becomes a session, so it lands where sessions
+        // live — the folder of the conversation it was taken from — and not in
+        // the temp folder that disappears when the margin is left.
+        let sessions_dir = if self.in_the_margin() {
+            Self::sessions_dir_for_workspace(&self.session_workspace_dir())
+        } else {
+            self.session_store_dir()
+        };
         self.fork_session_in(&sessions_dir, args.first().copied())
     }
 
@@ -58,7 +66,19 @@ impl App {
             });
 
         let new_id = uuid::Uuid::new_v4().to_string();
-        if let Err(error) = copy_session_files(sessions_dir, &source_id, &new_id, &messages, &title, asked.is_some()) {
+        // The transcript being copied is where this conversation really keeps
+        // it, which is the target folder for every fork but the margin's: its
+        // copy lives in the temp folder and its fork must not.
+        let source_dir = self.session_store_dir();
+        if let Err(error) = copy_session_files_within(
+            &source_dir,
+            &source_id,
+            sessions_dir,
+            &new_id,
+            &messages,
+            &title,
+            asked.is_some(),
+        ) {
             return i18n::t(&self.lang, "fork-failed", &[("error", &error)]).to_string();
         }
         if let Err(error) = blazer_core::update_session_index_in_dir(

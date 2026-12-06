@@ -209,4 +209,6 @@ the KV cache is the prefix it reads, and the main conversation rereads nothing
 when you come back. One slot is one generation at a time: whoever is answering
 finishes first, and the line under the composer says the main is waiting. On a
 provider over the API they run in parallel. `/fork` is the other thing: that copy
-is a session of its own and stays.
+is a session of its own and stays — and typed *inside* the margin it is how you
+keep one: the copy becomes a session of the folder the conversation came from,
+with everything said in the margin.

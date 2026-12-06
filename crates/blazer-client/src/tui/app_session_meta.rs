@@ -435,6 +435,12 @@ impl App {
         if s.is_subagent {
             return;
         }
+        // A margin (`/btw`) is a copy in the temp folder that dies on the way
+        // back: a title for it would be a model call spent on a name nobody
+        // will ever read, written into a folder that is about to disappear.
+        if s.is_btw {
+            return;
+        }
 
         let Some(session) = s.session.as_ref() else {
             tracing::warn!(target: "blazer::naming", "skip: active session has no SessionIndexEntry");

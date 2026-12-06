@@ -1226,7 +1226,9 @@ impl App {
         let keys: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, session)| !session.is_subagent)
+            // Not a margin: a copy that exists only until the person goes back
+            // has nothing to follow from another window.
+            .filter(|(_, session)| !session.is_subagent && !session.is_btw)
             .map(|(key, _)| key.clone())
             .collect();
         let mut offered = 0;
@@ -1527,7 +1529,7 @@ impl App {
             let keys: Vec<String> = self
                 .sessions
                 .iter()
-                .filter(|(_, session)| !session.is_subagent && !session.read_only)
+                .filter(|(_, session)| !session.is_subagent && !session.is_btw && !session.read_only)
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in keys {

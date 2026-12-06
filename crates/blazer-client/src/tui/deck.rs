@@ -388,7 +388,9 @@ impl App {
         Some(
             self.sessions
                 .values()
-                .filter(|session| !session.is_subagent && !session.read_only)
+                // The margin is this window's own copy and dies with it: the
+                // Deck lists sessions, and a copy that is thrown away is not one.
+                .filter(|session| !session.is_subagent && !session.is_btw && !session.read_only)
                 .map(|session| self.deck_summary_of(session))
                 .collect(),
         )
