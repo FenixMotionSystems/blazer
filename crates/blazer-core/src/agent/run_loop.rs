@@ -3700,6 +3700,18 @@ impl Agent {
                         continue;
                     }
 
+                    // What a setting change would do, before the question:
+                    // the card paints the diff, and the person answers what
+                    // they can see (lote 135c). One file read, and only for
+                    // the one tool that can change a setting.
+                    let preview = if requires_approval {
+                        self.tool_executor
+                            .config_preview(&tool_type, &tool_request_args)
+                            .await
+                    } else {
+                        None
+                    };
+
                     // Notify host of tool request
                     let _ = self
                         .event_tx
@@ -3709,6 +3721,7 @@ impl Agent {
                             args: tool_request_args,
                             requires_approval,
                             risk_warning,
+                            preview,
                         })
                         .await;
 

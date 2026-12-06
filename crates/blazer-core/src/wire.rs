@@ -115,12 +115,14 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             args,
             requires_approval,
             risk_warning,
+            preview,
         } => ServerMessage::ToolRequest {
             id: tool_id,
             name: tool_name,
             args,
             requires_approval,
             risk_warning,
+            preview,
             session_id: sid,
         },
         AgentMessage::ToolNotRun {
@@ -149,6 +151,7 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
                     args,
                     requires_approval: false,
                     risk_warning: None,
+                    preview: None,
                     session_id: ctx.session_id.to_string(),
                 },
                 ServerMessage::ToolResult {
@@ -291,6 +294,7 @@ mod tests {
                 args: json!({ "path": "a" }),
                 requires_approval: true,
                 risk_warning: Some("ojo".into()),
+                preview: None,
             },
             AgentMessage::ToolCompleted {
                 tool_id: "t1".into(),

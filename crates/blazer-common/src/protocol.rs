@@ -494,6 +494,12 @@ pub enum ServerMessage {
         requires_approval: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         risk_warning: Option<String>,
+        /// What the change would look like, for the one tool that changes a
+        /// setting (lote 135c): the file and the lines that differ, so the
+        /// card can paint the diff over the arguments. `None` for every other
+        /// tool, which is why nothing changes for them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<crate::config_change::Preview>,
         session_id: String,
     },
 

@@ -1610,6 +1610,24 @@ impl ToolExecutor {
         self.config_keys_desk.lock().unwrap().clone()
     }
 
+    /// What a `set_config` call would change, for the card that asks.
+    ///
+    /// The run loop asks *before* the question, so the person sees the lines
+    /// that differ instead of the call's JSON. `None` for every other tool, and
+    /// for a `set_config` the registry refuses: there is nothing to paint and
+    /// nothing to approve, and the refusal itself is delivered when the tool
+    /// runs.
+    pub(crate) async fn config_preview(
+        &self,
+        tool: &ToolType,
+        args: &serde_json::Value,
+    ) -> Option<blazer_common::config_change::Preview> {
+        if *tool != ToolType::SetConfig {
+            return None;
+        }
+        config::preview(self.config_keys_desk(), args).await
+    }
+
     fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
         self.designer_desk.lock().unwrap().clone()
     }
@@ -3179,6 +3197,9 @@ impl ToolExecutor {
             // Lote 135b. The reading half of the configuration pair: the
             // registry is in `blazer-common`, the files are the desk's.
             ToolType::ReadConfig => config::read(self.config_keys_desk(), &args).await,
+            // Lote 135c. The writing half: the registry decides what may be
+            // touched, the desk writes it and re-reads what it wrote.
+            ToolType::SetConfig => config::set(self.config_keys_desk(), &args).await,
         };
 
         let elapsed = start.elapsed();

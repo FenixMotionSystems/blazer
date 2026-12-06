@@ -8,6 +8,9 @@ pub mod balance;
 pub mod cache_diag;
 pub mod chatgpt_oauth;
 pub mod client_identity;
+/// One change to one setting, and what a surface says about it: the diff the
+/// card paints, and the file it was saved to (lote 135c).
+pub mod config_change;
 pub mod config_keys;
 pub mod connectors;
 pub mod context_tokens;

@@ -1321,6 +1321,17 @@ impl AgentBuilder {
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
         }
+        // Lote 135c, the design's §2.7: the pair is offered where the desk is,
+        // and nowhere else — a tool that is offered and then denies everything
+        // teaches the model to try it. `should_expose_in_prompt` cannot know
+        // about a desk, which is why the answer is here and not in its table.
+        if config_keys_desk.is_some() && !is_subagent {
+            for tool in [ToolType::ReadConfig, ToolType::SetConfig] {
+                if !prompt_tools.contains(&tool) {
+                    prompt_tools.push(tool);
+                }
+            }
+        }
 
         if !config.skills_enabled {
             prompt_tools.retain(|t| {
