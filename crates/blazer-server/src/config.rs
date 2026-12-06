@@ -2295,6 +2295,122 @@ mod tests {
         assert_eq!(limits.silence, Duration::from_secs(400));
     }
 
+    /// The block lives in `providers.json` under the same rule as every other
+    /// per-model fact: the file wins, the TOML has the same field in snake_case,
+    /// and both reach the `ProviderConfig` the turn is built from.
+    #[test]
+    fn model_sampling_is_read_from_providers_json_and_from_the_toml() {
+        let entry: blazer_common::llm::DirectProviderCatalogEntry = serde_json::from_str(
+            r#"{
+                "id": "local",
+                "baseUrl": "http://127.0.0.1:8081",
+                "provider": "llamacpp",
+                "defaultModel": "qwen4-35b-a3b",
+                "contextSize": 262144,
+                "modelSampling": {
+                    "qwen4-35b-a3b": {
+                        "thinking": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05 },
+                        "plain": { "temperature": 0.7, "presence_penalty": 1.5 }
+                    }
+                }
+            }"#,
+        )
+        .expect("the entry parses");
+
+        let config = LlmConfig::from_catalog_entry(&LlmConfig::default(), entry);
+        assert_eq!(
+            config.model_name.as_deref(),
+            Some("qwen4-35b-a3b"),
+            "the fixture must name the model the block is keyed by"
+        );
+        let thinking = config
+            .model_sampling_for_active_model()
+            .for_mode(true);
+        assert_eq!(thinking.temperature, Some(1.0));
+        assert_eq!(thinking.top_k, Some(20));
+        assert_eq!(thinking.min_p, Some(0.05));
+
+        // And it survives the trip into the config a request is built from.
+        let provider = config.to_provider_config_for("local");
+        assert_eq!(
+            provider.model_sampling.for_mode(false).temperature,
+            Some(0.7)
+        );
+        assert_eq!(
+            provider.model_sampling.for_mode(false).presence_penalty,
+            Some(1.5)
+        );
+
+        // The TOML spells it snake_case; the same shape, one mode for both.
+        let toml_config: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+provider = "llamacpp"
+model_name = "qwen4-35b-a3b"
+context_size = 262144
+
+[model_sampling.qwen4-35b-a3b]
+temperature = 0.9
+top_k = 12
+"#,
+        )
+        .unwrap();
+        let mode = toml_config.model_sampling_for_active_model().for_mode(true);
+        assert_eq!(mode.temperature, Some(0.9));
+        assert_eq!(mode.top_k, Some(12));
+        assert_eq!(
+            toml_config
+                .model_sampling_for_active_model()
+                .for_mode(false)
+                .temperature,
+            Some(0.9),
+            "the shared block answers for both modes"
+        );
+    }
+
+    /// `modelTemperatures`/`modelTopP` are the same layer the block is: a file
+    /// written before this lot keeps meaning what it meant, and an explicit
+    /// block wins where both speak.
+    #[test]
+    fn the_older_per_model_maps_fill_the_block_and_lose_to_it() {
+        let legacy: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+model_name = "ornith-1.0-35b"
+context_size = 32768
+
+[model_temperatures]
+"ornith-1.0-35b" = 0.4
+
+[model_top_p]
+"ornith-1.0-35b" = 0.8
+"#,
+        )
+        .unwrap();
+        let block = legacy.model_sampling_for_active_model();
+        assert_eq!(block.for_mode(true).temperature, Some(0.4));
+        assert_eq!(block.for_mode(false).top_p, Some(0.8));
+
+        let both: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+model_name = "ornith-1.0-35b"
+context_size = 32768
+
+[model_temperatures]
+"ornith-1.0-35b" = 0.4
+
+[model_sampling."ornith-1.0-35b"]
+temperature = 0.65
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            both.model_sampling_for_active_model().for_mode(true).temperature,
+            Some(0.65)
+        );
+    }
+
     #[test]
     fn the_default_order_leads_with_parallel() {
         use blazer_core::tools::web::SearchProvider;

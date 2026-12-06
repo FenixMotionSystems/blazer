@@ -50,10 +50,13 @@ answer:
 4. **The catalogue** (`models.dev`'s per-model effort list, baked into the
    binary), and finally the built-in table per provider name.
 
-Sampling follows a different order, because a request can name its own value:
-the request wins, then the card for this mode, then the provider-wide value
-(which is what `resolve_sampling` resolved for the model the provider is
-configured with).
+Sampling follows a different order, because a request can name its own value —
+and because the person can now write it down per model:
+`providers.json`'s `modelSampling` for this model and this mode, which beats the
+card. The whole order is `sampling::resolve_turn_sampling`'s: the request, then
+`modelSampling`, then the card for this mode, then the provider-wide value, then
+the family table. [`providers.md`](providers.md#per-model-sampling-modelsampling)
+has the shape and what each endpoint accepts.
 
 ## All or nothing
 

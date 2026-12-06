@@ -38,7 +38,16 @@
       "source": "local",
       "baseUrl": "http://localhost:1234",
       "defaultModel": "local-model",
-      "provider": "openai_compat"
+      "provider": "openai_compat",
+      "modelSampling": {
+        "local-model": {
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0.05,
+          "presence_penalty": 1.5
+        }
+      }
     }
   ]
 }
