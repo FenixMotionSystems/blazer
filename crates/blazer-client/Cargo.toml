@@ -69,6 +69,14 @@ unicode-width = "0.2"
 # Accent folding for the provider search (NFD + drop the combining marks).
 unicode-normalization = "0.1"
 
+# The model's own vocabulary, from the `tokenizer.json` a person points at
+# (lote 116). `fancy-regex` and not the default `onig`: the plain-Rust regex
+# engine, so the release binaries keep cross-building with no C toolchain. The
+# other default features are a download progress bar and a Unigram SIMD path,
+# neither of which this uses. Measured on a hello-world, release: +22 s of
+# first build and +3.9 MB stripped (see the lote 116 report).
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

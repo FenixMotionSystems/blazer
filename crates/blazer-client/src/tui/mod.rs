@@ -87,6 +87,7 @@ mod app_peers;
 mod app_compaction_helpers;
 mod app_context_measure;
 mod app_context_metrics;
+mod model_tokenizer;
 // The headless host (`crate::host`) sizes its agents' window with the TUI's
 // own rule, so the two cannot disagree about a model.
 pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
