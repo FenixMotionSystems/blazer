@@ -74,6 +74,10 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             compaction_trigger_tokens,
             last_input_tokens,
             last_output_tokens,
+            // The estimate behind those two numbers never reaches the web: it
+            // exists for the surface that learns a model's correction factor
+            // from its own turns, and the browser does not measure tokens.
+            estimated_prompt_tokens: _,
             // The web totals its own spend from these; the WebSocket shape has
             // no field for them, so they stop here rather than travelling
             // half-forwarded.
@@ -312,6 +316,7 @@ mod tests {
                 compaction_trigger_tokens: 30,
                 last_input_tokens: 5,
                 last_output_tokens: 6,
+                estimated_prompt_tokens: 0,
                 turn_input_tokens: 7,
                 turn_output_tokens: 8,
                 turn_cached_input_tokens: None,

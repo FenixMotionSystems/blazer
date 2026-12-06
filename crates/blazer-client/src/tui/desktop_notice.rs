@@ -1021,6 +1021,7 @@ mod tests {
 
     fn turn_complete() -> AgentMessage {
         AgentMessage::ResponseComplete {
+            estimated_prompt_tokens: 0,
             tokens_used: 1200,
             duration_ms: 5_000,
             estimated_context_tokens: 0,

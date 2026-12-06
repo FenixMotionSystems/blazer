@@ -5082,6 +5082,9 @@ impl Agent {
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                         last_input_tokens: 0,
                         last_output_tokens: 0,
+                        // Nothing went on the wire, so there is no estimate for
+                        // a request either.
+                        estimated_prompt_tokens: 0,
                         // No model was called on this path, so there is nothing
                         // to price. Zero is the truth here, not a placeholder.
                         turn_input_tokens: 0,
@@ -12737,6 +12740,7 @@ mod swarm_message_to_coordinator_tests {
                 compaction_trigger_tokens: 0,
                 last_input_tokens: 0,
                 last_output_tokens: 0,
+                estimated_prompt_tokens: 0,
                 turn_input_tokens: 0,
                 turn_output_tokens: 0,
                 turn_cached_input_tokens: None,

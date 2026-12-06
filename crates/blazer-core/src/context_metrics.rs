@@ -135,6 +135,49 @@ pub fn estimate_context_window_tokens(
     system_prompt_tokens + estimate_conversation_tokens(&pairs)
 }
 
+/// What the estimator says a request costs, over exactly the scope one prompt
+/// token count covers: the system prompt as it will be sent, every message as
+/// it will be sent (reasoning included, when the provider gets it back), and
+/// the tool schemas when they travel natively rather than inside the prompt.
+///
+/// One number to set beside the provider's `usage.prompt_tokens` for the same
+/// call. The ratio between them is what a model's correction factor is learned
+/// from (lote 116); comparing a conversation-only estimate against a whole
+/// prompt would learn a factor that is wrong by the weight of the system
+/// prompt — which is most of it.
+///
+/// `None` when the request carries images: a picture is counted in patches by
+/// the provider and in nothing at all by this estimator, so a ratio learned
+/// there would be about pictures, not about how the model splits text.
+pub fn estimate_chat_input_tokens(input: &blazer_common::llm::ChatInput) -> Option<usize> {
+    if input
+        .messages
+        .iter()
+        .any(|message| !message.images.is_empty())
+    {
+        return None;
+    }
+    let system = estimate_tokens(&input.system);
+    let messages: usize = input
+        .messages
+        .iter()
+        .map(|message| {
+            let reasoning = message
+                .reasoning_trace
+                .as_ref()
+                .map(|trace| estimate_tokens(&serde_json::to_string(trace).unwrap_or_default()))
+                .unwrap_or(0);
+            4 + estimate_tokens(&message.role) + estimate_tokens(&message.content) + reasoning
+        })
+        .sum();
+    let tools = input
+        .tools
+        .as_ref()
+        .map(|tools| estimate_tokens(&serde_json::to_string(tools).unwrap_or_default()))
+        .unwrap_or(0);
+    Some(system + messages + tools)
+}
+
 /// Build a reusable context/token summary that any UI can display in its own
 /// preferred format.
 pub fn compute_context_window_metrics(
@@ -1161,5 +1204,63 @@ mod tests {
         assert!(metrics.estimated_tool_tokens > 0);
         assert!(metrics.auto_compact_threshold_tokens > 0);
         assert_eq!(metrics.last_response_tokens_used, Some(321));
+    }
+}
+
+/// Lote 116: one figure, one scope, so it can be set beside the provider's own
+/// count and the ratio between the two means something.
+#[cfg(test)]
+mod prompt_estimate_tests {
+    use super::*;
+
+    fn input(system: &str, messages: &[(&str, &str)], tools: bool) -> blazer_common::llm::ChatInput {
+        blazer_common::llm::ChatInput {
+            system: system.to_string(),
+            messages: messages
+                .iter()
+                .map(|(role, content)| blazer_common::llm::ChatMessage::text(*role, *content))
+                .collect(),
+            tools: tools.then(|| {
+                vec![blazer_common::llm::NativeToolDef::from_tool_type(
+                    &blazer_common::tools::ToolType::ReadFile,
+                )]
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_estimate_covers_the_whole_prompt_and_not_only_the_conversation() {
+        let system = "palabra ".repeat(1_000);
+        let full = estimate_chat_input_tokens(&input(&system, &[("user", "hola")], false)).unwrap();
+        let without_system =
+            estimate_chat_input_tokens(&input("", &[("user", "hola")], false)).unwrap();
+        assert_eq!(
+            full - without_system,
+            estimate_tokens(&system),
+            "the system prompt weighs in the figure, all of it: {full} vs {without_system}"
+        );
+        // And it is exactly the pieces the wire carries.
+        assert_eq!(
+            full,
+            estimate_tokens(&system) + 4 + estimate_tokens("user") + estimate_tokens("hola")
+        );
+    }
+
+    #[test]
+    fn native_tool_schemas_are_counted_because_the_provider_counts_them() {
+        let messages = [("user", "lee el fichero")];
+        let without = estimate_chat_input_tokens(&input("se breve", &messages, false)).unwrap();
+        let with = estimate_chat_input_tokens(&input("se breve", &messages, true)).unwrap();
+        assert!(with > without, "the schemas travel in the request: {with} vs {without}");
+    }
+
+    #[test]
+    fn a_request_with_a_picture_is_not_comparable_and_says_so() {
+        let mut request = input("se breve", &[("user", "mira")], false);
+        request.messages[0]
+            .images
+            .push(blazer_common::llm::ImageAttachment::from_path("photo.png"));
+        assert_eq!(estimate_chat_input_tokens(&request), None);
     }
 }

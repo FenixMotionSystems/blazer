@@ -298,6 +298,17 @@ pub enum AgentMessage {
         compaction_trigger_tokens: usize,
         /// Input tokens of the LAST LLM call (= current context size, not cumulative).
         last_input_tokens: u64,
+        /// What the estimator said the LAST LLM call would cost the prompt —
+        /// one figure over one scope: the system prompt as sent, every message
+        /// as sent, and the tool schemas when they travel natively.
+        ///
+        /// `last_input_tokens` is the provider's count of that same request,
+        /// so the ratio between the two is this model's own bias and the only
+        /// sound way to learn it (lote 116). Zero means there is no comparable
+        /// figure: the request carried images (counted by patches, not by
+        /// text), or the call never got as far as being built.
+        #[serde(default)]
+        estimated_prompt_tokens: u64,
         /// Output tokens of the LAST LLM call.
         last_output_tokens: u64,
         /// Input tokens across EVERY call this turn made, tool loop included.
