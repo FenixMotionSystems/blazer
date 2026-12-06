@@ -60,6 +60,9 @@ in the project's private repository, and nothing below points at them.
 - [`connectors.md`](connectors.md) — the "Conector Blazer v1" contract, in
   English and Spanish: what a connector is, the card Blazer reads, permissions,
   versioning and the licence of the examples
+- [`built-in-connectors.md`](built-in-connectors.md) — the catalogue that comes
+  in the box (YouTube, Storage / NAS, Contacts, GitHub, Figma, Mail) against the
+  MCP servers you add: what each tool does, its limits and the keys it needs
 - [`notifications.md`](notifications.md) — the desktop notices: when one appears,
   why none stays on screen, and the one switch (`[notify] desktop`,
   `BLAZER_NOTIFY=off`) that turns all of them off
