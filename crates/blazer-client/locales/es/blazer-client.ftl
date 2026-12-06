@@ -1323,7 +1323,7 @@ cmddesc-computer-use = Toggle computer-use tools (screenshot, mouse, keyboard)
 cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configurar la API key de Exa (web search)
 cmddesc-context = Ver/declarar el contexto (tokens) del modelo activo
-cmddesc-usage = Uso de la suscripción y contexto del proveedor activo
+cmddesc-usage = Gasto, ventanas de suscripción y contexto usado
 cmddesc-status = Detalle de la sesión: contexto, ventanas y caché
 cmddesc-recap = Resumen de dónde lo dejaste, con el modelo de esta sesión
 cmddesc-review = Revisar el diff actual del repo
@@ -1428,8 +1428,8 @@ help-cmd-clear-summary = Limpiar el buffer visual (el agente conserva su context
 help-cmd-clear-detail = Limpia la pantalla del terminal pero el agente mantiene todo el contexto de la conversación. Útil cuando la pantalla se satura.
 
 help-cmd-new-title = /new, /n
-help-cmd-new-summary = Crear una sesión nueva (pide confirmación si hay mensajes).
-help-cmd-new-detail = Inicia una sesión fresca. Si la sesión actual tiene mensajes, se pedirá confirmación antes de perder trabajo no guardado.
+help-cmd-new-summary = Empezar una conversación vacía, en un panel propio.
+help-cmd-new-detail = Pone una conversación nueva y vacía al lado de la que estás. No se pierde nada y nada pregunta antes: la conversación en la que estabas conserva su panel, su transcripción y su sitio en /sessions, y la nueva hereda su modo y su par de proveedor/modelo. Para volver, /sessions.
 
 help-cmd-sessions-title = /sessions, /ls, /resume
 help-cmd-sessions-summary = Abrir el selector de sesiones guardadas.
@@ -1666,8 +1666,8 @@ help-cmd-agents-summary = Perfiles de agente: listar, crear, editar y borrar.
 help-cmd-agents-detail = Sin argumentos abre la lista de perfiles. `/agents new` crea uno (nombre, prompt, modelo), `/agents delete <nombre>` lo borra. Los perfiles se guardan en disco y sobreviven a los reinicios; el agente activo se cambia desde la lista.
 
 help-cmd-workspace-title = /workspace, /ws
-help-cmd-workspace-summary = Declarar la carpeta de trabajo del agente.
-help-cmd-workspace-detail = Fija la carpeta desde la que trabaja el agente, donde lee y escribe archivos. Sin argumentos muestra la actual. El ajuste se guarda en la configuración y vale para los turnos siguientes.
+help-cmd-workspace-summary = Listar los workspaces del runner, o vincular esta sesión a uno.
+help-cmd-workspace-detail = Necesita servidor: un workspace es de la máquina que ejecuta órdenes para la web y para el coder, no de esta. Sin argumentos los lista — id, nombre, tipo y si cada uno está ocupado ahora mismo — e imprime la forma de la orden. `/workspace attach <id>` vincula esta conversación a ese workspace, que es donde cae lo que el servidor ejecuta para ella. Tus ficheros, tu shell y tu git no cambian: la TUI los ejecuta en tu máquina, en la carpeta desde la que se arrancó.
 
 help-cmd-theme-title = /theme, /th
 help-cmd-theme-summary = Listar/cambiar el tema de color (sin args: selector).
@@ -1717,7 +1717,7 @@ footer-keys-subagents = Shift+Tab sub-agentes
 
 help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
-help-key-ctrl-d-summary = En el selector de sesiones: borrar la sesion resaltada.
+help-key-ctrl-d-summary = En el selector de sesiones: borrar la sesión resaltada (Ctrl+D dos veces).
 help-key-ctrl-d-detail =
     Dentro de /sessions, Ctrl+D arma la sesion resaltada y un segundo Ctrl+D
     sobre esa misma la borra: se van su carpeta y su entrada del indice.
