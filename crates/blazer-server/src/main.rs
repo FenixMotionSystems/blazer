@@ -12,13 +12,14 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Result;
 use axum::{
+    body::Body,
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Json, Query, State,
+        DefaultBodyLimit, Json, Query, Request, State,
     },
-    http::StatusCode,
+    http::{header, Method, StatusCode},
     middleware,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Router,
 };
@@ -43,7 +44,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tower_http::{
     cors::{Any, CorsLayer},
-    services::{ServeDir, ServeFile},
+    services::ServeDir,
 };
 use tracing::{debug, error, info, warn};
 
@@ -1639,6 +1640,125 @@ fn browser_routes() -> Router<Arc<AppState>> {
         .route("/api/mcp/oauth/callback", get(mcp_oauth_callback_handler))
 }
 
+/// The web, for a request no API route claimed: what the browser gets.
+///
+/// Three answers, and the order matters:
+///
+/// - A path under `/api`, `/v1` or `/ws` is the API's, and nobody serving it is
+///   a 404 in JSON. A caller parsing JSON must never be handed a page.
+/// - A file that exists in the build is served as it is, with its type: the
+///   hashed chunks, the favicon, the service worker, pyodide.
+/// - A path that names no file but is a view (`/chat/<id>`, `/ajustes/<sección>`,
+///   `/coder/<id>`, `/`) is the app's page, with **200** — the client router
+///   reads the address and a shared link opens what it names. The old
+///   `not_found_service` answered the same page with a 404, and that is what
+///   made a deep link look broken in aura.
+///
+/// A path that names a file that is not there stays a 404: a dead chunk has to
+/// fail as a dead chunk, which is what the tab reloads on.
+fn web_routes(web_dir: PathBuf) -> Router {
+    Router::new().fallback(move |request: Request| {
+        let web_dir = web_dir.clone();
+        async move { web_answer(&web_dir, request).await }
+    })
+}
+
+async fn web_answer(web_dir: &std::path::Path, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+
+    if is_api_path(&path) {
+        return api_not_found();
+    }
+
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+            "Method not allowed",
+        )
+            .into_response();
+    }
+
+    // A file that is there is answered by the file server, type and all.
+    let mut files = ServeDir::new(web_dir);
+    if let Ok(response) = files.try_call(request).await {
+        if response.status() != StatusCode::NOT_FOUND {
+            return response.map(Body::new);
+        }
+    }
+
+    if !is_view_path(&path) {
+        return not_found();
+    }
+
+    match tokio::fs::read(web_dir.join("index.html")).await {
+        Ok(page) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            // A redeploy renames every chunk, so the page has to be asked about
+            // again: a cached one points at files that no longer exist.
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(if method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(page)
+            })
+            .expect("a page response is well formed"),
+        Err(error) => {
+            // No build beside the binary: the API is still a server, and a page
+            // that is not there is a 404.
+            warn!(
+                "web: no page to answer {path} with, in {}: {error}",
+                web_dir.display()
+            );
+            not_found()
+        }
+    }
+}
+
+/// The paths the API owns. Not "a path with a dot": a conversation id can hold
+/// anything a browser can put in an address.
+fn is_api_path(path: &str) -> bool {
+    ["/api", "/v1", "/ws"].iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// A path that names a view instead of a file.
+///
+/// The build's own folder is files and nothing else, and a last segment with a
+/// dot is a file (`favicon.ico`, `app.css`, `x.js`): those get a 404 when they
+/// are missing instead of the page.
+fn is_view_path(path: &str) -> bool {
+    if path.starts_with("/_app/") {
+        return false;
+    }
+    path.rsplit('/')
+        .next()
+        .is_some_and(|last| !last.contains('.'))
+}
+
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Not found",
+    )
+        .into_response()
+}
+
+fn api_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "not found" })),
+    )
+        .into_response()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // The filter used to be this literal string, which meant two things nobody
@@ -2061,14 +2181,14 @@ async fn main() -> Result<()> {
     // headers, and an origin that gets them is a page nobody here wrote.
     let cors_origins = config.server.cors_allowed_origins.clone();
 
-    // SPA fallback: serve web/build/ at /, unknown paths → index.html
-    let web_dir = config
-        .server
-        .web_dir
-        .clone()
-        .unwrap_or_else(|| "web/build".into());
-    let serve_dir = ServeDir::new(&web_dir)
-        .not_found_service(ServeFile::new(format!("{}/index.html", web_dir)));
+    // The web lives at `/` and every view has its own address (lote 157).
+    let web_dir = PathBuf::from(
+        config
+            .server
+            .web_dir
+            .clone()
+            .unwrap_or_else(|| "web/build".into()),
+    );
 
     let state = Arc::new(state);
     spawn_ephemeral_session_sweep(Arc::clone(&state));
@@ -2597,8 +2717,9 @@ async fn main() -> Result<()> {
 
     let app = browser_routes()
         .merge(protected)
-        // Fallback: anything not matched above → static files
-        .fallback_service(serve_dir)
+        // Anything no API route claimed is the web: its files, or the app's
+        // page when the path is a view. See `web_routes`.
+        .fallback_service(web_routes(web_dir))
         .with_state(state);
     let app = match cors_layer(&cors_origins) {
         Some(cors) => app.layer(cors),
@@ -7329,6 +7450,205 @@ mod cors_tests {
             response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod web_answers_tests {
+    //! What answers a request the API's routes did not claim.
+    //!
+    //! A view has an address now (`/chat/<id>`, `/ajustes/<sección>`,
+    //! `/coder/<id>`, lote 157), so the server has to hand the app's page back
+    //! for a path that is not a file — with 200, because the old
+    //! `not_found_service` answered 404-with-the-page and that is what made a
+    //! deep link look broken in aura. What must not change is the API's own
+    //! answer: a caller parsing JSON is never handed the page.
+
+    use super::{browser_routes, web_routes};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+        Router,
+    };
+    use tower::ServiceExt;
+
+    /// A web build with the page in it and a real file beside it.
+    fn web_build() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><html><title>Blazer</title></html>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("favicon.svg"), "<svg/>").unwrap();
+        std::fs::create_dir_all(dir.path().join("_app/immutable")).unwrap();
+        std::fs::write(dir.path().join("_app/immutable/app.js"), "console.log(1)").unwrap();
+        dir
+    }
+
+    struct Answer {
+        status: StatusCode,
+        content_type: String,
+        body: String,
+    }
+
+    async fn ask(app: Router, path: &str) -> Answer {
+        let response = app
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        Answer {
+            status,
+            content_type,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    async fn ask_web(path: &str) -> Answer {
+        let build = web_build();
+        ask(web_routes(build.path().to_path_buf()), path).await
+    }
+
+    /// A view is a page, and the browser has to be told so: 200, `text/html`,
+    /// and the page itself. Every address the web claims is in here.
+    #[tokio::test]
+    async fn a_view_is_the_apps_page_with_200() {
+        for path in [
+            "/",
+            "/chat",
+            "/chat/5f0c1d2e",
+            "/ajustes",
+            "/ajustes/capabilities",
+            "/coder",
+            "/coder/job-17",
+            "/coder/remote/abcd-1234",
+            // The address that was probed in aura and 404'd before this lot.
+            "/settings",
+        ] {
+            let answer = ask_web(path).await;
+            assert_eq!(answer.status, StatusCode::OK, "{path} must be the page");
+            assert!(
+                answer.content_type.starts_with("text/html"),
+                "{path} is a page, not {:?}",
+                answer.content_type
+            );
+            assert!(
+                answer.body.contains("<title>Blazer</title>"),
+                "{path} must answer with index.html, got {:?}",
+                answer.body
+            );
+        }
+    }
+
+    /// A coded answer is revalidated: a redeploy renames every chunk, and a
+    /// cached page is a tab pointing at files that are gone.
+    #[tokio::test]
+    async fn the_page_is_not_cached_forever() {
+        let build = web_build();
+        let response = web_routes(build.path().to_path_buf())
+            .oneshot(Request::get("/chat/x").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+    }
+
+    /// The real files are still the real files, with the type they have.
+    #[tokio::test]
+    async fn a_real_file_is_served_as_it_is() {
+        let build = web_build();
+        let app = web_routes(build.path().to_path_buf());
+
+        let icon = ask(app.clone(), "/favicon.svg").await;
+        assert_eq!(icon.status, StatusCode::OK);
+        assert_eq!(icon.body, "<svg/>");
+        assert!(icon.content_type.contains("svg"), "{}", icon.content_type);
+
+        let chunk = ask(app, "/_app/immutable/app.js").await;
+        assert_eq!(chunk.status, StatusCode::OK);
+        assert_eq!(chunk.body, "console.log(1)");
+    }
+
+    /// A path that names a file that is not there is a 404, not the page: a
+    /// dead chunk has to fail as a dead chunk (the tab reloads on it).
+    #[tokio::test]
+    async fn a_missing_file_is_a_404_and_not_the_page() {
+        let build = web_build();
+        let app = web_routes(build.path().to_path_buf());
+        for path in ["/favicon-old.svg", "/_app/immutable/gone.js", "/x.css"] {
+            let answer = ask(app.clone(), path).await;
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                !answer.body.contains("<title>Blazer</title>"),
+                "{path} is not a view: it must not get the page"
+            );
+        }
+    }
+
+    /// The API keeps its own answer: 404 and JSON, never the page.
+    #[tokio::test]
+    async fn an_api_path_nobody_serves_is_a_json_404() {
+        let build = web_build();
+        let app = web_routes(build.path().to_path_buf());
+        for path in ["/api/no-existe", "/v1/nada", "/ws/nada"] {
+            let answer = ask(app.clone(), path).await;
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                answer.content_type.starts_with("application/json"),
+                "{path} answers {} and a caller parsing JSON needs JSON",
+                answer.content_type
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&answer.body)
+                .unwrap_or_else(|_| panic!("{path} must answer JSON, got {:?}", answer.body));
+            assert!(parsed.get("error").is_some(), "{path}: {parsed:?}");
+        }
+    }
+
+    /// Around the real routes: what the API does answer keeps answering, and
+    /// what it does not is the JSON 404 — the page never gets in the way.
+    #[tokio::test]
+    async fn the_api_still_wins_over_the_page() {
+        let build = web_build();
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            worktrees.path(),
+        ));
+        let app = browser_routes()
+            .fallback_service(web_routes(build.path().to_path_buf()))
+            .with_state(state);
+
+        let health = ask(app.clone(), "/health").await;
+        assert_eq!(health.status, StatusCode::OK);
+
+        let missing = ask(app.clone(), "/api/coder/no-existe").await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert!(missing.content_type.starts_with("application/json"));
+
+        let page = ask(app, "/ajustes/capabilities").await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("<title>Blazer</title>"));
+    }
+
+    /// A server without a web build says so with a 404, not with a panic: the
+    /// API is still a server on its own.
+    #[tokio::test]
+    async fn no_build_is_a_404_and_not_a_crash() {
+        let empty = tempfile::tempdir().unwrap();
+        let answer = ask(web_routes(empty.path().to_path_buf()), "/chat/x").await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND);
     }
 }
 
