@@ -39,9 +39,10 @@ in the project's private repository, and nothing below points at them.
 
 - [`providers.md`](providers.md) — a provider block, the all-or-nothing parse,
   where the key comes from, and the per-workload routes
-- [`configuration.md`](configuration.md) — where `client.toml` lives, and the
+- [`configuration.md`](configuration.md) — where `client.toml` lives, the
   settings that are not written for you: `[recap]`, the per-model tokenizers and
-  `[chatgpt] signin`
+  `[chatgpt] signin`, and the closed list of keys the agent may change with
+  `read_config` / `set_config`
 - [`environment.md`](environment.md) — every `BLAZER_*` variable: what it does,
   its default, and where it is read
 - [`status.md`](status.md) — what `/status` measures, where each token figure

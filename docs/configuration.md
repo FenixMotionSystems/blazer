@@ -23,6 +23,147 @@ key it does not know is kept but a comment you wrote is not. Settings you only
 ever write by hand — like the table below — are never touched unless the
 interface is changing that same setting.
 
+## How the agent changes a setting
+
+The agent can change Blazer's settings, but never by editing a file: it has two
+tools and a closed list. `read_config` prints that list for the files it can
+read — each key with its value now (nothing, when the file does not mention it),
+the file it lives in, and when a change is felt — and `set_config` writes one
+key of it. The list is `KEYS` in
+`crates/blazer-common/src/config_keys.rs`; a key that is not a row is refused,
+and the answer names the file to edit by hand. Two tools and not one is the
+permission model in one line: a call is reading or it is a change, and a change
+always asks.
+
+`set_config` asks in **every** mode, `yolo` included, and no `allow` rule skips
+it; `plan` and `swarm` refuse it instead of asking (see
+[`permissions.md`](permissions.md#modes)). Before the card appears, the change is
+computed as a diff of the lines that would move, so the question shows the file
+and the edit, not a description of it. A value of `null` removes the key and
+gives the built-in default back. A value the file cannot hold is refused before
+anything is opened. The terminal's two TOML files are changed one key at a time
+with `toml_edit`: your comments, the order of the tables and every key it does
+not know survive. The server's files are JSON and each has its own writer. A
+save from the interface is not that writer — it re-serialises the whole
+`client.toml`, as the paragraph above says.
+
+The file column is the file the key lives in *today*: the nearest
+`blazer-client.toml` for the terminal's own settings, and the server's own files
+for the rest. The terminal answers for `client.toml` and `[agents.*]`; the web
+chat answers for `providers.json`, the stores beside it and `mcp.json`. A row
+with a hole in it (`<model>`, `<name>`) is one line per instance the file holds:
+a model nobody configured has no window to report. When a surface cannot read a
+file it says so under `not_read_here`: a key that is missing for that reason is
+not «unset».
+
+Four words for when a change is felt:
+
+- `now` — the next redraw or the next use. The terminal watches `client.toml`,
+  and the rest is read every time it is used.
+- `next turn` — the agent is built again at the start of the next turn.
+- `next session` — the next time a session that was closed is opened (the recap).
+- `restart` — the process read it once, at start-up: the server its TOML and its
+  agents, the terminal `[peers]` and its credentials. A file edit cannot reach it.
+
+### Written by the terminal
+
+`client.toml` is the nearest `blazer-client.toml`; `blazer-server.toml` is the
+server's TOML, and its `[agents.*]` is written from the terminal's `/agents`
+modal even though the server is what reads it.
+
+| Key | Value | File | Applies | What it does |
+|---|---|---|---|---|
+| `ui.theme` | a theme name | `client.toml` | `now` | The colours of the interface: any name `/theme` lists. |
+| `ui.lang` | `es` or `en` | `client.toml` | `now` | The language of the interface. Absent, the system's language decides. |
+| `ui.skills_enabled` | bool | `client.toml` | `next turn` | The switch for skills, not a filter: off, the agent does not know they exist. |
+| `ui.claude_code_skills_enabled` | bool | `client.toml` | `next turn` | Whether the skills under `~/.claude` are imported, read-only. |
+| `ui.bar.spend` | bool | `client.toml` | `now` | Whether the top bar paints what this conversation has spent. |
+| `ui.bar.branch` | bool | `client.toml` | `now` | Whether the status bar paints the git branch and its distance to the upstream. |
+| `notify.desktop` | bool | `client.toml` | `now` | Whether a notice may go to the desktop when a turn ends or a question waits. |
+| `person.instructions` | text | `client.toml` | `next turn` | Free text that reaches the prompt verbatim, in its own block. |
+| `person.nickname` | text | `client.toml` | `next turn` | How the agent addresses you. Not a login. |
+| `person.occupation` | text | `client.toml` | `next turn` | What you do, so an explanation starts from what you already know. |
+| `person.about` | text | `client.toml` | `next turn` | Anything else the agent should know about you. |
+| `person.tone.warmth` | `less` \| `default` \| `more` | `client.toml` | `next turn` | One sentence about warmth. `default` writes none. |
+| `person.tone.enthusiasm` | `less` \| `default` \| `more` | `client.toml` | `next turn` | One sentence about enthusiasm. |
+| `person.tone.emoji` | `less` \| `default` \| `more` | `client.toml` | `next turn` | One sentence about emoji: `less` is none, `more` is now and then. |
+| `person.tone.structure` | `less` \| `default` \| `more` | `client.toml` | `next turn` | One sentence about headings and lists; `default` leaves the workload's guidance alone. |
+| `recap.enabled` | bool | `client.toml` | `next session` | Whether coming back to a session that was closed writes a «where you left off» card. It spends a model call. |
+| `recap.provider` | a provider id | `client.toml` | `next session` | Who writes the recap card. Absent, the session's own provider. |
+| `recap.model` | a model name | `client.toml` | `next session` | Which model writes it. Absent, the session's own. |
+| `connection.model_context_sizes.<model>` | tokens | `client.toml` | `next turn` | The context window of one model, when the catalogue is wrong about it. |
+| `connection.model_output_tokens.<model>` | tokens | `client.toml` | `next turn` | The most tokens one answer may have, per model. |
+| `workloads.<mode>.<task>.provider` | a provider id | `client.toml` | `next turn` | The provider for one task: `mode` is `direct` or `server`, and `task` is `title`, `web_filter`, `vision`, `recap`, `review`, `compaction`, `decision`, `default` or `voice`. |
+| `workloads.<mode>.<task>.model` | a model name | `client.toml` | `next turn` | The model for that task. |
+| `agents.<name>.provider` | a provider id | `blazer-server.toml`, `[agents.*]` | `restart` | The provider one profile runs on. The server builds its agents at start-up. |
+| `agents.<name>.model` | a model name | `blazer-server.toml`, `[agents.*]` | `restart` | The model of that profile. |
+
+### Written by the server
+
+These are the web chat's: its desk owns the server's files. The terminal cannot
+write them and says which file to edit instead. The three stores live beside
+`providers.json` in the server's Blazer directory.
+
+| Key | Value | File | Applies | What it does |
+|---|---|---|---|---|
+| `providers.<id>.model_context_sizes.<model>` | tokens | `providers.json` | `now` | The context window of one model of one provider. |
+| `providers.<id>.model_output_tokens.<model>` | tokens | `providers.json` | `now` | The most tokens one answer may have, per model and provider. |
+| `providers.<id>.model_sampling.<model>` | an object | `providers.json` | `now` | Temperature, `top_p`, `top_k`, `min_p`, the two penalties and `repeat_penalty`, together. `thinking` and `plain` override them per mode; absent, the endpoint's defaults hold. |
+| `providers.<id>.model_variants.<variant>` | an object | `providers.json` | `now` | A name of its own that points at a real model of the same provider, with an optional `label` and a `body` merged into its requests. A body key Blazer manages is refused. |
+| `agent.skills_enabled` | bool | `skills-settings.json` | `now` | The server's skills switch, the one the web chat and the coder see. |
+| `git.coauthor` | bool | `coauthor-settings.json` | `now` | Whether the commits Blazer makes carry its co-author line. |
+| `research.searcher_model` | a model name | `research-settings.json` | `now` | The model that runs the searches of a Deep Research run. |
+| `research.curator_model` | a model name | `research-settings.json` | `now` | The model that curates what a Deep Research run found. |
+| `research.reviewer_model` | a model name | `research-settings.json` | `now` | The model that reviews a run before it is written down. |
+| `research.reviewer_enabled` | bool | `research-settings.json` | `now` | Whether a run is reviewed at all. |
+| `mcp.servers.<name>` | an object | `mcp.json` | `now` | One MCP server, as `{"type": "stdio", "command": "…"}` or `{"type": "http", "url": "https://…"}`. The other servers are kept and the manager reloads, so the tools are there on the next call. |
+
+### In the registry, with no writer
+
+Three rows are `Asks` — the list says a person could be asked — but no surface's
+desk writes their files yet, so `set_config` refuses them with the file to edit
+by hand. They are not in `read_config` either; their file is one of the ones
+named under `not_read_here`.
+
+| Key | Value | File | Applies | Where it is changed |
+|---|---|---|---|---|
+| `permissions.deny` | a rule | `permissions.json` | `now` | By hand, with `/permisos`, or in Settings → Permissions. It appends to the user's list. |
+| `permissions.ask` | a rule | `permissions.json` | `now` | The same, appended to `ask`, so the call asks in every mode. |
+| `connectors.<id>.enabled` | bool | `connectors.json` | `now` | Settings → Connectors, which is the switch for whether a connector's tools are offered at all. |
+
+### The keys it never changes
+
+A `Never` row is refused **without a question** — there is nothing to approve
+because there is nothing to do — and it never appears in `read_config`. The
+refusal says which of these it is and where the value is typed.
+
+| Key | File | Applies | Why the agent cannot write it |
+|---|---|---|---|
+| `connection.api_key` | `client.toml` | `restart` | A credential's value: a value a model writes has already travelled. |
+| `connection.access_client_id` | `client.toml` | `restart` | The server account's client id — a credential, not a setting. |
+| `providers.<id>.api_key` | `providers.json` | `now` | A provider's key on the server: the provider panel is where it is typed. |
+| `auth.<provider>` | `auth.json` | `restart` | The stored credential of one provider. Never read, never written here. |
+| `permissions.allow` | `permissions.json` | `now` | Rules that let a call pass with no question. Loosening security is your decision, and `deny` beats `ask` beats `allow`. |
+| `agent.auto_approve_read_only` | `blazer-server.toml` | `restart` | A security switch of the server: it decides who is asked. |
+| `backend.allow_outbound_api` | `blazer-server.toml` | `restart` | Whether the server may reach the network. A chat does not widen its own reach. |
+| `agent.system_prompt` | `blazer-server.toml` | `restart` | The server's own system prompt: changed from a chat it is a surprise, not a setting. |
+| `server.host` | `blazer-server.toml` | `restart` | The address the server listens on. |
+| `server.port` | `blazer-server.toml` | `restart` | The port the server listens on. |
+| `peers.remote` | `client.toml` | `restart` | What this client does with a message from another machine: it decides who may talk to you, and it is read once on purpose. |
+| `remote.all` | `client.toml` | `now` | Whether every session of this client may be driven from elsewhere. Remote control is your decision. |
+| `deck.enabled` | `client.toml` | `restart` | Whether the sessions of this client are announced to the Deck: it says where you are. |
+
+### The model of the conversation
+
+No key names the provider or the model this conversation is running on:
+`[connection] model`, `provider`, `server_model` and `server_provider` are not
+rows, and no `set_config` call can reach them. They move with `/model`,
+`/provider` and `/server on|direct`, which are yours. What the agent may change,
+with a yes, are the numbers of a model (`model_context_sizes`,
+`model_output_tokens`), the models of tasks (`workloads.*`, `recap.*`) and the
+profiles of the subagents (`agents.*`) — a configurator of agents and models,
+never of the conversation it is in.
+
 ## `[ui.bar]`: what the bars show
 
 The bar at the top says what this conversation has spent; the status bar at the
