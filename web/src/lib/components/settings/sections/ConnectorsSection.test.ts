@@ -7,7 +7,7 @@
 // y las dos tienen que verse.
 
 import { test, expect, describe, beforeEach, spyOn } from 'bun:test';
-import { mount, flushSync, target } from '../../../../../test/svelte-client';
+import { mount, flushSync, target } from '$lib/testing/svelte-client';
 import ConnectorsSection from './ConnectorsSection.svelte';
 import { app } from '$lib/stores/app.svelte';
 

@@ -10,7 +10,7 @@
 // de claves repetidas, que es exactamente lo que lanza el error de producción.
 
 import { test, expect, describe, beforeEach, spyOn } from 'bun:test';
-import { mount, flushSync, stubFetch, target } from '../../../test/svelte-client';
+import { mount, flushSync, stubFetch, target } from '$lib/testing/svelte-client';
 import TwoSections from './__fixtures__/TwoSections.svelte';
 import { app } from '$lib/stores/app.svelte';
 

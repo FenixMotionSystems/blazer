@@ -13,7 +13,7 @@
 // check that a repeated entry in any of them costs one row, not the screen.
 
 import { test, expect, describe, beforeEach } from 'bun:test';
-import { mount, flushSync, stubFetch, target } from '../../../test/svelte-client';
+import { mount, flushSync, stubFetch, target } from '$lib/testing/svelte-client';
 import ModelSelector from './ModelSelector.svelte';
 import { conn } from '$lib/stores/connection.svelte';
 import { app } from '$lib/stores/app.svelte';
