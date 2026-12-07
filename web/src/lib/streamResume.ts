@@ -88,12 +88,21 @@ export function closeBackgroundReply(buf: ChatMessage[]): void {
  *
  * The bubble moves below the notice that explains it, because that is where the
  * answer being written belongs and what the next chunk grows.
+ *
+ * `id` is the bubble a notice settled on the way here. A retry that came with no
+ * notice to settle one (`id` null) threw away the reply still being written, so
+ * that trailing reply is the one — the frame says «what follows replaces the
+ * answer on screen», and the answer on screen is the last one. Without this, the
+ * discard was silently skipped and the retry opened a second bubble, which is
+ * exactly the ghost the whole path exists to prevent.
  */
 export function discardReplyInFlight(
   messages: ChatMessage[],
-  id: string,
+  id: string | null,
 ): ChatMessage | undefined {
-  const at = messages.findIndex((message) => message.id === id);
+  const at = id === null
+    ? messages.findLastIndex((message) => message.role === 'assistant')
+    : messages.findIndex((message) => message.id === id);
   if (at < 0) return undefined;
   const [reply] = messages.splice(at, 1);
   if (!reply || reply.role !== 'assistant') return undefined;

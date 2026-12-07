@@ -449,6 +449,8 @@ impl App {
                         // file is written and the next start announces again.
                         let announced = self.announce_folder_link().await;
                         self.refresh_shared_memory_index().await;
+                        // And the project's words, which the next turn carries.
+                        self.refresh_project_instructions().await;
                         let mut text = i18n::t(
                             &lang,
                             "link-bound-saved",

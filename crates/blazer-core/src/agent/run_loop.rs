@@ -434,27 +434,6 @@ fn approved_call(
 }
 
 impl Agent {
-    /// The language the person is writing in, from the last few things they
-    /// said. Host notes (`<system_reminder>`, `[System note:`) and our own
-    /// answers say nothing about it, so they are left out: a reminder written in
-    /// English must not make the conversation English.
-    fn person_language(&self) -> Option<crate::agent::language::Language> {
-        const LAST_MESSAGES: usize = 6;
-        let person: Vec<&str> = self
-            .history
-            .iter()
-            .filter(|message| message.role == "user")
-            .map(|message| message.content.trim_start())
-            .filter(|content| {
-                !content.starts_with("<system_reminder>") && !content.starts_with("[System note")
-            })
-            .collect();
-        let recent = person
-            .get(person.len().saturating_sub(LAST_MESSAGES)..)
-            .unwrap_or(&person);
-        crate::agent::language::conversation_language(recent.iter().copied())
-    }
-
     /// Write down what a cut turn managed to say, plus the mark that says why
     /// it stopped there.
     ///
@@ -586,10 +565,6 @@ impl Agent {
         let mut cache_split_missing = false;
         let mut cache_write_missing = false;
         let mut thinking_only_retries: usize = 0;
-        // A closing reply that came out in another language is asked for once
-        // more, in the conversation's (lote 148). One time: a second miss is
-        // let through rather than looping.
-        let mut language_retry_sent = false;
         // Output-limit truncation guards (finish_reason=length): one counter
         // for the no-tool-calls continuation note, one flag so the tool-results
         // note goes out at most once. Both reset per run — i.e. per new user
@@ -2230,6 +2205,17 @@ impl Agent {
                         self.native_turn_tail
                             .push(ChatMessage::text("user", DEGENERATE_REPEAT_NOTE));
                     }
+                    // Written down as well as shown: the notice lives in the
+                    // stream and is gone on reload, so the log is what tells a
+                    // reply that degenerated from one that was never written.
+                    tracing::warn!(
+                        target: "blazer::retry",
+                        attempt = degenerate_retries,
+                        lines = DEGENERATE_REPEAT_LINES,
+                        repeated_chars = degenerate_block.map(|(chars, _)| chars),
+                        copies = degenerate_block.map(|(_, copies)| copies),
+                        "the reply degenerated into a repeat; asking again and replacing it"
+                    );
                     discards_previous = true;
                     continue 'turn;
                 }
@@ -2350,50 +2336,19 @@ impl Agent {
                     if native {
                         self.native_turn_tail.push(ChatMessage::text("user", &note));
                     }
+                    // The reply that said nothing usable is thrown away, so the
+                    // next generation REPLACES it on screen instead of opening
+                    // a second bubble beside words the server never kept.
+                    tracing::info!(
+                        target: "blazer::retry",
+                        attempt = thinking_only_retries,
+                        internal_only,
+                        malformed_tool_call,
+                        nameless_native_call,
+                        "the reply carried no usable answer; asking again and replacing it"
+                    );
+                    discards_previous = true;
                     continue;
-                }
-
-                // A closing answer in the wrong language: ask for it once more,
-                // in the person's. Reading it is the last thing they do with
-                // the turn, so an answer they have to translate is the one that
-                // costs the most (06-12: 2,090 characters of English closing a
-                // conversation held in Spanish, lote 148).
-                if tool_calls.is_empty()
-                    && !language_retry_sent
-                    && last_finish_reason.as_deref() != Some("length")
-                    && !visible_response.trim().is_empty()
-                {
-                    let person_language = self.person_language();
-                    if let Some(expected) = person_language {
-                        if crate::agent::language::is_in_the_wrong_language(
-                            &visible_response,
-                            expected,
-                        ) {
-                            language_retry_sent = true;
-                            tracing::info!(
-                                target: "blazer::language",
-                                expected = expected.as_str(),
-                                chars = visible_response.chars().count(),
-                                "the reply came out in the other language; asking again once"
-                            );
-                            let note = format!(
-                                "[System note: the reply you just wrote came out in another \
-                                 language, and this conversation is in {}. Write that same answer \
-                                 again, in {}, with the same content and the same length. Do not \
-                                 mention this note and do not apologize.]",
-                                expected.as_str(),
-                                expected.as_str()
-                            );
-                            self.history.push(ChatMessage::text("user", &note));
-                            if native {
-                                self.native_turn_tail.push(ChatMessage::text("user", &note));
-                            }
-                            // What follows replaces the discarded reply on
-                            // screen instead of opening a second bubble.
-                            discards_previous = true;
-                            continue 'turn;
-                        }
-                    }
                 }
 
                 // 4. Persist assistant response — canonical text form. In native
@@ -22053,30 +22008,122 @@ mod failed_turn_tests {
         );
     }
 
-    /// 06-12 18:17: a conversation held in Spanish got its closing answer in
-    /// English — 2,090 characters, the message that summarizes the work. The
-    /// cheap check at the end of a turn asks for it once more in the person's
-    /// language, and the English one is replaced rather than kept beside it.
+    /// 07-12: every retry that throws a reply away tells the surfaces so.
+    ///
+    /// The nudge for a reply that tried to call a tool in a wrapper nobody
+    /// accepts discards that attempt — the server keeps none of it — so the
+    /// generation that follows has to replace the bubble instead of opening a
+    /// second one beside words that vanish on reload. Only the degenerate guard
+    /// said so before; this is the other path that discards a whole reply.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_closing_answer_in_the_wrong_language_is_asked_for_once_more() {
+    async fn the_retry_for_a_malformed_call_replaces_the_reply_it_discarded() {
         let dir = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
 
-        let english = "Done! The notebook is published and the whole report is ready to hand in. \
-            I rebuilt the generator, ran every cell and checked the numbers against the real \
-            output of that run. The cells that carry the confusion matrix are the ones we agreed \
-            on, and the summary at the top says what changed since the first version. If you \
-            want, I can also add a short note about the provider we used and why.";
-        let spanish = "Listo. El notebook está publicado y el informe entero se puede entregar. \
-            Rehice el generador, ejecuté todas las celdas y comprobé los números con la salida \
-            real de esa ejecución. Las celdas que llevan la matriz de confusión son las que \
-            acordamos, y el resumen de arriba dice qué cambió desde la primera versión. Si \
-            quieres, añado también una nota corta sobre el proveedor que usamos y por qué.";
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
                 StreamEvent::Token {
-                    content: english.into(),
+                    content: "<tool_callx>{\"name\": \"read_file\", \"arguments\": {\"path\": \
+                              \"a.txt\"}}</tool_callx>"
+                        .into(),
                 },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "No puedo abrir el archivo: no existe.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let seen: Arc<std::sync::Mutex<Vec<AgentMessage>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let collector = tokio::spawn(async move {
+            while let Some(message) = event_rx.recv().await {
+                sink.lock().unwrap().push(message);
+            }
+        });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("malformed-retry".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("abre a.txt".into(), vec![])
+            .await
+            .expect("a retried turn is not an Err");
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        drop(agent);
+        let _ = collector.await;
+
+        let events = seen.lock().unwrap();
+        let generations: Vec<(u32, bool)> = events
+            .iter()
+            .filter_map(|message| match message {
+                AgentMessage::NewGeneration {
+                    round,
+                    discards_previous,
+                } => Some((*round, *discards_previous)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            generations,
+            vec![(1, false), (2, true)],
+            "the retry takes the place of the reply it threw away"
+        );
+        drop(events);
+        assert!(
+            persisted
+                .iter()
+                .all(|content| !content.contains("tool_callx")),
+            "the discarded attempt is not kept: {persisted:?}"
+        );
+        assert_eq!(
+            persisted.last().map(|content| content.trim()),
+            Some("No puedo abrir el archivo: no existe.")
+        );
+    }
+
+    /// 07-12: the loop does not police which language an answer comes out in.
+    ///
+    /// The detector of the 148 learned this the hard way on a conversation held
+    /// in Spanish: tool output in English sat in the history *as the person's
+    /// messages*, the conversation was read as English, a correct answer in
+    /// Spanish was taken for a slip, and the turn spent a second call to rewrite
+    /// it. The language of an answer is the prompt's business, and the prompt
+    /// says it plainly; a person who wants it pinned writes it in their own
+    /// instructions (07-12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_in_another_language_ends_the_turn_as_it_was_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        // The file the model reads, in English prose — what a read of a log, a
+        // README or a tool's own answer looks like in a Spanish conversation.
+        let notes = dir.path().join("notes.md");
+        std::fs::write(
+            &notes,
+            "The notebook is published and the whole report is ready to hand in. \
+             The generator was rebuilt, every cell of the report was run, and the \
+             numbers of the output are the ones we agreed on for the summary.\n",
+        )
+        .unwrap();
+        let spanish = "Listo. El notebook está publicado y el informe entero se puede entregar. \
+            Rehice el generador, ejecuté todas las celdas y comprobé los números con la salida \
+            real de esa ejecución. Las celdas que llevan la matriz de confusión son las que \
+            acordamos, y el resumen de arriba dice qué cambió desde la primera versión.";
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![blazer_common::llm::NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({ "path": notes.display().to_string() }),
+                }]),
                 done(),
             ],
             vec![
@@ -22086,51 +22133,44 @@ mod failed_turn_tests {
                 done(),
             ],
         ]));
-        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(dir.path().to_path_buf())
-            .session_id("wrong-language".into())
-            .permission_mode(PermissionMode::BypassPermissions)
+            .session_id("no-language-retry".into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
             .build(event_tx)
             .expect("agent builds");
 
         agent
-            .run_with_images(
-                "Hola, ¿está el notebook listo para entregar? Dime también qué le falta de la \
-                 asignatura y si tengo que cambiar el proveedor."
-                    .into(),
-                vec![],
-            )
+            .run_with_images("lee notes.md y dime cómo va la entrega".into(), vec![])
             .await
-            .expect("a language retry is not an Err");
+            .expect("the turn ends");
 
-        // Two calls: the English one was not the end of the turn.
-        assert_eq!(
-            provider.inputs.lock().unwrap().len(),
-            2,
-            "the wrong-language reply is asked for again, once"
-        );
-        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
-        assert!(
-            persisted.iter().all(|content| !content.contains("Done!")),
-            "the English answer is not kept: {persisted:?}"
-        );
-        assert!(
-            persisted
-                .iter()
-                .any(|content| content.contains("Rehice el generador")),
-            "the answer in the person's language is what stays: {persisted:?}"
-        );
-        // And the model was told why, in the note that rides the retry.
+        // One call for the read and one for the answer: the Spanish closing is
+        // the end of the turn, whatever the language of what came before it.
         let inputs = provider.inputs.lock().unwrap();
-        let second = inputs.get(1).expect("a second call");
+        assert_eq!(
+            inputs.len(),
+            2,
+            "no second call is spent rewriting an answer for its language"
+        );
+        // Nothing on the wire of the closing asks the model to say it again.
         assert!(
-            second
+            inputs[1]
                 .messages
                 .iter()
-                .any(|message| message.content.contains("came out in another language")),
-            "the retry carries the reason"
+                .all(|message| !message.content.contains("came out in another language")),
+            "the closing carries no language note"
+        );
+        drop(inputs);
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        assert_eq!(
+            persisted.last().map(|content| content.trim()),
+            Some(spanish),
+            "the answer stands as it was written: {persisted:?}"
         );
     }
 

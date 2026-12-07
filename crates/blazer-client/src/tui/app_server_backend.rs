@@ -254,6 +254,35 @@ impl App {
             .unwrap_or_default();
     }
 
+    /// The instructions of the project this folder is linked to, for the prompt.
+    ///
+    /// The same text the web's chats of that project carry (DA5): the person
+    /// wrote it once in the Proyecto tab, and this folder is one of the project's
+    /// chats. Fetched with the memory index — at start and when the folder is
+    /// linked — so the head of the prompt does not move mid-conversation. A
+    /// folder that is not linked, a project with no text, or a server that does
+    /// not answer leaves it empty and the prompt says nothing about it.
+    pub(super) async fn refresh_project_instructions(&mut self) {
+        self.shared_project_instructions = None;
+        let workspace_dir = Self::current_workspace_dir();
+        let legacy = self
+            .connection_snapshot
+            .sync_slug
+            .as_deref()
+            .map(str::to_string);
+        let Some(slug) = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            legacy.as_deref(),
+        ) else {
+            return;
+        };
+        let Ok(projects) = Self::server_projects(&Self::resolved_server_url()).await else {
+            return;
+        };
+        self.shared_project_instructions = crate::folder_link::instructions_for(&projects, &slug);
+    }
+
     pub(super) async fn refresh_sync_folders(&mut self) {
         let url = Self::resolved_server_url();
         let token = match Self::server_api_token() {

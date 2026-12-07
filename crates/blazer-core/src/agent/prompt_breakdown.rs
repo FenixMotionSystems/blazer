@@ -649,10 +649,11 @@ mod tests {
         ("## Prove what you build", 420),
         ("## Honesty about what happened", 215),
         ("## Acting with care", 195),
-        // Lote 148: the language rule names the parts that went wrong (the
-        // closing summary, headings, tables, code comments), which is worth a
-        // longer sentence than "reply in their language".
-        ("## Talking to the person", 235),
+        // Lote 148 raised this one to name the parts that came out in the wrong
+        // language; 07-12 took that paragraph back out (the language of an
+        // answer is the prompt's business, not a check in the loop), so the
+        // ceiling follows the sober line again.
+        ("## Talking to the person", 155),
         // Lote 148: keys are their own block because a key in a reply cannot be
         // taken back, and because the report of 06-12 found the rule scattered.
         ("## Keys, tokens and passwords", 230),

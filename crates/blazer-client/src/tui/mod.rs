@@ -473,6 +473,12 @@ pub struct App {
     /// anyway, and `memory_index` is the live view.
     pub(crate) shared_memory_entries: Vec<blazer_common::agentsmd::RemoteMemoryEntry>,
 
+    /// The instructions of the project this folder is linked to, in the prompt
+    /// the same way the web's chats carry them (DA5). `None` when the folder is
+    /// not linked, the project wrote none, or the server did not answer — the
+    /// turn is never held up by it.
+    pub(crate) shared_project_instructions: Option<String>,
+
     /// The MCP servers of this machine, one process each, shared by every
     /// session of this TUI. Started on the first session that wants them.
     pub(crate) local_mcp: Option<Arc<blazer_mcp::McpConnectionManager>>,
@@ -1286,6 +1292,7 @@ impl Default for App {
             server_hold_announced: false,
             server_outage_cost_something: false,
             shared_memory_entries: Vec::new(),
+            shared_project_instructions: None,
             approval_selected: 0,
             deny_input: None,
             deny_input_cursor: 0,
@@ -2657,6 +2664,15 @@ impl App {
             &Self::current_prompt_profile(),
             Some(workspace_dir.as_path()),
             false,
+        );
+        // The instructions of the project this folder is linked to, where the
+        // web's chats carry them (DA5): the person writes the text once, and a
+        // folder linked to that project is one of its chats. Fetched at start
+        // and when the folder is linked, so the head of the prompt does not move
+        // in the middle of a conversation.
+        let base_system_prompt = with_project_instructions(
+            base_system_prompt,
+            self.shared_project_instructions.as_deref(),
         );
 
         // Build memory prompt from all memory roots

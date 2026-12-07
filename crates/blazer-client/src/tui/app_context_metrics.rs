@@ -725,6 +725,12 @@ impl App {
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile();
         let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());
+        // What the turn carries of the linked project, so the figure `/status`
+        // shows before the first turn is the prompt the turn will send.
+        let base_prompt = with_project_instructions(
+            base_prompt,
+            self.shared_project_instructions.as_deref(),
+        );
         let permission_mode = super::session_mode::permission_mode_for(
             self.active_session()
                 .map_or("chat".to_string(), |s| s.mode.clone())
