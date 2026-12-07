@@ -131,10 +131,7 @@ pub fn sampling_for<'a>(
 }
 
 /// The binding a request runs with, when `model` is a variant.
-pub fn binding(
-    variants: &BTreeMap<String, ModelVariant>,
-    model: &str,
-) -> Option<VariantBinding> {
+pub fn binding(variants: &BTreeMap<String, ModelVariant>, model: &str) -> Option<VariantBinding> {
     variants
         .get(model)
         .map(|variant| VariantBinding::new(model, variant.body.clone()))
@@ -331,23 +328,22 @@ mod tests {
     fn the_variant_shows_up_in_the_list_and_carries_its_label() {
         let listed = models_with_variants(&models(&["qwen4-35b-a3b"]), &lora());
         assert_eq!(listed, models(&["qwen4-35b-a3b", "qwen4-35b-a3b+lora"]));
-        assert_eq!(label_for(&lora(), "qwen4-35b-a3b+lora"), Some("Qwen4 + LoRA Blazer"));
+        assert_eq!(
+            label_for(&lora(), "qwen4-35b-a3b+lora"),
+            Some("Qwen4 + LoRA Blazer")
+        );
         assert_eq!(label_for(&lora(), "qwen4-35b-a3b"), None);
 
         // A variant someone wrote into `models` by hand keeps that place.
-        let both = models_with_variants(
-            &models(&["qwen4-35b-a3b", "qwen4-35b-a3b+lora"]),
-            &lora(),
-        );
+        let both = models_with_variants(&models(&["qwen4-35b-a3b", "qwen4-35b-a3b+lora"]), &lora());
         assert_eq!(both, models(&["qwen4-35b-a3b", "qwen4-35b-a3b+lora"]));
     }
 
     #[test]
     fn a_variant_with_nothing_to_say_about_sampling_inherits_all_of_it() {
         assert_eq!(sampling_for(&lora(), "qwen4-35b-a3b+lora"), None);
-        let with = variants(
-            r#"{"v": {"model": "m", "modelSampling": {"plain": {"temperature": 0.6}}}}"#,
-        );
+        let with =
+            variants(r#"{"v": {"model": "m", "modelSampling": {"plain": {"temperature": 0.6}}}}"#);
         assert_eq!(
             sampling_for(&with, "v").map(|block| block.for_mode(false).temperature),
             Some(Some(0.6))
@@ -367,7 +363,10 @@ mod tests {
     #[test]
     fn a_body_that_names_a_managed_key_is_an_error_that_names_it() {
         for (key, block) in [
-            ("model", r#"{"v": {"model": "m", "body": {"model": "other"}}}"#),
+            (
+                "model",
+                r#"{"v": {"model": "m", "body": {"model": "other"}}}"#,
+            ),
             (
                 "temperature",
                 r#"{"v": {"model": "m", "body": {"temperature": 0.9}}}"#,
@@ -411,14 +410,18 @@ mod tests {
     #[test]
     fn a_variant_cannot_point_at_itself_or_at_another_variant() {
         let itself = variants(r#"{"v": {"model": "v"}}"#);
-        assert!(validate("local", &[], &itself).unwrap_err().contains("itself"));
+        assert!(validate("local", &[], &itself)
+            .unwrap_err()
+            .contains("itself"));
 
         let chain = variants(r#"{"a": {"model": "m"}, "b": {"model": "a"}}"#);
         let error = validate("local", &models(&["m"]), &chain).unwrap_err();
         assert!(error.contains("another variant"), "{error}");
 
         let empty = variants(r#"{"v": {"model": ""}}"#);
-        assert!(validate("local", &[], &empty).unwrap_err().contains("no 'model'"));
+        assert!(validate("local", &[], &empty)
+            .unwrap_err()
+            .contains("no 'model'"));
     }
 
     #[test]
