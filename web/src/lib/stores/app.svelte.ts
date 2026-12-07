@@ -801,6 +801,52 @@ export function setSettleOpenStream(fn: (() => void) | null): void {
   _settleOpenStream = fn;
 }
 
+/**
+ * The pane leaves the conversation it has open, before it shows another one.
+ *
+ * Two things only exist while a chat is on screen and have to survive the
+ * switch: the streaming buffer (a reply half written, which `settle` flushes and
+ * stops routing chunks to the pane) and the live transcript of a chat that is
+ * still generating — that copy is the only one there is, so it is stashed where
+ * background chunks land and where coming back merges it in.
+ */
+function leaveTheOpenChat(): void {
+  if (!app.activeChatId) return;
+  _settleOpenStream?.();
+  if (app.isGenerating || app.generatingSessions.has(app.activeChatId)) {
+    // Record it as generating: it is, and the keep-loop below and the merge on
+    // return both read generatingSessions. Only background traffic adds to that
+    // set, so a stream that was never seen in the background was not kept.
+    app.generatingSessions.add(app.activeChatId);
+    app.chatMessages[app.activeChatId] = cloneMessages(app.messages);
+  }
+}
+
+/**
+ * The pane moves to a conversation the server holds, and its transcript follows.
+ *
+ * The chat list lives on the server, so the transcript of `id` arrives later
+ * (`session_loaded`). The pane names it now anyway: the address bar and the
+ * tab's presence say which conversation this is, and that is what makes
+ * reloading land on it (lote 157). What was in this tab's buffer is what it
+ * shows meanwhile.
+ */
+export function showServerChatSession(id: string): void {
+  if (!id.trim() || app.activeChatId === id) return;
+  leaveTheOpenChat();
+  app.activeChatId = id;
+  app.mode = 'chat';
+  app.activeRemoteId = null;
+  // Armed for the turn you were on, not for whatever you do next.
+  app.deepResearch = false;
+  app.messages = cloneMessages(app.chatMessages[id] ?? []);
+  app.canvas = rebuildCanvasFromMessages(app.messages);
+  app.researchCard = null;
+  app.incognito = Boolean(app.chatSessions.find((session) => session.id === id)?.ephemeral);
+  app.isGenerating = app.generatingSessions.has(id);
+  persistActiveChatId();
+}
+
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
   const existing = app.chatSessions.find((entry) => entry.id === session.id);
   if (!session.projectSlug) {
@@ -812,24 +858,8 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
     };
   }
 
-  if (app.activeChatId && app.activeChatId !== session.id) {
-    _settleOpenStream?.();
-  }
-
-  // If the session we're navigating AWAY from is still generating, its live
-  // transcript (including the streamed-so-far reply) exists only in
-  // app.messages — stash it in the per-session buffer so background chunks
-  // keep appending to it and it can be merged back on return.
-  if (
-    app.activeChatId
-    && app.activeChatId !== session.id
-    && (app.isGenerating || app.generatingSessions.has(app.activeChatId))
-  ) {
-    // Record it as generating: it is, and the keep-loop below and the merge on
-    // return both read generatingSessions. Only background traffic adds to that
-    // set, so a stream that was never seen in the background was not kept.
-    app.generatingSessions.add(app.activeChatId);
-    app.chatMessages[app.activeChatId] = cloneMessages(app.messages);
+  if (app.activeChatId !== session.id) {
+    leaveTheOpenChat();
   }
 
   if (SERVER_BACKED_CHAT_STATE) {

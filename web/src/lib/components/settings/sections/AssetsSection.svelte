@@ -23,7 +23,7 @@
   } from '$lib/stores/settingsData.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { copyFor } from '$lib/i18n';
-  import { requestLoadSession } from '$lib/stores/ws.svelte';
+  import { openConversation } from '$lib/navigate';
   import { effectiveServerUrl, serverAssetUrl } from '$lib/stores/connection.svelte';
   import ArtifactLibrary from '$lib/components/library/ArtifactLibrary.svelte';
   import { fetchLibrary, library } from '$lib/stores/library.svelte';
@@ -80,9 +80,8 @@
    *  itself. The Settings modal closes: a chat is not a drawer in here. */
   function openChat(sessionId: string, artifactId?: string) {
     app.modal = null;
-    app.mode = 'chat';
     app.focusArtifact = artifactId ? { sessionId, artifactId } : null;
-    requestLoadSession(sessionId);
+    openConversation(sessionId);
   }
 
   function chatSummary(chat: ChatAssetGroup): string {

@@ -112,6 +112,10 @@ export const ws = $state({
 let _socket: WebSocket | null = null;
 const _labelingSessions = new Set<string>();
 let _pendingInitialSessionLoad = false;
+/// The conversation this tab was last asked to open. A reload lands on
+/// `/chat/<id>` and asks for it before there is a socket to ask on, so the ask
+/// is kept: `session_list` opens it once the list is in (lote 157).
+let _wantedSessionId: string | null = null;
 let _lastSendSignature = '';
 let _lastSendAt = 0;
 // Tracks whether the current stream is inside a <think>…</think> block.
@@ -654,7 +658,12 @@ export function requestSessionList(): void {
 
 export function requestLoadSession(id: string): void {
   if (!id.trim()) return;
-  sendSocketMessage({ type: 'load_session', id, surface: 'web' });
+  _wantedSessionId = id;
+  if (rawSend({ type: 'load_session', id, surface: 'web' })) return;
+  // No socket yet: this is a fresh tab reading its own address, or one that was
+  // disconnected. The ask is not lost — `session_list` opens it when the socket
+  // comes up — and asking again out loud would only fill the console.
+  ensureConnection();
 }
 
 export function requestDeleteSession(id: string): void {
@@ -2319,13 +2328,14 @@ function handleMessage(msg: Record<string, unknown>): void {
         const temporary = typeof localStorage === 'undefined'
           ? null
           : temporaryChatToReopen(localStorage, sessions.map((session) => session.id));
+        // The address this tab was opened on wins over the one it remembers: a
+        // shared link has to land on the conversation it names (lote 157).
+        const asked = [_wantedSessionId, app.activeChatId]
+          .find((id): id is string => Boolean(id) && sessions.some((session) => session.id === id));
         if (temporary) {
           requestLoadSession(temporary);
-        } else if (
-          app.activeChatId
-          && sessions.some((session) => session.id === app.activeChatId)
-        ) {
-          requestLoadSession(app.activeChatId);
+        } else if (asked) {
+          requestLoadSession(asked);
         }
       }
       _pendingInitialSessionLoad = false;

@@ -1,9 +1,3 @@
-<script lang="ts" module>
-  // Survives the component being unmounted (a confirm dialog takes the modal
-  // slot for a moment), so Settings reopens on the section the user was in.
-  let lastSection: string = 'connection';
-</script>
-
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
@@ -23,6 +17,8 @@
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import { uniqueBy } from '$lib/unique';
+  import { isSettingsSection, type SettingsSection } from '$lib/settingsSections';
+  import { lastSettingsSection, rememberSettingsSection } from '$lib/settingsSectionMemory';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
@@ -290,13 +286,16 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'generation' | 'general' | 'design' | 'signature' | 'notifications' | 'personalization' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
-  // An order that configures opens the section it configures (`/mode` →
-  // Permisos, decided 02-12). Without one it reopens where the person was.
-  const askedSection = app.modal?.type === 'settings' ? app.modal.section : undefined;
-  let activeSection = $state<SettingsSection>((askedSection ?? lastSection) as SettingsSection);
+  // La sección sale de la dirección (`/ajustes/<sección>`): la escribe el puente
+  // del layout en el modal, y cambiar de sección es cambiar de dirección. Cuando
+  // el modal se abre sin sección (`/ajustes`, o una orden que no nombra una), se
+  // vuelve a la última que se miró — que es lo que hacía `lastSection`.
+  const activeSection = $derived.by((): SettingsSection => {
+    const asked = app.modal?.type === 'settings' ? app.modal.section : undefined;
+    return asked && isSettingsSection(asked) ? asked : lastSettingsSection();
+  });
   $effect(() => {
-    lastSection = activeSection;
+    rememberSettingsSection(activeSection);
   });
 
   const NAV_SECTIONS = $derived(
@@ -394,7 +393,7 @@
           class="s-nav-item"
           class:active={activeSection === s.id}
           type="button"
-          onclick={() => (activeSection = s.id)}
+          onclick={() => (app.modal = { type: 'settings', section: s.id })}
         >{s.label}</button>
       {/each}
     </nav>

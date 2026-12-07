@@ -4,7 +4,8 @@
   import { tick } from 'svelte';
   import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
   import { recentSessions } from '$lib/sessionTitle';
-import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
+import { app, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
+import { openConversation, openSettings as showSettings } from '$lib/navigate';
 import { remoteList, startRemoteListSync, stopRemoteListSync, setRemoteCopyArchived, confirmDeleteRemoteCopy } from '$lib/stores/remote.svelte';
 import { copyActionsFor } from '$lib/remote/copies';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
@@ -12,8 +13,8 @@ import { isProjectGenerating } from '$lib/projectGenerating';
 import { shouldPromptForAgent } from '$lib/agentPicker';
 import { formatModelLabel } from '$lib/modelLabel';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
-import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
-import { restoreSessionModel, applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
+import { requestDeleteSession } from '$lib/stores/ws.svelte';
+import { applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
 import MarqueeText from './ui/MarqueeText.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
@@ -60,7 +61,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   const railMode = $derived(!app.sidebarOpen && !narrow);
 
   function openSettings() {
-    app.modal = { type: 'settings' };
+    showSettings();
   }
 
   // Connection status label for footer
@@ -170,13 +171,9 @@ import MarqueeText from './ui/MarqueeText.svelte';
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
       app.sidebarOpen = false;
     }
-    app.activeRemoteId = null;
-    void restoreSessionModel(id);
-    if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
-      requestLoadSession(id);
-      return;
-    }
-    loadChatSession(id);
+    // Opening a conversation is one thing wherever it comes from: the row here,
+    // a notice, a link. The address follows (lote 157).
+    openConversation(id);
   }
 
   /** A session on the person's computer: the pane follows it over its own
