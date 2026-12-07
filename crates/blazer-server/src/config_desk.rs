@@ -79,14 +79,8 @@ enum BlockWhere {
 }
 
 const PROVIDER_BLOCKS: &[(&str, BlockWhere)] = &[
-    (
-        "model_context_sizes",
-        BlockWhere::Override("contextSize"),
-    ),
-    (
-        "model_output_tokens",
-        BlockWhere::Override("outputTokens"),
-    ),
+    ("model_context_sizes", BlockWhere::Override("contextSize")),
+    ("model_output_tokens", BlockWhere::Override("outputTokens")),
     ("model_sampling", BlockWhere::Flat("modelSampling")),
     ("model_variants", BlockWhere::Flat("modelVariants")),
 ];
@@ -402,13 +396,28 @@ impl Live for ServerLive {
             "agent.skills_enabled" => Some(Value::Bool(*self.state.skills_enabled.read().await)),
             "git.coauthor" => Some(Value::Bool(*self.state.coauthor.read().await)),
             "research.searcher_model" => Some(Value::String(
-                self.state.research_config.read().await.searcher_model.clone(),
+                self.state
+                    .research_config
+                    .read()
+                    .await
+                    .searcher_model
+                    .clone(),
             )),
             "research.curator_model" => Some(Value::String(
-                self.state.research_config.read().await.curator_model.clone(),
+                self.state
+                    .research_config
+                    .read()
+                    .await
+                    .curator_model
+                    .clone(),
             )),
             "research.reviewer_model" => Some(Value::String(
-                self.state.research_config.read().await.reviewer_model.clone(),
+                self.state
+                    .research_config
+                    .read()
+                    .await
+                    .reviewer_model
+                    .clone(),
             )),
             "research.reviewer_enabled" => Some(Value::Bool(
                 self.state.research_config.read().await.reviewer_enabled,
@@ -866,10 +875,18 @@ async fn write_store(
 
 /// One field of a `ResearchConfig`, or nothing when the key is not one of the
 /// four the registry lists.
-fn apply_research_change(config: &mut crate::config::ResearchConfig, key: &str, value: Option<&Value>) {
+fn apply_research_change(
+    config: &mut crate::config::ResearchConfig,
+    key: &str,
+    value: Option<&Value>,
+) {
     match (key, value) {
-        ("research.searcher_model", Some(Value::String(text))) => config.searcher_model = text.clone(),
-        ("research.curator_model", Some(Value::String(text))) => config.curator_model = text.clone(),
+        ("research.searcher_model", Some(Value::String(text))) => {
+            config.searcher_model = text.clone()
+        }
+        ("research.curator_model", Some(Value::String(text))) => {
+            config.curator_model = text.clone()
+        }
         ("research.reviewer_model", Some(Value::String(text))) => {
             config.reviewer_model = text.clone()
         }
@@ -964,9 +981,11 @@ fn mcp_config_at(path: &Path) -> Result<crate::mcp_config::McpConfig, String> {
             config.normalize();
             Ok(config)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(crate::mcp_config::McpConfig {
-            mcp_servers: Default::default(),
-        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(crate::mcp_config::McpConfig {
+                mcp_servers: Default::default(),
+            })
+        }
         Err(error) => Err(format!(
             "`{}` could not be read ({error}). Nothing was changed.",
             path.display()
@@ -1000,13 +1019,12 @@ fn checked_mcp_server(name: &str, value: &Value) -> Result<blazer_mcp::McpServer
              \"…\"}}`). Nothing was changed."
         )
     })?;
-    let server: blazer_mcp::McpServerConfig = serde_json::from_value(value.clone()).map_err(
-        |error| {
+    let server: blazer_mcp::McpServerConfig =
+        serde_json::from_value(value.clone()).map_err(|error| {
             format!(
                 "`mcp.servers.{name}` is not an MCP server block ({error}). Nothing was changed."
             )
-        },
-    )?;
+        })?;
     let transport = if server.server_type.trim().is_empty() {
         "stdio"
     } else {
@@ -1078,8 +1096,8 @@ fn write_mcp_server(path: &Path, change: &Change) -> Result<(), String> {
     match &change.value {
         Some(value) => {
             checked_mcp_server(&name, value)?;
-            let server: blazer_mcp::McpServerConfig =
-                serde_json::from_value(value.clone()).map_err(|error| {
+            let server: blazer_mcp::McpServerConfig = serde_json::from_value(value.clone())
+                .map_err(|error| {
                     format!(
                         "`mcp.servers.{name}` is not an MCP server block ({error}). Nothing was \
                          changed."
@@ -1185,9 +1203,7 @@ mod tests {
             match key {
                 "agent.skills_enabled" => Some(Value::Bool(*self.skills.lock().unwrap())),
                 "git.coauthor" => Some(Value::Bool(true)),
-                "research.searcher_model" => {
-                    Some(Value::String(research?.searcher_model))
-                }
+                "research.searcher_model" => Some(Value::String(research?.searcher_model)),
                 "research.reviewer_enabled" => Some(Value::Bool(research?.reviewer_enabled)),
                 _ => None,
             }
@@ -1346,10 +1362,17 @@ mod tests {
             .await
             .expect("a number the file takes");
 
-        assert_eq!(applied.key, "providers.local.model_context_sizes.qwen4-35b-a3b");
+        assert_eq!(
+            applied.key,
+            "providers.local.model_context_sizes.qwen4-35b-a3b"
+        );
         assert_eq!(applied.value, Some(json!(131072)));
         assert!(applied.file.ends_with("providers.json"), "{applied:?}");
-        assert_eq!(*home.live.providers.lock().unwrap(), 1, "the reload was asked for");
+        assert_eq!(
+            *home.live.providers.lock().unwrap(),
+            1,
+            "the reload was asked for"
+        );
 
         let file = home.providers_json();
         // The context window is written where the server writes it today — the
@@ -1363,11 +1386,13 @@ mod tests {
             "the label is not ours to touch"
         );
         assert_eq!(
-            file["providers"][0]["modelSampling"]["qwen4-35b-a3b"]["thinking"]["top_k"],
-            20,
+            file["providers"][0]["modelSampling"]["qwen4-35b-a3b"]["thinking"]["top_k"], 20,
             "the sampling block of the same provider survives"
         );
-        assert_eq!(file["providers"][1]["id"], "cloud", "the other provider survives");
+        assert_eq!(
+            file["providers"][1]["id"], "cloud",
+            "the other provider survives"
+        );
         assert_eq!(
             file["disconnected"][0], "unused",
             "the tombstones in the same file survive"
@@ -1417,7 +1442,11 @@ mod tests {
             before,
             "a refused change leaves the file byte for byte as it was"
         );
-        assert_eq!(*home.live.providers.lock().unwrap(), 0, "and asks for no reload");
+        assert_eq!(
+            *home.live.providers.lock().unwrap(),
+            0,
+            "and asks for no reload"
+        );
 
         // The same variant without the managed key lands, and reads back.
         home.desk()
@@ -1519,10 +1548,17 @@ mod tests {
             ))
             .await
             .expect("a remote server with its address");
-        assert_eq!(*home.live.mcp.lock().unwrap(), 1, "the manager was reloaded");
+        assert_eq!(
+            *home.live.mcp.lock().unwrap(),
+            1,
+            "the manager was reloaded"
+        );
 
         let file: Value = serde_json::from_str(&home.text("mcp.json")).expect("valid JSON");
-        assert_eq!(file["mcpServers"]["remote"]["url"], "https://mcp.example.com");
+        assert_eq!(
+            file["mcpServers"]["remote"]["url"],
+            "https://mcp.example.com"
+        );
         assert_eq!(
             file["mcpServers"]["docs"]["command"], "docs-server",
             "the server that was already there is kept"
@@ -1552,12 +1588,16 @@ mod tests {
         );
 
         home.desk()
-            .apply(&change("research.curator_model", json!("cloud/mistral-large")))
+            .apply(&change(
+                "research.curator_model",
+                json!("cloud/mistral-large"),
+            ))
             .await
             .expect("a model name");
-        let research: crate::research::ResearchSettingsStoreFile =
-            serde_json::from_str(&std::fs::read_to_string(home.homes.research.as_ref().unwrap()).unwrap())
-                .expect("a research store");
+        let research: crate::research::ResearchSettingsStoreFile = serde_json::from_str(
+            &std::fs::read_to_string(home.homes.research.as_ref().unwrap()).unwrap(),
+        )
+        .expect("a research store");
         let snapshot = research.research.expect("the snapshot is written whole");
         assert_eq!(snapshot.curator_model, "cloud/mistral-large");
         assert_eq!(
@@ -1578,10 +1618,7 @@ mod tests {
             ("server.port", "blazer-server.toml"),
             ("git.coauthor", ""),
         ] {
-            let result = home
-                .desk()
-                .apply(&change(key, json!(true)))
-                .await;
+            let result = home.desk().apply(&change(key, json!(true))).await;
             match result {
                 Ok(applied) => assert_eq!(
                     applied.key, "git.coauthor",
