@@ -288,9 +288,12 @@ pub fn check(args: &serde_json::Value) -> Result<Checked, String> {
 /// Whether this value is one the row's kind takes, and the value as it is
 /// spelled in a file.
 ///
-/// `Kind::Theme` is the one the registry cannot answer: the catalogue in force
-/// is the client's (`themes/` plus the ones inside the binary), so the desk is
-/// what accepts or refuses a theme name. Everything else is a shape.
+/// Two kinds are not a shape of their own and the registry cannot answer them:
+/// `Kind::Theme` — the catalogue in force is the client's (`themes/` plus the
+/// ones inside the binary) — and `Kind::Json`, a block whose rules live in the
+/// reader that loads the file (a variant's `body`, a sampling block, one MCP
+/// server). For both, the desk is what accepts or refuses, and this function
+/// says only «a name» and «an object».
 fn check_value(
     row: &ConfigKey,
     key: &str,
@@ -355,6 +358,14 @@ fn check_value(
                 }
             }
             _ => bad("a rule: a tool name, or `bash(git push*)`"),
+        },
+        // A block: what it may contain is the reader's answer, not this
+        // function's (lote 135d). A `modelSampling` block, a `modelVariants`
+        // entry and one MCP server are objects; a scalar or a list is not one
+        // of them, and letting it through would only be refused a file later.
+        Kind::Json => match value {
+            serde_json::Value::Object(_) => Ok(value.clone()),
+            _ => bad("a JSON object, as the file spells it"),
         },
     }
 }

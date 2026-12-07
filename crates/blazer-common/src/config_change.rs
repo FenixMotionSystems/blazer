@@ -65,6 +65,40 @@ pub struct Applied {
 /// spelled across several lines).
 pub const MAX_PREVIEW_LINES: usize = 12;
 
+/// The lines that differ between two texts, each with its marker: `-` for a
+/// line that goes, `+` for a line that comes.
+///
+/// One implementation for every desk, because the card paints the same thing
+/// whoever wrote it: the TUI's `client.toml` (lote 135c) and the server's
+/// `providers.json`, stores and `mcp.json` (lote 135d). It is a window, not a
+/// diff algorithm: everything the two texts share at the top and at the bottom
+/// is dropped unread, and what is left is the change — which for one setting is
+/// the one line that moved.
+pub fn diff_lines(before: &str, after: &str) -> Vec<String> {
+    let before: Vec<&str> = before.lines().collect();
+    let after: Vec<&str> = after.lines().collect();
+    let mut prefix = 0;
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < before.len().saturating_sub(prefix)
+        && suffix < after.len().saturating_sub(prefix)
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut lines = Vec::new();
+    for line in &before[prefix..before.len() - suffix] {
+        lines.push(format!("-{line}"));
+    }
+    for line in &after[prefix..after.len() - suffix] {
+        lines.push(format!("+{line}"));
+    }
+    lines.truncate(MAX_PREVIEW_LINES);
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +131,36 @@ mod tests {
             back, change,
             "«remove this key» must not read as «set it to null»"
         );
+    }
+
+    /// The diff is the window between two texts: what they share at the top and
+    /// at the bottom is dropped, what moved is marked. One setting is one pair
+    /// of lines, and a change of nothing is no lines at all.
+    #[test]
+    fn the_diff_is_the_window_that_moved() {
+        let before = "{\n  \"theme\": \"default\",\n  \"lang\": \"es\"\n}";
+        let after = "{\n  \"theme\": \"latte\",\n  \"lang\": \"es\"\n}";
+        assert_eq!(
+            diff_lines(before, after),
+            vec!["-  \"theme\": \"default\",", "+  \"theme\": \"latte\","]
+        );
+        assert!(
+            diff_lines(before, before).is_empty(),
+            "a change that changes nothing paints nothing"
+        );
+        assert_eq!(
+            diff_lines("", "{\n  \"a\": 1\n}"),
+            vec!["+{", "+  \"a\": 1", "+}"],
+            "a block that did not exist is all new lines"
+        );
+    }
+
+    /// A card is a question, not a file: whatever the change, the preview stops
+    /// at the ceiling instead of filling the screen.
+    #[test]
+    fn a_long_change_stops_at_the_ceiling() {
+        let before: String = (0..40).map(|i| format!("fila {i}\n")).collect();
+        let after: String = (0..40).map(|i| format!("otra {i}\n")).collect();
+        assert_eq!(diff_lines(&before, &after).len(), MAX_PREVIEW_LINES);
     }
 }

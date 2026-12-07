@@ -149,6 +149,13 @@ pub async fn add_fal_model_at(
         })?;
     }
     save_family(models_path, &described.family)?;
+    // The model is in the catalog now, and the card that prices it reads a
+    // cache: without this the endpoint of the model that was just imported has
+    // no price for up to six hours (`pricing::TTL`) and the person sees «—»
+    // where the price of the thing they just added should be (lote 135d). One
+    // line, at the one place every import goes through — the web's endpoint,
+    // `import_fal_model` and the designer's save.
+    crate::generation::pricing::forget_fal_prices();
     Ok(described.family)
 }
 

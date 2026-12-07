@@ -197,6 +197,38 @@ pub fn is_configured_at(path: &Path, id: &str) -> bool {
     load_at(path).iter().any(|e| e.id == id)
 }
 
+/// Apply one edit to ONE provider that the file already lists, and write it
+/// only when the edit says it changed something.
+///
+/// Two answers a caller needs and `patch_at` cannot give:
+///
+/// * **`Ok(false)`** when `id` is not in the file — a provider declared in
+///   `blazer-server.toml` only. Inventing an entry there would shadow the TOML,
+///   so the caller refuses instead.
+/// * **No write at all** when the edit changes nothing — the edit answers
+///   `false`, and the file is left exactly as it was, mtime included. A writer
+///   that touched the file to write what was already in it would make the
+///   server reload a configuration that had not changed (lote 135d).
+///
+/// The edit runs on the copy read inside the lock, so it sees what is on disk
+/// right now and not what the caller read a moment ago.
+pub fn patch_existing_at(
+    path: &Path,
+    id: &str,
+    patch: impl FnOnce(&mut DirectProviderCatalogEntry) -> bool,
+) -> std::io::Result<bool> {
+    let mut found = false;
+    let wrote = update_locked_if(path, |store| match store.providers.iter_mut().find(|e| e.id == id)
+    {
+        Some(entry) => {
+            found = true;
+            patch(entry)
+        }
+        None => false,
+    })?;
+    Ok(found && wrote)
+}
+
 /// Apply one edit to the file on disk: take an exclusive lock, read what is
 /// there RIGHT NOW, let `edit` change it, write it back.
 ///
@@ -204,6 +236,21 @@ pub fn is_configured_at(path: &Path, id: &str) -> bool {
 /// whatever the caller had in memory, so anything the person changed by hand
 /// between that read and this write was overwritten without a word.
 fn update_locked(path: &Path, edit: impl FnOnce(&mut ProviderStoreFile)) -> std::io::Result<()> {
+    update_locked_if(path, |store| {
+        edit(store);
+        true
+    })
+    .map(|_| ())
+}
+
+/// [`update_locked`], with the edit allowed to say «nothing to write».
+///
+/// `edit` answering `false` leaves the file untouched — not even a rename of
+/// the same bytes, which would move the stamp the server watches.
+fn update_locked_if(
+    path: &Path,
+    edit: impl FnOnce(&mut ProviderStoreFile) -> bool,
+) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -219,8 +266,11 @@ fn update_locked(path: &Path, edit: impl FnOnce(&mut ProviderStoreFile)) -> std:
     lock_file.lock()?;
     let result = (|| {
         let mut store = store_for_write(path)?;
-        edit(&mut store);
-        write_atomic(path, &store)
+        if !edit(&mut store) {
+            return Ok(false);
+        }
+        write_atomic(path, &store)?;
+        Ok(true)
     })();
     let _ = lock_file.unlock();
     result

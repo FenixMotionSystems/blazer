@@ -120,37 +120,14 @@ fn item_value(value: &serde_json::Value) -> Result<Value, String> {
     }
 }
 
-/// The lines that differ between two texts, at most [`MAX_PREVIEW_LINES`],
-/// each with its own marker.
+/// The lines that differ between two texts, each with its own marker.
 ///
-/// Only the window that changed is emitted (a common prefix and a common
-/// suffix are dropped), which is what keeps a one-key change to one or two
-/// lines even in a 400-line file.
+/// One implementation, in `blazer_common::config_change`: the server's desk
+/// paints the same window over `providers.json` and `mcp.json` (lote 135d), and
+/// two diffs that disagree about what changed would be two answers to one
+/// question.
 pub(crate) fn diff_lines(before: &str, after: &str) -> Vec<String> {
-    let before: Vec<&str> = before.lines().collect();
-    let after: Vec<&str> = after.lines().collect();
-    // The window that changed: everything the two texts share at the top and at
-    // the bottom is dropped unread.
-    let mut prefix = 0;
-    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < before.len().saturating_sub(prefix)
-        && suffix < after.len().saturating_sub(prefix)
-        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let mut lines = Vec::new();
-    for line in &before[prefix..before.len() - suffix] {
-        lines.push(format!("-{line}"));
-    }
-    for line in &after[prefix..after.len() - suffix] {
-        lines.push(format!("+{line}"));
-    }
-    lines.truncate(MAX_PREVIEW_LINES);
-    lines
+    blazer_common::config_change::diff_lines(before, after)
 }
 
 #[cfg(test)]
