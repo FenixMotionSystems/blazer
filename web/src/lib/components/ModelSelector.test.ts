@@ -58,10 +58,10 @@ function backend(providers: ProviderShape[], active = providers[0]?.id ?? ''): B
 }
 
 /** The local provider of the production incident. */
-function aura(extra: Partial<ProviderShape> = {}): ProviderShape {
+function homeBox(extra: Partial<ProviderShape> = {}): ProviderShape {
   return {
-    id: 'aura',
-    label: 'aura',
+    id: 'home-box',
+    label: 'home-box',
     provider: 'llamacpp',
     activeModel: 'qwen4-35b-a3b',
     models: ['qwen4-35b-a3b', 'inkling-2-mini'],
@@ -109,7 +109,7 @@ describe('el modal de modelos con datos repetidos del servidor', () => {
   });
 
   test('una capacidad que el proveedor anuncia dos veces se pinta una vez', () => {
-    const html = openWith([aura(), mistral('mistral-1'), mistral('mistral-2')]);
+    const html = openWith([homeBox(), mistral('mistral-1'), mistral('mistral-2')]);
     // `row.capabilities` is the keyed each: two «vision» are two equal keys.
     expect(html).toContain('selector-modal');
     expect(html.match(/data-capability="vision"/g) ?? []).toHaveLength(1);
@@ -117,13 +117,13 @@ describe('el modal de modelos con datos repetidos del servidor', () => {
   });
 
   test('un modelo repetido en la lista del proveedor es una fila', () => {
-    const html = openWith([aura({ models: ['qwen4-35b-a3b', 'inkling-2-mini', 'qwen4-35b-a3b'] })]);
+    const html = openWith([homeBox({ models: ['qwen4-35b-a3b', 'inkling-2-mini', 'qwen4-35b-a3b'] })]);
     expect(html.match(/data-model-row="qwen4-35b-a3b"/g) ?? []).toHaveLength(1);
     expect(html).not.toContain('each_key_duplicate');
   });
 
   test('un proveedor repetido en /api/backend es una pestaña', () => {
-    const html = openWith([aura(), aura()]);
-    expect(html.match(/data-provider-tab="aura"/g) ?? []).toHaveLength(1);
+    const html = openWith([homeBox(), homeBox()]);
+    expect(html.match(/data-provider-tab="home-box"/g) ?? []).toHaveLength(1);
   });
 });

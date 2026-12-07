@@ -21,7 +21,7 @@ describe('uniqueBy', () => {
   });
 
   test('the key is whatever names the row, not the object identity', () => {
-    const providers = [{ id: 'aura' }, { id: 'aura' }, { id: 'mistral-1' }];
+    const providers = [{ id: 'home-box' }, { id: 'home-box' }, { id: 'mistral-1' }];
     expect(uniqueBy(providers, (provider) => provider.id)).toHaveLength(2);
   });
 });
