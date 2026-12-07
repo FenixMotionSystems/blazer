@@ -269,6 +269,9 @@ mod tests {
             pieces: Arc::new(crate::pieces::PieceRegistry::new()),
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
+            audio: std::sync::Arc::new(crate::audio::AudioEar::new(
+                crate::audio::AudioSettings::from_lookup(&|_| None),
+            )),
             login_limit: Default::default(),
         }
     }

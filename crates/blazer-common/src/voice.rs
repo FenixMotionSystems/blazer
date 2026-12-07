@@ -20,7 +20,6 @@
 //! Nothing in this module decides where the audio goes: the caller chooses the
 //! ear, and [`crate::ledger`] keeps the minutes it cost.
 
-use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Everything the ear hears is this, mono, 16 bits, little endian.
@@ -184,6 +183,10 @@ pub mod wire {
             /// `es`, `en`… `None` lets the provider decide.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             language: Option<String>,
+            /// The session this dictation belongs to, so the minutes land in
+            /// the ledger under the conversation that spent them.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            session: Option<String>,
             /// Whether the client wants `partial` frames. A batch ear (Parakeet)
             /// ignores it; a streaming one (Voxtral realtime) obeys.
             #[serde(default)]
@@ -286,6 +289,25 @@ pub mod mistral {
             self
         }
 
+        /// A client of the caller's, so a server that hears a phrase every few
+        /// seconds keeps one connection pool instead of one per phrase.
+        pub fn with_http(mut self, http: reqwest::Client) -> Self {
+            self.http = http;
+            self
+        }
+
+        /// The language the provider should expect.
+        pub fn with_language(mut self, language: Option<String>) -> Self {
+            self.language = language;
+            self
+        }
+
+        /// How long a phrase may take on the wire.
+        pub fn with_timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = timeout;
+            self
+        }
+
         /// Whether this model streams partials. Realtime does; file does not.
         pub fn streams(&self) -> bool {
             self.model.contains("realtime")
@@ -296,7 +318,7 @@ pub mod mistral {
         pub async fn transcribe_pcm(
             &self,
             pcm: &[i16],
-            partial: &mut dyn FnMut(&str),
+            partial: &mut (dyn FnMut(&str) + Send),
         ) -> Result<String, VoiceError> {
             if self.streams() {
                 self.realtime(pcm, partial).await
@@ -358,9 +380,9 @@ pub mod mistral {
         async fn realtime(
             &self,
             pcm: &[i16],
-            partial: &mut dyn FnMut(&str),
+            partial: &mut (dyn FnMut(&str) + Send),
         ) -> Result<String, VoiceError> {
-            use futures::{SinkExt, StreamExt};
+            use futures::SinkExt;
             use tokio_tungstenite::tungstenite::client::IntoClientRequest;
             use tokio_tungstenite::tungstenite::Message;
 
@@ -978,11 +1000,13 @@ mod tests {
     fn the_server_ear_wire_is_one_json_frame_per_thing() {
         let open = serde_json::to_value(wire::Request::Open {
             language: Some("es".to_string()),
+            session: Some("s1".to_string()),
             partials: true,
         })
         .unwrap();
         assert_eq!(open["type"], "open");
         assert_eq!(open["language"], "es");
+        assert_eq!(open["session"], "s1");
         assert_eq!(open["partials"], true);
 
         let chunk = serde_json::to_value(wire::Request::chunk(&[1i16, -1])).unwrap();
