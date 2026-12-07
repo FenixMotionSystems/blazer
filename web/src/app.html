@@ -13,11 +13,12 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     %sveltekit.head%
     <script>
-      // The page is born in the saved language (Spanish unless English was chosen), so a
-      // browser deciding at first paint does not offer to translate it. Same key and rule
-      // as LOCALE_STORAGE_KEY / loadLocale in lib/stores/app.svelte.ts.
+      // The page is born in the language chosen in the sidebar (whatever it is; Spanish
+      // until one is chosen), so a browser deciding at first paint does not offer to
+      // translate it. Same key as LOCALE_STORAGE_KEY in lib/stores/app.svelte.ts.
       try {
-        document.documentElement.lang = localStorage.getItem('blazer_locale_v1') === 'en' ? 'en' : 'es';
+        var lang = localStorage.getItem('blazer_locale_v1');
+        document.documentElement.lang = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(lang || '') ? lang : 'es';
       } catch (e) {}
       // Apply the saved text size before first paint so a reload does not jump.
       // Key and range mirror DESIGN_STORAGE_KEY / FONT_STEP_* in lib/design.ts.
