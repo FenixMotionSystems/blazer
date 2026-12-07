@@ -71,7 +71,7 @@ export function parseRoute(pathname: string): View {
   }
 
   // `settings` es la dirección que tenía Ajustes en el enlace que se probó en
-  // aura (`07-12`): sigue llegando a Ajustes.
+  // el despliegue (`07-12`): sigue llegando a Ajustes.
   if (head === 'ajustes' || head === 'settings') {
     if (rest.length > 0 || third !== undefined) return HOME;
     const section = second === undefined ? null : isSettingsSection(second) ? second : null;
@@ -127,9 +127,25 @@ function detailOf(view: View): string | null {
   }
 }
 
+/** La identidad de una vista: dos que la compartan son la misma pantalla. */
+function keyOf(view: View): string {
+  switch (view.view) {
+    case 'home':
+      return 'home';
+    case 'chat':
+      return `chat:${view.id ?? ''}`;
+    case 'coder':
+      // Un trabajo y una sesión del ordenador son cosas distintas aunque se
+      // llamen igual: la dirección también las distingue.
+      return view.remote ? `remote:${view.remote}` : `job:${view.job ?? ''}`;
+    case 'settings':
+      return `settings:${view.section ?? ''}`;
+  }
+}
+
 /** Dos vistas son la misma cosa en pantalla. */
 export function sameView(a: View, b: View): boolean {
-  return a.view === b.view && detailOf(a) === detailOf(b);
+  return keyOf(a) === keyOf(b);
 }
 
 /**
@@ -147,10 +163,4 @@ export function shouldReplace(from: View, to: View): boolean {
   if (from.view === 'home') return true;
   if (from.view !== to.view) return false;
   return detailOf(from) === null && detailOf(to) !== null;
-}
-
-/** Si la dirección es la de Ajustes (para el puente del historial). */
-export function isSettingsRoute(pathname: string): boolean {
-  const head = segmentsOf(pathname)[0];
-  return head === 'ajustes' || head === 'settings';
 }

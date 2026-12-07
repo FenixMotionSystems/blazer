@@ -1652,7 +1652,7 @@ fn browser_routes() -> Router<Arc<AppState>> {
 ///   `/coder/<id>`, `/`) is the app's page, with **200** — the client router
 ///   reads the address and a shared link opens what it names. The old
 ///   `not_found_service` answered the same page with a 404, and that is what
-///   made a deep link look broken in aura.
+///   made a deep link look broken in the deployment.
 ///
 /// A path that names a file that is not there stays a 404: a dead chunk has to
 /// fail as a dead chunk, which is what the tab reloads on.
@@ -7461,7 +7461,7 @@ mod web_answers_tests {
     //! `/coder/<id>`, lote 157), so the server has to hand the app's page back
     //! for a path that is not a file — with 200, because the old
     //! `not_found_service` answered 404-with-the-page and that is what made a
-    //! deep link look broken in aura. What must not change is the API's own
+    //! deep link look broken in the deployment. What must not change is the API's
     //! answer: a caller parsing JSON is never handed the page.
 
     use super::{browser_routes, web_routes};
@@ -7530,7 +7530,8 @@ mod web_answers_tests {
             "/coder",
             "/coder/job-17",
             "/coder/remote/abcd-1234",
-            // The address that was probed in aura and 404'd before this lot.
+            // The address that was probed in the deployment before this lot
+            // and 404'd (`/settings`, 07-12).
             "/settings",
         ] {
             let answer = ask_web(path).await;

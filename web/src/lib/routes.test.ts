@@ -6,11 +6,11 @@
 // otro: es la misma tabla, leída al revés.
 
 import { describe, expect, test } from 'bun:test';
-import type { SettingsSection } from './settingsSections';
+import { readFileSync } from 'node:fs';
+import { SETTINGS_SECTIONS, type SettingsSection } from './settingsSections';
 import {
   parseRoute,
   routeFor,
-  isSettingsRoute,
   sameView,
   shouldReplace,
   viewFromState,
@@ -48,7 +48,7 @@ describe('de la ruta a la vista', () => {
   });
 
   test('la barra de la vieja dirección de Ajustes sigue llevando a Ajustes', () => {
-    // El enlace que se probó en aura antes de este lote (`/settings`).
+    // El enlace que se probó en el despliegue antes de este lote (`/settings`).
     expect(parseRoute('/settings')).toEqual({ view: 'settings', section: null });
     expect(parseRoute('/settings/capabilities')).toEqual({
       view: 'settings',
@@ -262,17 +262,32 @@ describe('la misma vista', () => {
     ).toBe(false);
   });
 
+  test('un trabajo y una sesión del ordenador no son lo mismo aunque se llamen igual', () => {
+    expect(
+      sameView(
+        { view: 'coder', job: 'x', remote: null },
+        { view: 'coder', job: null, remote: 'x' },
+      ),
+    ).toBe(false);
+  });
+
   test('cambiar de vista nunca es la misma', () => {
     expect(sameView({ view: 'home' }, { view: 'chat', id: null })).toBe(false);
   });
 });
 
-describe('las rutas de Ajustes', () => {
-  test('solo las direcciones de Ajustes son Ajustes', () => {
-    expect(isSettingsRoute('/ajustes')).toBe(true);
-    expect(isSettingsRoute('/ajustes/mcp')).toBe(true);
-    expect(isSettingsRoute('/settings/mcp')).toBe(true);
-    expect(isSettingsRoute('/chat/x')).toBe(false);
-    expect(isSettingsRoute('/ajustescualquiera')).toBe(false);
+describe('las secciones de Ajustes', () => {
+  test('las que la pantalla tiene son las que la dirección acepta', () => {
+    // Una sección nueva sin id aquí no se puede enlazar ni recargar; una de
+    // aquí que la pantalla no tenga sería una dirección que no lleva a nada.
+    const source = readFileSync(
+      new URL('./components/settings/SettingsView.svelte', import.meta.url),
+      'utf8',
+    );
+    const shown = [...source.matchAll(/id: '([a-z]+)'\s+as SettingsSection/g)]
+      .map((match) => match[1])
+      .sort();
+    expect(shown.length).toBeGreaterThan(10);
+    expect(shown).toEqual([...SETTINGS_SECTIONS].sort());
   });
 });

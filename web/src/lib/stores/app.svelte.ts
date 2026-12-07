@@ -814,9 +814,10 @@ function leaveTheOpenChat(): void {
   if (!app.activeChatId) return;
   _settleOpenStream?.();
   if (app.isGenerating || app.generatingSessions.has(app.activeChatId)) {
-    // Record it as generating: it is, and the keep-loop below and the merge on
-    // return both read generatingSessions. Only background traffic adds to that
-    // set, so a stream that was never seen in the background was not kept.
+    // Record it as generating: it is, and the keep-loop in
+    // `hydrateServerChatSession` and the merge on return both read
+    // generatingSessions. Only background traffic adds to that set, so a stream
+    // that was never seen in the background was not kept.
     app.generatingSessions.add(app.activeChatId);
     app.chatMessages[app.activeChatId] = cloneMessages(app.messages);
   }
