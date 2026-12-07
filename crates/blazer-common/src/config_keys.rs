@@ -382,8 +382,8 @@ pub const KEYS: &[ConfigKey] = &[
     },
     // ---- los ajustes de usuario avanzado de un modelo local (lotes 149, 151) ---
     //
-    // Sin pantalla que los edite, por decisión de Javiju (06-12): se tocan a mano
-    // o por aquí. Y se validan con el lector que los carga, no con una copia de
+    // Sin pantalla que los edite, por decisión del 06-12: se tocan a mano o por
+    // aquí. Y se validan con el lector que los carga, no con una copia de
     // las reglas: un `body` de variante que nombra una clave gestionada se
     // rechaza igual que al arrancar (variants::validate).
     ConfigKey {
