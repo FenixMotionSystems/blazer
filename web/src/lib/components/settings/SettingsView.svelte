@@ -45,7 +45,6 @@
     fetchSkills,
     fetchSkillsSettings,
     fetchGenerationModels,
-    fetchPersonalization,
     setSkillsEnabled,
     fetchMcpOverview,
     upsertMcpServer,
@@ -365,13 +364,6 @@
     }
   });
 
-  // Personalización (lote 156) vive en el servidor: su fichero es el que las
-  // conversaciones de la web y el coder leen en cada turno.
-  $effect(() => {
-    if (activeSection === 'personalization' && isServerMode && !settingsData.personalizationFetched) {
-      fetchPersonalization();
-    }
-  });
 
   /** The box flips in the DOM before the request answers. If the server refuses
    *  (or its store write fails) the state keeps the OLD value, and `checked={…}`

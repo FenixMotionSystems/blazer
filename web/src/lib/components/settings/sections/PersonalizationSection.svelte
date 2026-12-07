@@ -8,6 +8,7 @@
   //
   // Guarda el bloque entero, vacío incluido: un campo en blanco es «borrado», y
   // el servidor lo dice no escribiendo la clave (`personalizationBody`).
+  import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import {
@@ -33,8 +34,15 @@
     };
   }
 
-  // The section is mounted once and the store may answer afterwards (the fetch
-  // starts when the section opens): take what the server holds when it arrives.
+  // The section reads the server every time it opens — switching to another
+  // section and back is a re-read, and that is how an edit made from the
+  // terminal shows up here without a reload.
+  onMount(() => {
+    void fetchPersonalization();
+  });
+
+  // Y el borrador adopta lo que el servidor tiene cuando llega: montar no puede
+  // pintar lo de la última vez que se abrió.
   $effect(() => {
     if (settingsData.personalizationFetched) {
       draft = clone(settingsData.personalization);
