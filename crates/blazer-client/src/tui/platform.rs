@@ -23,9 +23,8 @@ pub fn set_terminal_title(title: &str) -> bool {
 
 /// Open a URL or file with the operating system's default application.
 ///
-/// Windows has no `start.exe`: `start` is a `cmd.exe` builtin, so trying to
-/// spawn it directly always fails. `rundll32` invokes the shell file-protocol
-/// handler without routing an untrusted URL through command-line parsing.
+/// The table of programs per system lives in [`super::open_with::open_command`],
+/// which a Ctrl+click on an attachment also uses: one answer, tested once.
 pub fn open_external(target: &str) -> bool {
     // A test build never opens the person's browser. Seen on 01-12: the
     // ChatGPT modal tests opened two real «auth.openai.com … continuar en
@@ -37,33 +36,20 @@ pub fn open_external(target: &str) -> bool {
         ));
         return true;
     }
+    use super::open_with::{open_command, OpenOs};
+
+    let Some((program, args)) = open_command(OpenOs::current(), target) else {
+        return false;
+    };
+    let mut command = Command::new(program);
+    command.args(args);
+
     #[cfg(target_os = "windows")]
-    let mut command = {
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let mut command = Command::new("rundll32.exe");
-        command.args(["url.dll,FileProtocolHandler", target]);
         command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
-
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg(target);
-        command
-    };
-
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(target);
-        command
-    };
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    return false;
+    }
 
     command
         .stdin(Stdio::null())

@@ -1010,6 +1010,20 @@ provider-picker-help-custom = [Enter] Configurar endpoint custom  [Esc] Cerrar
 provider-picker-help-addable = [Enter] Añadir/configurar  [Ctrl+K] API key  [Esc] Cerrar
 provider-picker-help-default = [Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar
 
+# Ctrl+clic en un marcador (`[Image 1]`, `[Audio 2]`) o en un chip: el fichero,
+# con el programa del sistema. El clic normal sigue abriendo la vista previa de
+# la TUI (lote 152, 07-12).
+open-no-program = no hay programa para abrir { $path }
+open-file-missing = el fichero de { $path } no está en este equipo
+# El pie de la caja de adjuntos, junto a «Esc quita último»: el gesto que abre
+# el fichero fuera de la TUI.
+open-ctrl-click-hint = Ctrl+clic: abrir con el programa del sistema
+
+help-key-ctrl-click-title = Ctrl+clic
+help-key-ctrl-click-summary = Abrir el fichero de un adjunto con el programa del sistema.
+help-key-ctrl-click-detail =
+    Con Ctrl pulsado, un clic sobre `[Image 1]`, `[Audio 2]` o `[Video 3]` —en el cuadro de escritura o en un mensaje— y sobre el chip de un adjunto o de una captura abre el fichero con el programa que el sistema tenga para él: el visor de imágenes, el reproductor, el que sea. El clic normal no cambia: abre la vista previa dentro de la TUI. Si el adjunto vive en el servidor, se descarga antes a un temporal y se abre esa copia. Si no hay con qué abrirlo, el pie lo dice. En una terminal que entiende enlaces (kitty, Windows Terminal, WezTerm) el marcador es además un enlace `file://`, y la propia terminal puede abrirlo por su cuenta.
+
 # ==============================================================================
 # Image preview modal
 # ==============================================================================

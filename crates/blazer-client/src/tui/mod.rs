@@ -30,6 +30,8 @@ mod mention_fetch;
 mod mentions;
 mod commands;
 pub(crate) mod rehome;
+pub(crate) mod open_with;
+mod app_open_with;
 pub(crate) mod desktop_notice;
 mod input_trace;
 mod keymap;
@@ -690,6 +692,25 @@ pub struct App {
     // Clickable regions for mouse interaction
     clickable_regions: Vec<ClickableRegion>,
 
+    // Ctrl+click: what this frame left openable (lote 152). `marker_scopes` are
+    // the rows where `[Image N]` names a file, `chip_links` the chips painted
+    // with an exact rectangle, `ready_opens` the ones a renderer already knew
+    // (a chat chip's row), and `open_regions` the answer the last frame left
+    // for the click — markers and chips together — in cell coordinates.
+    open_regions: Vec<open_with::OpenRegion>,
+    marker_scopes: Vec<open_with::MarkerScope>,
+    chip_links: Vec<open_with::OpenRegion>,
+    ready_opens: Vec<open_with::OpenRegion>,
+    /// Why the last file did not open, and when it stops being said (the
+    /// footer reads it, `app_open_with`).
+    open_notice: Option<(String, Instant)>,
+    /// Downloads of a server-only attachment, on their way to the temporary
+    /// folder: what failed is said in the footer on the next frame.
+    open_failures: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The links this frame is showing, in the cells the backend is about to
+    /// write: the same map `rehome::Rehome` reads as it writes them.
+    links: rehome::LinkMap,
+
     // Chat area bounds
     chat_area: Option<Rect>,
     selectable_chat_area: Option<Rect>,
@@ -1239,6 +1260,13 @@ impl Default for App {
             startup_frame: 0,
             project_label: compute_project_label(),
             clickable_regions: vec![],
+            open_regions: vec![],
+            marker_scopes: vec![],
+            chip_links: vec![],
+            ready_opens: vec![],
+            open_notice: None,
+            open_failures: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            links: rehome::shared_links(),
             chat_area: None,
             selectable_chat_area: None,
             hover_pos: None,

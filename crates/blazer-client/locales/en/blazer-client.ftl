@@ -1010,6 +1010,20 @@ provider-picker-help-custom = [Enter] Configure custom endpoint  [Esc] Close
 provider-picker-help-addable = [Enter] Add/configure  [Ctrl+K] API key  [Esc] Close
 provider-picker-help-default = [Enter] Activate  [Ctrl+K] Change API key  [Del] Disconnect  [Esc] Close
 
+# Ctrl+click on a marker (`[Image 1]`, `[Audio 2]`) or a chip: the file, with the
+# system's own program. The plain click keeps opening the TUI's preview
+# (lote 152, 07-12).
+open-no-program = there is no program to open { $path }
+open-file-missing = the file of { $path } is not on this machine
+# The attachments box's own footer, beside «Esc removes last»: the gesture that
+# opens the file outside the TUI.
+open-ctrl-click-hint = Ctrl+click: open with the system's program
+
+help-key-ctrl-click-title = Ctrl+click
+help-key-ctrl-click-summary = Open an attachment's file with the system's program.
+help-key-ctrl-click-detail =
+    With Ctrl held, a click on `[Image 1]`, `[Audio 2]` or `[Video 3]` — in the composer or in a message — and on the chip of an attachment or a capture opens the file with whatever program the system has for it: the image viewer, the player, whichever it is. The plain click does not change: it opens the preview inside the TUI. An attachment that lives on the server is downloaded to a temporary file first, and that copy is what opens. When there is nothing to open it with, the footer says so. In a terminal that understands links (kitty, Windows Terminal, WezTerm) the marker is also a `file://` link, and the terminal itself can open it.
+
 # ==============================================================================
 # Image preview modal
 # ==============================================================================

@@ -323,7 +323,7 @@ async fn main() -> Result<()> {
     // writes — ratatui queues one write per cell/style change, so without buffering
     // a single redraw becomes hundreds of WriteConsole calls (~1fps). On Linux the
     // pty makes those writes cheap, which is why only Windows is affected.
-    let backend = tui::rehome::Rehome(CrosstermBackend::new(BufWriter::with_capacity(
+    let backend = tui::rehome::Rehome::new(CrosstermBackend::new(BufWriter::with_capacity(
         256 * 1024,
         stdout,
     )));

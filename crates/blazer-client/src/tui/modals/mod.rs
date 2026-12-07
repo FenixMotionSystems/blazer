@@ -2254,6 +2254,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         // Shortcuts
         HelpEntry {
             category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-click-title",
+            summary_key: "help-key-ctrl-click-summary",
+            detail_key: "help-key-ctrl-click-detail",
+            command: None,
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
             title_key: "help-key-enter-title",
             summary_key: "help-key-enter-summary",
             detail_key: "help-key-enter-detail",

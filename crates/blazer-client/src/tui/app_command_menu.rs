@@ -229,8 +229,10 @@ impl App {
         });
     }
 
-    /// The server to ask, when this session is connected to one.
-    fn mention_server_base(&self) -> Option<String> {
+    /// The server to ask, when this session is connected to one. Also the one
+    /// that hands over a server-only attachment before it is opened
+    /// (`app_open_with`, lote 152).
+    pub(super) fn mention_server_base(&self) -> Option<String> {
         if self.resolved_connection_mode_snapshot() != "server" {
             return None;
         }
