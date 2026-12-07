@@ -90,6 +90,81 @@ impl SettingsWatch {
 }
 
 impl App {
+    /// Say the settings `set_config` wrote, and nothing else.
+    ///
+    /// The desk runs in the agent's task and cannot touch the chat, so it
+    /// leaves the change in the queue this drains (lote 135c). The theme and
+    /// the language are the two keys the watch below announces *and* applies,
+    /// so they are skipped here: one change, one line, and the line has the
+    /// name of the theme that landed.
+    ///
+    /// Returns whether anything was said, which is a repaint.
+    pub(crate) fn tick_config_applied(&mut self) -> bool {
+        let applied = {
+            let Ok(mut queue) = self.pending_config_applied.lock() else {
+                return false;
+            };
+            std::mem::take(&mut *queue)
+        };
+        if applied.is_empty() {
+            return false;
+        }
+        let mut said = false;
+        for change in applied {
+            if matches!(change.key.as_str(), "ui.theme" | "ui.lang") {
+                continue;
+            }
+            let line = self.config_applied_line(&change);
+            self.push_system_message(line);
+            said = true;
+        }
+        said
+    }
+
+    /// «{key} = {value} · guardado en {file} · y cuándo se nota», in the
+    /// language the interface is in.
+    fn config_applied_line(&self, change: &blazer_common::config_change::Applied) -> String {
+        let head = match &change.value {
+            Some(value) => {
+                let value = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                crate::tr!(
+                    self,
+                    "config-applied",
+                    key = change.key,
+                    value = value,
+                    file = change.file
+                )
+                .to_string()
+            }
+            None => crate::tr!(
+                self,
+                "config-applied-removed",
+                key = change.key,
+                file = change.file
+            )
+            .to_string(),
+        };
+        let when = match applies_of(&change.key) {
+            Some(blazer_common::config_keys::Applies::Now) => {
+                crate::tr!(self, "config-applied-now", key = change.key).to_string()
+            }
+            Some(blazer_common::config_keys::Applies::NextSession) => {
+                crate::tr!(self, "config-applied-next-session", key = change.key).to_string()
+            }
+            Some(blazer_common::config_keys::Applies::Restart) => {
+                crate::tr!(self, "config-applied-restart", key = change.key).to_string()
+            }
+            // NextTurn, and the unknown key that cannot happen: a change the
+            // registry does not know is not written at all, and «next turn» is
+            // the answer that is never a lie.
+            _ => crate::tr!(self, "config-applied-next-turn", key = change.key).to_string(),
+        };
+        format!("{head} · {when}")
+    }
+
     /// Look at `client.toml` once: re-apply the theme and the language when the
     /// file moved, and say so. Returns whether the screen has to be repainted.
     ///
@@ -179,6 +254,11 @@ impl App {
         }
         repaint
     }
+}
+
+/// When a key is felt, from the registry. `None` for a key that is not a row.
+fn applies_of(key: &str) -> Option<blazer_common::config_keys::Applies> {
+    blazer_common::config_keys::lookup(key).map(|(row, _)| row.applies)
 }
 
 #[cfg(test)]
@@ -387,6 +467,80 @@ mod tests {
             app.active_session().map_or(0, |s| s.messages.len()),
             before,
             "and nothing to announce"
+        );
+    }
+
+    /// Lote 135c: a setting the agent wrote is said in the chat, once, with the
+    /// file and the moment it is felt. The desk cannot talk to the chat — it
+    /// runs in the agent's task — so it leaves the change in the queue.
+    #[test]
+    fn a_setting_the_agent_wrote_is_said_in_the_chat() {
+        let (_dir, _path) = client_toml("[ui]\nlang = \"es\"\n");
+        let mut app = App::default();
+        let before = app.active_session().map_or(0, |s| s.messages.len());
+
+        app.pending_config_applied
+            .lock()
+            .unwrap()
+            .push(blazer_common::config_change::Applied {
+                key: "ui.skills_enabled".into(),
+                value: Some(serde_json::json!(false)),
+                file: "/home/ana/.blazer/client.toml".into(),
+            });
+
+        assert!(app.tick_config_applied(), "the change has to be said");
+        let session = app.active_session().expect("a session");
+        assert_eq!(session.messages.len(), before + 1);
+        let said = session.messages.last().expect("the line").content.clone();
+        assert!(said.contains("ui.skills_enabled"), "{said}");
+        assert!(said.contains("false"), "{said}");
+        assert!(said.contains("/home/ana/.blazer/client.toml"), "{said}");
+        assert!(
+            said.contains("próximo turno"),
+            "`ui.skills_enabled` is felt at the next turn: {said}"
+        );
+        assert!(
+            app.pending_config_applied.lock().unwrap().is_empty(),
+            "the queue is drained, or the line repeats every second"
+        );
+        assert!(
+            !app.tick_config_applied(),
+            "nothing new to say is not a repaint"
+        );
+    }
+
+    /// The theme and the language are the watch's own news, with the name the
+    /// catalogue accepted: the same change is not said twice.
+    #[test]
+    fn a_theme_the_agent_wrote_is_the_watchs_news_only() {
+        let (dir, _path) = client_toml("[ui]\ntheme = \"default\"\nlang = \"es\"\n");
+        let mut app = App::default();
+        let before = app.active_session().map_or(0, |s| s.messages.len());
+
+        save(
+            &dir,
+            "client.toml",
+            "[ui]\ntheme = \"latte\"\nlang = \"es\"\n",
+        );
+        app.pending_config_applied
+            .lock()
+            .unwrap()
+            .push(blazer_common::config_change::Applied {
+                key: "ui.theme".into(),
+                value: Some(serde_json::json!("latte")),
+                file: dir.path().join("client.toml").display().to_string(),
+            });
+
+        assert!(
+            !app.tick_config_applied(),
+            "the watch says it, and says it better: with the theme that landed"
+        );
+        assert!(app.tick_settings_watch());
+        assert_eq!(app.active_theme_name, "latte");
+        assert_eq!(
+            app.active_session().map_or(0, |s| s.messages.len()),
+            before + 1,
+            "one change, one line"
         );
     }
 

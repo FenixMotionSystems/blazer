@@ -1,4 +1,5 @@
-//! `read_config`: the desk each surface answers from, and the answer itself.
+//! `read_config` and `set_config`: the desk each surface answers from, and the
+//! two answers themselves.
 //!
 //! The registry (`blazer_common::config_keys`) says *what* keys exist and when
 //! each one applies. It does not know where a file is today, and it must not:
@@ -16,13 +17,21 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use blazer_common::config_keys::{self, ConfigKey};
+use blazer_common::config_change::{Applied, Change, Preview};
+use blazer_common::config_keys::{self, ConfigKey, Kind};
 
 /// What this runtime answers when it has no desk: the truth, and the file to
 /// edit instead.
 pub const NOT_A_CONFIG_DESK: &str = "This surface cannot read Blazer's settings: the desk that \
      knows where the files are is not installed here. Edit `client.toml` (or the server's own \
      files) by hand, and see `docs/configuration.md`.";
+
+/// What a desk that only reads answers when it is asked to write: the design's
+/// §2.7 rule, said as a sentence — the tool is offered where a desk exists, and
+/// a desk with no writer says so instead of pretending.
+pub const NOT_A_CONFIG_DESK_TO_WRITE: &str = "This surface cannot change Blazer's settings: the \
+     desk that knows where the files are is not installed here, or it only reads them. Edit \
+     `client.toml` (or the server's own files) by hand, and see `docs/configuration.md`.";
 
 /// One key as a desk found it: the key with its holes filled, the value in
 /// force (`None` when the file says nothing about it), and the file.
@@ -50,6 +59,21 @@ pub trait ConfigDesk: Send + Sync {
     /// its file. A key the desk cannot read is simply absent: the answer names
     /// the file it did not read instead of guessing a value.
     async fn entries(&self) -> anyhow::Result<Vec<KeyInForce>>;
+
+    /// What the change would look like, without writing anything: the diff the
+    /// permission card paints. The default is the truth for a desk that only
+    /// reads — `read_config` keeps working on it, and `set_config` refuses.
+    async fn preview(&self, _change: &Change) -> Result<Preview, String> {
+        Err(NOT_A_CONFIG_DESK_TO_WRITE.to_string())
+    }
+
+    /// Write one key. Re-reads the file, changes that key only, re-validates
+    /// the result with the reader the application itself uses, and renames a
+    /// temporary file over the original. A desk that cannot write keeps the
+    /// default.
+    async fn apply(&self, _change: &Change) -> Result<Applied, String> {
+        Err(NOT_A_CONFIG_DESK_TO_WRITE.to_string())
+    }
 }
 
 /// The answer `read_config` prints.
@@ -190,6 +214,222 @@ fn row_of(key: &str) -> Option<(&'static ConfigKey, Vec<String>)> {
 /// Whether the model asked for this key: no filter asks for everything.
 fn wanted(patterns: &[String], key: &str) -> bool {
     patterns.is_empty() || patterns.iter().any(|pattern| matches(pattern, key))
+}
+
+// ===========================================================================
+// set_config: one key, checked against the registry before anything is written
+// ===========================================================================
+
+/// One call, checked: the row it landed on and the value that row accepts.
+///
+/// Everything here happens before a file is opened. The registry is the whole
+/// policy — a key that is not a row is not written, and a row with
+/// `Gate::Never` is refused without a question — so this is the one place a
+/// model's `key` becomes a decision.
+pub struct Checked {
+    pub row: &'static ConfigKey,
+    pub change: Change,
+}
+
+/// Check one `set_config` call against the registry.
+///
+/// The refusals carry the three things a model cannot guess: that the list is
+/// closed, the file to edit by hand, and what a value has to be. Each one is a
+/// sentence the model can act on, and none of them depends on a desk: a call
+/// this function refuses never opens a file.
+pub fn check(args: &serde_json::Value) -> Result<Checked, String> {
+    let key = args
+        .get("key")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            "set_config needs a `key`: one of the keys `read_config` prints, exactly as it \
+             spells it (`ui.theme`, `recap.model`, `connection.model_context_sizes.qwen4`)."
+                .to_string()
+        })?;
+    let Some((row, _holes)) = config_keys::lookup(key) else {
+        return Err(format!(
+            "`{key}` is not a key I may touch: the list is the closed one `read_config` \
+             prints. Any other setting is edited by hand in `client.toml` (or the server's \
+             own file) — see `docs/configuration.md`."
+        ));
+    };
+    if row.gate == config_keys::Gate::Never {
+        return Err(format!(
+            "`{key}` is not a key I may touch: {}. It is edited by hand in {}.",
+            row.doc,
+            row.home.file()
+        ));
+    }
+    // A value the file cannot hold is refused here, before the desk opens it.
+    // `null` means «forget this key», and a call that names no value at all is
+    // refused instead of read as one: a model that forgot the argument must not
+    // delete a setting.
+    let value = match args.get("value") {
+        None => {
+            return Err(format!(
+                "`{key}` was not changed: set_config needs a `value`. Pass `null` to remove the \
+                 key and get the built-in default back."
+            ));
+        }
+        Some(serde_json::Value::Null) => None,
+        Some(value) => Some(check_value(row, key, value)?),
+    };
+    Ok(Checked {
+        row,
+        change: Change {
+            key: key.to_string(),
+            value,
+        },
+    })
+}
+
+/// Whether this value is one the row's kind takes, and the value as it is
+/// spelled in a file.
+///
+/// `Kind::Theme` is the one the registry cannot answer: the catalogue in force
+/// is the client's (`themes/` plus the ones inside the binary), so the desk is
+/// what accepts or refuses a theme name. Everything else is a shape.
+fn check_value(
+    row: &ConfigKey,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    // The key the model wrote, not the row's pattern: it echoes what it was
+    // given (`connection.model_context_sizes.qwen4`, not `…sizes.{model}`).
+    let bad = |allowed: &str| {
+        Err(format!(
+            "{} is not valid for `{key}`: it takes {}.",
+            display(value),
+            allowed
+        ))
+    };
+    match row.kind {
+        Kind::Bool => match value {
+            serde_json::Value::Bool(_) => Ok(value.clone()),
+            _ => bad("`true` or `false`"),
+        },
+        Kind::U32 => match value.as_u64() {
+            // A window of zero is not a small window: it is a turn that cannot
+            // read its own prompt, so the floor is one.
+            Some(number) if number > 0 && number <= u32::MAX as u64 => {
+                Ok(serde_json::json!(number))
+            }
+            _ => bad("a whole number of tokens, one or more"),
+        },
+        Kind::Text => match value {
+            serde_json::Value::String(text) if !text.trim().is_empty() => Ok(value.clone()),
+            _ => bad("a name, not a blank"),
+        },
+        Kind::OneOf(options) => match value {
+            serde_json::Value::String(text)
+                if options.iter().any(|option| *option == text.trim()) =>
+            {
+                Ok(serde_json::json!(text.trim()))
+            }
+            _ => bad(&format!(
+                "one of {}",
+                options
+                    .iter()
+                    .map(|option| format!("`{option}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        },
+        // The catalogue is the desk's, and so is this refusal. The registry
+        // only says «a theme name», which is what a string is.
+        Kind::Theme => match value {
+            serde_json::Value::String(text) if !text.trim().is_empty() => Ok(value.clone()),
+            _ => bad("a theme name, as the catalogue spells it"),
+        },
+        Kind::Rule => match value {
+            serde_json::Value::String(text) => {
+                let rule = text.trim();
+                match blazer_common::permission_rules::validate_rule(rule) {
+                    Ok(rule) => Ok(serde_json::json!(rule)),
+                    Err(error) => Err(format!(
+                        "`{rule}` is not valid for `{key}`, which takes a permission rule: \
+                         {error}"
+                    )),
+                }
+            }
+            _ => bad("a rule: a tool name, or `bash(git push*)`"),
+        },
+    }
+}
+
+/// A value as the person reads it in a sentence: a word between backticks, a
+/// number or a switch as it is.
+fn display(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => format!("`{text}`"),
+        other => other.to_string(),
+    }
+}
+
+/// What the card paints, or `None` when the call could not be carried out at
+/// all (the registry refuses it, or the desk cannot read the file).
+///
+/// `None` is not an error here on purpose: the preview is decoration on the
+/// question, and a question that failed to build its diff is still the
+/// question the mode asked for. The refusal itself is delivered when the tool
+/// runs.
+pub async fn preview(
+    desk: Option<Arc<dyn ConfigDesk>>,
+    args: &serde_json::Value,
+) -> Option<Preview> {
+    let desk = desk?;
+    let checked = check(args).ok()?;
+    desk.preview(&checked.change).await.ok()
+}
+
+/// The whole `set_config` tool: check, write through the desk, and say what
+/// happened.
+///
+/// The writer re-validates with the real reader before renaming, so a desk that
+/// answers `Ok` is a file the application can read back. When it answers `Err`,
+/// nothing was written and the model gets the reason.
+pub async fn set(
+    desk: Option<Arc<dyn ConfigDesk>>,
+    args: &serde_json::Value,
+) -> anyhow::Result<String> {
+    let Some(desk) = desk else {
+        return Ok(NOT_A_CONFIG_DESK_TO_WRITE.to_string());
+    };
+    let checked = check(args).map_err(|error| anyhow::anyhow!(error))?;
+    let applied = match desk.apply(&checked.change).await {
+        Ok(applied) => applied,
+        // The desk's refusal (a theme the catalogue does not have, a file that
+        // does not parse, a rename that failed) is the model's answer, and it
+        // already says nothing was changed.
+        Err(error) => return Err(anyhow::anyhow!("{error}")),
+    };
+    Ok(answer_written(&checked, &applied))
+}
+
+/// What the model reads after a save: the key, its value, the file, and when
+/// the change is felt.
+pub fn answer_written(checked: &Checked, applied: &Applied) -> String {
+    let key = &applied.key;
+    let head = match &applied.value {
+        Some(value) => format!("`{key}` = {} · saved to {}", display(value), applied.file),
+        None => format!(
+            "`{key}` was removed from {}: the built-in default is back",
+            applied.file
+        ),
+    };
+    let when = match checked.row.applies {
+        config_keys::Applies::Now => {
+            "It applies now: the interface re-reads the file, and the rest is read on use."
+        }
+        config_keys::Applies::NextTurn => "It applies from the next turn.",
+        config_keys::Applies::NextSession => {
+            "It applies the next time a session that was closed is opened."
+        }
+        config_keys::Applies::Restart => "It applies when you restart.",
+    };
+    format!("{head}.\n{when}")
 }
 
 #[cfg(test)]
@@ -429,5 +669,286 @@ mod tests {
     async fn without_a_desk_it_says_so() {
         let answer = read(None, &json!({})).await.expect("an answer, not an error");
         assert_eq!(answer, NOT_A_CONFIG_DESK);
+    }
+
+    // ----------------------------------------------------------------------
+    // set_config
+    // ----------------------------------------------------------------------
+
+    /// A desk that writes nothing: it remembers the changes it was handed, so
+    /// a test can prove which refusals never reached it, and it can refuse on
+    /// demand (the file that does not parse, the theme the catalogue does not
+    /// have).
+    #[derive(Default)]
+    struct Writer {
+        applied: std::sync::Mutex<Vec<Change>>,
+        previewed: std::sync::Mutex<Vec<Change>>,
+        refuse: Option<String>,
+    }
+
+    impl Writer {
+        fn refusing(reason: &str) -> Arc<Self> {
+            Arc::new(Self {
+                refuse: Some(reason.to_string()),
+                ..Default::default()
+            })
+        }
+
+        fn changes(&self) -> Vec<Change> {
+            self.applied.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ConfigDesk for Writer {
+        async fn entries(&self) -> anyhow::Result<Vec<KeyInForce>> {
+            Ok(Vec::new())
+        }
+
+        async fn preview(&self, change: &Change) -> Result<Preview, String> {
+            self.previewed.lock().unwrap().push(change.clone());
+            Ok(Preview {
+                file: "/home/ana/.blazer/client.toml".into(),
+                lines: vec![
+                    "-theme = \"default\"".to_string(),
+                    "+theme = \"latte\"".to_string(),
+                ],
+            })
+        }
+
+        async fn apply(&self, change: &Change) -> Result<Applied, String> {
+            if let Some(reason) = &self.refuse {
+                return Err(reason.clone());
+            }
+            self.applied.lock().unwrap().push(change.clone());
+            Ok(Applied {
+                key: change.key.clone(),
+                value: change.value.clone(),
+                file: "/home/ana/.blazer/client.toml".to_string(),
+            })
+        }
+    }
+
+    /// The list is closed, and the refusal names what to do instead: this is
+    /// the one refusal a model meets by guessing a key.
+    #[tokio::test]
+    async fn a_key_outside_the_registry_is_refused_and_nothing_is_written() {
+        let desk = Arc::new(Writer::default());
+        let error = set(
+            Some(desk.clone()),
+            &json!({ "key": "connection.model", "value": "qwen4" }),
+        )
+        .await
+        .expect_err("a key that is not a row is not written");
+        let text = error.to_string();
+        assert!(text.contains("connection.model"), "{text}");
+        assert!(
+            text.contains("client.toml") && text.contains("docs/configuration.md"),
+            "the refusal has to say where the setting is edited: {text}"
+        );
+        assert!(
+            desk.changes().is_empty(),
+            "the desk was asked to write it anyway"
+        );
+
+        // Nothing to preview either: the card would be decoration on a call
+        // that cannot happen.
+        assert!(
+            preview(Some(desk), &json!({ "key": "connection.model" }))
+                .await
+                .is_none()
+        );
+    }
+
+    /// A `Gate::Never` row is in the table so the refusal can say *why*: a
+    /// credential, a rule that loosens permissions, the mode. The reason is the
+    /// row's own line, and the file is the one to edit by hand.
+    #[tokio::test]
+    async fn a_never_row_is_refused_with_its_reason() {
+        let desk = Arc::new(Writer::default());
+        for (key, needle) in [
+            ("connection.api_key", "credential"),
+            ("permissions.allow", "loosening"),
+            ("remote.all", "remote control"),
+        ] {
+            let error = set(Some(desk.clone()), &json!({ "key": key, "value": null }))
+                .await
+                .expect_err("a Never row is never written");
+            let text = error.to_string();
+            assert!(text.contains(key), "{text}");
+            assert!(
+                text.to_lowercase().contains(needle),
+                "`{key}`'s refusal does not say why ({needle}): {text}"
+            );
+        }
+        assert!(desk.changes().is_empty(), "{:?}", desk.changes());
+    }
+
+    /// A value the file cannot hold is refused before the desk opens it: a
+    /// switch is a bool, a window is a whole number, a language is one of two,
+    /// a rule is a rule. The answer says what the key takes.
+    #[tokio::test]
+    async fn a_value_the_kind_does_not_take_is_refused_and_nothing_is_written() {
+        let desk = Arc::new(Writer::default());
+        for (key, value, needle) in [
+            ("ui.skills_enabled", json!("yes"), "true` or `false"),
+            (
+                "connection.model_context_sizes.qwen4",
+                json!(0),
+                "one or more",
+            ),
+            (
+                "connection.model_output_tokens.qwen4",
+                json!(-4),
+                "one or more",
+            ),
+            ("ui.lang", json!("fr"), "`es`"),
+            ("recap.model", json!(""), "a name"),
+            ("permissions.deny", json!("not a tool(("), "rule"),
+        ] {
+            let error = set(Some(desk.clone()), &json!({ "key": key, "value": value }))
+                .await
+                .expect_err("a value of the wrong shape is not written");
+            let text = error.to_string();
+            assert!(
+                text.contains(key),
+                "the refusal has to name the key it refused: {text}"
+            );
+            assert!(
+                text.contains(needle),
+                "`{key}` refused without saying what it takes ({needle}): {text}"
+            );
+        }
+        assert!(desk.changes().is_empty(), "{:?}", desk.changes());
+
+        // The one that is not a shape: a theme is whatever the catalogue in
+        // force says, so the registry passes it and the desk decides.
+        set(
+            Some(desk.clone()),
+            &json!({ "key": "ui.theme", "value": "mine-from-themes-dir" }),
+        )
+        .await
+        .expect("a theme name is the desk's to refuse");
+        assert_eq!(desk.changes().len(), 1);
+    }
+
+    /// The answer is what closes the loop for the model: the key, its value,
+    /// the file, and when the change is felt.
+    #[tokio::test]
+    async fn a_good_call_says_what_was_saved_where_and_when_it_applies() {
+        let desk = Arc::new(Writer::default());
+        let answer = set(
+            Some(desk.clone()),
+            &json!({ "key": "ui.skills_enabled", "value": false }),
+        )
+        .await
+        .expect("a switch is a switch");
+        assert!(answer.contains("ui.skills_enabled"), "{answer}");
+        assert!(answer.contains("false"), "{answer}");
+        assert!(
+            answer.contains("/home/ana/.blazer/client.toml"),
+            "the answer names the file in force: {answer}"
+        );
+        assert!(
+            answer.contains("next turn"),
+            "`ui.skills_enabled` is read at the next turn, and the answer says so: {answer}"
+        );
+        assert_eq!(
+            desk.changes(),
+            vec![Change {
+                key: "ui.skills_enabled".into(),
+                value: Some(json!(false)),
+            }]
+        );
+    }
+
+    /// A call that names no value is refused, not read as «remove it»: a
+    /// missing argument and a null one are one keystroke apart, and only one of
+    /// them was meant.
+    #[tokio::test]
+    async fn a_call_with_no_value_is_refused_instead_of_removing_the_key() {
+        let desk = Arc::new(Writer::default());
+        let error = set(Some(desk.clone()), &json!({ "key": "recap.model" }))
+            .await
+            .expect_err("no value is not «remove the key»");
+        let text = error.to_string();
+        assert!(text.contains("recap.model"), "{text}");
+        assert!(
+            text.contains("null"),
+            "the refusal says how to remove it: {text}"
+        );
+        assert!(desk.changes().is_empty(), "{:?}", desk.changes());
+    }
+
+    /// `null` forgets the key, which is how a person undoes an override; the
+    /// answer says the default is back rather than «= null».
+    #[tokio::test]
+    async fn a_null_value_removes_the_key_and_says_so() {
+        let desk = Arc::new(Writer::default());
+        let answer = set(
+            Some(desk.clone()),
+            &json!({ "key": "recap.model", "value": null }),
+        )
+        .await
+        .expect("removing is a change");
+        assert!(answer.contains("removed"), "{answer}");
+        assert!(!answer.contains("= null"), "{answer}");
+        assert_eq!(desk.changes()[0].value, None);
+    }
+
+    /// The desk re-validates with the real reader, and its refusal is the
+    /// model's answer: nothing was written, and the sentence says why.
+    #[tokio::test]
+    async fn the_desks_refusal_reaches_the_model() {
+        let desk = Writer::refusing(
+            "`/home/ana/.blazer/client.toml` does not parse: expected `]`. Nothing was changed.",
+        );
+        let error = set(Some(desk), &json!({ "key": "ui.theme", "value": "latte" }))
+            .await
+            .expect_err("a file that does not parse is not overwritten");
+        let text = error.to_string();
+        assert!(text.contains("does not parse"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
+    }
+
+    /// The preview comes from the desk, and it is the same `Change` the write
+    /// would carry: a card that previewed one thing and saved another is worse
+    /// than no card.
+    #[tokio::test]
+    async fn the_preview_is_the_desks_and_carries_the_change() {
+        let desk = Arc::new(Writer::default());
+        let shown = preview(
+            Some(desk.clone()),
+            &json!({ "key": "ui.theme", "value": "latte" }),
+        )
+        .await
+        .expect("a diff to paint");
+        assert!(
+            shown.lines.iter().any(|line| line.starts_with('+')),
+            "{shown:?}"
+        );
+        assert_eq!(
+            desk.previewed.lock().unwrap().clone(),
+            vec![Change {
+                key: "ui.theme".into(),
+                value: Some(json!("latte")),
+            }]
+        );
+        assert!(
+            desk.changes().is_empty(),
+            "previewing is not writing: {}",
+            desk.changes().len()
+        );
+    }
+
+    /// A desk that only reads keeps answering `read_config` and refuses to
+    /// write, which is what §2.7 asks for in the runtimes that have none.
+    #[tokio::test]
+    async fn a_desk_with_no_writer_refuses_a_change() {
+        let answer = set(None, &json!({ "key": "ui.theme", "value": "latte" }))
+            .await
+            .expect("an answer, not an error");
+        assert_eq!(answer, NOT_A_CONFIG_DESK_TO_WRITE);
+        assert!(preview(None, &json!({ "key": "ui.theme" })).await.is_none());
     }
 }

@@ -560,7 +560,22 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
             | ToolType::GithubWrite
             | ToolType::StorageWrite
             | ToolType::ContactsWrite
+            // Writing one of Blazer's own settings (lote 135c). It is the
+            // person's own screen, model and reports: the design's §2.5 puts
+            // it here so no `allow` rule and no mode can skip the question,
+            // `yolo` included. A child cannot ask, so it is refused there
+            // instead (`subagent_policy`), and `swarm` — a mode with nobody in
+            // it to answer — refuses it too (`swarm_refuses`).
+            | ToolType::SetConfig
     )
+}
+
+/// The tools a `swarm` turn refuses instead of asking: the mode hands every
+/// call through with no approval (`allows_tool_without_host_approval_for`), and
+/// a configuration change nobody saw is exactly what this lot exists to
+/// prevent. Pure, so the refusal is testable without building an agent.
+pub(crate) fn swarm_refuses(tool_type: &ToolType) -> bool {
+    matches!(tool_type, ToolType::SetConfig)
 }
 
 /// Whether a call asks a person, once the person's own rules are counted.
@@ -2138,6 +2153,15 @@ impl Agent {
                     ),
                 )
             }
+            // Lote 135c: `swarm` runs with nobody to ask, and `set_config` has
+            // no other way to happen. Refused with a sentence, not with a
+            // question nobody will read.
+            PermissionMode::Swarm if swarm_refuses(tool_type) => Some(format!(
+                "'{}' is not available in this turn: it always asks the person first, and a \
+                 swarm turn has nobody to answer. Do your job with what you have and say in \
+                 your report which setting would have helped.",
+                tool_name
+            )),
             _ => None,
         }
     }
@@ -11467,6 +11491,7 @@ mod subagent_result_tests {
                 args: serde_json::json!({}),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
             },
             AgentMessage::ResponseChunk("Found 2 files: a.txt, b.txt.".into()),
         ];
@@ -11875,6 +11900,111 @@ mod approval_gating_tests {
         // No rule: the mode decides.
         assert!(approval_with_rules(true, &RuleVerdict::None, false));
         assert!(!approval_with_rules(false, &RuleVerdict::None, false));
+    }
+
+    /// Lote 135c. The design's §2.5, cell by cell: `set_config` asks in every
+    /// mode a person can be in — the web's blanket allow and `yolo` included —
+    /// because a `allow` rule cannot skip the fixed list and `auto` never hands
+    /// it to the reviewer. `plan` and `swarm` are the two that refuse instead of
+    /// asking, and each has its own test below.
+    #[test]
+    fn set_config_asks_every_time_even_where_nothing_else_asks() {
+        assert!(
+            always_requires_approval(&ToolType::SetConfig),
+            "the fixed list is what makes every mode ask"
+        );
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
+        ] {
+            for web in [false, true] {
+                assert!(
+                    !allows_tool_without_host_approval_pure(
+                        &ToolType::SetConfig,
+                        &mode,
+                        web,
+                        /* auto_approve_read_only */ true,
+                    ),
+                    "set_config must ask in {mode:?} (web: {web})"
+                );
+            }
+        }
+        // The reading half is the opposite, on purpose: reading your own
+        // settings is not a decision.
+        assert!(!always_requires_approval(&ToolType::ReadConfig));
+    }
+
+    /// A person's `allow` rule is a shortcut for what the mode would have
+    /// asked. It is not a shortcut for the fixed list: a setting changed by a
+    /// rule nobody re-read is the surprise this lot exists to prevent.
+    #[test]
+    fn an_allow_rule_does_not_skip_the_question() {
+        use blazer_common::permission_rules::RuleVerdict;
+        let allow = RuleVerdict::Allow("set_config".into());
+        assert!(
+            approval_with_rules(true, &allow, always_requires_approval(&ToolType::SetConfig)),
+            "an `allow` rule skipped the question set_config always asks"
+        );
+        // And the same rule does skip it for a tool that is not on the list.
+        assert!(!approval_with_rules(
+            true,
+            &allow,
+            always_requires_approval(&ToolType::ReadConfig)
+        ));
+    }
+
+    /// `plan` is read-only by construction: it does not ask, it refuses, and
+    /// the refusal is the mode's own sentence.
+    #[test]
+    fn plan_refuses_set_config_instead_of_asking() {
+        let allowed_by_mode = allows_tool_without_host_approval_pure(
+            &ToolType::SetConfig,
+            &PermissionMode::Plan,
+            false,
+            false,
+        );
+        assert!(
+            !plan_allows(allowed_by_mode, None),
+            "plan let a configuration change through"
+        );
+        // The reading half still goes through: looking is what plan does.
+        assert!(plan_allows(
+            allows_tool_without_host_approval_pure(
+                &ToolType::ReadConfig,
+                &PermissionMode::Plan,
+                false,
+                false
+            ),
+            None
+        ));
+    }
+
+    /// `swarm` passes everything through, but the fixed list is read first, so
+    /// what that mode produces here is a *question* — and a swarm turn has
+    /// nobody to answer it. The refusal has to be its own rule, or the turn
+    /// waits for ever on a card no one will see.
+    #[test]
+    fn swarm_refuses_set_config_because_nobody_can_answer() {
+        assert!(
+            !allows_tool_without_host_approval_pure(
+                &ToolType::SetConfig,
+                &PermissionMode::Swarm,
+                false,
+                false
+            ),
+            "the fixed list is read before the mode, so swarm asks too"
+        );
+        assert!(
+            swarm_refuses(&ToolType::SetConfig),
+            "a swarm turn must refuse set_config, not run it unasked"
+        );
+        // Only that one: a coordinator still reads settings, and still writes
+        // files it needs.
+        assert!(!swarm_refuses(&ToolType::ReadConfig));
+        assert!(!swarm_refuses(&ToolType::WriteFile));
     }
 
     #[test]

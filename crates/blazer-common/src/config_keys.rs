@@ -713,6 +713,12 @@ mod tests {
             "ui.theme.dark",
             "connection",
             "connection.model",
+            // The conversation's own pair is never a setting the agent writes:
+            // `/model` and `/provider` are the person's, and §6.2 of the design
+            // answered «only the numbers».
+            "connection.provider",
+            "connection.base_url",
+            "connection.mode",
             "connection.model_context_sizes",
             "workloads",
             "workloads.direct.title",

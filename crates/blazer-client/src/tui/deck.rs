@@ -1030,6 +1030,7 @@ mod tests {
             tool_name: "bash".into(),
             args: serde_json::json!({"command": "ls"}),
             risk_warning: None,
+            preview: None,
         });
         let mut child = TuiSessionState::new("child".into());
         child.agent_host_tx = Some(child_tx);

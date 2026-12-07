@@ -234,6 +234,8 @@ mod clipboard;
 mod command_families;
 mod config_desk;
 pub(crate) mod config_paths;
+/// One key of a TOML file, changed without rewriting the file (lote 135c).
+mod config_toml;
 mod image_utils;
 mod list_filter;
 mod list_view;
@@ -591,6 +593,15 @@ pub struct App {
     /// reaches the theme and the language on the next tick instead of the next
     /// run. See `settings_watch`.
     settings_watch: settings_watch::SettingsWatch,
+
+    /// The settings `set_config` has written, waiting to be said in the chat.
+    ///
+    /// A queue shared with the desk (`config_desk::ClientDesk`) rather than a
+    /// channel: the tool runs inside the agent's task, the chat belongs to this
+    /// struct, and the tick that empties this is the same one that re-reads
+    /// `client.toml` (lote 135c).
+    pub(crate) pending_config_applied:
+        std::sync::Arc<std::sync::Mutex<Vec<blazer_common::config_change::Applied>>>,
 
     // Animation state
     //
@@ -1184,6 +1195,7 @@ impl Default for App {
             active_theme_name,
             lang: i18n::resolve_lang(),
             settings_watch: settings_watch::SettingsWatch::prime(),
+            pending_config_applied: Default::default(),
             cursor_blink_on: true,
             anim_epoch: Instant::now(),
             last_stream_text_at: None,
@@ -2856,7 +2868,9 @@ impl App {
             // Lote 135b: where `read_config` reads the person's own settings
             // from. The file is resolved on every call, so a project
             // `blazer-client.toml` is seen the turn after it appears.
-            .config_keys_desk(Arc::new(crate::tui::config_desk::ClientDesk));
+            .config_keys_desk(Arc::new(crate::tui::config_desk::ClientDesk::announcing(
+                self.pending_config_applied.clone(),
+            )));
         // A model that cannot see delegates to a vision helper: when the
         // vision row resolves, install the runtime so the builder's
         // `filter_image_analysis_tool` gate (helper configured + model blind)
@@ -4461,6 +4475,7 @@ mod swarm_panel_visibility_tests {
                 tool_name: "bash".into(),
                 args: serde_json::json!({}),
                 risk_warning: None,
+                preview: None,
             });
         assert!(sub_agent_panel_is_live(&s));
         s.pending_approvals.clear();

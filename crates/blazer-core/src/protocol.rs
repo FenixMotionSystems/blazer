@@ -155,6 +155,11 @@ pub enum AgentMessage {
         requires_approval: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         risk_warning: Option<String>,
+        /// The diff a `set_config` would make (lote 135c), computed before the
+        /// question so the card paints the lines that change instead of the
+        /// call's JSON. `None` for every other tool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<blazer_common::config_change::Preview>,
     },
 
     /// A call the turn decided not to run (refused, or stopped before it

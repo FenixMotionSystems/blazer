@@ -513,6 +513,12 @@ pub enum ToolType {
     /// and a tool that sometimes writes is not a read.
     ReadConfig,
 
+    /// Write one of Blazer's own settings, by key. One key per call, from the
+    /// list `read_config` prints. It asks the person every time, in every
+    /// mode, and `plan` and `swarm` refuse it instead: writing configuration
+    /// is a decision, and a decision needs somebody to make it.
+    SetConfig,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -651,6 +657,7 @@ impl ToolType {
             Self::KnowledgeSearch => "knowledge_search",
             Self::KnowledgeRead => "knowledge_read",
             Self::ReadConfig => "read_config",
+            Self::SetConfig => "set_config",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -817,6 +824,7 @@ impl ToolType {
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
             "read_config" | "ReadConfig" => Some(Self::ReadConfig),
+            "set_config" | "SetConfig" => Some(Self::SetConfig),
             _ => None,
         }
     }
@@ -1017,6 +1025,7 @@ impl ToolType {
             Self::KnowledgeSearch => "Find WHERE something is documented in the project's knowledge base. Semantic search over document chunks; returns each chunk with the document it came from. Treat the result as a set of leads, not as the answer: when a chunk looks right, open the whole document with knowledge_read, because a chunk is a fragment and the section that actually answers you may be next to it. Two failure modes worth knowing — summaries and overview tables rank BELOW specific passages, so a broad question ('what kinds of X exist') often needs a higher top_k than a narrow one; and an exact identifier you already know (a filename, a format, an error string) is usually found faster with grep than with this tool. Finding nothing is not evidence the project lacks it: say so rather than concluding it does not exist.",
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
             Self::ReadConfig => "Read Blazer's own settings: the closed list of keys it may change, each one's current value, the file it lives in, and whether it takes effect now, next turn or at restart. A key outside that list is edited by hand, and no credential ever comes back.",
+            Self::SetConfig => "Change one of Blazer's own settings, by key. One key per call, from the list read_config prints; a null value removes the key and puts the built-in default back. The person sees a diff and says yes first, every time. Credentials, the permission rules that loosen anything and the permission mode itself are refused. The change applies at once, or at the next turn, exactly as the key says.",
         }
     }
 
@@ -1151,6 +1160,7 @@ impl ToolType {
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
             Self::ReadConfig => "🧾",
+            Self::SetConfig => "🔧",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -1244,6 +1254,9 @@ impl ToolType {
                 | Self::WorkspaceGuide // action=edit rewrites the workspace's WORKSPACE.md
                 | Self::WorkspacePutAttachment
                 | Self::ArtifactPublish
+                // A setting is written where a reader picks it up at once: the
+                // interface, the next turn, or the next start-up (lote 135c).
+                | Self::SetConfig
                 |                 Self::SubAgent
                 | Self::SubAgentInject
                 | Self::SubAgentResume
@@ -1490,6 +1503,7 @@ impl ToolType {
             Self::KnowledgeSearch,
             Self::KnowledgeRead,
             Self::ReadConfig,
+            Self::SetConfig,
         ]
     }
 
@@ -4026,6 +4040,20 @@ impl ToolType {
                 },
                 "required": []
             }),
+            Self::SetConfig => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "One key, exactly as read_config prints it, holes filled (`ui.theme`, `recap.model`, `connection.model_context_sizes.qwen4`). One key per call."
+                    },
+                    "value": {
+                        "description": "The new value: true/false for a switch, a whole number for a budget, a word or a name for the rest. Null removes the key and puts the built-in default back.",
+                        "type": ["boolean", "integer", "string", "null"]
+                    }
+                },
+                "required": ["key"]
+            }),
         }
     }
 
@@ -4642,6 +4670,7 @@ impl ToolType {
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
             Self::ReadConfig => "keys?: [str]",
+            Self::SetConfig => "key: str, value: bool|int|str|null",
             Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str}] (min 1) — creates/returns a swarm_id",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -4786,6 +4815,7 @@ impl ToolType {
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
             Self::ReadConfig => "keys?: [str]",
+            Self::SetConfig => "key: str, value: bool|int|str|null",
             Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -4976,9 +5006,11 @@ impl ToolType {
             | Self::ActivateGoal
             | Self::ProposePlan
             | Self::OracleCall
-            // Reading the settings is the first step of setting one up: the
-            // closed list is what makes a `set_config` possible at all.
+            // Reading the settings is the first step of setting one up, and
+            // writing one is the second: the closed list is what makes a
+            // change possible at all (lotes 135b and 135c).
             | Self::ReadConfig
+            | Self::SetConfig
             | Self::Lsp => "setting things up",
             _ => "other",
         }
@@ -6410,6 +6442,49 @@ mod tests {
             assert!(
                 description.to_lowercase().contains(needle),
                 "read_config's description never says `{needle}`: {description}"
+            );
+        }
+    }
+
+    /// Lote 135c. `set_config` is the writing half of the pair, and the three
+    /// classifications that matter are the opposite of the reading half's: it
+    /// is not a read, it is destructive, and it is the surface's own tool —
+    /// never the server's, even in server mode (AGENTS.md: the TUI executes
+    /// its own tools, on the person's machine).
+    #[test]
+    fn set_config_roundtrips_and_is_not_a_read() {
+        let tool = ToolType::SetConfig;
+        assert_eq!(tool.name(), "set_config");
+        assert_eq!(ToolType::from_name("set_config"), Some(tool.clone()));
+        assert_eq!(
+            serde_json::from_str::<ToolType>("\"set_config\"").unwrap(),
+            tool
+        );
+        assert!(!tool.is_read_only(), "writing a setting is not reading");
+        assert!(tool.is_destructive(), "it writes a file the interface reads");
+        assert!(
+            !tool.is_server_side(),
+            "the desk is the surface's: this tool writes the person's own files"
+        );
+        assert!(
+            ToolType::all().contains(&tool),
+            "set_config is missing from all()"
+        );
+
+        // One key per call, and the key is the one required argument: a call
+        // that names none cannot be previewed and cannot be approved.
+        let schema = tool.parameters_schema();
+        assert!(schema["properties"]["key"].is_object());
+        assert!(schema["properties"]["value"].is_object());
+        assert_eq!(schema["required"], serde_json::json!(["key"]));
+
+        // What a text-mode prompt reads: that it changes one thing, that the
+        // person says yes, and that a credential is not on the menu.
+        let description = tool.description().to_lowercase();
+        for needle in ["one key", "diff", "credential"] {
+            assert!(
+                description.contains(needle),
+                "set_config's description never says `{needle}`: {description}"
             );
         }
     }

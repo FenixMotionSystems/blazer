@@ -856,6 +856,7 @@ mod tests {
                 args: serde_json::json!({"command": "cargo publish"}),
                 requires_approval: true,
                 risk_warning: None,
+                preview: None,
             },
         );
     }

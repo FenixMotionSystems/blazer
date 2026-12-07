@@ -266,6 +266,7 @@ mod tests {
                 args: serde_json::json!({ "path": "a" }),
                 requires_approval: false,
                 risk_warning: None,
+                preview: None,
                 session_id: "s1".into(),
             }],
         };
