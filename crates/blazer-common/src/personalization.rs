@@ -4,8 +4,8 @@
 //! This is what ChatGPT calls «Personalización» and Claude calls «las
 //! instrucciones de Tu Claude»: the one place where a person says «responde
 //! siempre en español» or «soy técnico, sé directo», instead of the program
-//! guessing it. The lote 148 guessed (a language detector in the loop) and
-//! Javiju forbade it: in the open repository nothing decides for the person,
+//! guessing it. The lote 148 guessed instead — a language detector in the loop —
+//! and it was thrown out: in the open repository nothing decides for the person,
 //! and nothing here is stored per account or per machine — it is the person's,
 //! written by them, in their own config.
 //!

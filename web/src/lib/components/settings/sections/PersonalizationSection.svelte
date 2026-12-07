@@ -3,8 +3,8 @@
   //
   // Lo que ChatGPT llama «Personalización»: quién eres, qué le pides al agente y
   // con qué tono. No hay ninguna pantalla que decida por ti — el lote 148 puso
-  // un detector de idioma en el bucle y Javiju lo prohibió: en el repositorio
-  // abierto nada adivina por la persona.
+  // un detector de idioma en el bucle y se quitó: en el repositorio abierto nada
+  // adivina por la persona.
   //
   // Guarda el bloque entero, vacío incluido: un campo en blanco es «borrado», y
   // el servidor lo dice no escribiendo la clave (`personalizationBody`).
