@@ -1139,10 +1139,18 @@ fn openai_tools_to_native(tools: &[serde_json::Value]) -> Vec<blazer_common::llm
                 .and_then(|value| value.as_str())
                 .unwrap_or("")
                 .to_string();
-            let parameters = function
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            // The definitions arrive as the client built them, straight from
+            // `parameters_schema()`. A relay is the other path to a native tool
+            // call, so it gets the same wire shape the agent loop sends —
+            // without it, a TUI in server mode pointed at a local llama-server
+            // would lose `web_fetch`'s arguments the same way the web chat did
+            // (lote 154).
+            let parameters = blazer_common::llm::wire_parameters(
+                function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+            );
             Some(blazer_common::llm::NativeToolDef {
                 name,
                 description,

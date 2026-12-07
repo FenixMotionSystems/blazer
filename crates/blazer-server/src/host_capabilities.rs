@@ -1809,6 +1809,95 @@ mod tests {
         );
     }
 
+    /// Does the schema ask for `key`? At the root, or inside one of the
+    /// alternatives it keeps — the wire moves a root `anyOf` under `allOf`
+    /// (`blazer_common::llm::wire_parameters`), so the requirement is one
+    /// level down as often as it is at the top.
+    fn schema_asks_for(schema: &Value, key: &str) -> bool {
+        let at_root = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|item| item.as_str() == Some(key)));
+        at_root
+            || ["allOf", "anyOf", "oneOf"].iter().any(|branch_key| {
+                schema
+                    .get(branch_key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|branches| branches.iter().any(|b| schema_asks_for(b, key)))
+            })
+    }
+
+    /// Lote 154 (07-12 02:18, production): in the web chat against a local
+    /// llama-server, `web_fetch` and `web_search` were called over and over
+    /// with `arguments: {}` — "Missing 'url' argument", "Missing 'query'
+    /// argument" — while `workspace_exec` kept its arguments in the *same*
+    /// session. The model was not confused; the grammar was. Both schemas
+    /// asked for their argument through a root `anyOf` ("url or urls"), and
+    /// llama.cpp turns a root alternative into a tool-call grammar that admits
+    /// nothing else than the empty object. `youtube_search` had the same shape
+    /// and the same fate.
+    ///
+    /// What this holds: the list the web chat offers, as it goes out on the
+    /// wire, names its arguments and asks for them.
+    #[test]
+    fn the_web_chat_offers_web_fetch_and_web_search_with_their_arguments() {
+        let offered: Vec<ToolType> = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            true,
+            false,
+            false,
+            &[],
+            false,
+        )
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(|id| id.as_str()))
+        .filter_map(ToolType::from_name)
+        .collect();
+        let wire = |name: &str| {
+            let tool = offered
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not offered by the web chat"));
+            blazer_common::llm::NativeToolDef::from_tool_type(tool).parameters
+        };
+
+        let fetch = wire("web_fetch");
+        assert_eq!(fetch["properties"]["url"]["type"], "string");
+        assert!(
+            schema_asks_for(&fetch, "url"),
+            "web_fetch arrives without asking for url: {fetch}"
+        );
+        let search = wire("web_search");
+        assert_eq!(search["properties"]["query"]["type"], "string");
+        assert!(
+            schema_asks_for(&search, "query"),
+            "web_search arrives without asking for query: {search}"
+        );
+
+        // The whole list, not just the two that were reported: every tool the
+        // chat offers has to name its arguments, and none may ask for them
+        // through the shape that a local grammar cannot express.
+        for tool in &offered {
+            let params = blazer_common::llm::NativeToolDef::from_tool_type(tool).parameters;
+            for key in ["anyOf", "oneOf"] {
+                assert!(
+                    params.get(key).is_none(),
+                    "{} goes out with a root {key}: {params}",
+                    tool.name()
+                );
+            }
+            assert!(
+                params["properties"]
+                    .as_object()
+                    .is_some_and(|properties| !properties.is_empty()),
+                "{} is offered with no properties at all: {params}",
+                tool.name()
+            );
+        }
+    }
+
     // Phase 4 vision: render_pdf_pages must be gated on a vision path. With no
     // vision route it is hidden (and the model falls back to `ocr`); with one it
     // is exposed. Mirrors the image_analysis gate.
