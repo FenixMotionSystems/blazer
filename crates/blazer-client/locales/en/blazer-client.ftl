@@ -65,6 +65,18 @@ status-row-config = Config
 status-row-notices = Notices
 status-notices-on = on · [notify] desktop = false turns them off
 status-notices-off = off in [notify] desktop
+status-row-person = Person
+# The person's own instructions and tone (lote 156): the row says what the next
+# turn will carry, read from the same place the prompt reads it.
+status-person-none = no instructions and no tone
+status-person-instructions = instructions written ({ $chars } characters)
+status-person-instructions-none = no instructions
+status-person-tone = tone: { $tone }
+status-person-tone-default = default
+status-person-axis-warmth = warmth
+status-person-axis-enthusiasm = enthusiasm
+status-person-axis-emoji = emoji
+status-person-axis-structure = headings and lists
 status-row-folder = Folder
 status-row-session = Session
 status-row-context = Context

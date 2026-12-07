@@ -100,6 +100,10 @@ pub struct StatusReport {
     /// The server's pieces, as `/api/capabilities` last published them (design
     /// 07-12, §5 step 2). Empty in direct mode: there are no pieces to name.
     pub pieces: Vec<super::server_pieces::ServerPiece>,
+    /// What the person wrote about themselves and the tone they chose (lote
+    /// 156), as the next turn will carry it. `None` is «nothing written», which
+    /// is also what an installation that never opened the page has.
+    pub person: Option<blazer_common::personalization::Personalization>,
 }
 
 #[derive(Clone)]
@@ -303,7 +307,38 @@ impl App {
             } else {
                 Vec::new()
             },
+            // The same reader the next turn's prompt uses, so the portrait
+            // cannot claim a person that the turn will not carry.
+            person: Self::personalization(),
         }
+    }
+}
+
+/// The tone of `/status`'s person row: `calidez+, emoji−`, or `por defecto`.
+///
+/// The axis names are translated and the direction is the sign every language
+/// reads the same way; a sentence per axis would turn one row into four lines
+/// of portrait, which is not what somebody asks `/status` for.
+fn tone_words(
+    person: &blazer_common::personalization::Personalization,
+    lang: &unic_langid::LanguageIdentifier,
+) -> String {
+    use blazer_common::personalization::{Axis, ToneAxis};
+    let mut parts = Vec::new();
+    for axis in ToneAxis::ALL {
+        let direction = person.tone.axis(axis);
+        let sign = match direction {
+            Axis::Default => continue,
+            Axis::Less => "−",
+            Axis::More => "+",
+        };
+        let key = format!("status-person-axis-{}", axis.key());
+        parts.push(format!("{}{sign}", i18n::t_simple(lang, &key)));
+    }
+    if parts.is_empty() {
+        i18n::t_simple(lang, "status-person-tone-default").to_string()
+    } else {
+        parts.join(", ")
     }
 }
 
@@ -471,6 +506,40 @@ fn build_status_lines(
     lines.push(Line::from(vec![
         key(&t("status-row-notices")),
         Span::styled(notices, dim),
+    ]));
+    // Lote 156: what the person wrote about themselves and the tone they
+    // chose, as the next turn will carry it. Without it the row says so, because
+    // a portrait that stays silent reads as «there is nothing of the sort».
+    let person_line = match &report.person {
+        None => t("status-person-none"),
+        Some(person) => {
+            let instructions = match person.instructions_text() {
+                Some(text) => i18n::t(
+                    lang,
+                    "status-person-instructions",
+                    &[("chars", &text.chars().count().to_string())],
+                )
+                .to_string(),
+                None => t("status-person-instructions-none"),
+            };
+            let tone = i18n::t(
+                lang,
+                "status-person-tone",
+                &[("tone", &tone_words(person, lang))],
+            )
+            .to_string();
+            let mut line = String::new();
+            if let Some(nickname) = person.nickname_text() {
+                line.push_str(nickname);
+                line.push_str(" · ");
+            }
+            line.push_str(&format!("{instructions} · {tone}"));
+            line
+        }
+    };
+    lines.push(Line::from(vec![
+        key(&t("status-row-person")),
+        Span::styled(person_line, dim),
     ]));
     lines.push(Line::from(vec![
         key(&t("status-row-folder")),
@@ -955,6 +1024,52 @@ mod tests {
         assert!(
             screen.contains("off in [notify] desktop"),
             "the switch as it stands: {screen}"
+        );
+    }
+
+    /// Lote 156: `/status` says whether the person wrote anything — their
+    /// nickname, how long their instructions are and which tone axes carry an
+    /// opinion — and says plainly when they wrote nothing, because a silent row
+    /// reads as «there is nothing of the sort» rather than «you have not set
+    /// it». The path is the thread-local test override: the person's own config
+    /// must never decide whether this passes.
+    #[test]
+    fn the_status_modal_says_what_the_person_asked_of_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[ui]\ntheme = \"default\"\n").unwrap();
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_en();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 100, 45);
+        assert!(screen.contains("Person"), "the row: {screen}");
+        assert!(
+            screen.contains("no instructions and no tone"),
+            "nothing written must say so: {screen}"
+        );
+
+        std::fs::write(
+            &path,
+            "[ui]\ntheme = \"default\"\n\n[person]\nnickname = \"Javi\"\n\
+             instructions = \"Always answer in Spanish.\"\n\n[person.tone]\n\
+             warmth = \"more\"\nemoji = \"less\"\n",
+        )
+        .unwrap();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 110, 45);
+        assert!(screen.contains("Javi"), "the nickname: {screen}");
+        assert!(
+            screen.contains("instructions written (25 characters)"),
+            "the instructions, counted: {screen}"
+        );
+        assert!(screen.contains("warmth+"), "the tone: {screen}");
+        assert!(screen.contains("emoji−"), "the tone: {screen}");
+        assert!(
+            !screen.contains("no instructions and no tone"),
+            "the row still says nothing was written: {screen}"
         );
     }
 

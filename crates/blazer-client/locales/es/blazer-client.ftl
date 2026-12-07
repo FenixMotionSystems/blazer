@@ -64,6 +64,18 @@ status-row-config = Config
 status-row-notices = Avisos
 status-notices-on = activados · [notify] desktop = false los apaga
 status-notices-off = apagados en [notify] desktop
+status-row-person = Persona
+# La persona se escribió sus instrucciones y su tono (lote 156): la fila dice lo
+# que el turno siguiente va a llevar, leído del mismo sitio que el prompt.
+status-person-none = sin instrucciones ni tono
+status-person-instructions = instrucciones escritas ({ $chars } caracteres)
+status-person-instructions-none = sin instrucciones
+status-person-tone = tono: { $tone }
+status-person-tone-default = por defecto
+status-person-axis-warmth = calidez
+status-person-axis-enthusiasm = entusiasmo
+status-person-axis-emoji = emoji
+status-person-axis-structure = encabezados y listas
 status-row-folder = Carpeta
 status-row-session = Sesión
 status-row-context = Contexto

@@ -222,6 +222,13 @@ const PROFILE_SECTIONS: &[(&str, &str)] = &[
         "## Where this runs: Blazer server",
         "prompts/profiles/execution/server.md",
     ),
+    // Lote 156: the block a person wrote for themselves. It is not a file in
+    // `prompts/`: it is built from their config, and naming its source there
+    // is the honest answer to «where does this weight come from».
+    (
+        "## The person's instructions",
+        "la persona (blazer-common/src/personalization.rs)",
+    ),
 ];
 
 /// `base.md` part by part: its own headings, which are the sections a person

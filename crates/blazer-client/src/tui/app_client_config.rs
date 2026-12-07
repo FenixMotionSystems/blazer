@@ -203,6 +203,9 @@ impl App {
                 // `$BLAZER_HOME/dictation/`, and the default key is Ctrl+Space.
                 // A new file has nothing to freeze.
                 dictation: None,
+                // Absent: a person who has not written their instructions gets
+                // the prompt every installation had before lote 156.
+                person: None,
             }
         };
         Ok((path.to_path_buf(), config))
@@ -804,6 +807,46 @@ mod omen_alpha_tests {
 #[cfg(test)]
 mod prompt_profile_tests {
     use super::*;
+
+    /// Lote 156: `[person]` of the file in force is the block the next turn
+    /// carries, read through the same function the turn calls, and a file
+    /// without it is the prompt this lote found.
+    #[test]
+    fn the_person_in_the_file_is_the_block_the_turn_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[ui]\ntheme = \"default\"\n").unwrap();
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+
+        assert!(
+            App::personalization().is_none(),
+            "a file with no [person] is nothing written"
+        );
+        let plain = blazer_common::build_system_prompt_with_workspace(
+            &App::current_prompt_profile(),
+            None,
+        );
+        assert!(!plain.contains("The person's instructions"), "{plain}");
+
+        std::fs::write(
+            &path,
+            "[person]\ninstructions = \"Always answer in Spanish.\"\nnickname = \"Javi\"\n",
+        )
+        .unwrap();
+        let profile = App::current_prompt_profile();
+        assert!(profile.personalization.is_some(), "the file was not read");
+        let prompt = blazer_common::build_system_prompt_with_workspace(&profile, None);
+        assert!(
+            prompt.contains("Always answer in Spanish."),
+            "the person's words never reached the turn:\n{prompt}"
+        );
+        assert!(prompt.contains("- They go by Javi."), "{prompt}");
+
+        // An empty table is the same as no table at all.
+        std::fs::write(&path, "[person]\ninstructions = \"  \"\n").unwrap();
+        assert!(App::personalization().is_none());
+    }
 
     /// Server mode only relays the LLM call; every tool still runs in the TUI,
     /// so the prompt must be the same one as in direct mode. It used to grow a

@@ -13,6 +13,12 @@ import { authorizeUrlFrom, oauthStartPath } from '$lib/mcpOAuth';
 import { parseSkillsSettings } from '$lib/skillsSettings';
 import { parseCoauthorSetting } from '$lib/coauthorSettings';
 import {
+  emptyPersonalization,
+  parsePersonalization,
+  personalizationBody,
+  type Personalization,
+} from '$lib/personalization';
+import {
   errorFromBody,
   parseGenerationModels,
   type GenerationModels,
@@ -86,6 +92,17 @@ export const settingsData = $state({
   coauthorFetched: false,
   coauthorBusy: false,
   coauthorError: null as string | null,
+
+  // Ajustes → Personalización (lote 156): the person's own instructions, who
+  // they are and the tone they chose. Empty until the server answers, and empty
+  // is also what a server that never had any says.
+  personalization: emptyPersonalization() as Personalization,
+  personalizationFile: null as string | null,
+  personalizationFetched: false,
+  personalizationBusy: false,
+  personalizationError: null as string | null,
+  /** The save went through, with the server's own value echoed back. */
+  personalizationSaved: false,
 
   mcpOverview: null as McpOverview | null,
   mcpLoading: false,
@@ -423,6 +440,52 @@ export async function setSkillsEnabled(enabled: boolean): Promise<void> {
   } finally {
     settingsData.skillsSettingsBusy = false;
   }
+}
+
+/** GET /api/settings/personalization — the block in force, and the file the
+ *  server keeps it in. */
+export async function fetchPersonalization(): Promise<void> {
+  settingsData.personalizationError = null;
+  try {
+    const res = await serverFetch('/api/settings/personalization');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const parsed = parsePersonalization(await res.json());
+    settingsData.personalization = parsed.personalization;
+    settingsData.personalizationFile = parsed.file;
+    settingsData.personalizationError = parsed.error;
+  } catch (e) {
+    settingsData.personalizationError = String(e);
+  } finally {
+    settingsData.personalizationFetched = true;
+  }
+}
+
+/** POST /api/settings/personalization — save the whole block. The answer is
+ *  echoed back: if the store write failed, the server says so and the page
+ *  shows what it still holds instead of claiming a setting that never took. */
+export async function savePersonalization(person: Personalization): Promise<boolean> {
+  settingsData.personalizationBusy = true;
+  settingsData.personalizationError = null;
+  settingsData.personalizationSaved = false;
+  let ok = false;
+  try {
+    const res = await serverFetch('/api/settings/personalization', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(personalizationBody(person)),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const parsed = parsePersonalization(await res.json());
+    settingsData.personalization = parsed.personalization;
+    settingsData.personalizationError = parsed.error;
+    ok = parsed.error === null;
+    settingsData.personalizationSaved = ok;
+  } catch (e) {
+    settingsData.personalizationError = String(e);
+  } finally {
+    settingsData.personalizationBusy = false;
+  }
+  return ok;
 }
 
 export async function fetchCoauthorSetting(): Promise<void> {

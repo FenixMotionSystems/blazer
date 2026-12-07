@@ -69,6 +69,12 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   generationFalIdPlaceholder: 'microsoft/mai-image-2.7',
   // The capabilities a piece turns on are named after the product they reach:
   // the brand is the word in both languages (pieces.ts, `piecesCapability_*`).
+  // A nickname is a person's own name, not a word to translate (lote 156): the
+  // example in the field is whatever the reader is called.
+  personNicknamePlaceholder: 'Javi',
+  // «Emoji» is spelled the same in both languages, and it is the word the
+  // interface already uses in Spanish.
+  personToneEmoji: 'Emoji',
   piecesCapability_youtube: 'YouTube',
   piecesCapability_github: 'GitHub',
   piecesCapability_figma: 'Figma',

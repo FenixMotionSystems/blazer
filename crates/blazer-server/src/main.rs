@@ -81,6 +81,7 @@ mod mcp_project;
 mod memory_api;
 mod ocr_handlers;
 mod permissions_handlers;
+mod personalization;
 mod pieces;
 mod push;
 mod relay;
@@ -2398,6 +2399,14 @@ async fn main() -> Result<()> {
             "/api/settings/coauthor",
             get(coauthor_settings::settings_get_handler)
                 .post(coauthor_settings::settings_update_handler),
+        )
+        // The person's own instructions and tone (lote 156): what the web's
+        // Personalización page writes and every prompt the server builds
+        // reads. One shape with the terminal's `[person]`.
+        .route(
+            "/api/settings/personalization",
+            get(personalization::settings_get_handler)
+                .post(personalization::settings_update_handler),
         )
         // Memory API (shared memory as virtual remote folder).
         .route("/api/memory", get(memory_api::index_handler))
@@ -8235,6 +8244,81 @@ mod recap_http_tests {
             serde_json::to_value(&reply).unwrap(),
             serde_json::json!({ "reason": "too_short" })
         );
+    }
+}
+
+/// Lote 156: the person's own instructions reach the prompt of every surface
+/// the server builds — the web chat's turn and a coder job, which are the two
+/// profiles this process constructs.
+///
+/// One test writes the store and reads both, because the store is one file in
+/// the process's own Blazer directory: two tests racing over it would be one
+/// test deleting what the other is about to read.
+#[cfg(test)]
+mod the_person_is_in_every_prompt {
+    use super::*;
+    use blazer_common::personalization::Personalization;
+
+    const WORDS: &str = "Always answer in Spanish.";
+
+    fn written_store() -> Personalization {
+        Personalization {
+            instructions: Some(WORDS.to_string()),
+            nickname: Some("Javi".to_string()),
+            ..Personalization::default()
+        }
+    }
+
+    fn a_config() -> Config {
+        let mut config = Config::default();
+        config.storage.worktrees_dir = tempfile::tempdir().unwrap().path().display().to_string();
+        config
+    }
+
+    #[test]
+    fn the_chat_and_the_coder_carry_the_persons_words() {
+        let _guard = crate::personalization::STORE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let path = Personalization::store_path().expect("a Blazer directory");
+        written_store().save_store_at(&path).expect("the store");
+
+        let config = a_config();
+        let (chat, _) = prompt_for(
+            &config,
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            PromptExecutionMode::Server,
+            None,
+            false,
+        );
+        assert!(chat.contains(WORDS), "the web chat has no person:\n{chat}");
+        assert!(chat.contains("## The person's instructions"), "{chat}");
+
+        // The coder's profile is built by its own function, so a job carries
+        // the same words — the surface a person may never see running.
+        let job = crate::coder::job_prompt_profile(
+            &config,
+            ClientSurface::Web,
+            PromptWorkload::Autonomous,
+        );
+        let job_prompt = blazer_common::build_system_prompt_with_options(&job, None, false);
+        assert!(
+            job_prompt.contains(WORDS),
+            "a coder job has no person:\n{job_prompt}"
+        );
+
+        // And with nothing written, the prompt is the one this lote found.
+        let _ = std::fs::remove_file(&path);
+        let (bare, _) = prompt_for(
+            &config,
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            PromptExecutionMode::Server,
+            None,
+            false,
+        );
+        assert!(!bare.contains("The person's instructions"), "{bare}");
     }
 }
 

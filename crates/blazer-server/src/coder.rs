@@ -666,16 +666,7 @@ async fn run_coder_job_pipeline(
     let surface = blazer_common::ClientSurface::Web;
     let workload = PromptWorkload::Autonomous;
 
-    let profile = blazer_common::PromptProfile {
-        assistant_name: state.config.agent.assistant_name.clone(),
-        surface,
-        workload,
-        execution_mode: PromptExecutionMode::Server,
-        additional_instructions: state.config.agent.system_prompt.clone(),
-        // The person's own words (lote 156). Read per job, so an edit in the
-        // web's Personalización page lands on the next job with no restart.
-        personalization: Some(blazer_common::personalization::Personalization::load_store()),
-    };
+    let profile = job_prompt_profile(&state.config, surface, workload);
     let system_prompt = build_system_prompt_with_workspace(&profile, Some(repo_dir.as_path()));
 
     let mut host_capabilities_manifest = build_host_capabilities_manifest(
@@ -1229,6 +1220,28 @@ fn git_auth_config(token: &str) -> (String, String) {
         "http.https://github.com/.extraHeader".to_string(),
         format!("Authorization: Basic {basic}"),
     )
+}
+
+/// The prompt profile a coder job starts from: the server's identity and its
+/// `[agent] system_prompt`, plus the person's own words (lote 156).
+///
+/// Read per job instead of once at start-up, so an edit in the web's
+/// Personalización page lands on the next job with no restart — the same rule
+/// the chat's `prompt_for` follows, and the reason both call
+/// [`Personalization::load_store`].
+pub(crate) fn job_prompt_profile(
+    config: &crate::config::Config,
+    surface: blazer_common::ClientSurface,
+    workload: PromptWorkload,
+) -> blazer_common::PromptProfile {
+    blazer_common::PromptProfile {
+        assistant_name: config.agent.assistant_name.clone(),
+        surface,
+        workload,
+        execution_mode: PromptExecutionMode::Server,
+        additional_instructions: config.agent.system_prompt.clone(),
+        personalization: Some(blazer_common::personalization::Personalization::load_store()),
+    }
 }
 
 #[cfg(test)]

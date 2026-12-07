@@ -33,6 +33,7 @@
   import PermissionsSection from './sections/PermissionsSection.svelte';
   import NotificationsSection from './sections/NotificationsSection.svelte';
   import CommitSignatureSection from './sections/CommitSignatureSection.svelte';
+  import PersonalizationSection from './sections/PersonalizationSection.svelte';
   import SpendSettings from './SpendSettings.svelte';
   import {
     settingsData,
@@ -44,6 +45,7 @@
     fetchSkills,
     fetchSkillsSettings,
     fetchGenerationModels,
+    fetchPersonalization,
     setSkillsEnabled,
     fetchMcpOverview,
     upsertMcpServer,
@@ -289,7 +291,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'generation' | 'general' | 'design' | 'signature' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'generation' | 'general' | 'design' | 'signature' | 'notifications' | 'personalization' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
   // An order that configures opens the section it configures (`/mode` →
   // Permisos, decided 02-12). Without one it reopens where the person was.
   const askedSection = app.modal?.type === 'settings' ? app.modal.section : undefined;
@@ -306,6 +308,7 @@
       { id: 'general'     as SettingsSection, label: 'General', group: 'Personal' },
       { id: 'signature'   as SettingsSection, label: copy.coauthorTitle, group: 'Personal' },
       { id: 'notifications' as SettingsSection, label: copy.notifySettingsTitle, group: 'Personal' },
+      { id: 'personalization' as SettingsSection, label: copy.personTitle, group: 'Personal' },
       { id: 'design'      as SettingsSection, label: 'Diseño', group: 'Personal' },
       { id: 'memory'      as SettingsSection, label: 'Memoria', group: 'Personal' },
       { id: 'skills'      as SettingsSection, label: 'Skills', group: 'Personal' },
@@ -359,6 +362,14 @@
   $effect(() => {
     if (activeSection === 'generation' && isServerMode && !settingsData.generationFetched) {
       fetchGenerationModels();
+    }
+  });
+
+  // Personalización (lote 156) vive en el servidor: su fichero es el que las
+  // conversaciones de la web y el coder leen en cada turno.
+  $effect(() => {
+    if (activeSection === 'personalization' && isServerMode && !settingsData.personalizationFetched) {
+      fetchPersonalization();
     }
   });
 
@@ -485,6 +496,10 @@
 
     {#if activeSection === 'notifications'}
       <NotificationsSection />
+    {/if}
+
+    {#if activeSection === 'personalization' && isServerMode}
+      <PersonalizationSection />
     {/if}
 
     {#if activeSection === 'assets' && isServerMode}
