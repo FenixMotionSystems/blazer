@@ -490,6 +490,20 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
             Style::default().fg(colour).add_modifier(Modifier::BOLD),
         ));
     }
+    // A file a Ctrl+click could not open says so here, next to the keys that do
+    // work: a click that opens nothing is otherwise indistinguishable from one
+    // that opened a window somewhere else (lote 152).
+    if let Some((line, tone)) = app.open_failed_footer() {
+        let colour = match tone {
+            crate::tui::app_dictation::Tone::Busy => theme.accent,
+            crate::tui::app_dictation::Tone::Warning => theme.warning,
+            crate::tui::app_dictation::Tone::Quiet => theme.fg_dim,
+        };
+        status_spans.push(Span::styled(
+            format!(" · {line} "),
+            Style::default().fg(colour).add_modifier(Modifier::BOLD),
+        ));
+    }
     // A second Esc cleans the message and the first one did nothing visible:
     // say so while the window lasts, or the double press is a secret.
     if app.esc_clear_is_armed() {

@@ -168,7 +168,32 @@ fn render_the_mode_line(
     }
 }
 
+/// Paint the frame, then tell it which cells are links.
+///
+/// The links (`[Image 1]` and the chips, lote 152) are never written into the
+/// text: a `Line`'s width counts characters, and the sequences are put into the
+/// byte stream by the backend instead (`rehome::Rehome`). What this leaves
+/// behind is two lists that cannot disagree — the cells a link covers, for the
+/// terminal, and the cells a Ctrl+click opens, for us.
 pub fn ui(f: &mut Frame, app: &mut App) {
+    app.marker_scopes.clear();
+    app.chip_links.clear();
+    app.ready_opens.clear();
+    app.open_regions.clear();
+    paint(f, app);
+    let links = crate::tui::open_with::frame_links(
+        f.buffer_mut(),
+        &app.marker_scopes,
+        &app.chip_links,
+        &app.ready_opens,
+    );
+    if let Ok(mut slot) = app.links.lock() {
+        *slot = links.spans;
+    }
+    app.open_regions = links.open;
+}
+
+fn paint(f: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 
     // P7d — the wheel dispatches by cursor position against these rects, so a

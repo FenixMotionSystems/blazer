@@ -390,6 +390,26 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .take(visible_count)
         .collect::<Vec<_>>();
     f.render_widget(Paragraph::new(visible), input_area);
+
+    // The composer's `[Image 1]` names the first picture waiting to be sent
+    // (lote 152): these rows are where the marker is looked for, and the paths
+    // are what a Ctrl+click opens.
+    let pending: Vec<String> = app
+        .active_session()
+        .map(|session| {
+            session
+                .pending_images
+                .iter()
+                .map(|attachment| attachment.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !pending.is_empty() && input_area.height > 0 {
+        app.marker_scopes.push(crate::tui::open_with::MarkerScope {
+            rows: input_area.y..input_area.y.saturating_add(input_area.height),
+            paths: pending,
+        });
+    }
 }
 
 /// The session's mode and the key that turns it, in one short line under the
@@ -524,6 +544,13 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
             rect: Rect::new(x_offset, inner.y, body_width, 1),
             action: ClickAction::PreviewImage(i),
         });
+        // The same chip is the file itself under Ctrl+click, and its rectangle
+        // is exact here — a chip is painted, not wrapped (lote 152).
+        app.chip_links
+            .push(crate::tui::open_with::OpenRegion {
+                rect: Rect::new(x_offset, inner.y, body_width, 1),
+                path: img.path.clone(),
+            });
         x_offset += body_width;
 
         // × → removes the image
@@ -540,6 +567,12 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
     }
     spans.push(Span::styled(
         format!("  {}", tr!(app, "esc-remove-last")),
+        Style::default().fg(theme.fg_dim),
+    ));
+    // The other half of the chip's promise: the click that opens it inside the
+    // TUI is this one, and Ctrl makes it open outside (lote 152).
+    spans.push(Span::styled(
+        format!("  ·  {}", tr!(app, "open-ctrl-click-hint")),
         Style::default().fg(theme.fg_dim),
     ));
     f.render_widget(Paragraph::new(Line::from(spans)), inner);

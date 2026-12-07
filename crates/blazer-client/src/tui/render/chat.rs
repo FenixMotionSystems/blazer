@@ -2069,6 +2069,37 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         );
     });
 
+    // The `[Image 1]` of a message names one of the attachments it carries,
+    // never today's: the number belongs to that turn. Read here, while the
+    // session is still borrowed immutably; pushed after it is let go.
+    let mut marker_scopes: Vec<crate::tui::open_with::MarkerScope> = Vec::new();
+    if let (Some(fi), Some(li)) = (first_visible, last_visible) {
+        for (index, layout) in layouts.iter().enumerate().take(li + 1).skip(fi) {
+            let message = &messages[index];
+            if message.attachments.is_empty() || !matches!(message.role, MessageRole::User) {
+                continue;
+            }
+            let top = (inner.y as i32 + layout.y_offset as i32 - final_scroll as i32)
+                .max(inner.y as i32);
+            let bottom = (inner.y as i32 + layout.y_offset as i32 - final_scroll as i32
+                + layout.rows as i32)
+                .min(inner.y as i32 + inner.height as i32);
+            if bottom <= top {
+                continue;
+            }
+            marker_scopes.push(crate::tui::open_with::MarkerScope {
+                rows: top as u16..bottom as u16,
+                // By position, so the N-th marker is the N-th attachment; an
+                // attachment with no path of its own keeps its place empty.
+                paths: message
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.relative_path.clone().unwrap_or_default())
+                    .collect(),
+            });
+        }
+    }
+
     // Now that window_lines are dropped, we can mutably borrow app to
     // persist the final scroll offset.
     if let Some(s) = app.active_session_mut() {
@@ -2104,6 +2135,25 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
         })
         .collect();
+
+    // ── Ctrl+click: the files this transcript is showing (lote 152) ─────
+    // A chip already answers a plain click with the preview; the same cells
+    // under Ctrl+click hand the file to the system's program. Its rectangle is
+    // the row it was painted on — a wrapped line puts its columns out of reach —
+    // and the row is what a plain click already treats as the chip.
+    let chip_opens: Vec<crate::tui::open_with::OpenRegion> = app
+        .clickable_regions
+        .iter()
+        .filter_map(|region| match &region.action {
+            ClickAction::OpenImagePreview(path) => Some(crate::tui::open_with::OpenRegion {
+                rect: region.rect,
+                path: path.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    app.ready_opens.extend(chip_opens);
+    app.marker_scopes.extend(marker_scopes);
 
     // ── Scrollbar proporcional (custom) ───────────────────────────────
     if total_visual_lines > visible_height {

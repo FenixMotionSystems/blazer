@@ -1520,6 +1520,11 @@ where
         if app.poll_mention_inbox() {
             needs_redraw = true;
         }
+        // A server-only attachment brought down for a Ctrl+click: what failed
+        // on the way is said in the footer (lote 152).
+        if app.poll_open_failures() {
+            needs_redraw = true;
+        }
         // `/review` writes into a session's chat from its own task, the same
         // way: the loop only ever picks the answer up.
         if app.poll_review_inbox() {
@@ -3893,7 +3898,22 @@ where
                                     app.stop_selection_autoscroll();
                                 } else {
                                     app.clear_selection();
-                                    app.handle_click(mouse.column, mouse.row);
+                                    // Ctrl+click over a marker or a chip hands
+                                    // the file to the system's own program
+                                    // (lote 152). A terminal that follows the
+                                    // OSC 8 link itself never gets here — it
+                                    // answers the click before we see it — and
+                                    // one that does not gets this. Anywhere
+                                    // else the click is the plain one it always
+                                    // was.
+                                    let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
+                                    if ctrl && app.open_with_system_at(mouse.column, mouse.row) {
+                                        // The footer may now be saying why it
+                                        // did not open.
+                                        needs_redraw = true;
+                                    } else {
+                                        app.handle_click(mouse.column, mouse.row);
+                                    }
                                 }
                                 app.mouse_dragged = false;
                             }
