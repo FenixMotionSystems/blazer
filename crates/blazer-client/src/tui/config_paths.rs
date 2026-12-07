@@ -85,6 +85,24 @@ theme = "default"
     Some(global)
 }
 
+/// `[person]` of the `client.toml` in force: the person's own instructions,
+/// who they are and the tone they chose (lote 156).
+///
+/// It lives here, beside the answer to «which file is in force», because two
+/// prompt builders read it: the terminal's (`App::current_prompt_profile`) and
+/// the headless host's (`crate::host`). One reader, so the two cannot disagree
+/// about what a file says.
+///
+/// A missing or unreadable file, or a `[person]` with nothing in it, is `None`:
+/// the prompt this lote found, with no heading and no tokens spent.
+pub(crate) fn personalization_in_force()
+-> Option<blazer_common::personalization::Personalization> {
+    let path = find_client_config_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let config: super::models::BlazerClientToml = toml::from_str(&text).ok()?;
+    config.person.filter(|person| !person.is_empty())
+}
+
 pub fn find_server_config_path() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     let mut dir: &std::path::Path = &cwd;

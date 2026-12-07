@@ -3128,6 +3128,10 @@ fn prompt_for(
         workload,
         execution_mode,
         additional_instructions: config.agent.system_prompt.clone(),
+        // The person's own words (lote 156), read per turn: the web's page
+        // writes `personalization.json` and the next turn carries it, in the
+        // chat and in every relayed conversation the server answers.
+        personalization: Some(blazer_common::personalization::Personalization::load_store()),
     };
     // No fallback to the process's folder: a turn with no project has no
     // project block and no project `AGENTS.md`. The server is one process for

@@ -15,7 +15,19 @@ impl App {
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
             additional_instructions: None,
+            personalization: Self::personalization(),
         }
+    }
+
+    /// `[person]` of the `client.toml` in force: the person's own instructions,
+    /// who they are and the tone they chose (lote 156).
+    ///
+    /// Read fresh on every call, like `skills_enabled()`, because the whole
+    /// agent is rebuilt per turn — an edit lands on the next turn with no
+    /// restart. A file that is missing, unreadable or has no `[person]` is
+    /// «nothing written», which is the prompt this lote found.
+    pub(super) fn personalization() -> Option<Personalization> {
+        super::config_paths::personalization_in_force()
     }
 
     pub(super) fn client_config_path_for_write() -> std::result::Result<std::path::PathBuf, String>

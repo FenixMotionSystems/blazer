@@ -256,6 +256,91 @@ pub const KEYS: &[ConfigKey] = &[
         note: Some("config-note-notices"),
         doc: "Whether Blazer may put notices on the desktop when a turn ends or a question waits.",
     },
+    // ---- `[person]`: who they are and how they want to be answered (lote 156) --
+    //
+    // The instructions live on the person's side of the machine, and the reason
+    // is the same one that keeps the language out of a detector: only the person
+    // knows how they want to be answered. The terminal reads `[person]` from its
+    // `client.toml`; the server keeps the same shape in `personalization.json`
+    // for the web and the coder. Both are `Personalization`, so the sentences a
+    // person gets cannot drift between the browser and the terminal.
+    ConfigKey {
+        key: "person.instructions",
+        kind: Kind::Text,
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "Free text the person wrote for the agent — «Always answer in Spanish». It goes into \
+              the prompt verbatim, in its own block, above the default style and below the rules \
+              about safety and permissions.",
+    },
+    ConfigKey {
+        key: "person.nickname",
+        kind: Kind::Text,
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "The name the person goes by. It is how the agent addresses them, not a login.",
+    },
+    ConfigKey {
+        key: "person.occupation",
+        kind: Kind::Text,
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "What the person does, so an explanation can start from what they already know.",
+    },
+    ConfigKey {
+        key: "person.about",
+        kind: Kind::Text,
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "Anything else the person wants the agent to know about them («más sobre ti»).",
+    },
+    ConfigKey {
+        key: "person.tone.warmth",
+        kind: Kind::OneOf(&["less", "default", "more"]),
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "How warm the answers should be: `less`, `default` or `more`. `default` writes no \
+              sentence and is what an absent key means.",
+    },
+    ConfigKey {
+        key: "person.tone.enthusiasm",
+        kind: Kind::OneOf(&["less", "default", "more"]),
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "How enthusiastic the answers should sound: `less`, `default` or `more`.",
+    },
+    ConfigKey {
+        key: "person.tone.emoji",
+        kind: Kind::OneOf(&["less", "default", "more"]),
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "Whether the answers carry emoji: `less` means none, `more` means now and then.",
+    },
+    ConfigKey {
+        key: "person.tone.structure",
+        kind: Kind::OneOf(&["less", "default", "more"]),
+        home: Home::ClientToml,
+        applies: Applies::NextTurn,
+        gate: Gate::Asks,
+        note: None,
+        doc: "Headings and lists: `less` prefers prose, `more` asks for short headings and lists \
+              where they help. `default` leaves the workload's own guidance alone.",
+    },
+
     // ---- the models of tasks, and the recap -----------------------------------
     ConfigKey {
         key: "recap.enabled",
@@ -945,6 +1030,42 @@ mod tests {
                 .1,
             vec!["server".to_string(), "review".to_string()]
         );
+    }
+
+    /// Lote 156: the tone's words are the registry's and the type's at once. A
+    /// menu that offers `more` and a validator that refuses it is a setting
+    /// nobody can save, and a row whose key spells an axis the reader does not
+    /// know is a sentence that never reaches the prompt.
+    #[test]
+    fn the_tone_rows_agree_with_the_personalization_itself() {
+        use crate::personalization::{Axis, ToneAxis};
+
+        for axis in ToneAxis::ALL {
+            let key = format!("person.tone.{}", axis.key());
+            let (row, holes) = lookup(&key)
+                .unwrap_or_else(|| panic!("{key} is the axis's name and has no row"));
+            assert!(holes.is_empty());
+            assert_eq!(row.home, Home::ClientToml);
+            assert_eq!(row.applies, Applies::NextTurn);
+            let Kind::OneOf(words) = row.kind else {
+                panic!("{key} takes a word of a fixed list, not {:?}", row.kind);
+            };
+            for direction in [Axis::Less, Axis::Default, Axis::More] {
+                assert!(
+                    words.contains(&direction.as_str()),
+                    "{key} refuses `{}`: the panel offers it",
+                    direction.as_str()
+                );
+            }
+            assert_eq!(words.len(), 3, "{key} offers more than the three words");
+        }
+
+        // And the fields a person writes with words instead of axes.
+        for key in ["person.instructions", "person.nickname", "person.occupation", "person.about"] {
+            let (row, _) = lookup(key).unwrap_or_else(|| panic!("{key} has no row"));
+            assert_eq!(row.kind, Kind::Text, "{key} is text");
+            assert_eq!(row.home, Home::ClientToml, "{key} is the person's file");
+        }
     }
 
     /// A file written by hand is what the answer points at; an empty hole is

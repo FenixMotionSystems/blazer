@@ -1934,6 +1934,8 @@ fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
                 spec.origin,
                 spec.cwd.display()
             )),
+            // A host agent is the same person's: `[person]` rides here too.
+            personalization: crate::tui::config_paths::personalization_in_force(),
         },
         Some(&spec.cwd),
         false,

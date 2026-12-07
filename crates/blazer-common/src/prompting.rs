@@ -93,6 +93,10 @@ pub struct PromptProfile {
     pub execution_mode: PromptExecutionMode,
     #[serde(default)]
     pub additional_instructions: Option<String>,
+    /// What the person wrote about themselves and how they want to be answered
+    /// (lote 156). Empty is today's prompt: no heading, no tokens.
+    #[serde(default)]
+    pub personalization: Option<crate::personalization::Personalization>,
 }
 
 impl Default for PromptProfile {
@@ -103,6 +107,7 @@ impl Default for PromptProfile {
             workload: PromptWorkload::Chat,
             execution_mode: PromptExecutionMode::Server,
             additional_instructions: None,
+            personalization: None,
         }
     }
 }
@@ -158,6 +163,18 @@ pub fn build_system_prompt_with_options(
         if !memory_prompt.trim().is_empty() {
             sections.push(format!("Project memory:\n{}", memory_prompt.trim()));
         }
+    }
+
+    // The person's own words, after everything this host decides about them and
+    // before the operator's additions. One surface builds the prompt in the
+    // browser's server and another in the terminal (lote 156): the block is
+    // pushed here, once, so the two cannot drift.
+    if let Some(block) = profile
+        .personalization
+        .as_ref()
+        .and_then(|personalization| personalization.instructions_block())
+    {
+        sections.push(block);
     }
 
     if let Some(extra) = profile
@@ -233,6 +250,7 @@ mod tests {
                     workload,
                     execution_mode: PromptExecutionMode::Direct,
                     additional_instructions: None,
+                    personalization: None,
                 }
                 .build();
                 assert!(
@@ -258,6 +276,7 @@ mod tests {
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
             additional_instructions: None,
+            personalization: None,
         }
         .build();
         assert!(prompt.contains("What must wait is a call whose arguments come"));
@@ -274,6 +293,7 @@ mod tests {
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
             additional_instructions: None,
+            personalization: None,
         }
         .build();
         assert!(prompt.contains("Repeating a call that just returned the same answer"));
@@ -290,6 +310,7 @@ mod tests {
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
             additional_instructions: None,
+            personalization: None,
         }
         .build();
         assert!(
@@ -312,6 +333,7 @@ mod tests {
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
             additional_instructions: None,
+            personalization: None,
         }
         .build();
         assert!(
@@ -328,6 +350,7 @@ mod tests {
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
             additional_instructions: Some("Be concise.".into()),
+            personalization: None,
         }
         .build();
 
@@ -365,6 +388,7 @@ mod tests {
                     workload,
                     execution_mode: PromptExecutionMode::Server,
                     additional_instructions: None,
+                    personalization: None,
                 }
                 .build()
                 .to_lowercase();
@@ -384,6 +408,7 @@ mod tests {
                 workload,
                 execution_mode: PromptExecutionMode::Server,
                 additional_instructions: None,
+                personalization: None,
             }
             .build()
         };
@@ -391,6 +416,115 @@ mod tests {
         let code = build(PromptWorkload::Coding);
         assert!(chat.contains("## Working in a chat") && !chat.contains("## Working on code"));
         assert!(code.contains("## Working on code") && !code.contains("## Working in a chat"));
+    }
+
+    /// Lote 156: the instructions a person wrote reach the prompt on every
+    /// surface and every workload, once, under their own heading.
+    #[test]
+    fn the_persons_instructions_reach_every_surface() {
+        let written = crate::personalization::Personalization {
+            instructions: Some("Always answer in Spanish.".to_string()),
+            ..crate::personalization::Personalization::default()
+        };
+        for surface in [
+            ClientSurface::Web,
+            ClientSurface::Tui,
+            ClientSurface::BlazerRemote,
+            ClientSurface::Unknown,
+        ] {
+            for workload in [
+                PromptWorkload::Chat,
+                PromptWorkload::Coding,
+                PromptWorkload::Autonomous,
+            ] {
+                for execution_mode in [PromptExecutionMode::Server, PromptExecutionMode::Direct] {
+                    let prompt = PromptProfile {
+                        assistant_name: "Blazer".into(),
+                        surface,
+                        workload,
+                        execution_mode,
+                        additional_instructions: None,
+                        personalization: Some(written.clone()),
+                    }
+                    .build();
+                    assert_eq!(
+                        prompt.matches("Always answer in Spanish.").count(),
+                        1,
+                        "{surface:?}/{workload:?}/{execution_mode:?} lost the words"
+                    );
+                    assert!(
+                        prompt.contains("## The person's instructions"),
+                        "{surface:?}/{workload:?}/{execution_mode:?} lost the heading"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Empty is not «a block saying nothing»: it is the prompt this lote found,
+    /// byte for byte, so nobody who leaves the page alone pays for it.
+    #[test]
+    fn an_empty_personalization_leaves_the_prompt_byte_identical() {
+        let base = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Tui,
+            workload: PromptWorkload::Coding,
+            execution_mode: PromptExecutionMode::Direct,
+            additional_instructions: None,
+            personalization: None,
+        };
+        let with_empty_file = PromptProfile {
+            personalization: Some(crate::personalization::Personalization::default()),
+            ..base.clone()
+        };
+        assert_eq!(base.build(), with_empty_file.build());
+        assert!(!base.build().contains("The person's instructions"));
+    }
+
+    /// The rank is in the order too: this host's own rules come first, the
+    /// person's words after them, and the operator's additions (`[agent]
+    /// system_prompt` on a server) last.
+    #[test]
+    fn the_persons_block_sits_between_the_rules_and_the_hosts_extras() {
+        let prompt = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Web,
+            workload: PromptWorkload::Chat,
+            execution_mode: PromptExecutionMode::Server,
+            additional_instructions: Some("Answer as the operator asked.".into()),
+            personalization: Some(crate::personalization::Personalization {
+                instructions: Some("Always answer in Spanish.".to_string()),
+                ..crate::personalization::Personalization::default()
+            }),
+        }
+        .build();
+        let at = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}:\n{prompt}"))
+        };
+        assert!(at("## Acting with care") < at("## The person's instructions"));
+        assert!(at("## The person's instructions") < at("Answer as the operator asked."));
+    }
+
+    /// Completion is not a conversation: the FIM prompt is the raw continuation
+    /// rule and nothing else, so a person's instructions do not ride on it.
+    #[test]
+    fn the_fim_prompt_carries_no_person() {
+        let prompt = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::FenixPad,
+            workload: PromptWorkload::Fim,
+            execution_mode: PromptExecutionMode::Server,
+            additional_instructions: None,
+            personalization: Some(crate::personalization::Personalization {
+                instructions: Some("Always answer in Spanish.".to_string()),
+                ..crate::personalization::Personalization::default()
+            }),
+        }
+        .build();
+        assert!(!prompt.contains("Always answer in Spanish."), "{prompt}");
+        assert!(!prompt.contains("The person's instructions"), "{prompt}");
     }
 
     #[test]
@@ -401,6 +535,7 @@ mod tests {
             workload: PromptWorkload::Fim,
             execution_mode: PromptExecutionMode::Server,
             additional_instructions: None,
+            personalization: None,
         }
         .build();
 

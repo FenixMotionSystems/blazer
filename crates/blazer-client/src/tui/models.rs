@@ -154,6 +154,10 @@ pub struct BlazerClientToml {
     /// because the writer re-serialises the whole file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictation: Option<BlazerClientTomlDictation>,
+    /// `[person]` — the person's own instructions, who they are and the tone
+    /// they chose (lote 156). Absent is today's prompt: no heading, no tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<blazer_common::personalization::Personalization>,
 }
 
 /// `[chatgpt] signin = "codex" | "official"`.

@@ -40,6 +40,9 @@ pub mod model_search;
 pub mod models_dev;
 pub mod peer_relay;
 pub mod permission_rules;
+/// The person's own instructions, their nickname and the tone they chose
+/// (lote 156): the block every surface's prompt carries when they wrote one.
+pub mod personalization;
 pub mod price_book;
 pub mod probe;
 pub mod prompting;

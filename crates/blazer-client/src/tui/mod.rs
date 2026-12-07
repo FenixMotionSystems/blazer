@@ -270,6 +270,7 @@ use blazer_common::ClientSurface;
 use blazer_common::{
     auth_lookup_namespaces, remove_provider_credential, resolve_provider_api_key,
 };
+use blazer_common::personalization::Personalization;
 use blazer_common::{
     build_system_prompt_with_options, ChatMessage, ClientMessage, MessageRole,
     PromptExecutionMode, PromptProfile, PromptWorkload, Session, ToolExecution,

@@ -672,6 +672,9 @@ async fn run_coder_job_pipeline(
         workload,
         execution_mode: PromptExecutionMode::Server,
         additional_instructions: state.config.agent.system_prompt.clone(),
+        // The person's own words (lote 156). Read per job, so an edit in the
+        // web's Personalización page lands on the next job with no restart.
+        personalization: Some(blazer_common::personalization::Personalization::load_store()),
     };
     let system_prompt = build_system_prompt_with_workspace(&profile, Some(repo_dir.as_path()));
 
