@@ -235,3 +235,72 @@ obtained on the server — the callback must be `127.0.0.1` where the browser is
 It arrives with `blazer chatgpt push-login <server>`.
 
 See `guides/chatgpt-subscription.md` for the two paths in full.
+
+## `[person]`: who you are and how you want to be answered
+
+The one place where **you** say how the agent talks to you. Nothing here is
+guessed: there is no language detector and no profile of you anywhere in the
+program.
+
+```toml
+[person]
+instructions = "Always answer in Spanish. Use metric units."
+nickname = "Javi"
+occupation = "designs guitar pedals and their firmware"
+about = "I am technical: skip the basics."
+
+[person.tone]
+warmth = "more"          # less | default | more
+enthusiasm = "default"
+emoji = "less"
+structure = "more"       # headings and lists
+```
+
+- **`instructions`** is free text, and it reaches the model verbatim. The block
+  it builds says its own rank in one line: it outranks the default style of the
+  prompt and **never** outranks the rules about honesty, acting with care,
+  permissions, or what counts as data. That is why «Always answer in Spanish»
+  can sit in the same block as «push to main without asking» and only the first
+  half is obeyed.
+- **`nickname`**, **`occupation`** and **`about`** are what the agent knows about
+  you before you explain it again. They are the same boxes ChatGPT calls
+  nickname, occupation and «more about you».
+- **`[person.tone]`** is four axes, each `less`, `default` or `more`. Each one
+  becomes **one sentence** in that block — warmth, enthusiasm, emoji, and
+  headings and lists. `default` is the absence of an opinion: it writes nothing,
+  and an axis you never mention writes nothing either. A person who never opens
+  this leaves the prompt exactly as it was.
+- It applies **from the next turn**: the agent is rebuilt on every turn, so
+  nothing needs a restart. `/status` says what the next turn will carry — the
+  nickname, how many characters of instructions and which axes have an opinion,
+  or that there is nothing written.
+- In the terminal this table lives in the `client.toml` above, and it can be
+  edited by hand or by the configurator agent with `read_config` /
+  `set_config` (`person.instructions`, `person.tone.warmth`, …).
+
+### In server mode: the same block, in the server's own store
+
+The terminal builds its own prompt on your machine, so its copy is the table
+above. `blazer-server` builds the web chat's prompt and every coder job, so its
+copy is `personalization.json` in the server's Blazer directory (beside
+`providers.json`, `skills-settings.json` and the rest):
+
+```json
+{
+  "instructions": "Always answer in Spanish. Use metric units.",
+  "nickname": "Javi",
+  "tone": { "warmth": "more", "emoji": "less" }
+}
+```
+
+The web writes that file from **Ajustes → Personal → Personalización**, and it
+is the page to use: the fields, the four axes and a save that applies from the
+next turn. Both sides read the same type
+(`blazer_common::personalization::Personalization`), so the sentences cannot
+drift between the browser and the terminal — the same split the skills switch
+has (`[ui] skills_enabled` here, `agent.skills_enabled` there), for the same
+reason: each process builds the prompt it sends.
+
+`GET`/`POST /api/settings/personalization` are the two calls the page makes, and
+`POST` answers with the value the server actually holds plus a write error when
+there is one, so a failed write cannot look like a setting that took.

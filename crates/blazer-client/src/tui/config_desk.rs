@@ -676,6 +676,47 @@ lo_que_sea = 42
         assert!(error.contains("Nothing was changed"), "{error}");
     }
 
+    /// Lote 156: the person's own block is written from a chat like any other
+    /// setting, into the table `[person]` — a table the file does not have yet,
+    /// which is the case the writer has to create.
+    #[tokio::test]
+    async fn the_persons_words_are_written_into_their_own_table() {
+        let (dir, _path) = client_toml("[ui]\ntheme = \"default\"\n");
+        let (desk, queue) = writer();
+
+        desk.apply(&Change {
+            key: "person.instructions".into(),
+            value: Some(json_text("Always answer in Spanish.")),
+        })
+        .await
+        .expect("a key of the person's file");
+        desk.apply(&Change {
+            key: "person.tone.warmth".into(),
+            value: Some(json_text("more")),
+        })
+        .await
+        .expect("one of the four axes");
+
+        let saved = std::fs::read_to_string(dir.path().join("client.toml")).expect("the file");
+        assert!(saved.contains("[person]"), "{saved}");
+        assert!(saved.contains("instructions = \"Always answer in Spanish.\""), "{saved}");
+        assert!(saved.contains("warmth = \"more\""), "{saved}");
+        assert_eq!(queue.lock().unwrap().len(), 2, "both changes are announced");
+
+        // And the reader — the same one the next turn's prompt uses — reports
+        // what the writer saved, as a block the prompt can carry.
+        let entries = desk.entries().await.expect("the desk reads it back");
+        assert_eq!(
+            value_of(&entries, "person.instructions"),
+            Some(&text("Always answer in Spanish."))
+        );
+        let person = crate::tui::config_paths::personalization_in_force()
+            .expect("the file the turn reads has a [person]");
+        let block = person.instructions_block().expect("a block");
+        assert!(block.contains("Always answer in Spanish."), "{block}");
+        assert!(block.contains("- Be a little warmer"), "{block}");
+    }
+
     /// The one-reader rule of 135a, now for writing: what the writer saves is
     /// what `read_config` reports, because both go through the same reader.
     #[tokio::test]

@@ -814,6 +814,10 @@ mod tests {
                 "one or more",
             ),
             ("ui.lang", json!("fr"), "`es`"),
+            // Lote 156: the four tone axes take three words. `warmer` is what
+            // somebody would type, and it would read as the default.
+            ("person.tone.warmth", json!("warmer"), "`less`"),
+            ("person.instructions", json!("   "), "a name"),
             ("recap.model", json!(""), "a name"),
             ("permissions.deny", json!("not a tool(("), "rule"),
         ] {
