@@ -10,6 +10,21 @@ Authoritative reference for blazer's config schemas. Fields not listed here do
 NOT exist — never invent them. When unsure, read the source structs named in
 each section instead of guessing.
 
+## First: can a tool change it?
+
+Call `read_config` before opening any file. It answers with the closed list of
+settings you may change, each one's value now, the file it lives in, and whether
+a change is felt now, next turn, next session or at restart. If the setting is a
+row of that list, write it with `set_config` and stop there: one key per call,
+`null` removes it, the person sees a diff and says yes first, and the writer
+keeps every comment and every key it does not know. `read_config` never returns
+a credential and `set_config` never writes one.
+
+Use the schemas below for everything else: a key `read_config` does not print, a
+whole table or a new block (a provider, a server, an MCP entry), or a file the
+surface you are in does not own. Never rewrite a file to change one setting a
+tool can change.
+
 ## blazer-server.toml (server; cascade: CWD → ancestors → ~/.blazer/config.toml)
 
 Structs: `Config` in `crates/blazer-server/src/config.rs`. The FIRST file of
@@ -178,4 +193,41 @@ theme = "nord"
 skills_enabled = true               # default true; false = el agente NO ve el índice de
                                     # skills (ni sabe que existen). Se cambia con /skills on|off
 claude_code_skills_enabled = true   # default true; same ~/.claude isolation as the server flag
+
+[ui.bar]
+spend = true      # false takes the money out of the top bar
+branch = false    # true paints the branch and its distance on the status bar
+
+[notify]
+desktop = true    # false silences the desktop notices; BLAZER_NOTIFY=off for one run
+
+[recap]
+enabled = false   # true = a card when a session closed in another run is opened
+provider = "..."  # optional; absent = the session's own
+model = "..."     # optional; absent = the session's own
+
+[person]
+instructions = "Always answer in Spanish. Use metric units."
+nickname = "Javi"
+occupation = "..."
+about = "..."
+
+[person.tone]
+warmth = "default"      # less | default | more
+enthusiasm = "default"
+emoji = "default"
+structure = "default"
+
+# One task's model. mode = direct | server; task = title, web_filter, vision,
+# recap, review, compaction, decision, default, voice.
+[workloads.server.title]
+provider = "local"
+model = "qwen3-4b"
 ```
+
+The keys of the tables from `[ui]` down are rows of `read_config`
+(`recap.model`, `person.tone.warmth`, `workloads.server.title.provider`), so
+`set_config` is the way to change one: it asks, and it keeps the comments this
+block has. `[recap]` is felt the next time a session is opened; `[person]` and
+`[workloads]` from the next turn. Editing the file still works, and it is what
+to do when the key is a table rather than a value.
