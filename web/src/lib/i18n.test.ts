@@ -67,6 +67,11 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   // A fal model id is an address too, and the field's label around it is
   // translated ("Id del modelo en fal" / "Model id on fal").
   generationFalIdPlaceholder: 'microsoft/mai-image-2.7',
+  // The capabilities a piece turns on are named after the product they reach:
+  // the brand is the word in both languages (pieces.ts, `piecesCapability_*`).
+  piecesCapability_youtube: 'YouTube',
+  piecesCapability_github: 'GitHub',
+  piecesCapability_figma: 'Figma',
 };
 
 /** Keys whose Spanish value is still the English copy and are not justified. */

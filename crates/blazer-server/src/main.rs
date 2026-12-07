@@ -2097,6 +2097,15 @@ async fn main() -> Result<()> {
 
     let protected = Router::new()
         .route("/api/capabilities", get(capabilities_handler))
+        // Decision f of the pieces design (07-12): a piece that fell is asked
+        // for a restart through its supervisor, and this is the button the web
+        // presses. The server starts nothing by itself; the one that speaks to
+        // Docker is the recipes watcher, and this only asks the address the
+        // piece's own variable names.
+        .route(
+            "/api/pieces/{id}/restart",
+            post(pieces::restart_piece_handler),
+        )
         // What the web chat's last-word card shows before a paid generation:
         // the fields, the models this model takes, the price, and the call the
         // tool will run. Pricing only — nothing is generated here.

@@ -165,12 +165,19 @@ pub struct PieceReport {
     pub capabilities: &'static [&'static str],
     /// The variable that would carry its address, always the canonical one.
     pub url_env: String,
+    /// The variable that would say where a restart is asked for, always the
+    /// canonical one. The web names it in the notice that replaces the button.
+    pub restart_env: String,
     /// Where it answers, when it was found.
     pub address: Option<String>,
     pub state: PieceState,
     /// Why it is in that state, in the code's words. `None` when it is on.
     pub reason: Option<String>,
     pub restart: RestartOutcome,
+    /// Whether anyone is addressed to restart it (decision f). False is not a
+    /// failure: it is this server not having a supervisor for this piece, and
+    /// `restart_env` says which line would give it one.
+    pub can_restart: bool,
     /// What the piece itself says about its version, when it says.
     pub version: Option<String>,
     pub api: Option<u64>,
@@ -188,10 +195,12 @@ impl PieceReport {
             name: piece.name,
             capabilities: piece.capabilities,
             url_env: piece.url_env(),
+            restart_env: piece.restart_env(),
             address: None,
             state: PieceState::Off,
             reason: None,
             restart: RestartOutcome::NotNeeded,
+            can_restart: piece.restart_address().is_some(),
             version: None,
             api: None,
             checked_at: None,
@@ -426,6 +435,94 @@ impl PieceRegistry {
             }
         }
         fresh
+    }
+
+    /// Ask for one piece to be restarted right now, and answer with the row it
+    /// left behind. This is what the web's button calls; the background probe
+    /// is what asks by itself when a piece falls.
+    ///
+    /// Two things are refused instead of attempted: a piece nobody has in the
+    /// catalog, and one with no supervisor addressed. Both are the honest
+    /// answer — this server starts no pieces (decision d).
+    pub async fn restart(
+        &self,
+        client: &reqwest::Client,
+        id: &str,
+    ) -> Result<PieceReport, RestartRefusal> {
+        let Some(piece) = PIECES.iter().find(|piece| piece.id == id) else {
+            return Err(RestartRefusal::UnknownPiece(id.to_string()));
+        };
+        if piece.restart_address().is_none() {
+            return Err(RestartRefusal::NoSupervisor {
+                restart_env: piece.restart_env(),
+            });
+        }
+        let report = restart_and_ask(client, piece, probe(client, piece).await).await;
+        {
+            let mut stored = self
+                .reports
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            stored.insert(report.id, report.clone());
+        }
+        Ok(report)
+    }
+}
+
+/// Why a piece was not restarted when somebody asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartRefusal {
+    /// No row of the catalog has that id.
+    UnknownPiece(String),
+    /// Nobody is addressed to restart it; the variable is the one to write.
+    NoSupervisor { restart_env: String },
+}
+
+impl RestartRefusal {
+    /// The one sentence the answer carries, for the person reading it.
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnknownPiece(id) => format!("no piece called {id}"),
+            Self::NoSupervisor { restart_env } => format!(
+                "this server cannot restart that piece: {restart_env} is not set"
+            ),
+        }
+    }
+}
+
+/// `POST /api/pieces/{id}/restart` — the web's button (decision f).
+///
+/// 200 with the whole snapshot when the supervisor was asked, whatever it
+/// answered: the row itself says `restarted` or `failed` and why. A piece
+/// nobody can restart is 409, and an id the catalog does not carry is 404.
+pub(crate) async fn restart_piece_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::AppState>>,
+) -> impl axum::response::IntoResponse {
+    use axum::http::StatusCode;
+
+    let client = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .connect_timeout(PROBE_TIMEOUT)
+        .build()
+        .unwrap_or_default();
+    let id = id.trim().to_string();
+    match state.pieces.restart(&client, &id).await {
+        Ok(report) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "pieces": state.pieces.snapshot(),
+                "piece": report,
+            })),
+        ),
+        Err(refusal @ RestartRefusal::UnknownPiece(_)) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": refusal.message() })),
+        ),
+        Err(refusal) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": refusal.message() })),
+        ),
     }
 }
 
@@ -1036,6 +1133,143 @@ mod tests {
             reason.contains("restart unavailable") && reason.contains("BLAZER_RUNNER_RESTART_URL"),
             "«caída, reinicio no disponible» has to say which line would make it available: {reason}"
         );
+    }
+
+    /// Step 2 needs the row to say whether the button means anything: a piece
+    /// that fell with a supervisor addressed can be asked for a restart, and
+    /// one with no supervisor can only be told which line would give it one.
+    #[test]
+    fn a_piece_says_whether_anyone_can_restart_it_and_where_to_write_that() {
+        let env = CleanEnv::new();
+        let registry = PieceRegistry::new();
+        let runner = snapshot_of(&registry, "runner");
+        assert!(!runner.can_restart, "{runner:?}");
+        assert_eq!(runner.restart_env, "BLAZER_RUNNER_RESTART_URL");
+
+        env.set("BLAZER_RUNNER_RESTART_URL", "http://supervisor:9000");
+        let runner = snapshot_of(&registry, "runner");
+        assert!(runner.can_restart, "{runner:?}");
+    }
+
+    #[tokio::test]
+    async fn asking_for_a_restart_asks_the_supervisor_and_answers_with_the_new_state() {
+        let env = CleanEnv::new();
+        let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
+        let supervisor =
+            Fake::spawn_restoring(ok("{}"), Some((Arc::clone(&fake.reply), ok("{}")))).await;
+        env.set("BLAZER_RUNNER_URL", &fake.base);
+
+        let registry = PieceRegistry::new();
+        let client = client();
+        // Down, and nobody to ask: the state says so.
+        registry.refresh(&client).await;
+        assert_eq!(snapshot_of(&registry, "runner").state, PieceState::Broken);
+
+        env.set("BLAZER_RUNNER_RESTART_URL", &supervisor.base);
+        let report = registry
+            .restart(&client, "runner")
+            .await
+            .unwrap_or_else(|refusal| panic!("{refusal:?}"));
+        assert_eq!(report.state, PieceState::On, "{report:?}");
+        assert_eq!(report.restart, RestartOutcome::Restarted, "{report:?}");
+        assert_eq!(supervisor.asked(), 1);
+        // The registry keeps the row the button produced, not the old one.
+        assert_eq!(snapshot_of(&registry, "runner").state, PieceState::On);
+    }
+
+    #[tokio::test]
+    async fn a_restart_nobody_can_ask_for_is_refused_with_the_line_to_write() {
+        let _env = CleanEnv::new();
+        let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
+        _env.set("BLAZER_RUNNER_URL", &fake.base);
+        let registry = PieceRegistry::new();
+
+        let refusal = registry
+            .restart(&client(), "runner")
+            .await
+            .expect_err("no supervisor is no restart");
+        match refusal {
+            RestartRefusal::NoSupervisor { restart_env } => {
+                assert_eq!(restart_env, "BLAZER_RUNNER_RESTART_URL")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_piece_nobody_has_heard_of_is_refused_by_name() {
+        let _env = CleanEnv::new();
+        let registry = PieceRegistry::new();
+        match registry.restart(&client(), "teleport").await {
+            Err(RestartRefusal::UnknownPiece(id)) => assert_eq!(id, "teleport"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The button's call: `POST /api/pieces/{id}/restart` answers with the
+    /// snapshot, or with the one sentence that says why it cannot.
+    #[tokio::test]
+    async fn the_restart_route_answers_with_the_snapshot_or_with_its_refusal() {
+        use axum::response::IntoResponse;
+
+        let env = CleanEnv::new();
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(worktrees.path());
+        let state = std::sync::Arc::new(state);
+
+        let unknown = restart_piece_handler(
+            axum::extract::Path("teleport".to_string()),
+            axum::extract::State(std::sync::Arc::clone(&state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(unknown.status(), axum::http::StatusCode::NOT_FOUND);
+
+        let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
+        env.set("BLAZER_RUNNER_URL", &fake.base);
+        let supervisor =
+            Fake::spawn_restoring(ok("{}"), Some((Arc::clone(&fake.reply), ok("{}")))).await;
+        let down = restart_piece_handler(
+            axum::extract::Path("runner".to_string()),
+            axum::extract::State(std::sync::Arc::clone(&state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            down.status(),
+            axum::http::StatusCode::CONFLICT,
+            "a piece with no supervisor cannot be restarted"
+        );
+        let body = axum::body::to_bytes(down.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("BLAZER_RUNNER_RESTART_URL"),
+            "the refusal names the line: {body}"
+        );
+
+        env.set("BLAZER_RUNNER_RESTART_URL", &supervisor.base);
+        let asked = restart_piece_handler(
+            axum::extract::Path("runner".to_string()),
+            axum::extract::State(std::sync::Arc::clone(&state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(asked.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(asked.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rows = body["pieces"].as_array().unwrap_or_else(|| panic!("{body}"));
+        assert_eq!(rows.len(), PIECES.len(), "{body}");
+        let runner = rows.iter().find(|row| row["id"] == "runner").unwrap();
+        assert_eq!(runner["state"], serde_json::json!("on"), "{body}");
+        assert_eq!(runner["restart"], serde_json::json!("restarted"), "{body}");
+        assert_eq!(runner["canRestart"], serde_json::json!(true), "{body}");
     }
 
     #[tokio::test]
