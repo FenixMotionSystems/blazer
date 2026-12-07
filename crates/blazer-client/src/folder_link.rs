@@ -18,12 +18,15 @@ pub(crate) struct FolderLink {
     pub(crate) project: String,
 }
 
-/// A project of the server, as `GET /api/projects` describes it — only the two
-/// fields the picker needs.
+/// A project of the server, as `GET /api/projects` describes it — the two
+/// fields the picker needs, and the text the prompt needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerProject {
     pub(crate) slug: String,
     pub(crate) name: String,
+    /// What every chat of the project carries, this folder's included (DA5).
+    /// Empty when the project has written none.
+    pub(crate) instructions: String,
 }
 
 /// Where a folder's link lives: `~/.blazer/workspaces/<id>/link.toml`.
@@ -118,9 +121,28 @@ pub(crate) fn projects_from_api(body: &str) -> Result<Vec<ServerProject>, String
             Some(ServerProject {
                 slug: slug.to_string(),
                 name: name.to_string(),
+                instructions: entry
+                    .get("instructions")
+                    .and_then(|text| text.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
             })
         })
         .collect())
+}
+
+/// The instructions of one project of the list, for the prompt.
+///
+/// `None` when the project is not in the list (a folder linked to a project
+/// that has since been deleted) or it wrote none — no heading and no tokens
+/// spent on a text that does not exist.
+pub(crate) fn instructions_for(projects: &[ServerProject], slug: &str) -> Option<String> {
+    projects
+        .iter()
+        .find(|project| project.slug == slug)
+        .map(|project| project.instructions.trim().to_string())
+        .filter(|text| !text.is_empty())
 }
 
 /// The body of the announcement the server stores: which machine, which path.
@@ -328,14 +350,52 @@ mod tests {
             vec![
                 ServerProject {
                     slug: "simracing".into(),
-                    name: "Simracing".into()
+                    name: "Simracing".into(),
+                    instructions: String::new(),
                 },
                 ServerProject {
                     slug: "blog".into(),
-                    name: "Blog".into()
+                    name: "Blog".into(),
+                    instructions: String::new(),
                 },
             ]
         );
+    }
+
+    /// The project's instructions come in the same list the picker reads, and
+    /// they are the text the web's chats of that project carry (DA5). A folder
+    /// linked to it is a chat of that project, so the terminal gets them too.
+    #[test]
+    fn the_project_instructions_come_with_the_list() {
+        let body = serde_json::json!([{
+            "slug": "simracing",
+            "name": "Simracing",
+            "instructions": "  Responde siempre en español.\n"
+        }])
+        .to_string();
+
+        let projects = projects_from_api(&body).unwrap();
+        assert_eq!(projects[0].instructions, "Responde siempre en español.");
+    }
+
+    #[test]
+    fn the_linked_projects_instructions_are_the_ones_the_turn_carries() {
+        let body = serde_json::json!([
+            { "slug": "blog", "name": "Blog", "instructions": "Escribe en gallego." },
+            { "slug": "simracing", "name": "Simracing", "instructions": " Responde siempre en español. " }
+        ])
+        .to_string();
+        let projects = projects_from_api(&body).unwrap();
+
+        assert_eq!(
+            instructions_for(&projects, "simracing").as_deref(),
+            Some("Responde siempre en español.")
+        );
+        // A project linked to a folder that is not in the list any more, or one
+        // that wrote nothing, adds no block to the prompt.
+        assert_eq!(instructions_for(&projects, "borrado"), None);
+        let silent = projects_from_api(&serde_json::json!([{ "slug": "blog" }]).to_string()).unwrap();
+        assert_eq!(instructions_for(&silent, "blog"), None);
     }
 
     #[test]
@@ -358,7 +418,8 @@ mod tests {
             projects_from_api(&body).unwrap(),
             vec![ServerProject {
                 slug: "blog".into(),
-                name: "blog".into()
+                name: "blog".into(),
+                instructions: String::new(),
             }]
         );
     }

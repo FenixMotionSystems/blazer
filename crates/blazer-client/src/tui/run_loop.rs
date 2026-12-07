@@ -1417,6 +1417,9 @@ where
                                     tracing::debug!(%error, "could not announce the linked folder");
                                 }
                                 app.refresh_shared_memory_index().await;
+                                // The linked project's instructions, in the
+                                // prompt the way the web's chats carry them.
+                                app.refresh_project_instructions().await;
                                 AppStatus::Ready
                             }
                             Err(error) => AppStatus::Error(

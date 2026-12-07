@@ -1021,6 +1021,23 @@ pub fn command_carries_secret(input: &str) -> bool {
     }
 }
 
+/// The project's own words in the base prompt, the way the web's chats carry
+/// them (`## Project instructions`, `compose_agent_system_prompt`).
+///
+/// A folder linked to a project is a chat of that project, and the person
+/// writes the text once, in the Proyecto tab. Without this the same paragraph
+/// existed in the browser and not in the terminal — the «responde siempre en
+/// español» case of 07-12, which sent the language back to a check in the loop.
+///
+/// Empty instructions add nothing: no heading, and no tokens spent saying that
+/// there is nothing to say (DA5).
+pub fn with_project_instructions(base: String, instructions: Option<&str>) -> String {
+    match instructions.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!("{base}\n\n## Project instructions\n{text}"),
+        None => base,
+    }
+}
+
 /// The system-prompt section that tells the model which orders exist. Built
 /// from `COMMANDS` and `FAMILIES`, in table order, with no data that changes
 /// between turns (the same language gives the same bytes). The description text
@@ -2267,6 +2284,38 @@ mod command_prompt_tests {
         assert!(looks_like_slash_command("/?"));
         assert!(!looks_like_slash_command("/etc/hosts"));
         assert!(!looks_like_slash_command("hola /mdoe"));
+    }
+}
+
+#[cfg(test)]
+mod project_instructions_tests {
+    use super::with_project_instructions;
+
+    /// 07-12: «responde siempre en español» written in the project's
+    /// instructions is in the terminal's prompt as well, with the heading the
+    /// web uses, and after the base (the frame comes before the house rules).
+    #[test]
+    fn the_projects_instructions_ride_the_base_prompt() {
+        let prompt = with_project_instructions(
+            "You are Blazer.".to_string(),
+            Some("  Responde siempre en español.\n"),
+        );
+        assert_eq!(
+            prompt,
+            "You are Blazer.\n\n## Project instructions\nResponde siempre en español."
+        );
+    }
+
+    /// Nothing written, nothing paid: no heading and no sentence about a text
+    /// that does not exist (DA5).
+    #[test]
+    fn a_project_without_instructions_leaves_the_prompt_as_it_was() {
+        for empty in [None, Some(""), Some("   \n\t ")] {
+            assert_eq!(
+                with_project_instructions("You are Blazer.".to_string(), empty),
+                "You are Blazer."
+            );
+        }
     }
 }
 
