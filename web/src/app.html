@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="es">
   <head>
     <meta charset="utf-8" />
     <link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/favicon.svg" />
@@ -13,6 +13,12 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     %sveltekit.head%
     <script>
+      // The page is born in the saved language (Spanish unless English was chosen), so a
+      // browser deciding at first paint does not offer to translate it. Same key and rule
+      // as LOCALE_STORAGE_KEY / loadLocale in lib/stores/app.svelte.ts.
+      try {
+        document.documentElement.lang = localStorage.getItem('blazer_locale_v1') === 'en' ? 'en' : 'es';
+      } catch (e) {}
       // Apply the saved text size before first paint so a reload does not jump.
       // Key and range mirror DESIGN_STORAGE_KEY / FONT_STEP_* in lib/design.ts.
       try {
