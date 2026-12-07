@@ -11,6 +11,7 @@
   import { createModelPicker, IDLE_PICKER_STATE, type PickerState, type RefreshTarget } from '$lib/modelPicker';
   import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, serverEffortLadder, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
   import { uniqueBy } from '$lib/unique';
+  import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
@@ -411,6 +412,10 @@
   {#if open}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
     <div class="selector-overlay" role="presentation" use:portal onclick={onOverlayClick}>
+      <!-- El modal de modelos, en su barrera: una lista repetida aquí no puede
+           dejar la app sin ninguna pantalla. Cerrar y volver a abrirlo estrena
+           la barrera, que es lo que hace Reintentar. -->
+      <SectionBoundary label="modal de modelos">
       <div class="selector-modal">
         <div class="selector-head">
           <div class="selector-title-wrap">
@@ -633,6 +638,7 @@
           {/if}
         </div>
       </div>
+      </SectionBoundary>
     </div>
   {/if}
 </div>

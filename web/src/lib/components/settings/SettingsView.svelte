@@ -21,6 +21,7 @@
   import ProvidersSection from './sections/ProvidersSection.svelte';
   import LocalSlotsSection from './sections/LocalSlotsSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
+  import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
@@ -388,6 +389,13 @@
       {/each}
     </nav>
     <div class="s-panel">
+
+    <!-- Cada sección en su propia barrera: una lista mal formada en una de
+         ellas pinta «Algo ha fallado en esta sección» y deja el resto de la
+         app viva; `{#key}` la estrena al cambiar de sección, así que Reintentar
+         nunca reabre el fallo de la anterior. -->
+    {#key activeSection}
+    <SectionBoundary label={`Ajustes · ${activeSection}`}>
 
     {#if activeSection === 'connection'}
       <ConnectionSection />
@@ -859,6 +867,9 @@
         {/if}
       </section>
     {/if}
+
+    </SectionBoundary>
+    {/key}
 
     </div>
   </div>

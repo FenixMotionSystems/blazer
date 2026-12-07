@@ -5,6 +5,7 @@
   import NewAgentUnboundModal from '../agentes/NewAgentUnboundModal.svelte';
   import AgentProjectPanel from '../agentes/AgentProjectPanel.svelte';
   import SettingsView from '../settings/SettingsView.svelte';
+  import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import SpendModal from '../chat/SpendModal.svelte';
   import { requestMoveSessionToProject } from '$lib/stores/ws.svelte';
   import { copyFor } from '$lib/i18n';
@@ -50,6 +51,12 @@
       </div>
 
       <div class="modal-body">
+
+        <!-- Un modal que falla no se lleva la app por delante: su cuerpo va en
+             una barrera propia, y `{#key}` la estrena cuando este modal deja
+             paso a otro. -->
+        {#key app.modal.type}
+        <SectionBoundary label={`modal ${app.modal.type}`}>
 
         {#if app.modal.type === 'img'}
           <div class="img-wrap">
@@ -165,6 +172,9 @@
         {:else if app.modal.type === 'cost'}
           <SpendModal />
         {/if}
+
+        </SectionBoundary>
+        {/key}
 
       </div>
     </div>

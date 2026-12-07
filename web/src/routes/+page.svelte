@@ -1,6 +1,7 @@
 <script lang="ts">
   import Sidebar      from '$lib/components/Sidebar.svelte';
   import ChatView     from '$lib/components/chat/ChatView.svelte';
+  import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import RemoteSessionView from '$lib/components/RemoteSessionView.svelte';
   import CoderView    from '$lib/components/coder/CoderView.svelte';
   import Modal        from '$lib/components/ui/Modal.svelte';
@@ -48,7 +49,12 @@
 
   <main class="main">
     <div class="view" class:active={app.mode === 'chat'}>
-      <ChatView />
+      <!-- El panel de chat en su barrera: un mensaje o una lista mal formada
+           deja «Algo ha fallado en esta sección» dentro del panel, con la
+           barra lateral y el resto de la app todavía en pie. -->
+      <SectionBoundary label="panel de chat">
+        <ChatView />
+      </SectionBoundary>
     </div>
     <div class="view" class:active={app.mode === 'coder'}>
       {#if app.activeRemoteId}

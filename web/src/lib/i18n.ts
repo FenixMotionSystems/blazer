@@ -484,6 +484,9 @@ export const I18N = {
     activeProviderFallback: 'Provider activo (por defecto)',
     saveSettings: 'Guardar configuración',
     settingsSaved: 'Configuración guardada',
+    // Barrera de error de una pantalla: el fallo se queda donde ocurrió.
+    sectionFailed: 'Algo ha fallado en esta sección',
+    sectionRetry: 'Reintentar',
     removeAttachment: 'Quitar adjunto',
     // MessageList
     you: 'Tú',
@@ -1531,6 +1534,9 @@ export const I18N = {
     activeProviderFallback: 'Active provider (default)',
     saveSettings: 'Save settings',
     settingsSaved: 'Settings saved',
+    // Error boundary of one screen: a failure stays where it happened.
+    sectionFailed: 'Something went wrong in this section',
+    sectionRetry: 'Try again',
     removeAttachment: 'Remove attachment',
     // MessageList
     you: 'You',
