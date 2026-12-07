@@ -2,11 +2,13 @@
 //!
 //! Three pieces, and only the first one knows how the text is made:
 //!
-//! - [`Ear`] turns one closed phrase of audio into text. [`local_ear::LocalEar`]
-//!   is the one this lot ships (Parakeet TDT 0.6B v3 through speech.cpp, one
-//!   `speech worker` process alive for the whole session); lot 137 adds the API
-//!   ear (Voxtral realtime) and one that sends the audio to the server in server
-//!   mode, behind this same trait, and the TUI does not change.
+//! - [`Ear`] turns one closed phrase of audio into text. Three do it, and the
+//!   TUI does not know which: [`local_ear::LocalEar`] (Parakeet TDT 0.6B v3
+//!   through speech.cpp, one `speech worker` process alive for the whole
+//!   session), [`api_ear::ApiEar`] (Voxtral realtime or Mini Transcribe, with
+//!   the key of this machine) and [`server_ear::ServerEar`] (the server's ear,
+//!   decision b: the audio goes there and it transcribes it with its Parakeet
+//!   or its key).
 //! - [`AudioSource`] is where the audio comes from: [`microphone::Microphone`]
 //!   (cpal, in this process) or, in the tests, a WAV file and a fake.
 //! - [`session::Session`] joins the two: it reads the source, [`vad`] cuts the
@@ -24,9 +26,12 @@
 
 use std::fmt;
 
+pub(crate) mod api_ear;
 pub(crate) mod config;
 pub(crate) mod local_ear;
 pub(crate) mod microphone;
+pub(crate) mod recorder;
+pub(crate) mod server_ear;
 pub(crate) mod session;
 pub(crate) mod vad;
 #[cfg(test)]
@@ -59,6 +64,18 @@ impl EarName {
             Self::Server => "server",
         }
     }
+
+    /// What `[dictation] ear` and `BLAZER_DICTATION_EAR` take. Generous: `local`,
+    /// `parakeet`, `api`, `mistral` and `server` all mean something a person can
+    /// type, and a typo must not silently choose another ear.
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "local" | "parakeet" => Some(Self::Local),
+            "api" | "mistral" | "voxtral" => Some(Self::Api),
+            "server" | "servidor" => Some(Self::Server),
+            _ => None,
+        }
+    }
 }
 
 /// What the ear needs and does not have. Every variant carries what the footer
@@ -87,6 +104,15 @@ pub(crate) enum EarError {
     /// there; the footer reads it in both.
     #[cfg_attr(feature = "mic", allow(dead_code))]
     NoCapture,
+    /// The api ear has no key: the footer names the variable to set.
+    NoKey { name: String },
+    /// The provider refused the key (401/403): it is wrong or expired.
+    KeyRejected,
+    /// The network did not answer: the audio is safe, and the last ten minutes
+    /// are kept for `/dictation retry`.
+    Network { message: String },
+    /// The provider, or the server, answered with a refusal of its own.
+    Api { message: String },
 }
 
 impl fmt::Display for EarError {
@@ -101,11 +127,39 @@ impl fmt::Display for EarError {
             Self::Timeout { secs } => write!(f, "no answer in {secs} s"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::NoCapture => write!(f, "this build cannot capture audio"),
+            Self::NoKey { name } => write!(f, "no key: set {name}"),
+            Self::KeyRejected => write!(f, "the key was refused"),
+            Self::Network { message } => write!(f, "the network: {message}"),
+            Self::Api { message } => write!(f, "it refused: {message}"),
         }
     }
 }
 
 impl std::error::Error for EarError {}
+
+/// The provider's and speech.cpp's errors, said the way the footer says them.
+impl From<blazer_common::voice::VoiceError> for EarError {
+    fn from(error: blazer_common::voice::VoiceError) -> Self {
+        use blazer_common::voice::VoiceError as Voice;
+        match error {
+            Voice::MissingBinary { path } => Self::MissingBinary { path },
+            Voice::MissingModel { path } => Self::MissingModel { path },
+            Voice::NoGpu => Self::NoGpu,
+            Voice::Refused { message } => Self::Refused { message },
+            Voice::Protocol { message } => Self::Protocol { message },
+            Voice::Died { message } => Self::Died { message },
+            Voice::Timeout { secs } => Self::Timeout { secs },
+            Voice::Cancelled => Self::Cancelled,
+            Voice::NoKey { name } => Self::NoKey { name },
+            Voice::Http { status, .. } if status == 401 || status == 403 => Self::KeyRejected,
+            Voice::Http { status, message } => Self::Api {
+                message: format!("HTTP {status}: {message}"),
+            },
+            Voice::Network { message } => Self::Network { message },
+            Voice::Unavailable { message } => Self::Api { message },
+        }
+    }
+}
 
 /// The one interface the TUI has with whoever transcribes (see the module doc:
 /// the API ear and the server ear of lot 137 land behind this trait).
@@ -137,7 +191,7 @@ pub(crate) trait Ear: Send + Sync {
     fn transcribe(
         &self,
         pcm: &[i16],
-        partial: &mut dyn FnMut(&str),
+        partial: &mut (dyn FnMut(&str) + Send),
     ) -> Result<String, EarError>;
 
     /// Stops what [`Ear::open`] started. Called when the dictation ends and,
