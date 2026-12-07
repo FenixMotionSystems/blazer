@@ -369,6 +369,67 @@ describe('discardReplyInFlight', () => {
     expect(discardReplyInFlight(messages, 'missing')).toBeUndefined();
     expect(messages).toHaveLength(1);
   });
+
+  // 07-12. Un reintento que descarta la respuesta no siempre viene precedido de
+  // un aviso: el del idioma sustituía la respuesta sin avisar de nada. Sin id,
+  // la burbuja que se vacía es la que se estaba escribiendo — la última — y la
+  // respuesta nueva la sigue escribiendo ella. Antes, sin `_noticeSettledReplyId`,
+  // el descarte se saltaba entero: el texto tirado se quedaba en pantalla y el
+  // reintento abría una segunda burbuja.
+  test('a retry with no notice to settle still leaves one reply on screen', () => {
+    const discarded: ChatMessage = {
+      id: 'a1',
+      role: 'assistant',
+      content: 'La habitación seguía igual y el paquete no aparecía…',
+      thinkingContent: 'Let me look again…',
+      isThinking: true,
+      timestamp: '19:00',
+      done: false,
+    };
+    const messages: ChatMessage[] = [fromUser('u1', 'abre el paquete'), discarded];
+
+    const kept = discardReplyInFlight(messages, null);
+
+    expect(kept).toBe(discarded);
+    // Una sola respuesta en curso, y es la misma: no hay burbuja nueva.
+    expect(messages.filter((message) => message.role === 'assistant')).toHaveLength(1);
+    expect(messages.at(-1)).toMatchObject({
+      id: 'a1',
+      content: '',
+      thinkingContent: '',
+      isThinking: false,
+      done: false,
+    });
+  });
+
+  test('a retry with no notice never touches the answer before it', () => {
+    const toolBubble: ChatMessage = {
+      id: 'a0',
+      role: 'assistant',
+      content: 'Voy a abrir el paquete.',
+      timestamp: '19:00',
+      done: true,
+      toolCalls: [{ id: 't1', name: 'workspace_exec', args: '{}', status: 'done', startedAt: 0 }],
+    };
+    const messages: ChatMessage[] = [
+      fromUser('u1', 'abre el paquete'),
+      toolBubble,
+      { id: 'a1', role: 'assistant', content: 'basura', timestamp: '19:00', done: false },
+    ];
+
+    discardReplyInFlight(messages, null);
+
+    expect(toolBubble.content).toBe('Voy a abrir el paquete.');
+    expect(toolBubble.done).toBe(true);
+    expect(messages.at(-1)?.id).toBe('a1');
+    expect(messages.at(-1)?.content).toBe('');
+  });
+
+  test('with no reply at all there is nothing to discard', () => {
+    const messages: ChatMessage[] = [fromUser('u1', 'hola')];
+    expect(discardReplyInFlight(messages, null)).toBeUndefined();
+    expect(messages).toHaveLength(1);
+  });
 });
 
 // Two machines in one conversation (06-12). The one that opens the chat while

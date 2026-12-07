@@ -1869,11 +1869,16 @@ function handleMessage(msg: Record<string, unknown>): void {
       // generation REPLACES it, so the one bubble is emptied and keeps being
       // written. Left open beside the retry it read as two answers thinking at
       // once (chat web, 06-12 19:00).
+      //
+      // The frame decides, not the notice before it: a retry with nothing to
+      // settle on the way here still threw a reply away, and the trailing answer
+      // is the one it replaces (`discardReplyInFlight` with no id). Requiring the
+      // notice left the discarded words on screen and opened a second bubble.
       const discardsPrevious = Boolean(msg.discards_previous);
       if (!isActiveSession) {
         if (msgSessionId && !isDesignerSession) {
           const buffer = app.chatMessages[msgSessionId];
-          if (buffer && discardsPrevious && _noticeSettledReplyId) {
+          if (buffer && discardsPrevious) {
             discardReplyInFlight(buffer, _noticeSettledReplyId);
           } else if (buffer) {
             closeBackgroundReply(buffer);
@@ -1883,7 +1888,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         break;
       }
       const streamed = streamMessages();
-      const discarded = discardsPrevious && _noticeSettledReplyId
+      const discarded = discardsPrevious
         ? discardReplyInFlight(streamed, _noticeSettledReplyId)
         : undefined;
       _noticeSettledReplyId = null;
