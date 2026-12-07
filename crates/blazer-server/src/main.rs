@@ -53,6 +53,7 @@ mod agent_draft;
 mod agent_probe;
 mod agentes;
 mod audio;
+mod config_desk;
 mod config_designer;
 mod api_auth;
 mod auth_handlers;
@@ -5432,7 +5433,16 @@ async fn handle_client_message(
                         .iter()
                         .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
                         .collect(),
-                );
+                )
+                // Lote 135d: donde `read_config` y `set_config` leen y escriben
+                // los ajustes del servidor — `providers.json`, los tres stores y
+                // `mcp.json`. Solo el chat de la web tiene uno: es la superficie
+                // donde hay una persona delante para contestar la pregunta, y la
+                // que corre sus herramientas aquí. Un trabajo del coder no lo
+                // lleva, y por eso no ofrece las dos herramientas.
+                .config_keys_desk(std::sync::Arc::new(config_desk::ServerDesk::new(
+                    std::sync::Arc::clone(&state),
+                )));
             if let Some(memory_prompt) = memory_prompt {
                 builder = builder.memory_prompt(memory_prompt);
             }

@@ -308,6 +308,15 @@ fn available_host_tools_json(
             // tool.
             ToolType::GenerateImage,
             ToolType::GenerateVideo,
+            // Lote 135d: los ajustes del servidor. La lista es el permiso de
+            // ejecución del turno (`execute_unprotected` la consulta), así que
+            // sin estas dos filas el chat de la web tendría el desk y no podría
+            // llamarlo. `set_config` pregunta siempre —también en `auto` y en
+            // `yolo`— y `plan`/`swarm` lo rechazan, que es la regla del lote; el
+            // `preview` del cambio viaja en el `tool_request` y la tarjeta del
+            // chat lo pinta (`web/src/lib/components/chat/MessageList.svelte`).
+            ToolType::ReadConfig,
+            ToolType::SetConfig,
         ];
         // Deep Research turns (spec §B3): the plan tools ARE the research
         // plan, so they are admitted here (the `research` agent definition
@@ -1778,6 +1787,48 @@ mod tests {
             assert_ne!(id, "web_fetch");
             assert_ne!(id, "bash");
         }
+    }
+
+    // Lote 135d: el par de la configuración. El chat de la web es la superficie
+    // donde el servidor corre sus propias herramientas y donde hay una persona
+    // para contestar la pregunta, así que es donde el desk del servidor existe —
+    // y donde las dos tienen que estar en la lista, porque la lista es lo que
+    // `execute_unprotected` consulta antes de ejecutar. El coder no las lleva (su
+    // turno es `autonomous` y no tiene a quién preguntar).
+    #[test]
+    fn the_web_chat_carries_the_config_pair_and_the_coder_does_not() {
+        let has = |tools: &[Value], id: &str| {
+            tools
+                .iter()
+                .any(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
+        };
+        let web = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            false,
+            false,
+            false,
+            &[],
+            false,
+        );
+        assert!(has(&web, "read_config"), "read_config is missing: {web:?}");
+        assert!(has(&web, "set_config"), "set_config is missing: {web:?}");
+
+        let coder = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Autonomous,
+            true,
+            false,
+            false,
+            false,
+            &[],
+            false,
+        );
+        assert!(
+            !has(&coder, "set_config"),
+            "a coder job has nobody to answer «¿lo cambio?», so it is not offered: {coder:?}"
+        );
     }
 
     // Reported live 2026-07-01: a project-scoped web chat session had knowledge

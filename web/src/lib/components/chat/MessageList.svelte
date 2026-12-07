@@ -606,6 +606,22 @@
                       {#if tc.risk_warning}
                         <div class="risk-warning">{tc.risk_warning}</div>
                       {/if}
+                      {#if tc.preview}
+                        <!-- `set_config` only: the file and the lines that change,
+                             so the person answers what they can see instead of a
+                             JSON of arguments. The markers come with the lines. -->
+                        <div class="config-preview">
+                          <div class="config-preview-file">
+                            {copy.configPreviewTitle.replace('{file}', tc.preview.file)}
+                          </div>
+                          <div class="config-preview-lines">
+                            {#each tc.preview.lines as line}
+                              <div class:added={line.startsWith('+')} class:removed={line.startsWith('-')}>{line}</div>
+                            {/each}
+                          </div>
+                          <div class="config-preview-hint">{copy.configPreviewHint}</div>
+                        </div>
+                      {/if}
                       <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ {copy.allow}</button>
                       <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ {copy.deny}</button>
                     </div>
@@ -1285,6 +1301,23 @@
 
 .tool-approval { display: flex; gap: 5px; margin-left: auto; flex-shrink: 0; flex-wrap: wrap; }
 .risk-warning { width: 100%; color: #ef4444; font-weight: bold; font-size: 0.85em; padding: 2px 0; }
+/* `set_config` (lote 135d): the diff the person says yes to. Wide, because it
+   is the one thing in the card that has to be read, and neutral in colour
+   because it is keys and values, not good and bad. */
+.config-preview {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  padding: 6px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.config-preview-file { color: var(--text-2); margin-bottom: 4px; word-break: break-all; }
+.config-preview-lines { white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
+.config-preview-lines .added { color: var(--green); }
+.config-preview-lines .removed { color: #ef4444; }
+.config-preview-hint { color: var(--text-3); margin-top: 4px; }
 .btn-allow, .btn-deny {
   padding: 4px 12px; border-radius: 6px;
   font-size: 11px; font-weight: 600; cursor: pointer;

@@ -212,6 +212,17 @@ export interface ToolCall {
   startedAt?: number;
   requires_approval?: boolean; // if true, show approve/deny buttons
   risk_warning?: string; // risk warning to display on approval prompt
+  /** `set_config` only (lote 135d): the file and the lines that change, so the
+   *  approval card paints the diff instead of the call's JSON. The same
+   *  `Preview` the TUI draws — `{ file, lines }`, each line carrying its own
+   *  `-`/`+` marker. Absent for every other tool. */
+  preview?: ConfigPreview;
+}
+
+/** What a `set_config` call would change: the file, and the lines that differ. */
+export interface ConfigPreview {
+  file: string;
+  lines: string[];
 }
 
 export type ChatMessageKind =

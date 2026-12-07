@@ -47,6 +47,17 @@ pub enum Kind {
     /// A permission rule, in the syntax `permission_rules::validate_rule`
     /// reads (`web_fetch`, `bash(git push*)`).
     Rule,
+    /// A block of settings, written as a JSON object and validated by the
+    /// reader that loads the file it lives in (lote 135d).
+    ///
+    /// The registry cannot know what a `modelSampling` block or one MCP server
+    /// takes — the sampling knobs are `sampling::ModelSampling`, a variant's
+    /// rules are `variants::validate`, a server's transport is validated when
+    /// it is written — so it says «an object» and the desk re-reads the
+    /// result with the same reader the application uses at start-up. That is
+    /// the whole point of the writer's last step: a value this row accepts and
+    /// the file refuses is never written.
+    Json,
 }
 
 /// The file a key lives in.
@@ -369,6 +380,34 @@ pub const KEYS: &[ConfigKey] = &[
         note: None,
         doc: "The most tokens one answer may have, per model and provider, on the server.",
     },
+    // ---- los ajustes de usuario avanzado de un modelo local (lotes 149, 151) ---
+    //
+    // Sin pantalla que los edite, por decisión del 06-12: se tocan a mano o por
+    // aquí. Y se validan con el lector que los carga, no con una copia de
+    // las reglas: un `body` de variante que nombra una clave gestionada se
+    // rechaza igual que al arrancar (variants::validate).
+    ConfigKey {
+        key: "providers.{id}.model_sampling.{model}",
+        kind: Kind::Json,
+        home: Home::ProvidersStore,
+        applies: Applies::Now,
+        gate: Gate::Asks,
+        note: None,
+        doc: "One model's sampling on the server: temperature, top_p, top_k, min_p, the two \
+              penalties and repeat_penalty, together (`thinking` and `plain` override them per \
+              mode). Absent, the model samples with the endpoint's defaults.",
+    },
+    ConfigKey {
+        key: "providers.{id}.model_variants.{variant}",
+        kind: Kind::Json,
+        home: Home::ProvidersStore,
+        applies: Applies::Now,
+        gate: Gate::Asks,
+        note: None,
+        doc: "One model variant of the server: a name of its own that points at a real model of \
+              the same provider (\"model\"), an optional \"label\" and a \"body\" merged into that \
+              model's requests. A body key Blazer writes itself is refused.",
+    },
     ConfigKey {
         key: "agent.skills_enabled",
         kind: Kind::Bool,
@@ -431,6 +470,18 @@ pub const KEYS: &[ConfigKey] = &[
         gate: Gate::Asks,
         note: None,
         doc: "Whether one connector's tools are offered at all.",
+    },
+    ConfigKey {
+        key: "mcp.servers.{name}",
+        kind: Kind::Json,
+        home: Home::Mcp,
+        applies: Applies::Now,
+        gate: Gate::Asks,
+        note: None,
+        doc: "One MCP server of the server's own `mcp.json`: `{\"type\": \"stdio\", \"command\": \
+              \"…\"}` or `{\"type\": \"http\", \"url\": \"https://…\"}`. The other servers are \
+              kept, and the connection manager re-reads the file when it is written, so the \
+              tools are there on the next call — no restart.",
     },
 
     // ---- Never: in the table so a refusal can say why ------------------------

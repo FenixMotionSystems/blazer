@@ -2,7 +2,7 @@ import { parseRunEvent } from '$lib/runnerProtocol';
 import { pushToast, toasts } from './toasts.svelte';
 import { mcpStatusToast } from './toastMessages';
 import { codeRunner } from '$lib/codeRunner.svelte';
-import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
+import type { Attachment, ChatMessage, CanvasState, ToolCall } from '$lib/types';
 import { CanvasParser, patchesFromEdits, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
   app,
@@ -2135,6 +2135,10 @@ function handleMessage(msg: Record<string, unknown>): void {
         startedAt:         Date.now(),
         requires_approval: isCanvasTool ? false : ((msg.requires_approval as boolean) ?? false),
         risk_warning:      (msg.riskWarning as string) ?? undefined,
+        // `set_config` only (lote 135d): the diff the card paints before the
+        // person says yes. It rides the frame from the core, so nothing has to
+        // be asked for a second time.
+        preview:           (msg.preview as ToolCall['preview']) ?? undefined,
       });
       if (isCanvasTool && msg.requires_approval) {
         approveTool(msg.id as string);
