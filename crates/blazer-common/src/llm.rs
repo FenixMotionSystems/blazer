@@ -361,8 +361,69 @@ impl NativeToolDef {
         Self {
             name: tool.name().to_string(),
             description: tool.description().to_string(),
-            parameters: object_schema(tool.parameters_schema()),
+            parameters: wire_parameters(tool.parameters_schema()),
         }
+    }
+}
+
+/// A tool's parameters as they go out on the wire.
+///
+/// Two shapes have to be fixed before a schema leaves, and both were found the
+/// same way: a provider that turns the schema into something the model cannot
+/// step out of.
+///
+/// - The top-level `type: "object"` (`object_schema` below).
+/// - A root `anyOf`/`oneOf`, which moves one level down, under `allOf`.
+///
+/// The second one cost a session in the web chat (lote 154, 07-12 02:18):
+/// against a local `llama-server --jinja` the model called `web_fetch` and
+/// `web_search` with `arguments: {}` on every attempt — "Missing 'url'
+/// argument", "Missing 'query' argument" — while `workspace_exec` kept its
+/// arguments in the same turn. Those two were the only schemas in the list that
+/// asked for their argument through a *root* `anyOf` ("url or urls"); llama.cpp
+/// converts the parameters into the grammar that steers the native call, and a
+/// root alternative converts into one that admits nothing but the empty object.
+/// Probed against that server: root `anyOf` or `oneOf` → `{}`, even with a
+/// `required` list alongside and even when the prompt dictates the argument;
+/// the alternatives under `allOf` → the argument, as sent.
+///
+/// `allOf: [{anyOf: […]}]` says exactly what the root `anyOf` said, so a
+/// provider that reads the schema as JSON Schema loses nothing. The catalogs
+/// and prompts keep the uncovered schema (`parameters_schema`); this is the
+/// translation for the two paths that speak to a model natively.
+pub fn wire_parameters(schema: serde_json::Value) -> serde_json::Value {
+    let mut schema = object_schema(schema);
+    hoist_root_alternative(&mut schema);
+    schema
+}
+
+/// Move a root `anyOf`/`oneOf` under `allOf`, where the grammar can read it.
+///
+/// Nothing else changes: an `allOf` the schema already had is kept, and the
+/// alternatives keep their order and their own contents.
+fn hoist_root_alternative(schema: &mut serde_json::Value) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
+    };
+    let hoisted: Vec<serde_json::Value> = ["anyOf", "oneOf"]
+        .into_iter()
+        .filter_map(|key| {
+            let branches = map.remove(key)?;
+            let mut wrapper = serde_json::Map::new();
+            wrapper.insert(key.to_string(), branches);
+            Some(serde_json::Value::Object(wrapper))
+        })
+        .collect();
+    if hoisted.is_empty() {
+        return;
+    }
+    // An `allOf` that is not a list of schemas says nothing a model can read
+    // anyway; the alternatives are what has to survive.
+    if !map.get("allOf").is_some_and(serde_json::Value::is_array) {
+        map.insert("allOf".to_string(), serde_json::Value::Array(Vec::new()));
+    }
+    if let Some(all_of) = map.get_mut("allOf").and_then(|value| value.as_array_mut()) {
+        all_of.extend(hoisted);
     }
 }
 
@@ -8091,6 +8152,36 @@ mod native_tool_tests {
         }
     }
 
+    /// Lote 154 (07-12, production, web chat against a local
+    /// `llama-server --jinja`): `web_fetch` and `web_search` came out with
+    /// `arguments: {}` on every call — "Missing 'url' argument", "Missing
+    /// 'query' argument" — while `workspace_exec` kept its own in the same
+    /// session. Those two were the only schemas in the list shaped as a *root*
+    /// `anyOf`, and llama.cpp converts a tool's parameters into the grammar
+    /// that steers the native call: a root alternative becomes a grammar that
+    /// admits nothing but the empty object.
+    ///
+    /// Probed against the server that failed: root `anyOf` or `oneOf` → `{}`,
+    /// even with a `required` list alongside and even when the prompt spells
+    /// the argument out; the same schema with its alternatives one level down,
+    /// under `allOf`, → `{"query": "raspberry pi 5 precio"}`. `allOf: [{anyOf:
+    /// […]}]` says what the root `anyOf` said, so nothing is lost on the wire.
+    #[test]
+    fn no_native_tool_goes_out_with_a_root_alternative() {
+        for tool in crate::tools::ToolType::all() {
+            let def = NativeToolDef::from_tool_type(&tool);
+            for key in ["anyOf", "oneOf"] {
+                assert!(
+                    def.parameters.get(key).is_none(),
+                    "{} goes out with a root {key}, and llama-server answers every call with \
+                     arguments {{}}: {}",
+                    def.name,
+                    def.parameters
+                );
+            }
+        }
+    }
+
     /// Adding the key must not rewrite a schema that already says something.
     #[test]
     fn an_existing_schema_shape_is_left_alone() {
@@ -8102,6 +8193,39 @@ mod native_tool_tests {
 
         let already = object_schema(serde_json::json!({"type": "object", "properties": {}}));
         assert_eq!(already["type"], "object");
+    }
+
+    /// The root alternative moves; everything else stays where it was, and a
+    /// schema that had no alternative is byte-for-byte what it was.
+    #[test]
+    fn a_root_alternative_moves_under_an_all_of_that_was_already_there() {
+        let hoisted = wire_parameters(serde_json::json!({
+            "type": "object",
+            "properties": { "url": { "type": "string" } },
+            "anyOf": [{ "required": ["url"] }, { "required": ["urls"] }]
+        }));
+        assert!(hoisted.get("anyOf").is_none(), "a root anyOf stays broken");
+        assert_eq!(hoisted["type"], "object");
+        assert!(hoisted["properties"]["url"].is_object());
+        assert_eq!(
+            hoisted["allOf"],
+            serde_json::json!([{ "anyOf": [{ "required": ["url"] }, { "required": ["urls"] }] }])
+        );
+
+        let appended = wire_parameters(serde_json::json!({
+            "type": "object",
+            "properties": {},
+            "allOf": [{ "required": ["a"] }],
+            "oneOf": [{ "required": ["b"] }]
+        }));
+        assert_eq!(
+            appended["allOf"],
+            serde_json::json!([{ "required": ["a"] }, { "oneOf": [{ "required": ["b"] }] }]),
+            "the allOf it already had comes first"
+        );
+
+        let untouched = serde_json::json!({"type": "object", "properties": {}, "required": ["a"]});
+        assert_eq!(wire_parameters(untouched.clone()), untouched);
     }
 
     #[test]
