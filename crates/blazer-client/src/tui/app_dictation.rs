@@ -109,6 +109,9 @@ pub(crate) struct Dictation {
     recorder: Recorder,
     /// The WAV written when an ear failed, waiting for `/dictation retry`.
     retry: Option<std::path::PathBuf>,
+    /// Whether what is in flight is a `/dictation retry` and not a live
+    /// microphone: the closing line says so, and the retry is cleared.
+    retrying: bool,
 }
 
 impl Default for Dictation {
@@ -132,6 +135,7 @@ impl Default for Dictation {
             noticed: false,
             recorder: Recorder::with_default_limit(),
             retry: None,
+            retrying: false,
         }
     }
 }
@@ -423,6 +427,7 @@ impl App {
             noticed: self.dictation.noticed,
             recorder: Recorder::with_default_limit(),
             retry: self.dictation.retry.clone(),
+            retrying: false,
         };
 
         let limits = Limits {
@@ -499,6 +504,24 @@ impl App {
                         ear.close();
                     }
                     self.dictation.ear_settings = None;
+                }
+                // A retry that worked is over for good: the audio is no longer
+                // needed, and the person reads what came out of it.
+                if std::mem::take(&mut self.dictation.retrying) {
+                    match &reason {
+                        StopReason::Ear(_) | StopReason::NoMicrophone => {}
+                        _ => {
+                            self.dictation.retry = None;
+                            self.dictation.recorder.clear();
+                            let body = crate::tr!(
+                                self,
+                                "dictation-retry-done",
+                                words = self.dictation.words()
+                            )
+                            .to_string();
+                            self.system_or_toast(body);
+                        }
+                    }
                 }
                 // The failing cases are said out loud; a clean stop is only the
                 // footer's line, which the person just caused.
@@ -747,7 +770,14 @@ impl App {
 
     /// `/dictation retry`: the same audio, again — through the file model when the
     /// ear is the api one, because a socket is what usually failed.
+    ///
+    /// It runs on a thread of its own and reports through the same channel the
+    /// dictation uses: a provider that takes a minute must not freeze the screen,
+    /// and the person keeps seeing the level-free `transcribiendo…` line.
     pub(super) fn retry_dictation(&mut self) {
+        if self.dictation.is_on() {
+            return;
+        }
         let Some(path) = self.dictation.retry.clone() else {
             let body = crate::tr!(self, "dictation-retry-none").to_string();
             self.toasts.push(ToastKind::Info, "Blazer", body);
@@ -764,8 +794,9 @@ impl App {
             }
         };
         let Some(pcm) = blazer_common::voice::wav::decode(&bytes) else {
-            let body = crate::tr!(self, "dictation-retry-unreadable", why = path.display().to_string())
-                .to_string();
+            let body =
+                crate::tr!(self, "dictation-retry-unreadable", why = path.display().to_string())
+                    .to_string();
             self.toasts.push(ToastKind::Warning, "Blazer", body);
             self.dictation.retry = None;
             return;
@@ -788,49 +819,47 @@ impl App {
                 session_id,
             )),
         };
-        if let Err(error) = ear.ready() {
+        if let Err(error) = ear.ready().and_then(|()| ear.open()) {
             let body = self.dictation_reason_text(&StopReason::Ear(error));
             self.toasts.push(ToastKind::Warning, "Blazer", body);
             return;
         }
-        if let Err(error) = ear.open() {
-            let body = self.dictation_reason_text(&StopReason::Ear(error));
-            self.toasts.push(ToastKind::Warning, "Blazer", body);
-            return;
-        }
+        // The dictation's undo baseline is the box as it is now: what the retry
+        // inserts is taken out by the same Esc as anything dictated.
+        self.dictation.base = self
+            .active_session()
+            .map(|session| session.input.clone())
+            .unwrap_or_default();
+        self.dictation.inserted.clear();
+        self.dictation.words = 0;
         self.dictation.phase = Phase::Transcribing;
         self.dictation.reason = None;
         self.dictation.partial = None;
-        match ear.transcribe(&pcm, &mut |_| {}) {
-            Ok(text) => {
-                let text = text.trim().to_string();
-                if !text.is_empty() {
-                    if self.dictation.base.is_empty() {
-                        self.dictation.base = self
-                            .active_session()
-                            .map(|session| session.input.clone())
-                            .unwrap_or_default();
+        self.dictation.started = Some(Instant::now());
+        self.dictation.retrying = true;
+        let events = self.dictation_events_tx.clone();
+        std::thread::Builder::new()
+            .name("dictation-retry".to_string())
+            .spawn(move || {
+                let text = ear.transcribe(&pcm, &mut |_| {});
+                ear.close();
+                match text {
+                    Ok(text) => {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() {
+                            let _ = events.send(DictationEvent::Text {
+                                text,
+                                partial: false,
+                            });
+                        }
+                        let _ = events.send(DictationEvent::Finished(StopReason::Stopped));
                     }
-                    self.insert_dictated(&text);
+                    Err(error) => {
+                        let _ = events.send(DictationEvent::Finished(StopReason::Ear(error)));
+                    }
                 }
-                self.dictation.phase = Phase::Done;
-                self.dictation.reason = Some(StopReason::Stopped);
-                self.dictation.notice_until = Some(Instant::now() + NOTICE);
-                self.dictation.retry = None;
-                self.dictation.recorder.clear();
-                let body = crate::tr!(self, "dictation-retry-done", words = self.dictation.words())
-                    .to_string();
-                self.system_or_toast(body);
-            }
-            Err(error) => {
-                self.dictation.phase = Phase::Done;
-                self.dictation.reason = Some(StopReason::Ear(error.clone()));
-                self.dictation.notice_until = Some(Instant::now() + NOTICE);
-                let body = self.dictation_reason_text(&StopReason::Ear(error));
-                self.toasts.push(ToastKind::Warning, "Blazer", body);
-            }
-        }
-        ear.close();
+            })
+            .ok();
     }
 
     /// Remembers the ear in `client.toml`, so `/dictation api` survives the run.
@@ -1406,6 +1435,23 @@ mod tests {
             "the person reads why there is nothing to retry"
         );
         assert!(app.dictation.retry.is_none());
+    }
+
+    /// A retry with saved audio but no ear to hear it is refused before any
+    /// thread starts, with the reason and the audio still there.
+    #[test]
+    fn a_retry_without_an_ear_keeps_the_audio_and_says_why() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = write_retry_wav(dir.path(), &vec![0i16; 320]).expect("the audio");
+        let mut app = app_with_draft("");
+        app.dictation.retry = Some(path);
+        // The file's ear is local and `speech` is not installed here, so the
+        // refusal comes from the ear, not from the network.
+        app.dictation.ear = None;
+        app.retry_dictation();
+        assert_eq!(app.dictation.phase, Phase::Off, "nothing was left in flight");
+        assert!(app.dictation.retry.is_some(), "the audio is kept for another try");
+        assert!(!app.toasts.is_empty(), "the person reads why");
     }
 
     /// The chosen ear is remembered in the file the next run reads.
