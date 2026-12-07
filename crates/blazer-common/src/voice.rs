@@ -382,9 +382,32 @@ pub mod mistral {
             pcm: &[i16],
             partial: &mut (dyn FnMut(&str) + Send),
         ) -> Result<String, VoiceError> {
-            use futures::SinkExt;
+            let mut session = self.open_realtime().await?;
+            session.push(pcm).await?;
+            session.end_input().await?;
+            let text = loop {
+                match session.next().await? {
+                    Some(Delta::Text(text)) => partial(&text),
+                    Some(Delta::Done(text)) => break text,
+                    None => {
+                        return Err(VoiceError::Network {
+                            message: "the provider closed without a transcription".to_string(),
+                        })
+                    }
+                }
+            };
+            Ok(text.trim().to_string())
+        }
+
+        /// Opens a realtime session and leaves it open: chunks go in as they are
+        /// said, [`Delta`]s come out as they are heard.
+        ///
+        /// This is what a server endpoint wants, because the phrase is not over
+        /// when the socket opens: the caller pumps both sides and the person
+        /// reads the text while speaking. [`MistralEar::transcribe_pcm`] is this
+        /// same session with all the audio pushed at once.
+        pub async fn open_realtime(&self) -> Result<RealtimeSession, VoiceError> {
             use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-            use tokio_tungstenite::tungstenite::Message;
 
             let url = format!(
                 "{}/audio/transcriptions/realtime?model={}",
@@ -402,18 +425,16 @@ pub mod mistral {
                         message: "the key is not a header value".to_string(),
                     })?,
             );
-            let (mut socket, _) = tokio::time::timeout(
-                self.timeout,
-                tokio_tungstenite::connect_async(request),
-            )
-            .await
-            .map_err(|_| VoiceError::Timeout {
-                secs: self.timeout.as_secs(),
-            })?
-            .map_err(network)?;
+            let (mut socket, _) =
+                tokio::time::timeout(self.timeout, tokio_tungstenite::connect_async(request))
+                    .await
+                    .map_err(|_| VoiceError::Timeout {
+                        secs: self.timeout.as_secs(),
+                    })?
+                    .map_err(network)?;
 
             // The handshake, then the session's shape.
-            let _ = self.next_json(&mut socket).await?;
+            let _ = read_json(&mut socket, self.timeout).await?;
             let update = serde_json::json!({
                 "type": "session.update",
                 "session": {
@@ -421,65 +442,12 @@ pub mod mistral {
                     "language": self.language.clone(),
                 },
             });
-            socket
-                .send(Message::Text(update.to_string().into()))
-                .await
-                .map_err(network)?;
-
-            // 200 ms a frame: the provider's own example cadence, and small
-            // enough that a phrase is heard while it is still being said.
-            for block in pcm.chunks((SAMPLE_RATE as usize / 5).max(1)) {
-                let frame = serde_json::json!({
-                    "type": "input_audio.append",
-                    "audio": pcm_to_base64(block),
-                });
-                socket
-                    .send(Message::Text(frame.to_string().into()))
-                    .await
-                    .map_err(network)?;
-            }
-            socket
-                .send(Message::Text(
-                    serde_json::json!({"type": "input_audio.end"})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .map_err(network)?;
-
-            let mut text = String::new();
-            loop {
-                let value = self.next_json(&mut socket).await?;
-                match value.get("type").and_then(|t| t.as_str()) {
-                    Some("transcription.text.delta") => {
-                        if let Some(delta) = value.get("text").and_then(|t| t.as_str()) {
-                            text.push_str(delta);
-                            partial(&text);
-                        }
-                    }
-                    Some("transcription.done") => {
-                        if let Some(whole) = value.get("text").and_then(|t| t.as_str()) {
-                            if !whole.is_empty() {
-                                text = whole.to_string();
-                            }
-                        }
-                        let _ = socket.close(None).await;
-                        return Ok(text.trim().to_string());
-                    }
-                    Some("error") => {
-                        let message = value
-                            .get("error")
-                            .map(|error| error.to_string())
-                            .unwrap_or_else(|| value.to_string());
-                        let _ = socket.close(None).await;
-                        return Err(VoiceError::Http {
-                            status: 0,
-                            message: trim(&message),
-                        });
-                    }
-                    _ => continue,
-                }
-            }
+            send_json(&mut socket, &update).await?;
+            Ok(RealtimeSession {
+                socket,
+                timeout: self.timeout,
+                text: String::new(),
+            })
         }
 
         /// `wss://` for an https base, `ws://` for an http one (the fake of a
@@ -495,43 +463,89 @@ pub mod mistral {
             }
         }
 
-        async fn next_json<S>(&self, socket: &mut S) -> Result<serde_json::Value, VoiceError>
-        where
-            S: futures::Stream<
-                    Item = Result<
-                        tokio_tungstenite::tungstenite::Message,
-                        tokio_tungstenite::tungstenite::Error,
-                    >,
-                > + Unpin,
-        {
-            use futures::StreamExt;
+    }
+
+    /// What a live session says as it goes: the text so far, or the phrase.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Delta {
+        /// The text so far, replacing the previous one.
+        Text(String),
+        /// The phrase, done.
+        Done(String),
+    }
+
+    /// A realtime session left open, so a server can feed it while the person
+    /// speaks and forward the text as it is heard.
+    pub struct RealtimeSession {
+        socket: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        timeout: Duration,
+        /// The text this session has heard so far.
+        text: String,
+    }
+
+    impl RealtimeSession {
+        /// 16-bit PCM, 16 kHz, as much as the caller has. The provider takes it
+        /// in frames; this splits it.
+        pub async fn push(&mut self, pcm: &[i16]) -> Result<(), VoiceError> {
+            // 200 ms a frame: the provider's own example cadence, and small
+            // enough that a phrase is heard while it is still being said.
+            for block in pcm.chunks((SAMPLE_RATE as usize / 5).max(1)) {
+                let frame = serde_json::json!({
+                    "type": "input_audio.append",
+                    "audio": pcm_to_base64(block),
+                });
+                send_json(&mut self.socket, &frame).await?;
+            }
+            Ok(())
+        }
+
+        /// The phrase is over: ask for the final text.
+        pub async fn end_input(&mut self) -> Result<(), VoiceError> {
+            send_json(
+                &mut self.socket,
+                &serde_json::json!({"type": "input_audio.end"}),
+            )
+            .await
+        }
+
+        /// The next thing the provider says, with `Text` already accumulated.
+        /// `Ok(None)` is a socket that closed without a transcription.
+        pub async fn next(&mut self) -> Result<Option<Delta>, VoiceError> {
             loop {
-                let message = tokio::time::timeout(self.timeout, socket.next())
-                    .await
-                    .map_err(|_| VoiceError::Timeout {
-                        secs: self.timeout.as_secs(),
-                    })?;
-                let Some(message) = message else {
-                    return Err(VoiceError::Network {
-                        message: "the socket closed".to_string(),
-                    });
+                let Some(value) = next_json(&mut self.socket, self.timeout).await? else {
+                    return Ok(None);
                 };
-                let message = message.map_err(network)?;
-                let text = match message {
-                    tokio_tungstenite::tungstenite::Message::Text(text) => text.to_string(),
-                    tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
-                        String::from_utf8_lossy(&bytes).to_string()
+                match value.get("type").and_then(|t| t.as_str()) {
+                    Some("transcription.text.delta") => {
+                        if let Some(delta) = value.get("text").and_then(|t| t.as_str()) {
+                            self.text.push_str(delta);
+                            return Ok(Some(Delta::Text(self.text.trim().to_string())));
+                        }
                     }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => {
-                        return Err(VoiceError::Network {
-                            message: "the socket closed".to_string(),
-                        })
+                    Some("transcription.done") => {
+                        if let Some(whole) = value.get("text").and_then(|t| t.as_str()) {
+                            if !whole.is_empty() {
+                                self.text = whole.to_string();
+                            }
+                        }
+                        let _ = self.socket.close(None).await;
+                        return Ok(Some(Delta::Done(self.text.trim().to_string())));
+                    }
+                    Some("error") => {
+                        let message = value
+                            .get("error")
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| value.to_string());
+                        let _ = self.socket.close(None).await;
+                        return Err(VoiceError::Http {
+                            status: 0,
+                            message: trim(&message),
+                        });
                     }
                     _ => continue,
-                };
-                return serde_json::from_str(&text).map_err(|error| VoiceError::Protocol {
-                    message: format!("{error}: {}", trim(&text)),
-                });
+                }
             }
         }
     }
@@ -570,6 +584,81 @@ pub mod mistral {
             }
         }
         None
+    }
+
+    async fn send_json<S>(socket: &mut S, value: &serde_json::Value) -> Result<(), VoiceError>
+    where
+        S: futures::Sink<
+                tokio_tungstenite::tungstenite::Message,
+                Error = tokio_tungstenite::tungstenite::Error,
+            > + Unpin,
+    {
+        use futures::SinkExt;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                value.to_string().into(),
+            ))
+            .await
+            .map_err(network)
+    }
+
+    async fn read_json<S>(
+        socket: &mut S,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, VoiceError>
+    where
+        S: futures::Stream<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        next_json(socket, timeout)
+            .await?
+            .ok_or_else(|| VoiceError::Network {
+                message: "the socket closed".to_string(),
+            })
+    }
+
+    /// The next JSON frame, or `None` when the socket closed cleanly.
+    async fn next_json<S>(
+        socket: &mut S,
+        timeout: Duration,
+    ) -> Result<Option<serde_json::Value>, VoiceError>
+    where
+        S: futures::Stream<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + Unpin,
+    {
+        use futures::StreamExt;
+        loop {
+            let message = tokio::time::timeout(timeout, socket.next())
+                .await
+                .map_err(|_| VoiceError::Timeout {
+                    secs: timeout.as_secs(),
+                })?;
+            let Some(message) = message else {
+                return Ok(None);
+            };
+            let message = message.map_err(network)?;
+            let text = match message {
+                tokio_tungstenite::tungstenite::Message::Text(text) => text.to_string(),
+                tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+                    String::from_utf8_lossy(&bytes).to_string()
+                }
+                tokio_tungstenite::tungstenite::Message::Close(_) => return Ok(None),
+                _ => continue,
+            };
+            return serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| VoiceError::Protocol {
+                    message: format!("{error}: {}", trim(&text)),
+                });
+        }
     }
 
     fn trim(text: &str) -> String {
@@ -993,6 +1082,108 @@ mod tests {
         let encoded = pcm_to_base64(&pcm);
         assert_eq!(pcm_from_base64(&encoded).unwrap(), pcm.to_vec());
         assert!(pcm_from_base64("no es base64!!").is_err());
+    }
+
+    /// A provider that answers while the person is still speaking: the first
+    /// chunk in, a delta out, and the phrase only exists once `end` arrives.
+    /// This is why the session stays open instead of sending a whole WAV.
+    #[tokio::test]
+    async fn the_realtime_session_hears_a_phrase_before_it_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let provider = tokio::spawn(async move {
+            use futures::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+            let socket = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let (mut out, mut input) = socket.split::<Message>();
+            out.send(Message::Text(
+                r#"{"type":"session.created"}"#.to_string().into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut chunks = 0;
+            let mut text = String::new();
+            while let Some(Ok(message)) = input.next().await {
+                let Message::Text(raw) = message else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                match frame["type"].as_str() {
+                    Some("input_audio.append") => {
+                        chunks += 1;
+                        if chunks == 1 {
+                            // The first chunk is enough to say something.
+                            text.push_str("ho");
+                            out.send(Message::Text(
+                                serde_json::json!({
+                                    "type": "transcription.text.delta",
+                                    "text": "ho",
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                    }
+                    Some("input_audio.end") => break,
+                    _ => {}
+                }
+            }
+            text.push_str("la");
+            out.send(Message::Text(
+                serde_json::json!({
+                    "type": "transcription.text.delta",
+                    "text": "la",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            out.send(Message::Text(
+                serde_json::json!({"type": "transcription.done", "text": text})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            chunks
+        });
+
+        let ear = mistral::MistralEar::new("test-key")
+            .with_base_url(format!("http://127.0.0.1:{port}"))
+            .with_model(mistral::REALTIME_MODEL)
+            .with_language(Some("es".to_string()))
+            .with_timeout(std::time::Duration::from_secs(5));
+        let mut session = ear.open_realtime().await.expect("handshake");
+
+        let pcm = vec![7i16; 8000];
+        let (first, rest) = pcm.split_at(4000);
+        session.push(first).await.unwrap();
+        // The delta comes back while the rest is still unsent: this is the
+        // property the server's WebSocket needs, and a file upload cannot give.
+        assert_eq!(
+            session.next().await.unwrap(),
+            Some(mistral::Delta::Text("ho".to_string()))
+        );
+        session.push(rest).await.unwrap();
+        session.end_input().await.unwrap();
+        assert_eq!(
+            session.next().await.unwrap(),
+            Some(mistral::Delta::Text("hola".to_string()))
+        );
+        assert_eq!(
+            session.next().await.unwrap(),
+            Some(mistral::Delta::Done("hola".to_string()))
+        );
+        assert!(
+            provider.await.unwrap() > 1,
+            "the phrase went in as frames, not as one blob"
+        );
     }
 
     /// The wire, as a person debugging it will see it: one `type` per frame.

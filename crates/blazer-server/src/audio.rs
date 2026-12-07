@@ -395,11 +395,83 @@ impl AudioEar {
         })
     }
 
+    /// Whether this server can hear a phrase **while** it is said. The
+    /// provider's realtime model can; Parakeet needs the whole phrase.
+    pub fn hears_live(&self) -> bool {
+        matches!(self.engine(), Ok(Engine::Api))
+            && self.settings.api_model.contains("realtime")
+    }
+
+    /// Opens the provider's live session for one phrase. `session` is where the
+    /// minutes will be filed.
+    pub async fn listen(&self, session: &str) -> Result<Live, VoiceError> {
+        let ear = self
+            .settings
+            .mistral()
+            .map(|ear| ear.with_http(self.http.clone()))?;
+        Ok(Live {
+            session: session.to_string(),
+            model: self.settings.api_model.clone(),
+            started: Instant::now(),
+            seconds: 0.0,
+            realtime: ear.open_realtime().await?,
+        })
+    }
+
     /// Ends the worker, if any: a restart or a stop of the server.
     pub fn close(&self) {
         let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut worker) = guard.take() {
             worker.kill();
+        }
+    }
+}
+
+/// A phrase the provider is hearing right now. Audio goes in as it is said and
+/// [`Live::next`] answers the text so far, so a caller can send a partial before
+/// the phrase exists.
+pub struct Live {
+    session: String,
+    model: String,
+    realtime: mistral::RealtimeSession,
+    started: Instant,
+    /// Seconds of audio sent: what the provider bills.
+    seconds: f64,
+}
+
+impl Live {
+    /// More of the phrase. Unpaced: the session splits it into frames.
+    pub async fn push(&mut self, pcm: &[i16]) -> Result<(), VoiceError> {
+        self.seconds += pcm.len() as f64 / f64::from(voice::SAMPLE_RATE);
+        self.realtime.push(pcm).await
+    }
+
+    /// The person stopped talking: ask for the final text.
+    pub async fn end_input(&mut self) -> Result<(), VoiceError> {
+        self.realtime.end_input().await
+    }
+
+    /// The next thing the provider heard, or `None` if it went away.
+    pub async fn next(&mut self) -> Result<Option<mistral::Delta>, VoiceError> {
+        self.realtime.next().await
+    }
+
+    /// Files the minutes in the book and answers the phrase.
+    pub fn finish(self, text: &str) -> Hearing {
+        voice::Transcription {
+            surface: SURFACE,
+            session_id: &self.session,
+            provider: mistral::PROVIDER,
+            model: &self.model,
+            seconds: self.seconds,
+            user: None,
+        }
+        .record();
+        Hearing {
+            text: text.trim().to_string(),
+            ear: Engine::Api,
+            ms: self.started.elapsed().as_millis() as u64,
+            seconds: self.seconds,
         }
     }
 }
@@ -521,10 +593,69 @@ async fn handle_socket(mut socket: WebSocket, ear: Arc<AudioEar>) {
     let mut audio: Vec<i16> = Vec::new();
     let mut session = UNNAMED_SESSION.to_string();
     let mut partials = false;
-    while let Some(Ok(message)) = socket.recv().await {
+    // The phrase the provider is hearing right now. Present only while the
+    // client is still speaking and asked for partials: this is what makes the
+    // stream a stream instead of a slow file upload.
+    let mut live: Option<Live> = None;
+
+    loop {
+        // Two things can happen at once while a phrase is open: the microphone
+        // sends more, or the provider hears something. Both are awaited
+        // together so a partial leaves the moment it exists.
+        enum Signal {
+            Frame(Message),
+            Shut,
+            Heard(Result<Option<mistral::Delta>, VoiceError>),
+        }
+        let signal = {
+            let heard = async {
+                match live.as_mut() {
+                    Some(live) => live.next().await,
+                    None => std::future::pending::<Result<Option<mistral::Delta>, VoiceError>>().await,
+                }
+            };
+            tokio::select! {
+                frame = socket.recv() => match frame {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => Signal::Shut,
+                    Some(Ok(frame)) => Signal::Frame(frame),
+                },
+                delta = heard => Signal::Heard(delta),
+            }
+        };
+
+        let message = match signal {
+            Signal::Shut => break,
+            // A partial the provider made while the person was still talking.
+            Signal::Heard(delta) => {
+                match delta {
+                    Ok(Some(mistral::Delta::Text(text))) => {
+                        if send(&mut socket, wire::Event::Partial { text }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(mistral::Delta::Done(_))) => {
+                        // The phrase is over; the answer follows `end`, where
+                        // the whole text is known.
+                        live = None;
+                    }
+                    Ok(None) => live = None,
+                    Err(error) => {
+                        live = None;
+                        let gone = wire::Event::Error {
+                            message: error.to_string(),
+                        };
+                        if send(&mut socket, gone).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            Signal::Frame(frame) => frame,
+        };
+
         let text = match message {
             Message::Text(text) => text.to_string(),
-            Message::Close(_) => break,
             _ => continue,
         };
         let request = match serde_json::from_str::<wire::Request>(&text) {
@@ -533,9 +664,12 @@ async fn handle_socket(mut socket: WebSocket, ear: Arc<AudioEar>) {
                 let error = VoiceError::Protocol {
                     message: format!("{error}: {text}"),
                 };
-                let _ = send(&mut socket, wire::Event::Error {
-                    message: error.to_string(),
-                })
+                let _ = send(
+                    &mut socket,
+                    wire::Event::Error {
+                        message: error.to_string(),
+                    },
+                )
                 .await;
                 continue;
             }
@@ -551,43 +685,103 @@ async fn handle_socket(mut socket: WebSocket, ear: Arc<AudioEar>) {
                     session = named;
                 }
                 audio.clear();
+                live = None;
+                // Ask the provider to listen now, if there is one to ask: the
+                // person starts talking in milliseconds.
+                if partials && ear.hears_live() {
+                    match ear.listen(&session).await {
+                        Ok(open) => live = Some(open),
+                        // No provider, no key, no network: fall back to the
+                        // buffer, and `end` will say what is missing.
+                        Err(_) => live = None,
+                    }
+                }
             }
             wire::Request::Chunk { pcm } => match voice::pcm_from_base64(&pcm) {
-                Ok(mut samples) => audio.append(&mut samples),
+                Ok(mut samples) => match live.as_mut() {
+                    Some(open) => {
+                        // Straight through, as it is said.
+                        if let Err(error) = open.push(&samples).await {
+                            let gone = wire::Event::Error {
+                                message: error.to_string(),
+                            };
+                            live = None;
+                            if send(&mut socket, gone).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    None => audio.append(&mut samples),
+                },
                 Err(error) => {
-                    let _ = send(&mut socket, wire::Event::Error {
-                        message: error.to_string(),
-                    })
+                    let _ = send(
+                        &mut socket,
+                        wire::Event::Error {
+                            message: error.to_string(),
+                        },
+                    )
                     .await;
                 }
             },
             wire::Request::End => {
-                let phrase = std::mem::take(&mut audio);
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<wire::Event>();
-                let hearing = {
-                    let ear = Arc::clone(&ear);
-                    let session = session.clone();
-                    // The task owns the only sender: when it ends the channel
-                    // closes and this loop ends with it.
-                    let mut partial = move |text: &str| {
-                        let _ = tx.send(wire::Event::Partial {
-                            text: text.to_string(),
-                        });
-                    };
-                    let task = tokio::spawn(async move {
-                        ear.transcribe(&phrase, &session, partials, &mut partial)
-                            .await
-                    });
-                    // Frames go out as they are made, not all at the end: that
-                    // is the whole point of the stream.
-                    while let Some(event) = rx.recv().await {
-                        let _ = send(&mut socket, event).await;
+                let hearing = match live.take() {
+                    // The provider heard it live: close the phrase and read the
+                    // final text. Deltas are already gone to the client.
+                    Some(mut open) => {
+                        let outcome = match open.end_input().await {
+                            Ok(()) => {
+                                let mut text = String::new();
+                                loop {
+                                    match open.next().await {
+                                        Ok(Some(mistral::Delta::Text(so_far))) => {
+                                            text = so_far.clone();
+                                            let partial = wire::Event::Partial { text: so_far };
+                                            if send(&mut socket, partial).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Ok(Some(mistral::Delta::Done(whole))) => {
+                                            text = whole;
+                                            break;
+                                        }
+                                        Ok(None) | Err(_) => break,
+                                    }
+                                }
+                                Ok(open.finish(&text))
+                            }
+                            Err(error) => Err(error),
+                        };
+                        outcome
                     }
-                    task.await.unwrap_or_else(|error| {
-                        Err(VoiceError::Died {
-                            message: error.to_string(),
-                        })
-                    })
+                    None => {
+                        let phrase = std::mem::take(&mut audio);
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<wire::Event>();
+                        let hearing = {
+                            let ear = Arc::clone(&ear);
+                            let session = session.clone();
+                            // The task owns the only sender: when it ends the
+                            // channel closes and this loop ends with it.
+                            let mut partial = move |text: &str| {
+                                let _ = tx.send(wire::Event::Partial {
+                                    text: text.to_string(),
+                                });
+                            };
+                            let task = tokio::spawn(async move {
+                                ear.transcribe(&phrase, &session, partials, &mut partial)
+                                    .await
+                            });
+                            // Frames go out as they are made, not all at the end.
+                            while let Some(event) = rx.recv().await {
+                                let _ = send(&mut socket, event).await;
+                            }
+                            task.await.unwrap_or_else(|error| {
+                                Err(VoiceError::Died {
+                                    message: error.to_string(),
+                                })
+                            })
+                        };
+                        hearing
+                    }
                 };
                 let event = match hearing {
                     Ok(hearing) => hearing.event(),
@@ -871,28 +1065,43 @@ mod tests {
         assert!(entry.cost_usd.unwrap() > 0.0);
     }
 
-    /// A Voxtral realtime that answers the documented frames: `session.created`,
-    /// two deltas and a `transcription.done`.
+    /// A Voxtral realtime that answers the documented frames, and answers the
+    /// **first** chunk straight away: a provider that hears while you speak.
     async fn fake_voxtral(mut socket: WebSocket) {
         let _ = socket
             .send(Message::Text(
                 r#"{"type":"session.created"}"#.into(),
             ))
             .await;
+        let mut frames = 0;
         while let Some(Ok(message)) = socket.recv().await {
             let Message::Text(text) = message else {
                 continue;
             };
             let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-            if value["type"] == "input_audio.end" {
-                for frame in [
-                    r#"{"type":"transcription.text.delta","text":"hola "}"#,
-                    r#"{"type":"transcription.text.delta","text":"mundo"}"#,
-                    r#"{"type":"transcription.done","text":"hola mundo"}"#,
-                ] {
-                    let _ = socket.send(Message::Text(frame.into())).await;
+            match value["type"].as_str() {
+                Some("input_audio.append") => {
+                    frames += 1;
+                    if frames == 1 {
+                        // Nothing has ended and the text is already here.
+                        let _ = socket
+                            .send(Message::Text(
+                                r#"{"type":"transcription.text.delta","text":"hola "}"#
+                                    .into(),
+                            ))
+                            .await;
+                    }
                 }
-                return;
+                Some("input_audio.end") => {
+                    for frame in [
+                        r#"{"type":"transcription.text.delta","text":"mundo"}"#,
+                        r#"{"type":"transcription.done","text":"hola mundo"}"#,
+                    ] {
+                        let _ = socket.send(Message::Text(frame.into())).await;
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -945,17 +1154,47 @@ mod tests {
             ))
             .await
             .unwrap();
-        // Two chunks, as a microphone would send them.
-        for half in phrase().chunks(phrase().len() / 2) {
-            socket
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    serde_json::to_string(&wire::Request::chunk(half))
-                        .unwrap()
-                        .into(),
-                ))
-                .await
-                .unwrap();
-        }
+
+        let pcm = phrase();
+        let (first, rest) = pcm.split_at(pcm.len() / 2);
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&wire::Request::chunk(first))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+        // The microphone has not stopped and `end` has not been sent: the text
+        // is already coming back. A file upload cannot do this.
+        let early = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("a partial before the phrase ends")
+            .expect("a frame")
+            .expect("a good frame");
+        let tokio_tungstenite::tungstenite::Message::Text(early) = early else {
+            panic!("expected text, got {early:?}");
+        };
+        let early: wire::Event = serde_json::from_str(&early).unwrap();
+        assert_eq!(
+            early,
+            wire::Event::Partial {
+                // Each partial is the phrase so far, trimmed: it replaces the
+                // previous one on screen instead of being appended to it.
+                text: "hola".to_string()
+            }
+        );
+
+        // Now stop talking.
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&wire::Request::chunk(rest))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::json!({"type": "end"}).to_string().into(),
@@ -982,11 +1221,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            partials.len() >= 2,
-            "partials arrive before the end: {events:?}"
+        assert_eq!(
+            partials,
+            vec!["hola mundo"],
+            "the delta after `end` still reaches the client: {events:?}"
         );
-        assert_eq!(partials.last().copied(), Some("hola mundo"));
         match events.last() {
             Some(wire::Event::Done { text, ear, .. }) => {
                 assert_eq!(text, "hola mundo");
