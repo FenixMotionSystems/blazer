@@ -34,6 +34,7 @@ read at all.
 | `BLAZER_RESEARCH_SETTINGS_FILE` | `research-settings.json` beside the providers file | the deep-research settings the web writes | `blazer-common/src/llm.rs` |
 | `BLAZER_SKILLS_SETTINGS_FILE` | `skills-settings.json` beside the providers file | the skills on/off switch the web writes | `blazer-common/src/llm.rs` |
 | `BLAZER_COAUTHOR_SETTINGS_FILE` | `coauthor-settings.json` beside the providers file | the commit co-author switch the web writes | `blazer-common/src/llm.rs` |
+| `BLAZER_PERSONALIZATION_FILE` | `personalization.json` in the Blazer directory | the person's own instructions, nickname and tone (`[person]` in `client.toml` is the terminal's copy) | `blazer-common/src/personalization.rs` |
 | `BLAZER_CONNECTORS_FILE` | `$BLAZER_HOME/connectors.json` | which connectors are on, and where each one lives | `blazer-common/src/connectors.rs` |
 | `BLAZER_CONNECTOR_CARDS_FILE` | `$BLAZER_HOME/connector-cards.json` | the connector cards Blazer reads | `blazer-mcp/src/asks.rs` |
 | `BLAZER_GENERATION_FILE` | `$BLAZER_HOME/generation.json` | the nicknames and tiers of the image and video models | `blazer-common/src/generation/tiers.rs` |
