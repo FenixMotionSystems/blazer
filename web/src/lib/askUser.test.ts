@@ -35,4 +35,13 @@ describe('askUser', () => {
     expect(read?.question.options).toEqual(['Sí']);
     expect(read?.question.allowFreeform).toBe(true);
   });
+  test('una opción repetida es un botón, no dos', () => {
+    const read = questionFromWire({
+      session_id: 's1',
+      id: 'q2',
+      question: '¿Sigo?',
+      options: ['Sí', 'No', 'Sí'],
+    });
+    expect(read?.question.options).toEqual(['Sí', 'No']);
+  });
 });

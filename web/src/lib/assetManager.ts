@@ -1,3 +1,5 @@
+import { uniqueBy } from '$lib/unique';
+
 /**
  * The asset manager's list: loose files and collapsed project rows, together.
  *
@@ -152,7 +154,10 @@ export function buildAssetRows(
           name: chatRowName(chat, untitled),
           sizeBytes: chat.sizeBytes ?? 0,
           at: chat.newestAt ?? '',
-          chat,
+          // One row per file inside the chat: the panel keys each one by its
+          // id, and the server's list joins artifacts and uploads, so the same
+          // id can appear twice. The first one wins.
+          chat: { ...chat, items: uniqueBy(chat.items, (item) => item.id) },
         }),
       ),
   ];

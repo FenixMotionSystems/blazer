@@ -67,6 +67,20 @@ describe('parseGenerationModels', () => {
     }
   });
 
+  test('una familia repetida es una fila', () => {
+    // La lista se pinta con el id como clave; el catálogo es un fichero y puede
+    // traer la misma familia dos veces. La primera manda.
+    const parsed = parseGenerationModels({
+      families: [
+        { id: 'fal/flux', displayName: 'Flux', kind: 'image', operations: ['t2i'] },
+        { id: 'fal/flux', displayName: 'Flux otra vez', kind: 'image', operations: ['t2i'] },
+        { id: 'fal/kling', displayName: 'Kling', kind: 'video', operations: ['t2v'] },
+      ],
+    });
+    expect(parsed.families.map((family) => family.id)).toEqual(['fal/flux', 'fal/kling']);
+    expect(parsed.families[0].displayName).toBe('Flux');
+  });
+
   test('a family without an id is skipped, not listed blank', () => {
     const parsed = parseGenerationModels({
       families: [{ displayName: 'No id' }, { id: '  ' }, { id: 'ok' }],

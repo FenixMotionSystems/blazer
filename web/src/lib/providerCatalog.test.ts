@@ -96,4 +96,17 @@ describe('browseCatalog', () => {
     expect(view.alreadyAdded).toEqual([]);
     expect(view.error).toBeTruthy();
   });
+
+
+  test('dos plantillas que solo cambian en mayúsculas son un provider', () => {
+    // El catálogo normaliza los ids por caja para decidir si ya lo tienes, y la
+    // lista se pinta con el id como clave: «Mistral» y «mistral» son uno.
+    const twice: ProviderSearchEntry[] = [
+      { id: 'Mistral', label: 'Mistral', baseUrl: 'https://api.mistral.ai/v1' },
+      { id: 'mistral', label: 'Mistral (copia)', baseUrl: 'https://api.mistral.ai/v1' },
+      { id: 'ollama', label: 'Ollama', baseUrl: 'http://localhost:11434/v1' },
+    ];
+    const view = browseCatalog(twice, [], '');
+    expect(view.rows.map((row) => row.id)).toEqual(['Mistral', 'ollama']);
+  });
 });

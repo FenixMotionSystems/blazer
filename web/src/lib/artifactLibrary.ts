@@ -1,3 +1,5 @@
+import { uniqueBy } from '$lib/unique';
+
 /**
  * The library as the person sees it: two tabs, and inside each one the
  * conversations, newest first.
@@ -117,8 +119,16 @@ export function buildLibrary(chats: LibraryChat[], untitled: string): LibraryTab
     const title = (chat.title ?? '').trim() || untitled;
     for (const tab of ['user', 'agent'] as const) {
       const origin: LibraryOrigin = tab === 'user' ? 'user' : 'model';
-      const items = (chat.items ?? []).filter((item) => item.origin === origin).sort(newerFirst);
+      // One row per file: the list keys each one by its id, and the server
+      // builds `items` by putting artifacts and uploads together, where the
+      // same id can arrive twice. The newest of each wins.
+      const items = uniqueBy(
+        (chat.items ?? []).filter((item) => item.origin === origin).sort(newerFirst),
+        (item) => item.id,
+      );
       if (items.length === 0) continue;
+      // A conversation is one group: its id is the key of the header.
+      if (tabs[tab].some((group) => group.sessionId === chat.sessionId)) continue;
       tabs[tab].push({
         sessionId: chat.sessionId,
         title,

@@ -178,4 +178,24 @@ describe('pieces', () => {
   test('a library with nothing in it is two empty tabs, not an error', () => {
     expect(buildLibrary([], 'Sin título')).toEqual({ user: [], agent: [] });
   });
+
+
+  test('un fichero repetido en la conversación es una fila', () => {
+    // El servidor arma `items` pegando artefactos y subidas; la lista los pinta
+    // con su id como clave. El más nuevo de cada id es la fila.
+    const tabs = buildLibrary(
+      [
+        chat({
+          items: [
+            item({ id: 'same', name: 'viejo.md', createdAt: '2026-12-01T08:00:00Z' }),
+            item({ id: 'same', name: 'nuevo.md', createdAt: '2026-12-02T08:00:00Z' }),
+          ],
+        }),
+      ],
+      'Sin título',
+    );
+    expect(tabs.agent).toHaveLength(1);
+    expect(tabs.agent[0].items).toHaveLength(1);
+    expect(tabs.agent[0].items[0].name).toBe('nuevo.md');
+  });
 });

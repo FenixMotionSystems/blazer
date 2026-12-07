@@ -3,6 +3,7 @@
   import { app } from '$lib/stores/app.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ServerCapabilities } from '$lib/types';
+  import { uniqueBy } from '$lib/unique';
   import {
     buildWorkloadRows,
     summariseWorkloads,
@@ -30,7 +31,7 @@
     try {
       const res = await serverFetch('/api/diagnostics');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      workloads = buildWorkloadRows(await res.json());
+      workloads = uniqueBy(buildWorkloadRows(await res.json()), (row) => row.key);
       workloadsError = null;
     } catch (e) {
       workloads = [];
@@ -62,7 +63,15 @@
     if (!base) return;
     try {
       const res = await serverFetch(`${base}/api/tools/search-keys`);
-      if (res.ok) searchProviders = (await res.json()).providers ?? [];
+      if (res.ok) {
+        const listed = (await res.json()).providers;
+        // One row per provider: the screen keys each one by its id, and the
+        // chain is configuration — a repeated id is one provider.
+        searchProviders = uniqueBy(
+          Array.isArray(listed) ? (listed as typeof searchProviders) : [],
+          (provider) => provider.id,
+        );
+      }
     } catch { /* ignore */ }
   }
 

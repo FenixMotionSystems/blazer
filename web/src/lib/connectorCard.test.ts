@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import {
   askLines,
   connectorHeading,
+  connectorKey,
   connectorLabel,
   increaseLines,
   isMcp,
@@ -175,5 +176,41 @@ describe('the single list', () => {
     expect(increaseLines({ ...mcpRow, increases: [{ kind: 'always_ask', tool: 'mail_delete' }] }, single)).toEqual([
       'Ahora además: mail_delete pide permiso siempre',
     ]);
+  });
+});
+
+// 07-12: la lista de Conectores es UNA, y el servidor la arma pegando los
+// conectores propios (con su `id`) y los servidores MCP (con su `name`). Los
+// dos espacios de nombres no tienen nada que ver: un MCP llamado `mail` y el
+// conector `mail` de Blazer son dos cosas distintas con el mismo texto. Con la
+// clave a secas eran `each_key_duplicate` y la app entera caía.
+describe('la identidad de una fila de la lista de conectores', () => {
+  const native: NativeConnector = {
+    kind: 'native',
+    id: 'mail',
+    name: 'Correo',
+    description: '',
+    tools: ['mail_list'],
+    enabled: true,
+    origin: 'native',
+    state: 'on',
+  };
+  const mcp = (name: string): McpRow => ({
+    kind: 'mcp',
+    name,
+    origin: 'server',
+    enabled: true,
+    state: 'on',
+  });
+
+  it('distingue el conector propio del servidor MCP que se llama igual', () => {
+    expect(connectorKey(native)).toBe('native:mail');
+    expect(connectorKey(mcp('mail'))).toBe('mcp:mail');
+    expect(connectorKey(native)).not.toBe(connectorKey(mcp('mail')));
+  });
+
+  it('una fila de cada clase que se llamen igual no rompe la lista', () => {
+    const rows = [native, mcp('mail')];
+    expect(new Set(rows.map(connectorKey)).size).toBe(2);
   });
 });

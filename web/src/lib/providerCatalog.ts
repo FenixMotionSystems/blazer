@@ -1,3 +1,5 @@
+import { uniqueBy } from '$lib/unique';
+
 /** The provider catalogue the "Añadir provider" form browses.
  *
  *  `/api/provider-catalog` answers with templates, but the list behind it is a
@@ -42,7 +44,13 @@ export function browseCatalog<T extends ProviderSearchEntry>(
   filter: string,
 ): CatalogView<T> {
   const configuredIds = new Set(configured.map((entry) => catalogKey(entry.id)));
-  const addable = templates.filter((entry) => !configuredIds.has(catalogKey(entry.id)));
+  // One row per provider: the section draws each template with its id as the
+  // key, and the catalogue's ids are normalised by case, so two templates that
+  // differ only in case (or spacing) are the same provider. The first wins.
+  const addable = uniqueBy(
+    templates.filter((entry) => !configuredIds.has(catalogKey(entry.id))),
+    (entry) => catalogKey(entry.id),
+  );
 
   const result = filterProviders(addable, filter);
   if (result.error) {

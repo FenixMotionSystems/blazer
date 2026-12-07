@@ -15,6 +15,7 @@ import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
 import { armCoderLaunchDeadline } from '$lib/coderLaunch';
 import { loadChatMode, saveChatMode, type ChatMode } from '$lib/chat/chatModes';
+import { uniqueBy } from '$lib/unique';
 
 export type Locale = 'es' | 'en';
 
@@ -736,7 +737,10 @@ export function replaceChatSessions(sessions: ChatSession[]): void {
     }
   }
   const existingById = new Map(app.chatSessions.map((session) => [session.id, session]));
-  const reconciledSessions = sessions.map((session) => ({
+  // One row per session. Its id is the key the sidebar draws, and this list
+  // comes from the server as-is: a repeated row is one conversation, not two.
+  const uniqueSessions = uniqueBy(sessions, (session) => session.id);
+  const reconciledSessions = uniqueSessions.map((session) => ({
     ...session,
     projectSlug:
       session.projectSlug

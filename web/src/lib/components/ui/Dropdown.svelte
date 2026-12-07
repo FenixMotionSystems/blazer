@@ -14,6 +14,7 @@
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { filterDropdownOptions, type DropdownFilterOption } from '$lib/dropdownFilter';
+  import { uniqueBy } from '$lib/unique';
 
   let {
     options,
@@ -38,9 +39,13 @@
   let filterEl: HTMLInputElement | undefined = $state();
   let filter = $state('');
 
-  const visible = $derived(
-    searchable ? filterDropdownOptions(options, filter) : { matches: options, error: null },
-  );
+  // One row per value: the list is drawn with the value as the key, and a
+  // caller that feeds it a server list (a provider's models, a catalogue) can
+  // hold the same one twice. The first one wins.
+  const visible = $derived.by(() => {
+    const listed = searchable ? filterDropdownOptions(options, filter) : { matches: options, error: null };
+    return { ...listed, matches: uniqueBy(listed.matches, (option) => option.value) };
+  });
 
   const selectedLabel = $derived(
     options.find((o) => o.value === value)?.label ?? placeholder

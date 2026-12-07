@@ -1,6 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { roleProviders, roleSelectValue } from '$lib/researchRoles';
+  import { uniqueStrings } from '$lib/unique';
   import { app } from '$lib/stores/app.svelte';
   import {
     conn,
@@ -46,8 +47,10 @@
     roleProviders(conn.backend?.providers ?? [], conn.backend?.activeProviderId)
   );
 
+  /** The models a role may name: one row per model, because the picker draws
+   *  each one with its id as the key and `providers.json` is hand-editable. */
   function modelsFor(providerId: string): string[] {
-    return providers.find((p) => p.id === providerId)?.models ?? [];
+    return uniqueStrings(providers.find((p) => p.id === providerId)?.models);
   }
 
   // A role spec is either "session", a bare provider id, or "provider/model".

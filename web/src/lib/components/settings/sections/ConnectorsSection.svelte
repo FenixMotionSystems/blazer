@@ -4,6 +4,7 @@
   import {
     askLines,
     connectorHeading,
+    connectorKey,
     increaseLines,
     isMcp,
     jailWarning,
@@ -27,6 +28,7 @@
     pieceWantsRestart,
     type ServerPiece,
   } from '$lib/pieces';
+  import { uniqueBy } from '$lib/unique';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -46,9 +48,17 @@
   const pieces = $derived<ServerPiece[]>(conn.caps.pieces ?? []);
 
   /** The key a row is known by: its id when it is Blazer's own, its name when
-   *  it is an MCP server. */
+   *  it is an MCP server — with the kind in front, so a server called `mail`
+   *  and the built-in `mail` are two rows and not two equal keys (07-12). */
   function rowKey(connector: ConnectorRow): string {
-    return isMcp(connector) ? connector.name : connector.id;
+    return connectorKey(connector);
+  }
+
+  /** One row per connector: the server sends one array and nothing here
+   *  depends on it having no repeats. The first one wins and the order is the
+   *  server's. */
+  function rowsFrom(raw: unknown): ConnectorRow[] {
+    return Array.isArray(raw) ? uniqueBy(raw as ConnectorRow[], rowKey) : [];
   }
 
   /** Reads `{ error }` from a failed answer, falling back to the status code. */
@@ -64,7 +74,7 @@
       const res = await serverFetch(`${effectiveServerUrl()}/api/connectors`);
       if (!res.ok) throw new Error(await errorFrom(res));
       const data = await res.json();
-      connectors = Array.isArray(data?.connectors) ? data.connectors : [];
+      connectors = rowsFrom(data?.connectors);
     } catch (e) {
       connectors = [];
       loadError = e instanceof Error ? e.message : String(e);
@@ -96,7 +106,7 @@
       });
       if (!res.ok) throw new Error(await errorFrom(res));
       const data = await res.json();
-      connectors = Array.isArray(data?.connectors) ? data.connectors : connectors;
+      connectors = Array.isArray(data?.connectors) ? rowsFrom(data.connectors) : connectors;
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
       const words = isMcp(connector) ? copy.connectorsMcpSaveError : copy.connectorsSaveError;

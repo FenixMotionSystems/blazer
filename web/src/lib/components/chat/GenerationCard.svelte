@@ -10,6 +10,7 @@
     type CardView,
     type EditableField,
   } from '$lib/generationCard';
+  import { uniqueStrings } from '$lib/unique';
 
   // The last-word card for a paid generation (2026-11-29): the model proposes
   // an image or a video, and nothing runs until a person says yes here. It
@@ -160,7 +161,10 @@
    *  and sending the old one. */
   function optionsWith(list: string[], current: unknown): string[] {
     const now = typeof current === 'string' ? current : '';
-    return now && !list.includes(now) ? [now, ...list] : list;
+    // One row per value: the picker keys each option by itself, and the lists
+    // come from the server's card (a family's ids and its nicknames can name
+    // the same thing). The current value goes first, and only once.
+    return uniqueStrings(now ? [now, ...list] : list);
   }
 
   function edit(field: EditableField, value: string | number | null) {

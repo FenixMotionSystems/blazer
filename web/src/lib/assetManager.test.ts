@@ -253,4 +253,25 @@ describe('a project opened in the manager', () => {
     expect(rows[0].type).toBe('chat');
     expect(rows[1].type).toBe('file');
   });
+
+
+  test('un fichero repetido dentro de la conversación es una fila', () => {
+    // El panel pinta los ficheros de una conversación con su id como clave, y
+    // el servidor los arma juntando artefactos y subidas.
+    const rows = buildScopeAssetRows(
+      [],
+      [
+        chat({
+          items: [
+            { ...chat().items[0], id: 'same', name: 'viejo.png' },
+            { ...chat().items[0], id: 'same', name: 'nuevo.png' },
+          ],
+        }),
+      ],
+      untitledEs,
+    );
+    const row = rows.find((entry) => entry.type === 'chat');
+    if (!row || row.type !== 'chat') throw new Error('no chat row');
+    expect(row.chat.items.map((item) => item.name)).toEqual(['viejo.png']);
+  });
 });

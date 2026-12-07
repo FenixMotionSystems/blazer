@@ -76,6 +76,20 @@ export function isMcp(row: ConnectorRow): row is McpRow {
   return row.kind === 'mcp';
 }
 
+/**
+ * What makes a row itself, for the keyed list the Connectors screen draws.
+ *
+ * The server sends one array: Blazer's own connectors (known by their `id`)
+ * followed by the MCP servers (known by their `name`), and the two id spaces
+ * are unrelated. A server declared as `mail` in `mcp.json` is a different thing
+ * from the built-in `mail` connector and both must be listed, but their bare
+ * names are the same string — two equal keys took the whole web to the «500»
+ * page (07-12). The kind is part of the identity, so both rows show.
+ */
+export function connectorKey(row: ConnectorRow): string {
+  return isMcp(row) ? `mcp:${row.name}` : `native:${row.id}`;
+}
+
 /** Where the row comes from, in the person's language. */
 export function originLabel(row: ConnectorRow, copy: Copy): string {
   return copy[`connectorsOrigin_${row.origin}`] ?? row.origin;

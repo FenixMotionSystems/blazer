@@ -4,6 +4,7 @@
   import { app, setChatMode } from '$lib/stores/app.svelte';
   import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
   import { CHAT_MODES, CHAT_MODE_DESCRIPTION, type ChatMode } from '$lib/chat/chatModes';
+  import { uniqueStrings } from '$lib/unique';
 
   type Kind = 'deny' | 'ask' | 'allow';
   type Rules = Record<Kind, string[]>;
@@ -26,11 +27,18 @@
     return data?.error ?? `HTTP ${res.status}`;
   }
 
+  /** One row per rule: the list draws each one with its own text as the key,
+   *  and `permissions.json` is hand-editable, so the same rule can appear twice.
+   *  The first one wins. */
+  function rulesOf(value: unknown): string[] {
+    return Array.isArray(value) ? uniqueStrings(value.filter((rule): rule is string => typeof rule === 'string')) : [];
+  }
+
   function take(data: any) {
     rules = {
-      deny: Array.isArray(data?.deny) ? data.deny : [],
-      ask: Array.isArray(data?.ask) ? data.ask : [],
-      allow: Array.isArray(data?.allow) ? data.allow : [],
+      deny: rulesOf(data?.deny),
+      ask: rulesOf(data?.ask),
+      allow: rulesOf(data?.allow),
     };
   }
 

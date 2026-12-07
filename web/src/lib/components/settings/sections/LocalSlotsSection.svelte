@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uniqueBy } from '$lib/unique';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import {
@@ -36,10 +37,15 @@
   let serverProps = $state<LocalSlotsProps | null>(null);
 
   // The configured positions, as llama.cpp numbers them, plus who holds each
-  // one right now (the server reports that in the same snapshot).
-  const live = $derived(
-    (conn.backend?.localSlots ?? []).find((entry) => entry.providerId === provider.id) ?? null,
-  );
+  // one right now (the server reports that in the same snapshot). The list is
+  // drawn with the slot number as the key and the server stores `agentSlots`
+  // verbatim, so a number written twice in `providers.json` would be two equal
+  // keys: one row per slot, the first one wins.
+  const live = $derived.by(() => {
+    const entry = (conn.backend?.localSlots ?? []).find((row) => row.providerId === provider.id);
+    if (!entry) return null;
+    return { ...entry, slots: uniqueBy(entry.slots, (slot) => String(slot.slot)) };
+  });
 
   /** "0, 1" → [0, 1]; `null` when anything is not a plain non-negative number. */
   function parseSlots(text: string): number[] | null {

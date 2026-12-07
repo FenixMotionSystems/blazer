@@ -22,6 +22,7 @@
   import LocalSlotsSection from './sections/LocalSlotsSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
+  import { uniqueBy } from '$lib/unique';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
@@ -254,6 +255,12 @@
   const skillsByCategory = $derived.by(() => {
     const groups = new Map<string, SkillEntry[]>();
     for (const entry of settingsData.skillsEntries) {
+      // One row per skill: the key the list draws is `scope/name`, and the name
+      // comes from the skill's frontmatter, so a copied skill folder declares
+      // the same one twice. The first one wins.
+      if ((groups.get(entry.category) ?? []).some((seen) => seen.scope === entry.scope && seen.name === entry.name)) {
+        continue;
+      }
       const list = groups.get(entry.category) ?? [];
       list.push(entry);
       groups.set(entry.category, list);
@@ -419,7 +426,7 @@
       <!-- One panel per llama.cpp provider. A provider that is not llama.cpp
            has no slots to place, and the form there would only invite someone
            to invent slot numbers. -->
-      {#each (conn.backend?.providers ?? []).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined) as provider (provider.id)}
+      {#each uniqueBy((conn.backend?.providers ?? []).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined), (p) => p.id) as provider (provider.id)}
         <LocalSlotsSection {provider} />
       {/each}
     {/if}

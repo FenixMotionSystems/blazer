@@ -1,3 +1,5 @@
+import { uniqueBy } from '$lib/unique';
+
 // Adding a generation model by its fal id, as Ajustes → Generación does it.
 //
 // The server does the real work (`POST /api/generation/models` downloads the
@@ -81,11 +83,16 @@ function asFamily(raw: unknown): GenerationFamily | null {
  */
 export function parseGenerationModels(body: unknown): GenerationModels {
   const data = (body ?? {}) as Record<string, unknown>;
-  const families = Array.isArray(data.families)
-    ? data.families
-        .map(asFamily)
-        .filter((family): family is GenerationFamily => family !== null)
-    : [];
+  // One family per id: the section draws them with the id as the key, and the
+  // catalog is a file. The first one wins.
+  const families = uniqueBy(
+    Array.isArray(data.families)
+      ? data.families
+          .map(asFamily)
+          .filter((family): family is GenerationFamily => family !== null)
+      : [],
+    (family) => family.id,
+  );
   const warnings = Array.isArray(data.warnings)
     ? data.warnings.filter((warning): warning is string => typeof warning === 'string')
     : [];
