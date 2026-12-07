@@ -41,7 +41,6 @@ fn compaction_prompt_tail(prompt: &str) -> String {
 mod goal_judge_test_support;
 mod reads_before_concluding;
 mod repeat_guard;
-pub mod language;
 use doom_loop::{
     assistant_message_kind, batch_signature, is_doom_loop, is_turn_paused_notice,
     loop_needs_human_gate, output_repetition_notice, push_signature, repeat_count,
