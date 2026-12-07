@@ -13,7 +13,20 @@
     type McpRow,
   } from '$lib/connectorCard';
   import { app } from '$lib/stores/app.svelte';
-  import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
+  import {
+    conn,
+    effectiveServerUrl,
+    refreshCapabilities,
+    serverFetch,
+  } from '$lib/stores/connection.svelte';
+  import {
+    pieceHeading,
+    pieceRestartLine,
+    pieceStateWord,
+    pieceTurnsOn,
+    pieceWantsRestart,
+    type ServerPiece,
+  } from '$lib/pieces';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -24,6 +37,13 @@
   let loadError = $state<string | null>(null);
   let busyId = $state<string | null>(null);
   let rowErrors = $state<Record<string, string>>({});
+  /** The piece whose restart is in flight, if any. */
+  let retryingId = $state<string | null>(null);
+
+  /// One row per piece, straight from the capabilities the whole app reads
+  /// (design 07-12, step 2). A server older than step 1 sends none, and the
+  /// block says so instead of drawing an empty table.
+  const pieces = $derived<ServerPiece[]>(conn.caps.pieces ?? []);
 
   /** The key a row is known by: its id when it is Blazer's own, its name when
    *  it is an MCP server. */
@@ -92,11 +112,112 @@
     return connectors.filter((row): row is McpRow => isMcp(row));
   }
 
-  onMount(loadConnectors);
+  /// Decision f: ask the piece's supervisor to bring it back. The answer is
+  /// the server's own snapshot, so the flags are re-read afterwards instead of
+  /// patched here — one writer of `conn.caps`, and the row that lands is the
+  /// one the server stored, not a guess about what it did.
+  async function retryPiece(piece: ServerPiece) {
+    retryingId = piece.id;
+    rowErrors = { ...rowErrors, [piece.id]: '' };
+    try {
+      const res = await serverFetch(
+        `${effectiveServerUrl()}/api/pieces/${encodeURIComponent(piece.id)}/restart`,
+        { method: 'POST' },
+      );
+      if (!res.ok) throw new Error(await errorFrom(res));
+      await refreshCapabilities();
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      rowErrors = { ...rowErrors, [piece.id]: `${copy.piecesRetryError}: ${detail}` };
+    } finally {
+      retryingId = null;
+    }
+  }
+
+  /// The state is the one the server saw when it asked, and it says when: a
+  /// row from ten minutes ago is not a claim about now.
+  function checkedAt(piece: ServerPiece): string {
+    if (!piece.checkedAt) return '';
+    const when = new Date(piece.checkedAt);
+    if (Number.isNaN(when.getTime())) return '';
+    return when.toLocaleTimeString(app.locale, { hour: '2-digit', minute: '2-digit' });
+  }
+
+  /** Fluent-style `{ $name }` filling, as `$lib/i18n` and the TUI write it. */
+  function fill(template: string, values: Record<string, string>): string {
+    let out = template ?? '';
+    for (const [key, value] of Object.entries(values)) {
+      out = out.split(`{ $${key} }`).join(value);
+    }
+    return out;
+  }
+
+  onMount(() => {
+    void loadConnectors();
+    // The pane asks again on purpose: a piece that fell ten minutes ago must
+    // not read as on because the tab was open when it was.
+    void refreshCapabilities();
+  });
 </script>
 
 <section class="card">
-  <div class="card-label">{copy.connectorsTab}</div>
+  <!-- The server's pieces first: a screen below depends on them, and a piece
+       that is down is the reason the rest of this tab cannot do its job
+       (design 07-12, §5 step 2). -->
+  <div class="card-label">{copy.piecesTitle}</div>
+  <p class="hint-box" style="margin:0">{copy.piecesIntro}</p>
+
+  {#if pieces.length === 0}
+    <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.piecesEmpty}</div>
+  {:else}
+    <ul class="cx-list">
+      {#each pieces as piece (piece.id)}
+        <li class="cx-row">
+          <div class="cx-main">
+            <div class="cx-name">
+              {pieceHeading(piece, app.locale)}
+              <span class="cx-state" class:down={piece.state === 'broken' || piece.state === 'no_key'}>
+                {pieceStateWord(piece, copy as Record<string, string>)}
+              </span>
+            </div>
+            <div class="cx-desc">
+              {pieceTurnsOn(piece, copy as Record<string, string>)}
+            </div>
+            {#if piece.reason}
+              <div class="cx-tools">{piece.reason}</div>
+            {/if}
+            {#if piece.address}
+              <div class="cx-tools">
+                {fill(copy.piecesAddress as string, { url: piece.address })}
+                {#if checkedAt(piece)}· {fill(copy.piecesCheckedAt as string, { time: checkedAt(piece) })}{/if}
+              </div>
+            {/if}
+            {#if pieceRestartLine(piece, copy as Record<string, string>)}
+              <div class="cx-tools">{pieceRestartLine(piece, copy as Record<string, string>)}</div>
+            {/if}
+            {#if pieceWantsRestart(piece)}
+              <button
+                class="cx-retry"
+                disabled={retryingId !== null}
+                onclick={() => retryPiece(piece)}
+              >
+                {retryingId === piece.id ? copy.piecesRetrying : copy.piecesRetry}
+              </button>
+            {:else if piece.state === 'broken'}
+              <div class="cx-error">
+                {fill(copy.piecesRestartUnavailable as string, { env: piece.restartEnv })}
+              </div>
+            {/if}
+            {#if rowErrors[piece.id]}
+              <div class="cx-error">{rowErrors[piece.id]}</div>
+            {/if}
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  <div class="card-label" style="margin-top:18px">{copy.connectorsTab}</div>
   <p class="hint-box" style="margin:0">{copy.connectorsIntro}</p>
 
   {#if loading}
@@ -188,6 +309,20 @@
   .cx-desc { font-size: 12.5px; color: var(--text-2); line-height: 1.4; }
   .cx-tools { font-size: 11px; color: var(--text-3); }
   .cx-error { font-size: 12px; color: var(--red); margin-top: 2px; }
+  .cx-state {
+    margin-left: 8px; padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+    color: var(--text-2); background: var(--surface-2, var(--border));
+  }
+  .cx-state.down { color: var(--red); }
+  .cx-retry {
+    align-self: flex-start; margin-top: 6px; padding: 3px 10px;
+    font-size: 12px; font-weight: 600; cursor: pointer;
+    color: var(--text); background: transparent;
+    border: 1px solid var(--border-2); border-radius: 6px;
+  }
+  .cx-retry:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .cx-retry:disabled { opacity: 0.6; cursor: progress; }
 
   .cx-switch { position: relative; display: inline-flex; flex-shrink: 0; cursor: pointer; }
   .cx-switch input {

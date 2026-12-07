@@ -1,3 +1,5 @@
+import type { ServerPiece } from '$lib/pieces';
+
 export type Mode = 'chat' | 'coder' | 'agent' | 'docs' | 'settings';
 
 export type ConnectionMode = 'server' | 'direct';
@@ -23,6 +25,10 @@ export interface ServerCapabilities {
   titleProviderId?: string;
   titleProviderLabel?: string;
   workloads?:  Record<string, WorkloadCapability>;
+  /** The server's pieces with the state the probe left them in (design of
+   *  07-12, step 1). Absent on a server older than that: no list is not the
+   *  same as "everything is down" (see `$lib/pieces`). */
+  pieces?:     ServerPiece[];
 }
 
 export interface WorkloadCapability {
