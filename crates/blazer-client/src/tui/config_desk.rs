@@ -618,6 +618,32 @@ lo_que_sea = 42
         assert!(queue.lock().unwrap().is_empty());
     }
 
+    /// A file that exists and cannot be read is not replaced by a fresh one:
+    /// the writer never opens for writing something it could not open for
+    /// reading. A folder where the file should be is a guaranteed unreadable
+    /// path, on every machine and without chmod (which a root test user would
+    /// ignore).
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_not_replaced() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("client.toml");
+        std::fs::create_dir(&path).expect("a folder where the file should be");
+        let _path = override_client_config_path(path.clone());
+        let (desk, queue) = writer();
+
+        let error = desk
+            .apply(&Change {
+                key: "ui.theme".into(),
+                value: Some(json_text("latte")),
+            })
+            .await
+            .expect_err("a path that cannot be read is not written");
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(error.contains("Nothing was changed"), "{error}");
+        assert!(path.is_dir(), "the folder was replaced by a file");
+        assert!(queue.lock().unwrap().is_empty());
+    }
+
     /// A key that lives in a file the server owns is refused here, by name:
     /// this desk writes two files, and `providers.json` is not one of them.
     #[tokio::test]

@@ -1160,7 +1160,7 @@ impl ToolType {
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
             Self::ReadConfig => "🧾",
-            Self::SetConfig => "🛠",
+            Self::SetConfig => "🔧",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -5006,9 +5006,11 @@ impl ToolType {
             | Self::ActivateGoal
             | Self::ProposePlan
             | Self::OracleCall
-            // Reading the settings is the first step of setting one up: the
-            // closed list is what makes a `set_config` possible at all.
+            // Reading the settings is the first step of setting one up, and
+            // writing one is the second: the closed list is what makes a
+            // change possible at all (lotes 135b and 135c).
             | Self::ReadConfig
+            | Self::SetConfig
             | Self::Lsp => "setting things up",
             _ => "other",
         }

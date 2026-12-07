@@ -231,19 +231,12 @@ pub struct Checked {
     pub change: Change,
 }
 
-impl Checked {
-    /// What the answer and the card call the key.
-    pub fn key(&self) -> &str {
-        &self.change.key
-    }
-}
-
 /// Check one `set_config` call against the registry.
 ///
 /// The refusals carry the three things a model cannot guess: that the list is
-/// closed, the file to edit by hand, and what a value has to be. They are
-/// answers, not failures — a refusal is a fact about the key, and a tool that
-/// answered `Err` for it would read as «the tool is broken».
+/// closed, the file to edit by hand, and what a value has to be. Each one is a
+/// sentence the model can act on, and none of them depends on a desk: a call
+/// this function refuses never opens a file.
 pub fn check(args: &serde_json::Value) -> Result<Checked, String> {
     let key = args
         .get("key")
@@ -269,10 +262,18 @@ pub fn check(args: &serde_json::Value) -> Result<Checked, String> {
             row.home.file()
         ));
     }
-    // A value the file cannot hold is refused here, before the desk opens it:
-    // `null` is the one exception, and it means «forget this key».
+    // A value the file cannot hold is refused here, before the desk opens it.
+    // `null` means «forget this key», and a call that names no value at all is
+    // refused instead of read as one: a model that forgot the argument must not
+    // delete a setting.
     let value = match args.get("value") {
-        None | Some(serde_json::Value::Null) => None,
+        None => {
+            return Err(format!(
+                "`{key}` was not changed: set_config needs a `value`. Pass `null` to remove the \
+                 key and get the built-in default back."
+            ));
+        }
+        Some(serde_json::Value::Null) => None,
         Some(value) => Some(check_value(row, key, value)?),
     };
     Ok(Checked {
@@ -837,6 +838,21 @@ mod tests {
                 value: Some(json!(false)),
             }]
         );
+    }
+
+    /// A call that names no value is refused, not read as «remove it»: a
+    /// missing argument and a null one are one keystroke apart, and only one of
+    /// them was meant.
+    #[tokio::test]
+    async fn a_call_with_no_value_is_refused_instead_of_removing_the_key() {
+        let desk = Arc::new(Writer::default());
+        let error = set(Some(desk.clone()), &json!({ "key": "recap.model" }))
+            .await
+            .expect_err("no value is not «remove the key»");
+        let text = error.to_string();
+        assert!(text.contains("recap.model"), "{text}");
+        assert!(text.contains("null"), "the refusal says how to remove it: {text}");
+        assert!(desk.changes().is_empty(), "{:?}", desk.changes());
     }
 
     /// `null` forgets the key, which is how a person undoes an override; the
