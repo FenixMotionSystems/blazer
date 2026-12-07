@@ -37,6 +37,9 @@ export type SlashResult =
   | { kind: 'open-model'; focus: ModelFocus }
   /** `/mode`: a chat's permission mode has its home in Settings → Permissions. */
   | { kind: 'open-settings'; section: 'permissions' }
+  /** `/btw`: open the margin on this chat, with the question when the order
+   *  came with one. Nothing enters the conversation, which is the point. */
+  | { kind: 'aside'; question: string }
   | { kind: 'passthrough' };
 
 /** Where the selector opens. */
@@ -99,6 +102,7 @@ const T = {
       '/compact — compactar esta conversación con el modelo de la sesión',
       '/rename <título> — ponerle nombre a esta conversación (igual que el lápiz de la barra)',
       '/recap — tarjeta con lo hecho hasta aquí y el paso siguiente',
+      '/btw — preguntar al margen: hereda esta conversación y al volver se descarta',
       '/mode [chat|ask|edit|auto|plan] — modo de permisos del chat; sin argumento abre Ajustes → Permisos',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
@@ -125,6 +129,7 @@ const T = {
     recapNoModel: 'No hay ningún modelo con el que escribir el resumen.',
     recapFailed: 'No se pudo escribir el resumen ahora mismo.',
     recapUnreachable: 'No se pudo leer la sesión para resumirla.',
+    btwDirect: 'El margen lee la conversación en el servidor: en modo directo no hay.',
     chatModeOk: (m: string) => `Modo del chat: ${m}`,
     chatModeUnknown: (m: string) => `Modo desconocido: ${m}  —  aquí hay: ${chatModeNames()}`,
     chatModeDirect: 'En modo directo no hay modos de permiso: los aplica el servidor.',
@@ -142,6 +147,7 @@ const T = {
       '/compact — compact this conversation with the session\'s model',
       '/rename <title> — name this conversation (the sidebar pencil does the same)',
       '/recap — card with what has been done and the next step',
+      '/btw — ask aside: it inherits this conversation and is discarded on the way back',
       '/mode [chat|ask|edit|auto|plan] — permission mode of the chat; with no argument it opens Settings → Permissions',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
@@ -168,6 +174,7 @@ const T = {
     recapNoModel: 'There is no model to write the summary with.',
     recapFailed: 'The summary could not be written right now.',
     recapUnreachable: 'The session could not be read to recap it.',
+    btwDirect: 'The margin reads the conversation on the server: direct mode has none.',
     chatModeOk: (m: string) => `Chat mode: ${m}`,
     chatModeUnknown: (m: string) => `Unknown mode: ${m}  —  this chat has: ${chatModeNames()}`,
     chatModeDirect: 'Direct mode has no permission modes: the server applies them.',
@@ -297,6 +304,14 @@ export async function runSlash(
         default:
           return answer(t.recapFailed);
       }
+    }
+
+    // `/btw`: Codex's side conversation. Not a turn: the panel opens and the
+    // server answers from a copy of the transcript, writing nothing. A chat
+    // that has not said anything yet has nothing to copy.
+    case '/btw': {
+      if (!deps.isServerMode()) return answer(t.btwDirect);
+      return { kind: 'aside', question: parsed.arg };
     }
 
     case '/mode': {

@@ -93,6 +93,7 @@ pub enum SyncCommand {
     Sessions,
     Rewind,
     Fork,
+    Btw,
     Models,
     Generation,
     Agents,
@@ -407,6 +408,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Fork),
+    },
+    // Codex's `/side`, under the name it also answers to: a fork that is not
+    // kept. `Immediate` and not `WaitTurn` — asking the margin something while
+    // the main is working is the case this exists for.
+    CommandSpec {
+        name: "btw",
+        short: "btw",
+        aliases: &[],
+        desc: "cmddesc-btw",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Btw),
     },
     CommandSpec {
         name: "ask",
@@ -1892,6 +1906,7 @@ mod command_wiring_tests {
                             | SyncCommand::Sessions
                             | SyncCommand::Rewind
                             | SyncCommand::Fork
+                            | SyncCommand::Btw
                             | SyncCommand::Models
                             | SyncCommand::Generation
                             | SyncCommand::Agents
@@ -2011,10 +2026,11 @@ mod command_prompt_tests {
     /// the same kind of ceiling.
     ///
     /// Measured 2026-12-05: 2.842 bytes. Raise the number on purpose, with the
-    /// reason in the same commit.
+    /// reason in the same commit. Raised to 3_150 for `/btw` (lote 150): one
+    /// loose order is one row here, and the margin is worth the 115 bytes.
     #[test]
     fn the_command_section_stays_under_its_ceiling() {
-        const CEILING_BYTES: usize = 3_000;
+        const CEILING_BYTES: usize = 3_150;
         for lang in [lang_es(), lang_en()] {
             let section = commands_prompt_section(&lang);
             assert!(
@@ -2195,10 +2211,11 @@ mod command_prompt_tests {
         eprintln!("command prompt section: {} bytes", section.len());
         // 2_850 until the held messages of the peers carried an order of their
         // own (`/peers`, lote 118), then 2_950 for the dictation (`/dictation`,
-        // lote 143): one loose order is one row of this section, and the ceiling
-        // moves with it rather than hiding the order.
+        // lote 143), then 3_080 for the margin (`/btw`, lote 150): one loose
+        // order is one row of this section, and the ceiling moves with it rather
+        // than hiding the order.
         assert!(
-            section.len() < 2_990,
+            section.len() < 3_100,
             "the command section grew to {} bytes",
             section.len()
         );

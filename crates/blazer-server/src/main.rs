@@ -1120,6 +1120,258 @@ pub(crate) async fn session_recap_handler(
         .into_response()
 }
 
+// =============================================================================
+// POST /api/sessions/:id/btw — the margin of the web chat
+// =============================================================================
+
+/// One turn of the margin, as the panel has it on screen. The panel keeps its
+/// own little transcript and sends it back whole: the server writes nothing, so
+/// the only state a margin has lives in the tab.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct BtwTurn {
+    pub role: String,
+    pub content: String,
+}
+
+/// What `POST /api/sessions/{id}/btw` receives.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct BtwRequest {
+    /// The question being asked now.
+    pub question: String,
+    /// The margin's earlier turns, oldest first. Empty on the first question.
+    #[serde(default)]
+    pub turns: Vec<BtwTurn>,
+    /// The language of the conversation, for the hidden instruction.
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// What it answers: the margin's reply, or the key that says why there is none.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BtwReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl BtwReply {
+    fn skipped(reason: &str) -> Self {
+        Self {
+            answer: None,
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
+/// How many characters of the conversation a margin inherits, at most.
+///
+/// A margin has to know what the conversation was about; it does not have to
+/// replay an afternoon of tool output into a context that answers one question.
+/// The newest messages are the ones that matter, so the cut is made from the
+/// end.
+pub(crate) const BTW_TRANSCRIPT_BUDGET: usize = 48_000;
+
+/// The conversation a margin inherits, as wire messages: the visible ones
+/// (never an injected notice or a compaction marker), newest kept, oldest
+/// dropped when the budget runs out.
+///
+/// A pure function so the cut and the order are pinned by a test: getting the
+/// order wrong turns a question about the end of the conversation into an
+/// answer about its beginning.
+pub(crate) fn btw_inherited_messages(
+    messages: &[blazer_common::ChatMessage],
+    budget: usize,
+) -> Vec<blazer_common::llm::ChatMessage> {
+    use blazer_common::llm::ChatMessage as WireMessage;
+
+    let visible = blazer_core::recap::recap_visible_messages(messages);
+    let mut kept: Vec<&blazer_common::ChatMessage> = Vec::new();
+    let mut used = 0usize;
+    for message in visible.into_iter().rev() {
+        let size = message.content.chars().count();
+        if !kept.is_empty() && used + size > budget {
+            break;
+        }
+        used += size;
+        kept.push(message);
+    }
+    kept.reverse();
+    kept.into_iter()
+        .map(|message| {
+            let role = match message.role {
+                blazer_common::MessageRole::User => "user",
+                _ => "assistant",
+            };
+            WireMessage::text(role, message.content.trim())
+        })
+        .collect()
+}
+
+/// The margin's system prompt: who answers, and the instruction that says what
+/// an inherited history is. The text lives in the core so the TUI's margin and
+/// this one cannot drift.
+pub(crate) fn btw_system_prompt(lang: &str) -> String {
+    format!(
+        "You are Blazer, the assistant of the conversation this margin was taken from.\n\n{}",
+        blazer_core::btw::btw_policy(lang)
+    )
+}
+
+/// `POST /api/sessions/:id/btw` — the web chat's margin.
+///
+/// A copy of the conversation, answered from it and written nowhere: the
+/// server reads the transcript, appends the margin's own turns and the
+/// question, and streams one answer back. Nothing is stored, so going back is
+/// simply closing the panel — there is no session to list and no history of the
+/// main conversation to undo.
+pub(crate) async fn session_btw_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<BtwRequest>,
+) -> impl IntoResponse {
+    if !blazer_core::is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    if request.question.trim().is_empty() {
+        return (StatusCode::OK, Json(BtwReply::skipped("empty"))).into_response();
+    }
+    let dir = sessions_dir(&state.config);
+    let Some((_session, messages)) = load_protocol_session_with_index_workspace(&dir, &id)
+        .ok()
+        .flatten()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )
+            .into_response();
+    };
+
+    // The model the conversation is on: a margin answers with the same one, so
+    // an API provider's prompt cache is reused and a local model's slot is the
+    // conversation's own.
+    let pair = blazer_core::load_session_index_in_dir(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|entry| entry.id == id);
+    let (provider_id, model) = match &pair {
+        Some(entry) => (entry.provider_id.clone(), entry.model.clone()),
+        None => (None, None),
+    };
+    let handle = match state
+        .backend
+        .provider_handle_for_request(provider_id.as_deref(), model.as_deref())
+        .await
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            warn!(%error, session = %id, "no route to answer a margin");
+            return (StatusCode::OK, Json(BtwReply::skipped("no_model"))).into_response();
+        }
+    };
+    let scheduler = state
+        .backend
+        .slot_scheduler(&handle.id, &handle.config)
+        .await;
+
+    let mut config = handle.config.to_provider_config_for(&handle.id);
+    // An answer, not a card: room for one, and no reasoning to replay into a
+    // next turn that does not exist.
+    config.max_tokens = Some(4_096);
+    config.temperature = Some(0.4);
+    let plain: Arc<dyn blazer_common::llm::LlmProvider> = create_provider(config);
+    let provider = match scheduler {
+        Some(scheduler) => slots::pinned_provider(
+            Arc::clone(&plain),
+            scheduler,
+            &handle.config.base_url,
+            handle.config.resolved_api_key(),
+        )
+        .map(|pinned| pinned as Arc<dyn blazer_common::llm::LlmProvider>)
+        .unwrap_or(plain),
+        None => plain,
+    };
+
+    let mut wire = btw_inherited_messages(&messages, BTW_TRANSCRIPT_BUDGET);
+    for turn in &request.turns {
+        let role = if turn.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        if !turn.content.trim().is_empty() {
+            wire.push(blazer_common::llm::ChatMessage::text(
+                role,
+                turn.content.trim(),
+            ));
+        }
+    }
+    wire.push(blazer_common::llm::ChatMessage::text(
+        "user",
+        request.question.trim(),
+    ));
+
+    let mut rx = provider.stream_completion(
+        ChatInput {
+            system: btw_system_prompt(request.lang.as_deref().unwrap_or("es")),
+            messages: wire,
+            // The conversation this margin was taken from: with a local model
+            // that is the slot holding its KV cache, so the margin answers from
+            // the prefix that is already there and the main conversation finds
+            // it untouched on the way back.
+            session_id: Some(id.clone()),
+            slot_call_kind: blazer_common::llm::CallKind::Session,
+            ..Default::default()
+        },
+        CancellationToken::new(),
+    );
+    let mut content = String::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+            StreamEvent::Done { .. } => break,
+            StreamEvent::Error { message } => {
+                warn!(error = %message, session = %id, "the margin's call failed");
+                return (
+                    StatusCode::OK,
+                    Json(BtwReply::skipped("model_failed")),
+                )
+                    .into_response();
+            }
+            StreamEvent::Reasoning(_)
+            | StreamEvent::Usage(_)
+            | StreamEvent::CacheUsage { .. }
+            | StreamEvent::CacheDiagnostics(_)
+            | StreamEvent::ToolCalls(_)
+            | StreamEvent::ToolCallDelta { .. } => {}
+        }
+    }
+    let answer = blazer_core::agent::strip_thinking_blocks(&content)
+        .trim()
+        .to_string();
+    if answer.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(BtwReply::skipped("model_failed")),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(BtwReply {
+            answer: Some(answer),
+            reason: None,
+        }),
+    )
+        .into_response()
+}
+
 /// Generate a session title for `user_message` using the dedicated title
 /// provider (OpenCode prompt + guard) — or, when the caller names a model,
 /// whatever provider serves it. Returns `None` when no title provider is
@@ -2095,6 +2347,9 @@ async fn main() -> Result<()> {
             "/api/sessions/{id}/recap",
             post(session_recap_handler),
         )
+        // `/btw`: the margin. One answer, built from a copy of the transcript,
+        // written nowhere — the panel keeps the margin's own turns.
+        .route("/api/sessions/{id}/btw", post(session_btw_handler))
         .route(
             "/api/sessions/import",
             // Session archives carry attachments and routinely exceed Axum's 2 MB
@@ -8048,6 +8303,87 @@ mod the_server_never_guesses_a_project {
             words.matches("serverCoderNoProject:").count(),
             2,
             "serverCoderNoProject must exist in both languages"
+        );
+    }
+}
+
+/// `/btw` in the web chat: what the margin inherits, and what the chat gets
+/// when there is no answer.
+#[cfg(test)]
+mod btw_http_tests {
+    use super::*;
+    use blazer_common::{ChatMessage, MessageRole};
+
+    fn message(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: "m".into(),
+            role,
+            content: content.into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    /// The order is the whole answer: a margin that reads the conversation
+    /// backwards answers about the wrong end of it.
+    #[test]
+    fn a_margin_inherits_the_conversation_oldest_first_and_without_notices() {
+        let messages = vec![
+            message(MessageRole::User, "arréglame el login"),
+            message(MessageRole::System, "aviso del anfitrión"),
+            message(MessageRole::Assistant, "voy a mirar el token"),
+        ];
+        let wire = btw_inherited_messages(&messages, 1_000);
+        assert_eq!(wire.len(), 2, "the host's notice is not a turn");
+        assert_eq!(wire[0].role, "user");
+        assert_eq!(wire[0].content, "arréglame el login");
+        assert_eq!(wire[1].role, "assistant");
+        assert_eq!(wire[1].content, "voy a mirar el token");
+    }
+
+    /// A long conversation is cut from the end: the last thing said is what a
+    /// question about it is about.
+    #[test]
+    fn a_long_conversation_keeps_its_end_and_drops_its_beginning() {
+        let messages = vec![
+            message(MessageRole::User, &"a".repeat(100)),
+            message(MessageRole::Assistant, &"b".repeat(100)),
+            message(MessageRole::User, "y ahora la pregunta"),
+        ];
+        let wire = btw_inherited_messages(&messages, 130);
+        assert_eq!(wire.len(), 2, "the newest two fit");
+        assert_eq!(wire[1].content, "y ahora la pregunta");
+    }
+
+    /// The instruction goes in the system prompt, in the conversation's
+    /// language, and it is the core's text — the same one the TUI appends.
+    #[test]
+    fn the_hidden_instruction_travels_in_the_system_prompt_of_both_languages() {
+        let es = btw_system_prompt("es");
+        assert!(es.contains(blazer_core::btw::BTW_POLICY_ES));
+        assert!(es.contains("Blazer"));
+        let en = btw_system_prompt("en");
+        assert!(en.contains(blazer_core::btw::BTW_POLICY_EN));
+        assert!(!en.contains(blazer_core::btw::BTW_POLICY_ES));
+    }
+
+    /// The panel words the failures itself: the server only names the key.
+    #[test]
+    fn a_skip_carries_only_its_key_and_an_answer_only_its_text() {
+        assert_eq!(
+            serde_json::to_value(BtwReply::skipped("empty")).unwrap(),
+            serde_json::json!({ "reason": "empty" })
+        );
+        let reply = BtwReply {
+            answer: Some("sí".into()),
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({ "answer": "sí" })
         );
     }
 }

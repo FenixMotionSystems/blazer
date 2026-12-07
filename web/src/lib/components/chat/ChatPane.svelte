@@ -11,6 +11,7 @@
   import AgentQuestion from './AgentQuestion.svelte';
   import SkillProposal from './SkillProposal.svelte';
   import CodeRunModal from './CodeRunModal.svelte';
+  import BtwPanel from './BtwPanel.svelte';
   import { codeRunner } from '$lib/codeRunner.svelte';
   import { extractRunnableBlocks, type RunnableLang } from '$lib/codeRunner';
   
@@ -25,7 +26,8 @@
     oncanvasopen,
     centered,
     slashCommands = false,
-    draftKey
+    draftKey,
+    onaside
   }: {
     controller: ChatController;
     showAttachments?: boolean;
@@ -49,12 +51,20 @@
      *  whose session is not `app.activeChatId` (a remote session) passes its own
      *  so the draft never lands in somebody else's composer. */
     draftKey?: string;
+    /** `/btw`: the chat has a margin. The panel is opened from the composer and
+     *  lives in this pane, beside the transcript and never inside it. */
+    onaside?: (question: string) => void;
     /** Something to pin above the composer (a question the session is waiting
      *  on). The pane owns the dock, so it comes in through the `dock` slot. */
   } = $props();
 
   let paneH = $state(0);
   let dockH = $state(0);
+
+  // The margin, when one is open. `null` is closed; the string is the question
+  // `/btw` came with (empty when it came alone). Nothing of it is stored: the
+  // panel IS the margin, and closing it takes the margin with it.
+  let asideQuestion = $state<string | null>(null);
 
   const copy = $derived(copyFor(app.locale));
 
@@ -181,9 +191,20 @@
         ? copy.sendClarification
         : undefined}
     onsend={(t, a, o) => controller.send(t, a, o)}
-    onstop={() => controller.stop()} />
+    onstop={() => controller.stop()}
+    onaside={slashCommands
+      ? (question) => {
+          // The pane owns the panel; `onaside` is only the notification a
+          // parent may want (a view that has its own place for it).
+          onaside?.(question);
+          asideQuestion = question;
+        }
+      : undefined} />
   </div>
   <CodeRunModal />
+  {#if asideQuestion !== null}
+    <BtwPanel question={asideQuestion} onclose={() => (asideQuestion = null)} />
+  {/if}
 </div>
 
 <style>

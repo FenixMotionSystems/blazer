@@ -99,6 +99,7 @@ mod app_cost_modal;
 mod app_extras;
 mod app_ledger_sync;
 mod app_fork;
+mod app_btw;
 mod app_generation_approval;
 mod app_generation_tiers_modal;
 mod app_goal;
@@ -499,6 +500,10 @@ pub struct App {
     /// conversation — persisted, re-rendered on every scroll, and uploaded by
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
+    /// Where `/btw` keeps its copies. `None` is the system's temp folder; a
+    /// field so a test points it at a folder of its own. Never `sessions/`: a
+    /// margin is not a session, and the picker must never offer one.
+    pub(crate) btw_home: Option<std::path::PathBuf>,
     /// Whether this process has already said that the provider catalogue comes
     /// from `CODEX_PROVIDERS_FILE`, the name of the tool this grew out of. Once
     /// per process: the variable is process-wide, so a second session has
@@ -1142,6 +1147,7 @@ impl Default for App {
             server_mcp: None,
             server_mcp_key: None,
             toasts: Default::default(),
+            btw_home: None,
             providers_alias_said: false,
             host: crate::tui::jail_notice::Host::here(),
             session_picker_toast: None,
@@ -2561,12 +2567,23 @@ impl App {
             self.resolved_direct_provider_config_snapshot(&llm)
         };
         let native_vision_supported = config.vision_supported;
+        // A margin (`/btw`) is not a second conversation as far as the model
+        // is concerned: its requests name the conversation it was copied from,
+        // which is what keeps it in that conversation's llama-server slot (see
+        // `app_slots::btw_provider`). `None` for every ordinary turn.
+        let btw_parent = self
+            .sessions
+            .get(&session_id)
+            .and_then(|state| state.btw_parent.clone());
         // Direct mode: the provider is pinned to the llama-server slots its
         // endpoint declares, so this conversation comes back to the slot that
         // holds its KV cache (lote 140). A relay client is left alone:
         // `blazer-server` has its own scheduler with the provider's settings,
         // and an `id_slot` is not a field it forwards.
-        let provider = crate::tui::app_slots::direct_provider(config);
+        let provider = match btw_parent.as_deref() {
+            Some(parent) => crate::tui::app_slots::btw_provider(config, parent),
+            None => crate::tui::app_slots::direct_provider(config),
+        };
         // Direct mode: resolve the tool-calling mode for (provider, model) from
         // the direct-provider catalog (k3 → native). Server mode asks the
         // server, which resolved it for its active model; the relay carries
@@ -2652,6 +2669,16 @@ impl App {
             "{}\n\n{}",
             base_system_prompt,
             commands_prompt_section(&self.lang)
+        );
+        // The margin's instruction is prompt, not transcript: it says that the
+        // inherited history is material to consult and that nothing is changed
+        // unless it is asked for *inside* the margin. Appended, so the
+        // conversation's own prompt stays byte-identical and its cached prefix
+        // still matches up to this point.
+        let system_prompt = crate::tui::app_btw::prompt_with_btw_policy(
+            system_prompt,
+            crate::tui::i18n::code(&self.lang),
+            btw_parent.is_some(),
         );
 
         let server_tool_base_url = (connection_mode == "server")

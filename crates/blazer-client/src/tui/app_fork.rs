@@ -10,7 +10,15 @@ use std::path::Path;
 
 impl App {
     pub(super) fn fork_session_command(&mut self, args: &[&str]) -> String {
-        let sessions_dir = self.session_store_dir();
+        // Inside a margin (`/btw`), `/fork` is how the person keeps it: the copy
+        // stops being a copy and becomes a session, so it lands where sessions
+        // live — the folder of the conversation it was taken from — and not in
+        // the temp folder that disappears when the margin is left.
+        let sessions_dir = if self.in_the_margin() {
+            Self::sessions_dir_for_workspace(&self.session_workspace_dir())
+        } else {
+            self.session_store_dir()
+        };
         self.fork_session_in(&sessions_dir, args.first().copied())
     }
 
@@ -58,7 +66,19 @@ impl App {
             });
 
         let new_id = uuid::Uuid::new_v4().to_string();
-        if let Err(error) = copy_session_files(sessions_dir, &source_id, &new_id, &messages, &title, asked.is_some()) {
+        // The transcript being copied is where this conversation really keeps
+        // it, which is the target folder for every fork but the margin's: its
+        // copy lives in the temp folder and its fork must not.
+        let source_dir = self.session_store_dir();
+        if let Err(error) = copy_session_files_within(
+            &source_dir,
+            &source_id,
+            sessions_dir,
+            &new_id,
+            &messages,
+            &title,
+            asked.is_some(),
+        ) {
             return i18n::t(&self.lang, "fork-failed", &[("error", &error)]).to_string();
         }
         if let Err(error) = blazer_core::update_session_index_in_dir(
@@ -113,6 +133,10 @@ impl App {
 /// starting entry's id replaced (tool calls and the exact wire turns come along,
 /// which is what makes resuming the fork cost no cache), or — for a session
 /// that never reached the disk — what the screen holds.
+///
+/// The source and the target folder are separate parameters because `/btw`
+/// copies a transcript into a folder that is not a sessions folder at all: its
+/// margin is thrown away when the person goes back and never reaches the index.
 fn copy_session_files(
     sessions_dir: &Path,
     source_id: &str,
@@ -121,8 +145,28 @@ fn copy_session_files(
     title: &str,
     lock_title: bool,
 ) -> Result<(), String> {
-    let source = blazer_core::session_file_path(sessions_dir, source_id);
-    let target = blazer_core::session_file_path(sessions_dir, new_id);
+    copy_session_files_within(
+        sessions_dir,
+        source_id,
+        sessions_dir,
+        new_id,
+        messages,
+        title,
+        lock_title,
+    )
+}
+
+pub(super) fn copy_session_files_within(
+    from_dir: &Path,
+    source_id: &str,
+    to_dir: &Path,
+    new_id: &str,
+    messages: &[ChatMessage],
+    title: &str,
+    lock_title: bool,
+) -> Result<(), String> {
+    let source = blazer_core::session_file_path(from_dir, source_id);
+    let target = blazer_core::session_file_path(to_dir, new_id);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -143,7 +187,7 @@ fn copy_session_files(
         std::fs::write(&target, out).map_err(|error| error.to_string())?;
     } else {
         let mut store =
-            blazer_core::SessionStore::new_in_dir(sessions_dir, new_id).map_err(|e| e.to_string())?;
+            blazer_core::SessionStore::new_in_dir(to_dir, new_id).map_err(|e| e.to_string())?;
         for message in messages {
             let entry = match message.role {
                 blazer_common::MessageRole::User => Some(blazer_core::SessionEntry::User {
@@ -172,7 +216,7 @@ fn copy_session_files(
     }
     if lock_title {
         let mut store =
-            blazer_core::SessionStore::new_in_dir(sessions_dir, new_id).map_err(|e| e.to_string())?;
+            blazer_core::SessionStore::new_in_dir(to_dir, new_id).map_err(|e| e.to_string())?;
         store
             .append_locked_title(title)
             .map_err(|error| error.to_string())?;
