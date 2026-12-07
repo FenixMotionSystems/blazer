@@ -97,6 +97,9 @@ pub struct StatusReport {
     /// nothing about a jail that is not supposed to be there. `yolo` has none by
     /// decision: everything approved and no cage.
     pub auto_jail: Option<blazer_core::tools::jail::JailStatus>,
+    /// The server's pieces, as `/api/capabilities` last published them (design
+    /// 07-12, §5 step 2). Empty in direct mode: there are no pieces to name.
+    pub pieces: Vec<super::server_pieces::ServerPiece>,
 }
 
 #[derive(Clone)]
@@ -292,6 +295,14 @@ impl App {
                         == blazer_core::PermissionMode::BypassPermissions
                 })
                 .map(|_| jail_status.clone()),
+            // Direct mode talks to a provider, not to a server: it has no
+            // pieces, and naming an old list here would be a claim about
+            // something that is not in the conversation any more.
+            pieces: if self.resolved_connection_mode_snapshot() == "server" {
+                self.server_pieces.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -590,6 +601,38 @@ fn build_status_lines(
             lines.push(Line::from(format!("  {call}")));
         }
     }
+
+    // The server's pieces (design 07-12, §5 step 2): what it can have running
+    // on its own, and why one of them is not. The state and the reason are the
+    // server's own words, so the two surfaces can never disagree; direct mode
+    // has no pieces and this block does not exist there.
+    if !report.pieces.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![key(&t("status-row-pieces"))]));
+        for piece in &report.pieces {
+            let state = piece.state_word(lang);
+            let row = i18n::t(
+                lang,
+                "pieces-row",
+                &[("name", &piece.heading(lang)), ("state", &state)],
+            )
+            .to_string();
+            // A piece that is not on is the one thing in this portrait that is
+            // a warning rather than a figure.
+            let style = if piece.state == "on" {
+                Style::default()
+            } else {
+                Style::default().fg(theme.warning)
+            };
+            lines.push(Line::from(Span::styled(format!("  {row}"), style)));
+            if let Some(detail) = piece.detail(lang) {
+                lines.push(Line::from(Span::styled(format!("    {detail}"), dim)));
+            }
+            if let Some(restart) = piece.restart_line(lang) {
+                lines.push(Line::from(Span::styled(format!("    {restart}"), dim)));
+            }
+        }
+    }
     lines
 }
 
@@ -697,6 +740,87 @@ mod tests {
             !text_of(&yolo).contains("status-auto-jail"),
             "a yolo session must not claim a jail: {}",
             text_of(&yolo)
+        );
+    }
+
+    /// Step 2 of the pieces design (07-12): `/status` names the server's
+    /// pieces with the state and the reason the server gave — and says nothing
+    /// at all in direct mode, where there are no pieces to name.
+    #[test]
+    fn the_portrait_names_the_server_pieces_and_their_reason() {
+        use crate::tui::server_pieces::{PieceName, ServerPiece};
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.sessions.clear();
+        app.connection_snapshot.mode = Some("server".into());
+        app.server_pieces = vec![
+            ServerPiece {
+                id: "runner".into(),
+                kind: "service".into(),
+                name: PieceName {
+                    es: "Ejecutor en jaula".into(),
+                    en: "Sandboxed runner".into(),
+                },
+                capabilities: vec!["coder".into()],
+                url_env: "BLAZER_RUNNER_URL".into(),
+                restart_env: "BLAZER_RUNNER_RESTART_URL".into(),
+                address: Some("http://blazer-runner:5100".into()),
+                state: "on".into(),
+                reason: None,
+                restart: "not_needed".into(),
+                can_restart: false,
+                version: Some("0.4.0".into()),
+                api: Some(1),
+                checked_at: None,
+            },
+            ServerPiece {
+                id: "snippet-runner".into(),
+                name: PieceName {
+                    es: "Ejecutor de fragmentos".into(),
+                    en: "Snippet runner".into(),
+                },
+                state: "broken".into(),
+                reason: Some("no answer within 2 s at /health".into()),
+                restart: "unavailable".into(),
+                restart_env: "BLAZER_SNIPPET_RUNNER_RESTART_URL".into(),
+                ..Default::default()
+            },
+        ];
+
+        let sessions = std::path::PathBuf::from("/tmp/blazer-no-such-sessions");
+        let text_of = |report: &StatusReport| -> String {
+            build_status_lines(report, 110, &app.lang, &Theme::default(), app.host)
+                .iter()
+                .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let report = app.build_status_report_with(&sessions, &blazer_core::tools::jail::JailStatus::Ready);
+        let portrait = text_of(&report);
+        assert!(portrait.contains("Piezas"), "the block has its own row: {portrait}");
+        assert!(
+            portrait.contains("Ejecutor en jaula 0.4.0 · encendida"),
+            "an on piece reads as the server said: {portrait}"
+        );
+        assert!(
+            portrait.contains("no answer within 2 s at /health"),
+            "a piece that fell says why: {portrait}"
+        );
+        assert!(
+            portrait.contains("BLAZER_SNIPPET_RUNNER_RESTART_URL"),
+            "and says nobody can restart it: {portrait}"
+        );
+
+        // Direct mode: the same rows are not a claim about a provider.
+        app.connection_snapshot.mode = Some("direct".into());
+        let direct = app.build_status_report_with(&sessions, &blazer_core::tools::jail::JailStatus::Ready);
+        assert!(direct.pieces.is_empty(), "direct mode has no pieces");
+        let portrait = text_of(&direct);
+        assert!(
+            !portrait.contains("Ejecutor en jaula"),
+            "not one piece may be named in direct mode: {portrait}"
         );
     }
 

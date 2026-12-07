@@ -399,6 +399,22 @@ mod tests {
             "perm-allow-hint",
             "agent-form-list-filter",
             "agent-form-list-no-match",
+            // The server's pieces (design 07-12, §5 step 2). A key that made it
+            // into one language only is a `{missing: …}` in the middle of
+            // `/status`.
+            "status-row-pieces",
+            "pieces-state-on",
+            "pieces-state-off",
+            "pieces-state-broken",
+            "pieces-state-no-key",
+            "pieces-capability-coder",
+            "pieces-capability-exec",
+            "pieces-capability-run",
+            "pieces-capability-youtube",
+            "pieces-capability-storage",
+            "pieces-capability-contacts",
+            "pieces-capability-github",
+            "pieces-capability-figma",
         ];
         for lang in [lang_es(), lang_en()] {
             for key in simple {
@@ -412,6 +428,27 @@ mod tests {
             assert!(
                 !msg.starts_with("{missing"),
                 "perm-kind-title missing for {lang:?}: {msg}"
+            );
+            // The templates of the pieces block, which take placeholders and
+            // so cannot be checked as plain keys above.
+            let name = "Ejecutor en jaula".to_string();
+            let state = "encendida".to_string();
+            let what = "el coder".to_string();
+            let env = "BLAZER_X_RESTART_URL".to_string();
+            let row = t(&lang, "pieces-row", &[("name", &name), ("state", &state)]);
+            assert!(
+                !row.starts_with("{missing") && row.contains(&name) && row.contains(&state),
+                "pieces-row for {lang:?}: {row}"
+            );
+            let turns = t(&lang, "pieces-turns-on", &[("what", &what)]);
+            assert!(
+                !turns.starts_with("{missing") && turns.contains(&what),
+                "pieces-turns-on for {lang:?}: {turns}"
+            );
+            let restart = t(&lang, "pieces-restart-unavailable", &[("env", &env)]);
+            assert!(
+                !restart.starts_with("{missing") && restart.contains(&env),
+                "pieces-restart-unavailable for {lang:?}: {restart}"
             );
         }
         assert_eq!(t_simple(&lang_es(), "choice-current"), "en uso");

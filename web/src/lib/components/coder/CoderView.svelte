@@ -8,6 +8,7 @@
   import { createCoderJobController } from '$lib/chat/coderController.svelte';
   import { coderIsCompacting } from '$lib/chat/coderMessages';
   import { coderPaneFor } from '$lib/coderView';
+  import { pieceBlocker, pieceLabel } from '$lib/pieces';
   import GithubModal from './GithubModal.svelte';
   import { copyFor } from '$lib/i18n';
 
@@ -20,9 +21,18 @@
   // The tab stays reachable when the server has remote sessions but not the
   // coder lane (`caps.coder === false`), so this view has to say which part is
   // missing instead of offering a job form that cannot work.
+  //
+  // Since the pieces design (07-12, §5 step 2) the server also says *why* the
+  // lane is not there. A runner that is addressed and down still reads as
+  // `caps.coder === true`, and that is the case this had no words for: the
+  // form opened and the job died at the clone. The piece's own state and
+  // reason are what the locked pane says now.
+  const coderPieceBlock = $derived(
+    pieceBlocker(conn.caps.pieces, 'coder', copy as Record<string, string>)
+  );
   const coderAvailable = $derived(
     isServerConnectionMode(conn.config)
-      && (conn.status !== 'connected' || conn.caps.coder)
+      && (conn.status !== 'connected' || (conn.caps.coder && !coderPieceBlock))
   );
 
   // Which pane shows is decided by the job in front of you, never by whether a
@@ -92,7 +102,20 @@
 
   {#if pane === 'locked'}
     <div class="idle-wrap">
-      <div class="locked-card">{copy.coderLocked}</div>
+      {#if coderPieceBlock}
+        <!-- The piece that the coder cannot work without, with the reason the
+             server gave. A job that is already open is not hidden behind this:
+             `coderPaneFor` keeps it on screen. -->
+        <div class="locked-card">
+          <div class="locked-piece">
+            {pieceLabel(coderPieceBlock.piece, app.locale)} · {coderPieceBlock.state}
+          </div>
+          <div class="locked-reason">{coderPieceBlock.detail}</div>
+          <div class="locked-hint">{copy.piecesBlockedHint}</div>
+        </div>
+      {:else}
+        <div class="locked-card">{copy.coderLocked}</div>
+      {/if}
     </div>
   {:else if pane === 'form'}
     <div class="idle-wrap">
@@ -225,6 +248,10 @@
   font-size: 13px;
   line-height: 1.5;
 }
+/* The locked pane that names the piece which is missing (07-12, step 2). */
+.locked-piece { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+.locked-reason { color: var(--red); font-size: 12.5px; word-break: break-word; }
+.locked-hint { color: var(--text-3); font-size: 12px; margin-top: 6px; }
 
 .running-wrap {
   flex: 1; display: flex; overflow: hidden; position: relative; z-index: 2;

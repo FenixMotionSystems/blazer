@@ -166,6 +166,10 @@ impl App {
                         let provider = Self::server_provider_display_name(&state);
                         let model = state.active_model.clone();
                         self.update_server_backend_cache(state);
+                        // How the server's pieces are, read now that we know
+                        // this address answers (design 07-12, step 2). `/status`
+                        // prints them; the read itself runs off this thread.
+                        self.warm_server_pieces();
                         // Picks up the saved preferred provider/model and keeps
                         // the header's backend line current, as before.
                         let _ = self.refresh_server_backend_state();
