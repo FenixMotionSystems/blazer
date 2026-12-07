@@ -300,6 +300,105 @@ of its files changes. An edit to `modelSampling` applies to the next turn, with
 no restart and no rebuild. `blazer-server.toml` is read at startup, so a change
 there needs a restart.
 
+## Model variants (`modelVariants`)
+
+A **variant** is a model with a name of its own that points at a real one and
+adds fields to that model's requests. It exists for the case a llama.cpp makes
+easy and Blazer could not say: one endpoint, one weight, one LoRA loaded beside
+it and switched **off** until a request asks for it. Two provider entries would
+have meant two endpoints; a variant is one entry with two models in it.
+
+```jsonc
+// providers.json — the TUI's and the server's alike
+{
+  "id": "local",
+  "baseUrl": "http://model-box:8081",
+  "provider": "llamacpp",
+  "defaultModel": "qwen4-35b-a3b",
+  "models": ["qwen4-35b-a3b"],
+  "agentSlots": [0, 1],
+  "auxSlot": 2,
+  "modelVariants": {
+    "qwen4-35b-a3b+lora": {
+      "model": "qwen4-35b-a3b",          // the id that reaches the endpoint
+      "label": "Qwen4 + LoRA Blazer",    // what the selectors show
+      "body": { "lora": [{ "id": 0, "scale": 1.0 }] },
+      // Optional: only the knobs this weight answers differently.
+      "modelSampling": { "plain": { "temperature": 0.6 } }
+    }
+  }
+}
+```
+
+```toml
+# the same block in blazer-server.toml, where keys are snake_case — and the
+# variant's own name has to be quoted, because `+` is not a bare-key character
+[providers.local.model_variants."qwen4-35b-a3b+lora"]
+model = "qwen4-35b-a3b"
+label = "Qwen4 + LoRA Blazer"
+
+[providers.local.model_variants."qwen4-35b-a3b+lora".body]
+lora = [{ id = 0, scale = 1.0 }]
+```
+
+What a variant is and is not:
+
+- **It is a model of the provider.** It appears in `/model`, in the web's model
+  picker, in `/models` and in `list_models` beside the model it points at, and
+  `blazer run --model qwen4-35b-a3b+lora` runs it. A llama-server serves one id,
+  so in direct mode the picker adds what the endpoint's entry declares to the
+  live list.
+- **It inherits everything else** from the model it names: the context window,
+  the output cap, the reasoning ladder, the price, tool calling, vision. Only
+  what the block itself says wins — the `label`, and the `modelSampling` knobs it
+  names (the ones it leaves out keep coming from the model).
+- **The request carries the real id.** `model` in the body is
+  `qwen4-35b-a3b`; what the selector offered never reaches the endpoint. The
+  `body` is merged into the request, and it loses to anything Blazer writes
+  itself.
+- **`body` may not name a key Blazer manages** — `reasoning`,
+  `reasoning_effort`, `thinking`, `output_config`, `generationConfig`,
+  `cache_control`, `chat_template_kwargs`, `temperature`, `stream_options`, and
+  `model` (that is what the block's own `model` is for). A file that tries is an
+  error **at load**, naming the provider, the variant and the key: a block
+  nobody will honour is a typo, not an instruction. Anything else in a `body` is
+  sent as written, whether or not the endpoint understands it — that is the
+  author's business, not something to guess at.
+- **One variant points at a model, never at another variant**, and the model has
+  to be one the provider lists. Both are load errors too.
+- **No editing UI.** The block is written by hand, or by the configurator agent.
+
+### Slots, and what switching models costs
+
+A llama-server keeps one KV cache per slot, and serving a request with a
+different adapter than the slot's last one throws that cache away. So a variant
+asks for a slot of its own, in this order:
+
+1. the slot it already has, if it came back;
+2. a main slot (`agentSlots`) that nobody holds and nobody is using — nobody is
+   displaced for it;
+3. the slot the conversation itself holds, **sharing** it: nobody is displaced,
+   and the switch costs that slot its cache, which is re-read on the next turn;
+4. what a conversation does anyway: the least recently used main slot,
+   `auxSlot`, or the queue.
+
+With two main slots and one conversation, `qwen4-35b-a3b` and
+`qwen4-35b-a3b+lora` therefore keep two caches: comparing the two weights back
+and forth costs nothing. With one main slot the variant shares the
+conversation's and each switch re-reads the context — declaring `agentSlots =
+[0, 1]` is what buys the comparison. The saved cache on disk
+(`slotCacheToDisk`) is per conversation **and** per model, so the two never
+overwrite each other.
+
+### Editing it without compiling
+
+Both surfaces re-read `providers.json` on their own: the server stats the file
+before resolving a provider, and the TUI rebuilds its provider catalogue when one
+of its files changes. An edit to `modelSampling` or `modelVariants` applies to
+the next turn, with no restart and no rebuild. `blazer-server.toml` is read at
+startup, so a change there needs a restart — and a variant block that breaks a
+rule fails that startup with the key in the message.
+
 ## Checking what the server resolved
 
 `GET /api/capabilities` answers with the model chosen per workload
