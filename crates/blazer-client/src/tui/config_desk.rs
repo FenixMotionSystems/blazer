@@ -45,7 +45,8 @@ pub(crate) struct ClientDesk {
     /// Changes this desk wrote, waiting for the person's screen to announce
     /// them. Shared with `App` (see `pending_config_applied`), because the
     /// tool runs in the agent's task and the chat belongs to the interface.
-    pub(crate) applied: std::sync::Arc<std::sync::Mutex<Vec<blazer_common::config_change::Applied>>>,
+    pub(crate) applied:
+        std::sync::Arc<std::sync::Mutex<Vec<blazer_common::config_change::Applied>>>,
 }
 
 impl ClientDesk {
@@ -61,16 +62,23 @@ impl ClientDesk {
     /// A key of a file this surface does not own is refused here instead of
     /// being written into something that belongs to the server (the design's
     /// §2.3: the registry says *what*, the desk says *where*).
-    fn locate(&self, key: &str) -> Result<(std::path::PathBuf, &'static config_keys::ConfigKey), String> {
+    fn locate(
+        &self,
+        key: &str,
+    ) -> Result<(std::path::PathBuf, &'static config_keys::ConfigKey), String> {
         let Some((row, _holes)) = config_keys::lookup(key) else {
             return Err(format!(
                 "`{key}` is not a key of the registry. Nothing was changed."
             ));
         };
         let path = match row.home {
-            Home::ClientToml => super::config_paths::find_client_config_path().ok_or_else(|| {
-                format!("`{key}`: this machine has no `client.toml` to write. Nothing was changed.")
-            })?,
+            Home::ClientToml => {
+                super::config_paths::find_client_config_path().ok_or_else(|| {
+                    format!(
+                        "`{key}`: this machine has no `client.toml` to write. Nothing was changed."
+                    )
+                })?
+            }
             Home::AgentsToml => super::agents_config_io::config_path(),
             other => {
                 return Err(format!(
@@ -156,11 +164,7 @@ fn theme_exists(name: &str) -> bool {
 /// The last gate before the rename: the file has to parse with the reader
 /// `read_config` uses, and the key has to read as the value we asked to write
 /// (or be gone, when the change removes it).
-fn reads_back(
-    text: &str,
-    key: &str,
-    value: Option<&serde_json::Value>,
-) -> Result<(), String> {
+fn reads_back(text: &str, key: &str, value: Option<&serde_json::Value>) -> Result<(), String> {
     let parsed: toml::Value = toml::from_str(text).map_err(|error| {
         format!("`{key}` was not written: the file would not parse ({error}). Nothing was changed.")
     })?;
@@ -351,7 +355,10 @@ mod tests {
     }
 
     async fn entries() -> Vec<KeyInForce> {
-        ClientDesk::default().entries().await.expect("the desk answers")
+        ClientDesk::default()
+            .entries()
+            .await
+            .expect("the desk answers")
     }
 
     fn value_of<'a>(entries: &'a [KeyInForce], key: &str) -> Option<&'a serde_json::Value> {
@@ -484,8 +491,10 @@ model = "mistral-small"
 
     /// A desk whose notices land in a queue this test can read, which is what
     /// `App` does with them.
-    fn writer() -> (ClientDesk, std::sync::Arc<std::sync::Mutex<Vec<blazer_common::config_change::Applied>>>)
-    {
+    fn writer() -> (
+        ClientDesk,
+        std::sync::Arc<std::sync::Mutex<Vec<blazer_common::config_change::Applied>>>,
+    ) {
         let queue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         (ClientDesk::announcing(queue.clone()), queue)
     }
@@ -523,7 +532,10 @@ lo_que_sea = 42
             PERSONAL,
             "previewing wrote to the file"
         );
-        assert!(queue.lock().unwrap().is_empty(), "nothing was applied either");
+        assert!(
+            queue.lock().unwrap().is_empty(),
+            "nothing was applied either"
+        );
         assert!(shown.file.ends_with("client.toml"), "{shown:?}");
         assert_eq!(
             shown.lines,
@@ -553,7 +565,10 @@ lo_que_sea = 42
         let saved = std::fs::read_to_string(dir.path().join("client.toml")).expect("the file");
         assert!(saved.contains("theme = \"latte\""), "{saved}");
         assert!(saved.contains("# mi client.toml"), "{saved}");
-        assert!(saved.contains("[mi.tabla]") && saved.contains("lo_que_sea = 42"), "{saved}");
+        assert!(
+            saved.contains("[mi.tabla]") && saved.contains("lo_que_sea = 42"),
+            "{saved}"
+        );
         assert!(applied.file.ends_with("client.toml"), "{applied:?}");
         assert_eq!(queue.lock().unwrap().clone(), vec![applied]);
     }

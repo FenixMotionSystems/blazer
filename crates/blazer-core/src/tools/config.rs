@@ -375,7 +375,10 @@ fn display(value: &serde_json::Value) -> String {
 /// question, and a question that failed to build its diff is still the
 /// question the mode asked for. The refusal itself is delivered when the tool
 /// runs.
-pub async fn preview(desk: Option<Arc<dyn ConfigDesk>>, args: &serde_json::Value) -> Option<Preview> {
+pub async fn preview(
+    desk: Option<Arc<dyn ConfigDesk>>,
+    args: &serde_json::Value,
+) -> Option<Preview> {
     let desk = desk?;
     let checked = check(args).ok()?;
     desk.preview(&checked.change).await.ok()
@@ -387,7 +390,10 @@ pub async fn preview(desk: Option<Arc<dyn ConfigDesk>>, args: &serde_json::Value
 /// The writer re-validates with the real reader before renaming, so a desk that
 /// answers `Ok` is a file the application can read back. When it answers `Err`,
 /// nothing was written and the model gets the reason.
-pub async fn set(desk: Option<Arc<dyn ConfigDesk>>, args: &serde_json::Value) -> anyhow::Result<String> {
+pub async fn set(
+    desk: Option<Arc<dyn ConfigDesk>>,
+    args: &serde_json::Value,
+) -> anyhow::Result<String> {
     let Some(desk) = desk else {
         return Ok(NOT_A_CONFIG_DESK_TO_WRITE.to_string());
     };
@@ -408,7 +414,10 @@ pub fn answer_written(checked: &Checked, applied: &Applied) -> String {
     let key = &applied.key;
     let head = match &applied.value {
         Some(value) => format!("`{key}` = {} · saved to {}", display(value), applied.file),
-        None => format!("`{key}` was removed from {}: the built-in default is back", applied.file),
+        None => format!(
+            "`{key}` was removed from {}: the built-in default is back",
+            applied.file
+        ),
     };
     let when = match checked.row.applies {
         config_keys::Applies::Now => {
@@ -737,13 +746,18 @@ mod tests {
             text.contains("client.toml") && text.contains("docs/configuration.md"),
             "the refusal has to say where the setting is edited: {text}"
         );
-        assert!(desk.changes().is_empty(), "the desk was asked to write it anyway");
+        assert!(
+            desk.changes().is_empty(),
+            "the desk was asked to write it anyway"
+        );
 
         // Nothing to preview either: the card would be decoration on a call
         // that cannot happen.
-        assert!(preview(Some(desk), &json!({ "key": "connection.model" }))
-            .await
-            .is_none());
+        assert!(
+            preview(Some(desk), &json!({ "key": "connection.model" }))
+                .await
+                .is_none()
+        );
     }
 
     /// A `Gate::Never` row is in the table so the refusal can say *why*: a
@@ -778,8 +792,16 @@ mod tests {
         let desk = Arc::new(Writer::default());
         for (key, value, needle) in [
             ("ui.skills_enabled", json!("yes"), "true` or `false"),
-            ("connection.model_context_sizes.qwen4", json!(0), "one or more"),
-            ("connection.model_output_tokens.qwen4", json!(-4), "one or more"),
+            (
+                "connection.model_context_sizes.qwen4",
+                json!(0),
+                "one or more",
+            ),
+            (
+                "connection.model_output_tokens.qwen4",
+                json!(-4),
+                "one or more",
+            ),
             ("ui.lang", json!("fr"), "`es`"),
             ("recap.model", json!(""), "a name"),
             ("permissions.deny", json!("not a tool(("), "rule"),
@@ -851,7 +873,10 @@ mod tests {
             .expect_err("no value is not «remove the key»");
         let text = error.to_string();
         assert!(text.contains("recap.model"), "{text}");
-        assert!(text.contains("null"), "the refusal says how to remove it: {text}");
+        assert!(
+            text.contains("null"),
+            "the refusal says how to remove it: {text}"
+        );
         assert!(desk.changes().is_empty(), "{:?}", desk.changes());
     }
 
@@ -860,9 +885,12 @@ mod tests {
     #[tokio::test]
     async fn a_null_value_removes_the_key_and_says_so() {
         let desk = Arc::new(Writer::default());
-        let answer = set(Some(desk.clone()), &json!({ "key": "recap.model", "value": null }))
-            .await
-            .expect("removing is a change");
+        let answer = set(
+            Some(desk.clone()),
+            &json!({ "key": "recap.model", "value": null }),
+        )
+        .await
+        .expect("removing is a change");
         assert!(answer.contains("removed"), "{answer}");
         assert!(!answer.contains("= null"), "{answer}");
         assert_eq!(desk.changes()[0].value, None);
@@ -889,10 +917,16 @@ mod tests {
     #[tokio::test]
     async fn the_preview_is_the_desks_and_carries_the_change() {
         let desk = Arc::new(Writer::default());
-        let shown = preview(Some(desk.clone()), &json!({ "key": "ui.theme", "value": "latte" }))
-            .await
-            .expect("a diff to paint");
-        assert!(shown.lines.iter().any(|line| line.starts_with('+')), "{shown:?}");
+        let shown = preview(
+            Some(desk.clone()),
+            &json!({ "key": "ui.theme", "value": "latte" }),
+        )
+        .await
+        .expect("a diff to paint");
+        assert!(
+            shown.lines.iter().any(|line| line.starts_with('+')),
+            "{shown:?}"
+        );
         assert_eq!(
             desk.previewed.lock().unwrap().clone(),
             vec![Change {

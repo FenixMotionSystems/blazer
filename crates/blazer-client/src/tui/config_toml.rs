@@ -36,13 +36,11 @@ pub(crate) fn set_key(
     key: &str,
     value: Option<&serde_json::Value>,
 ) -> Result<String, String> {
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|error: toml_edit::TomlError| {
-            // The sentence the desk passes on: the key, and the truth that
-            // nothing was written.
-            format!("`{key}` was not written: the file does not parse ({error}). Nothing was changed.")
-        })?;
+    let mut doc: DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| {
+        // The sentence the desk passes on: the key, and the truth that
+        // nothing was written.
+        format!("`{key}` was not written: the file does not parse ({error}). Nothing was changed.")
+    })?;
     let segments: Vec<&str> = key.split('.').filter(|part| !part.is_empty()).collect();
     let Some((leaf, parents)) = segments.split_last() else {
         return Err(format!("`{key}` is not a key: it has no segments."));
@@ -58,9 +56,7 @@ pub(crate) fn set_key(
             created.set_implicit(true);
             table.insert(segment, Item::Table(created));
         }
-        let item = table
-            .get_mut(segment)
-            .expect("the table was just inserted");
+        let item = table.get_mut(segment).expect("the table was just inserted");
         if matches!(item, Item::Value(Value::InlineTable(_))) {
             // `ui = { theme = "latte" }` is a table written the other way. It
             // becomes a regular one, which is how the rest of the file reads.
@@ -84,7 +80,10 @@ pub(crate) fn set_key(
 
     match value {
         Some(value) => {
-            if matches!(table.get(leaf), Some(Item::Table(_)) | Some(Item::ArrayOfTables(_))) {
+            if matches!(
+                table.get(leaf),
+                Some(Item::Table(_)) | Some(Item::ArrayOfTables(_))
+            ) {
                 return Err(format!(
                     "`{key}` was not written: `{key}` is a table in this file, not a value. \
                      Nothing was changed."
@@ -110,7 +109,9 @@ fn item_value(value: &serde_json::Value) -> Result<Value, String> {
         serde_json::Value::Bool(flag) => Ok(Value::from(*flag)),
         serde_json::Value::Number(number) => match number.as_i64() {
             Some(number) => Ok(Value::from(number)),
-            None => Err(format!("`{number}` is not a whole number. Nothing was changed.")),
+            None => Err(format!(
+                "`{number}` is not a whole number. Nothing was changed."
+            )),
         },
         serde_json::Value::String(text) => Ok(Value::from(text.as_str())),
         other => Err(format!(
@@ -260,10 +261,16 @@ lo_que_sea = 42
             vec!["+b".to_string()],
             "an addition is a `+` with nothing to take away"
         );
-        let long = (0..40).map(|n| format!("linea-{n}")).collect::<Vec<_>>().join("\n");
+        let long = (0..40)
+            .map(|n| format!("linea-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let capped = diff_lines("", &long);
         assert_eq!(capped.len(), MAX_PREVIEW_LINES, "{capped:?}");
-        assert!(capped.iter().all(|line| line.starts_with('+')), "{capped:?}");
+        assert!(
+            capped.iter().all(|line| line.starts_with('+')),
+            "{capped:?}"
+        );
     }
 
     /// An editor's half-written file and a path that runs into a value are

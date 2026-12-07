@@ -74,11 +74,13 @@ mod tests {
     #[test]
     fn an_empty_preview_is_the_default() {
         assert!(Preview::default().is_empty());
-        assert!(!Preview {
-            file: "client.toml".into(),
-            lines: vec!["-theme = \"default\"".into()],
-        }
-        .is_empty());
+        assert!(
+            !Preview {
+                file: "client.toml".into(),
+                lines: vec!["-theme = \"default\"".into()],
+            }
+            .is_empty()
+        );
     }
 
     /// The three types travel in two wire protocols (the TUI's and the
@@ -91,6 +93,9 @@ mod tests {
         };
         let text = serde_json::to_string(&change).expect("serialises");
         let back: Change = serde_json::from_str(&text).expect("round trips");
-        assert_eq!(back, change, "«remove this key» must not read as «set it to null»");
+        assert_eq!(
+            back, change,
+            "«remove this key» must not read as «set it to null»"
+        );
     }
 }
