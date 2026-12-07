@@ -25,18 +25,18 @@ interface is changing that same setting.
 
 ## How the agent changes a setting
 
-The agent can change Blazer's settings, but never by editing a file: it has two
-tools and a closed list. `read_config` prints that list for the files it can
-read — each key with its value now (nothing, when the file does not mention it),
-the file it lives in, and when a change is felt — and `set_config` writes one
-key of it. The list is `KEYS` in
+The agent has two tools for Blazer's own settings, and a closed list behind
+them. `read_config` prints that list for the files it can read — each key with
+its value now (nothing, when the file does not mention it), the file it lives
+in, and when a change is felt — and `set_config` writes one key of it. The list
+is `KEYS` in
 `crates/blazer-common/src/config_keys.rs`; a key that is not a row is refused,
 and the answer names the file to edit by hand. Two tools and not one is the
 permission model in one line: a call is reading or it is a change, and a change
 always asks.
 
-`set_config` asks in **every** mode, `yolo` included, and no `allow` rule skips
-it; `plan` and `swarm` refuse it instead of asking (see
+`set_config` asks whenever it is allowed to run, `yolo` included, and no `allow`
+rule skips it; `plan` and `swarm` refuse it instead of asking (see
 [`permissions.md`](permissions.md#modes)). Before the card appears, the change is
 computed as a diff of the lines that would move, so the question shows the file
 and the edit, not a description of it. A value of `null` removes the key and
