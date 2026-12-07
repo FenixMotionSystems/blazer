@@ -91,6 +91,28 @@ status-cache-tokens = { $tokens } tok
 status-cache-unknown-full = unknown — nobody has reported it yet
 status-cache-unknown-partial = unknown — some turn did not report it
 status-row-calls = Calls
+
+# The server's pieces (design of 07-12, step 2): what the server can have
+# running on its own, and why one of them is not. The reason itself is the
+# server's words; only the names, the states and the link live here.
+status-row-pieces = Pieces
+pieces-row = { $name } · { $state }
+pieces-state-on = on
+pieces-state-off = off
+pieces-state-broken = down
+pieces-state-no-key = no key
+pieces-turns-on = turns on { $what }
+pieces-capability-coder = the coder
+pieces-capability-exec = running commands
+pieces-capability-run = running snippets
+pieces-capability-youtube = YouTube
+pieces-capability-storage = storage
+pieces-capability-contacts = contacts
+pieces-capability-github = GitHub
+pieces-capability-figma = Figma
+pieces-restart-restarted = restarted
+pieces-restart-failed = restarted and did not come back
+pieces-restart-unavailable = it cannot be restarted: { $env } is not set
 # P11 — early tool name announcement: the model has started streaming a
 # tool call but the request hasn't fully arrived yet. The status bar
 # shows "Preparando swarm_spawn…" so the user knows the agent isn't

@@ -1298,6 +1298,8 @@ where
     let mut last_windows_raw_check = Instant::now();
     let mut last_backend_retry = Instant::now();
     let mut last_slot_queue_refresh = Instant::now();
+    // The server's pieces, on the clock its own probe runs on (07-12, step 2).
+    let mut last_pieces_refresh = Instant::now();
 
     loop {
         if trace_render {
@@ -1559,6 +1561,16 @@ where
         // is queued for a llama-server slot.
         if app.poll_server_tool_modes() {
             needs_redraw = true;
+        }
+        // The server's pieces: what the last read answered, and a fresh read
+        // every fifteen seconds while this client is on a server. `/status`
+        // prints them; direct mode asks nobody and keeps none.
+        if app.poll_server_pieces() {
+            needs_redraw = true;
+        }
+        if last_pieces_refresh.elapsed() >= crate::tui::server_pieces::REFRESH_EVERY {
+            last_pieces_refresh = Instant::now();
+            app.warm_server_pieces();
         }
         if app.poll_server_slot_queue() {
             needs_redraw = true;

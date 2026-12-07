@@ -205,6 +205,7 @@ mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_server_access;
+mod server_pieces;
 mod app_server_link;
 mod app_session_meta;
 mod app_session_model;
@@ -808,6 +809,21 @@ pub struct App {
     /// per turn.
     server_tool_modes_warmed_at: Option<Instant>,
 
+    /// The server's pieces as `/api/capabilities` last published them, and when
+    /// that answer landed. `/status` prints them; direct mode has none, and an
+    /// answer that never arrived leaves the last one in place (design 07-12,
+    /// §5 step 2 — a list that did not arrive is not "everything is down").
+    pub(crate) server_pieces: Vec<server_pieces::ServerPiece>,
+    server_pieces_fetched_at: Option<Instant>,
+    /// What the background read answered. Drained by `poll_server_pieces` on
+    /// the UI thread. `Err` is a read that failed: it is worth nothing, and it
+    /// says so instead of passing for an empty server.
+    server_pieces_inbox: std::sync::Arc<
+        std::sync::Mutex<Option<std::result::Result<Vec<server_pieces::ServerPiece>, String>>>,
+    >,
+    /// Whether a read of the pieces is already on the wire.
+    server_pieces_inflight: bool,
+
     // Last usage reported by the backend/model for the completed response.
     last_response_tokens_used: usize,
     // Real token counts from the last LLM call (from API usage field).
@@ -1243,6 +1259,10 @@ impl Default for App {
             server_slot_queue_inbox: Default::default(),
             server_slot_queue_inflight: false,
             server_tool_modes_warmed_at: None,
+            server_pieces: Vec::new(),
+            server_pieces_fetched_at: None,
+            server_pieces_inbox: Default::default(),
+            server_pieces_inflight: false,
             last_response_tokens_used: 0,
             last_input_tokens: 0,
             last_output_tokens: 0,

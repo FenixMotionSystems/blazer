@@ -678,6 +678,74 @@ impl App {
         });
     }
 
+    /// Ask the server how its pieces are, off the thread that draws the screen
+    /// (design 07-12, §5 step 2).
+    ///
+    /// The same discipline as `warm_server_tool_modes`, and for the same
+    /// reason: this is a network read, and a settings row — or `/status` —
+    /// must never wait on one. A read is worth asking for every
+    /// [`REFRESH_EVERY`](super::server_pieces::REFRESH_EVERY), which is the
+    /// clock the server's own probe runs on. Direct mode has no pieces: it
+    /// clears what an earlier server left and asks nobody.
+    pub(super) fn warm_server_pieces(&mut self) {
+        if self.resolved_connection_mode_snapshot() != "server" {
+            self.server_pieces.clear();
+            self.server_pieces_fetched_at = None;
+            return;
+        }
+        if self.server_pieces_inflight {
+            return;
+        }
+        if self.server_pieces_fetched_at.is_some_and(|at| {
+            at.elapsed() < super::server_pieces::REFRESH_EVERY
+        }) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // No runtime (a unit test drives `/status` directly): nothing to
+            // ask on, and the rows already in hand are what there is.
+            return;
+        };
+        self.server_pieces_inflight = true;
+        let server_url = self.resolved_server_url_snapshot();
+        let inbox = std::sync::Arc::clone(&self.server_pieces_inbox);
+        handle.spawn(async move {
+            let answer = super::server_pieces::fetch(
+                &Self::server_http_client(),
+                &server_url,
+                super::server_pieces::FETCH_TIMEOUT,
+            )
+            .await;
+            if let Ok(mut slot) = inbox.lock() {
+                *slot = Some(answer);
+            }
+        });
+    }
+
+    /// Take whatever the background read answered since the last frame.
+    /// Returns whether anything landed, so the caller redraws only then.
+    pub(super) fn poll_server_pieces(&mut self) -> bool {
+        let landed = match self.server_pieces_inbox.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        let Some(answer) = landed else {
+            return false;
+        };
+        self.server_pieces_inflight = false;
+        // Either way the clock starts again: a server that does not answer must
+        // not be asked once per frame. A failed read keeps the rows already in
+        // hand — silence is not "the server has no pieces".
+        self.server_pieces_fetched_at = Some(std::time::Instant::now());
+        match answer {
+            Ok(pieces) => {
+                self.server_pieces = pieces;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Take whatever the background warm-up answered since the last frame.
     /// Returns whether anything landed, so the caller redraws only then.
     pub(super) fn poll_server_tool_modes(&mut self) -> bool {

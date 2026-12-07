@@ -90,6 +90,28 @@ status-cache-tokens = { $tokens } tok
 status-cache-unknown-full = desconocida — nadie la ha reportado aún
 status-cache-unknown-partial = desconocida — algún turno no la reportó
 status-row-calls = Llamadas
+
+# Las piezas del servidor (diseño del 07-12, paso 2): lo que el servidor puede
+# tener encendido por su cuenta, y por qué una no lo está. El texto del motivo
+# lo escribe el servidor; aquí solo van los nombres, los estados y el enlace.
+status-row-pieces = Piezas
+pieces-row = { $name } · { $state }
+pieces-state-on = encendida
+pieces-state-off = apagada
+pieces-state-broken = caída
+pieces-state-no-key = sin clave
+pieces-turns-on = enciende { $what }
+pieces-capability-coder = el coder
+pieces-capability-exec = ejecutar órdenes
+pieces-capability-run = ejecutar fragmentos
+pieces-capability-youtube = YouTube
+pieces-capability-storage = el almacenamiento
+pieces-capability-contacts = los contactos
+pieces-capability-github = GitHub
+pieces-capability-figma = Figma
+pieces-restart-restarted = se reinició
+pieces-restart-failed = se reinició y no volvió
+pieces-restart-unavailable = no se puede reiniciar: falta { $env }
 # P11 — anuncio temprano del nombre de la tool: el modelo está
 # escribiendo un tool_call pero la petición completa aún no llega. La
 # status bar muestra "Preparando swarm_spawn…" para que el usuario
