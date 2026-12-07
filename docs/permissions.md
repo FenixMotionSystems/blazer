@@ -35,17 +35,34 @@ The mode is chosen with `/mode`. The name you see on screen is not always the
 name in the file or in the tool the model calls, which is why the second column
 is here:
 
-| On screen | `switch_mode` / config | What it decides |
-|---|---|---|
-| `chat` | `default` | reading passes; anything that changes something asks |
-| `ask` | `ask` | everything asks, reading included — the mode for a conversation you want to watch call by call |
-| `edit` | `accept_edits` | reading, edits, moves and its own notes pass; the rest asks |
-| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer, a `Critical` one still asks, and on Linux the commands run inside a jail. With no reviewer, `High` asks you as in `edit` |
-| `plan` | `plan` | read-only: reading and the plan file pass, everything else is refused instead of asked |
-| `swarm` | `swarm` | nobody is there to answer: critical actions are refused, the rest passes |
-| `yolo` | `yolo` | asks nothing and contains nothing: only the hard refusals and the always-ask tools stop a call. User-chosen only: the model cannot switch into it |
+| On screen | `switch_mode` / config | What it decides | `set_config` |
+|---|---|---|---|
+| `chat` | `default` | reading passes; anything that changes something asks | asks |
+| `ask` | `ask` | everything asks, reading included — the mode for a conversation you want to watch call by call | asks |
+| `edit` | `accept_edits` | reading, edits, moves and its own notes pass; the rest asks | asks |
+| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer, a `Critical` one still asks, and on Linux the commands run inside a jail. With no reviewer, `High` asks you as in `edit` | asks — not to the reviewer: it is your decision, not a risk it can judge |
+| `plan` | `plan` | read-only: reading and the plan file pass, everything else is refused instead of asked | refused: read-only is this mode's guarantee |
+| `swarm` | `swarm` | nobody is there to answer: critical actions are refused, the rest passes | refused: there is nobody to ask |
+| `yolo` | `yolo` | asks nothing and contains nothing: only the hard refusals and the always-ask tools stop a call. User-chosen only: the model cannot switch into it | asks: it is on the always-ask list |
 
 The picker shows `ask`, `edit`, `auto`, `yolo`, `plan` and `chat`, in that order.
+
+**`set_config` is the one setting tool, and it always asks.** It writes one key
+of the closed list that
+[`configuration.md`](configuration.md#how-the-agent-changes-a-setting)
+publishes, and it is in `always_requires_approval`
+(`crates/blazer-core/src/agent/mod.rs`) beside the tools that spend money and the
+connectors that act on the outside world. So an `allow` rule never skips the
+question, `auto` and `yolo` ask anyway, and `plan` and `swarm` refuse the call
+instead of asking. A sub-agent never has it: it has nobody to ask, so a
+configuration change is exactly what a child may not make. `read_config` only
+reads, so it passes wherever reading passes and asks in `ask` like everything
+else.
+
+What the tool may write does not include the provider or the model of the
+conversation it is in. Those move with `/model` and `/provider`, yours alone;
+the agent can change numbers, task models and the profiles of its subagents,
+never the pair it is answering through.
 
 **The web chat starts in `auto`.** Its tools run inside the runner's jail, one
 sandbox per session, so approving a write in there one by one contained nothing
