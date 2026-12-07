@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::recorder::Recorder;
 use super::vad::{DetectorConfig, PhraseDetector, Step};
 use super::{AudioSource, DictationEvent, Ear, EarError, Reading, StopReason};
 
@@ -39,19 +40,35 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Starts listening. The events go to `events` as they happen.
+    /// Starts listening over a fresh recorder. The TUI wants the handle (it
+    /// writes the WAV), so it calls [`Session::start_recording`]; this is the
+    /// short form the tests and any caller that does not care use.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(
         source: Box<dyn AudioSource>,
         ear: Arc<dyn Ear>,
         limits: Limits,
         events: UnboundedSender<DictationEvent>,
     ) -> Self {
+        Self::start_recording(source, ear, limits, events, Recorder::with_default_limit())
+    }
+
+    /// [`Session::start`] over a recorder of the caller's: the TUI keeps the
+    /// handle to write the WAV when the ear fails, and the tests keep one to
+    /// prove what was heard is what would be retried.
+    pub(crate) fn start_recording(
+        source: Box<dyn AudioSource>,
+        ear: Arc<dyn Ear>,
+        limits: Limits,
+        events: UnboundedSender<DictationEvent>,
+        recorder: Recorder,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("dictation".to_string())
-                .spawn(move || run(source, ear, limits, stop, events))
+                .spawn(move || run(source, ear, limits, stop, events, recorder))
                 .ok()
         };
         Self { stop, thread }
@@ -86,6 +103,7 @@ fn run(
     limits: Limits,
     stop: Arc<AtomicBool>,
     events: UnboundedSender<DictationEvent>,
+    recorder: Recorder,
 ) {
     let send = |event: DictationEvent| {
         let _ = events.send(event);
@@ -119,7 +137,12 @@ fn run(
 
         let reading = source.read();
         let samples = match reading {
-            Reading::Samples(samples) => samples,
+            Reading::Samples(samples) => {
+                // The retry window: every frame, silence included, because the
+                // WAV has to sound like what the person said.
+                recorder.push(&samples);
+                samples
+            }
             Reading::End => {
                 // A phrase still open when the audio ends is not thrown away.
                 if let Some(phrase) = detector.flush() {
@@ -153,7 +176,7 @@ fn run(
 /// has to stop.
 fn transcribe(
     ear: &Arc<dyn Ear>,
-    send: &dyn Fn(DictationEvent),
+    send: &(dyn Fn(DictationEvent) + Send + Sync),
     phrase: &[i16],
 ) -> Option<StopReason> {
     send(DictationEvent::Transcribing);
@@ -182,7 +205,7 @@ fn transcribe(
 fn end(
     ear: &Arc<dyn Ear>,
     source: &mut Box<dyn AudioSource>,
-    send: &dyn Fn(DictationEvent),
+    send: &(dyn Fn(DictationEvent) + Send + Sync),
     reason: StopReason,
 ) {
     source.close();

@@ -235,7 +235,11 @@ impl Ear for FakeEar {
         self.ready()
     }
 
-    fn transcribe(&self, pcm: &[i16], partial: &mut dyn FnMut(&str)) -> Result<String, EarError> {
+    fn transcribe(
+        &self,
+        pcm: &[i16],
+        partial: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<String, EarError> {
         self.transcribed.fetch_add(1, Ordering::Relaxed);
         assert!(!pcm.is_empty(), "an empty phrase never reaches an ear");
         if let Some(error) = self.failure.lock().unwrap().clone() {

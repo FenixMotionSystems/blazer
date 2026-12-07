@@ -47,6 +47,11 @@ pub enum Modality {
     Llm,
     Image,
     Video,
+    /// Minutes of audio heard (dictation, voice-to-voice). The billed unit is
+    /// the minute, not the token: `units` counts minutes of audio and `unit`
+    /// says `minute`. The design of 07-12 (§3.2) asked for it, because a voice
+    /// bill in tokens would be invisible.
+    Audio,
 }
 
 impl Modality {
@@ -55,6 +60,7 @@ impl Modality {
             Self::Llm => "llm",
             Self::Image => "image",
             Self::Video => "video",
+            Self::Audio => "audio",
         }
     }
 }
@@ -692,6 +698,9 @@ pub struct Row {
     pub estimated_calls: u64,
     pub latency_ms_total: u64,
     pub latency_calls: u64,
+    /// Minutes of audio heard (`Modality::Audio`). Kept beside the tokens
+    /// because they are not the same thing and adding them would be a lie.
+    pub minutes: f64,
 }
 
 impl Row {
@@ -747,6 +756,9 @@ pub fn summarize(entries: &[LedgerEntry], group: GroupBy) -> Vec<Row> {
             row.latency_ms_total += ms;
             row.latency_calls += 1;
         }
+        if entry.modality == Modality::Audio {
+            row.minutes += entry.units.unwrap_or(0.0);
+        }
     }
     rows.into_values().collect()
 }
@@ -768,6 +780,7 @@ pub fn total(entries: &[LedgerEntry]) -> Row {
                 acc.estimated_calls += row.estimated_calls;
                 acc.latency_ms_total += row.latency_ms_total;
                 acc.latency_calls += row.latency_calls;
+                acc.minutes += row.minutes;
                 acc
             });
     all.key = "total".into();
@@ -1571,6 +1584,42 @@ mod tests {
             csv.lines().nth(1).unwrap().contains(",image,1,image,"),
             "{csv}"
         );
+    }
+
+    /// Voice is billed in minutes and kept apart from the tokens: a row that
+    /// sums audio minutes must not add them to an input-token count.
+    #[test]
+    fn audio_minutes_are_summed_in_their_own_column() {
+        let mut voice = entry(
+            "v1",
+            "2026-10-03T10:00:00Z",
+            "mistral",
+            "voxtral-mini-transcribe-3",
+            0,
+            None,
+            0,
+            Some(0.00525),
+        );
+        voice.modality = Modality::Audio;
+        voice.units = Some(1.5);
+        voice.unit = Some("minute".into());
+        let llm = entry(
+            "l1",
+            "2026-10-03T10:01:00Z",
+            "prima",
+            "mimo",
+            1000,
+            None,
+            10,
+            Some(0.002),
+        );
+        let rows = summarize(&[voice.clone(), llm.clone()], GroupBy::Provider);
+        let voice_row = rows.iter().find(|row| row.key == "mistral").unwrap();
+        assert!((voice_row.minutes - 1.5).abs() < 1e-9);
+        assert_eq!(voice_row.input_tokens, 0);
+        let total = total(&[voice, llm]);
+        assert!((total.minutes - 1.5).abs() < 1e-9, "the total keeps them too");
+        assert_eq!(total.input_tokens, 1000, "and the tokens are untouched");
     }
 
     #[test]

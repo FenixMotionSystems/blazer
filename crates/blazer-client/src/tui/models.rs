@@ -222,6 +222,27 @@ pub struct BlazerClientTomlNotify {
 /// `BLAZER_DICTATION_DEVICE` and `BLAZER_DICTATION_THRESHOLD` win over the file.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct BlazerClientTomlDictation {
+    /// `local` (the default), `server` or `api`: who listens (lote 137).
+    /// `/dictation local|server|api` writes it here, so the choice survives the
+    /// session (design decision a, 06-12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear: Option<String>,
+    /// The Voxtral model of the api ear:
+    /// `voxtral-mini-transcribe-realtime-3` (partials, 0,008 $/min) or
+    /// `voxtral-mini-transcribe-3` (by file, 0,0035 $/min, no partials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_model: Option<String>,
+    /// Another host than `https://api.mistral.ai/v1`, for a proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    /// The key of the api ear, inline. Prefer `api_key_env`: a file with a key
+    /// in it is a file to keep out of git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// The variable that holds that key, `MISTRAL_API_KEY` unless it says
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
     /// `ctrl+space` (the default) or `alt+m`, for the terminals and the input
     /// methods (IBus, on Linux) that keep the first one for themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]

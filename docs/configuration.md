@@ -90,11 +90,18 @@ idle minutes. None of it leaves the machine, and nothing is downloaded for you.
 
 ```toml
 [dictation]
+ear = "local"                        # local (default) | api | server
 key = "alt+m"                        # the alternative, when Ctrl+Space is taken
 speech = "/ruta/al/speech"           # the binary, with libspeech beside it
 model = "/ruta/al/parakeet.gguf"     # Parakeet TDT 0.6B v3, GGUF
 device = "gpu"                       # gpu (default) | auto | cpu
 threshold = 0.02                     # where a frame counts as voice
+
+# Only for ear = "api": Voxtral with this machine's key.
+api_model = "voxtral-mini-transcribe-realtime-3"  # or -transcribe-3 (file, cheaper)
+api_key_env = "MISTRAL_API_KEY"      # where the key is looked for first
+# api_key = "..."                    # inline, for a machine without the variable
+# api_base = "https://api.mistral.ai/v1"  # a proxy, when there is one
 ```
 
 Everything is optional, and **no path of anybody's machine is written in the
@@ -102,6 +109,23 @@ code**: with no file at all, the binary is the `speech` on `PATH` (or
 `$BLAZER_HOME/dictation/speech`) and the model is
 `$BLAZER_HOME/dictation/parakeet.gguf`. `/dictation doctor` and `blazer doctor`
 print where each one is being looked for and what is missing, by name.
+
+`ear` is `local`, `api` or `server`, and `/dictation local|api|server` writes it
+here for you, so the choice survives the session. `api` is the optional one: it
+sends each phrase to Voxtral with the key of this machine (the file's `api_key`,
+the variable `api_key_env` names, `MISTRAL_API_KEY`, or the key of a `mistral`
+provider already in `providers.json`); without a key nothing leaves and the
+footer names the variable. `api_model` takes the realtime model (partial text
+while you speak, 0,008 $/min) or the file one (the phrase whole, 0,0035 $/min).
+`server` sends the audio to the `blazer-server` you are connected to, only in
+server mode, and it transcribes it there with its own Parakeet or its own key —
+the privacy notice says so the first time. What a phrase costs lands in the
+ledger in **minutes**, with the `audio` modality.
+
+The server's side of that path is its own environment (`BLAZER_AUDIO_EAR`,
+`BLAZER_AUDIO_SPEECH`, `BLAZER_AUDIO_MODEL`, `BLAZER_AUDIO_DEVICE`,
+`BLAZER_AUDIO_API_MODEL`, `BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` and
+`MISTRAL_API_KEY`); see [`web.md`](web.md#dictation-by-the-server).
 
 `key` takes `ctrl+space` (the default) or `alt+m`, and `/dictation key alt+m`
 writes it here for you. On Linux, IBus often keeps `Ctrl+Space` for changing
@@ -111,8 +135,9 @@ of a second; with `gpu` and no GPU the ear says so instead of going slow behind
 your back. `threshold` is the fraction of full scale where a frame counts as
 voice — raise it in a noisy room. The environment
 (`BLAZER_SPEECH_BIN`, `BLAZER_PARAKEET_MODEL`, `BLAZER_DICTATION_KEY`,
-`BLAZER_DICTATION_DEVICE`, `BLAZER_DICTATION_THRESHOLD`) wins over this table,
-one variable at a time.
+`BLAZER_DICTATION_DEVICE`, `BLAZER_DICTATION_THRESHOLD`,
+`BLAZER_DICTATION_EAR`, `BLAZER_DICTATION_API_MODEL`, `BLAZER_DICTATION_API_BASE`,
+`BLAZER_DICTATION_API_KEY`) wins over this table, one variable at a time.
 
 ## `[recap]`: the recap when you come back to a session
 

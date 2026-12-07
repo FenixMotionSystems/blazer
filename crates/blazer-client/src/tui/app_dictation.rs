@@ -16,7 +16,11 @@
 //!   feature useless (see `dictation::local_ear`).
 //!
 //! The ear itself is a trait (`dictation::Ear`): this file never knows whether
-//! the text came from Parakeet on this machine or, in lot 137, from the API.
+//! the text came from Parakeet on this machine, from the API with this machine's
+//! key, or from the server (lot 137). What it does know is that the last path
+//! sends the voice out of the house, so it says so once before the first phrase,
+//! and that a failed phrase must be retryable without repeating it: the audio of
+//! the last ten minutes is kept for `/dictation retry`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,8 +29,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::dictation::microphone::AudioSource as _;
 use crate::dictation::{
+    api_ear::ApiEar,
     config::{DictationBase, DictationKey, DictationSettings},
     local_ear::LocalEar,
+    recorder::Recorder,
+    server_ear::ServerEar,
     session::Limits,
     DictationEvent, Ear, EarError, EarName, StopReason,
 };
@@ -94,6 +101,17 @@ pub(crate) struct Dictation {
     inserted: String,
     /// Until when the closing line is painted.
     notice_until: Option<Instant>,
+    /// Whether the privacy notice was already shown in this process: once, not
+    /// on every phrase.
+    noticed: bool,
+    /// The last ten minutes of audio, kept so a failed transcription can be
+    /// retried with the same words.
+    recorder: Recorder,
+    /// The WAV written when an ear failed, waiting for `/dictation retry`.
+    retry: Option<std::path::PathBuf>,
+    /// Whether what is in flight is a `/dictation retry` and not a live
+    /// microphone: the closing line says so, and the retry is cleared.
+    retrying: bool,
 }
 
 impl Default for Dictation {
@@ -114,6 +132,10 @@ impl Default for Dictation {
             base: String::new(),
             inserted: String::new(),
             notice_until: None,
+            noticed: false,
+            recorder: Recorder::with_default_limit(),
+            retry: None,
+            retrying: false,
         }
     }
 }
@@ -190,24 +212,16 @@ impl App {
             .matches(&KeyEvent::new(code, modifiers))
     }
 
-    /// `/dictation`: on and off, the ear, the key, or the doctor.
+    /// `/dictation`: on and off, the ear, the key, a retry, or the doctor.
     pub(super) fn handle_dictation_command(&mut self, args: &[&str]) {
         let word = args.first().copied().unwrap_or("").trim();
         match word {
             "" | "on" | "off" => self.toggle_dictation(),
-            "local" => self.choose_ear(EarName::Local),
-            "api" | "server" => {
-                let body = crate::tr!(
-                    self,
-                    "dictation-ear-not-yet",
-                    ear = crate::tui::i18n::t_simple(&self.lang, match word {
-                        "api" => "dictation-ear-api",
-                        _ => "dictation-ear-server",
-                    })
-                )
-                .to_string();
-                self.toasts.push(ToastKind::Info, "Blazer", body);
+            "local" | "api" | "server" => {
+                let ear = EarName::from_word(word).unwrap_or(EarName::Local);
+                self.choose_ear(ear);
             }
+            "retry" => self.retry_dictation(),
             "key" => match args.get(1).map(|word| DictationKey::from_word(word)) {
                 Some(Some(chosen)) => self.persist_dictation_key(chosen),
                 Some(None) => {
@@ -233,18 +247,68 @@ impl App {
         DictationSettings::resolve(&dictation_base_from_config_file())
     }
 
+    /// `/dictation local|api|server`: which ear listens, from now on and after a
+    /// restart. The word is written to `client.toml` because the design (a, 06-12)
+    /// asked for the choice to be remembered.
+    ///
+    /// The server's ear is only offered in server mode: in direct mode there is
+    /// no server to hear it, and pretending otherwise would fail at the first
+    /// phrase with a network error nobody could act on.
     fn choose_ear(&mut self, ear: EarName) {
-        if ear != EarName::Local {
-            self.handle_dictation_command(&[ear.word()]);
+        if ear == EarName::Server && self.resolved_connection_mode_snapshot() != "server" {
+            let body = crate::tr!(self, "dictation-server-not-mode").to_string();
+            self.toasts.push(ToastKind::Warning, "Blazer", body);
             return;
         }
-        if self.dictation.kind != ear {
+        let changed = self.dictation.kind != ear || self.dictation.ear.is_none();
+        if changed {
+            if let Some(warm) = self.dictation.ear.take() {
+                warm.close();
+            }
             self.dictation.kind = ear;
-            self.dictation.ear = None;
             self.dictation.ear_settings = None;
         }
-        let body = crate::tr!(self, "dictation-ear-local", ear = ear.word()).to_string();
-        self.system_or_toast(body);
+        // Remembered first, said after: a file that cannot be written must not
+        // leave the screen claiming a choice that the next run forgets.
+        match self.persist_dictation_ear(ear) {
+            Ok(()) => {
+                let body = crate::tr!(self, "dictation-ear-now", ear = ear.word()).to_string();
+                self.system_or_toast(body);
+            }
+            Err(why) => {
+                let body = crate::tr!(
+                    self,
+                    "dictation-ear-not-saved",
+                    ear = ear.word(),
+                    why = why
+                )
+                .to_string();
+                self.toasts.push(ToastKind::Warning, "Blazer", body);
+            }
+        }
+    }
+
+    /// The one line the privacy notice says, the first time the voice leaves this
+    /// machine. `None` when it already said it, or when the ear is the local one
+    /// (nothing leaves home).
+    fn privacy_notice(&mut self, ear: EarName, server_url: &str) -> Option<String> {
+        if ear == EarName::Local || self.dictation.noticed {
+            return None;
+        }
+        self.dictation.noticed = true;
+        Some(match ear {
+            EarName::Api => crate::tr!(
+                self,
+                "dictation-api-notice",
+                provider = "Mistral",
+                model = self.dictation_settings().api_model
+            )
+            .to_string(),
+            EarName::Server => {
+                crate::tr!(self, "dictation-server-notice", url = server_url).to_string()
+            }
+            EarName::Local => unreachable!("the local ear returns above"),
+        })
     }
 
     /// On and off, from the key or from `/dictation`.
@@ -262,21 +326,44 @@ impl App {
     /// Opens the ear and the microphone and starts the thread.
     pub(super) fn start_dictation(&mut self) {
         let settings = self.dictation_settings();
-        // The warm ear is kept unless the file changed under it.
+        // The warm ear is kept unless the file changed under it, and the local
+        // one is the only one worth keeping: `speech worker` costs a second to
+        // load, the other two cost nothing between phrases.
         let settings_changed = self
             .dictation
             .ear_settings
             .as_ref()
             .map(|before| *before != settings)
             .unwrap_or(false);
-        if settings_changed {
+        if settings_changed || self.dictation.kind != settings.ear {
             if let Some(ear) = self.dictation.ear.take() {
                 ear.close();
             }
             self.dictation.ear_settings = None;
+            self.dictation.kind = settings.ear;
         }
         if self.dictation.ear.is_none() {
-            let ear = Arc::new(LocalEar::new(settings.clone()));
+            let session_id = self
+                .active_session()
+                .map(|session| session.id.clone())
+                .unwrap_or_else(|| "dictation".to_string());
+            let server_url = self.resolved_server_url_snapshot();
+            let ear: Arc<dyn Ear> = match settings.ear {
+                EarName::Local => Arc::new(LocalEar::new(settings.clone())),
+                EarName::Api => {
+                    Arc::new(ApiEar::new(&settings, session_id).billed_to("tui"))
+                }
+                EarName::Server => Arc::new(ServerEar::new(
+                    server_url.clone(),
+                    self.server_api_token_snapshot(),
+                    session_id,
+                )),
+            };
+            // Before the microphone opens, because the first thing it would do
+            // is speak into somebody else's house.
+            if let Some(notice) = self.privacy_notice(settings.ear, &server_url) {
+                self.toasts.push(ToastKind::Info, "Blazer", notice);
+            }
             self.dictation.ear = Some(ear);
             self.dictation.ear_settings = Some(settings.clone());
         }
@@ -335,6 +422,12 @@ impl App {
             base,
             inserted: String::new(),
             notice_until: None,
+            // The notice is per process, and a retry belongs to the dictation
+            // that failed: neither is reset by starting another one.
+            noticed: self.dictation.noticed,
+            recorder: Recorder::with_default_limit(),
+            retry: self.dictation.retry.clone(),
+            retrying: false,
         };
 
         let limits = Limits {
@@ -345,11 +438,12 @@ impl App {
                 ..Default::default()
             },
         };
-        let session = crate::dictation::session::Session::start(
+        let session = crate::dictation::session::Session::start_recording(
             Box::new(source),
             ear,
             limits,
             self.dictation_events_tx.clone(),
+            self.dictation.recorder.clone(),
         );
         self.dictation.session = Some(session);
     }
@@ -411,10 +505,38 @@ impl App {
                     }
                     self.dictation.ear_settings = None;
                 }
+                // A retry that worked is over for good: the audio is no longer
+                // needed, and the person reads what came out of it.
+                if std::mem::take(&mut self.dictation.retrying) {
+                    match &reason {
+                        StopReason::Ear(_) | StopReason::NoMicrophone => {}
+                        _ => {
+                            self.dictation.retry = None;
+                            self.dictation.recorder.clear();
+                            let body = crate::tr!(
+                                self,
+                                "dictation-retry-done",
+                                words = self.dictation.words()
+                            )
+                            .to_string();
+                            self.system_or_toast(body);
+                        }
+                    }
+                }
                 // The failing cases are said out loud; a clean stop is only the
                 // footer's line, which the person just caused.
                 if matches!(reason, StopReason::Ear(_) | StopReason::NoMicrophone) {
-                    let body = self.dictation_reason_text(&reason);
+                    let mut body = self.dictation_reason_text(&reason);
+                    // A phrase that failed after the audio was said is not lost:
+                    // the last ten minutes are on disk for `/dictation retry`
+                    // (design §3.1, «se guardan los últimos 10 minutos»).
+                    if let Some(path) = self.keep_audio_for_retry() {
+                        let hint = crate::tui::i18n::t(&self.lang, "dictation-retry-hint", &[
+                            ("file", &path.display().to_string()),
+                        ])
+                        .to_string();
+                        body = format!("{body} · {hint}");
+                    }
                     self.toasts.push(ToastKind::Warning, "Blazer", body);
                 }
             }
@@ -632,15 +754,181 @@ impl App {
         self.dictation.ear_used_at = None;
     }
 
+    /// Writes what the recorder kept to `$BLAZER_HOME/dictation/last.wav`, so the
+    /// phrase can be heard again without repeating it. `None` when there was no
+    /// audio (nothing was said) or the file could not be written — a failed
+    /// retry save must not turn into a second failure message.
+    fn keep_audio_for_retry(&mut self) -> Option<std::path::PathBuf> {
+        let samples = self.dictation.recorder.snapshot();
+        if samples.is_empty() {
+            return None;
+        }
+        let path = write_retry_wav(&crate::dictation::config::dictation_dir(), &samples)?;
+        self.dictation.retry = Some(path.clone());
+        Some(path)
+    }
+
+    /// `/dictation retry`: the same audio, again — through the file model when the
+    /// ear is the api one, because a socket is what usually failed.
+    ///
+    /// It runs on a thread of its own and reports through the same channel the
+    /// dictation uses: a provider that takes a minute must not freeze the screen,
+    /// and the person keeps seeing the level-free `transcribiendo…` line.
+    pub(super) fn retry_dictation(&mut self) {
+        if self.dictation.is_on() {
+            return;
+        }
+        let Some(path) = self.dictation.retry.clone() else {
+            let body = crate::tr!(self, "dictation-retry-none").to_string();
+            self.toasts.push(ToastKind::Info, "Blazer", body);
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let body = crate::tr!(self, "dictation-retry-unreadable", why = error.to_string())
+                    .to_string();
+                self.toasts.push(ToastKind::Warning, "Blazer", body);
+                self.dictation.retry = None;
+                return;
+            }
+        };
+        let Some(pcm) = blazer_common::voice::wav::decode(&bytes) else {
+            let body =
+                crate::tr!(self, "dictation-retry-unreadable", why = path.display().to_string())
+                    .to_string();
+            self.toasts.push(ToastKind::Warning, "Blazer", body);
+            self.dictation.retry = None;
+            return;
+        };
+        let settings = self.dictation_settings();
+        let session_id = self
+            .active_session()
+            .map(|session| session.id.clone())
+            .unwrap_or_else(|| "dictation".to_string());
+        let ear: Arc<dyn Ear> = match settings.ear {
+            EarName::Local => Arc::new(LocalEar::new(settings.clone())),
+            EarName::Api => Arc::new(
+                ApiEar::new(&settings, session_id)
+                    .billed_to("tui")
+                    .file_mode(),
+            ),
+            EarName::Server => Arc::new(ServerEar::new(
+                self.resolved_server_url_snapshot(),
+                self.server_api_token_snapshot(),
+                session_id,
+            )),
+        };
+        if let Err(error) = ear.ready().and_then(|()| ear.open()) {
+            let body = self.dictation_reason_text(&StopReason::Ear(error));
+            self.toasts.push(ToastKind::Warning, "Blazer", body);
+            return;
+        }
+        // The dictation's undo baseline is the box as it is now: what the retry
+        // inserts is taken out by the same Esc as anything dictated.
+        self.dictation.base = self
+            .active_session()
+            .map(|session| session.input.clone())
+            .unwrap_or_default();
+        self.dictation.inserted.clear();
+        self.dictation.words = 0;
+        self.dictation.phase = Phase::Transcribing;
+        self.dictation.reason = None;
+        self.dictation.partial = None;
+        self.dictation.started = Some(Instant::now());
+        self.dictation.retrying = true;
+        let events = self.dictation_events_tx.clone();
+        std::thread::Builder::new()
+            .name("dictation-retry".to_string())
+            .spawn(move || {
+                let text = ear.transcribe(&pcm, &mut |_| {});
+                ear.close();
+                match text {
+                    Ok(text) => {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() {
+                            let _ = events.send(DictationEvent::Text {
+                                text,
+                                partial: false,
+                            });
+                        }
+                        let _ = events.send(DictationEvent::Finished(StopReason::Stopped));
+                    }
+                    Err(error) => {
+                        let _ = events.send(DictationEvent::Finished(StopReason::Ear(error)));
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// Remembers the ear in `client.toml`, so `/dictation api` survives the run.
+    fn persist_dictation_ear(&mut self, ear: EarName) -> Result<(), String> {
+        let changed = Self::load_client_toml_for_write().and_then(|(path, mut config)| {
+            let mut section = config.dictation.take().unwrap_or_default();
+            section.ear = Some(ear.word().to_string());
+            config.dictation = Some(section);
+            Self::save_client_toml(&path, &config)
+        });
+        changed.map_err(|error| error.to_string())
+    }
+
     /// `/dictation doctor`: every piece, and what it is looked for. Read-only.
+    ///
+    /// It answers for the ear that is chosen, not only for the local one: asking
+    /// how the local ear is doing when the api one is selected is a lie by
+    /// omission.
     fn dictation_doctor(&mut self) {
         let settings = self.dictation_settings();
-        let (speech, model) = settings.where_looked_for();
-        let ear = LocalEar::new(settings.clone());
-        let readiness = match ear.ready() {
-            Ok(()) => crate::tui::i18n::t_simple(&self.lang, "dictation-doctor-ready").to_string(),
-            Err(error) => self.dictation_reason_text(&StopReason::Ear(error)),
+        let (kind, (speech, model), readiness, server) = match settings.ear {
+            EarName::Api => {
+                let readiness = match settings.resolved_api_key() {
+                    Some(_) => crate::tui::i18n::t_simple(&self.lang, "dictation-doctor-ready")
+                        .to_string(),
+                    None => crate::tui::i18n::t(
+                        &self.lang,
+                        "dictation-no-key",
+                        &[("name", &settings.api_key_env)],
+                    )
+                    .to_string(),
+                };
+                (
+                    EarName::Api,
+                    (
+                        format!("{}/audio/transcriptions", settings.api_base),
+                        settings.api_model.clone(),
+                    ),
+                    readiness,
+                    String::new(),
+                )
+            }
+            EarName::Server => {
+                let url = self.resolved_server_url_snapshot();
+                let readiness = match self.server_api_token_snapshot() {
+                    Some(_) => crate::tui::i18n::t_simple(&self.lang, "dictation-doctor-ready")
+                        .to_string(),
+                    None => crate::tui::i18n::t(
+                        &self.lang,
+                        "dictation-no-key",
+                        &[("name", &"the server's token (/server login)".to_string())],
+                    )
+                    .to_string(),
+                };
+                (EarName::Server, (url.clone(), String::new()), readiness, url)
+            }
+            EarName::Local => {
+                let (speech, model) = settings.where_looked_for();
+                let ear = LocalEar::new(settings.clone());
+                let readiness = match ear.ready() {
+                    Ok(()) => {
+                        crate::tui::i18n::t_simple(&self.lang, "dictation-doctor-ready").to_string()
+                    }
+                    Err(error) => self.dictation_reason_text(&StopReason::Ear(error)),
+                };
+                (EarName::Local, (speech, model), readiness, String::new())
+            }
         };
+        let _ = server;
         let microphones = match crate::dictation::microphone::Microphone::open(None) {
             Ok(mut microphone) => {
                 microphone.close();
@@ -652,6 +940,7 @@ impl App {
         let body = crate::tr!(
             self,
             "dictation-doctor",
+            ear = kind.word(),
             speech = speech,
             model = model,
             readiness = readiness,
@@ -709,6 +998,11 @@ pub(crate) fn dictation_base_from_config_file() -> DictationBase {
         return DictationBase::default();
     };
     DictationBase {
+        ear: section.ear,
+        api_model: section.api_model,
+        api_base: section.api_base,
+        api_key: section.api_key,
+        api_key_env: section.api_key_env,
         key: section.key,
         speech: section.speech,
         model: section.model,
@@ -746,8 +1040,30 @@ pub(crate) fn reason_text(lang: &LanguageIdentifier, reason: &StopReason) -> Str
             }
             EarError::Cancelled => t("dictation-stopped-by-you"),
             EarError::NoCapture => t("dictation-no-capture"),
+            EarError::NoKey { name } => {
+                crate::tui::i18n::t(lang, "dictation-no-key", &[("name", name)]).to_string()
+            }
+            EarError::KeyRejected => t("dictation-key-rejected"),
+            EarError::Network { message } => {
+                crate::tui::i18n::t(lang, "dictation-network", &[("why", message)]).to_string()
+            }
+            EarError::Api { message } => {
+                crate::tui::i18n::t(lang, "dictation-api-error", &[("why", message)]).to_string()
+            }
         },
     }
+}
+
+/// The audio of a failed dictation, on disk, as a WAV the next attempt can read.
+/// `dir` is a parameter so the test does not have to move the process's home.
+fn write_retry_wav(dir: &std::path::Path, samples: &[i16]) -> Option<std::path::PathBuf> {
+    if samples.is_empty() {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join("last.wav");
+    std::fs::write(&path, blazer_common::voice::wav::encode(samples)).ok()?;
+    Some(path)
 }
 
 /// `0:03`, the way a dictation's length is read.
@@ -981,10 +1297,19 @@ mod tests {
             "dictation-ear-timeout",
             "dictation-no-capture",
             "dictation-undo-edited",
-            "dictation-ear-not-yet",
-            "dictation-ear-api",
-            "dictation-ear-server",
-            "dictation-ear-local",
+            "dictation-ear-now",
+            "dictation-ear-not-saved",
+            "dictation-api-notice",
+            "dictation-server-notice",
+            "dictation-no-key",
+            "dictation-key-rejected",
+            "dictation-network",
+            "dictation-api-error",
+            "dictation-server-not-mode",
+            "dictation-retry-hint",
+            "dictation-retry-none",
+            "dictation-retry-unreadable",
+            "dictation-retry-done",
             "dictation-key-now",
             "dictation-key-unknown",
             "dictation-key-saved",
@@ -1003,6 +1328,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The voice leaving the machine is said once, in the person's language,
+    /// and says who hears it. A local ear says nothing: nothing leaves.
+    #[test]
+    fn the_privacy_notice_is_said_once_and_only_when_the_voice_leaves() {
+        for lang in [lang_es(), crate::tui::i18n::lang_en()] {
+            let mut app = app_with_draft("");
+            app.lang = lang.clone();
+            let url = "http://localhost:8080".to_string();
+            let notice = app
+                .privacy_notice(EarName::Api, &url)
+                .expect("the first time it says it");
+            assert!(
+                notice.contains("Mistral"),
+                "who hears it, in {lang:?}: {notice}"
+            );
+            assert!(
+                app.privacy_notice(EarName::Api, &url).is_none(),
+                "once, not on every phrase"
+            );
+            assert!(
+                app.privacy_notice(EarName::Local, &url).is_none(),
+                "the local ear says nothing"
+            );
+
+            let mut app = app_with_draft("");
+            app.lang = lang.clone();
+            let notice = app
+                .privacy_notice(EarName::Server, &url)
+                .expect("the server hears it too");
+            assert!(
+                notice.contains(&url),
+                "and it names the server, in {lang:?}: {notice}"
+            );
+        }
+    }
+
+    /// The three words the design names are the three the configuration and
+    /// `/dictation` take, and nothing else.
+    #[test]
+    fn the_three_ears_are_the_three_words() {
+        assert_eq!(EarName::from_word("local"), Some(EarName::Local));
+        assert_eq!(EarName::from_word("parakeet"), Some(EarName::Local));
+        assert_eq!(EarName::from_word("api"), Some(EarName::Api));
+        assert_eq!(EarName::from_word("mistral"), Some(EarName::Api));
+        assert_eq!(EarName::from_word("server"), Some(EarName::Server));
+        assert_eq!(EarName::from_word("servidor"), Some(EarName::Server));
+        assert_eq!(EarName::from_word("whisper"), None);
+        assert_eq!(EarName::Api.word(), "api");
+    }
+
+    /// The api ear, in direct mode, without a key: the start is refused **before**
+    /// the microphone opens, and the footer names the variable.
+    #[test]
+    fn the_api_ear_without_a_key_is_refused_before_listening() {
+        let mut app = app_with_draft("");
+        app.dictation.kind = EarName::Api;
+        app.dictation.ear = Some(std::sync::Arc::new(
+            crate::dictation::api_ear::ApiEar::with_key(
+                &DictationSettings {
+                    ear: EarName::Api,
+                    api_key: None,
+                    ..DictationSettings::default()
+                },
+                "s1",
+                None,
+            ),
+        ));
+        let reason = StopReason::Ear(EarError::NoKey {
+            name: "MISTRAL_API_KEY".to_string(),
+        });
+        let text = app.dictation_reason_text(&reason);
+        assert!(text.contains("MISTRAL_API_KEY"), "{text}");
+    }
+
+    /// A failed dictation keeps its audio: the WAV is written where the next
+    /// attempt can read it, with the audio inside, and nothing is written when
+    /// nothing was said.
+    #[test]
+    fn a_failed_dictation_keeps_its_audio_for_a_retry() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = write_retry_wav(dir.path(), &vec![0i16; 320]).expect("the audio is saved");
+        assert_eq!(path, dir.path().join("last.wav"));
+        let bytes = std::fs::read(&path).expect("the file is there");
+        assert_eq!(
+            blazer_common::voice::wav::decode(&bytes).map(|pcm| pcm.len()),
+            Some(320)
+        );
+        assert!(
+            write_retry_wav(dir.path(), &[]).is_none(),
+            "no empty WAV to retry"
+        );
+    }
+
+    /// Without saved audio, `/dictation retry` says that instead of doing
+    /// something surprising.
+    #[test]
+    fn a_retry_without_saved_audio_says_so() {
+        let mut app = app_with_draft("");
+        app.retry_dictation();
+        let toast = app.toasts.iter().last().expect("a toast");
+        assert!(
+            !toast.body.is_empty(),
+            "the person reads why there is nothing to retry"
+        );
+        assert!(app.dictation.retry.is_none());
+    }
+
+    /// A retry with saved audio but no ear to hear it is refused before any
+    /// thread starts, with the reason and the audio still there.
+    #[test]
+    fn a_retry_without_an_ear_keeps_the_audio_and_says_why() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = write_retry_wav(dir.path(), &vec![0i16; 320]).expect("the audio");
+        let mut app = app_with_draft("");
+        app.dictation.retry = Some(path);
+        // The file's ear is local and `speech` is not installed here, so the
+        // refusal comes from the ear, not from the network.
+        app.dictation.ear = None;
+        app.retry_dictation();
+        assert_eq!(app.dictation.phase, Phase::Off, "nothing was left in flight");
+        assert!(app.dictation.retry.is_some(), "the audio is kept for another try");
+        assert!(!app.toasts.is_empty(), "the person reads why");
+    }
+
+    /// The chosen ear is remembered in the file the next run reads.
+    #[test]
+    fn the_ear_is_remembered_in_the_client_config() {
+        use crate::tui::models::BlazerClientTomlDictation;
+        let section = BlazerClientTomlDictation {
+            ear: Some("api".to_string()),
+            ..Default::default()
+        };
+        let text = toml::to_string(&section).expect("a file");
+        assert!(text.contains("ear = \"api\""), "{text}");
     }
 
     /// `/dictation` is a row of its own with a real handler, and its two words

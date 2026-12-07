@@ -37,6 +37,10 @@ impl SessionSpend {
                     match entry.modality {
                         Modality::Image => spend.image_usd += usd,
                         Modality::Video => spend.video_usd += usd,
+                        // Minutes of audio are a cost like any other; the
+                        // header's figure is the one that matters, and voice
+                        // has no pane of its own here.
+                        Modality::Audio => {}
                         Modality::Llm => {}
                     }
                 }

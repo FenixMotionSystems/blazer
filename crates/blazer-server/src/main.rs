@@ -52,6 +52,7 @@ use axum::http::HeaderValue;
 mod agent_draft;
 mod agent_probe;
 mod agentes;
+mod audio;
 mod config_designer;
 mod api_auth;
 mod auth_handlers;
@@ -481,6 +482,10 @@ pub struct AppState {
     pub push: push::PushService,
     /// Failed logins per client address. In memory, reset by a restart.
     pub(crate) login_limit: Arc<login_limit::LoginLimiter>,
+    /// The server's ear: one Parakeet for every client, or Voxtral with the
+    /// server's own key (lote 137, decision b). Read from `BLAZER_AUDIO_*` at
+    /// startup — see [`audio`].
+    pub audio: Arc<audio::AudioEar>,
 }
 
 #[derive(Clone, Debug)]
@@ -1960,6 +1965,18 @@ async fn main() -> Result<()> {
         remote: remote::RemoteSessions::with_notifier(push.notifier()),
         push,
         login_limit: Arc::new(login_limit::LoginLimiter::default()),
+        audio: {
+            let ear = audio::AudioEar::new(audio::AudioSettings::from_env());
+            match ear.engine() {
+                Ok(engine) => info!("Server ear: {}", engine.word()),
+                Err(error) => info!(
+                    "Server ear: nothing yet ({error}). Dictation by the server answers 503 until \
+                     BLAZER_AUDIO_SPEECH/model or {} are here",
+                    blazer_common::voice::mistral::KEY_ENV
+                ),
+            }
+            Arc::new(ear)
+        },
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -2478,6 +2495,11 @@ async fn main() -> Result<()> {
             get(list_api_keys_handler).post(create_api_key_handler),
         )
         .route("/api/auth/api-keys/{id}", delete(delete_api_key_handler))
+        // The ear: a phrase whole, or the chunks of one while it is said
+        // (lote 137). A Parakeet shared by every client; Voxtral when there is
+        // none here. Beside it, not inside, the model relay: transcribing is
+        // not a conversation.
+        .merge(audio::router())
         // Agentes — project agent CRUD
         .route(
             "/api/projects",
@@ -6598,6 +6620,7 @@ mod project_root_tests {
 
     /// Minimal `AppState` for tests that only need `state.config.storage.worktrees_dir`
     /// to point at a given directory — mirrors `agentes.rs`'s `test_state_with_worktrees_dir`.
+    /// `pub(crate)` so another module's tests (`audio`) can mount a route over it.
     pub(crate) fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
         // Closed, which is what `Config::default()` says: a backend that may not
         // go out. A test about reaching a connector over the network asks for
@@ -6672,6 +6695,9 @@ mod project_root_tests {
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
             login_limit: Default::default(),
+            audio: std::sync::Arc::new(crate::audio::AudioEar::new(
+                crate::audio::AudioSettings::from_lookup(&|_| None),
+            )),
         }
     }
 
