@@ -2110,3 +2110,60 @@ mod server_probe_is_read_only_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod server_pieces_tests {
+    use super::*;
+    use crate::tui::server_pieces::ServerPiece;
+
+    fn piece(id: &str, state: &str) -> ServerPiece {
+        ServerPiece {
+            id: id.into(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The rule this read has to obey: a server that does not answer is not a
+    /// server without pieces. The rows already in hand stay, and the clock
+    /// starts again so the next ask waits its turn instead of firing on every
+    /// frame.
+    #[test]
+    fn a_failed_read_keeps_the_rows_in_hand_and_restarts_the_clock() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        let known = piece("runner", "on");
+        app.server_pieces = vec![known.clone()];
+
+        *app.server_pieces_inbox.lock().unwrap() = Some(Err("HTTP 502".into()));
+        assert!(
+            !app.poll_server_pieces(),
+            "nothing new landed, so there is nothing to redraw"
+        );
+        assert_eq!(app.server_pieces, vec![known], "silence is not a verdict");
+        assert!(
+            app.server_pieces_fetched_at.is_some(),
+            "the read is worth trying again, but not this instant"
+        );
+        assert!(!app.server_pieces_inflight);
+
+        // A good read replaces them, and the answer is the server's.
+        let fresh = piece("snippet-runner", "broken");
+        *app.server_pieces_inbox.lock().unwrap() = Some(Ok(vec![fresh.clone()]));
+        assert!(app.poll_server_pieces(), "a good read is worth a redraw");
+        assert_eq!(app.server_pieces, vec![fresh]);
+    }
+
+    /// Direct mode talks to a provider: it has no pieces, and it must not keep
+    /// naming the ones an earlier server left behind.
+    #[test]
+    fn direct_mode_keeps_no_pieces_and_asks_nobody() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.server_pieces = vec![piece("runner", "on")];
+        app.warm_server_pieces();
+        assert!(app.server_pieces.is_empty());
+        assert!(app.server_pieces_fetched_at.is_none());
+        assert!(!app.server_pieces_inflight, "nobody was asked");
+    }
+}

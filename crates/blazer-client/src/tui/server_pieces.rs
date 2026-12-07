@@ -263,6 +263,70 @@ mod tests {
         }
     }
 
+    /// A server that answers `body` once, and the path it was asked for. Plain
+    /// `std` on purpose: this is one request, and a runtime just to serve it
+    /// would be more machinery than the thing being tested.
+    fn serve_once(body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                if let Some(target) = request.lines().next().and_then(|l| l.split_whitespace().nth(1))
+                {
+                    seen.lock().unwrap().push(target.to_string());
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{address}"), asked)
+    }
+
+    /// The read itself: `/api/capabilities`, and the rows out of it. This is
+    /// the one part `/status` cannot show in a unit test — the address it asks
+    /// and the answer it accepts.
+    #[tokio::test]
+    async fn the_read_takes_the_pieces_out_of_the_server_capabilities() {
+        let (base, asked) = serve_once(
+            r#"{"chat":true,"agentModel":"m","coder":true,"pieces":[{"id":"runner","kind":"service","name":{"es":"Ejecutor en jaula","en":"Sandboxed runner"},"capabilities":["coder"],"urlEnv":"BLAZER_RUNNER_URL","restartEnv":"BLAZER_RUNNER_RESTART_URL","state":"on","restart":"not_needed","canRestart":false,"version":"0.4.0","checkedAt":"2026-12-07T10:00:00Z"}]}"#,
+        );
+        let pieces = fetch(&reqwest::Client::new(), &base, FETCH_TIMEOUT)
+            .await
+            .expect("the fake server answers");
+        assert_eq!(asked.lock().unwrap().as_slice(), ["/api/capabilities"]);
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        assert_eq!(pieces[0].label(&lang_es()), "Ejecutor en jaula");
+        assert_eq!(pieces[0].state_word(&lang_es()), "encendida");
+    }
+
+    /// A server that does not answer is not a server with no pieces: the error
+    /// is what keeps the rows already in hand (`poll_server_pieces`).
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_is_an_error_not_an_empty_list() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = fetch(
+            &reqwest::Client::new(),
+            &format!("http://{address}"),
+            FETCH_TIMEOUT,
+        )
+        .await
+        .expect_err("a closed port is not a list of pieces");
+        assert!(!error.is_empty(), "the error says something: {error:?}");
+    }
+
     #[test]
     fn a_piece_is_read_from_the_shape_the_server_publishes() {
         let body = serde_json::json!({
