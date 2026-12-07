@@ -841,7 +841,7 @@ mod prompt_profile_tests {
             prompt.contains("Always answer in Spanish."),
             "the person's words never reached the turn:\n{prompt}"
         );
-        assert!(prompt.contains("- They go by Javi."), "{prompt}");
+        assert!(prompt.contains("- They go by Javi"), "{prompt}");
 
         // An empty table is the same as no table at all.
         std::fs::write(&path, "[person]\ninstructions = \"  \"\n").unwrap();

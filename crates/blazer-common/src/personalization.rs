@@ -279,7 +279,7 @@ impl Personalization {
 
         let mut who = Vec::new();
         if let Some(nickname) = self.nickname_text() {
-            who.push(format!("- They go by {nickname}."));
+            who.push(format!("- They go by {nickname}"));
         }
         if let Some(occupation) = self.occupation_text() {
             who.push(format!("- What they do: {occupation}"));
@@ -311,11 +311,16 @@ impl Personalization {
         Some(out.trim_end().to_string())
     }
 
-    /// The file the server keeps this in: `personalization.json` beside
-    /// `providers.json` and the other stores. `None` only when there is no home
-    /// directory and no override, which is the same answer every store gives.
+    /// The file the server keeps this in: `personalization.json` in the Blazer
+    /// directory, beside `providers.json` and the other stores.
+    ///
+    /// `BLAZER_PERSONALIZATION_FILE` wins when it names a path (a test, a
+    /// side-by-side install), which is what the other stores do too.
     pub fn store_path() -> Option<std::path::PathBuf> {
-        blazer_store_path()
+        if let Some(explicit) = std::env::var_os("BLAZER_PERSONALIZATION_FILE") {
+            return Some(std::path::PathBuf::from(explicit));
+        }
+        Some(crate::machine_guard::blazer_dir().join("personalization.json"))
     }
 
     /// The store as it is on disk. An absent or unreadable file is «nothing
@@ -343,16 +348,6 @@ impl Personalization {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::atomic_write::write_atomically(path, &text)
     }
-}
-
-/// The path of `personalization.json`: the explicit `BLAZER_PERSONALIZATION_FILE`
-/// wins (a test, a side-by-side install), otherwise it sits with the other
-/// stores in the Blazer directory.
-fn blazer_store_path() -> Option<std::path::PathBuf> {
-    if let Some(explicit) = std::env::var_os("BLAZER_PERSONALIZATION_FILE") {
-        return Some(std::path::PathBuf::from(explicit));
-    }
-    Some(crate::machine_guard::blazer_dir().join("personalization.json"))
 }
 
 #[cfg(test)]
@@ -400,7 +395,7 @@ mod tests {
     fn the_block_carries_who_they_are_their_words_and_the_tone() {
         let block = filled().instructions_block().expect("a block");
         assert!(block.starts_with(HEADING), "{block}");
-        assert!(block.contains("- They go by Javi."), "{block}");
+        assert!(block.contains("- They go by Javi"), "{block}");
         assert!(
             block.contains("- What they do: builds guitar pedals"),
             "{block}"
