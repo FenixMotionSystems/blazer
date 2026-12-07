@@ -10,6 +10,7 @@
   import { activeModelMissing, CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
   import { createModelPicker, IDLE_PICKER_STATE, type PickerState, type RefreshTarget } from '$lib/modelPicker';
   import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, serverEffortLadder, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
+  import { uniqueBy } from '$lib/unique';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
@@ -212,22 +213,28 @@
   });
 
   // Proveedores del modal: en server los seleccionables; en directo, uno solo.
+  // Una pestaña por proveedor: una lista de `providers` con el mismo id dos
+  // veces era `each_key_duplicate` en la columna, y con él la app entera caía
+  // (07-12). El primero manda y el orden es el del servidor.
   const providerData = $derived.by((): ProviderModelData[] => {
     if (isServerMode) {
-      return selectableProviders.map((provider) => ({
-        id: provider.id,
-        label: providerDisplayName(provider),
-        activeModel: provider.activeModel,
-        visionSupported: provider.visionSupported,
-        modelContextSizes: provider.modelContextSizes,
-        modelMetadataSource: provider.modelMetadataSource,
-        modelCapabilities: provider.modelCapabilities,
-        modelPricing: provider.modelPricing,
-        modelTypes: provider.modelTypes,
-        // What the endpoint says it serves: the only way to tell a model the
-        // catalogue still lists from one that is still there (06-12).
-        servedModels: provider.servedModels,
-      }));
+      return uniqueBy(
+        selectableProviders.map((provider) => ({
+          id: provider.id,
+          label: providerDisplayName(provider),
+          activeModel: provider.activeModel,
+          visionSupported: provider.visionSupported,
+          modelContextSizes: provider.modelContextSizes,
+          modelMetadataSource: provider.modelMetadataSource,
+          modelCapabilities: provider.modelCapabilities,
+          modelPricing: provider.modelPricing,
+          modelTypes: provider.modelTypes,
+          // What the endpoint says it serves: the only way to tell a model the
+          // catalogue still lists from one that is still there (06-12).
+          servedModels: provider.servedModels,
+        })),
+        (provider) => provider.id,
+      );
     }
     return [{ id: DIRECT_PROVIDER_REF, label: endpointLabel, activeModel: conn.config.model }];
   });
@@ -432,6 +439,7 @@
                 class:is-active={!showFavs && tab.id === currentTabId}
                 type="button"
                 title={tab.hint}
+                data-provider-tab={tab.id}
                 onclick={() => selectProviderTab(tab.id)}
               >
                 <span class="prov-name">{tab.label}</span>
@@ -497,7 +505,7 @@
                     class="trow model-row"
                     class:is-active={row.id === currentModel && row.providerId === (conn.backend?.activeProviderId ?? row.providerId)}
                     class:is-disabled={pickerState.applying}
-                   
+                    data-model-row={row.id}
                     onclick={() => void applyModel(row.id, row.providerId)}
                   >
                     <div class="cell-name">
@@ -511,7 +519,7 @@
                     </div>
                     <div class="cell-caps">
                       {#each row.capabilities as cap (cap)}
-                        <span class="cap-icon" title={CAPABILITY_LABELS[cap]} aria-label={CAPABILITY_LABELS[cap]}>
+                        <span class="cap-icon" data-capability={cap} title={CAPABILITY_LABELS[cap]} aria-label={CAPABILITY_LABELS[cap]}>
                           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             {#if cap === 'vision'}<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>
                             {:else if cap === 'audio'}<path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/>

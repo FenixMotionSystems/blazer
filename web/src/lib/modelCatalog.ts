@@ -4,6 +4,7 @@
 
 import type { ModelRef } from '$lib/modelFavorites';
 import { sameModel } from '$lib/modelFavorites';
+import { uniqueBy } from '$lib/unique';
 
 export type Capability = 'vision' | 'audio' | 'video' | 'tools' | 'reasoning';
 
@@ -158,11 +159,18 @@ export function normalizeText(value: string): string {
  * from it), but borrowing that entry's capabilities or context when this
  * provider has none would describe a different endpoint. No data is «—», which
  * is honest, and a chat model stays pickable either way.
+ *
+ * `capabilities` is the list the modal draws with the capability itself as the
+ * key, so it comes out de-duplicated: a provider that announces one twice used
+ * to take the whole app to the «500» page with `each_key_duplicate` (07-12).
  */
 export function buildRow(provider: ProviderModelData, model: string): ModelRow {
   const declaredCapabilities = provider.modelCapabilities?.[model] ?? [];
-  const capabilities = declaredCapabilities.filter((c): c is Capability =>
-    (KNOWN_CAPABILITIES as string[]).includes(c),
+  const capabilities = uniqueBy(
+    declaredCapabilities.filter((c): c is Capability =>
+      (KNOWN_CAPABILITIES as string[]).includes(c),
+    ),
+    (capability) => capability,
   );
   // El servidor solo dice si el modelo activo del proveedor ve imágenes.
   if (provider.visionSupported && provider.activeModel === model && !capabilities.includes('vision')) {

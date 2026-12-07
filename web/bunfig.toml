@@ -1,0 +1,5 @@
+[test]
+# `.svelte` is not JavaScript to bun: this preload compiles components (and
+# `.svelte.ts` rune modules) with Svelte's own compiler so a test can mount a
+# real screen. See test/svelte-preload.ts and test/svelte-client.ts.
+preload = ["./test/svelte-preload.ts"]
