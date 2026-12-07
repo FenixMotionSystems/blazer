@@ -67,7 +67,7 @@ edit it, mix it with what you were typing, and send it with `Enter`.
 | Key or order | What it does |
 |---|---|
 | `Ctrl+Space` | Starts listening; pressed again, stops. `Alt+M` does the same when `[dictation] key = "alt+m"` is in `client.toml` — on Linux, IBus often keeps `Ctrl+Space` for changing input method |
-| `/dictation` `/dic` `/dictado` | The same on and off; `on`, `off`, `local`, `key ⟨ctrl+space\|alt+m⟩`, `doctor` |
+| `/dictation` `/dic` `/dictado` | The same on and off; `on`, `off`, `local`, `api`, `server`, `retry`, `key ⟨ctrl+space\|alt+m⟩`, `doctor` |
 | `Esc` while it listens | Cancels the dictation and gives the box back exactly as it was |
 | `Esc` just after it ends | Takes out only what the dictation added, and leaves the rest of the draft. If the dictated text was edited by hand, nothing is deleted and the footer says so |
 | `Ctrl+Z` | The same undo, because the dictation is one edit like any other |
@@ -81,12 +81,30 @@ What the footer says, and why it matters:
 | Waiting for the text | `· transcribiendo…`, and `· transcribiendo: ⟨lo que va entendiendo⟩` when the ear streams |
 | It ended | `dictado: 9 palabras · Esc para deshacer`, or the reason: `se paró: 60 s sin oírte`, `no encuentro micrófono`, `el dictado local no está listo: falta el modelo (⟨ruta⟩)` |
 
-The ear is local by default: **Parakeet TDT 0.6B v3 through speech.cpp**, one
-`speech worker` process kept alive for the session and closed after five idle
-minutes. The audio never leaves the machine: the text is made here, and this
-lot has no API ear and no network path at all. Where the binary and the model are
-looked for, and how to point somewhere else, is [`configuration.md`](configuration.md#dictation);
-`/dictation doctor` and `blazer doctor` say what is missing, by name.
+### Which ear hears you
+
+Three, chosen with `/dictation` or `[dictation] ear` in `client.toml`, and
+remembered: the choice survives the session.
+
+| Ear | What hears you | What leaves the machine | What it costs |
+|---|---|---|---|
+| `local` (the default) | **Parakeet TDT 0.6B v3** through speech.cpp, one `speech worker` process kept alive for the session and closed after five idle minutes | nothing | 0 € |
+| `api` | **Voxtral** with *your* key: realtime over a WebSocket (text word by word while you speak) or Mini Transcribe by file | the audio of each phrase, to Mistral | 0,008 $/min realtime, 0,0035 $/min by file |
+| `server` | the `blazer-server` this TUI is connected to, which transcribes it with its own Parakeet or its own key (only in server mode) | the audio of each phrase, to your server | 0 €, or what the server pays |
+
+The first time the voice leaves the machine — `api` or `server` — a notice says
+who hears it, and it says it once, not on every phrase. The local ear says
+nothing because nothing leaves.
+
+A phrase that fails on the way is **not lost**: the last ten minutes of audio
+are kept in `$BLAZER_HOME/dictation/last.wav`, the notice says so, and
+`/dictation retry` sends that same audio again — through the file model when the
+ear is the `api` one, because a socket is what usually died. Nothing is
+re-recorded and nothing you typed is touched.
+
+Where the binary, the model and the key are looked for is
+[`configuration.md`](configuration.md#dictation); `/dictation doctor` answers for
+the ear that is chosen and `blazer doctor` says what is missing, by name.
 
 ## Answering the agent
 

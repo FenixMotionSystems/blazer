@@ -244,8 +244,8 @@ impl App {
     }
 
     /// `/dictation local|api|server`: which ear listens, from now on and after a
-    /// restart (the word is written to `client.toml`, as Javiju asked: «lo que
-    /// se elija se recuerda»).
+    /// restart. The word is written to `client.toml` because the design (a, 06-12)
+    /// asked for the choice to be remembered.
     ///
     /// The server's ear is only offered in server mode: in direct mode there is
     /// no server to hear it, and pretending otherwise would fail at the first

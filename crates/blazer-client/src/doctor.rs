@@ -152,23 +152,49 @@ fn workspace_summary(dir: &Path) -> Check {
 /// wrote is what is being checked. `plain` when it is absent, like every other
 /// optional piece: not having a microphone installed is not an alarm.
 fn dictation_summary() -> Vec<Check> {
+    use crate::dictation::EarName;
     let lang = crate::tui::i18n::lang_es();
     let settings = crate::dictation::config::DictationSettings::resolve(
         &crate::tui::app_dictation::dictation_base_from_config_file(),
     );
-    let ear = crate::dictation::local_ear::LocalEar::new(settings.clone());
-    let readiness = {
-        use crate::dictation::Ear as _;
-        ear.ready()
-    };
-    let ear_check = match readiness {
-        Ok(()) => Check::good("dictado", format!("listo — oído local ({})", settings.device)),
-        Err(error) => {
-            let why = crate::tui::app_dictation::reason_text(
-                &lang,
-                &crate::dictation::StopReason::Ear(error),
-            );
-            Check::plain("dictado", why)
+    // The ear that is chosen, not always the local one: a report about the
+    // Parakeet when the person dictated with the API would be a lie by omission.
+    let ear_check = match settings.ear {
+        EarName::Api => match settings.resolved_api_key() {
+            Some(_) => Check::good(
+                "dictado",
+                format!("listo — oído api ({})", settings.api_model),
+            ),
+            None => Check::plain(
+                "dictado",
+                format!(
+                    "oído api sin clave: pon {} en el entorno o api_key en [dictation]",
+                    settings.api_key_env
+                ),
+            ),
+        },
+        EarName::Server => Check::plain(
+            "dictado",
+            "oído del servidor: se elige en una sesión en modo servidor (/dictation server)",
+        ),
+        EarName::Local => {
+            let ear = crate::dictation::local_ear::LocalEar::new(settings.clone());
+            let readiness = {
+                use crate::dictation::Ear as _;
+                ear.ready()
+            };
+            match readiness {
+                Ok(()) => {
+                    Check::good("dictado", format!("listo — oído local ({})", settings.device))
+                }
+                Err(error) => {
+                    let why = crate::tui::app_dictation::reason_text(
+                        &lang,
+                        &crate::dictation::StopReason::Ear(error),
+                    );
+                    Check::plain("dictado", why)
+                }
+            }
         }
     };
     let (speech, model) = settings.where_looked_for();

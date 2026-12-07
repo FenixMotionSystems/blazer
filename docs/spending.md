@@ -21,7 +21,7 @@ line. A line carries:
 | `session_id`, `subagent`, `parent_session` | the conversation that paid, and for a sub-agent the one that launched it |
 | `user` | the account that paid, on a server with accounts; empty means the administrator's |
 | `provider`, `model`, `endpoint` | who answered, and (when the provider says) which upstream served it |
-| `modality`, `units`, `unit` | `llm`, `image` or `video`; for the last two, how many billing units |
+| `modality`, `units`, `unit` | `llm`, `image`, `video` or `audio`; for the last three, how many billing units — an image, a second, or a **minute** of audio |
 | `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens` | the token counts the provider sent |
 | `latency_ms` | how long the call took |
 | `cost_usd`, `cost_source` | the figure and where it came from ([below](#how-far-a-figure-can-be-trusted)) |
@@ -29,6 +29,14 @@ line. A line carries:
 
 There is **no prompt and no answer text** in the ledger. Ids, models, counts,
 costs.
+
+Voice is billed in **minutes**, not tokens: a dictation by the API leaves one
+line with `modality: audio`, `units` in minutes and `unit: minute`, at the
+model's per-minute rate (`voxtral-mini-transcribe-realtime-3` 0,008 $/min,
+`voxtral-mini-transcribe-3` 0,0035 $/min). The server writes its own lines with
+surface `server` when it is the one paying; a local Parakeet costs nothing and
+writes nothing. `Row::minutes` keeps voice time apart from the token counts, so
+a total never adds a minute to a token.
 
 The book is written by the agent loop, so every surface is covered by one
 implementation: the TUI, the web chat, a coder job, a sub-agent. A ledger that

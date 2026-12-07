@@ -18,8 +18,8 @@
 //! ([`blazer_common::voice::Transcription`], `surface = "server"`). What the
 //! Parakeet hears costs nothing and writes nothing.
 //!
-//! Configuration is the environment, because that is what a deployment (aura)
-//! can set: `BLAZER_AUDIO_EAR` (`auto`, `parakeet`, `api`), `BLAZER_AUDIO_SPEECH`,
+//! Configuration is the environment, because that is what a deployment can set
+//! without a new file: `BLAZER_AUDIO_EAR` (`auto`, `parakeet`, `api`), `BLAZER_AUDIO_SPEECH`,
 //! `BLAZER_AUDIO_MODEL`, `BLAZER_AUDIO_DEVICE`, `BLAZER_AUDIO_API_MODEL`,
 //! `BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` and `MISTRAL_API_KEY`. Paths
 //! default under `$BLAZER_HOME/dictation/`, the same folder the TUI's local ear

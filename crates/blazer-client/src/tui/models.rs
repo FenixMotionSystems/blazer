@@ -224,7 +224,7 @@ pub struct BlazerClientTomlNotify {
 pub struct BlazerClientTomlDictation {
     /// `local` (the default), `server` or `api`: who listens (lote 137).
     /// `/dictation local|server|api` writes it here, so the choice survives the
-    /// session, as Javiju asked.
+    /// session (design decision a, 06-12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ear: Option<String>,
     /// The Voxtral model of the api ear:

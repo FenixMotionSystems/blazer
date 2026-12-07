@@ -153,6 +153,38 @@ For real files, a real shell and git on your own machine there is the terminal,
 and for autonomous coding there is a coder job. Both are described in
 [`connection-modes.md`](connection-modes.md).
 
+## Dictation by the server
+
+A TUI in server mode can dictate **through the server**, with the server's own
+Parakeet or its own Mistral key (design of 07-12, row 137 and decision b). The
+same endpoint is what the web's dictation and voice-to-voice will use, so it
+speaks a protocol and not Rust:
+
+| Route | What it is |
+|---|---|
+| `POST /api/audio/transcribe` | one phrase: `{"audio": "<base64>", "format": "pcm16"\|"wav", "session": "…"}` → `{"text", "ear", "ms"}` |
+| `GET /api/audio/transcribe/stream` | the same, as a WebSocket: `{"type":"open","language":"es","session":"…","partials":true}`, then `{"type":"chunk","pcm":"<base64>"}` while the person speaks, then `{"type":"end"}` |
+
+The socket answers `{"type":"partial","text":"…"}` **while the phrase is still
+being said** when the engine can stream (Voxtral realtime), and always
+`{"type":"done","text":"…","ear":"parakeet"\|"api","ms":N}` or
+`{"type":"error","message":"…"}` at the end. A batch ear (Parakeet) answers the
+phrase whole: the protocol carries partials, the engine decides whether it has
+them.
+
+One `speech worker` serves every client and every phrase — it is serialised
+because speech.cpp answers one at a time — so the second phrase of the second
+client does not pay a model load. With no Parakeet on the server and no key, the
+answer is a **503 that names what is missing**, never a silent CPU decode.
+
+Configuration is the environment: `BLAZER_AUDIO_EAR` (`auto` by default,
+`parakeet` or `api`), `BLAZER_AUDIO_SPEECH`, `BLAZER_AUDIO_MODEL` (default
+`$BLAZER_HOME/dictation/parakeet.gguf`), `BLAZER_AUDIO_DEVICE`,
+`BLAZER_AUDIO_API_MODEL` (`voxtral-mini-transcribe-realtime-3` by default),
+`BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` and `MISTRAL_API_KEY`,
+`BLAZER_AUDIO_LANGUAGE` (`es` by default). What the server pays for lands in its
+own ledger in minutes, with surface `server`.
+
 ## What it does not do yet
 
 - **No addressable screens.** A reload comes back to the last Settings section
