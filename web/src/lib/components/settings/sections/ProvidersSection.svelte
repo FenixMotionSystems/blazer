@@ -21,7 +21,8 @@
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
   import ConfigDesignerPanel from '$lib/components/settings/ConfigDesignerPanel.svelte';
   import { filterProviders, type ProviderSearchEntry } from '$lib/providerSearch';
-  import { newProviderProblem, type NewProviderProblem } from '$lib/providerForm';
+  import { formFromPreset, newProviderProblem, type NewProviderProblem } from '$lib/providerForm';
+  import SecretInput from '../SecretInput.svelte';
   import { browseCatalog } from '$lib/providerCatalog';
   import type { BackendProvider } from '$lib/types';
 
@@ -193,12 +194,13 @@
     const preset = DIRECT_PROVIDER_PRESETS.find((item) => item.id === template);
     if (!preset) return;
 
-    newProviderId = preset.id;
-    newProviderLabel = preset.label;
-    newProviderBaseUrl = preset.baseUrl;
-    newProviderModel = preset.defaultModel;
-    newProviderEngine = preset.provider ?? 'openai_compat';
-    newProviderSource = preset.source ?? (preset.baseUrl.startsWith('https://') ? 'cloud' : 'local');
+    const form = formFromPreset(preset);
+    newProviderId = form.id;
+    newProviderLabel = form.label;
+    newProviderBaseUrl = form.baseUrl;
+    newProviderModel = form.model;
+    newProviderEngine = form.engine;
+    newProviderSource = form.source;
     newProviderSecretMode = newProviderSource === 'cloud' ? 'inline' : 'none';
   }
 
@@ -397,6 +399,11 @@
         id="new-provider-id"
         class="finput"
         bind:value={newProviderId}
+        autocomplete="off"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-bwignore="true"
+        data-protonpass-ignore="true"
         placeholder="ollama / my-provider"
       />
     </div>
@@ -407,6 +414,11 @@
         id="new-provider-label"
         class="finput"
         bind:value={newProviderLabel}
+        autocomplete="off"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-bwignore="true"
+        data-protonpass-ignore="true"
         placeholder="Local model / My provider"
       />
     </div>
@@ -435,6 +447,11 @@
         id="new-provider-base-url"
         class="finput"
         bind:value={newProviderBaseUrl}
+        autocomplete="off"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-bwignore="true"
+        data-protonpass-ignore="true"
         placeholder="http://localhost:11434/v1"
       />
     </div>
@@ -445,6 +462,11 @@
         id="new-provider-model"
         class="finput"
         bind:value={newProviderModel}
+        autocomplete="off"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-bwignore="true"
+        data-protonpass-ignore="true"
         placeholder="qwen3.6-35b"
       />
       <p class="hint-box">{copy.initialModelOptional}</p>
@@ -495,18 +517,7 @@
              username, so every password manager offers to save this key as a
              login; these attributes are how each one is told to stay out.
              `new-password` because browsers ignore `off` on a password field. -->
-        <input
-          id="new-provider-api-key"
-          class="finput"
-          type="password"
-          autocomplete="new-password"
-          data-1p-ignore="true"
-          data-lpignore="true"
-          data-bwignore="true"
-          data-protonpass-ignore="true"
-          bind:value={newProviderApiKey}
-          placeholder="•••••"
-        />
+        <SecretInput id="new-provider-api-key" bind:value={newProviderApiKey} placeholder="•••••" />
       {:else if newProviderSecretMode === 'chatgpt'}
         <ChatGptLinkSection />
       {:else}

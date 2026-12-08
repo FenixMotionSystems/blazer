@@ -45,3 +45,39 @@ export function newProviderProblem(
   // leaves the choice for later, not a mistake.
   return null;
 }
+
+/** What a catalog entry puts in the form when it is picked. */
+export interface PresetLike {
+  id: string;
+  label: string;
+  baseUrl: string;
+  defaultModel: string;
+  source?: 'local' | 'lan' | 'cloud';
+  provider?: string;
+}
+
+export interface PresetForm {
+  id: string;
+  label: string;
+  baseUrl: string;
+  model: string;
+  engine: string;
+  source: 'local' | 'lan' | 'cloud';
+}
+
+/**
+ * The form a catalog entry fills in. The model stays empty: the catalog's
+ * `defaultModel` is just the alphabetically first model it lists (for
+ * OpenRouter, `aion-labs/aion-2.0`), not a recommendation, and the field is
+ * optional — the model is picked from the provider's own list afterwards.
+ */
+export function formFromPreset(preset: PresetLike): PresetForm {
+  return {
+    id: preset.id,
+    label: preset.label,
+    baseUrl: preset.baseUrl,
+    model: '',
+    engine: preset.provider ?? 'openai_compat',
+    source: preset.source ?? (preset.baseUrl.startsWith('https://') ? 'cloud' : 'local'),
+  };
+}

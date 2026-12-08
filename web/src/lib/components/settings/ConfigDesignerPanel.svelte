@@ -15,6 +15,7 @@
    */
   import { onMount } from 'svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
+  import SecretInput from './SecretInput.svelte';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { fetchBackendState, serverFetch } from '$lib/stores/connection.svelte';
@@ -332,15 +333,8 @@
             <!-- Not a login: the same hints the provider form uses, so no
                  password manager offers to save this key as one. -->
             <div class="key-row">
-              <input
+              <SecretInput
                 id="config-designer-key"
-                class="finput"
-                type="password"
-                autocomplete="new-password"
-                data-1p-ignore="true"
-                data-lpignore="true"
-                data-bwignore="true"
-                data-protonpass-ignore="true"
                 placeholder={copy.configDesignerKeyPlaceholder}
                 bind:value={typedKey}
                 onkeydown={(event) => {
@@ -601,7 +595,7 @@
     gap: 8px;
     align-items: center;
   }
-  .key-row .finput {
+  .key-row :global(.finput) {
     flex: 1;
   }
   .key-hint {

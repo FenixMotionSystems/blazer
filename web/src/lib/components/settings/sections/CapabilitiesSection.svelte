@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import SecretInput from '../SecretInput.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ServerCapabilities } from '$lib/types';
@@ -189,15 +190,8 @@
         <div class="input-row">
           <!-- A search API key, not a login: the provider id in the label above
                is enough for a password manager to offer to save it. -->
-          <input
+          <SecretInput
             id="search-key-{provider.id}"
-            class="finput"
-            type="password"
-            autocomplete="new-password"
-            data-1p-ignore="true"
-            data-lpignore="true"
-            data-bwignore="true"
-            data-protonpass-ignore="true"
             bind:value={keyDrafts[provider.id]}
             placeholder={KEY_HINTS[provider.id] ?? '…'}
           />
