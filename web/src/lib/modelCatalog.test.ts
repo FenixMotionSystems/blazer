@@ -174,6 +174,28 @@ describe('qué modelos pueden charlar', () => {
     expect(listedKind('mistral-embed', { declared: 'chat' })).toBe('embedding');
   });
 
+  test('el que pinta no se cuela en la lista de chat aunque su nombre no lo delate', () => {
+    // OpenRouter declara `output_modalities: ["image","text"]` para
+    // google/gemini-nano-banana-3 (08-12) y el servidor lo manda como `image`.
+    // Ni su nombre ni sus capacidades lo delatan —declara herramientas y
+    // razonamiento—, así que sin el tipo del servidor se ofrecía para charlar.
+    const provider: ProviderModelData = {
+      id: 'openrouter',
+      modelTypes: { 'google/gemini-nano-banana-3': 'image' },
+      modelCapabilities: { 'google/gemini-nano-banana-3': ['tools', 'reasoning'] },
+    };
+    const rows = ['google/gemini-nano-banana-3', 'openai/gpt-5.4'].map((model) =>
+      buildRow(provider, model),
+    );
+    expect(rows[0].kind).toBe('image');
+    expect(chatModelRows(rows).map((row) => row.id)).toEqual(['openai/gpt-5.4']);
+    // «Mostrar todos» lo devuelve: no desaparece del proveedor, solo del chat.
+    expect(visibleModelRows(rows, true).map((row) => row.id)).toEqual([
+      'google/gemini-nano-banana-3',
+      'openai/gpt-5.4',
+    ]);
+  });
+
   test('una capacidad que solo tiene un modelo de chat manda sobre todo lo demás', () => {
     expect(listedKind('mistral-embed', { capabilities: ['tools'] })).toBe('chat');
     expect(listedKind('whisper-1', { capabilities: ['reasoning'] })).toBe('chat');

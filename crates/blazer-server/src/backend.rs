@@ -3310,6 +3310,7 @@ impl BackendManager {
                 model_vision_support: BTreeMap::new(),
                 input_modalities: input_modalities.clone(),
                 model_input_modalities: BTreeMap::new(),
+                model_output_modalities: BTreeMap::new(),
                 model_reasoning_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env,
@@ -3371,6 +3372,7 @@ impl BackendManager {
                 model_vision_support: BTreeMap::new(),
                 input_modalities: input_modalities.clone(),
                 model_input_modalities: BTreeMap::new(),
+                model_output_modalities: BTreeMap::new(),
                 model_reasoning_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
@@ -4132,11 +4134,18 @@ fn same_model(a: &str, b: &str) -> bool {
 /// answers with whatever is loaded right now, so a narrow answer must not
 /// delete a fallback the file declares.
 /// What the provider's own `/models` declares per model (OpenRouter's
-/// `architecture.input_modalities` and `supported_parameters`), written before
-/// the models.dev gap fill so the catalogue only fills what the provider did
-/// not say. A model newer than the catalogue (muse-ember-1.1, 08-12) used to
-/// show only an eye in the picker. The person's own values still win:
-/// `apply_model_overrides` runs at the end of the fill.
+/// `architecture.input_modalities`, `architecture.output_modalities` and
+/// `supported_parameters`), written before the models.dev gap fill so the
+/// catalogue only fills what the provider did not say. A model newer than the
+/// catalogue (muse-ember-1.1, 08-12) used to show only an eye in the picker.
+/// The person's own values still win: `apply_model_overrides` runs at the end
+/// of the fill, and `LlmConfig::model_kind_with_catalog` reads a hand-written
+/// kind before anything else.
+///
+/// The output modalities are what makes an image generator that the catalogue
+/// has never seen (`google/gemini-nano-banana-3`, 08-12) stop being offered as
+/// a chat model: they land in `model_output_modalities`, which is the last
+/// word on the kind before the built-in «it's chat».
 fn apply_declared_models(
     config: &mut LlmConfig,
     declared: &std::collections::BTreeMap<String, blazer_common::llm::DeclaredModel>,
@@ -4147,6 +4156,11 @@ fn apply_declared_models(
                 .model_vision_support
                 .insert(model.clone(), inputs.iter().any(|input| input == "image"));
             config.model_input_modalities.insert(model.clone(), inputs.clone());
+        }
+        if let Some(outputs) = &data.output_modalities {
+            config
+                .model_output_modalities
+                .insert(model.clone(), outputs.clone());
         }
         if let Some(tools) = data.tool_call {
             config.model_tool_call.insert(model.clone(), tools);
@@ -4198,6 +4212,7 @@ pub(crate) mod tests {
             "meta/muse-ember-1.1:free".to_string(),
             blazer_common::llm::DeclaredModel {
                 input_modalities: Some(["text", "image", "audio"].map(String::from).to_vec()),
+                output_modalities: Some(["text"].map(String::from).to_vec()),
                 tool_call: Some(true),
                 reasoning: Some(true),
             },
@@ -4205,6 +4220,7 @@ pub(crate) mod tests {
         apply_declared_models(&mut config, &declared);
         let id = "meta/muse-ember-1.1:free";
         assert_eq!(config.model_input_modalities[id], ["text", "image", "audio"].map(String::from).to_vec());
+        assert_eq!(config.model_output_modalities[id], ["text"].map(String::from).to_vec());
         assert_eq!(config.model_vision_support.get(id), Some(&true));
         assert_eq!(config.model_tool_call.get(id), Some(&true));
         assert_eq!(config.model_reasoning_support.get(id), Some(&true));

@@ -453,6 +453,14 @@ pub struct LlmConfig {
     /// Per-model input modalities from the catalogue; wins over the above.
     #[serde(default)]
     pub model_input_modalities: BTreeMap<String, Vec<String>>,
+    /// Per-model output modalities: what each model produces, from models.dev
+    /// `modalities.output` or, for a model the catalogue has never seen, from
+    /// the provider's own `/models` (OpenRouter's
+    /// `architecture.output_modalities`). The fact `model_kind_with_catalog`
+    /// reads when nobody else states a kind, so an image generator that is
+    /// only declared by its provider stops being offered for chat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_output_modalities: BTreeMap<String, Vec<String>>,
     /// Per-model reasoning support from the catalogue (models.dev `reasoning`).
     /// Display only: what the model picker lists as a capability.
     #[serde(default)]
@@ -681,7 +689,8 @@ impl LlmConfig {
     }
 
     /// Effective kind of one model: user override > catalogue output
-    /// modalities > chat. Never inferred from the model id.
+    /// modalities > what the provider itself declares > chat. Never inferred
+    /// from the model id.
     pub fn model_kind(&self, provider_id: &str, model: &str) -> blazer_common::llm::ModelKind {
         let catalog = blazer_common::cost::models_dev_catalog();
         self.model_kind_with_catalog(provider_id, model, &catalog)
@@ -697,16 +706,31 @@ impl LlmConfig {
         // catalogue describes the weight, and a variant is that weight with
         // something switched on.
         let model = self.base_model(model);
-        blazer_common::models_dev::resolve_model_kind_indexed(
+        let resolved = blazer_common::models_dev::resolve_model_kind_indexed(
             provider_id,
             &self.base_url,
             model,
             &self.model_overrides,
             catalog.entries(),
             catalog.index(),
-        )
-        .value
-        .unwrap_or(blazer_common::llm::ModelKind::Chat)
+        );
+        // The two sources that state a kind rather than fall back to «chat»:
+        // the person's own word and the catalogue's `modalities.output`. The
+        // catalogue answer that only says «it's listed» has no opinion to
+        // offer, and the provider's declaration below is better evidence.
+        if resolved.source.kind != blazer_common::llm::ModelMetadataSourceKind::Default {
+            return resolved
+                .value
+                .unwrap_or(blazer_common::llm::ModelKind::Chat);
+        }
+        // The hole this fills: OpenRouter re-serves models models.dev has
+        // never seen (nano-banana-3, 08-12), and every one of them used to
+        // arrive as a chat model, image generators included.
+        self.model_value(&self.model_output_modalities, model)
+            .and_then(|outputs| {
+                blazer_common::llm::ModelKind::from_output_modalities(&outputs)
+            })
+            .unwrap_or(blazer_common::llm::ModelKind::Chat)
     }
 
     /// Every advertised model with its effective kind, for the model picker.
@@ -1513,6 +1537,7 @@ impl Default for LlmConfig {
             model_vision_support: BTreeMap::new(),
             input_modalities: None,
             model_input_modalities: BTreeMap::new(),
+            model_output_modalities: BTreeMap::new(),
             model_reasoning_support: BTreeMap::new(),
             api_key: None,
             api_key_env: None,
@@ -2303,6 +2328,102 @@ mod tests {
         assert_eq!(
             config.chat_models_with_catalog("acme", &indexed),
             vec!["talker".to_string()]
+        );
+    }
+
+    // OpenRouter's own `/models` says what each model produces, and it is the
+    // only word on a model the catalogue has never seen: nano-banana-3
+    // (`["image","text"]`, 08-12) filled the chat picker because nothing else
+    // described it. The declaration fills that hole and nothing more.
+    #[test]
+    fn what_the_provider_declares_classifies_a_model_the_catalogue_never_saw() {
+        let config = LlmConfig {
+            base_url: "https://openrouter.test/api/v1".into(),
+            model_name: Some("google/gemini-nano-banana-3".into()),
+            models: vec![
+                "google/gemini-nano-banana-3".into(),
+                "openai/gpt-5.4".into(),
+            ],
+            model_output_modalities: BTreeMap::from([
+                (
+                    "google/gemini-nano-banana-3".to_string(),
+                    vec!["image".to_string(), "text".to_string()],
+                ),
+                ("openai/gpt-5.4".to_string(), vec!["text".to_string()]),
+            ]),
+            ..LlmConfig::default()
+        };
+        // An empty catalogue: on this model it knows nothing at all.
+        let indexed = blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(vec![]));
+
+        let types = config.model_types_with_catalog("openrouter", &indexed);
+        assert_eq!(
+            types.get("google/gemini-nano-banana-3"),
+            Some(&blazer_common::llm::ModelKind::Image)
+        );
+        assert_eq!(
+            types.get("openai/gpt-5.4"),
+            Some(&blazer_common::llm::ModelKind::Chat),
+            "text in, text out stays chat"
+        );
+        assert_eq!(
+            config.chat_models_with_catalog("openrouter", &indexed),
+            vec!["openai/gpt-5.4".to_string()],
+            "the painter leaves the chat list"
+        );
+    }
+
+    // What the provider declares fills the hole; it does not overrule the two
+    // words that come before it. The catalogue's `modalities.output` is the
+    // whole reason `ModelKind` exists, and the person's own kind is the last
+    // word by design.
+    #[test]
+    fn the_catalogue_and_the_persons_word_still_beat_the_declaration() {
+        let catalog = vec![blazer_common::llm::DirectProviderCatalogEntry {
+            id: "openrouter".into(),
+            base_url: "https://openrouter.test/api/v1".into(),
+            models: vec!["acme/talker".into()],
+            model_output_modalities: BTreeMap::from([(
+                "acme/talker".to_string(),
+                vec!["text".to_string()],
+            )]),
+            ..Default::default()
+        }];
+        let config = LlmConfig {
+            base_url: "https://openrouter.test/api/v1".into(),
+            models: vec!["acme/talker".into(), "acme/painter".into()],
+            model_output_modalities: BTreeMap::from([
+                (
+                    "acme/talker".to_string(),
+                    vec!["image".to_string(), "text".to_string()],
+                ),
+                (
+                    "acme/painter".to_string(),
+                    vec!["image".to_string(), "text".to_string()],
+                ),
+            ]),
+            model_overrides: BTreeMap::from([(
+                "acme/painter".to_string(),
+                blazer_common::llm::ModelOverride {
+                    kind: Some(blazer_common::llm::ModelKind::Video),
+                    ..Default::default()
+                },
+            )]),
+            ..LlmConfig::default()
+        };
+        let indexed =
+            blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog));
+
+        let types = config.model_types_with_catalog("openrouter", &indexed);
+        assert_eq!(
+            types.get("acme/talker"),
+            Some(&blazer_common::llm::ModelKind::Chat),
+            "the catalogue says what it produces and that is that"
+        );
+        assert_eq!(
+            types.get("acme/painter"),
+            Some(&blazer_common::llm::ModelKind::Video),
+            "the person's kind is the last word"
         );
     }
 
