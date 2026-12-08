@@ -67,7 +67,29 @@ export function visibleAnswerText(raw: string): string {
   // The model writes `\n\n<tool_call>` before each call; with the calls hidden
   // those newlines are blank lines under the answer. The stored text is not
   // touched — this is what is painted.
-  return out.trimEnd();
+  return dropEchoedCallArguments(out.trimEnd());
+}
+
+/**
+ * A call's arguments are not prose. Some endpoints stream them in the reply's
+ * own `content` as well as in `tool_calls`, and the call already renders as a
+ * card: a turn that ended in a line with `{}` alone (Ember on OpenRouter,
+ * 08-12) was reading its own call out loud.
+ *
+ * Only the EMPTY object goes, and only as a line of its own under prose: an
+ * object with fields is text the model chose to write, and a reply that is
+ * nothing but `{}` is the reply. Mirrors `drop_echoed_call_arguments` in
+ * `blazer_core::agent::thinking_parser`.
+ */
+function dropEchoedCallArguments(visible: string): string {
+  if (!visible.endsWith('{}')) return visible;
+  const body = visible.slice(0, -2);
+  const before = body.replace(/[ \t]+$/, '');
+  // Nothing above it: the object IS the answer.
+  if (!before) return visible;
+  // A line of its own, not the tail of a sentence or of a longer JSON value.
+  if (!before.endsWith('\n')) return visible;
+  return before.trimEnd();
 }
 
 type Marker = typeof FENCE | typeof OPEN_TOOL_CALL | typeof OPEN_TOOL_RESULT;
