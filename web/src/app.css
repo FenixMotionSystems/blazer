@@ -338,6 +338,14 @@ html, body {
   outline-color: color-mix(in srgb, var(--accent-2) 85%, transparent);
 }
 
+/* El botón de chat nuevo lleva el texto en rojo, y el aro que pinta el
+   navegador cuando un control no trae el suyo sale del color del texto: salía
+   rojo. Se le pone el aro de los demás controles. */
+:root.fenix .new-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-2) 70%, transparent);
+  outline-offset: 2px;
+}
+
 /* ─── Fénix: las burbujas ─────────────────────────────────────────────
    El usuario en azul medianoche y el agente en rojo vino. Oscuras las dos:
    dos piezas apenas más claras que el fondo, con el filo del mismo color
