@@ -421,6 +421,32 @@ html, body {
   padding: 0 2px;
 }
 
+/* ─── Fénix: la tinta que va ENCIMA del acento ────────────────────────
+   El rojo del detalle es claro porque casi siempre es texto sobre el fondo
+   oscuro. Encima de un relleno de ese mismo rojo, el blanco se queda en
+   2,8:1: ahí va la tinta oscura que ya usa .btn-primary (#14121f), que
+   llega a 6,7:1. Son los botones, las chapas y las flechas que venían con
+   `#fff` puesto a mano en su componente; los demás rellenos de acento ya
+   traían tinta oscura y no aparecen aquí. */
+:root.fenix .confirm-accept,
+:root.fenix .launch-btn,
+:root.fenix .run-btn.primary,
+:root.fenix .submit-btn,
+:root.fenix .submit,
+:root.fenix .save-btn,
+:root.fenix .create-agent-btn,
+:root.fenix .memory-confirm,
+:root.fenix .strip-tab.active,
+:root.fenix .aside-send,
+:root.fenix .hist-badge,
+:root.fenix .msg-wrap sup.cite a:hover {
+  color: #14121f;
+}
+/* El enlace a GitHub de su modal se pinta con !important en el componente. */
+:root.fenix .gh-open-btn { color: #14121f !important; }
+/* La flecha del reproductor de audio no es texto: se pinta con `fill`. */
+:root.fenix .play-btn svg { fill: #14121f; }
+
 /* ─── Fénix: la luz que recorre el cuadro de chat ─────────────────────
    Una vez por aparición del cuadro (carga de página, chat nuevo, o al
    entrar en el tema), y solo en Fénix:
