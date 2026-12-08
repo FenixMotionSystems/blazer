@@ -970,19 +970,24 @@ fn model_entry<'a, T>(
     })
 }
 
-/// The model type implied by models.dev's `modalities.output`, or `None` when
-/// the catalogue says nothing. Never derives from the id.
+/// The model type implied by models.dev's `modalities.output`. Never derives
+/// from the id. The rule itself lives on [`crate::llm::ModelKind`], because
+/// OpenRouter's `/models` declares the same thing with the same words.
 fn kind_from_outputs(outputs: &[String]) -> Option<crate::llm::ModelKind> {
-    use crate::llm::ModelKind;
-    if outputs.iter().any(|m| m == "image") {
-        Some(ModelKind::Image)
-    } else if outputs.iter().any(|m| m == "video") {
-        Some(ModelKind::Video)
-    } else if outputs.iter().any(|m| m == "audio") {
-        Some(ModelKind::Speech)
-    } else {
-        None
-    }
+    crate::llm::ModelKind::from_output_modalities(outputs)
+}
+
+/// What an entry states about a model it publishes output modalities for:
+/// image/video/speech when one is named, and **chat** when the list names none
+/// — text is what a chat model produces, so `["text"]` is an answer, not a
+/// gap. Only an absent list is silence, and that is a `None` from
+/// `model_entry`, not from here.
+///
+/// The difference decides who classifies a model: a catalogue that answered
+/// «text» keeps it, and a provider's own `/models` is only read when nobody
+/// said anything (OpenRouter re-serves models models.dev has never seen).
+fn stated_kind(outputs: &[String]) -> crate::llm::ModelKind {
+    kind_from_outputs(outputs).unwrap_or(crate::llm::ModelKind::Chat)
 }
 
 fn source_label(entry: &DirectProviderCatalogEntry, key: &str) -> String {
@@ -1025,9 +1030,7 @@ pub fn resolve_model_kind_indexed(
     let own = catalog_entry_for_provider(provider_id, base_url, catalog);
     if let Some(entry) = own {
         if let Some((key, outputs)) = model_entry(&entry.model_output_modalities, model) {
-            if let Some(kind) = kind_from_outputs(outputs) {
-                return MetadataValue::inherited(kind, source_label(entry, key));
-            }
+            return MetadataValue::inherited(stated_kind(outputs), source_label(entry, key));
         }
         // The provider is in models.dev: if it lists this model, its own entry
         // is the authority even when it published no `modalities.output`.
@@ -1247,9 +1250,7 @@ pub fn resolve_model_metadata_indexed(
         Some(value) => MetadataValue::manual(value),
         None => match own.and_then(|entry| {
             model_entry(&entry.model_output_modalities, model)
-                .and_then(|(key, outputs)| {
-                    kind_from_outputs(outputs).map(|kind| (kind, source_label(entry, key)))
-                })
+                .map(|(key, outputs)| (stated_kind(outputs), source_label(entry, key)))
         }) {
             Some((value, from)) => MetadataValue::inherited(value, from),
             None => match origin_meta.as_ref().and_then(|meta| {

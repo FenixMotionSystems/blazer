@@ -975,6 +975,26 @@ impl ModelKind {
             Self::Embedding => "embedding",
         }
     }
+
+    /// The kind implied by a list of output modalities. models.dev's
+    /// `modalities.output` and OpenRouter's `architecture.output_modalities`
+    /// say the same thing in the same words, so one rule answers for both.
+    ///
+    /// `None` when the list says nothing about producing anything else: text
+    /// in, text out is a chat model and needs no announcement. Image wins over
+    /// video over audio, exactly as the catalogue has been read since the kind
+    /// existed — a model that paints and also writes is a model that paints.
+    pub fn from_output_modalities(outputs: &[String]) -> Option<Self> {
+        if outputs.iter().any(|name| name == "image") {
+            Some(Self::Image)
+        } else if outputs.iter().any(|name| name == "video") {
+            Some(Self::Video)
+        } else if outputs.iter().any(|name| name == "audio") {
+            Some(Self::Speech)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -3119,12 +3139,17 @@ pub struct OpenAiCompatModelEntry {
 pub struct OpenAiCompatArchitecture {
     #[serde(default)]
     pub input_modalities: Option<Vec<String>>,
+    /// OpenRouter: what the model produces (`text`, `image`, `video`,
+    /// `audio`). The only word on a model models.dev has never seen.
+    #[serde(default)]
+    pub output_modalities: Option<Vec<String>>,
 }
 
 /// What a `/models` answer says about one model beyond its id and window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclaredModel {
     pub input_modalities: Option<Vec<String>>,
+    pub output_modalities: Option<Vec<String>>,
     pub tool_call: Option<bool>,
     pub reasoning: Option<bool>,
 }
@@ -3260,10 +3285,15 @@ fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
         {
             contexts.insert(id.clone(), window);
         }
-        let input_modalities = entry
+        let (input_modalities, output_modalities) = entry
             .architecture
-            .and_then(|architecture| architecture.input_modalities)
-            .filter(|list| !list.is_empty());
+            .map(|architecture| {
+                (
+                    architecture.input_modalities.filter(|list| !list.is_empty()),
+                    architecture.output_modalities.filter(|list| !list.is_empty()),
+                )
+            })
+            .unwrap_or_default();
         let has = |name: &str| {
             entry
                 .supported_parameters
@@ -3272,6 +3302,7 @@ fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
         };
         let model = DeclaredModel {
             input_modalities,
+            output_modalities,
             tool_call: has("tools"),
             reasoning: has("reasoning").map(|yes| yes || has("reasoning_effort") == Some(true)),
         };
@@ -9918,6 +9949,76 @@ mod native_tool_tests {
 
         assert!(!listing.declared.contains_key("bare/model"), "nothing declared, nothing kept");
         assert_eq!(listing.models.len(), 3);
+    }
+
+    #[test]
+    fn openrouter_says_what_each_model_produces() {
+        // `architecture.output_modalities` is the only place a provider says
+        // one of its models paints instead of talking: nano-banana-3 answers
+        // `["image","text"]` (live, 08-12). Blazer read the inputs and the
+        // parameters but not this, so the chat picker offered an image
+        // generator as a chat model.
+        let body = serde_json::json!({"data": [
+            {"id": "google/gemini-nano-banana-3",
+             "architecture": {"input_modalities": ["image", "text"],
+                              "output_modalities": ["image", "text"]}},
+            {"id": "openai/gpt-5.4",
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+            {"id": "no/architecture"},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let listing = model_listing(parsed);
+
+        let painter = &listing.declared["google/gemini-nano-banana-3"];
+        assert_eq!(
+            painter.output_modalities.as_deref(),
+            Some(&["image", "text"].map(String::from)[..])
+        );
+        assert_eq!(
+            painter
+                .output_modalities
+                .as_deref()
+                .and_then(crate::llm::ModelKind::from_output_modalities),
+            Some(crate::llm::ModelKind::Image),
+            "what it produces is what it is"
+        );
+        assert_eq!(
+            listing.declared["openai/gpt-5.4"].output_modalities.as_deref(),
+            Some(&["text"].map(String::from)[..]),
+            "text only is still a declaration"
+        );
+        assert!(
+            !listing.declared.contains_key("no/architecture"),
+            "nothing declared, nothing kept"
+        );
+    }
+
+    #[test]
+    fn a_models_kind_comes_from_what_it_produces() {
+        use crate::llm::ModelKind;
+
+        let outputs = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            ModelKind::from_output_modalities(&outputs(&["image", "text"])),
+            Some(ModelKind::Image)
+        );
+        assert_eq!(
+            ModelKind::from_output_modalities(&outputs(&["text", "video"])),
+            Some(ModelKind::Video)
+        );
+        assert_eq!(
+            ModelKind::from_output_modalities(&outputs(&["text", "audio"])),
+            Some(ModelKind::Speech)
+        );
+        assert_eq!(
+            ModelKind::from_output_modalities(&outputs(&["text"])),
+            None,
+            "text in, text out is a chat model and needs no announcement"
+        );
+        assert_eq!(ModelKind::from_output_modalities(&[]), None);
     }
 
     #[test]
