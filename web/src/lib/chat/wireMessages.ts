@@ -142,6 +142,7 @@ export function mapWireMessages(
           kind: attachment.kind ?? undefined,
           relativePath: attachment.relativePath ?? undefined,
           size: attachment.sizeBytes ? `${attachment.sizeBytes} B` : undefined,
+          sizeBytes: attachment.sizeBytes ?? undefined,
         })),
         toolCalls: (message.tools ?? []).map((tool) => ({
           id: tool.id,

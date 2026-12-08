@@ -158,7 +158,15 @@
   function clickAtt(att: Attachment) {
     if (att.type === 'img' || att.type === 'pdf' || att.type === 'aud') {
       const url = getAttachmentUrl(att);
-      app.modal = { type: att.type, name: att.name, url: url !== '#' ? url : undefined };
+      app.modal = {
+        type: att.type,
+        name: att.name,
+        url: url !== '#' ? url : undefined,
+        // The audio preview paints these; anything it is not told, it does not
+        // claim to know (08-12).
+        sizeBytes: att.sizeBytes,
+        mimeType: att.mimeType,
+      };
     } else {
       const url = getAttachmentUrl(att);
       if (url !== '#') {

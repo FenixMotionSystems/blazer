@@ -1108,6 +1108,17 @@ export const I18N = {
     configDesignerSaved: 'Guardado',
     configDesignerClose: 'Cerrar',
     configDesignerOpenFailed: 'No se pudo abrir el asistente: {error}',
+    // El audio que abre el modal (08-12): lo que se sabe del adjunto, y nada
+    // más. La duración sale del reproductor al leer los metadatos; frecuencia y
+    // canales solo si el fichero los trae; la transcripción solo si existe.
+    audioSize: 'Tamaño',
+    audioType: 'Tipo',
+    audioDuration: 'Duración',
+    audioSampleRate: 'Frecuencia',
+    audioChannels: 'Canales',
+    audioTranscript: 'Transcripción',
+    audioUnplayable: 'No se puede reproducir este audio aquí.',
+    imgNoPreview: 'sin vista previa',
   },
   en: {
     connectorsTab: 'Connectors',
@@ -2198,6 +2209,18 @@ export const I18N = {
     configDesignerSaved: 'Saved',
     configDesignerClose: 'Close',
     configDesignerOpenFailed: 'The assistant could not be opened: {error}',
+    // The audio the modal opens (08-12): what is known about the attachment and
+    // nothing more. Duration comes from the player once it reads the metadata;
+    // sample rate and channels only when the file carries them; the transcript
+    // only when there is one.
+    audioSize: 'Size',
+    audioType: 'Type',
+    audioDuration: 'Duration',
+    audioSampleRate: 'Sample rate',
+    audioChannels: 'Channels',
+    audioTranscript: 'Transcription',
+    audioUnplayable: 'This audio cannot be played here.',
+    imgNoPreview: 'no preview',
   },
 } as const;
 

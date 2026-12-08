@@ -53,7 +53,7 @@ export interface Project {
 export type ModalPayload =
   | { type: 'img';  name: string; url?: string }
   | { type: 'pdf';  name: string; url?: string }
-  | { type: 'aud';  name: string; url?: string }
+  | { type: 'aud';  name: string; url?: string; /** What the attachment really is: the modal paints these and nothing else (08-12). */ sizeBytes?: number; mimeType?: string; sampleRate?: number; channels?: number; transcript?: string }
   | { type: 'code'; name: string; content?: string }
   | { type: 'newProject' }
   | { type: 'confirm'; message: string; confirmLabel?: string; onConfirm: () => void; returnTo?: { type: 'settings' } | { type: 'agentProject'; slug: string } | null }

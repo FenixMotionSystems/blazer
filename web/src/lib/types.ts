@@ -182,6 +182,9 @@ export interface Attachment {
   type: AttachType;
   name: string;
   size?: string;
+  /** The same weight as a number, for anything that formats it itself (the
+   *  audio preview's metadata rows). `size` stays the chip's short label. */
+  sizeBytes?: number;
   mimeType?: string;
   kind?: string;
   relativePath?: string;
