@@ -64,9 +64,10 @@
 }
 
 /* ─── Fénix ──────────────────────────────────────────────────────────
-   La base oscura de arriba, con dos familias y ninguna pura: rojo #f87171
-   y azul #60a5fa, aclarados lo justo para leerse sobre #0c0c0f (7,1:1 y
-   7,7:1) sin encandilar. El rojo es el acento de verdad (texto, botón de
+   La base oscura de arriba, con dos familias y ninguna pura: rojo #fb7185
+   y azul #60a5fa, aclarados lo justo para leerse sobre #0c0c0f (~7:1 y
+   7,7:1) sin encandilar. El rojo tira a rosa a propósito: un rojo claro de
+   matiz 0° (#f87171) se lee coral, casi naranja (Javiju, 09-12). El rojo es el acento de verdad (texto, botón de
    enviar, Nuevo chat, enlaces, viñetas, iconos activos). El azul marca lo
    resaltado y el foco —selección, ==resaltado==, anillo— y llena las
    burbujas del usuario.
@@ -75,10 +76,10 @@
    --accent lo pone +layout.svelte, que es quien sabe del tema; aquí están
    los colores derivados y el azul, que no tiene equivalente en los otros. */
 :root.fenix {
-  --accent:        #f87171;
-  --accent-light:  color-mix(in srgb, #f87171 72%, white);
-  --accent-soft:   color-mix(in srgb, #f87171 12%, transparent);
-  --accent-glow:   color-mix(in srgb, #f87171 7%, transparent);
+  --accent:        #fb7185;
+  --accent-light:  color-mix(in srgb, #fb7185 72%, white);
+  --accent-soft:   color-mix(in srgb, #fb7185 12%, transparent);
+  --accent-glow:   color-mix(in srgb, #fb7185 7%, transparent);
   /* El azul del tema. Como texto, en la selección y en el filo del foco; en
      todo lo demás es brillo o relleno. */
   --accent-2:      #60a5fa;
@@ -395,7 +396,7 @@ html, body {
   box-shadow: 0 4px 18px rgba(30, 0, 8, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 :root.fenix:not([data-answer-style='plain']) .msg-wrap.assistant:hover .bubble {
-  border-color: color-mix(in srgb, #6b1d2c 65%, #f87171);
+  border-color: color-mix(in srgb, #6b1d2c 65%, #fb7185);
 }
 
 /* Lo que se ESCRIBE dentro de una burbuja oscura —enlaces, código en línea,

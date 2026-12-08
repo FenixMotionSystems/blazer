@@ -101,8 +101,8 @@ describe('themeAccent', () => {
 
   test('Fénix usa su rojo, elija lo que elija Diseño', () => {
     expect(themeAccent(DEFAULT_DESIGN, 'fenix')).toBe(FENIX_RED);
-    expect(FENIX_RED).toBe('#f87171');
-    expect(themeAccent({ ...DEFAULT_DESIGN, accent: 'teal' }, 'fenix')).toBe('#f87171');
+    expect(FENIX_RED).toBe('#fb7185');
+    expect(themeAccent({ ...DEFAULT_DESIGN, accent: 'teal' }, 'fenix')).toBe('#fb7185');
   });
 });
 

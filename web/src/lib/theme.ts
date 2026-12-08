@@ -21,7 +21,7 @@ export const THEME_STORAGE_KEY = 'blazer_theme_v1';
  *  Los dos aclarados, no puros: sobre #0c0c0f llegan a 7,1:1 y 7,7:1, y aun así
  *  no encandilan. Los puros (#ff0000, #0000ff) se quedaron en el borde del
  *  cuadro de chat, que es lo único del tema que sigue en carne viva. */
-export const FENIX_RED = '#f87171';
+export const FENIX_RED = '#fb7185';
 export const FENIX_BLUE = '#60a5fa';
 
 /** La base del tema, la misma que `:root` en app.css. */
