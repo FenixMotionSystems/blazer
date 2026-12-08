@@ -38,6 +38,7 @@ import { artifactDisplayName } from '$lib/artifactLinks';
 import { maskKeyShapes } from '$lib/configDesigner';
 import { coderAnswer, coderSteer, coderStop } from '$lib/coderControl';
 import { hasSomethingToSend } from '$lib/chat/composerSend';
+import { retryPlan, withoutAttachment, type RetryMode } from '$lib/chat/retrySend';
 import { turnDidSomething } from '$lib/chat/turnProgress';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
 import { ReloadGate } from '$lib/chat/reloadGate';
@@ -1462,17 +1463,38 @@ function dispatchTurn(messageId: string, content: string, attachments: Attachmen
  * again, with the same id, and the error goes away. A turn still running is not
  * something to race — the retry is ignored and the person keeps their stop
  * button.
+ *
+ * `mode` is the 09-12 way out: an attachment the provider refuses (an m4a from
+ * a phone) made every retry fail the same way, so the card also offers «sin
+ * adjuntos». Dropping them is done on the bubble itself — the chips go, so what
+ * is on screen is what went out — and a message that was only an attachment has
+ * nothing left to send, which `retryPlan` answers with `null`.
  */
-export function retryUserMessage(messageId: string): void {
+export function retryUserMessage(messageId: string, mode: RetryMode = 'same'): void {
   const message = app.messages.find((entry) => entry.id === messageId);
   if (!message || message.role !== 'user') return;
-  const attachments = message.attachments ?? [];
-  if (!hasSomethingToSend(message.content, attachments.length)) return;
+  const plan = retryPlan(message, mode);
+  if (!plan) return;
   if (app.isGenerating) return;
+  message.attachments = plan.attachments.length ? plan.attachments : undefined;
   message.errorText = undefined;
   message.done = false;
   if (app.activeChatId) _awaitingFirstAnswer.delete(app.activeChatId);
-  dispatchTurn(message.id, message.content, attachments);
+  dispatchTurn(message.id, plan.content, plan.attachments);
+}
+
+/**
+ * Take one attachment off a failed message before retrying it.
+ *
+ * The other way out of the same corner: a message with a good photo and an
+ * audio the provider will not read keeps the photo. The chip disappears from
+ * the bubble because that is what will be sent.
+ */
+export function dropMessageAttachment(messageId: string, index: number): void {
+  const message = app.messages.find((entry) => entry.id === messageId);
+  if (!message || message.role !== 'user' || !message.attachments?.length) return;
+  const left = withoutAttachment(message.attachments, index);
+  message.attachments = left.length ? left : undefined;
 }
 
 /** Put a failed turn's sentence on the person's own message, with the retry. */

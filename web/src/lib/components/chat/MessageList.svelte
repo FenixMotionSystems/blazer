@@ -5,11 +5,12 @@
   import { copyFor } from '$lib/i18n';
   import { copyText } from '$lib/clipboard';
   import { app, openReportCanvas, awaitingUserGate } from '$lib/stores/app.svelte';
-  import { ws, retryUserMessage } from '$lib/stores/ws.svelte';
+  import { ws, retryUserMessage, dropMessageAttachment } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
   import { downloadFileName, matchArtifactLink } from '$lib/artifactLinks';
   import { attachmentFromHref, turnAttachments, withAttachmentLinks } from '$lib/attachmentRefs';
+  import { carriedAttachments, retryPlan } from '$lib/chat/retrySend';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
@@ -532,10 +533,47 @@
             <div class="error-bubble-body">{msg.errorText}</div>
             {#if msg.role === 'user'}
               <!-- The message never left, or the turn it started never said
-                   anything: the same words go out again, in the same bubble. -->
-              <button class="error-retry" onclick={() => retryUserMessage(msg.id)}>
-                {copy.retrySend}
-              </button>
+                   anything: the same words go out again, in the same bubble.
+                   A message that carried attachments gets the other way out
+                   too (09-12): an audio the provider refuses made every plain
+                   retry fail the same way, so the card can send the words
+                   without it, or take one file off first. -->
+              {@const carried = carriedAttachments(msg)}
+              {@const withoutAttachments = retryPlan(msg, 'without-attachments')}
+              {#if carried}
+                <div class="error-drops">
+                  {#each msg.attachments ?? [] as att, index (att.id ?? `${att.name}:${index}`)}
+                    <button
+                      class="error-drop"
+                      title={`${copy.removeAttachment}: ${att.name}`}
+                      aria-label={`${copy.removeAttachment}: ${att.name}`}
+                      onclick={() => dropMessageAttachment(msg.id, index)}
+                    >
+                      <span class="error-drop-name">{att.name}</span>
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+                      </svg>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+              <div class="error-actions">
+                <button class="error-retry" onclick={() => retryUserMessage(msg.id)}>
+                  {copy.retrySend}
+                </button>
+                {#if carried}
+                  <button
+                    class="error-retry error-retry-alt"
+                    disabled={!withoutAttachments}
+                    onclick={() => retryUserMessage(msg.id, 'without-attachments')}
+                  >
+                    {copy.retryWithoutAttachments}
+                  </button>
+                {/if}
+              </div>
+              {#if carried && !withoutAttachments}
+                <p class="error-hint">{copy.retryWithoutAttachmentsHint}</p>
+              {/if}
             {/if}
           </div>
         {/if}
@@ -1426,7 +1464,8 @@
 .error-retry {
   display: inline-flex;
   align-items: center;
-  margin: 0 12px 10px;
+  justify-content: center;
+  min-height: 34px;
   padding: 5px 12px;
   border: 1px solid rgba(248, 113, 113, 0.4);
   border-radius: 7px;
@@ -1437,6 +1476,57 @@
   cursor: pointer;
 }
 .error-retry:hover { background: rgba(248, 113, 113, 0.14); }
+/* The second way out, and the one file at a time: quieter than the plain retry
+   because «Reintentar» is still the first thing to try. Both wrap on a 390 px
+   phone instead of running off the card. */
+.error-retry-alt { border-style: dashed; color: var(--text-2); }
+.error-retry-alt:hover { color: var(--text); }
+.error-retry:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: transparent;
+}
+.error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 12px 10px;
+}
+.error-drops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 8px;
+}
+.error-drop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid rgba(248, 113, 113, 0.3);
+  border-radius: 999px;
+  background: rgba(248, 113, 113, 0.06);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.error-drop:hover { color: var(--text); border-color: rgba(248, 113, 113, 0.55); }
+.error-drop-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.error-drop svg { width: 11px; height: 11px; flex-shrink: 0; }
+.error-hint {
+  margin: 0;
+  padding: 0 12px 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
 
 :global(.md-hr) {
   border: none;
