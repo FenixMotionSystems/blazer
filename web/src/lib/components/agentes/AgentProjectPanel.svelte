@@ -31,6 +31,7 @@
     type ProbeReport,
   } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
+  import { modelsOfKind } from '$lib/modelCatalog';
 
   let { slug }: { slug: string } = $props();
 
@@ -177,7 +178,9 @@
       { value: '', label: copy.agentModelAny },
     ];
     for (const provider of conn.backend?.providers ?? []) {
-      for (const model of provider.models ?? []) {
+      // An agent holds a conversation: a model that paints, listens or embeds
+      // is not one to recommend here (08-12).
+      for (const model of modelsOfKind(provider, provider.models ?? [], 'chat')) {
         const value = `${provider.id}/${model}`;
         options.push({ value, label: `${model} · ${provider.label}` });
       }

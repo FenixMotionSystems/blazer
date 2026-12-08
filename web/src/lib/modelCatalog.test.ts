@@ -10,6 +10,7 @@ import {
   formatContext,
   formatPrice,
   listedKind,
+  modelsOfKind,
   type ModelRow,
   type ProviderModelData,
   visibleModelRows,
@@ -211,6 +212,57 @@ describe('qué modelos pueden charlar', () => {
     ]);
     expect(visibleModelRows(rows, false).map((r) => r.id)).toEqual(chatModelRows(rows).map((r) => r.id));
     expect(visibleModelRows(rows, true).map((r) => r.id)).toEqual(MISTRAL_MODELS);
+  });
+});
+
+describe('de qué tipo es lo que ofrece cada selector', () => {
+  // El servidor resuelve el tipo desde lo que el modelo declara: un whisper
+  // recibe audio y escribe texto, así que su tipo es `transcription` y no se
+  // ofrece para charlar (08-12).
+  const openrouter: ProviderModelData = {
+    id: 'openrouter',
+    modelTypes: {
+      'openai/whisper-large-v3': 'transcription',
+      'mistral-embed': 'embedding',
+      'voxtral-mini-tts': 'speech',
+      'openai/gpt-5.4': 'chat',
+    },
+  };
+  const everything = [
+    'openai/whisper-large-v3',
+    'mistral-embed',
+    'voxtral-mini-tts',
+    'openai/gpt-5.4',
+    'meta/muse-ember-1.1:free',
+  ];
+
+  test('el oído solo ve lo que transcribe', () => {
+    expect(modelsOfKind(openrouter, everything, 'transcription')).toEqual([
+      'openai/whisper-large-v3',
+    ]);
+  });
+
+  test('el chat ve los de chat, y el que nadie describe sigue siendo de chat', () => {
+    expect(modelsOfKind(openrouter, everything, 'chat')).toEqual([
+      'openai/gpt-5.4',
+      'meta/muse-ember-1.1:free',
+    ]);
+  });
+
+  test('la voz y los embeddings ven los suyos', () => {
+    expect(modelsOfKind(openrouter, everything, 'speech')).toEqual(['voxtral-mini-tts']);
+    expect(modelsOfKind(openrouter, everything, 'embedding')).toEqual(['mistral-embed']);
+  });
+
+  test('«mostrar todos» devuelve la lista entera, en su orden', () => {
+    expect(modelsOfKind(openrouter, everything, 'chat', true)).toEqual(everything);
+  });
+
+  test('el tipo que declara el servidor manda sobre lo que el nombre sugiere', () => {
+    // Un id que no delata nada entra donde el servidor dice, y no donde no.
+    const declared: ProviderModelData = { id: 'x', modelTypes: { 'custom-ear': 'transcription' } };
+    expect(modelsOfKind(declared, ['custom-ear'], 'transcription')).toEqual(['custom-ear']);
+    expect(modelsOfKind(declared, ['custom-ear'], 'chat')).toEqual([]);
   });
 });
 

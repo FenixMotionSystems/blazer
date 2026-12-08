@@ -963,6 +963,8 @@ pub enum ModelKind {
     Video,
     Speech,
     Embedding,
+    /// It listens for a living: audio in, text out.
+    Transcription,
 }
 
 impl ModelKind {
@@ -973,6 +975,7 @@ impl ModelKind {
             Self::Video => "video",
             Self::Speech => "speech",
             Self::Embedding => "embedding",
+            Self::Transcription => "transcription",
         }
     }
 
@@ -994,6 +997,41 @@ impl ModelKind {
         } else {
             None
         }
+    }
+
+    /// The kind implied by what a model declares it takes and produces:
+    /// OpenRouter's `architecture.input_modalities` / `output_modalities` and
+    /// models.dev's `modalities.input` / `modalities.output`, which say the
+    /// same thing in the same words.
+    ///
+    /// What it produces is asked first, exactly as before. Then: a model that
+    /// produces nothing but text and whose only declared input is audio is a
+    /// **transcription** model. That hole is why this rule exists — a whisper
+    /// produces text, so `["text"]` on the way out filed it with the models
+    /// that talk and every chat picker offered it (08-12); what separates it
+    /// is what it *receives*. Never derived from the id.
+    ///
+    /// An empty list is «nothing declared», not «nothing at all»: a model that
+    /// says `[]` about its inputs is not one that only takes audio.
+    pub fn from_declared_modalities(
+        inputs: Option<&[String]>,
+        outputs: Option<&[String]>,
+    ) -> Option<Self> {
+        if let Some(kind) = outputs.and_then(Self::from_output_modalities) {
+            return Some(kind);
+        }
+        let says_text = outputs.is_some_and(|list| {
+            let mut names = list.iter().filter(|name| !name.is_empty());
+            names.next().is_some_and(|name| name == "text") && names.next().is_none()
+        });
+        if !says_text {
+            return None;
+        }
+        let only_audio = inputs.is_some_and(|list| {
+            let mut names = list.iter().filter(|name| !name.is_empty());
+            names.next().is_some_and(|name| name == "audio") && names.next().is_none()
+        });
+        only_audio.then_some(Self::Transcription)
     }
 }
 
@@ -10019,6 +10057,62 @@ mod native_tool_tests {
             "text in, text out is a chat model and needs no announcement"
         );
         assert_eq!(ModelKind::from_output_modalities(&[]), None);
+    }
+
+    // A model that only listens is not a chat model: a whisper receives audio
+    // and produces text, so «text out» alone filed it with the ones that talk
+    // and the chat picker offered it (08-12). The type comes from what the
+    // model DECLARES it takes and produces, never from its id.
+    #[test]
+    fn a_model_that_only_takes_audio_and_writes_text_transcribes() {
+        use crate::llm::ModelKind;
+
+        let list = |items: &[&str]| items.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            ModelKind::from_declared_modalities(Some(&list(&["audio"])), Some(&list(&["text"]))),
+            Some(ModelKind::Transcription),
+            "audio in, text out: it transcribes"
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(
+                Some(&list(&["audio", "text"])),
+                Some(&list(&["text"])),
+            ),
+            None,
+            "one that also reads text can talk, and chat needs no announcement"
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(Some(&list(&["audio"])), None),
+            None,
+            "no word on what it produces is not a word for «text»"
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(
+                Some(&list(&["audio"])),
+                Some(&list(&["image", "text"])),
+            ),
+            Some(ModelKind::Image),
+            "what it produces still decides first"
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(Some(&list(&["audio"])), Some(&list(&["audio"]))),
+            Some(ModelKind::Speech)
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(None, Some(&list(&["text"]))),
+            None
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(Some(&list(&["audio"])), Some(&list(&[]))),
+            None,
+            "an empty output list says nothing"
+        );
+        assert_eq!(
+            ModelKind::from_declared_modalities(Some(&list(&[])), Some(&list(&["text"]))),
+            None,
+            "the same for its inputs"
+        );
     }
 
     #[test]

@@ -20,8 +20,21 @@ export interface MetaValue<T> {
   source: MetaSource;
 }
 
-export type ModelKind = 'chat' | 'image' | 'video' | 'speech' | 'embedding';
-export const MODEL_KINDS: ModelKind[] = ['chat', 'image', 'video', 'speech', 'embedding'];
+export type ModelKind =
+  | 'chat'
+  | 'image'
+  | 'video'
+  | 'speech'
+  | 'embedding'
+  | 'transcription';
+export const MODEL_KINDS: ModelKind[] = [
+  'chat',
+  'image',
+  'video',
+  'speech',
+  'embedding',
+  'transcription',
+];
 
 export interface ModelMetadata {
   providerId: string;

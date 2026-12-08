@@ -49,10 +49,11 @@ export interface ModelRow {
 
 /**
  * What a listed model is, as far as picking the model for a chat goes. The
- * server's `ModelKind` (`chat`, `image`, `video`, `speech`, `embedding`) is the
- * base; OCR, moderation, transcription and rerankers are split out because they
- * are what the picker must hide and the catalogue files them as `chat` (text
- * in, text out), so a non-chat kind from the server would not catch them.
+ * server's `ModelKind` (`chat`, `image`, `video`, `speech`, `embedding`,
+ * `transcription`) is the base; OCR, moderation and rerankers are split out
+ * because they are what the picker must hide and the catalogue files them as
+ * `chat` (text in, text out), so a non-chat kind from the server would not
+ * catch them.
  */
 export type ListedKind =
   | 'chat'
@@ -66,7 +67,13 @@ export type ListedKind =
   | 'rerank';
 
 /** The kinds the server can name. Everything else falls to the name. */
-const DECLARED_NON_CHAT: readonly string[] = ['image', 'video', 'speech', 'embedding'];
+const DECLARED_NON_CHAT: readonly string[] = [
+  'image',
+  'video',
+  'speech',
+  'embedding',
+  'transcription',
+];
 
 /**
  * Last resort: the model's own name, for the models nobody describes. Hiding a
@@ -234,6 +241,36 @@ export function chatModelRows(rows: ModelRow[]): ModelRow[] {
 /** La lista que dibuja el modal: solo las de chat, o todas si se piden todas. */
 export function visibleModelRows(rows: ModelRow[], showAll: boolean): ModelRow[] {
   return showAll ? rows : chatModelRows(rows);
+}
+
+/**
+ * De qué tipo es cada id de una lista, con las mismas reglas que el modal.
+ *
+ * Un selector que sirve para una tarea enseña solo los ids de ese tipo: el
+ * chat (y el título, la decisión y el FIM) los de chat, el oído los de
+ * transcripción, la voz los de voz. `showAll` es la salida: la lista entera,
+ * en el orden en que el proveedor la anuncia, para cuando el tipo resuelto no
+ * es el que la persona sabe.
+ *
+ * El tipo sale de lo que el servidor resolvió (`modelTypes`, que es la
+ * declaración del proveedor y el catálogo), no del id; un modelo que nadie
+ * describe es de chat, como siempre.
+ */
+export function modelsOfKind(
+  provider: ProviderModelData,
+  models: readonly string[],
+  kind: ListedKind,
+  showAll = false,
+): string[] {
+  if (showAll) return [...models];
+  const unique = uniqueBy([...models], (model) => model);
+  return unique.filter(
+    (model) =>
+      listedKind(model, {
+        declared: provider.modelTypes?.[model],
+        capabilities: provider.modelCapabilities?.[model],
+      }) === kind,
+  );
 }
 
 /** Capacidad a la que apunta una palabra de búsqueda, si es una. */

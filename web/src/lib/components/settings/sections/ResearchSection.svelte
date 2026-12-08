@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import { modelsOfKind } from '$lib/modelCatalog';
   import { roleProviders, roleSelectValue } from '$lib/researchRoles';
   import { uniqueStrings } from '$lib/unique';
   import { app } from '$lib/stores/app.svelte';
@@ -48,9 +49,13 @@
   );
 
   /** The models a role may name: one row per model, because the picker draws
-   *  each one with its id as the key and `providers.json` is hand-editable. */
+   *  each one with its id as the key and `providers.json` is hand-editable.
+   *  A research role holds a conversation, so only chat models are offered: an
+   *  embedding, a TTS or an ear cannot be the searcher. */
   function modelsFor(providerId: string): string[] {
-    return uniqueStrings(providers.find((p) => p.id === providerId)?.models);
+    const provider = providers.find((p) => p.id === providerId);
+    if (!provider) return [];
+    return modelsOfKind(provider, uniqueStrings(provider.models), 'chat');
   }
 
   // A role spec is either "session", a bare provider id, or "provider/model".

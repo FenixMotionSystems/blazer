@@ -4,6 +4,7 @@ import {
   emptyForm,
   formFromMetadata,
   manualCount,
+  MODEL_KINDS,
   overrideFromForm,
   sameAsStored,
   type MetaValue,
@@ -184,5 +185,19 @@ describe('manualCount', () => {
     });
     expect(manualCount(meta)).toBe(3);
     expect(manualCount(metadata())).toBe(0);
+  });
+});
+
+describe('los tipos que la mano puede escribir', () => {
+  // El tipo que el servidor resuelve ya incluye «transcription» (audio dentro,
+  // texto fuera), así que el formulario que lo escribe a mano tiene que poder
+  // decir lo mismo: si no, una transcripción mal clasificada no se arregla.
+  test('«transcription» está en la lista y se guarda tal cual', () => {
+    expect(MODEL_KINDS).toContain('transcription');
+    const form = { ...emptyForm(), kind: 'transcription' as const };
+    expect(overrideFromForm(form).override.kind).toBe('transcription');
+    const meta = metadata({ kind: byHand('transcription') });
+    expect(formFromMetadata(meta).kind).toBe('transcription');
+    expect(sameAsStored(form, meta)).toBe(true);
   });
 });
