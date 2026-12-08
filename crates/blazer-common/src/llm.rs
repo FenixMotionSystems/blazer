@@ -3102,6 +3102,10 @@ pub struct ChatGptModelEntry {
 #[derive(Debug, serde::Deserialize)]
 pub struct OpenAiCompatModelEntry {
     pub id: String,
+    /// The window OpenRouter declares for this model. u64 so an absurd value
+    /// is dropped by the conversion below instead of failing the whole list.
+    #[serde(default)]
+    pub context_length: Option<u64>,
 }
 
 /// A provider answered `/models` with a non-success HTTP status. Kept as a
@@ -3194,11 +3198,34 @@ async fn fetch_models_inner(
     let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body)
         .with_context(|| format!("invalid /models response from {}", url))?;
 
+    let (models, contexts) = models_and_windows(parsed);
+
+    if models.is_empty() {
+        return Err(anyhow!("provider returned no models"));
+    }
+
+    Ok((models, contexts))
+}
+
+/// The ids a `/models` answer lists, and the window it declares for each one
+/// that says: `data[].context_length` (OpenRouter) or `models[].context_window`
+/// (the ChatGPT subscription).
+fn models_and_windows(
+    parsed: OpenAiCompatModelsResponse,
+) -> (Vec<String>, std::collections::BTreeMap<String, u32>) {
     let mut models = Vec::new();
+    let mut contexts = std::collections::BTreeMap::new();
     for entry in parsed.data {
         let id = entry.id.trim().to_string();
         if id.is_empty() || models.iter().any(|current| current == &id) {
             continue;
+        }
+        if let Some(window) = entry
+            .context_length
+            .and_then(|size| u32::try_from(size).ok())
+            .filter(|size| *size > 0)
+        {
+            contexts.insert(id.clone(), window);
         }
         models.push(id);
     }
@@ -3212,7 +3239,6 @@ async fn fetch_models_inner(
         .filter(|entry| entry.visibility.as_deref() != Some("hide"))
         .collect();
     listed.sort_by_key(|entry| entry.priority.unwrap_or(i64::MAX));
-    let mut contexts = std::collections::BTreeMap::new();
     for entry in listed {
         let slug = entry.slug.trim().to_string();
         if slug.is_empty() || models.iter().any(|current| current == &slug) {
@@ -3224,11 +3250,7 @@ async fn fetch_models_inner(
         models.push(slug);
     }
 
-    if models.is_empty() {
-        return Err(anyhow!("provider returned no models"));
-    }
-
-    Ok((models, contexts))
+    (models, contexts)
 }
 
 // =============================================================================
@@ -9790,6 +9812,27 @@ mod native_tool_tests {
 
         assert_eq!(entry.context_window, Some(272_000));
         assert_eq!(entry.max_context_window, Some(872_000));
+    }
+
+    #[test]
+    fn openrouters_context_length_is_the_models_window() {
+        // OpenRouter's /models carries `context_length` per entry. It was
+        // ignored, so a model newer than the catalogue (muse-ember-1.1, 1M,
+        // 08-12) got the provider's flat 16 384 and the web compacted the
+        // conversation after a "hola".
+        let body = serde_json::json!({"data": [
+            {"id": "meta/muse-ember-1.1:free", "context_length": 1048576},
+            {"id": "some/model", "context_length": null},
+            {"id": "other/model"},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let (models, contexts) = models_and_windows(parsed);
+
+        assert_eq!(models, vec!["meta/muse-ember-1.1:free", "some/model", "other/model"]);
+        assert_eq!(contexts.get("meta/muse-ember-1.1:free"), Some(&1_048_576));
+        assert_eq!(contexts.len(), 1, "no number, no window");
     }
 
     #[test]

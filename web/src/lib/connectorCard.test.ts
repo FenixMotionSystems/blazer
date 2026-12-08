@@ -24,7 +24,7 @@ const copy: Record<string, string> = {
   connectorsMcpDemand_read_only_lost: '{ $tool } ya no dice que solo lee',
   connectorsMcpStateOn: 'encendido',
   connectorsMcpStateWaiting: 'pide más de lo que aceptaste',
-  connectorsMcpJail: 'Un conector local corre sin jaula: puede lo mismo que tú.',
+  connectorsMcpJail: 'Un conector local corre sin jaula: puede hacer lo mismo que tú.',
 };
 
 function mail(overrides: Partial<McpConnector> = {}): McpConnector {

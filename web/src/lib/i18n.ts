@@ -28,7 +28,7 @@ export const I18N = {
     connectorsMcpDemand_read_only_lost: '{ $tool } ya no dice que solo lee',
     connectorsMcpDemand_destructive: '{ $tool } ahora dice que puede cambiar algo',
     connectorsMcpDemand_output_trusted: '{ $tool } ya no marca su respuesta como no fiable',
-    connectorsMcpJail: 'Un conector local corre sin jaula: puede lo mismo que tú. Enciéndelo solo si te fías de él.',
+    connectorsMcpJail: 'Un conector local corre sin jaula: puede hacer lo mismo que tú. Enciéndelo solo si te fías de él.',
     connectorsMcpSaveError: 'No se pudo guardar tu respuesta',
     connectorsLoading: 'Cargando…',
     connectorsLoadError: 'No se pudieron cargar los conectores',
