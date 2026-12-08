@@ -1387,7 +1387,6 @@
   display: flex; align-items: center; justify-content: center;
   border-radius: 7px;
 }
-.att-icon { font-size: 15px; line-height: 1; }
 /* Two lines then clipped; the whole name stays reachable through the tooltip. */
 .att-name {
   min-width: 0; flex: 1;
@@ -1431,16 +1430,6 @@
 .upload-note {
   margin-top: 6px; font-size: 11.5px; color: var(--dim, #9ca3af);
 }
-
-/* The tint of an attachment's family (lib/attachments.ts). It colours the square
-   behind the icon, never the whole card: the card is chrome, the family is the
-   file's own colour. */
-.tint-green  { color: var(--green);  background: color-mix(in srgb, var(--green) 16%, transparent); }
-.tint-yellow { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 16%, transparent); }
-.tint-blue   { color: var(--blue);   background: color-mix(in srgb, var(--blue) 16%, transparent); }
-.tint-red    { color: var(--red);    background: color-mix(in srgb, var(--red) 16%, transparent); }
-.tint-accent { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.tint-dim    { color: var(--text-2); background: color-mix(in srgb, var(--text-2) 12%, transparent); }
 
 .input-row {
   display: flex; align-items: flex-end;

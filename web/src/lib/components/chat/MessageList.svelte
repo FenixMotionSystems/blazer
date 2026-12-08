@@ -1080,13 +1080,6 @@
   display: flex; align-items: center; justify-content: center;
   border-radius: 8px;
 }
-.tint-green  { color: var(--green);  background: color-mix(in srgb, var(--green) 16%, transparent); }
-.tint-yellow { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 16%, transparent); }
-.tint-blue   { color: var(--blue);   background: color-mix(in srgb, var(--blue) 16%, transparent); }
-.tint-red    { color: var(--red);    background: color-mix(in srgb, var(--red) 16%, transparent); }
-.tint-accent { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.tint-dim    { color: var(--text-2); background: color-mix(in srgb, var(--text-2) 12%, transparent); }
-
 /* The artifact card's tints (a published file, not a chat attachment). */
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
