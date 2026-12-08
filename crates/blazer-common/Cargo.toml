@@ -22,6 +22,26 @@ tokio-tungstenite.workspace = true
 async-openai.workspace = true
 base64.workspace = true
 image.workspace = true
+# Decoding the audio a person attaches (m4a/AAC, mp3, flac, vorbis, wav) so it
+# can go to a provider as the wav/mp3 it takes. Pure Rust, no ffmpeg and no C
+# library: the same code has to run in the Windows build (see audio_convert).
+# Only the containers audio arrives in are compiled in, not the whole set.
+symphonia = { version = "0.6", default-features = false, features = [
+    "aac",
+    "flac",
+    "isomp4",
+    "mkv",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
+# Symphonia has no Opus decoder, and a C libopus would be a compiler plus a
+# library to build on every platform we ship. This is the pure-Rust RFC 6716
+# decoder, packaged for Symphonia 0.6 from the upstream PR; what a phone's
+# WhatsApp note is (Opus in Ogg) depends on it.
+symphonia-opus = "0.1"
 tracing.workspace = true
 dotenvy.workspace = true
 dirs = "6"

@@ -3,6 +3,10 @@ pub mod accounts;
 pub mod agent_bus;
 pub mod agentsmd;
 pub mod atomic_write;
+/// Turning an attached audio file into the container the provider takes (a
+/// phone's m4a or a WhatsApp ogg becomes a 16 kHz mono WAV). One place, below
+/// every surface — see the module doc.
+pub mod audio_convert;
 pub mod auth;
 pub mod balance;
 pub mod cache_diag;
