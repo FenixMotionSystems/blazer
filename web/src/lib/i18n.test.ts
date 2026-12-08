@@ -78,6 +78,9 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   piecesCapability_youtube: 'YouTube',
   piecesCapability_github: 'GitHub',
   piecesCapability_figma: 'Figma',
+  // The same word in both languages.
+  memoryGeneral: 'General',
+  memoryLocal: 'Local',
 };
 
 /** Keys whose Spanish value is still the English copy and are not justified. */

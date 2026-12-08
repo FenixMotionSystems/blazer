@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
+  import { memoryFileCount, memoryScopeLabel } from '$lib/memoryScopes';
   import { buildMcpServerBody, mcpFormProblem } from '$lib/mcpForm';
   import { mcpNeedsLogin } from '$lib/mcpOAuth';
   import { toasts } from '$lib/stores/toasts.svelte';
@@ -53,15 +54,6 @@
     type SkillEntry,
   } from '$lib/stores/settingsData.svelte';
 
-  const MEMORY_SCOPE_LABELS: Record<string, string> = {
-    managed:   'Gestionada',
-    user:      'Usuario',
-    project:   'Proyecto',
-    local:     'Local',
-    workspace: 'Workspace',
-    platform:  'Plataforma',
-    global:    'Global',
-  };
 
   /** The file open in the editor, if any. Memory is managed from here because
    *  a server surface gives the user no filesystem to reach it with — on the
@@ -192,9 +184,7 @@
   }
 
   function scopeLabel(scope: string): string {
-    return scope.startsWith('project:')
-      ? `Proyecto · ${scope.slice('project:'.length)}`
-      : (MEMORY_SCOPE_LABELS[scope] ?? scope);
+    return memoryScopeLabel(scope, copy);
   }
 
   function enterMemoryScope(scope: string | null) {
@@ -215,7 +205,7 @@
     memoryBusy = true;
     const error = await saveMemoryFile(memoryOpen.scope, memoryOpen.name, memoryDraft);
     memoryBusy = false;
-    memoryMsg = error ? `No se pudo guardar: ${error}` : 'Guardado.';
+    memoryMsg = error ? copy.memorySaveFailed.replace('{error}', String(error)) : copy.memorySaved;
   }
 
   async function deleteOpenMemoryFile() {
@@ -224,7 +214,7 @@
     const error = await deleteMemoryFile(memoryOpen.scope, memoryOpen.name);
     memoryBusy = false;
     if (error) {
-      memoryMsg = `No se pudo borrar: ${error}`;
+      memoryMsg = copy.memoryDeleteFailed.replace('{error}', String(error));
       memoryConfirmDelete = false;
     } else {
       closeMemoryFile();
@@ -503,24 +493,24 @@
 
     {#if activeSection === 'memory' && isServerMode}
       <section class="card">
-        <div class="card-label">Memoria</div>
-        <p class="hint-box" style="margin:0">Ficheros de memoria del servidor, por scope. Pulsa uno para leerlo, editarlo o borrarlo.</p>
+        <div class="card-label">{copy.memoryTitle}</div>
+        <p class="hint-box" style="margin:0">{copy.memoryIntro}</p>
         <div class="field">
-          <label class="flabel">Scopes de memoria</label>
+          <label class="flabel">{copy.memoryGroups}</label>
           {#if settingsData.memoryLoading}
-            <div class="hint-box">Cargando…</div>
+            <div class="hint-box">{copy.loading}</div>
           {:else if settingsData.memoryError}
-            <div class="hint-box" style="color:var(--red)">Error al cargar memoria: {settingsData.memoryError}</div>
+            <div class="hint-box" style="color:var(--red)">{copy.memoryLoadError.replace('{error}', String(settingsData.memoryError))}</div>
           {:else if memoryByScope.length === 0}
-            <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay ficheros de memoria todavía.</div>
+            <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.memoryEmpty}</div>
           {:else}
-            <nav class="mem-crumbs" aria-label="Ruta">
+            <nav class="mem-crumbs" aria-label={copy.memoryPath}>
               <button
                 class="mem-crumb"
                 class:active={!memoryScope}
                 onclick={() => enterMemoryScope(null)}
               >
-                Scopes
+                {copy.memoryAll}
               </button>
               {#if memoryScope}
                 <span class="mem-sep">›</span>
@@ -538,8 +528,7 @@
                       <span class="mem-body">
                         <span class="mem-name">{scopeLabel(scope)}</span>
                         <span class="mem-meta">
-                          {entries.length}
-                          {entries.length === 1 ? 'fichero' : 'ficheros'}
+                          {memoryFileCount(entries.length, copy)}
                         </span>
                       </span>
                       <span class="mem-chev" aria-hidden="true">›</span>
@@ -572,14 +561,14 @@
         {#if memoryOpen}
           <div class="field mem-editor">
             <label class="flabel" for="memory-editor">
-              {memoryOpen.scope} / {memoryOpen.name}
+              {scopeLabel(memoryOpen.scope)} / {memoryOpen.name}
             </label>
             {#if memoryLoadFailed}
               <!-- A failed read and an empty file are identical in a textarea,
                    and saving over the first would destroy it. Say so, and do
                    not offer the button. -->
               <div class="hint-box" style="color:var(--red)">
-                No se pudo leer el fichero. No se guarda para no sobrescribirlo con nada.
+                {copy.memoryReadFailed}
               </div>
             {:else}
               <textarea
@@ -594,17 +583,17 @@
               <button class="preset-btn" onclick={saveOpenMemoryFile} disabled={memoryBusy || memoryLoadFailed}>
                 {memoryBusy ? '…' : 'Guardar'}
               </button>
-              <button class="preset-btn" type="button" onclick={closeMemoryFile}>Cerrar</button>
+              <button class="preset-btn" type="button" onclick={closeMemoryFile}>{copy.memoryClose}</button>
               {#if memoryConfirmDelete}
                 <button class="btn-danger" type="button" onclick={deleteOpenMemoryFile} disabled={memoryBusy}>
-                  Confirmar borrado
+                  {copy.memoryConfirmDelete}
                 </button>
                 <button class="preset-btn" type="button" onclick={() => (memoryConfirmDelete = false)}>
-                  Cancelar
+                  {copy.cancel}
                 </button>
               {:else}
                 <button class="btn-danger" type="button" onclick={() => (memoryConfirmDelete = true)} disabled={memoryBusy}>
-                  Borrar
+                  {copy.memoryDelete}
                 </button>
               {/if}
             </div>
