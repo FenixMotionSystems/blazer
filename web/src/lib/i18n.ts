@@ -277,6 +277,10 @@ export const I18N = {
     reasoningEffortMax: 'Máximo',
     reasoningEffortHint: 'Cuánto "piensa" este modelo concreto antes de responder. Se traduce por provider.',
     toggleTheme: 'Cambiar tema',
+    themeDark: 'Oscuro',
+    themeLight: 'Claro',
+    // El tema del fénix: el nombre propio se queda en español en los dos idiomas.
+    themeFenix: 'Fénix',
     toggleLocale: 'Cambiar idioma',
     // `/btw`: a question off to the side, in a copy that is thrown away.
     aside: 'Margen',
@@ -1385,6 +1389,9 @@ export const I18N = {
     reasoningEffortMax: 'Max',
     reasoningEffortHint: 'How much this specific model "thinks" before answering. Translated per provider.',
     toggleTheme: 'Toggle theme',
+    themeDark: 'Dark',
+    themeLight: 'Light',
+    themeFenix: 'Fenix',
     toggleLocale: 'Switch language',
     // `/btw`: a question off to the side, in a copy that is thrown away.
     aside: 'Aside',

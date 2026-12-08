@@ -4,7 +4,7 @@
   import { tick } from 'svelte';
   import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
   import { recentSessions } from '$lib/sessionTitle';
-import { app, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
+import { app, startNewChat, setPendingAgentSlug, toggleLocale, cycleTheme, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
 import { openConversation, openSettings as showSettings } from '$lib/navigate';
 import { remoteList, startRemoteListSync, stopRemoteListSync, setRemoteCopyArchived, confirmDeleteRemoteCopy } from '$lib/stores/remote.svelte';
 import { copyActionsFor } from '$lib/remote/copies';
@@ -42,6 +42,12 @@ import MarqueeText from './ui/MarqueeText.svelte';
 
   // Coder available unless server explicitly reports it can't (only when connected)
   const copy = $derived(copyFor(app.locale));
+
+  // The theme button shows the theme it is in and names it in the tooltip; the
+  // click walks to the next one (dark → light → Fenix → dark).
+  const themeLabel = $derived(
+    app.theme === 'fenix' ? copy.themeFenix : app.theme === 'light' ? copy.themeLight : copy.themeDark
+  );
 
   const coderAvailable = $derived(
     isServerConnectionMode(conn.config) &&
@@ -852,14 +858,19 @@ import MarqueeText from './ui/MarqueeText.svelte';
       <div class="user-name">{app.githubAccounts[0]?.login ?? copy.localUser}</div>
       <div class="user-sub">{connLabel()}</div>
     </div>
-    <!-- Theme toggle (sun / moon) -->
+    <!-- Theme: the icon is the theme in use (moon, sun, phoenix flame) and the
+         click walks to the next one. -->
     <button
       class="gear-btn full-only"
-      aria-label="Toggle theme"
-      title={copy.toggleTheme}
-      onclick={() => app.theme = app.theme === 'dark' ? 'light' : 'dark'}
+      aria-label={copy.toggleTheme}
+      title={`${copy.toggleTheme} · ${themeLabel}`}
+      onclick={cycleTheme}
     >
-      {#if app.theme === 'dark'}
+      {#if app.theme === 'fenix'}
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path d="M8 16c3.314 0 5.5-2.16 5.5-5.06 0-2.07-1.24-3.83-2.4-5.2a.42.42 0 0 0-.72.19c-.13.77-.44 1.5-.93 1.99-.3-2.4-1.5-4.6-3.32-5.9a.44.44 0 0 0-.68.42c.07 1.53-.4 2.9-1.3 4.16C3.28 7.85 2.5 9.36 2.5 10.94 2.5 13.84 4.686 16 8 16m0-1a2.5 2.5 0 0 1-2.5-2.5c0-.94.4-1.7.94-2.4.34-.45.72-.86 1.08-1.34.32.9.95 1.66 1.5 2.2a2.5 2.5 0 0 1-1.02 4.04"/>
+        </svg>
+      {:else if app.theme === 'light'}
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M8 11a3 3 0 1 1 0-6 3 3 0 0 1 0 6m0 1a4 4 0 1 0 0-8 4 4 0 0 0 0 8M8 0a.5.5 0 0 1 .5.5v2a.5.5 0 0 1-1 0v-2A.5.5 0 0 1 8 0m0 13a.5.5 0 0 1 .5.5v2a.5.5 0 0 1-1 0v-2A.5.5 0 0 1 8 13m8-5a.5.5 0 0 1-.5.5h-2a.5.5 0 0 1 0-1h2a.5.5 0 0 1 .5.5M3 8a.5.5 0 0 1-.5.5h-2a.5.5 0 0 1 0-1h2A.5.5 0 0 1 3 8m10.657-5.657a.5.5 0 0 1 0 .707l-1.414 1.415a.5.5 0 1 1-.707-.708l1.414-1.414a.5.5 0 0 1 .707 0m-9.193 9.193a.5.5 0 0 1 0 .707L3.05 13.657a.5.5 0 0 1-.707-.707l1.414-1.414a.5.5 0 0 1 .707 0m9.193 2.121a.5.5 0 0 1-.707 0l-1.414-1.414a.5.5 0 0 1 .707-.707l1.414 1.414a.5.5 0 0 1 0 .707M4.464 4.465a.5.5 0 0 1-.707 0L2.343 3.05a.5.5 0 1 1 .707-.707l1.414 1.414a.5.5 0 0 1 0 .708"/>
         </svg>
