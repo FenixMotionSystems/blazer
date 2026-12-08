@@ -23,7 +23,6 @@ import {
   openCoderJob,
 } from './app.svelte';
 import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, discardReplyInFlight, forgetCatchup, rememberCatchup, settleBackgroundToolCall, takeCatchup, type PendingCatchups } from '$lib/streamResume';
-import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
 import { pendingQuestionFromProgressLine } from '$lib/chat/coderMessages';
@@ -2324,17 +2323,14 @@ function handleMessage(msg: Record<string, unknown>): void {
         : [];
       replaceChatSessions(sessions);
       if (_pendingInitialSessionLoad) {
-        // A temporary chat is never listed: reopen it by id if one was open.
-        const temporary = typeof localStorage === 'undefined'
-          ? null
-          : temporaryChatToReopen(localStorage, sessions.map((session) => session.id));
         // The address this tab was opened on wins over the one it remembers: a
-        // shared link has to land on the conversation it names (lote 157).
+        // shared link has to land on the conversation it names (lote 157). A
+        // temporary chat is NOT reopened from memory: it dies with the reload
+        // (design 09-12, see temporaryChatResume.ts). One that is still in the
+        // pane is already there, so there is nothing to ask the server for.
         const asked = [_wantedSessionId, app.activeChatId]
           .find((id): id is string => Boolean(id) && sessions.some((session) => session.id === id));
-        if (temporary) {
-          requestLoadSession(temporary);
-        } else if (asked) {
+        if (asked) {
           requestLoadSession(asked);
         }
       }
@@ -2630,13 +2626,6 @@ function handleMessage(msg: Record<string, unknown>): void {
             app.locale,
           ),
         );
-        break;
-      }
-      // The temporary chat remembered across a reload was swept by the server.
-      if (
-        typeof localStorage !== 'undefined'
-        && forgetIfMissingTemporaryChat(localStorage, (msg.message as string) ?? '')
-      ) {
         break;
       }
       // A queued message reached the server after the turn had ended. Not an

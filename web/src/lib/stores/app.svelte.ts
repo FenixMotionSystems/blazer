@@ -9,7 +9,10 @@ import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
 import { keepLocalIds } from '$lib/chat/reloadedTurns';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
-import { activeChatMemory, rememberTemporaryChat } from '$lib/temporaryChatResume';
+import {
+  chatIdOutsideTheTab,
+  forgetTemporaryChatSlot,
+} from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
@@ -143,6 +146,10 @@ function seedMessagesMap(records: PersistedChatSession[]): Record<string, ChatMe
 const persistedSessions = loadPersistedChatSessions();
 const persistedMessages = seedMessagesMap(persistedSessions);
 const initialActiveChatId = loadActiveChatId(persistedSessions);
+// A temporary conversation lives as long as this tab does (design 09-12), so
+// the slot the previous build kept for it is swept before anything reads it. An
+// id of one that survived the page is an id the next temporary would write into.
+if (typeof localStorage !== 'undefined') forgetTemporaryChatSlot(localStorage);
 
 // Single reactive object — property mutation works fine from any component
 export const app = $state({
@@ -581,19 +588,16 @@ export function reportFromMessages(): string | null {
 
 function persistActiveChatId(): void {
   if (typeof localStorage === 'undefined') return;
-  // A temporary conversation lives in its own slot and never in the active one,
-  // and the two flags that can say "temporary" have to agree (see
-  // `activeChatMemory`).
-  const memory = activeChatMemory({
+  // A temporary conversation is not named anywhere outside this tab: it dies
+  // with the page, so its id in this slot only arms the next one to be written
+  // under it (see `chatIdOutsideTheTab`).
+  const id = chatIdOutsideTheTab({
     activeChatId: app.activeChatId,
     incognito: app.incognito,
-    ephemeralSessionIds: app.chatSessions
-      .filter((session) => session.ephemeral)
-      .map((session) => session.id),
+    sessions: app.chatSessions,
   });
-  rememberTemporaryChat(localStorage, memory.temporaryChatId);
-  if (memory.activeChatId) {
-    localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, memory.activeChatId);
+  if (id) {
+    localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, id);
   } else {
     localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
   }
@@ -686,7 +690,6 @@ export function updateActiveChatSession(): void {
   const sessionId = app.activeChatId ?? crypto.randomUUID();
   const existing = app.chatSessions.find((session) => session.id === sessionId);
   const summary = buildSessionSummary(sessionId, meaningfulMessages, existing);
-
   app.activeChatId = sessionId;
   app.chatMessages[sessionId] = cloneMessages(app.messages);
   // Incognito sessions are listed in the sidebar in-memory (so you can navigate
@@ -853,7 +856,10 @@ export function showServerChatSession(id: string): void {
   app.researchCard = null;
   app.incognito = Boolean(app.chatSessions.find((session) => session.id === id)?.ephemeral);
   app.isGenerating = app.generatingSessions.has(id);
-  persistActiveChatId();
+  // Deliberately no memory write: naming a conversation is not yet knowing what
+  // it is. The address says which one this is (lote 157) and `session_loaded`
+  // says it back; writing it here is how the id of a temporary was remembered as
+  // an ordinary chat and survived the reload (Javiju, 09-12).
 }
 
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {

@@ -21,6 +21,7 @@
   import { design } from '$lib/stores/design.svelte';
   import { accentFor, fontStepCss } from '$lib/design';
   import { isStaleChunkError, reloadForStaleClient } from '$lib/staleClient';
+  import { chatIdOutsideTheTab } from '$lib/temporaryChatResume';
 
   let { children } = $props();
 
@@ -74,7 +75,14 @@
     const asked = app.modal?.type === 'settings' ? app.modal.section : undefined;
     return viewFromState({
       mode: app.mode,
-      activeChatId: app.activeChatId,
+      // A temporary conversation has no address: it dies with the tab, so
+      // naming it in the bar only gives the next reload an id to open — and the
+      // next temporary a transcript to write into (design 09-12, Javiju).
+      activeChatId: chatIdOutsideTheTab({
+        activeChatId: app.activeChatId,
+        incognito: app.incognito,
+        sessions: app.chatSessions,
+      }),
       activeJobId: app.activeJobId,
       activeRemoteId: app.activeRemoteId,
       settingsSection:

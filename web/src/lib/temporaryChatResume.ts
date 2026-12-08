@@ -1,54 +1,94 @@
-// A temporary chat is not in the server's session list, so after a reload the
-// page had no way back to it. The server keeps it for a day after its last
-// activity (it used to delete it, mid-work, as soon as the socket closed:
-// 2026-10-31), so the page remembers the open one and asks for it again.
-// Only the id is stored, never the conversation.
+// Una conversación temporal (incógnito) vive lo que vive la pestaña: puedes
+// tener varias a la vez, salen en «Recientes» y te mueves entre ellas y las
+// guardadas sin perderlas, pero recargar la página las olvida — pantalla, barra
+// de direcciones y memoria (diseño 09-12).
+//
+// El servidor sí las guarda, marcadas `ephemeral` y fuera de la lista y del
+// índice, un día después de su última actividad. Por eso la página es la que
+// tiene que asegurarse de que no queda nada de una: un id suyo que sobreviva a
+// la recarga acaba recibiendo el primer turno de la siguiente, y el servidor
+// pone las palabras de hoy debajo del transcript de ayer (el «empalme» que
+// contó Javiju el 09-12; la cadena, en temporaryChatResume.test.ts).
+//
+// Antes de esto la compilación guardaba el id de la temporal abierta y la
+// reabría al recargar, que era cómo una conversación sobrevivía a la pestaña.
 
 const TEMPORARY_CHAT_STORAGE_KEY = 'blazer_active_temporary_chat_v1';
 
 type IdStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-/** Remember the temporary chat on screen, or forget it with `null`. */
-export function rememberTemporaryChat(storage: IdStorage, id: string | null): void {
-  if (id) {
-    storage.setItem(TEMPORARY_CHAT_STORAGE_KEY, id);
-  } else {
-    storage.removeItem(TEMPORARY_CHAT_STORAGE_KEY);
-  }
-}
-
-/** The temporary chat to load after a reload, unless the list already has it. */
-export function temporaryChatToReopen(storage: IdStorage, listedIds: string[]): string | null {
-  const id = storage.getItem(TEMPORARY_CHAT_STORAGE_KEY);
-  if (!id || listedIds.includes(id)) return null;
-  return id;
+/** Sweep the slot the previous build left behind.
+ *
+ *  Nothing reads it any more: the id of a temporary conversation is not worth
+ *  keeping outside the page. It is removed on load so an upgraded tab does not
+ *  start with one already written. */
+export function forgetTemporaryChatSlot(storage: IdStorage): void {
+  storage.removeItem(TEMPORARY_CHAT_STORAGE_KEY);
 }
 
 /**
- * What the page remembers about the conversation on screen, from BOTH places
- * that can call it temporary: the incognito flag (what the composer draws) and
- * the session's own `ephemeral` mark (what the sidebar and the server know).
+ * The id of the open conversation as it may be written OUTSIDE this tab: the
+ * memory slot and the address bar. `null` for a temporary one.
  *
- * Reading only the flag is how a temporary conversation came back after a
- * reload as an ORDINARY chat: its id was written to the active-chat slot, and
- * the next load opened it with the flag off and no session row behind it — the
- * header fell back to «Nueva conversación», the Incognito button was gone
- * (`activeChatId` was not null) and the next turn was written into the
- * temporary conversation's id (Ember, 08-12 21:10). Two fields say the same
- * thing, so the answer is the OR of them, and only one of the two slots is
- * ever written.
+ *  Two places can call a conversation temporary — the incognito flag (what the
+ *  composer draws) and the session's own `ephemeral` mark (what the sidebar and
+ *  the server know) — and reading only the flag is how a temporary ended up in
+ *  `blazer_active_chat_id_v1`: the next load opened it with the flag off and no
+ *  row behind it (Ember, 08-12). Two fields say the same thing, so the answer is
+ *  the OR of them.
+ *
+ *  The address is the other half: `/chat/<id>` survives a reload, so naming a
+ *  temporary there is exactly what made one survive the page (Javiju, 09-12).
  */
-export function activeChatMemory(input: {
+export function chatIdOutsideTheTab(input: {
   activeChatId: string | null;
   incognito: boolean;
-  ephemeralSessionIds: readonly string[];
-}): { activeChatId: string | null; temporaryChatId: string | null } {
+  sessions: readonly { id: string; ephemeral?: boolean }[];
+}): string | null {
   const id = input.activeChatId?.trim() || null;
-  const temporary =
-    id !== null && (input.incognito || input.ephemeralSessionIds.includes(id));
-  return temporary
-    ? { activeChatId: null, temporaryChatId: id }
-    : { activeChatId: id, temporaryChatId: null };
+  if (!id) return null;
+  const temporary = input.incognito || input.sessions.some(
+    (session) => session.id === id && session.ephemeral,
+  );
+  return temporary ? null : id;
+}
+
+/**
+ * The conversation a turn may be written into, or `null` when this tab has to
+ * mint a new one.
+ *
+ *  A temporary conversation exists in this tab and nowhere else, so an id with
+ *  no row and no transcript here is not ours: it is what a reload left in the
+ *  active slot, or a link someone pasted. Writing into it puts today's words
+ *  under that transcript — the server saves them there because the id is all it
+ *  gets. A saved conversation is named as it always was, even before its row
+ *  arrives (a shared link lands on the id the address names).
+ */
+export function chatIdForTurn(input: {
+  activeChatId: string | null;
+  incognito: boolean;
+  knownIds: readonly string[];
+}): string | null {
+  const id = input.activeChatId?.trim() || null;
+  if (!id) return null;
+  if (!input.incognito) return id;
+  return input.knownIds.includes(id) ? id : null;
+}
+
+/**
+ * True when the server just described a temporary conversation this tab never
+ * had: a `session_loaded` for one must be dropped instead of adopted.
+ *
+ *  The server keeps the file for a day, so the answer can arrive for the address
+ *  a reload left behind or for a link someone pasted. Loading it is what put one
+ *  reload's transcript in front of the next one's words.
+ */
+export function isLeftoverTemporaryChat(input: {
+  ephemeral: boolean;
+  id: string;
+  knownIds: readonly string[];
+}): boolean {
+  return input.ephemeral && !input.knownIds.includes(input.id);
 }
 
 /** Whether «Incógnito» is offered here: a conversation with nothing in it yet
@@ -74,15 +114,4 @@ export function incognitoAvailable(state: {
   const saved = state.sessions.find((session) => session.id === id);
   if (!saved) return true;
   return Boolean(saved.ephemeral) || (saved.messageCount ?? 0) === 0;
-}
-
-/**
- * True when `message` is the server saying the remembered temporary chat is
- * gone (swept after a day): it is forgotten and the error is not worth showing.
- */
-export function forgetIfMissingTemporaryChat(storage: IdStorage, message: string): boolean {
-  const id = storage.getItem(TEMPORARY_CHAT_STORAGE_KEY);
-  if (!id || message !== `Session '${id}' not found`) return false;
-  storage.removeItem(TEMPORARY_CHAT_STORAGE_KEY);
-  return true;
 }
