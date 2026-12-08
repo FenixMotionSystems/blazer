@@ -2,16 +2,21 @@
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import { modelsOfKind, type ListedKind, type ProviderModelData } from '$lib/modelCatalog';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   let {
     provider = $bindable(''),
     workload = '',
+    kind = 'chat',
     value = $bindable(''),
     candidateModels = [],
   }: {
     provider: string;
     workload: string;
+    /** What the task behind this field needs: a title model chats, the ear
+     *  listens. Only models of that kind are offered. */
+    kind?: ListedKind;
     value: string;
     candidateModels: Array<{ id: string; vision?: boolean; context?: number }>;
   } = $props();
@@ -25,6 +30,8 @@
   let liveError = $state('');
   let source = $state<'catalog' | 'live' | 'manual'>('catalog');
   let showCustom = $state(false);
+  /** «Mostrar todos»: the way out when the kind the server resolved is wrong. */
+  let showAllModels = $state(false);
 
   const catalogModels = $derived(
     visionOnly
@@ -32,9 +39,22 @@
       : candidateModels
   );
 
-  const displayModels = $derived(
+  /** The provider as the server describes it, so the kind of every id is the
+   *  one the picker's modal would show — the same table, not another one. */
+  const providerData = $derived<ProviderModelData>(
+    conn.backend?.providers.find((entry) => entry.id === provider) ?? { id: provider }
+  );
+
+  /** Every id that could be offered, before the kind is asked. */
+  const offeredModels = $derived(
     catalogModels.length > 0 ? catalogModels.map((m) => m.id) : liveModels
   );
+
+  const matchingModels = $derived(modelsOfKind(providerData, offeredModels, kind));
+
+  const hiddenCount = $derived(offeredModels.length - matchingModels.length);
+
+  const displayModels = $derived(showAllModels ? offeredModels : matchingModels);
 
   const effectiveSource = $derived(
     catalogModels.length > 0 ? 'catalog' : liveModels.length > 0 ? 'live' : 'manual'
@@ -132,6 +152,22 @@
       ✕
     </button>
   {/if}
+
+  <!-- The way out: a model whose resolved kind is wrong is still one the person
+       can pick, instead of a field that cannot name it. -->
+  {#if hiddenCount > 0}
+    <button
+      class="mp-show-all"
+      class:is-on={showAllModels}
+      type="button"
+      aria-pressed={showAllModels}
+      title={copy.showAllModelsHint}
+      onclick={() => { showAllModels = !showAllModels; }}
+    >
+      {copy.showAllModels}
+      <span class="mp-count">{hiddenCount}</span>
+    </button>
+  {/if}
 </div>
 
 {#if liveError}
@@ -145,6 +181,33 @@
     gap: 6px;
     flex: 1;
     min-width: 0;
+    flex-wrap: wrap;
+  }
+  /* Quiet while it hides the whisper, tinted while it does not, and carrying
+     the count it is hiding so the list never looks short. */
+  .mp-show-all {
+    flex: 0 0 100%;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    font-size: 10.5px;
+    color: var(--text-3);
+    cursor: pointer;
+    text-align: left;
+  }
+  .mp-show-all:hover { color: var(--text); }
+  .mp-show-all.is-on { color: var(--accent); }
+  .mp-count {
+    min-width: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    font-size: 9.5px;
+    text-align: center;
   }
   .mp-wrap :global(.select-wrap),
   .mp-wrap :global(.finput) {

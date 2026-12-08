@@ -2,6 +2,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { formatModelLabel } from '$lib/modelLabel';
+  import { modelsOfKind } from '$lib/modelCatalog';
   import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos, fetchProjects, startCoderLaunch } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
@@ -41,12 +42,19 @@
     backendProviders.find(p => p.id === providerId) ?? null
   );
 
-  const availableModels = $derived(activeBackendProvider?.models ?? []);
+  // Only what can hold a coder job: a provider's image generator, ear or
+  // embedding model is not a model that can take a job (08-12).
+  const availableModels = $derived(
+    activeBackendProvider
+      ? modelsOfKind(activeBackendProvider, activeBackendProvider.models ?? [], 'chat')
+      : []
+  );
 
   // Auto-fill model when provider changes
   $effect(() => {
     if (activeBackendProvider) {
-      model = activeBackendProvider.activeModel || activeBackendProvider.models[0] || '';
+      const active = activeBackendProvider.activeModel;
+      model = active && availableModels.includes(active) ? active : availableModels[0] || '';
     } else {
       model = '';
     }

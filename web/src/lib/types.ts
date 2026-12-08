@@ -110,9 +110,9 @@ export interface BackendProvider {
    *  models.dev does not know). */
   modelPricing?: Record<string, { input?: number; output?: number }>;
   /** Every advertised model's resolved kind (`chat`, `image`, `video`, `speech`,
-   *  `embedding`) — catalogue entry, override or built-in default. Note that
-   *  `chat` is also what a model nobody describes resolves to, so the model
-   *  picker only trusts a non-chat value here. */
+   *  `embedding`, `transcription`) — catalogue entry, override or built-in
+   *  default. Note that `chat` is also what a model nobody describes resolves
+   *  to, so the model picker only trusts a non-chat value here. */
   modelTypes?: Record<string, string>;
   /** llama-server slots reserved for conversations, as configured on the
    *  server. Empty means "nothing reserved" (the historical behaviour). */
