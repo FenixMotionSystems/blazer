@@ -68,6 +68,57 @@ pub(crate) fn tool_result_failed(precomputed_is_error: bool, result: &str) -> bo
     precomputed_is_error || result.starts_with("Error: ")
 }
 
+/// Whether an attachment travels as a media PART the provider has to decode
+/// (audio, video) instead of a picture, which has its own retry in the client.
+fn is_audio_or_video(mime_type: &str) -> bool {
+    mime_type.starts_with("audio/") || mime_type.starts_with("video/")
+}
+
+/// The name the person knows the file by: the last segment of its path.
+fn file_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// What the model reads where a media part it never received used to be.
+///
+/// In Spanish, like this module's other host notes: the reader is the model and
+/// the rest of the transcript is not translated either (see
+/// [`STOPPED_TURN_MARKER`]). It carries the path so the model can still reach
+/// the file with a tool instead of asking for it again.
+fn refused_media_note(att: &blazer_common::llm::ImageAttachment) -> String {
+    let word = if att.mime_type.starts_with("video/") {
+        "El vídeo"
+    } else {
+        "El audio"
+    };
+    format!(
+        "[{word} «{}» ({}, {}) no se envió al modelo: el proveedor no acepta ese formato. El archivo sigue en esa ruta.]",
+        file_name_of(&att.path),
+        att.mime_type,
+        att.path
+    )
+}
+
+/// What the person reads when one of their attachments stayed out of the turn:
+/// which file, in which format, and that the conversation goes on without it.
+fn refused_media_notice(dropped: &[(String, String)]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(dropped.len());
+    for (name, mime_type) in dropped {
+        let word = if mime_type.starts_with("video/") {
+            "El vídeo"
+        } else {
+            "El audio"
+        };
+        parts.push(format!(
+            "{word} «{name}» no se pudo enviar al modelo (formato {mime_type}); sigo sin él."
+        ));
+    }
+    parts.join(" ")
+}
+
 /// Shows a call the turn decided not to run as an outcome, with the reason.
 /// It is deliberately not a `ToolRequest`: a client that runs tools treats a
 /// request as permission to run, so a refused call must never be sent as one.
@@ -503,6 +554,56 @@ impl Agent {
             .await;
     }
 
+    /// Take out of the history the media a provider will not read — the audio
+    /// clips and the videos — and leave a note where each one was, so the model
+    /// knows the file exists and why it is not in front of it.
+    ///
+    /// Images are NOT touched here: a provider that cannot decode one already
+    /// has its own retry inside the client (`is_bad_image_error`), which drops
+    /// just that picture and keeps vision on. This is the other half of the same
+    /// principle — a refused attachment never ends the turn — for the media that
+    /// travels as `input_audio`/`video_url`, where nothing was retried before:
+    /// an m4a from a phone failed every turn and «Reintentar» sent it again
+    /// (09-12).
+    ///
+    /// Returns the files it dropped, as `(file name, mime type)`, so the caller
+    /// can tell the person which one was and in which format.
+    fn drop_refused_media(&mut self) -> Vec<(String, String)> {
+        let mut dropped: Vec<(String, String)> = Vec::new();
+        for message in self.history.iter_mut() {
+            if message.images.is_empty() {
+                continue;
+            }
+            let (refused, kept): (Vec<_>, Vec<_>) = message
+                .images
+                .iter()
+                .cloned()
+                .partition(|att| is_audio_or_video(&att.mime_type));
+            if refused.is_empty() {
+                continue;
+            }
+            let notes: Vec<String> = refused.iter().map(refused_media_note).collect();
+            for att in &refused {
+                dropped.push((file_name_of(&att.path), att.mime_type.clone()));
+            }
+            message.images = kept;
+            if !message.content.trim().is_empty() {
+                message.content.push_str("\n\n");
+            }
+            message.content.push_str(&notes.join("\n"));
+        }
+        // The anchor keeps a copy of the turn's opening message, and
+        // `finish_wire_turn` writes the wire only while it still matches what
+        // the model was sent. Leaving the old copy there would skip the write
+        // and the session would keep a turn whose wire still had the audio.
+        if let Some((mark, _)) = self.wire_turn_anchor.clone() {
+            if let Some(updated) = self.history.get(mark).cloned() {
+                self.wire_turn_anchor = Some((mark, updated));
+            }
+        }
+        dropped
+    }
+
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
@@ -582,6 +683,12 @@ impl Agent {
         let mut last_image_report: blazer_common::image_limits::TrimmedImages;
         let mut last_request_body_bytes: u64;
         let mut image_budget_notice_sent = false;
+        // A media attachment the provider refused (an audio format it cannot
+        // decode) is dropped from the history and asked for once more. One try
+        // per turn: a provider that refuses the words as well has to be able to
+        // end the turn, and a file that is not the problem must not be dropped
+        // twice.
+        let mut refused_media_retry = false;
         // The weight was the text, not the images: one ordinary summary per
         // turn, and whether it actually ran (a turn whose history is already
         // inside its kept tail has nothing to compact).
@@ -1767,6 +1874,35 @@ impl Agent {
                                     .await;
                                 let _ = self.set_state(AgentState::Error { message: text }).await;
                                 return Ok(());
+                            }
+                            // An attachment the provider will not read — an
+                            // audio clip in a format it does not decode, a video
+                            // type it does not take — is about the FILE, not
+                            // about the turn: the same words go out once more
+                            // with it taken out and a note in its place, and the
+                            // person is told which one and in which format
+                            // (09-12: an m4a from a phone failed every turn and
+                            // «Reintentar» sent the same file again).
+                            if !refused_media_retry
+                                && blazer_common::provider_error::refuses_media(&message)
+                            {
+                                let dropped = self.drop_refused_media();
+                                if !dropped.is_empty() {
+                                    refused_media_retry = true;
+                                    let text = refused_media_notice(&dropped);
+                                    tracing::warn!(
+                                        target: "blazer::provider",
+                                        attachments = ?dropped,
+                                        error = %message,
+                                        "the provider refused a media attachment; asking again without it"
+                                    );
+                                    self.host_rx = host_rx;
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::SkillNotice { text })
+                                        .await;
+                                    continue 'turn;
+                                }
                             }
                             if crate::agent::should_compact_and_retry(
                                 kind,
@@ -6198,6 +6334,109 @@ pub(crate) mod native_loop_tests {
         assert!(
             !error.contains("usage_limit_reached"),
             "the JSON does not reach the screens: {error}"
+        );
+    }
+
+    /// 09-12: un audio del móvil (m4a) que el proveedor no sabe leer rompía el
+    /// turno entero, y la tarjeta de error ofrecía «Reintentar», que reenviaba
+    /// el mismo adjunto y volvía a fallar: no había forma de seguir sin él.
+    /// Un adjunto que el proveedor rechaza se aparta —queda una nota en su
+    /// lugar— y el turno sigue UNA vez sin él, diciendo qué archivo era.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_audio_the_provider_refuses_does_not_end_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("nota-de-voz.m4a");
+        std::fs::write(&audio, b"\x00\x00\x00\x20ftypM4A fake aac payload").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Error {
+                message: r#"HTTP 400: {"error":{"message":"Invalid input_audio format: m4a is not supported","type":"invalid_request_error"}}"#.into(),
+            }],
+            vec![
+                StreamEvent::Token {
+                    content: "te leo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("audio-rechazado".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent
+            .run_with_images(
+                "resume esta nota de voz".into(),
+                vec![blazer_common::llm::ImageAttachment {
+                    path: audio.to_string_lossy().into_owned(),
+                    mime_type: "audio/mp4".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "asked once more, without the audio"
+        );
+        let second = provider.inputs.lock().unwrap()[1].clone();
+        assert!(
+            second
+                .messages
+                .iter()
+                .all(|m| m.images.iter().all(|i| !i.mime_type.starts_with("audio/"))),
+            "the retried request carries no audio: {:?}",
+            second
+                .messages
+                .iter()
+                .flat_map(|m| m.images.iter().map(|i| i.path.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            second.messages.iter().any(|m| m.content.contains("nota-de-voz.m4a")
+                && m.content.contains("audio/mp4")),
+            "the model is told which file stayed out: {:?}",
+            second
+                .messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+        );
+        let notice = seen
+            .iter()
+            .find_map(|m| match m {
+                AgentMessage::SkillNotice { text } if text.contains("nota-de-voz.m4a") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("the person is told which attachment broke: {seen:?}");
+        assert!(
+            notice.contains("audio/mp4"),
+            "the notice names the format: {notice}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|m| matches!(m, AgentMessage::Error { .. })),
+            "the turn goes on without it: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|m| matches!(m, AgentMessage::ResponseChunk(text) if text.contains("te leo"))),
+            "the answer arrives: {seen:?}"
         );
     }
 
