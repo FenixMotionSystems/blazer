@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::RwLock;
 
 use blazer_common::llm::{
-    create_provider, fetch_openai_compat_models, fetch_openai_compat_models_with_context,
+    create_provider, fetch_openai_compat_model_listing, fetch_openai_compat_models,
     DirectProviderCatalogEntry, LlmProvider, ProviderModelsHttpError, DIRECT_PROVIDER_PRESETS,
 };
 use blazer_common::file_stamp::file_stamp;
@@ -2694,8 +2694,9 @@ impl BackendManager {
         // install models.dev's figure for the PAID OpenAI API (1 050 000), so a
         // 272k conversation believed it had room, the bar lied by 2-4x and
         // compaction could not fire before the subscription refused the turn.
-        let (fetched_models, declared_contexts) =
-            fetch_openai_compat_models_with_context(&provider_handle).await?;
+        let listing = fetch_openai_compat_model_listing(&provider_handle).await?;
+        let (fetched_models, declared_contexts, declared_models) =
+            (listing.models, listing.contexts, listing.declared);
         let published = record_published_prices(&provider_id, &provider_handle).await;
 
         let refreshed_config = {
@@ -2714,6 +2715,7 @@ impl BackendManager {
             for (model, window) in declared_contexts {
                 runtime.config.model_context_sizes.insert(model, window);
             }
+            apply_declared_models(&mut runtime.config, &declared_models);
             fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
             runtime.config.clone()
@@ -4129,6 +4131,32 @@ fn same_model(a: &str, b: &str) -> bool {
 /// A local runtime is the case the additive merge was written for: llama.cpp
 /// answers with whatever is loaded right now, so a narrow answer must not
 /// delete a fallback the file declares.
+/// What the provider's own `/models` declares per model (OpenRouter's
+/// `architecture.input_modalities` and `supported_parameters`), written before
+/// the models.dev gap fill so the catalogue only fills what the provider did
+/// not say. A model newer than the catalogue (muse-ember-1.1, 08-12) used to
+/// show only an eye in the picker. The person's own values still win:
+/// `apply_model_overrides` runs at the end of the fill.
+fn apply_declared_models(
+    config: &mut LlmConfig,
+    declared: &std::collections::BTreeMap<String, blazer_common::llm::DeclaredModel>,
+) {
+    for (model, data) in declared {
+        if let Some(inputs) = &data.input_modalities {
+            config
+                .model_vision_support
+                .insert(model.clone(), inputs.iter().any(|input| input == "image"));
+            config.model_input_modalities.insert(model.clone(), inputs.clone());
+        }
+        if let Some(tools) = data.tool_call {
+            config.model_tool_call.insert(model.clone(), tools);
+        }
+        if let Some(reasoning) = data.reasoning {
+            config.model_reasoning_support.insert(model.clone(), reasoning);
+        }
+    }
+}
+
 fn models_after_refresh(config: &LlmConfig, fetched: Vec<String>) -> Vec<String> {
     if config.source != ProviderSource::Cloud {
         return merge_fetched_models(config.models.clone(), fetched, &config.removed_models);
@@ -4162,6 +4190,25 @@ fn dedupe_models(models: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn what_openrouter_declares_lands_in_the_models_data() {
+        let mut config = LlmConfig::default();
+        let declared = std::collections::BTreeMap::from([(
+            "meta/muse-ember-1.1:free".to_string(),
+            blazer_common::llm::DeclaredModel {
+                input_modalities: Some(["text", "image", "audio"].map(String::from).to_vec()),
+                tool_call: Some(true),
+                reasoning: Some(true),
+            },
+        )]);
+        apply_declared_models(&mut config, &declared);
+        let id = "meta/muse-ember-1.1:free";
+        assert_eq!(config.model_input_modalities[id], ["text", "image", "audio"].map(String::from).to_vec());
+        assert_eq!(config.model_vision_support.get(id), Some(&true));
+        assert_eq!(config.model_tool_call.get(id), Some(&true));
+        assert_eq!(config.model_reasoning_support.get(id), Some(&true));
+    }
 
     // Serializes the env-var mutation below so parallel tests don't race on
     // the shared AuthStore path.

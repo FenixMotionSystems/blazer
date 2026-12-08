@@ -3106,6 +3106,35 @@ pub struct OpenAiCompatModelEntry {
     /// is dropped by the conversion below instead of failing the whole list.
     #[serde(default)]
     pub context_length: Option<u64>,
+    /// OpenRouter: `architecture.input_modalities` (`text`, `image`, `audio`…).
+    #[serde(default)]
+    pub architecture: Option<OpenAiCompatArchitecture>,
+    /// OpenRouter: the request parameters the model takes (`tools`,
+    /// `reasoning`…). Its presence is what makes an absent `tools` a «no».
+    #[serde(default)]
+    pub supported_parameters: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct OpenAiCompatArchitecture {
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
+}
+
+/// What a `/models` answer says about one model beyond its id and window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredModel {
+    pub input_modalities: Option<Vec<String>>,
+    pub tool_call: Option<bool>,
+    pub reasoning: Option<bool>,
+}
+
+/// A `/models` answer: the ids, the windows and what each model declares.
+#[derive(Debug, Clone, Default)]
+pub struct ModelListing {
+    pub models: Vec<String>,
+    pub contexts: std::collections::BTreeMap<String, u32>,
+    pub declared: std::collections::BTreeMap<String, DeclaredModel>,
 }
 
 /// A provider answered `/models` with a non-success HTTP status. Kept as a
@@ -3148,17 +3177,22 @@ impl std::error::Error for ProviderModelsHttpError {}
 pub async fn fetch_openai_compat_models_with_context(
     config: &ProviderConfig,
 ) -> Result<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
-    let (models, contexts) = fetch_models_inner(config).await?;
-    Ok((models, contexts))
+    let listing = fetch_models_inner(config).await?;
+    Ok((listing.models, listing.contexts))
+}
+
+/// Everything a `/models` answer says: ids, windows, and what each model
+/// declares it takes and supports (OpenRouter's `architecture` and
+/// `supported_parameters`).
+pub async fn fetch_openai_compat_model_listing(config: &ProviderConfig) -> Result<ModelListing> {
+    fetch_models_inner(config).await
 }
 
 pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<String>> {
-    Ok(fetch_models_inner(config).await?.0)
+    Ok(fetch_models_inner(config).await?.models)
 }
 
-async fn fetch_models_inner(
-    config: &ProviderConfig,
-) -> Result<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
+async fn fetch_models_inner(config: &ProviderConfig) -> Result<ModelListing> {
     let url = openai_compat_models_url(&config.base_url)?;
     let http = build_llm_http_client();
     let mut request = http.get(&url);
@@ -3198,23 +3232,22 @@ async fn fetch_models_inner(
     let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body)
         .with_context(|| format!("invalid /models response from {}", url))?;
 
-    let (models, contexts) = models_and_windows(parsed);
+    let listing = model_listing(parsed);
 
-    if models.is_empty() {
+    if listing.models.is_empty() {
         return Err(anyhow!("provider returned no models"));
     }
 
-    Ok((models, contexts))
+    Ok(listing)
 }
 
 /// The ids a `/models` answer lists, and the window it declares for each one
 /// that says: `data[].context_length` (OpenRouter) or `models[].context_window`
 /// (the ChatGPT subscription).
-fn models_and_windows(
-    parsed: OpenAiCompatModelsResponse,
-) -> (Vec<String>, std::collections::BTreeMap<String, u32>) {
+fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
     let mut models = Vec::new();
     let mut contexts = std::collections::BTreeMap::new();
+    let mut declared = std::collections::BTreeMap::new();
     for entry in parsed.data {
         let id = entry.id.trim().to_string();
         if id.is_empty() || models.iter().any(|current| current == &id) {
@@ -3226,6 +3259,24 @@ fn models_and_windows(
             .filter(|size| *size > 0)
         {
             contexts.insert(id.clone(), window);
+        }
+        let input_modalities = entry
+            .architecture
+            .and_then(|architecture| architecture.input_modalities)
+            .filter(|list| !list.is_empty());
+        let has = |name: &str| {
+            entry
+                .supported_parameters
+                .as_ref()
+                .map(|list| list.iter().any(|parameter| parameter == name))
+        };
+        let model = DeclaredModel {
+            input_modalities,
+            tool_call: has("tools"),
+            reasoning: has("reasoning").map(|yes| yes || has("reasoning_effort") == Some(true)),
+        };
+        if model != DeclaredModel::default() {
+            declared.insert(id.clone(), model);
         }
         models.push(id);
     }
@@ -3250,7 +3301,7 @@ fn models_and_windows(
         models.push(slug);
     }
 
-    (models, contexts)
+    ModelListing { models, contexts, declared }
 }
 
 // =============================================================================
@@ -9828,11 +9879,45 @@ mod native_tool_tests {
         .to_string();
 
         let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
-        let (models, contexts) = models_and_windows(parsed);
+        let ModelListing { models, contexts, .. } = model_listing(parsed);
 
         assert_eq!(models, vec!["meta/muse-ember-1.1:free", "some/model", "other/model"]);
         assert_eq!(contexts.get("meta/muse-ember-1.1:free"), Some(&1_048_576));
         assert_eq!(contexts.len(), 1, "no number, no window");
+    }
+
+    #[test]
+    fn openrouter_declares_what_each_model_takes_and_supports() {
+        // OpenRouter's public /models for Ember (08-12): five inputs, tools and
+        // reasoning. Blazer read only the window and painted an eye alone.
+        let body = serde_json::json!({"data": [
+            {"id": "meta/muse-ember-1.1:free", "context_length": 1048576,
+             "architecture": {"input_modalities": ["text", "image", "video", "file", "audio"]},
+             "supported_parameters": ["include_reasoning", "reasoning", "reasoning_effort",
+                                      "response_format", "tools", "tool_choice"]},
+            {"id": "plain/model", "architecture": {"input_modalities": ["text"]},
+             "supported_parameters": ["max_tokens"]},
+            {"id": "bare/model"},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let listing = model_listing(parsed);
+
+        let ember = &listing.declared["meta/muse-ember-1.1:free"];
+        assert_eq!(
+            ember.input_modalities.as_deref(),
+            Some(&["text", "image", "video", "file", "audio"].map(String::from)[..])
+        );
+        assert_eq!(ember.tool_call, Some(true));
+        assert_eq!(ember.reasoning, Some(true));
+
+        let plain = &listing.declared["plain/model"];
+        assert_eq!(plain.tool_call, Some(false), "a parameter list without tools says no");
+        assert_eq!(plain.reasoning, Some(false));
+
+        assert!(!listing.declared.contains_key("bare/model"), "nothing declared, nothing kept");
+        assert_eq!(listing.models.len(), 3);
     }
 
     #[test]
