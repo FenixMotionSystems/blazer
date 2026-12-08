@@ -376,7 +376,33 @@ pub fn visible_answer_text(content: &str) -> String {
     // left those newlines under the answer as blank lines. The stored text is
     // untouched (it is the cache prefix); only what is shown ends where the
     // prose ends.
-    visible.trim_end().to_string()
+    drop_echoed_call_arguments(&visible.trim_end().to_string())
+}
+
+/// A call's arguments are not prose. Some endpoints stream them in the reply's
+/// own `content` as well as in `tool_calls`, and the card below the answer
+/// already shows them: a turn that ended in a line with `{}` alone (Ember on
+/// OpenRouter, 08-12) was reading its own call out loud.
+///
+/// Only the EMPTY object goes, and only as a line of its own under prose: an
+/// object with fields is text the model chose to write, and a reply that is
+/// nothing but `{}` is the reply.
+fn drop_echoed_call_arguments(visible: &str) -> String {
+    let trimmed = visible.trim_end();
+    let Some(body) = trimmed.strip_suffix("{}") else {
+        return trimmed.to_string();
+    };
+    // Spaces or tabs may sit between the line break and the object; a newline
+    // is what makes it a line of its own rather than the tail of a sentence.
+    let before = body.trim_end_matches([' ', '\t']);
+    if before.is_empty() {
+        // Nothing above it: the object IS the answer.
+        return trimmed.to_string();
+    }
+    if !before.ends_with('\n') {
+        return trimmed.to_string();
+    }
+    before.trim_end().to_string()
 }
 
 /// Largest suffix-prefix overlap across multiple candidate tags.
@@ -474,6 +500,31 @@ mod tests {
     fn visible_answer_text_keeps_a_fenced_example_of_the_tag() {
         let example = "ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin";
         assert_eq!(visible_answer_text(example), example);
+    }
+
+    /// 08-12: the answer of a turn that called a tool ended in a line with `{}`
+    /// alone, right above the tool card. Those are the call's arguments, echoed
+    /// in the reply's own content — the card already shows them, so they are
+    /// not part of what the person is being told.
+    #[test]
+    fn visible_answer_text_drops_a_trailing_echo_of_the_call_arguments() {
+        assert_eq!(
+            visible_answer_text("Voy a buscar en la web.\n\n{}"),
+            "Voy a buscar en la web."
+        );
+        assert_eq!(
+            visible_answer_text("Voy a buscar en la web.\n\n  {}  \n"),
+            "Voy a buscar en la web."
+        );
+        // A JSON object with something in it is prose until the block says
+        // otherwise: only the empty object is noise.
+        assert_eq!(
+            visible_answer_text("Voy a buscar.\n\n{\"query\": \"x\"}"),
+            "Voy a buscar.\n\n{\"query\": \"x\"}"
+        );
+        // An answer that IS the object is the answer: nobody asked for the
+        // empty one, but guessing it is noise would eat a real reply.
+        assert_eq!(visible_answer_text("{}"), "{}");
     }
 
     /// The stored text carries the newlines the model wrote before each call:

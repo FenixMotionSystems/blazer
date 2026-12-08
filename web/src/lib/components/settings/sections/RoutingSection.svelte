@@ -4,6 +4,7 @@
   import { app, confirmModal } from '$lib/stores/app.svelte';
   import {
     conn,
+    fetchBackendState,
     refreshBackendModels,
     removeBackendModel,
     updateBackendConfig,
@@ -360,7 +361,7 @@
     <ModelMetadataPanel
       providerId={backendProviderDraft}
       model={backendModelDraft}
-      onsaved={() => void refreshBackendModels(backendProviderDraft).catch(() => {})}
+      onsaved={() => void fetchBackendState()}
     />
 
     {#if selectedBackendProvider}

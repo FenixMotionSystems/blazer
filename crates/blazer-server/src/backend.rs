@@ -5943,6 +5943,73 @@ pub(crate) mod tests {
         assert_eq!(config.model_context_sizes.get("m"), Some(&1_000));
     }
 
+    /// 08-12: Ember had audio, video, images, tools and reasoning set to «yes»
+    /// in Routing → Datos del modelo, and the picker still drew only the eye.
+    /// The picker draws `modelCapabilities`, so the hand-written layer has to be
+    /// in it: this walks the real path (manager → fill → apply the overrides →
+    /// snapshot) rather than the map itself.
+    #[tokio::test]
+    async fn the_picker_capabilities_include_what_was_written_by_hand() {
+        use blazer_common::llm::{ModalityOverrides, ModelOverride};
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-caps.json");
+        let auth_path = unique_temp_path("auth-caps.json");
+        let routes_path = unique_temp_path("routes-caps.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("openrouter".into());
+        let mut provider = local_provider("OpenRouter", "meta/muse-ember.test:free");
+        provider.source = ProviderSource::Cloud;
+        provider.base_url = "https://openrouter.test/api/v1".into();
+        provider.model_name = Some("meta/muse-ember.test:free".into());
+        provider.models = vec!["meta/muse-ember.test:free".into()];
+        // The provider's own declaration says nothing about this model; the
+        // person's card is the only source, which is the case that failed.
+        provider.input_modalities = None;
+        provider.model_input_modalities.clear();
+        provider.model_overrides.insert(
+            "meta/muse-ember.test:free".into(),
+            ModelOverride {
+                inputs: Some(ModalityOverrides {
+                    image: Some(true),
+                    audio: Some(true),
+                    video: Some(true),
+                }),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                ..Default::default()
+            },
+        );
+        config.providers.insert("openrouter".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let view = manager.snapshot().await.unwrap();
+        let openrouter = view
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap();
+        let caps = openrouter
+            .model_capabilities
+            .get("meta/muse-ember.test:free")
+            .cloned()
+            .unwrap_or_default();
+        for expected in ["vision", "audio", "video", "tools", "reasoning"] {
+            assert!(
+                caps.iter().any(|cap| cap == expected),
+                "the picker must draw '{expected}' for a model whose card says yes; got {caps:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn a_non_chat_model_is_hidden_from_chat_models_and_cannot_be_selected() {
         use blazer_common::llm::{ModelKind, ModelOverride};

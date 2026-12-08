@@ -93,3 +93,18 @@ test('painted on every chunk, the bubble never shows a piece of the call', () =>
   }
   expect(shown).toBe('Voy a leerlo.\n\nY ahora ejecuto:');
 });
+
+// 08-12: the answer of a turn that called a tool ended in a line with `{}`
+// alone, right above the tool card. Those are the call's arguments, echoed in
+// the reply's own content — the card already shows them, so they are not part
+// of what the person is being told. Same cases as
+// `visible_answer_text_drops_a_trailing_echo_of_the_call_arguments` in
+// `thinking_parser.rs`.
+test('a trailing echo of the call arguments is not the answer', () => {
+  expect(visibleAnswerText('Voy a buscar en la web.\n\n{}')).toBe('Voy a buscar en la web.');
+  expect(visibleAnswerText('Voy a buscar en la web.\n\n  {}  \n')).toBe('Voy a buscar en la web.');
+  // An object with fields is prose until the block says otherwise.
+  expect(visibleAnswerText('Voy a buscar.\n\n{"query": "x"}')).toBe('Voy a buscar.\n\n{"query": "x"}');
+  // An answer that IS the object is the answer.
+  expect(visibleAnswerText('{}')).toBe('{}');
+});

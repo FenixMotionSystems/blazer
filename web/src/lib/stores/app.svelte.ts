@@ -9,7 +9,7 @@ import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
 import { keepLocalIds } from '$lib/chat/reloadedTurns';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
-import { rememberTemporaryChat } from '$lib/temporaryChatResume';
+import { activeChatMemory, rememberTemporaryChat } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
@@ -581,11 +581,19 @@ export function reportFromMessages(): string | null {
 
 function persistActiveChatId(): void {
   if (typeof localStorage === 'undefined') return;
-  rememberTemporaryChat(localStorage, app.incognito ? app.activeChatId : null);
-  if (app.incognito) {
-    localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
-  } else if (app.activeChatId) {
-    localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, app.activeChatId);
+  // A temporary conversation lives in its own slot and never in the active one,
+  // and the two flags that can say "temporary" have to agree (see
+  // `activeChatMemory`).
+  const memory = activeChatMemory({
+    activeChatId: app.activeChatId,
+    incognito: app.incognito,
+    ephemeralSessionIds: app.chatSessions
+      .filter((session) => session.ephemeral)
+      .map((session) => session.id),
+  });
+  rememberTemporaryChat(localStorage, memory.temporaryChatId);
+  if (memory.activeChatId) {
+    localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, memory.activeChatId);
   } else {
     localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
   }
