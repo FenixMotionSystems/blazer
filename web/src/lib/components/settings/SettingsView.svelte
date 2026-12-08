@@ -6,7 +6,7 @@
   import { mcpNeedsLogin } from '$lib/mcpOAuth';
   import { toasts } from '$lib/stores/toasts.svelte';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
-  import { app, setTheme }             from '$lib/stores/app.svelte';
+  import { app, setTheme }                    from '$lib/stores/app.svelte';
   import {
     conn,
     isServerMode as isServerConnectionMode,

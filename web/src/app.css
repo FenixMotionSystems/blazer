@@ -63,12 +63,30 @@
   --blue:         #2563eb;
 }
 
+/* ─── Fénix ──────────────────────────────────────────────────────────
+   La base oscura de arriba, con dos acentos puros: rojo #ff0000 y azul
+   #0000ff. El rojo es el acento de verdad (texto, botón de enviar, Nuevo
+   chat, selección) porque sobre #0c0c0f llega a 4,9:1. El azul puro se
+   queda en 2,3:1 y no se lee como texto: vive en bordes, brillos y en el
+   anillo que enfoca, donde el contraste no es lo que lo hace visible.
+   --accent lo pone +layout.svelte, que es quien sabe del tema; aquí están
+   los colores derivados y el azul, que no tiene equivalente en los otros. */
+:root.fenix {
+  --accent:        #ff0000;
+  --accent-light:  color-mix(in srgb, #ff0000 72%, white);
+  --accent-soft:   color-mix(in srgb, #ff0000 12%, transparent);
+  --accent-glow:   color-mix(in srgb, #ff0000 7%, transparent);
+  /* El azul del tema. Nunca texto: bordes, brillos y el borde del cuadro. */
+  --accent-2:      #0000ff;
+  --accent-2-soft: color-mix(in srgb, #0000ff 22%, transparent);
+  --accent-2-glow: color-mix(in srgb, #0000ff 10%, transparent);
+}
+
 *, *::before, *::after {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
 }
-
 html, body {
   height: 100%;
   overflow: hidden;
@@ -242,4 +260,208 @@ html, body {
 ::selection {
   background: color-mix(in srgb, var(--accent) 25%, transparent);
   color: var(--text);
+}
+
+/* ─── Fénix: dónde vive cada color ────────────────────────────────────
+   El rojo va donde los otros temas ponen su acento (texto, relleno, el
+   borde que enfoca). El azul va en los filos: el borde del cuadro, el
+   anillo de foco y el filo de lo pulsable. Sobre #0c0c0f el azul puro no
+   se lee como texto, y como filo brillante sí se ve. */
+
+/* El botón de enviar: del rojo al azul, que es el gesto del tema. La flecha
+   es blanca (fill del propio SVG) y sobre los dos extremos se lee. */
+:root.fenix .send-btn {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 30%, transparent),
+              0 0 14px color-mix(in srgb, var(--accent-2) 25%, transparent);
+}
+:root.fenix .send-btn:not(:disabled):hover {
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--accent) 42%, transparent),
+              0 0 22px color-mix(in srgb, var(--accent-2) 35%, transparent);
+}
+/* Stop no es la acción principal y sigue en gris, también aquí. */
+:root.fenix .send-btn.stop { background: var(--surface-2); }
+
+/* Nuevo chat: texto rojo (legible) y filo azul. */
+:root.fenix .new-btn {
+  border-color: color-mix(in srgb, var(--accent-2) 45%, transparent);
+}
+:root.fenix .new-btn:hover {
+  border-color: color-mix(in srgb, var(--accent-2) 70%, transparent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+/* El cuadro de chat enfocado: filo azul y resplandor azul. */
+:root.fenix .input-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent-2) 60%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-2-glow),
+              0 0 18px color-mix(in srgb, var(--accent-2) 18%, transparent),
+              0 4px 20px rgba(0, 0, 0, 0.12);
+}
+
+/* Anillos de foco de controles y opciones. */
+:root.fenix .btn:focus-visible,
+:root.fenix .seg > button:focus-visible {
+  outline-color: color-mix(in srgb, var(--accent-2) 85%, transparent);
+}
+
+/* ─── Fénix: la luz que recorre el cuadro de chat ─────────────────────
+   Una vez por aparición del cuadro (carga de página, chat nuevo, o al
+   entrar en el tema), y solo en Fénix:
+     0,00–2,60 s  una luz azul y una roja recorren el borde con su cola
+     2,60–3,00 s  se apagan
+     3,00–3,30 s  oscuridad
+     3,30–3,40 s  reaparecen de golpe, más brillantes de lo normal
+     3,40–4,00 s  se asientan en un borde fijo (azul por un lado, rojo por
+                  el otro) con su resplandor, y ahí se quedan
+   Las animaciones terminan y se quedan pintadas (fill: forwards): en
+   reposo no corre ninguna. Con prefers-reduced-motion no hay recorrido ni
+   destello, solo el estado final. */
+
+@property --angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+/* El aro: un borde de 1,5 px dentro de un elemento que ocupa la caja, con la
+   máscara recortando el relleno. Vale para las cuatro capas. */
+:root.fenix .fenix-ring {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 1;
+}
+:root.fenix .fenix-trail,
+:root.fenix .fenix-glow,
+:root.fenix .fenix-edge,
+:root.fenix .fenix-flash,
+:root.fenix .fenix-halo {
+  position: absolute;
+  inset: 0;
+  padding: 2px;
+  border-radius: inherit;
+  opacity: 0;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+/* La cola del cometa: casi toda la vuelta transparente y el final azul→rojo.
+   El ángulo lo mueve la animación (--angle). */
+:root.fenix .fenix-trail {
+  background: conic-gradient(
+    from var(--angle),
+    transparent 0turn 0.42turn,
+    color-mix(in srgb, #0000ff 30%, transparent) 0.58turn,
+    #0000ff 0.80turn,
+    #ff4040 0.94turn,
+    #ff0000 0.985turn,
+    transparent 1turn
+  );
+  animation: fenix-trail 4s linear forwards;
+}
+
+/* Su resplandor difuso: la misma vuelta, más gorda y desenfocada. */
+:root.fenix .fenix-glow {
+  inset: -2px;
+  padding: 4px;
+  background: conic-gradient(
+    from var(--angle),
+    transparent 0turn 0.42turn,
+    #0000ff 0.80turn,
+    #ff0000 0.985turn,
+    transparent 1turn
+  );
+  filter: blur(9px);
+  animation: fenix-glow 4s linear forwards;
+}
+
+/* El borde que se queda encendido: azul por un lado, rojo por el otro. Los dos
+   colores aguantan puros media vuelta cada uno y se cruzan arriba y abajo; si
+   el morado del cruce manda, el borde se lee lila y deja de ser «azul y rojo». */
+:root.fenix .fenix-edge {
+  background: conic-gradient(
+    from 270deg,
+    #0000ff 0deg,
+    #0000ff 78deg,
+    color-mix(in srgb, #0000ff 50%, #ff0000) 90deg,
+    #ff0000 102deg,
+    #ff0000 258deg,
+    color-mix(in srgb, #0000ff 50%, #ff0000) 270deg,
+    #0000ff 282deg,
+    #0000ff 360deg
+  );
+  animation: fenix-edge 4s linear forwards;
+}
+
+/* Su resplandor, más ancho que el aro y desenfocado. */
+:root.fenix .fenix-halo {
+  inset: -4px;
+  padding: 5px;
+  background: conic-gradient(
+    from 270deg,
+    #0000ff 0deg,
+    #0000ff 78deg,
+    color-mix(in srgb, #0000ff 50%, #ff0000) 90deg,
+    #ff0000 102deg,
+    #ff0000 258deg,
+    color-mix(in srgb, #0000ff 50%, #ff0000) 270deg,
+    #0000ff 282deg,
+    #0000ff 360deg
+  );
+  filter: blur(11px);
+  animation: fenix-halo 4s linear forwards;
+}
+
+/* El destello: el aro se pone blanco un instante. Subir el brillo de un color
+   puro no lo hace más claro (255 sigue siendo 255), así que la luz del golpe
+   tiene que ser blanca y encima. */
+:root.fenix .fenix-flash {
+  background: #fff;
+  animation: fenix-flash 4s linear forwards;
+}
+
+@keyframes fenix-trail {
+  0%   { --angle: 0deg;   opacity: 1; }
+  65%  { --angle: 360deg; opacity: 1; }
+  75%  { --angle: 360deg; opacity: 0; }
+  100% { --angle: 360deg; opacity: 0; }
+}
+@keyframes fenix-glow {
+  0%   { --angle: 0deg;   opacity: 0.85; }
+  65%  { --angle: 360deg; opacity: 0.85; }
+  75%  { --angle: 360deg; opacity: 0; }
+  100% { --angle: 360deg; opacity: 0; }
+}
+@keyframes fenix-edge {
+  0%, 82.5% { opacity: 0; filter: brightness(1); }
+  84.5%     { opacity: 1; filter: brightness(1.7); }
+  91%       { opacity: 1; filter: brightness(1.4); }
+  100%      { opacity: 1; filter: brightness(1); }
+}
+@keyframes fenix-halo {
+  0%, 82.5% { opacity: 0; }
+  84.5%     { opacity: 0.95; }
+  91%       { opacity: 0.7; }
+  100%      { opacity: 0.5; }
+}
+@keyframes fenix-flash {
+  0%, 82.5% { opacity: 0; }
+  83.4%     { opacity: 0.85; }
+  85.5%     { opacity: 0.45; }
+  88%       { opacity: 0.1; }
+  90%       { opacity: 0; }
+  100%      { opacity: 0; }
+}
+
+/* Sin recorrido ni destello: directamente encendido. */
+@media (prefers-reduced-motion: reduce) {
+  :root.fenix .fenix-trail,
+  :root.fenix .fenix-glow,
+  :root.fenix .fenix-flash { animation: none; opacity: 0; }
+  :root.fenix .fenix-edge { animation: none; opacity: 1; }
+  :root.fenix .fenix-halo { animation: none; opacity: 0.5; }
 }
