@@ -66,9 +66,9 @@
 /* ─── Fénix ──────────────────────────────────────────────────────────
    La base oscura de arriba, con dos acentos puros: rojo #ff0000 y azul
    #0000ff. El rojo es el acento de verdad (texto, botón de enviar, Nuevo
-   chat, selección) porque sobre #0c0c0f llega a 4,9:1. El azul puro se
-   queda en 2,3:1 y no se lee como texto: vive en bordes, brillos y en el
-   anillo que enfoca, donde el contraste no es lo que lo hace visible.
+   chat, enlaces, viñetas) porque sobre #0c0c0f llega a 4,9:1. El azul puro
+   se queda en 2,3:1 y no se lee como texto: vive en bordes, brillos, el
+   anillo que enfoca, la selección y las burbujas del usuario.
    --accent lo pone +layout.svelte, que es quien sabe del tema; aquí están
    los colores derivados y el azul, que no tiene equivalente en los otros. */
 :root.fenix {
@@ -76,10 +76,15 @@
   --accent-light:  color-mix(in srgb, #ff0000 72%, white);
   --accent-soft:   color-mix(in srgb, #ff0000 12%, transparent);
   --accent-glow:   color-mix(in srgb, #ff0000 7%, transparent);
-  /* El azul del tema. Nunca texto: bordes, brillos y el borde del cuadro. */
+  /* El azul del tema. Como texto solo en la selección; en todo lo demás es
+     filo, brillo o relleno de burbuja. */
   --accent-2:      #0000ff;
   --accent-2-soft: color-mix(in srgb, #0000ff 22%, transparent);
   --accent-2-glow: color-mix(in srgb, #0000ff 10%, transparent);
+  /* El rojo para escribir ENCIMA de una burbuja oscura: #ff0000 sobre el rojo
+     vino se queda en 2,8:1, así que dentro de la conversación el rojo sube de
+     luz hasta 5:1. Es el mismo rojo, aclarado; no un segundo acento. */
+  --accent-ink:    color-mix(in srgb, #ff0000 45%, white);
 }
 
 *, *::before, *::after {
@@ -263,10 +268,18 @@ html, body {
 }
 
 /* ─── Fénix: dónde vive cada color ────────────────────────────────────
-   El rojo va donde los otros temas ponen su acento (texto, relleno, el
-   borde que enfoca). El azul va en los filos: el borde del cuadro, el
-   anillo de foco y el filo de lo pulsable. Sobre #0c0c0f el azul puro no
-   se lee como texto, y como filo brillante sí se ve. */
+   Dos familias y ninguna se cruza. En AZUL los resaltados: lo que marca
+   dónde estás o qué has cogido — la selección, el foco, el ==resaltado==
+   del markdown. En ROJO los detalles: los enlaces, las viñetas, el filo de
+   lo pulsable, los iconos activos. El rojo va donde los otros temas ponen
+   su acento, y el azul donde hace falta un relleno ancho, que es el único
+   sitio donde el azul puro se ve sin ser texto (2,3:1 sobre #0c0c0f). */
+
+/* La selección, en azul: es la marca de «esto lo he cogido yo». */
+:root.fenix ::selection {
+  background: color-mix(in srgb, var(--accent-2) 60%, transparent);
+  color: #fff;
+}
 
 /* El botón de enviar: del rojo al azul, que es el gesto del tema. La flecha
    es blanca (fill del propio SVG) y sobre los dos extremos se lee. */
@@ -305,6 +318,60 @@ html, body {
   outline-color: color-mix(in srgb, var(--accent-2) 85%, transparent);
 }
 
+/* Los dos focos de la conversación que no pasan por .btn: copiar un mensaje y
+   abrir un enlace. También azules. */
+:root.fenix .msg-wrap .msg-action:focus-visible,
+:root.fenix .msg-wrap a:focus-visible {
+  outline-color: color-mix(in srgb, var(--accent-2) 85%, transparent);
+}
+
+/* ─── Fénix: las burbujas ─────────────────────────────────────────────
+   El usuario en azul medianoche y el agente en rojo vino. Oscuras las dos:
+   dos piezas apenas más claras que el fondo, con el filo del mismo color
+   para que se lean como piezas y no como un tinte. El texto es --text, y
+   el contraste está medido en theme.test.ts (10:1 y 8,8:1).
+   Con «Sobre el fondo» (Ajustes › Diseño) el agente va sin burbuja: sin
+   relleno, sin filo, sin sombra. Ahí solo queda el azul del usuario. */
+
+:root.fenix .msg-wrap.user .bubble {
+  background: #1e2a78;
+  border-color: color-mix(in srgb, #0000ff 55%, transparent);
+  box-shadow: 0 4px 18px rgba(0, 0, 20, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root.fenix .msg-wrap.user:hover .bubble {
+  border-color: color-mix(in srgb, #0000ff 75%, transparent);
+}
+
+:root.fenix:not([data-answer-style='plain']) .msg-wrap.assistant .bubble {
+  background: #6b2233;
+  border-color: color-mix(in srgb, #ff0000 42%, transparent);
+  box-shadow: 0 4px 18px rgba(30, 0, 8, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+:root.fenix:not([data-answer-style='plain']) .msg-wrap.assistant:hover .bubble {
+  border-color: color-mix(in srgb, #ff0000 60%, transparent);
+}
+
+/* Lo que se ESCRIBE dentro de una burbuja oscura —enlaces, código en línea,
+   viñetas— va en el rojo aclarado: #ff0000 sobre el vino se queda en 2,8:1. */
+:root.fenix .msg-wrap .bubble a,
+:root.fenix .msg-wrap .bubble code,
+:root.fenix .msg-wrap .bubble li::marker {
+  color: var(--accent-ink);
+}
+:root.fenix .msg-wrap .bubble blockquote {
+  border-left-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* ==resaltado== del markdown: azul, que es la familia de lo resaltado. */
+:root.fenix .msg-wrap mark {
+  background: color-mix(in srgb, var(--accent-2) 45%, transparent);
+  color: var(--text);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
 /* ─── Fénix: la luz que recorre el cuadro de chat ─────────────────────
    Una vez por aparición del cuadro (carga de página, chat nuevo, o al
    entrar en el tema), y solo en Fénix:
@@ -312,8 +379,9 @@ html, body {
      2,60–3,00 s  se apagan
      3,00–3,30 s  oscuridad
      3,30–3,40 s  reaparecen de golpe, más brillantes de lo normal
-     3,40–4,00 s  se asientan en un borde fijo (azul por un lado, rojo por
-                  el otro) con su resplandor, y ahí se quedan
+     3,40–4,00 s  se asientan en un borde fijo en diagonal (azul arriba a la
+                  izquierda, rojo abajo a la derecha) con su resplandor, y
+                  ahí se quedan
    Las animaciones terminan y se quedan pintadas (fill: forwards): en
    reposo no corre ninguna. Con prefers-reduced-motion no hay recorrido ni
    destello, solo el estado final. */
@@ -324,8 +392,9 @@ html, body {
   inherits: false;
 }
 
-/* El aro: un borde de 1,5 px dentro de un elemento que ocupa la caja, con la
-   máscara recortando el relleno. Vale para las cuatro capas. */
+/* El aro: un filo de 2 px dentro de un elemento que ocupa la caja, con la
+   máscara recortando el relleno. Vale para las cinco capas; el borde fijo baja
+   a 1 px en su propia regla, que es el que se queda a la vista. */
 :root.fenix .fenix-ring {
   position: absolute;
   inset: -1px;
@@ -379,40 +448,42 @@ html, body {
   animation: fenix-glow 4s linear forwards;
 }
 
-/* El borde que se queda encendido: azul por un lado, rojo por el otro. Los dos
-   colores aguantan puros media vuelta cada uno y se cruzan arriba y abajo; si
-   el morado del cruce manda, el borde se lee lila y deja de ser «azul y rojo». */
+/* El borde que se queda encendido: azul arriba a la izquierda, rojo abajo a la
+   derecha. El ángulo es 162deg, no 135: el cuadro mide 788×92, y en una caja
+   tan ancha un degradado a 45° cambia sobre todo con la x, así que se lee como
+   un corte vertical por el centro, que es justo lo que no queríamos. Casi
+   vertical, el azul se queda con la esquina de arriba a la izquierda y el rojo
+   con la de abajo a la derecha, y el cruce se ve porque cae en un punto
+   distinto del borde de arriba (hacia los dos tercios) y del de abajo (hacia el
+   tercio). Los 6 puntos del cruce son lo justo para que no haya un escalón;
+   más ancho y sale una franja lila. Un píxel: es un filo, no un marco. */
 :root.fenix .fenix-edge {
-  background: conic-gradient(
-    from 270deg,
-    #0000ff 0deg,
-    #0000ff 78deg,
-    color-mix(in srgb, #0000ff 50%, #ff0000) 90deg,
-    #ff0000 102deg,
-    #ff0000 258deg,
-    color-mix(in srgb, #0000ff 50%, #ff0000) 270deg,
-    #0000ff 282deg,
-    #0000ff 360deg
+  padding: 1px;
+  background: linear-gradient(
+    162deg,
+    #0000ff 0%,
+    #0000ff 47%,
+    color-mix(in srgb, #0000ff 50%, #ff0000) 50%,
+    #ff0000 53%,
+    #ff0000 100%
   );
   animation: fenix-edge 4s linear forwards;
 }
 
-/* Su resplandor, más ancho que el aro y desenfocado. */
+/* Su resplandor, un pelo más ancho que el aro y desenfocado. Poco: el borde se
+   queda encendido, no iluminado. */
 :root.fenix .fenix-halo {
-  inset: -4px;
-  padding: 5px;
-  background: conic-gradient(
-    from 270deg,
-    #0000ff 0deg,
-    #0000ff 78deg,
-    color-mix(in srgb, #0000ff 50%, #ff0000) 90deg,
-    #ff0000 102deg,
-    #ff0000 258deg,
-    color-mix(in srgb, #0000ff 50%, #ff0000) 270deg,
-    #0000ff 282deg,
-    #0000ff 360deg
+  inset: -3px;
+  padding: 2px;
+  background: linear-gradient(
+    162deg,
+    #0000ff 0%,
+    #0000ff 47%,
+    color-mix(in srgb, #0000ff 50%, #ff0000) 50%,
+    #ff0000 53%,
+    #ff0000 100%
   );
-  filter: blur(11px);
+  filter: blur(6px);
   animation: fenix-halo 4s linear forwards;
 }
 
@@ -444,9 +515,9 @@ html, body {
 }
 @keyframes fenix-halo {
   0%, 82.5% { opacity: 0; }
-  84.5%     { opacity: 0.95; }
-  91%       { opacity: 0.7; }
-  100%      { opacity: 0.5; }
+  84.5%     { opacity: 0.8; }
+  91%       { opacity: 0.5; }
+  100%      { opacity: 0.32; }
 }
 @keyframes fenix-flash {
   0%, 82.5% { opacity: 0; }
@@ -463,5 +534,5 @@ html, body {
   :root.fenix .fenix-glow,
   :root.fenix .fenix-flash { animation: none; opacity: 0; }
   :root.fenix .fenix-edge { animation: none; opacity: 1; }
-  :root.fenix .fenix-halo { animation: none; opacity: 0.5; }
+  :root.fenix .fenix-halo { animation: none; opacity: 0.32; }
 }

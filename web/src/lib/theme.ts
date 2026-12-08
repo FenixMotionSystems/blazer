@@ -17,9 +17,40 @@ export const THEMES: Theme[] = ['dark', 'light', 'fenix'];
 export const THEME_STORAGE_KEY = 'blazer_theme_v1';
 
 /** Los dos colores de Fénix. El rojo es el acento; el azul no llega a texto
- *  (sobre el fondo oscuro #0000ff se queda en 2,3:1) y vive en bordes y brillos. */
+ *  (sobre el fondo oscuro #0000ff se queda en 2,3:1) y vive en bordes, brillos
+ *  y en las burbujas del usuario. */
 export const FENIX_RED = '#ff0000';
 export const FENIX_BLUE = '#0000ff';
+
+/** La base del tema, la misma que `:root` en app.css. */
+export const FENIX_BACKGROUND = '#0c0c0f';
+
+/** Las dos burbujas: azul medianoche para el usuario, rojo vino para el agente.
+ *  Oscuras, que es lo que pidió el encargo, y con el texto del tema encima, que
+ *  es lo que las hace usables. `FENIX_BUBBLE_TEXT` es `--text` en app.css. Los
+ *  mismos valores están escritos en la hoja (el CSS no importa del TS). */
+export const FENIX_USER_BUBBLE = '#1e2a78';
+export const FENIX_AGENT_BUBBLE = '#6b2233';
+export const FENIX_BUBBLE_TEXT = '#e4e4ed';
+
+/** Un canal de sRGB a luz lineal, como lo mide WCAG 2.1. */
+function linearChannel(value: number): number {
+  const channel = value / 255;
+  return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+}
+
+/** La luminancia relativa de un `#rrggbb`. */
+export function relativeLuminance(hex: string): number {
+  const at = (from: number) => linearChannel(parseInt(hex.slice(from, from + 2), 16));
+  return 0.2126 * at(1) + 0.7152 * at(3) + 0.0722 * at(5);
+}
+
+/** El contraste entre dos `#rrggbb`, de 1:1 a 21:1. Sirve para comprobar que un
+ *  texto se lee encima de una burbuja sin tener que mirarlo. */
+export function contrastRatio(a: string, b: string): number {
+  const [light, dark] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
 
 /** El siguiente del selector. */
 export function nextTheme(current: Theme): Theme {

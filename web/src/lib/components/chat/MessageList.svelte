@@ -1048,8 +1048,10 @@
 
 /* Attachment chips */
 .att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
-/* Start-aligned: a chip must not stretch to the height of a thumbnail next to it. */
-.msg-wrap.user .att-row { justify-content: flex-end; align-items: flex-start; }
+/* Start-aligned: a chip must not stretch to the height of a thumbnail next to it.
+   Centred, though: the file cards are 44px and a photo is 120, and a row of
+   cards hanging from the photo's top edge looks like a mistake. */
+.msg-wrap.user .att-row { justify-content: flex-end; align-items: center; }
 
 .att-card {
   display: inline-flex; align-items: center; gap: 9px;

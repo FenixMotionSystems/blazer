@@ -2,9 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { DEFAULT_DESIGN } from './design';
 import {
+  FENIX_AGENT_BUBBLE,
+  FENIX_BACKGROUND,
+  FENIX_BUBBLE_TEXT,
   FENIX_RED,
+  FENIX_USER_BUBBLE,
   THEMES,
   THEME_STORAGE_KEY,
+  contrastRatio,
   isDarkTheme,
   loadTheme,
   nextTheme,
@@ -134,3 +139,32 @@ describe('app.html', () => {
     expect(html).toContain("'fenix'");
   });
 });
+
+describe('las burbujas de Fénix', () => {
+  // Los colores están escritos también en app.css (el CSS no importa del TS),
+  // así que el test guarda los valores que la hoja repite, no la hoja.
+  test('el texto se lee en las dos: 4,5:1 o más', () => {
+    expect(contrastRatio(FENIX_BUBBLE_TEXT, FENIX_USER_BUBBLE)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(FENIX_BUBBLE_TEXT, FENIX_AGENT_BUBBLE)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test('son oscuras, y se despegan del fondo lo justo para verse', () => {
+    for (const bubble of [FENIX_USER_BUBBLE, FENIX_AGENT_BUBBLE]) {
+      const againstBg = contrastRatio(bubble, FENIX_BACKGROUND);
+      expect(againstBg).toBeGreaterThan(1.25);
+      expect(againstBg).toBeLessThan(3);
+    }
+  });
+
+  test('el usuario va en azul y el agente en rojo vino', () => {
+    const channels = (hex: string) => [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16));
+    const [ur, ug, ub] = channels(FENIX_USER_BUBBLE);
+    const [ar, ag, ab] = channels(FENIX_AGENT_BUBBLE);
+    expect(Math.max(ur, ug, ub)).toBe(ub);
+    expect(Math.max(ar, ag, ab)).toBe(ar);
+    // Y ninguna de las dos es un color vivo: son oscuras.
+    expect(ub).toBeLessThan(0x90);
+    expect(ar).toBeLessThan(0xa0);
+  });
+});
+
