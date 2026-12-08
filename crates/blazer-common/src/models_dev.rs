@@ -970,24 +970,19 @@ fn model_entry<'a, T>(
     })
 }
 
-/// The model type implied by models.dev's `modalities.output`. Never derives
-/// from the id. The rule itself lives on [`crate::llm::ModelKind`], because
-/// OpenRouter's `/models` declares the same thing with the same words.
-fn kind_from_outputs(outputs: &[String]) -> Option<crate::llm::ModelKind> {
-    crate::llm::ModelKind::from_output_modalities(outputs)
-}
-
-/// What an entry states about a model it publishes output modalities for:
-/// image/video/speech when one is named, and **chat** when the list names none
-/// — text is what a chat model produces, so `["text"]` is an answer, not a
-/// gap. Only an absent list is silence, and that is a `None` from
-/// `model_entry`, not from here.
+/// What an entry states about a model it publishes modalities for:
+/// image/video/speech when one of its outputs is named, **transcription** when
+/// the only thing it takes is audio and the only thing it produces is text,
+/// and **chat** otherwise — text is what a chat model produces, so `["text"]`
+/// is an answer, not a gap. Only an absent list is silence, and that is a
+/// `None` from `model_entry`, not from here.
 ///
 /// The difference decides who classifies a model: a catalogue that answered
 /// «text» keeps it, and a provider's own `/models` is only read when nobody
 /// said anything (OpenRouter re-serves models models.dev has never seen).
-fn stated_kind(outputs: &[String]) -> crate::llm::ModelKind {
-    kind_from_outputs(outputs).unwrap_or(crate::llm::ModelKind::Chat)
+fn stated_kind(inputs: Option<&[String]>, outputs: &[String]) -> crate::llm::ModelKind {
+    crate::llm::ModelKind::from_declared_modalities(inputs, Some(outputs))
+        .unwrap_or(crate::llm::ModelKind::Chat)
 }
 
 fn source_label(entry: &DirectProviderCatalogEntry, key: &str) -> String {
@@ -1029,24 +1024,30 @@ pub fn resolve_model_kind_indexed(
     }
     let own = catalog_entry_for_provider(provider_id, base_url, catalog);
     if let Some(entry) = own {
-        if let Some((key, outputs)) = model_entry(&entry.model_output_modalities, model) {
-            return MetadataValue::inherited(stated_kind(outputs), source_label(entry, key));
+        let outputs = model_entry(&entry.model_output_modalities, model);
+        let inputs = model_entry(&entry.model_input_modalities, model);
+        if let Some((key, outputs)) = outputs {
+            return MetadataValue::inherited(
+                stated_kind(inputs.map(|(_, list)| list.as_slice()), outputs),
+                source_label(entry, key),
+            );
         }
         // The provider is in models.dev: if it lists this model, its own entry
         // is the authority even when it published no `modalities.output`.
         if entry.models.iter().any(|listed| listed == model)
             || entry.model_context_sizes.contains_key(model)
-            || entry.model_input_modalities.contains_key(model)
+            || inputs.is_some()
         {
             return MetadataValue::default_with(ModelKind::Chat);
         }
     }
     let origin = index.origin_metadata(model, catalog, None);
-    if let Some(kind) = origin
-        .as_ref()
-        .and_then(|meta| meta.output_modalities.as_deref())
-        .and_then(kind_from_outputs)
-    {
+    if let Some(kind) = origin.as_ref().and_then(|meta| {
+        ModelKind::from_declared_modalities(
+            meta.input_modalities.as_deref(),
+            meta.output_modalities.as_deref(),
+        )
+    }) {
         return MetadataValue::inherited(
             kind,
             format!(
@@ -1249,14 +1250,19 @@ pub fn resolve_model_metadata_indexed(
     let kind = match override_.and_then(|o| o.kind) {
         Some(value) => MetadataValue::manual(value),
         None => match own.and_then(|entry| {
-            model_entry(&entry.model_output_modalities, model)
-                .map(|(key, outputs)| (stated_kind(outputs), source_label(entry, key)))
+            let (key, outputs) = model_entry(&entry.model_output_modalities, model)?;
+            let inputs = model_entry(&entry.model_input_modalities, model);
+            Some((
+                stated_kind(inputs.map(|(_, list)| list.as_slice()), outputs),
+                source_label(entry, key),
+            ))
         }) {
             Some((value, from)) => MetadataValue::inherited(value, from),
             None => match origin_meta.as_ref().and_then(|meta| {
-                meta.output_modalities
-                    .as_deref()
-                    .and_then(kind_from_outputs)
+                ModelKind::from_declared_modalities(
+                    meta.input_modalities.as_deref(),
+                    meta.output_modalities.as_deref(),
+                )
             }) {
                 Some(value) => MetadataValue::inherited(
                     value,
@@ -1688,6 +1694,64 @@ mod tests {
             &catalog,
         );
         assert_eq!(movie.kind.value, Some(ModelKind::Video));
+    }
+
+    // A model that only listens is a transcription model, not a chat one: its
+    // `modalities.output` says `["text"]`, which on its own is «text in, text
+    // out», and the chat picker offered every whisper (08-12). What separates
+    // it is `modalities.input`, and the type is never read from the name.
+    #[test]
+    fn a_model_that_only_takes_audio_is_a_transcription_model() {
+        use crate::llm::ModelKind;
+
+        let catalog = vec![DirectProviderCatalogEntry {
+            id: "acme".into(),
+            base_url: "https://api.acme.test/v1".into(),
+            models: vec!["ear".into(), "talker".into(), "scribe".into()],
+            model_input_modalities: [
+                ("ear".to_string(), vec!["audio".to_string()]),
+                (
+                    "talker".to_string(),
+                    vec!["text".to_string(), "audio".to_string()],
+                ),
+                ("scribe".to_string(), vec!["audio".to_string()]),
+            ]
+            .into(),
+            model_output_modalities: [
+                ("ear".to_string(), vec!["text".to_string()]),
+                ("talker".to_string(), vec!["text".to_string()]),
+                // Nothing said about what it produces: not a transcription.
+                ("scribe".to_string(), Vec::new()),
+            ]
+            .into(),
+            ..Default::default()
+        }];
+
+        let lets_ear = |model: &str| {
+            resolve_model_kind(
+                "acme",
+                "https://api.acme.test/v1",
+                model,
+                &BTreeMap::new(),
+                &catalog,
+            )
+        };
+        assert_eq!(lets_ear("ear").value, Some(ModelKind::Transcription));
+        assert_eq!(
+            lets_ear("ear").source.from.as_deref(),
+            Some("models.dev:acme/ear"),
+            "the catalogue said it, and the picker can show where"
+        );
+        assert_eq!(
+            lets_ear("talker").value,
+            Some(ModelKind::Chat),
+            "one that also reads text talks"
+        );
+        assert_eq!(
+            lets_ear("scribe").value,
+            Some(ModelKind::Chat),
+            "an empty output list is silence, not «text»"
+        );
     }
 
     // `modalities.output` is the only honest source for a model's type. The
