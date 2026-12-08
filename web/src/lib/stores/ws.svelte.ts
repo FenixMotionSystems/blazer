@@ -12,6 +12,7 @@ import {
   hydrateServerChatSession,
   ensureCanvasState,
   fetchProjects,
+  forgetChatTheServerDoesNotList,
   replaceChatSessions,
   removeChatSession,
   setChatSessionMetadata,
@@ -2328,6 +2329,15 @@ function handleMessage(msg: Record<string, unknown>): void {
         // temporary chat is NOT reopened from memory: it dies with the reload
         // (design 09-12, see temporaryChatResume.ts). One that is still in the
         // pane is already there, so there is nothing to ask the server for.
+        // An address naming neither a listed nor a held conversation is not one
+        // to open either: it was deleted elsewhere or it is the temporary one
+        // the reload left behind, and its id must not stay in the bar.
+        if (app.activeChatId) {
+          forgetChatTheServerDoesNotList(
+            app.activeChatId,
+            sessions.map((session) => session.id),
+          );
+        }
         const asked = [_wantedSessionId, app.activeChatId]
           .find((id): id is string => Boolean(id) && sessions.some((session) => session.id === id));
         if (asked) {

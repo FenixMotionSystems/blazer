@@ -10,8 +10,10 @@ import { mergeInFlightAssistant } from '$lib/streamResume';
 import { keepLocalIds } from '$lib/chat/reloadedTurns';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import {
+  chatIdForTurn,
   chatIdOutsideTheTab,
   forgetTemporaryChatSlot,
+  isLeftoverTemporaryChat,
 } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
@@ -603,6 +605,36 @@ function persistActiveChatId(): void {
   }
 }
 
+/** The conversations this tab holds a copy of: a row in the list or a buffer of
+ *  its own (a chat nobody has written in yet has an empty one). */
+function heldChatIds(): string[] {
+  return [...app.chatSessions.map((session) => session.id), ...Object.keys(app.chatMessages)];
+}
+
+/** Drop a conversation this tab never had. Only the open pane needs anything:
+ *  if it was the one on screen it goes back to empty, and the memory (and the
+ *  address, which follows the state) stops naming it. */
+function forgetChatOutsideTheTab(id: string): void {
+  if (app.activeChatId !== id) return;
+  app.activeChatId = null;
+  app.messages = [];
+  delete app.chatMessages[id];
+  app.canvas = createEmptyCanvas() as CanvasState;
+  app.researchCard = null;
+  app.isGenerating = false;
+  app.incognito = false;
+  persistActiveChatId();
+}
+
+/** Forget the open conversation when the server does not list it and this tab
+ *  does not hold it: one deleted from another tab, or the temporary one whose
+ *  address survived a reload. The pane is empty either way, but the id kept in
+ *  the address is where the next turn would be written. */
+export function forgetChatTheServerDoesNotList(id: string, listedIds: readonly string[]): void {
+  if (!id.trim() || listedIds.includes(id) || heldChatIds().includes(id)) return;
+  forgetChatOutsideTheTab(id);
+}
+
 function persistChatSessions(): void {
   if (SERVER_BACKED_CHAT_STATE) {
     persistActiveChatId();
@@ -687,9 +719,19 @@ export function updateActiveChatSession(): void {
     return;
   }
 
-  const sessionId = app.activeChatId ?? crypto.randomUUID();
+  // The id the turn may be written into, or a new one: a temporary conversation
+  // is addressed only where this tab has it (see `chatIdForTurn`). The leftovers
+  // of a reload are the case that matters — their id would put today's words
+  // under yesterday's transcript.
+  const sessionId =
+    chatIdForTurn({
+      activeChatId: app.activeChatId,
+      incognito: app.incognito,
+      knownIds: heldChatIds(),
+    }) ?? crypto.randomUUID();
   const existing = app.chatSessions.find((session) => session.id === sessionId);
   const summary = buildSessionSummary(sessionId, meaningfulMessages, existing);
+
   app.activeChatId = sessionId;
   app.chatMessages[sessionId] = cloneMessages(app.messages);
   // Incognito sessions are listed in the sidebar in-memory (so you can navigate
@@ -863,6 +905,21 @@ export function showServerChatSession(id: string): void {
 }
 
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
+  // A temporary conversation exists only while this tab does (design 09-12). The
+  // server keeps its file for a day, so an answer for one can arrive for a tab
+  // that never had it — the address a reload left behind, a link someone pasted.
+  // Adopting it is one reload's transcript coming back under the next one's.
+  if (
+    isLeftoverTemporaryChat({
+      ephemeral: Boolean(session.ephemeral),
+      id: session.id,
+      knownIds: heldChatIds(),
+    })
+  ) {
+    forgetChatOutsideTheTab(session.id);
+    return;
+  }
+
   const existing = app.chatSessions.find((entry) => entry.id === session.id);
   if (!session.projectSlug) {
     session = {
@@ -1010,7 +1067,15 @@ export function startNewChat(): void {
 }
 
 export function ensureActiveChatSessionId(): string {
-  if (app.activeChatId?.trim()) return app.activeChatId;
+  // A temporary chat mints its id here too (an upload arrives before the first
+  // message), and it is the same rule as a turn: only where this tab has it,
+  // never in the id a reload left behind (see `chatIdForTurn`).
+  const kept = chatIdForTurn({
+    activeChatId: app.activeChatId,
+    incognito: app.incognito,
+    knownIds: heldChatIds(),
+  });
+  if (kept) return kept;
 
   const id = crypto.randomUUID();
   const title = copyFor(app.locale).newConversation;
