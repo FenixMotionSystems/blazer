@@ -15,6 +15,7 @@ import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
 import { armCoderLaunchDeadline } from '$lib/coderLaunch';
 import { loadChatMode, saveChatMode, type ChatMode } from '$lib/chat/chatModes';
+import { loadTheme, nextTheme, saveTheme, type Theme } from '$lib/theme';
 import { uniqueBy } from '$lib/unique';
 
 export type Locale = 'es' | 'en';
@@ -99,6 +100,12 @@ function loadLocale(): Locale {
   return value === 'en' ? 'en' : 'es';
 }
 
+/** El tema con el que abre la pestaña: el último elegido, o el de siempre. */
+function loadThemePreference(): Theme {
+  if (typeof localStorage === 'undefined') return 'dark';
+  return loadTheme(localStorage);
+}
+
 /** Deliberately NOT restored from storage.
  *
  *  "Investigar" is an intent for the NEXT turn, not a preference. It used to be
@@ -148,7 +155,7 @@ const initialActiveChatId = loadActiveChatId(persistedSessions);
 export const app = $state({
   mode:     'chat' as Mode,
   prevMode: null   as Mode | null,
-  theme:    'dark' as 'dark' | 'light',
+  theme:    loadThemePreference() as Theme,
   locale:   loadLocale() as Locale,
 
   // UI
@@ -366,6 +373,11 @@ function rebuildCanvasFromMessages(messages: ChatMessage[]): CanvasState {
 function persistLocale(): void {
   if (typeof localStorage === 'undefined') return;
   localStorage.setItem(LOCALE_STORAGE_KEY, app.locale);
+}
+
+function persistTheme(): void {
+  if (typeof localStorage === 'undefined') return;
+  saveTheme(app.theme, localStorage);
 }
 
 function persistDeepResearch(): void {
@@ -1036,6 +1048,18 @@ export function requestChatSearchFocus(): void {
 export function toggleLocale(): void {
   app.locale = app.locale === 'es' ? 'en' : 'es';
   persistLocale();
+}
+
+/** El tema elegido a mano (Ajustes), y recordado como el idioma. */
+export function setTheme(theme: Theme): void {
+  if (app.theme === theme) return;
+  app.theme = theme;
+  persistTheme();
+}
+
+/** El botón de la barra lateral: oscuro → claro → Fénix → oscuro. */
+export function cycleTheme(): void {
+  setTheme(nextTheme(app.theme));
 }
 
 export function fetchGithubAccounts(): void {

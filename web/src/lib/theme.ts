@@ -1,0 +1,74 @@
+// El tema de la web, como preferencia. Lógica pura (sin Svelte): la lee el
+// store, la aplica +layout.svelte sobre <html> y la escribe app.html antes del
+// primer pintado con la misma clave.
+//
+// Tres temas, todos con el mismo esqueleto: `dark` y `light` son los de siempre
+// y `fenix` es una base oscura con acentos rojo y azul puros (ver app.css).
+
+import { accentFor, type DesignPrefs } from '$lib/design';
+
+export type Theme = 'dark' | 'light' | 'fenix';
+
+/** El orden del selector: cada clic pasa al siguiente y el último vuelve al
+ *  primero. Oscuro y claro siguen pegados, que es como se cambia hoy. */
+export const THEMES: Theme[] = ['dark', 'light', 'fenix'];
+
+/** Misma clave en lib/stores/app.svelte.ts y en app.html. */
+export const THEME_STORAGE_KEY = 'blazer_theme_v1';
+
+/** Los dos colores de Fénix. El rojo es el acento; el azul no llega a texto
+ *  (sobre el fondo oscuro #0000ff se queda en 2,3:1) y vive en bordes y brillos. */
+export const FENIX_RED = '#ff0000';
+export const FENIX_BLUE = '#0000ff';
+
+/** El siguiente del selector. */
+export function nextTheme(current: Theme): Theme {
+  const at = THEMES.indexOf(current);
+  return THEMES[(at + 1) % THEMES.length];
+}
+
+/** Lo guardado, si es un tema. Cualquier otra cosa cae al de siempre. */
+export function parseTheme(raw: string | null | undefined): Theme {
+  return THEMES.includes(raw as Theme) ? (raw as Theme) : 'dark';
+}
+
+/** La clase que lleva <html>. El tema de siempre no lleva ninguna: los estilos
+ *  base son suyos. */
+export function themeClassName(theme: Theme): string {
+  return theme === 'dark' ? '' : theme;
+}
+
+/** ¿Se pinta sobre la paleta oscura? Fénix sí. Lo usan el canvas y el acento. */
+export function isDarkTheme(theme: Theme): boolean {
+  return theme !== 'light';
+}
+
+/** El acento que toca a un tema. Oscuro y claro respetan el color elegido en
+ *  Diseño; Fénix tiene el suyo y no se negocia. */
+export function themeAccent(prefs: DesignPrefs, theme: Theme): string {
+  if (theme === 'fenix') return FENIX_RED;
+  return accentFor(prefs, theme === 'light' ? 'light' : 'dark');
+}
+
+type ReadableStorage = Pick<Storage, 'getItem'>;
+type WritableStorage = Pick<Storage, 'setItem'>;
+
+/** El tema guardado, o `dark`. Un almacenamiento bloqueado no es un error. */
+export function loadTheme(storage: ReadableStorage | undefined | null): Theme {
+  if (!storage) return 'dark';
+  try {
+    return parseTheme(storage.getItem(THEME_STORAGE_KEY));
+  } catch {
+    return 'dark';
+  }
+}
+
+/** Recuerda la elección. Modo privado o almacenamiento lleno: se queda en memoria. */
+export function saveTheme(theme: Theme, storage: WritableStorage | undefined | null): void {
+  if (!storage) return;
+  try {
+    storage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    /* nada que hacer: la elección vale para esta pestaña */
+  }
+}
