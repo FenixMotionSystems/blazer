@@ -3123,6 +3123,45 @@ fn remove_ephemeral_session(state: &AppState, dir: &std::path::Path, id: &str) {
     let _ = blazer_core::cleanup_tool_output_session(id);
 }
 
+/// What the turn's model takes INSIDE the message: the bytes travel in the
+/// first user message — `image_url`, `input_audio`, `video_url` — instead of a
+/// note naming the file in the workspace.
+///
+/// Read from the turn's model, which `active_backend.config` already carries:
+/// `provider_handle_for` writes the pair's model into `model_name` before
+/// `to_provider_config_for` resolves these flags. Audio used to be anybody's
+/// guess — only images were ever promoted, so a `.wav` on a model whose Routing
+/// card says audio «yes» reached it as a path and an id («primero bajo el audio
+/// al espacio de trabajo», Ember, 08-12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TurnMediaInputs {
+    image: bool,
+    audio: bool,
+    video: bool,
+}
+
+impl TurnMediaInputs {
+    fn for_turn(config: &crate::config::LlmConfig) -> Self {
+        Self {
+            image: config.vision_supported_for_active_model(),
+            audio: config.audio_supported_for_active_model(),
+            video: config.video_supported_for_active_model(),
+        }
+    }
+
+    /// The kinds `load_session_file` reports (`files::classify_file_kind`).
+    /// Everything else — documents, spreadsheets, text — has no media part in
+    /// any dialect, and travels as the note.
+    fn accepts(&self, kind: &str) -> bool {
+        match kind {
+            "image" => self.image,
+            "audio" => self.audio,
+            "video" => self.video,
+            _ => false,
+        }
+    }
+}
+
 /// Split a mid-turn upload into the images the LIVE agent can see natively and
 /// everything else. The injection channel carries text only, so before this a
 /// picture sent while the agent worked reached it as a note saying vision was
@@ -5141,18 +5180,20 @@ async fn handle_client_message(
                 let _ = std::fs::create_dir_all(&session_worktree_dir);
             }
 
-            // Determine early whether the agent model has native vision support,
-            // so we can route uploaded images accordingly before building the agent.
-            let agent_has_native_vision_early =
-                active_backend.config.vision_supported_for_active_model();
+            // What this turn's model takes inside the message. Decided before
+            // the agent is built so every uploaded file is routed once, and on
+            // the pair the conversation runs on — not on the provider's default
+            // model, which may be a text one.
+            let turn_media = TurnMediaInputs::for_turn(&active_backend.config);
 
             let mut effective_attachment_ids = Vec::new();
-            // Images destined for direct injection into the first user message when
-            // the active agent model supports vision natively (no image_analysis tool needed).
-            let mut native_vision_images: Vec<blazer_common::llm::ImageAttachment> = Vec::new();
+            // Files the model receives natively: the bytes ride in the first
+            // user message (an image, an audio clip, a video), which is what
+            // makes it see them instead of reading their name.
+            let mut native_media: Vec<blazer_common::llm::ImageAttachment> = Vec::new();
             for attachment_id in attachment_ids {
-                let mut promoted_to_native_vision = false;
-                if agent_has_native_vision_early {
+                let mut promoted_to_native = false;
+                if turn_media.image || turn_media.audio || turn_media.video {
                     if let Ok(record) = load_session_file(
                         &worktrees_root,
                         &session_id,
@@ -5162,16 +5203,16 @@ async fn handle_client_message(
                     )
                     .await
                     {
-                        if record.kind == "image" {
-                            native_vision_images.push(blazer_common::llm::ImageAttachment {
+                        if turn_media.accepts(&record.kind) {
+                            native_media.push(blazer_common::llm::ImageAttachment {
                                 path: record.absolute_path,
                                 mime_type: record.mime_type,
                             });
-                            promoted_to_native_vision = true;
+                            promoted_to_native = true;
                         }
                     }
                 }
-                if !promoted_to_native_vision {
+                if !promoted_to_native {
                     effective_attachment_ids.push(attachment_id);
                 }
             }
@@ -5184,9 +5225,9 @@ async fn handle_client_message(
                 )
                 .await?;
                 for att in upload_res.files {
-                    if agent_has_native_vision_early && att.kind == "image" {
+                    if turn_media.accepts(&att.kind) {
                         // Embed directly in the LLM message; skip the attachment_context_note path.
-                        native_vision_images.push(blazer_common::llm::ImageAttachment {
+                        native_media.push(blazer_common::llm::ImageAttachment {
                             path: att.absolute_path.clone(),
                             mime_type: att.mime_type.clone(),
                         });
@@ -5890,7 +5931,7 @@ async fn handle_client_message(
                 let error_tx = tx.clone();
                 tokio::spawn(async move {
                     let mut agent = agent;
-                    let run_result = if native_vision_images.is_empty() {
+                    let run_result = if native_media.is_empty() {
                         agent
                             .run_autonomous_loop_with_display(full_content, display_content)
                             .await
@@ -5899,7 +5940,7 @@ async fn handle_client_message(
                             .run_with_images_with_display(
                                 full_content,
                                 display_content,
-                                native_vision_images,
+                                native_media,
                                 // The upload handler already wrote the entry.
                                 blazer_core::agent::AttachmentRecord::AlreadyWritten,
                             )
@@ -6655,6 +6696,49 @@ mod turn_workspace_tests {
             PromptWorkload::Autonomous,
             false
         ));
+    }
+}
+
+#[cfg(test)]
+mod turn_media_tests {
+    use super::TurnMediaInputs;
+
+    /// 08-12: a `.wav` attached to a conversation on Ember — audio «yes» in its
+    /// Routing card — reached the model as a note with the file's path and id,
+    /// and it answered «primero bajo el audio al espacio de trabajo». Only
+    /// images were ever promoted, so audio took the document path.
+    #[test]
+    fn an_audio_attachment_rides_inside_the_turn_when_the_model_takes_audio() {
+        let inputs = TurnMediaInputs {
+            image: false,
+            audio: true,
+            video: false,
+        };
+        assert!(inputs.accepts("audio"), "a model with audio has to hear it");
+        // And what the model does NOT take still travels as the note.
+        assert!(!inputs.accepts("image"));
+        assert!(!inputs.accepts("video"));
+        assert!(!inputs.accepts("document"));
+        assert!(!inputs.accepts("pdf"));
+    }
+
+    /// A model without audio keeps getting the workspace note: no `input_audio`
+    /// is invented for a provider that would refuse it.
+    #[test]
+    fn a_model_without_audio_still_gets_the_workspace_note() {
+        assert!(!TurnMediaInputs::default().accepts("audio"));
+    }
+
+    #[test]
+    fn image_and_video_follow_their_own_flags() {
+        let inputs = TurnMediaInputs {
+            image: true,
+            audio: false,
+            video: true,
+        };
+        assert!(inputs.accepts("image"));
+        assert!(inputs.accepts("video"));
+        assert!(!inputs.accepts("audio"));
     }
 }
 
