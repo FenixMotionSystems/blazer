@@ -64,27 +64,26 @@
 }
 
 /* ─── Fénix ──────────────────────────────────────────────────────────
-   La base oscura de arriba, con dos acentos puros: rojo #ff0000 y azul
-   #0000ff. El rojo es el acento de verdad (texto, botón de enviar, Nuevo
-   chat, enlaces, viñetas) porque sobre #0c0c0f llega a 4,9:1. El azul puro
-   se queda en 2,3:1 y no se lee como texto: vive en bordes, brillos, el
-   anillo que enfoca, la selección y las burbujas del usuario.
+   La base oscura de arriba, con dos familias y ninguna pura: rojo #f87171
+   y azul #60a5fa, aclarados lo justo para leerse sobre #0c0c0f (7,1:1 y
+   7,7:1) sin encandilar. El rojo es el acento de verdad (texto, botón de
+   enviar, Nuevo chat, enlaces, viñetas, iconos activos). El azul marca lo
+   resaltado y el foco —selección, ==resaltado==, anillo— y llena las
+   burbujas del usuario.
+   Los dos colores puros del tema viven solo en el borde del cuadro de
+   chat, más abajo: allí son una luz de 1 px que pasa, no una superficie.
    --accent lo pone +layout.svelte, que es quien sabe del tema; aquí están
    los colores derivados y el azul, que no tiene equivalente en los otros. */
 :root.fenix {
-  --accent:        #ff0000;
-  --accent-light:  color-mix(in srgb, #ff0000 72%, white);
-  --accent-soft:   color-mix(in srgb, #ff0000 12%, transparent);
-  --accent-glow:   color-mix(in srgb, #ff0000 7%, transparent);
-  /* El azul del tema. Como texto solo en la selección; en todo lo demás es
-     filo, brillo o relleno de burbuja. */
-  --accent-2:      #0000ff;
-  --accent-2-soft: color-mix(in srgb, #0000ff 22%, transparent);
-  --accent-2-glow: color-mix(in srgb, #0000ff 10%, transparent);
-  /* El rojo para escribir ENCIMA de una burbuja oscura: #ff0000 sobre el rojo
-     vino se queda en 2,8:1, así que dentro de la conversación el rojo sube de
-     luz hasta 5:1. Es el mismo rojo, aclarado; no un segundo acento. */
-  --accent-ink:    color-mix(in srgb, #ff0000 45%, white);
+  --accent:        #f87171;
+  --accent-light:  color-mix(in srgb, #f87171 72%, white);
+  --accent-soft:   color-mix(in srgb, #f87171 12%, transparent);
+  --accent-glow:   color-mix(in srgb, #f87171 7%, transparent);
+  /* El azul del tema. Como texto, en la selección y en el filo del foco; en
+     todo lo demás es brillo o relleno. */
+  --accent-2:      #60a5fa;
+  --accent-2-soft: color-mix(in srgb, #60a5fa 22%, transparent);
+  --accent-2-glow: color-mix(in srgb, #60a5fa 10%, transparent);
 }
 
 *, *::before, *::after {
@@ -281,26 +280,33 @@ html, body {
 .tint-dim    { color: var(--text-2); background: color-mix(in srgb, var(--text-2) 12%, transparent); }
 
 /* ─── Fénix: dónde vive cada color ────────────────────────────────────
-   Dos familias y ninguna se cruza. En AZUL los resaltados: lo que marca
-   dónde estás o qué has cogido — la selección, el foco, el ==resaltado==
-   del markdown. En ROJO los detalles: los enlaces, las viñetas, el filo de
-   lo pulsable, los iconos activos. El rojo va donde los otros temas ponen
-   su acento, y el azul donde hace falta un relleno ancho, que es el único
-   sitio donde el azul puro se ve sin ser texto (2,3:1 sobre #0c0c0f). */
+   Dos familias y ninguna se cruza, y la regla es una: cuanto más grande la
+   superficie, más oscura y menos saturada. En AZUL los resaltados: lo que
+   marca dónde estás o qué has cogido — la selección, el anillo de foco, el
+   ==resaltado== del markdown. En ROJO los detalles: los enlaces, las
+   viñetas, el filo de lo pulsable, los iconos activos. El rojo va donde los
+   otros temas ponen su acento; el azul, donde hace falta la otra familia. */
 
-/* La selección, en azul: es la marca de «esto lo he cogido yo». */
+/* La selección, en azul: es la marca de «esto lo he cogido yo». El azul es
+   oscuro (#1d4ed8) para que el texto siga leyéndose encima, también cuando
+   se selecciona dentro de una burbuja: al 40 %, 8,7:1 sobre la del usuario
+   y 10,3:1 sobre la del agente. */
 :root.fenix ::selection {
-  background: color-mix(in srgb, var(--accent-2) 60%, transparent);
+  background: color-mix(in srgb, #1d4ed8 40%, transparent);
   color: #fff;
 }
 
 /* El botón de enviar: del rojo al azul, que es el gesto del tema. La flecha
-   es blanca (fill del propio SVG) y sobre los dos extremos se lee. */
+   pasa a tinta oscura —la misma que .btn-primary—: blanca sobre estos dos
+   tonos aclarados se queda en 2,8:1 y 2,5:1, y en oscuro llega a 6,7:1 y
+   7,3:1. El SVG trae `fill="white"` puesto a mano en los tres botones, así
+   que se le gana desde la hoja; Stop conserva su gris y su flecha apagada. */
 :root.fenix .send-btn {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
   box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 30%, transparent),
               0 0 14px color-mix(in srgb, var(--accent-2) 25%, transparent);
 }
+:root.fenix .send-btn:not(.stop) svg { fill: #14121f; }
 :root.fenix .send-btn:not(:disabled):hover {
   box-shadow: 0 4px 18px color-mix(in srgb, var(--accent) 42%, transparent),
               0 0 22px color-mix(in srgb, var(--accent-2) 35%, transparent);
@@ -325,69 +331,91 @@ html, body {
               0 4px 20px rgba(0, 0, 0, 0.12);
 }
 
-/* Anillos de foco de controles y opciones. */
+/* Anillos de foco de controles y opciones. Azul entero: 7,7:1 sobre el fondo,
+   y un solo tono para todos los aros de la casa. */
 :root.fenix .btn:focus-visible,
 :root.fenix .seg > button:focus-visible {
-  outline-color: color-mix(in srgb, var(--accent-2) 85%, transparent);
+  outline-color: var(--accent-2);
 }
 
 /* Los dos focos de la conversación que no pasan por .btn: copiar un mensaje y
    abrir un enlace. También azules. */
 :root.fenix .msg-wrap .msg-action:focus-visible,
 :root.fenix .msg-wrap a:focus-visible {
-  outline-color: color-mix(in srgb, var(--accent-2) 85%, transparent);
+  outline-color: var(--accent-2);
+}
+
+/* El chip del modelo abre dos menús que pintan su propio aro con el acento, y
+   el buscador de la barra enfoca su caja con el acento: rojos los dos. El aro
+   es foco y va en azul; la caja del buscador, igual. */
+:root.fenix .chip:focus-visible,
+:root.fenix .opt:focus-visible,
+:root.fenix .all:focus-visible {
+  outline-color: var(--accent-2);
+}
+:root.fenix .search-bar:focus-within {
+  border-color: color-mix(in srgb, var(--accent-2) 45%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-2) 8%, transparent);
 }
 
 /* El botón de chat nuevo lleva el texto en rojo, y el aro que pinta el
    navegador cuando un control no trae el suyo sale del color del texto: salía
    rojo. Se le pone el aro de los demás controles. */
 :root.fenix .new-btn:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent-2) 70%, transparent);
+  outline: 2px solid var(--accent-2);
   outline-offset: 2px;
 }
 
 /* ─── Fénix: las burbujas ─────────────────────────────────────────────
-   El usuario en azul medianoche y el agente en rojo vino. Oscuras las dos:
-   dos piezas apenas más claras que el fondo, con el filo del mismo color
-   para que se lean como piezas y no como un tinte. El texto es --text, y
-   el contraste está medido en theme.test.ts (10:1 y 8,8:1).
+   El usuario en azul medianoche y el agente en rojo vino, los dos más
+   apagados que la vuelta anterior: una superficie grande no lleva el color
+   del detalle, lleva su versión oscura. El filo de 1 px es el mismo color un
+   punto más claro, para que la pieza tenga contorno sin encenderse, y el
+   texto va en --text: 11,6:1 sobre la del usuario y 13,1:1 sobre la del
+   agente, medido en theme.test.ts.
    Con «Sobre el fondo» (Ajustes › Diseño) el agente va sin burbuja: sin
    relleno, sin filo, sin sombra. Ahí solo queda el azul del usuario. */
 
 :root.fenix .msg-wrap.user .bubble {
-  background: #1e2a78;
-  border-color: color-mix(in srgb, #0000ff 55%, transparent);
+  background: #172554;
+  border-color: #2a3f8f;
   box-shadow: 0 4px 18px rgba(0, 0, 20, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
+/* Al pasar por encima el filo sube un pelo hacia el detalle de su familia,
+   sin llegar a serlo. */
 :root.fenix .msg-wrap.user:hover .bubble {
-  border-color: color-mix(in srgb, #0000ff 75%, transparent);
+  border-color: color-mix(in srgb, #2a3f8f 65%, #60a5fa);
 }
 
 :root.fenix:not([data-answer-style='plain']) .msg-wrap.assistant .bubble {
-  background: #6b2233;
-  border-color: color-mix(in srgb, #ff0000 42%, transparent);
+  background: #3b0f1a;
+  border-color: #6b1d2c;
   box-shadow: 0 4px 18px rgba(30, 0, 8, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 :root.fenix:not([data-answer-style='plain']) .msg-wrap.assistant:hover .bubble {
-  border-color: color-mix(in srgb, #ff0000 60%, transparent);
+  border-color: color-mix(in srgb, #6b1d2c 65%, #f87171);
 }
 
 /* Lo que se ESCRIBE dentro de una burbuja oscura —enlaces, código en línea,
-   viñetas— va en el rojo aclarado: #ff0000 sobre el vino se queda en 2,8:1. */
+   viñetas— va en el rojo del detalle: las burbujas nuevas son tan oscuras que
+   ya no hace falta aclararlo (5,3:1 sobre la del usuario, 6:1 sobre la del
+   agente). */
 :root.fenix .msg-wrap .bubble a,
 :root.fenix .msg-wrap .bubble code,
 :root.fenix .msg-wrap .bubble li::marker {
-  color: var(--accent-ink);
+  color: var(--accent);
 }
 :root.fenix .msg-wrap .bubble blockquote {
   border-left-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
-/* ==resaltado== del markdown: azul, que es la familia de lo resaltado. */
+/* ==resaltado== del markdown: azul, que es la familia de lo resaltado. El
+   mismo azul oscuro de la selección y al mismo 40 %, para que un resaltado y
+   una selección se lean igual. */
 :root.fenix .msg-wrap mark {
-  background: color-mix(in srgb, var(--accent-2) 45%, transparent);
+  background: color-mix(in srgb, #1d4ed8 40%, transparent);
   color: var(--text);
   border-radius: 3px;
   padding: 0 2px;

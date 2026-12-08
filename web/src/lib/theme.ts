@@ -16,22 +16,32 @@ export const THEMES: Theme[] = ['dark', 'light', 'fenix'];
 /** Misma clave en lib/stores/app.svelte.ts y en app.html. */
 export const THEME_STORAGE_KEY = 'blazer_theme_v1';
 
-/** Los dos colores de Fénix. El rojo es el acento; el azul no llega a texto
- *  (sobre el fondo oscuro #0000ff se queda en 2,3:1) y vive en bordes, brillos
- *  y en las burbujas del usuario. */
-export const FENIX_RED = '#ff0000';
-export const FENIX_BLUE = '#0000ff';
+/** Los dos colores del detalle de Fénix: el rojo que escriben los enlaces, las
+ *  viñetas y los iconos activos, y el azul que marca lo resaltado y el foco.
+ *  Los dos aclarados, no puros: sobre #0c0c0f llegan a 7,1:1 y 7,7:1, y aun así
+ *  no encandilan. Los puros (#ff0000, #0000ff) se quedaron en el borde del
+ *  cuadro de chat, que es lo único del tema que sigue en carne viva. */
+export const FENIX_RED = '#f87171';
+export const FENIX_BLUE = '#60a5fa';
 
 /** La base del tema, la misma que `:root` en app.css. */
 export const FENIX_BACKGROUND = '#0c0c0f';
 
 /** Las dos burbujas: azul medianoche para el usuario, rojo vino para el agente.
- *  Oscuras, que es lo que pidió el encargo, y con el texto del tema encima, que
- *  es lo que las hace usables. `FENIX_BUBBLE_TEXT` es `--text` en app.css. Los
- *  mismos valores están escritos en la hoja (el CSS no importa del TS). */
-export const FENIX_USER_BUBBLE = '#1e2a78';
-export const FENIX_AGENT_BUBBLE = '#6b2233';
+ *  Superficies grandes, así que oscuras y poco saturadas. El texto es
+ *  `FENIX_BUBBLE_TEXT` (`--text` en app.css), a 11,6:1 y 13,1:1. */
+export const FENIX_USER_BUBBLE = '#172554';
+export const FENIX_AGENT_BUBBLE = '#3b0f1a';
 export const FENIX_BUBBLE_TEXT = '#e4e4ed';
+
+/** El filo de 1 px de cada burbuja: el mismo color un punto más claro, lo justo
+ *  para que la pieza tenga contorno sin encenderse (1,5:1 y 1,4:1 contra su
+ *  propio relleno). */
+export const FENIX_USER_EDGE = '#2a3f8f';
+export const FENIX_AGENT_EDGE = '#6b1d2c';
+
+/** El azul de la selección de texto y del `<mark>`, que se pinta al 40 %. */
+export const FENIX_SELECTION = '#1d4ed8';
 
 /** Un canal de sRGB a luz lineal, como lo mide WCAG 2.1. */
 function linearChannel(value: number): number {
