@@ -688,9 +688,9 @@ impl LlmConfig {
         self.context_size
     }
 
-    /// Effective kind of one model: user override > catalogue output
-    /// modalities > what the provider itself declares > chat. Never inferred
-    /// from the model id.
+    /// Effective kind of one model: user override > catalogue modalities
+    /// (output, and an audio-only input for a transcription model) > what the
+    /// provider itself declares > chat. Never inferred from the model id.
     pub fn model_kind(&self, provider_id: &str, model: &str) -> blazer_common::llm::ModelKind {
         let catalog = blazer_common::cost::models_dev_catalog();
         self.model_kind_with_catalog(provider_id, model, &catalog)
@@ -725,12 +725,17 @@ impl LlmConfig {
         }
         // The hole this fills: OpenRouter re-serves models models.dev has
         // never seen (nano-banana-3, 08-12), and every one of them used to
-        // arrive as a chat model, image generators included.
-        self.model_value(&self.model_output_modalities, model)
-            .and_then(|outputs| {
-                blazer_common::llm::ModelKind::from_output_modalities(&outputs)
-            })
-            .unwrap_or(blazer_common::llm::ModelKind::Chat)
+        // arrive as a chat model, image generators included. Its declaration
+        // carries both sides, and a model whose only declared input is audio
+        // while its output is text is a transcription model: a whisper
+        // produces text, and «text out» alone offered it to talk.
+        let inputs = self.model_value(&self.model_input_modalities, model);
+        let outputs = self.model_value(&self.model_output_modalities, model);
+        blazer_common::llm::ModelKind::from_declared_modalities(
+            inputs.as_deref(),
+            outputs.as_deref(),
+        )
+        .unwrap_or(blazer_common::llm::ModelKind::Chat)
     }
 
     /// Every advertised model with its effective kind, for the model picker.
@@ -2370,6 +2375,61 @@ mod tests {
             config.chat_models_with_catalog("openrouter", &indexed),
             vec!["openai/gpt-5.4".to_string()],
             "the painter leaves the chat list"
+        );
+    }
+
+    // A model that only listens produces text, so `output_modalities` alone
+    // files it as chat and the picker offered it to talk (08-12). OpenRouter
+    // also declares `input_modalities`, and «audio in, text out» is a
+    // transcription model: out of the chat list, and refusing to be the chat
+    // model any surface picks.
+    #[test]
+    fn a_model_that_only_takes_audio_is_left_out_of_chat() {
+        let config = LlmConfig {
+            base_url: "https://openrouter.test/api/v1".into(),
+            model_name: Some("openai/gpt-5.4".into()),
+            models: vec![
+                "openai/whisper-large-v3".into(),
+                "meta/muse-ember-1.1:free".into(),
+                "openai/gpt-5.4".into(),
+            ],
+            model_input_modalities: BTreeMap::from([
+                ("openai/whisper-large-v3".to_string(), vec!["audio".to_string()]),
+                (
+                    "meta/muse-ember-1.1:free".to_string(),
+                    vec!["text".to_string(), "audio".to_string()],
+                ),
+                ("openai/gpt-5.4".to_string(), vec!["text".to_string()]),
+            ]),
+            model_output_modalities: BTreeMap::from([
+                ("openai/whisper-large-v3".to_string(), vec!["text".to_string()]),
+                ("meta/muse-ember-1.1:free".to_string(), vec!["text".to_string()]),
+                ("openai/gpt-5.4".to_string(), vec!["text".to_string()]),
+            ]),
+            ..LlmConfig::default()
+        };
+        let indexed = blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(vec![]));
+
+        let types = config.model_types_with_catalog("openrouter", &indexed);
+        assert_eq!(
+            types.get("openai/whisper-large-v3"),
+            Some(&blazer_common::llm::ModelKind::Transcription),
+            "audio in, text out: it listens"
+        );
+        assert_eq!(
+            types.get("meta/muse-ember-1.1:free"),
+            Some(&blazer_common::llm::ModelKind::Chat),
+            "it also reads text, so it can talk"
+        );
+        assert_eq!(
+            config.chat_models_with_catalog("openrouter", &indexed),
+            vec![
+                // The active model leads the list (`advertised_models`), and
+                // the one that also reads text follows.
+                "openai/gpt-5.4".to_string(),
+                "meta/muse-ember-1.1:free".to_string()
+            ],
+            "the ear leaves the chat list and nothing else does"
         );
     }
 
