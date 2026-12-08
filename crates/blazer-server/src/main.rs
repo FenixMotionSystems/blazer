@@ -90,6 +90,7 @@ mod remote;
 mod research;
 mod runner;
 mod session_manager;
+mod speech_relay;
 mod sessions;
 mod skills_api;
 mod sync;
@@ -2404,6 +2405,7 @@ async fn main() -> Result<()> {
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
+        .route("/v1/audio/speech", post(speech_relay::relay_audio_speech))
         .route("/api/tools", get(tools_handler))
         .route("/api/agent-tools", get(agent_tools_handler))
         // The designer's draft: what a reload reads back, and where the
