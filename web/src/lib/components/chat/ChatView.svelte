@@ -18,6 +18,7 @@
   import { conversationAgentName } from '$lib/conversationAgent';
   import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
   import { askToSaveTemporaryChat } from '$lib/saveTemporaryChat';
+  import { incognitoAvailable as incognitoOffered } from '$lib/temporaryChatResume';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl, fetchLocalSlotQueue } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
@@ -219,7 +220,17 @@
     app.messages.length === 0 ? startersFor(activeProject, app.pendingAgentSlug) : []
   );
 
-  const incognitoAvailable = $derived(!app.activeChatId && app.messages.length === 0 && !app.isGenerating);
+  // A conversation with nothing in it yet is still a new chat, and it is the
+  // only place «Incógnito» belongs. The id is not part of the question: an
+  // upload mints one before the first message (see `incognitoAvailable`).
+  const incognitoAvailable = $derived(
+    incognitoOffered({
+      activeChatId: app.activeChatId,
+      messageCount: app.messages.length,
+      isGenerating: app.isGenerating,
+      sessions: app.chatSessions,
+    })
+  );
 
   // Canvas
   let canvasEditTimer: ReturnType<typeof setTimeout> | null = null;
