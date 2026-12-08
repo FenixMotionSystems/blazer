@@ -232,12 +232,12 @@ export function applySummary(
 export function designerGreeting(kind: ConfigKind, locale: ConfigLocale = 'es'): string {
   if (kind === 'generation_model') {
     return locale === 'es'
-      ? 'Pega la ficha del modelo de fal y te preparo el cambio. Lo verás como diff antes de guardar nada.'
-      : 'Paste the fal model page and I will prepare the change. You will see it as a diff before anything is saved.';
+      ? 'Pega la ficha del modelo de fal y te preparo el cambio. Antes de guardar verás qué cambia.'
+      : 'Paste the fal model page and I will prepare the change. You will see what changes before anything is saved.';
   }
   return locale === 'es'
-    ? 'Pega la documentación del proveedor o la dirección de tu servidor local y te preparo el cambio. Lo verás como diff antes de guardar nada.'
-    : 'Paste the provider documentation or your local server address and I will prepare the change. You will see it as a diff before anything is saved.';
+    ? 'Pega la documentación del proveedor o la dirección de tu servidor local y te preparo el cambio. Antes de guardar verás qué cambia.'
+    : 'Paste the provider documentation or your local server address and I will prepare the change. You will see what changes before anything is saved.';
 }
 
 /** A few first asks, so the person does not face an empty box. */
@@ -254,12 +254,12 @@ export function designerOpeners(kind: ConfigKind, locale: ConfigLocale = 'es'): 
     ? [
         'Añádeme Mistral: https://docs.mistral.ai/getting-started/models/',
         'Mi LM Studio está en http://192.168.1.20:1234',
-        'Añádeme Groq con llama-3.3-70b',
+        'Añádeme OpenRouter con meta/muse-ember-1.1',
       ]
     : [
         'Add Mistral: https://docs.mistral.ai/getting-started/models/',
         'My LM Studio is at http://192.168.1.20:1234',
-        'Add Groq with llama-3.3-70b',
+        'Add OpenRouter with meta/muse-ember-1.1',
       ];
 }
 

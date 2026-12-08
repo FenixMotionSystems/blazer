@@ -496,11 +496,13 @@
   .designer-chat :global(.pane) {
     min-height: 0;
   }
+  /* The pane's message column has no side padding of its own (its bubbles
+     bring theirs), so the greeting needs the same 18px inset as the title. */
   .designer-greeting {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 8px 2px;
+    gap: 14px;
+    padding: 14px 18px 8px;
   }
   .designer-greeting-text {
     margin: 0;
@@ -513,17 +515,24 @@
     flex-wrap: wrap;
     gap: 8px;
   }
+  .designer-openers {
+    flex-direction: column;
+    align-items: flex-start;
+  }
   .designer-opener {
     border: 1px solid var(--border, #2a2f3a);
-    background: transparent;
-    color: inherit;
-    border-radius: 999px;
-    padding: 5px 11px;
-    font-size: 12px;
+    background: var(--surface-2, rgba(255, 255, 255, 0.03));
+    color: var(--muted, #98a2b3);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    text-align: left;
     cursor: pointer;
+    transition: border-color 0.15s, color 0.15s;
   }
   .designer-opener:hover {
     border-color: var(--accent, #7c9cff);
+    color: var(--text, #e6e9ef);
   }
   .draft-empty {
     font-size: 12.5px;

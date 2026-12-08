@@ -162,7 +162,9 @@ describe('los textos del panel', () => {
   });
 
   test('el saludo y los ejemplos son del modo y del idioma', () => {
-    expect(designerGreeting('provider', 'es')).toContain('diff');
+    // "diff" was jargon to the person reading it (08-12).
+    expect(designerGreeting('provider', 'es')).toContain('verás qué cambia');
+    expect(designerGreeting('provider', 'es')).not.toContain('diff');
     expect(designerGreeting('generation_model', 'en')).toContain('fal');
     const providerOpeners = designerOpeners('provider', 'es');
     const generationOpeners = designerOpeners('generation_model', 'es');
