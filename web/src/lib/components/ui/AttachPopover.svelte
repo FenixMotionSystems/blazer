@@ -135,7 +135,7 @@
 .popover {
   position: absolute;
   bottom: calc(100% + 12px); left: 0;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  background: var(--surface);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.08);

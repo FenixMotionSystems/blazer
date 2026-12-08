@@ -1244,7 +1244,7 @@
   min-width: 230px;
   padding: 4px;
   display: flex; flex-direction: column; gap: 2px;
-  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  background: var(--surface);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   border: 1px solid var(--border);
@@ -1273,7 +1273,7 @@
 .mobile-tools-pop {
   position: absolute;
   bottom: calc(100% + 10px); left: 0;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  background: var(--surface);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.08);
