@@ -1,9 +1,9 @@
 //! The server's mouth: `POST /v1/audio/speech`, relayed with the server's keys.
 //!
-//! The twin of `/v1/chat/completions` (`relay.rs`). Argos speaks with Fish
-//! through OpenRouter (`fish-audio/s3-pro`), and the OpenRouter key lives here,
-//! in the person's Blazer server: without this the voice needed a second copy
-//! of the same key on the machine that runs Aura (08-12).
+//! The twin of `/v1/chat/completions` (`relay.rs`). A voice client that speaks
+//! through OpenRouter (`fish-audio/s3-pro`, say) needs the OpenRouter key, and
+//! that key lives here, in the person's Blazer server: without this the client
+//! needed a second copy of the same key on its own machine.
 //!
 //! The body is OpenAI's speech request and travels as it came, with two
 //! changes: `model` names the pair (`openrouter/fish-audio/s3-pro:free`) the
@@ -114,7 +114,7 @@ mod tests {
         let body = json!({
             "model": "openrouter/fish-audio/s3-pro:free",
             "provider_id": "openrouter",
-            "input": "Hola, soy Aura.",
+            "input": "Hola, soy tu asistente.",
             "response_format": "mp3",
         });
         let (url, sent) =
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(url, "https://openrouter.ai/api/v1/audio/speech");
         assert_eq!(sent["model"], "fish-audio/s3-pro:free");
         assert!(sent.get("provider_id").is_none(), "Blazer's field stays home");
-        assert_eq!(sent["input"], "Hola, soy Aura.");
+        assert_eq!(sent["input"], "Hola, soy tu asistente.");
         assert_eq!(sent["response_format"], "mp3");
     }
 
