@@ -15,7 +15,7 @@
 import { test, expect, describe, beforeEach } from 'bun:test';
 import { mount, flushSync, stubFetch, target } from '$lib/testing/svelte-client';
 import ModelSelector from './ModelSelector.svelte';
-import { conn } from '$lib/stores/connection.svelte';
+import { conn, fetchBackendState } from '$lib/stores/connection.svelte';
 import { app } from '$lib/stores/app.svelte';
 import { modelUi } from '$lib/stores/modelSelection.svelte';
 import { modelPrefs } from '$lib/stores/modelFavorites.svelte';
@@ -29,6 +29,8 @@ interface ProviderShape {
   servedModels?: string[];
   modelCapabilities?: Record<string, string[]>;
   modelContextSizes?: Record<string, number>;
+  contextSize?: number;
+  contextIsDefault?: boolean;
   modelPricing?: Record<string, { input?: number; output?: number }>;
   modelTypes?: Record<string, string>;
   modelMetadataSource?: Record<string, string>;
@@ -125,5 +127,92 @@ describe('el modal de modelos con datos repetidos del servidor', () => {
   test('un proveedor repetido en /api/backend es una pestaña', () => {
     const html = openWith([homeBox(), homeBox()]);
     expect(html.match(/data-provider-tab="home-box"/g) ?? []).toHaveLength(1);
+  });
+});
+
+// 08-12: Ember compactó la conversación tras un «hola» porque nadie declaraba su
+// ventana y se usaba la del proveedor por defecto (16 384), en silencio. El
+// selector lo dice ahora, y el aviso sigue a lo que diga el servidor: un
+// proveedor que sí sabe su techo (un llama.cpp a 350k) no está «desconocido».
+describe('la ventana de contexto que nadie declara', () => {
+  beforeEach(() => {
+    stubFetch();
+    modelUi.modalOpen = false;
+  });
+
+  test('el modal avisa y dice cuántos tokens se usan por defecto', () => {
+    const html = openWith([
+      homeBox({
+        modelContextSizes: {},
+        modelCapabilities: { 'qwen4-35b-a3b': ['tools'] },
+        contextSize: 16384,
+        contextIsDefault: true,
+      }),
+    ]);
+    expect(html).toContain('ventana de contexto desconocida');
+    expect(html).toContain('16.384 tokens por defecto');
+    // La celda de contexto también lo marca, no solo el aviso.
+    expect(html).toContain('is-unknown-window');
+  });
+
+  test('un techo que el servidor conoce no avisa de nada', () => {
+    const html = openWith([
+      homeBox({ modelContextSizes: {}, contextSize: 350_000, contextIsDefault: false }),
+    ]);
+    expect(html).not.toContain('ventana de contexto desconocida');
+  });
+});
+
+// 08-12: Ember tenía herramientas, razona, audio y vídeo en «sí» en Routing →
+// Datos del modelo, y el selector solo pintaba el ojo. La cadena entera: la
+// foto que da `/api/backend` después de guardar (el servidor ya compuso
+// `modelCapabilities` con lo escrito a mano) y lo que el modal dibuja de ella.
+describe('lo que dicen los datos del modelo', () => {
+  beforeEach(() => {
+    stubFetch();
+    modelUi.modalOpen = false;
+  });
+
+  test('las capacidades de la foto llegan pintadas al selector', async () => {
+    const MODEL = 'meta/muse-ember-1.1:free';
+    const answers = ['vision', 'audio', 'video', 'tools', 'reasoning'];
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          activeProviderId: 'openrouter',
+          providers: [
+            {
+              id: 'openrouter',
+              label: 'OpenRouter',
+              provider: 'openrouter',
+              source: 'cloud',
+              baseUrl: 'https://openrouter.test/api/v1',
+              models: [MODEL],
+              activeModel: MODEL,
+              configured: true,
+              chatSelectable: true,
+              modelCapabilities: { [MODEL]: answers },
+            },
+          ],
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+
+    conn.config.mode = 'server';
+    await fetchBackendState();
+    app.locale = 'es';
+    modelPrefs.favorites = [];
+    modelPrefs.recents = [];
+    const host = target();
+    mount(ModelSelector, { target: host, props: { tone: 'chat' } });
+    flushSync();
+    modelUi.focus = 'model';
+    modelUi.modalOpen = true;
+    flushSync();
+
+    const html = document.body.innerHTML;
+    for (const cap of answers) {
+      expect(html).toContain(`data-capability="${cap}"`);
+    }
   });
 });

@@ -68,6 +68,11 @@ export const I18N = {
     chatModeChipTitle: 'Permisos de este chat: pulsa para cambiarlos',
     servedModelBadge: 'no está en el servidor',
     servedModelMissing: 'El modelo activo «{model}» no lo sirve este proveedor: sirve {served}. Elígelo en la lista y pulsa Aplicar, o arréglalo en los ajustes del proveedor.',
+    // 08-12: Ember compactó la conversación tras un «hola». Nadie declaraba su
+    // ventana, así que se usaba la del proveedor por defecto (16 384) y se
+    // compactó en silencio. El selector de modelos lo dice ahora.
+    contextUnknownTitle: 'ventana de contexto desconocida',
+    contextUnknownNotice: 'Nadie dice la ventana de contexto de «{model}»: se usan {tokens} tokens por defecto, así que la conversación se compactará mucho antes de lo que cabría. Ponla en Ajustes → Routing → Datos del modelo.',
     chatModeHint: 'Lo que el servidor aplica a los siguientes turnos de esta conversación. Empieza en «auto» —la jaula del runner es la que contiene lo que corre dentro— y lo que elijas se recuerda en este navegador.',
     permissionsIntro: 'Tus reglas, por encima del modo de cada sesión. Prohibido: se rechaza siempre, también en YOLO. Preguntar: pide tu permiso en cualquier modo. Permitido: no pregunta aunque el modo sea Preguntar (lo que cuesta dinero, toca skills o escribe fuera, y los comandos críticos, preguntan igual). Escribe herramienta o herramienta(patrón), por ejemplo bash(git push*) o write_file(secrets/**). Se aplica en la siguiente llamada.',
     permissionsDeny: 'Prohibido',
@@ -1291,6 +1296,8 @@ export const I18N = {
     chatModeChipTitle: 'This chat\'s permissions: click to change them',
     servedModelBadge: 'not on the server',
     servedModelMissing: 'The active model «{model}» is not served by this provider: it serves {served}. Pick one from the list and press Apply, or fix it in the provider settings.',
+    contextUnknownTitle: 'unknown context window',
+    contextUnknownNotice: 'Nobody declares the context window of «{model}»: {tokens} tokens are used by default, so the conversation is compacted far earlier than it should be. Set it in Settings → Routing → Model data.',
     chatModeHint: 'What the server applies to this conversation\'s next turns. It starts at «auto» —the runner\'s jail is what contains what runs inside— and what you pick is remembered in this browser.',
     permissionsIntro: 'Your rules, above each session\'s mode. Deny: always refused, YOLO included. Ask: asks you in every mode. Allow: never asks, even in Ask mode (spending money, touching skills, writing outside, and critical commands still ask). Write tool or tool(pattern), e.g. bash(git push*) or write_file(secrets/**). Applies from the next call.',
     permissionsDeny: 'Deny',
