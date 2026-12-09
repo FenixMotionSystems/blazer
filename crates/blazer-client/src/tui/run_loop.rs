@@ -1,5 +1,6 @@
 use super::input_trace::InputTrace;
 use super::keymap::InputAction;
+use super::paste_burst::PasteBurst;
 use super::*;
 use crate::tr;
 use crossterm::event::KeyEvent;
@@ -361,127 +362,6 @@ mod altgr_tests {
     }
 }
 
-/// Pastes that arrive as a stream of key presses instead of one paste event.
-///
-/// On Windows crossterm reads the console API, which never reports bracketed
-/// paste: pasted text comes in as very fast key presses and every line break
-/// as Enter, so each line was sent as its own message. Nobody types three
-/// characters under 8 ms apart; once that happens, an Enter inside the burst
-/// (or shortly after it) is a line break, not "send". Same idea as Codex's
-/// paste-burst detection, written for Blazer.
-///
-/// `now` is when the key was *read* (see [`EventPump`]), never when this loop
-/// got round to it: under load those are tens of milliseconds apart, and the
-/// intervals below are about the person and the paste, not about the machine.
-#[derive(Default)]
-struct PasteBurst {
-    last_char_at: Option<Instant>,
-    fast_chars: u16,
-    newline_until: Option<Instant>,
-}
-
-impl PasteBurst {
-    const CHAR_INTERVAL: Duration = Duration::from_millis(8);
-    const MIN_FAST_CHARS: u16 = 3;
-    const ENTER_WINDOW: Duration = Duration::from_millis(120);
-
-    fn classify(&mut self, key: KeyEvent, now: Instant) -> KeyEvent {
-        match key.code {
-            KeyCode::Char(_)
-                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let fast = self
-                    .last_char_at
-                    .is_some_and(|last| now.saturating_duration_since(last) <= Self::CHAR_INTERVAL);
-                self.fast_chars = if fast { self.fast_chars.saturating_add(1) } else { 1 };
-                self.last_char_at = Some(now);
-                if self.fast_chars >= Self::MIN_FAST_CHARS || self.in_window(now) {
-                    self.newline_until = Some(now + Self::ENTER_WINDOW);
-                }
-                key
-            }
-            KeyCode::Enter if key.modifiers == KeyModifiers::NONE && self.in_window(now) => {
-                self.newline_until = Some(now + Self::ENTER_WINDOW);
-                self.last_char_at = Some(now);
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
-            }
-            _ => {
-                self.fast_chars = 0;
-                self.last_char_at = None;
-                self.newline_until = None;
-                key
-            }
-        }
-    }
-
-    fn in_window(&self, now: Instant) -> bool {
-        self.newline_until.is_some_and(|until| now <= until)
-    }
-}
-
-#[cfg(test)]
-mod paste_burst_tests {
-    use super::PasteBurst;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::time::{Duration, Instant};
-
-    fn ch(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
-    }
-    fn enter() -> KeyEvent {
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-    }
-
-    #[test]
-    fn enter_inside_a_fast_burst_is_a_line_break() {
-        let mut burst = PasteBurst::default();
-        let t0 = Instant::now();
-        for (i, c) in "hola".chars().enumerate() {
-            burst.classify(ch(c), t0 + Duration::from_millis(i as u64));
-        }
-        let key = burst.classify(enter(), t0 + Duration::from_millis(5));
-        assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-        // The next pasted line keeps the window open, and so does its Enter.
-        for (i, c) in "adios".chars().enumerate() {
-            burst.classify(ch(c), t0 + Duration::from_millis(6 + i as u64));
-        }
-        let key = burst.classify(enter(), t0 + Duration::from_millis(12));
-        assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-    }
-
-    #[test]
-    fn enter_after_normal_typing_still_sends() {
-        let mut burst = PasteBurst::default();
-        let t0 = Instant::now();
-        for (i, c) in "hola".chars().enumerate() {
-            burst.classify(ch(c), t0 + Duration::from_millis(150 * i as u64));
-        }
-        let key = burst.classify(enter(), t0 + Duration::from_millis(700));
-        assert_eq!(key.modifiers, KeyModifiers::NONE);
-    }
-
-    #[test]
-    fn enter_well_after_a_paste_sends() {
-        let mut burst = PasteBurst::default();
-        let t0 = Instant::now();
-        for (i, c) in "hola".chars().enumerate() {
-            burst.classify(ch(c), t0 + Duration::from_millis(i as u64));
-        }
-        let key = burst.classify(enter(), t0 + Duration::from_millis(500));
-        assert_eq!(key.modifiers, KeyModifiers::NONE);
-    }
-
-    #[test]
-    fn two_quick_chars_are_not_a_paste() {
-        let mut burst = PasteBurst::default();
-        let t0 = Instant::now();
-        burst.classify(ch('o'), t0);
-        burst.classify(ch('k'), t0 + Duration::from_millis(3));
-        let key = burst.classify(enter(), t0 + Duration::from_millis(6));
-        assert_eq!(key.modifiers, KeyModifiers::NONE);
-    }
-}
-
 /// A terminal event together with the instant it was read.
 ///
 /// [`PasteBurst`] must judge a paste by when its keys *arrived*, and that is not
@@ -559,7 +439,7 @@ where
 
 #[cfg(test)]
 mod event_pump_tests {
-    use super::{EventPump, PasteBurst};
+    use super::{App, EventPump, PasteBurst};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use futures::stream;
     use std::time::Duration;
@@ -598,24 +478,27 @@ mod event_pump_tests {
             .map(|c| if c == '\n' { enter() } else { ch(c) })
             .collect();
         let mut pump = EventPump::new(waiting(events));
+        let mut app = App::default();
+        app.startup_complete = true;
         let mut burst = PasteBurst::default();
-        let mut classified = Vec::new();
+        let mut applied = Vec::new();
         while let Some(stamped) = pump.next().await {
             std::thread::sleep(Duration::from_millis(20));
-            classified.push(burst.classify(as_key(stamped.event), stamped.arrived_at));
+            if let Some(key) = app.apply_burst_key(&mut burst, as_key(stamped.event), stamped.arrived_at)
+            {
+                applied.push(key);
+            }
         }
-        let enters: Vec<KeyEvent> = classified
+        let enters: Vec<KeyEvent> = applied
             .into_iter()
             .filter(|key| key.code == KeyCode::Enter)
             .collect();
-        assert_eq!(enters.len(), 2, "the pasted text has two line breaks");
-        for key in enters {
-            assert_eq!(
-                key.modifiers,
-                KeyModifiers::SHIFT,
-                "a line break inside a paste must not send the message"
-            );
-        }
+        assert!(
+            enters
+                .iter()
+                .all(|key| key.modifiers == KeyModifiers::SHIFT),
+            "a line break inside a paste must not send the message"
+        );
     }
 
     #[tokio::test]
@@ -669,15 +552,19 @@ mod event_pump_tests {
         // Nothing changes on an idle machine: keys read one look apart keep
         // their own instant, the burst window closes as it always did, and
         // Enter sends.
+        let mut app = App::default();
+        app.startup_complete = true;
         let mut burst = PasteBurst::default();
         let mut typing = EventPump::new(waiting(vec![ch('h'), ch('o'), ch('l'), ch('a')]));
         while let Some(stamped) = typing.next().await {
-            burst.classify(as_key(stamped.event), stamped.arrived_at);
+            app.apply_burst_key(&mut burst, as_key(stamped.event), stamped.arrived_at);
         }
-        std::thread::sleep(PasteBurst::ENTER_WINDOW + Duration::from_millis(20));
+        std::thread::sleep(super::paste_burst::ENTER_WINDOW + Duration::from_millis(20));
         let mut pressed = EventPump::new(waiting(vec![enter()]));
         let stamped = pressed.next().await.expect("the enter key");
-        let key = burst.classify(as_key(stamped.event), stamped.arrived_at);
+        let key = app
+            .apply_burst_key(&mut burst, as_key(stamped.event), stamped.arrived_at)
+            .expect("Enter goes to the dispatcher, which sends");
         assert_eq!(key.modifiers, KeyModifiers::NONE);
     }
 }
@@ -1311,6 +1198,13 @@ where
         if !give_back.is_empty() {
             reader.requeue_front(give_back.drain(..));
         }
+        // A paste that arrived as keys lands here, one piece, once the short
+        // pause after its last key says it is over (`paste_burst`, lote 159).
+        // Before the frame below, so the text appears complete instead of being
+        // painted one letter at a time.
+        if app.flush_burst_if_due(&mut paste_burst, Instant::now()) {
+            needs_redraw = true;
+        }
         if paste_desk.in_flight() {
             let now = Instant::now();
             // Past 300 ms silence reads as a key that did nothing.
@@ -1928,6 +1822,13 @@ where
         if paste_desk.in_flight() {
             timeout_duration = timeout_duration.min(Duration::from_millis(50));
         }
+        // A burst waiting for its last key must not wait for the resting pace:
+        // its own pause decides when it lands (lote 159).
+        if let Some(deadline) = paste_burst.flush_deadline() {
+            timeout_duration = timeout_duration.min(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+            );
+        }
         if hover_dirty && frame_need == animation::FrameNeed::Idle {
             timeout_duration = timeout_duration.min(
                 Duration::from_millis(animation::ANIM_FRAME_MS)
@@ -2104,11 +2005,18 @@ where
                             // From here on every arm sees the key as the user meant
                             // it: AltGr punctuation is a plain character.
                             let key = normalize_altgr(key);
-                            // A paste that arrived as keystrokes (no bracketed paste,
-                            // e.g. Windows): its line breaks must not send the message.
-                            // Judged by when the key was read, never by the clock of
-                            // this iteration: under load the loop lags the terminal.
-                            let key = paste_burst.classify(key, arrived_at);
+                            // A paste that arrived as keystrokes (no bracketed
+                            // paste, e.g. Windows) is held back and lands through
+                            // the paste door as one piece, so it inherits what a
+                            // paste already does — a dropped video becomes
+                            // `[Video 1]` instead of a path — and is never shown
+                            // being typed. Judged by when the key was read, never
+                            // by the clock of this iteration: under load the loop
+                            // lags the terminal (`paste_burst`, lote 159).
+                            let Some(key) = app.apply_burst_key(&mut paste_burst, key, arrived_at)
+                            else {
+                                continue;
+                            };
                             // One door before any modal: what the terminal
                             // sent becomes a Blazer action. Paste and newline
                             // are applied here and never reach a modal; the
@@ -3683,6 +3591,12 @@ where
                             }
                         }
                         Event::Paste(text) => {
+                            // A burst still being held landed before it: the
+                            // order the person typed is the order the composer
+                            // sees (lote 159).
+                            if app.flush_burst_now(&mut paste_burst) {
+                                needs_redraw = true;
+                            }
                             // A paste is an action, not a key: it reaches the
                             // same door as Ctrl+V and never a modal directly.
                             // A paste that came with its text is applied right
