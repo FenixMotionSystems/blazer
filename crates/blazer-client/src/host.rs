@@ -906,6 +906,17 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         });
     };
 
+    // A provider the person switched off is not a provider this host may use,
+    // and a session that still names it has to hear WHY instead of dying on the
+    // service's 401/403 (lote 163). Said here, before anything is built: the
+    // sentence is the same one every surface shows, in both languages.
+    if !entry.is_enabled() {
+        return Err(anyhow!(
+            "{}",
+            blazer_common::llm::disabled_provider_message(&entry.id)
+        ));
+    }
+
     // A variant (`qwen4-35b-a3b+lora`) is one of the provider's models: the
     // block that declares it is what makes `--model` able to name it.
     let offered = blazer_common::variants::models_with_variants(&entry.models, &entry.model_variants);
@@ -945,6 +956,11 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
     // can switch provider without re-reading the catalogue.
     let mut catalog = HashMap::new();
     for candidate in &catalog_entries {
+        // What a child may be put on (lote 163): a provider that is switched
+        // off is not one of the choices, exactly as in the TUI's own listing.
+        if !candidate.is_enabled() {
+            continue;
+        }
         let candidate_key = blazer_common::resolve_provider_api_key(&namespaces, &candidate.id)
             .or_else(|| candidate.api_key.clone())
             .or_else(|| {
@@ -13157,6 +13173,26 @@ mod tests {
         assert!(
             crate::tui::i18n::session_error_text(&crate::tui::i18n::lang_es(), &other).is_none()
         );
+    }
+
+    /// Lote 163: the switched-off-provider sentence is already written in both
+    /// languages by the crate that owns the switch, so `note_turn_error` must
+    /// pass it through — not translate it, and above all not swallow it and
+    /// leave "error" on the panel with no reason under it.
+    #[test]
+    fn the_switched_off_provider_sentence_reaches_the_panel_untouched() {
+        let sentence = blazer_common::llm::disabled_provider_message("lapsed");
+        let error = anyhow::anyhow!("{sentence}");
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            assert!(
+                crate::tui::i18n::session_error_text(&lang, &error).is_none(),
+                "the sentence is not one of the core's own: it is already written"
+            );
+        }
+        // What `note_turn_error` does with it when nothing else claims it.
+        assert_eq!(format!("{error:#}"), sentence);
+        assert!(sentence.contains("Proveedor desactivado") && sentence.contains("lapsed"));
+        assert!(sentence.contains("Provider disabled") && sentence.contains("lapsed"));
     }
 
     /// The config switch is one line in the file the client already reads;

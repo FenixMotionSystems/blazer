@@ -127,6 +127,9 @@ pub mod label {
     pub const KEY: &str = "picker-hint-key";
     pub const DISCONNECT: &str = "picker-hint-disconnect";
     pub const ACTIVATE: &str = "picker-hint-activate";
+    /// Lote 163: one key flips a provider on or off without deleting it, and a
+    /// legend that does not say so is a switch nobody finds.
+    pub const ENABLE: &str = "picker-hint-enable";
     pub const DELETE_TWICE: &str = "picker-hint-delete-twice";
     pub const MARK: &str = "picker-hint-mark";
     pub const APPROVE: &str = "picker-hint-approve";
@@ -167,6 +170,7 @@ pub mod label {
         KEY,
         DISCONNECT,
         ACTIVATE,
+        ENABLE,
         DELETE_TWICE,
         MARK,
         APPROVE,

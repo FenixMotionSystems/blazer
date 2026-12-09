@@ -2967,6 +2967,15 @@ pub struct ProviderPickerModal {
     /// When Some, the modal is in "enter API key" mode for this provider.
     pub api_key_step: Option<ApiKeyStep>,
     pub target: PickerTarget,
+    /// The ids this list shows switched off (lote 163).
+    ///
+    /// This is the ONE place a provider that is off appears: the switch lives
+    /// here, so the row has to be here for the person to find it again —
+    /// dimmed, marked with a badge, and refusing to be chosen. Every other
+    /// list a provider can be picked from (the models of a provider, an
+    /// agent's form, the listing child agents are given) reads a catalogue
+    /// that leaves them out.
+    pub disabled: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -3179,6 +3188,15 @@ impl ProviderCustomModal {
 }
 
 impl ProviderPickerModal {
+    /// Whether the row for `provider_id` is one the person switched off.
+    ///
+    /// Asked by the renderer (dim it, badge it), by Enter (refuse it) and by
+    /// the switch itself (flip it) — one answer, so the three cannot disagree
+    /// about what the same row means.
+    pub fn is_disabled(&self, provider_id: &str) -> bool {
+        self.disabled.iter().any(|id| id == provider_id)
+    }
+
     pub fn first_addable_pos(&self) -> Option<usize> {
         self.filtered_indices
             .iter()
@@ -3943,6 +3961,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let badge_active = format!(" [{}] ", i18n::t_simple(&lang, "provider-badge-active"));
     let badge_connected = format!(" [{}] ", i18n::t_simple(&lang, "provider-badge-connected"));
     let badge_no_key = format!(" {} ", i18n::t_simple(&lang, "provider-badge-no-key"));
+    let badge_disabled = format!(" [{}] ", i18n::t_simple(&lang, "provider-badge-disabled"));
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::ProviderPicker(m)) => m,
@@ -4000,6 +4019,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             &[
                 ("Enter", hints::label::ACTIVATE),
                 ("Ctrl+K", hints::label::KEY),
+                // Lote 163: the switch is on this footer or nobody finds it —
+                // a provider that is off has no other screen to be found in.
+                ("Ctrl+E", hints::label::ENABLE),
                 ("Del", hints::label::DISCONNECT),
                 ("↑↓", hints::label::MOVE),
                 ("Esc", hints::label::CLOSE),
@@ -4121,6 +4143,11 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             .flat_map(|(i, &idx)| {
                 let entry = &modal.entries[idx];
                 let is_selected = i == modal.selected;
+                // A row the person switched off (lote 163). It stays here —
+                // this is the only screen where the switch can be found again
+                // — dimmed and badged, and Enter on it is refused rather than
+                // activating something that is off.
+                let is_disabled = modal.is_disabled(&entry.provider_id);
 
                 // Insertar separador antes del primer ServerAddable
                 let separator: Option<ListItem> = if Some(i) == first_addable_pos {
@@ -4137,6 +4164,12 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         format!("{:<15}", entry.label),
                         if is_selected {
                             Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        } else if is_disabled {
+                            // Dimmed, so the eye tells a provider that is off
+                            // from one that is simply not the current one.
+                            Style::default()
+                                .fg(theme.fg_dim)
+                                .add_modifier(Modifier::DIM)
                         } else {
                             Style::default()
                                 .fg(theme.primary)
@@ -4153,7 +4186,32 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     ),
                 ];
 
-                if entry.source == ProviderPickerSource::Custom {
+                if is_disabled {
+                    // Still [ACTIVO] when the session kept it: that is the row
+                    // that explains a refused turn, so it says both things.
+                    if entry.current {
+                        spans.push(Span::styled(
+                            badge_active.clone(),
+                            if is_selected {
+                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                                    .fg(Color::Green)
+                                    .add_modifier(Modifier::BOLD)
+                            },
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        badge_disabled.clone(),
+                        if is_selected {
+                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .fg(theme.warning)
+                                .add_modifier(Modifier::BOLD)
+                        },
+                    ));
+                } else if entry.source == ProviderPickerSource::Custom {
                     spans.push(Span::styled(
                         badge_custom.clone(),
                         if is_selected {

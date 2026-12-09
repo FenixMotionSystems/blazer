@@ -404,6 +404,15 @@ pub struct LlmConfig {
     /// Human-friendly label surfaced to UIs.
     #[serde(default)]
     pub label: Option<String>,
+    /// Whether this provider may be used at all. `None`/`true` is on, which is
+    /// what every file written before this field existed says; `false` keeps
+    /// the key, the models and every other setting and only removes the
+    /// provider from what the server will choose (lote 163).
+    ///
+    /// Same shape as `preserve_reasoning` below, and for the same reason: the
+    /// absent value has to keep meaning what it always meant.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// Backend: "llamacpp" | "openai_compat" | "lmstudio" | "ollama" | "vllm" | "sglang"
     #[serde(default = "LlmConfig::default_provider")]
     pub provider: String,
@@ -607,6 +616,12 @@ pub struct LlmConfig {
 impl LlmConfig {
     fn default_provider() -> String {
         "llamacpp".into()
+    }
+
+    /// Whether this provider is on. Absent — and an explicit `true` — mean on;
+    /// only `Some(false)` switches it off.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
     }
 
     pub fn resolved_api_key(&self) -> Option<String> {
@@ -1410,6 +1425,10 @@ impl LlmConfig {
     ) -> Self {
         let mut config = defaults.clone();
         config.label = entry.label;
+        // The switch travels both ways: a provider turned off in
+        // `providers.json` arrives off, and the TOML's own `enabled` keeps
+        // meaning what it said when the store has no entry for that id.
+        config.enabled = entry.enabled;
         config.provider = entry
             .provider
             .filter(|value| !value.trim().is_empty())
@@ -1529,6 +1548,7 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             label: None,
+            enabled: None,
             provider: Self::default_provider(),
             source: ProviderSource::Local,
             first_byte_timeout_secs: None,
@@ -2082,6 +2102,23 @@ impl Config {
         }
 
         providers
+    }
+
+    /// The map an `AgentBuilder` takes as its provider catalogue: the providers
+    /// this server has that are on (lote 163). A profile pinned to a provider
+    /// somebody switched off therefore finds nothing to dial, instead of
+    /// reaching a service nobody pays for any more.
+    pub fn agent_provider_catalog(
+        &self,
+    ) -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {
+        self.normalized_provider_configs()
+            .into_iter()
+            .filter(|(_, config)| config.is_enabled())
+            .map(|(id, config)| {
+                let provider_config = config.to_provider_config_for(&id);
+                (id, provider_config)
+            })
+            .collect()
     }
 
     pub fn active_provider_id(&self) -> String {
@@ -3122,6 +3159,97 @@ preserve_reasoning = false
         .unwrap();
         assert_eq!(off.preserve_reasoning, Some(false));
         assert!(!off.to_provider_config().preserve_reasoning);
+    }
+
+    /// Lote 163: the switch, in the shape a file may carry it. Absent is on —
+    /// which is what every `blazer-server.toml` written before this says — and
+    /// `enabled = false` is what keeps a provider in the file and out of use.    #[test]
+    fn a_provider_is_enabled_unless_the_toml_says_otherwise() {
+        let absent: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+model_name = "m1"
+"#,
+        )
+        .unwrap();
+        assert!(absent.enabled.is_none());
+        assert!(absent.is_enabled());
+
+        let on: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+model_name = "m1"
+enabled = true
+"#,
+        )
+        .unwrap();
+        assert!(on.is_enabled());
+
+        let off: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+model_name = "m1"
+enabled = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(off.enabled, Some(false));
+        assert!(!off.is_enabled());
+
+        // The same answer when the provider comes from `providers.json`: the
+        // entry's switch travels into the config the runtime is built from.
+        let entry: blazer_common::llm::DirectProviderCatalogEntry =
+            serde_json::from_str(r#"{"id":"lapsed","baseUrl":"https://x/v1","models":["m"],"enabled":false}"#)
+                .unwrap();
+        let from_store = LlmConfig::from_catalog_entry(&LlmConfig::default(), entry);
+        assert!(!from_store.is_enabled());
+
+        let entry: blazer_common::llm::DirectProviderCatalogEntry =
+            serde_json::from_str(r#"{"id":"mine","baseUrl":"https://x/v1","models":["m"]}"#).unwrap();
+        let from_store = LlmConfig::from_catalog_entry(&LlmConfig::default(), entry);
+        assert!(from_store.is_enabled());
+    }
+
+    /// The catalogue a child agent is built with is the providers that are on:
+    /// a profile pinned to a provider somebody switched off must not be able to
+    /// dial it (lote 163).
+    #[test]
+    fn the_agent_provider_catalog_leaves_out_the_switched_off_provider() {
+        let mut config = Config::default();
+        config.providers.insert(
+            "alpha".into(),
+            LlmConfig {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model_name: Some("alpha-model".into()),
+                models: vec!["alpha-model".into()],
+                ..LlmConfig::default()
+            },
+        );
+        config.providers.insert(
+            "lapsed".into(),
+            LlmConfig {
+                base_url: "http://127.0.0.1:10/v1".into(),
+                model_name: Some("lapsed-model".into()),
+                models: vec!["lapsed-model".into()],
+                enabled: Some(false),
+                ..LlmConfig::default()
+            },
+        );
+
+        let catalog = config.agent_provider_catalog();
+        assert!(catalog.contains_key("alpha"));
+        assert!(
+            !catalog.contains_key("lapsed"),
+            "a switched-off provider is not a choice for a child agent"
+        );
+        assert_eq!(
+            catalog["alpha"].model_name.as_deref(),
+            Some("alpha-model"),
+            "and the enabled one is untouched"
+        );
     }
 
     #[test]

@@ -101,11 +101,18 @@ impl App {
         }
     }
 
+    /// Open the picker on `entries`, telling it which of them are switched off
+    /// (lote 163).
+    ///
+    /// `disabled` is passed in rather than derived here: only the branch that
+    /// built the rows knows whether the answer comes from this machine's
+    /// `providers.json` or from the server's state.
     pub(super) fn open_provider_picker_modal(
         &mut self,
         title: impl Into<String>,
         subtitle: impl Into<String>,
         entries: Vec<ProviderPickerEntry>,
+        disabled: Vec<String>,
     ) -> String {
         if entries.is_empty() {
             return i18n::t_simple(&self.lang, "provider-picker-no-providers").into();
@@ -123,6 +130,7 @@ impl App {
             scroll: 0,
             api_key_step: None,
             target: super::modals::PickerTarget::Active,
+            disabled,
         }));
         self.modal_scroll = 0;
         String::new()
@@ -297,6 +305,22 @@ impl App {
         let Some(entry) = self.current_provider_picker_entry() else {
             return false;
         };
+
+        // A provider that is switched off is not on offer (lote 163). Its row
+        // is here so the switch can be found again, so Enter on it says what is
+        // off and how to turn it back on — before the custom/account/key arms,
+        // which would otherwise walk the person into a login or a key prompt
+        // for a provider no turn will use.
+        if self
+            .modal
+            .as_ref()
+            .is_some_and(|modal| matches!(modal, AppModal::ProviderPicker(p) if p.is_disabled(&entry.provider_id)))
+        {
+            self.push_system_message(blazer_common::llm::disabled_provider_message(
+                &entry.provider_id,
+            ));
+            return true;
+        }
 
         if entry.source == ProviderPickerSource::Custom {
             self.open_provider_custom_modal();
@@ -1040,6 +1064,38 @@ impl App {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
+    /// The switch of Ajustes → Proveedores, as a server call (lote 163): one
+    /// boolean in `providers.json` on the server, and the whole backend state
+    /// back, so the list this process draws next is the server's own answer
+    /// and not a guess about what the POST probably did.
+    pub(super) async fn set_server_provider_enabled(
+        server_url: &str,
+        provider_id: &str,
+        enabled: bool,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let payload = serde_json::json!({
+            "providerId": provider_id.trim(),
+            "enabled": enabled,
+        });
+        let res = Self::server_http_client()
+            .post(format!("{}/api/backend/set-provider-enabled", base))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(Self::server_response_error(status, &text));
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
     pub(super) async fn add_server_provider(
         server_url: &str,
         step: &ApiKeyStep,
@@ -1120,6 +1176,17 @@ impl App {
                         let ocr_id = state.configured_ocr_provider_id.clone();
                         let is_hidden_ocr =
                             |id: &str| ocr_id.as_deref() == Some(id) && id != active.as_str();
+                        // The server sends `enabled` only for a provider it
+                        // will not use (lote 163). Those keep their row — this
+                        // is where the switch is — and are never offered as
+                        // something to add: adding one would only put a
+                        // switched-off provider back in front of the person.
+                        let disabled: Vec<String> = state
+                            .providers
+                            .iter()
+                            .filter(|provider| !provider.is_enabled())
+                            .map(|provider| provider.id.clone())
+                            .collect();
                         let configured_ids: std::collections::HashSet<String> = state
                             .providers
                             .iter()
@@ -1208,7 +1275,9 @@ impl App {
                         });
 
                         for provider in &state.providers {
-                            if configured_ids.contains(&provider.id) || is_hidden_ocr(&provider.id)
+                            if configured_ids.contains(&provider.id)
+                                || is_hidden_ocr(&provider.id)
+                                || !provider.is_enabled()
                             {
                                 continue;
                             }
@@ -1235,6 +1304,7 @@ impl App {
                                 &[("url", &server_url)],
                             ),
                             entries,
+                            disabled,
                         )
                     }
                     Err(error) => i18n::t(
@@ -1286,8 +1356,18 @@ impl App {
                     model_name: None,
                     configured: chatgpt_linked,
                 }];
+                // The full catalogue, switched-off rows included: this screen
+                // IS the switch (lote 163). They arrive marked and are not
+                // activatable, which is what makes them a row to find rather
+                // than a provider on offer.
+                let catalog = load_direct_provider_catalog(cwd.as_deref());
+                let disabled: Vec<String> = catalog
+                    .iter()
+                    .filter(|entry| !entry.is_enabled())
+                    .map(|entry| entry.id.clone())
+                    .collect();
                 entries.extend(
-                    load_direct_provider_catalog(cwd.as_deref())
+                    catalog
                         .into_iter()
                         .map(|entry| {
                             let api_key_configured = if let Some(ref k) = entry.api_key {
@@ -1344,9 +1424,153 @@ impl App {
                     i18n::t_simple(&self.lang, "provider-picker-title"),
                     i18n::t_simple(&self.lang, "provider-picker-subtitle-direct"),
                     entries,
+                    disabled,
                 )
             }
         }
+    }
+
+    /// Ctrl+E in the provider picker: switch the highlighted provider off, or
+    /// back on (lote 163).
+    ///
+    /// Off is not deleted. The key, the models and every other setting stay in
+    /// `providers.json`, and this screen keeps the row so the same key brings
+    /// it back — which is the whole reason the switch exists: a subscription
+    /// that lapsed, an endpoint that is down, a model somebody wants out of
+    /// the way for a week without losing any of it.
+    ///
+    /// Direct mode patches this machine's file; server mode asks the server for
+    /// the same boolean and takes the list from its answer, so what this screen
+    /// shows and what the next turn would use cannot drift apart.
+    pub(super) async fn toggle_provider_enabled(&mut self) -> bool {
+        let Some(entry) = self.current_provider_picker_entry() else {
+            return false;
+        };
+        // Only a real provider has a switch. The custom form, a provider the
+        // server offers to add, a ChatGPT link and a `/models` row are not one
+        // of this session's providers yet.
+        if matches!(
+            entry.source,
+            ProviderPickerSource::Custom
+                | ProviderPickerSource::ServerAddable
+                | ProviderPickerSource::ChatGptAccount
+                | ProviderPickerSource::TaskRow
+        ) {
+            return false;
+        }
+        // The new value is the opposite of what the row says now — a row that
+        // is marked off is the one this key turns back on — so the same key
+        // flips it both ways.
+        let enabled = self.modal.as_ref().is_some_and(|modal| {
+            matches!(modal, AppModal::ProviderPicker(p) if p.is_disabled(&entry.provider_id))
+        });
+        let message_key = if enabled {
+            "provider-disabled-toggle-on"
+        } else {
+            "provider-disabled-toggle-off"
+        };
+
+        if self.resolved_connection_mode_snapshot() != "server" {
+            let outcome = Self::set_direct_provider_enabled(&entry, enabled);
+            let message = match &outcome {
+                Ok(()) => i18n::t(
+                    &self.lang,
+                    message_key,
+                    &[("id", &entry.provider_id)],
+                )
+                .to_string(),
+                Err(error) => i18n::t(
+                    &self.lang,
+                    "provider-disabled-toggle-error",
+                    &[("error", error)],
+                )
+                .to_string(),
+            };
+            if outcome.is_ok() {
+                if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                    modal.disabled.retain(|id| id != &entry.provider_id);
+                    if !enabled {
+                        modal.disabled.push(entry.provider_id.clone());
+                    }
+                }
+            }
+            self.push_system_message(message);
+            return true;
+        }
+
+        let server_url = self.resolved_server_url_snapshot();
+        match Self::set_server_provider_enabled(&server_url, &entry.provider_id, enabled).await {
+            Ok(state) => {
+                self.update_server_backend_cache(state.clone());
+                // The reply is the truth: a provider the server now reports
+                // off is off here, and one it reports on is back.
+                if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                    modal.disabled = state
+                        .providers
+                        .iter()
+                        .filter(|provider| !provider.is_enabled())
+                        .map(|provider| provider.id.clone())
+                        .collect();
+                }
+                self.push_system_message(
+                    i18n::t(&self.lang, message_key, &[("id", &entry.provider_id)]).to_string(),
+                );
+            }
+            Err(error) => {
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "provider-disabled-toggle-error",
+                        &[("error", &error)],
+                    )
+                    .to_string(),
+                );
+            }
+        }
+        true
+    }
+
+    /// The direct-mode half of the switch: one boolean in this machine's
+    /// `providers.json`, and nothing else in the entry touched.
+    ///
+    /// `patch_at` reads the file inside the lock, so an edit the person made by
+    /// hand to another field of the same provider survives; a provider that is
+    /// not in the file yet (a catalogue preset nobody configured) is written as
+    /// the small entry the custom form would have written, not as the six
+    /// megabytes of models.dev it appears in the list with.
+    pub(super) fn set_direct_provider_enabled(
+        entry: &ProviderPickerEntry,
+        enabled: bool,
+    ) -> std::result::Result<(), String> {
+        let path = blazer_common::llm::writable_providers_path().ok_or_else(|| {
+            i18n::t_simple(&i18n::resolve_lang(), "provider-custom-error-no-home").to_string()
+        })?;
+        Self::set_direct_provider_enabled_at(&path, entry, enabled).map_err(|error| error.to_string())
+    }
+
+    /// [`Self::set_direct_provider_enabled`] over an explicit file, so a test
+    /// can write to a tempdir instead of the person's real `providers.json`.
+    pub(super) fn set_direct_provider_enabled_at(
+        path: &std::path::Path,
+        entry: &ProviderPickerEntry,
+        enabled: bool,
+    ) -> std::io::Result<()> {
+        // «On» is the absence of the field, the shape every `providers.json`
+        // written before this switch existed already has: writing `true` would
+        // make two spellings of on and leave a line in files that nobody
+        // changed.
+        let wanted = (!enabled).then_some(false);
+        let base = direct_custom_provider_entry(
+            &entry.provider_id,
+            &entry.label,
+            entry.base_url.as_deref().unwrap_or_default(),
+            entry.model_name.as_deref(),
+            entry.provider_kind.as_deref().unwrap_or("openai_compat"),
+            entry.api_key_env.as_deref(),
+        );
+        blazer_common::providers_store::patch_at(path, &entry.provider_id, base, |written| {
+            written.enabled = wanted;
+        })
     }
 
     /// Ctrl+Backspace in the provider picker. It used to only claim the key
@@ -1704,6 +1928,378 @@ mod tests {
         );
     }
 
+    /// A `providers.json` with one provider on and one switched off, in a home
+    /// and a file of this test's own (both globals are shared with the rest of
+    /// the binary, so both locks are taken). Returns the guards so the caller
+    /// keeps them alive.
+    fn home_with_one_provider_off() -> (
+        crate::tui::test_env::HomeGuard,
+        crate::tui::test_env::ProvidersFileGuard,
+    ) {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let providers = crate::tui::test_env::ProvidersFileGuard::with(
+            r#"{"providers": [
+                {"id": "moonshot", "label": "Moonshot", "baseUrl": "https://api.moonshot.test/v1",
+                 "models": ["k2"], "defaultModel": "k2", "source": "cloud"},
+                {"id": "lapsed", "label": "Lapsed", "baseUrl": "https://api.lapsed.test/v1",
+                 "models": ["m1"], "defaultModel": "m1", "source": "cloud", "enabled": false}
+            ]}"#,
+        );
+        (home, providers)
+    }
+
+    /// A direct-mode `App` on `moonshot`, the provider that is on.
+    fn direct_app_on_moonshot() -> App {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("moonshot".into());
+        app.connection_snapshot.base_url = Some("https://api.moonshot.test/v1".into());
+        app.connection_snapshot.model = Some("k2".into());
+        let session = app.active_session_mut().expect("a default App has one session");
+        session.provider_id = Some("moonshot".into());
+        session.model = Some("k2".into());
+        app
+    }
+
+    /// Lote 163: the row of a provider somebody switched off stays in the picker
+    /// — it is the only screen the switch lives in — but it is not a provider on
+    /// offer: Enter on it says what is off instead of activating something no
+    /// turn will use.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_picker_keeps_a_switched_off_provider_but_refuses_to_activate_it() {
+        let _files = home_with_one_provider_off();
+        let mut app = direct_app_on_moonshot();
+        app.lang = i18n::lang_es();
+
+        app.open_provider_picker();
+        let modal = picker(&app);
+        assert_eq!(
+            modal.disabled,
+            vec!["lapsed".to_string()],
+            "the switched-off row is named as such"
+        );
+        let lapsed_row = modal
+            .filtered_indices
+            .iter()
+            .position(|&idx| modal.entries[idx].provider_id == "lapsed")
+            .expect("the row stays, or the switch cannot be found again");
+        assert!(modal.is_disabled("lapsed"));
+        assert!(!modal.is_disabled("moonshot"));
+
+        // Enter on it: no move, and the sentence says why. The row is selected
+        // the way the arrows leave it selected.
+        if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
+            modal.selected = lapsed_row;
+        }
+        assert_eq!(
+            app.current_provider_picker_entry()
+                .map(|entry| entry.provider_id),
+            Some("lapsed".to_string())
+        );
+
+        assert!(app.confirm_provider_picker().await);
+
+        assert_eq!(
+            app.session_model_pair().1.as_deref(),
+            Some("moonshot"),
+            "a provider that is off is never activated"
+        );
+        assert!(
+            app.modal.is_some(),
+            "the picker stays open so Ctrl+E can flip the row right there"
+        );
+        let notices: String = app
+            .active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(
+            notices.contains("Proveedor desactivado") && notices.contains("lapsed"),
+            "the sentence names the provider: {notices}"
+        );
+    }
+
+    /// Lote 163: off is not deleted. The switch writes one boolean, leaves the
+    /// key and every other setting where they are, and switching back on takes
+    /// the field away again — «on» is the absence of it, the shape every older
+    /// `providers.json` already has.
+    #[test]
+    fn the_switch_writes_the_boolean_and_takes_it_away_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(
+            &path,
+            r#"{"providers": [{"id": "kimi", "label": "Kimi", "baseUrl": "https://api.kimi.test/v1",
+                "models": ["k2"], "defaultModel": "k2", "apiKeyEnv": "KIMI_KEY"}]}"#,
+        )
+        .unwrap();
+        let row = ProviderPickerEntry {
+            label: "Kimi".into(),
+            detail: "https://api.kimi.test/v1 · k2".into(),
+            provider_id: "kimi".into(),
+            current: false,
+            source: ProviderPickerSource::Direct,
+            api_key_configured: true,
+            api_key_env: Some("KIMI_KEY".into()),
+            provider_kind: Some("openai_compat".into()),
+            base_url: Some("https://api.kimi.test/v1".into()),
+            model_name: Some("k2".into()),
+            configured: true,
+        };
+
+        App::set_direct_provider_enabled_at(&path, &row, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"enabled\": false"), "{text}");
+        assert!(
+            text.contains("KIMI_KEY") && text.contains("https://api.kimi.test/v1"),
+            "the key and the endpoint stay: {text}"
+        );
+        assert!(
+            !blazer_common::providers_store::load_at(&path)
+                .into_iter()
+                .find(|entry| entry.id == "kimi")
+                .unwrap()
+                .is_enabled()
+        );
+
+        App::set_direct_provider_enabled_at(&path, &row, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("enabled"), "on is the absence of the field: {text}");
+        assert!(blazer_common::providers_store::load_at(&path)
+            .into_iter()
+            .find(|entry| entry.id == "kimi")
+            .unwrap()
+            .is_enabled());
+    }
+
+    /// A provider nobody had written to `providers.json` yet — a catalogue
+    /// preset — is switched off by writing the small entry the custom form
+    /// would have written, not by copying the six megabytes of models.dev it
+    /// appears in the list with.
+    #[test]
+    fn switching_off_a_preset_writes_only_the_entry_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, r#"{"providers": []}"#).unwrap();
+        let row = ProviderPickerEntry {
+            label: "Moonshot".into(),
+            detail: "https://api.moonshot.test/v1 · k2".into(),
+            provider_id: "moonshot".into(),
+            current: false,
+            source: ProviderPickerSource::Direct,
+            api_key_configured: true,
+            api_key_env: Some("MOONSHOT_KEY".into()),
+            provider_kind: Some("openai_compat".into()),
+            base_url: Some("https://api.moonshot.test/v1".into()),
+            model_name: Some("k2".into()),
+            configured: false,
+        };
+
+        App::set_direct_provider_enabled_at(&path, &row, false).unwrap();
+
+        let written = blazer_common::providers_store::load_at(&path);
+        let entry = written
+            .iter()
+            .find(|entry| entry.id == "moonshot")
+            .expect("the switch has to reach the file to survive a restart");
+        assert!(!entry.is_enabled());
+        assert_eq!(entry.base_url, "https://api.moonshot.test/v1");
+        assert_eq!(entry.default_model.as_deref(), Some("k2"));
+        assert_eq!(entry.api_key_env.as_deref(), Some("MOONSHOT_KEY"));
+        assert_eq!(
+            written.len(),
+            1,
+            "one entry, and nothing else invented for it"
+        );
+    }
+
+    /// The same switch, through the screen: the row is marked, the file says it,
+    /// and the same key brings it back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_e_switches_the_highlighted_provider_off_and_back_on() {
+        let _files = home_with_one_provider_off();
+        let mut app = direct_app_on_moonshot();
+        app.lang = i18n::lang_es();
+        app.open_provider_picker();
+        if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
+            modal.selected = modal
+                .filtered_indices
+                .iter()
+                .position(|&idx| modal.entries[idx].provider_id == "moonshot")
+                .expect("the provider that is on is in the list");
+        }
+
+        assert!(app.toggle_provider_enabled().await);
+
+        let path = blazer_common::llm::writable_providers_path().expect("a home");
+        let moonshot = blazer_common::providers_store::load_at(&path)
+            .into_iter()
+            .find(|entry| entry.id == "moonshot")
+            .expect("the provider is still there: switched off, not deleted");
+        assert!(!moonshot.is_enabled());
+        assert_eq!(moonshot.base_url, "https://api.moonshot.test/v1");
+        assert_eq!(moonshot.models, vec!["k2".to_string()]);
+        assert!(
+            picker(&app).is_disabled("moonshot"),
+            "the row says it is off without a re-read"
+        );
+
+        assert!(app.toggle_provider_enabled().await);
+
+        let moonshot = blazer_common::providers_store::load_at(&path)
+            .into_iter()
+            .find(|entry| entry.id == "moonshot")
+            .unwrap();
+        assert!(moonshot.is_enabled(), "and the same key brings it back");
+        assert!(!picker(&app).is_disabled("moonshot"));
+    }
+
+    /// Server mode: the switch is the server's, so the answer is too. The list
+    /// this screen draws next comes from the reply, not from a guess about what
+    /// the POST probably did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_switch_asks_the_server_and_takes_the_state_it_answers_with() {
+        let fake = blazer_common::fake_llama::FakeLlama::start_with(
+            blazer_common::fake_llama::Answer::Prefill,
+            vec![(
+                "/api/backend/set-provider-enabled".to_string(),
+                serde_json::json!({
+                    "activeProviderId": "live",
+                    "activeProviderLabel": "Live",
+                    "activeModel": "m1",
+                    "providers": [
+                        {"id": "live", "label": "Live", "provider": "openai_compat",
+                         "baseUrl": "http://live", "activeModel": "m1", "models": ["m1"]},
+                        {"id": "lapsed", "label": "Lapsed", "provider": "openai_compat",
+                         "baseUrl": "http://lapsed", "activeModel": "m1", "models": ["m1"],
+                         "enabled": false}
+                    ]
+                })
+                .to_string(),
+            )],
+        )
+        .await;
+        let server_url = fake
+            .base_url()
+            .trim_end_matches("/v1")
+            .trim_end_matches('/')
+            .to_string();
+
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some(server_url);
+        app.connection_snapshot.auth_namespace = Some("provider-picker-tests".into());
+        app.update_server_backend_cache(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "live",
+                "activeProviderLabel": "Live",
+                "activeModel": "m1",
+                "providers": [
+                    {"id": "live", "label": "Live", "provider": "openai_compat",
+                     "baseUrl": "http://live", "activeModel": "m1", "models": ["m1"],
+                     "configured": true},
+                    {"id": "lapsed", "label": "Lapsed", "provider": "openai_compat",
+                     "baseUrl": "http://lapsed", "activeModel": "m1", "models": ["m1"],
+                     "configured": true}
+                ]
+            }))
+            .unwrap(),
+        );
+        let entry = |id: &str| ProviderPickerEntry {
+            label: id.into(),
+            detail: "x".into(),
+            provider_id: id.into(),
+            current: id == "live",
+            source: ProviderPickerSource::Server,
+            api_key_configured: true,
+            api_key_env: None,
+            provider_kind: None,
+            base_url: Some(format!("http://{id}")),
+            model_name: Some("m1".into()),
+            configured: true,
+        };
+        app.open_provider_picker_modal(
+            "Proveedores",
+            "server",
+            vec![entry("live"), entry("lapsed")],
+            Vec::new(),
+        );
+        app.move_provider_picker_selection(1);
+
+        assert!(app.toggle_provider_enabled().await);
+
+        let state = app
+            .server_backend_state
+            .as_ref()
+            .expect("the reply replaced the cached state");
+        assert!(
+            state
+                .providers
+                .iter()
+                .find(|provider| provider.id == "lapsed")
+                .is_some_and(|provider| !provider.is_enabled()),
+            "the server said it is off"
+        );
+        assert!(
+            picker(&app).is_disabled("lapsed"),
+            "and the list this screen draws says so"
+        );
+    }
+
+    /// The same screen, drawn: the row of a provider that is off wears the
+    /// badge in the language of the TUI, and the footer names the key that
+    /// flips it — a switch nobody can find is not a switch.
+    #[test]
+    fn the_switched_off_row_is_badged_and_the_footer_names_the_key() {
+        let _files = home_with_one_provider_off();
+        let mut app = direct_app_on_moonshot();
+        app.open_provider_picker();
+        for ch in "lapsed".chars() {
+            app.update_provider_picker_filter(Some(ch), false);
+        }
+
+        app.lang = i18n::lang_en();
+        let screen = render_provider_picker(&mut app);
+        assert!(screen.contains("DISABLED"), "{screen}");
+        assert!(screen.contains("lapsed"), "{screen}");
+        assert!(
+            screen.contains("Ctrl+E") && screen.contains("turn on/off"),
+            "the footer says which key flips it: {screen}"
+        );
+
+        app.lang = i18n::lang_es();
+        let screen = render_provider_picker(&mut app);
+        assert!(screen.contains("DESACTIVADO"), "{screen}");
+        assert!(
+            screen.contains("Ctrl+E") && screen.contains("activar/desactivar"),
+            "and says it in Spanish too: {screen}"
+        );
+    }
+
+    fn render_provider_picker(app: &mut App) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(200, 50)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_provider_picker_modal(f, app, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn chatgpt_entry() -> ProviderPickerEntry {
         ProviderPickerEntry {
             label: "ChatGPT (suscripción)".into(),
@@ -1754,6 +2350,7 @@ mod tests {
             scroll: 0,
             api_key_step: None,
             target: PickerTarget::Active,
+            disabled: Vec::new(),
         };
         App::refilter_provider_picker(&mut modal);
         modal
@@ -1855,6 +2452,7 @@ mod tests {
             scroll: 55,
             api_key_step: None,
             target: crate::tui::modals::PickerTarget::Active,
+            disabled: Vec::new(),
         }));
         app
     }
@@ -2173,6 +2771,7 @@ mod models_inbox_tests {
                 entry("local", "Local", true),
                 entry("opencode-go", "OpenCode Go", false),
             ],
+            Vec::new(),
         );
         assert!(app.move_provider_picker_selection(1));
 

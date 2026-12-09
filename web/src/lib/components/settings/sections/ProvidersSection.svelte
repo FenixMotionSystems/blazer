@@ -7,15 +7,19 @@
     checkProviderModels,
     conn,
     removeProvider,
+    setProviderEnabled,
   } from '$lib/stores/connection.svelte';
   import {
     addProviderAndCheck,
     cancelModelChecks,
     removeProviderById,
+    setProviderEnabledById,
     type AddProviderFormState,
     type ProviderActionLabels,
+    type ProviderSwitchState,
     type RemoveProviderState,
   } from '$lib/providerActions';
+  import { isProviderEnabled, routesThatLeftProvider } from '$lib/providerEnabled';
   import ProviderLogo from '../ProviderLogo.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
@@ -33,6 +37,7 @@
   const providerActions = {
     addProvider: addBackendProvider,
     removeProvider,
+    setProviderEnabled,
     refreshModels: checkProviderModels,
   };
 
@@ -44,6 +49,10 @@
   });
 
   const removal = $state<RemoveProviderState>({ busyId: null, tone: 'idle', message: '' });
+
+  // The rows' switches, with the same busy/tone/message shape as the removal:
+  // `providerActions` writes it, this section only paints it.
+  const switching = $state<ProviderSwitchState>({ busyId: null, tone: 'idle', message: '' });
 
   /// «Añadir con ayuda»: the designer panel, in its provider mode.
   let designerOpen = $state(false);
@@ -130,6 +139,8 @@
       saved: copy.providerAdded,
       modelCheckFailed: copy.providerModelsCheckFailed,
       disconnected: copy.providerDisconnected,
+      enabled: copy.providerEnabledSaved,
+      disabled: copy.providerDisabledSaved,
     };
   }
 
@@ -139,6 +150,25 @@
 
   async function executeRemove(id: string) {
     await removeProviderById(providerActions, removal, id, providerLabels());
+  }
+
+  /** Returns false when the server refused, so the switch can go back. */
+  async function toggleEnabled(id: string, enabled: boolean): Promise<boolean> {
+    return setProviderEnabledById(providerActions, switching, id, enabled, providerLabels());
+  }
+
+  /**
+   * The routes the server already moved away from this provider, named for a
+   * person (`web_filter` → «filtro web»). A route this build does not know is
+   * printed as the server named it rather than dropped: it is still a route
+   * that changed.
+   */
+  function fallenRoutes(providerId: string): string {
+    const names = routesThatLeftProvider(conn.backend?.disabledRoutes, providerId).map(
+      (route) =>
+        (copy as unknown as Record<string, string>)[`disabledRoute_${route}`] ?? route,
+    );
+    return names.join(', ');
   }
 
   function applyNewProviderTemplate(template: 'blank-local' | 'blank-lan' | 'blank-cloud' | string) {
@@ -279,7 +309,9 @@
         </div>
       {/if}
       {#each configuredResult.matches as entry (entry.id)}
-        <div class="provider-row">
+        {@const on = isProviderEnabled(entry.provider)}
+        {@const left = fallenRoutes(entry.id)}
+        <div class="provider-row" class:prov-off={!on}>
           <div class="prov-id-cell">
             <ProviderLogo id={entry.id} />
             <div>
@@ -295,16 +327,60 @@
               {#if addForm.warnings[entry.id]}
                 <div class="prov-warning">{addForm.warnings[entry.id]}</div>
               {/if}
+              {#if !on}
+                <div class="prov-note" data-provider-off-note={entry.id}>
+                  {copy.providerDisabledKeeps}
+                </div>
+              {/if}
+              {#if left}
+                <div class="prov-note prov-note-route" data-provider-routes={entry.id}>
+                  {copy.providerDisabledRoutes.replace('{routes}', left)}
+                </div>
+              {/if}
             </div>
           </div>
-          <button
-            class="btn-danger"
-            type="button"
-            disabled={removal.busyId !== null}
-            onclick={() => confirmRemove(entry.id)}
-          >
-            {removal.busyId === entry.id ? copy.removing : copy.disconnect}
-          </button>
+          <div class="prov-row-actions">
+            <!-- Off is not deleted (lote 163): the row stays, dimmed, and this
+                 switch is the only way back. Its own busy flag is `switching`,
+                 so a slow save does not make the whole list look broken. -->
+            <label class="prov-switch" class:busy={switching.busyId === entry.id}>
+              <input
+                class="prov-switch-input"
+                type="checkbox"
+                role="switch"
+                data-provider-switch={entry.id}
+                aria-label={`${labelFor(entry)}: ${on ? copy.providerEnabledOn : copy.providerEnabledOff}`}
+                checked={on}
+                disabled={switching.busyId !== null || removal.busyId !== null}
+                onchange={(event) => {
+                  // The clicked box flips itself; the truth is the snapshot the
+                  // server answers. A refused switch goes back where it was
+                  // instead of showing a state that was never saved.
+                  const input = event.currentTarget;
+                  const wanted = input.checked;
+                  void toggleEnabled(entry.id, wanted).then((saved) => {
+                    if (!saved) input.checked = !wanted;
+                  });
+                }}
+              />
+              <span class="prov-track" aria-hidden="true"><span class="prov-knob"></span></span>
+              <span class="prov-switch-label">
+                {switching.busyId === entry.id
+                  ? copy.saving
+                  : on
+                    ? copy.providerEnabledOn
+                    : copy.providerEnabledOff}
+              </span>
+            </label>
+            <button
+              class="btn-danger"
+              type="button"
+              disabled={removal.busyId !== null || switching.busyId !== null}
+              onclick={() => confirmRemove(entry.id)}
+            >
+              {removal.busyId === entry.id ? copy.removing : copy.disconnect}
+            </button>
+          </div>
         </div>
       {/each}
       {#if configuredResult.matches.length === 0 && !configuredResult.error}
@@ -314,6 +390,11 @@
     {#if removal.message}
       <div class="conn-status" class:s-ok={removal.tone === 'ok'} class:s-err={removal.tone === 'error'}>
         {removal.message}
+      </div>
+    {/if}
+    {#if switching.message}
+      <div class="conn-status" class:s-ok={switching.tone === 'ok'} class:s-err={switching.tone === 'error'}>
+        {switching.message}
       </div>
     {/if}
   {:else}
@@ -552,6 +633,72 @@
 
 <style>
   .prov-id-cell { display: flex; align-items: center; gap: 10px; }
+  /* Switched off is not removed: the row keeps its place in the list, dimmed,
+     because the switch on it is how it comes back (lote 163). The switch itself
+     stays at full strength: it is the one live thing in that row. */
+  .provider-row.prov-off .prov-name,
+  .provider-row.prov-off .prov-endpoint { opacity: 0.55; }
+  .provider-row.prov-off :global(.logo-img),
+  .provider-row.prov-off :global(.logo-fallback) { opacity: 0.45; }
+  .prov-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  /* The same switch the connectors list uses: a real control, not a checkbox
+     next to a word. The box itself is hidden; the track is what is drawn. */
+  .prov-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-2);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .prov-switch.busy { cursor: progress; }
+  .prov-switch-input {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+    margin: 0;
+  }
+  .prov-track {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    background: var(--border-2);
+    transition: background 0.15s ease;
+  }
+  .prov-knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--text);
+    transition: transform 0.15s ease;
+  }
+  .prov-switch-input:checked + .prov-track { background: var(--accent); }
+  .prov-switch-input:checked + .prov-track .prov-knob { transform: translateX(16px); }
+  .prov-switch-input:focus-visible + .prov-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .prov-switch-input:disabled + .prov-track { opacity: 0.5; }
+  /* What off means for the key and the settings, and what changed while the
+     person was not looking. Both wrap: they are sentences, not labels. */
+  .prov-note {
+    margin-top: 3px;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-3);
+    overflow-wrap: anywhere;
+  }
+  .prov-note-route { color: var(--yellow); }
   .designer-open-row {
     display: flex;
     align-items: center;

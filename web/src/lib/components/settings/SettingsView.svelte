@@ -18,6 +18,7 @@
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import { uniqueBy } from '$lib/unique';
+  import { selectableProviders } from '$lib/providerEnabled';
   import { isSettingsSection, type SettingsSection } from '$lib/settingsSections';
   import { lastSettingsSection, rememberSettingsSection } from '$lib/settingsSectionMemory';
   import RoutingSection from './sections/RoutingSection.svelte';
@@ -418,7 +419,7 @@
       <!-- One panel per llama.cpp provider. A provider that is not llama.cpp
            has no slots to place, and the form there would only invite someone
            to invent slot numbers. -->
-      {#each uniqueBy((conn.backend?.providers ?? []).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined), (p) => p.id) as provider (provider.id)}
+      {#each uniqueBy(selectableProviders(conn.backend?.providers).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined), (p) => p.id) as provider (provider.id)}
         <LocalSlotsSection {provider} />
       {/each}
     {/if}

@@ -87,6 +87,13 @@ A coder job runs with the `autonomous` workload, not with the web chat's
 `chat` workload, and that is why it keeps `Bash` and `Git` while the web chat
 does not ([`connection-modes.md`](connection-modes.md)).
 
+The tools the agent gets are the ones the server writes into the job's
+host-capabilities manifest — the list that workload curates, which is why
+reading, editing and the runner's shell survive — and the protocol it calls them
+in, native or the `<tool_call>` text, is the one **Provider** and **Model**
+resolve for the job. The server's own active model is not its answer: a job may
+name a pair the server is not running.
+
 ## Following it
 
 The job panel shows **Repo**, **Branch** (`⎇ blazer-auto-…`), **Task** and a

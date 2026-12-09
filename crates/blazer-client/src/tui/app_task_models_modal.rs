@@ -366,6 +366,10 @@ impl App {
             scroll: 0,
             api_key_step: None,
             target: PickerTarget::TaskRow,
+            // This list comes from `load_keyed_provider_catalog`, which already
+            // leaves out a provider the person switched off (lote 163): a
+            // `/models` row is a choice, not the switch.
+            disabled: Vec::new(),
         }));
         self.modal_scroll = 0;
         true

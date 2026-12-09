@@ -10,6 +10,7 @@
   import { copyFor } from '$lib/i18n';
   import type { AttachType, Attachment } from '$lib/types';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -33,7 +34,7 @@
   // Settings' RoutingSection. The dropdown used to list ALL known providers,
   // most without a key, so picking one 401'd (live 2026-07-09).
   const backendProviders = $derived(
-    (conn.backend?.providers ?? []).filter(
+    selectableProviders(conn.backend?.providers).filter(
       (p) => p.configured !== false || p.id === conn.backend?.activeProviderId
     )
   );

@@ -278,6 +278,13 @@ impl App {
     /// was frozen. The answer arrives through `poll_selector_inbox`, which
     /// opens the dropdown.
     pub(super) fn open_model_picker(&mut self) -> String {
+        // A provider somebody switched off has no models to offer (lote 163).
+        // Its list would be a full picker of choices that every turn refuses,
+        // so the answer is the sentence that says what is off — the same one a
+        // send gets — and no modal at all.
+        if let Some(provider) = self.disabled_turn_provider() {
+            return blazer_common::llm::disabled_provider_message(&provider);
+        }
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 let server_url = self.resolved_server_url_snapshot();
@@ -621,8 +628,47 @@ mod tests {
         assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
     }
 
-    fn chatgpt_server_state() -> ServerBackendStateView {
-        serde_json::from_value(serde_json::json!({
+    /// Lote 163: `/model` on a provider somebody switched off does not open a
+    /// list of its models. Picking one would only set up a turn that is
+    /// refused, so the answer is the sentence that says what is off and how to
+    /// bring it back — not a picker full of choices that cannot be used.
+    #[test]
+    fn the_model_list_of_a_switched_off_provider_is_not_offered() {
+        use crate::tui::test_env::{HomeGuard, ProvidersFileGuard};
+
+        let _home = HomeGuard::new();
+        let _providers = ProvidersFileGuard::with(
+            r#"{"providers": [
+                {"id": "lapsed", "baseUrl": "http://127.0.0.1:9/v1",
+                 "models": ["m1"], "defaultModel": "m1", "enabled": false}
+            ]}"#,
+        );
+
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("lapsed".into());
+        app.connection_snapshot.base_url = Some("http://127.0.0.1:9/v1".into());
+        app.connection_snapshot.model = Some("m1".into());
+        let session = app.active_session_mut().expect("a default App has a session");
+        session.provider_id = Some("lapsed".into());
+        session.model = Some("m1".into());
+
+        let announced = app.open_model_picker();
+
+        assert!(
+            app.modal.is_none(),
+            "no picker for a provider that is off: {announced}"
+        );
+        assert!(
+            announced.contains("Proveedor desactivado")
+                && announced.contains("Provider disabled")
+                && announced.contains("lapsed"),
+            "the one bilingual sentence, naming the provider: {announced}"
+        );
+    }
+
+    fn chatgpt_server_state() -> ServerBackendStateView {        serde_json::from_value(serde_json::json!({
             "activeProviderId": "local",
             "activeProviderLabel": "Local",
             "activeModel": "inkling-2-mini",

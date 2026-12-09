@@ -471,6 +471,26 @@ impl JobProvider {
             },
         }
     }
+
+    /// The tool-calling mode of the pair this job runs, resolved from THAT
+    /// provider's own entry.
+    ///
+    /// A job may name a provider and a model the server is not running, and the
+    /// active model's answer is not its answer: the mode decides whether the
+    /// turn speaks the native API or the text protocol, so reading it from
+    /// somewhere else sent the wrong one (lote 160).
+    fn tool_mode(
+        &self,
+        providers: &std::collections::BTreeMap<String, crate::config::LlmConfig>,
+    ) -> blazer_common::llm::ToolMode {
+        providers
+            .get(&self.id)
+            .map(|config| config.tool_mode_for_model(self.model.as_deref().unwrap_or_default()))
+            // A provider this server has no entry for has declared nothing,
+            // which is exactly what `tool_mode_for_model` answers for a pair
+            // nothing declared anything about.
+            .unwrap_or_default()
+    }
 }
 
 impl CoderManager {
@@ -508,12 +528,12 @@ fn coder_job_project(requested: Option<&str>, session_project: Option<String>) -
 /// sub-agent whose profile pins a provider other than the parent's resolves
 /// from it. A coder job's builder got none: the child either silently ran on
 /// the parent's provider or failed to find its own (2026-11-30, §4.2).
+///
+/// A provider switched off is not in it (lote 163): a profile pinned to it
+/// finds nothing, which is what makes the turn say so instead of dialling a
+/// service the person turned off.
 fn provider_catalog(config: &crate::config::Config) -> HashMap<String, ProviderConfig> {
-    config
-        .normalized_provider_configs()
-        .iter()
-        .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
-        .collect()
+    config.agent_provider_catalog().into_iter().collect()
 }
 
 async fn run_coder_job_pipeline(
@@ -662,6 +682,11 @@ async fn run_coder_job_pipeline(
         backend_routes.agent.config.model_name.clone(),
         backend_routes.agent.config.context_size_for_active_model() as usize,
     );
+    // Which protocol the job's calls speak: the chosen (provider, model) pair's
+    // own answer, not the server's active model's. The pair the form picked can
+    // be one this server is not running, and a native model sent a text turn —
+    // or the other way round — loses its tools entirely.
+    let job_tool_mode = job_provider.tool_mode(&state.backend.providers_snapshot().await);
 
     let surface = blazer_common::ClientSurface::Web;
     let workload = PromptWorkload::Autonomous;
@@ -725,7 +750,7 @@ async fn run_coder_job_pipeline(
         .tool_runtime_hint(host_capabilities_prompt_hint)
         .host_capabilities_manifest(host_manifest_str)
         .system_prompt(system_prompt)
-        .tool_mode(backend_routes.agent.config.tool_mode_for_active_model())
+        .tool_mode(job_tool_mode)
         // Interactive controls: Stop (cancel token + host Cancel), clarifications
         // (injection channel, non-interrupting), and the agent asking the user
         // (ask tool + host UserInputResponse).
@@ -1732,6 +1757,61 @@ mod tests {
         assert_eq!(provider.model.as_deref(), Some("kimi-k2"));
     }
 
+    /// Lote 160: the mode decides whether the turn carries `tools` on the wire
+    /// or teaches the text protocol in the prompt, and it belongs to the pair
+    /// the job runs. Reading the server's ACTIVE model answered for a provider
+    /// and a model this job never mentioned.
+    #[test]
+    fn the_jobs_tool_mode_is_the_one_of_the_pair_it_chose() {
+        let mut active = crate::config::LlmConfig::default();
+        active.model_name = Some("texto-puro".into());
+        let mut chosen = crate::config::LlmConfig::default();
+        chosen.model_name = Some("deepseek-v4-1-flash-1017".into());
+        chosen
+            .model_tool_call
+            .insert("deepseek-v4-1-flash-1017".into(), true);
+
+        let job = JobProvider::resolve(
+            Some((
+                "mistral-1".into(),
+                chosen.to_provider_config_for("mistral-1"),
+            )),
+            "ornith",
+            active.model_name.clone(),
+            8_192,
+        );
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert("ornith".to_string(), active);
+        providers.insert("mistral-1".to_string(), chosen);
+
+        assert_eq!(
+            job.tool_mode(&providers),
+            blazer_common::llm::ToolMode::Native,
+            "the catalogue flags the model this job runs for native calls"
+        );
+        assert_eq!(
+            providers["ornith"].tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Text,
+            "the active model is another pair, and it says something else"
+        );
+    }
+
+    /// A provider this server has no entry for declared nothing at all, which
+    /// is the text protocol — the tool mode's own default, not a guess.
+    #[test]
+    fn a_job_on_a_provider_this_server_does_not_know_declares_nothing() {
+        let job = JobProvider {
+            id: "otro".into(),
+            model: Some("algun-modelo".into()),
+            context_window_tokens: 8_192,
+        };
+
+        assert_eq!(
+            job.tool_mode(&std::collections::BTreeMap::new()),
+            blazer_common::llm::ToolMode::Text
+        );
+    }
+
     /// 2026-11-30, §4.2: the chat's builder hands its agent every configured
     /// provider; the Coder's handed it none, so a sub-agent whose profile pins
     /// another provider could not find it. Containment, not an exact count:
@@ -1948,5 +2028,155 @@ mod setup_command_tests {
         assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
         assert!(!cmd.contains("prepare-commit-msg"), "{cmd}");
         assert!(!cmd.contains("Co-Authored-By:"), "{cmd}");
+    }
+}
+
+#[cfg(test)]
+mod agent_tools_tests {
+    use super::*;
+    use blazer_common::llm::{ChatInput, LlmHealth, LlmProvider, StreamEvent, ToolMode};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    /// A provider that writes down what the agent asked it and answers with one
+    /// sentence — the shape of the failure this lote is about (a job that ends
+    /// after one line, with nothing done).
+    #[derive(Default)]
+    struct RecordingProvider {
+        asked: Mutex<Vec<ChatInput>>,
+    }
+
+    impl LlmProvider for RecordingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.asked.lock().unwrap().push(input);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "I'll start by looking at the relevant files.".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(StreamEvent::Done {
+                        tokens_predicted: 0,
+                        tokens_evaluated: 0,
+                        duration_ms: 0,
+                        finish_reason: None,
+                    })
+                    .await;
+            });
+            rx
+        }
+    }
+
+    fn recording_provider() -> Arc<RecordingProvider> {
+        Arc::new(RecordingProvider::default())
+    }
+
+    fn handle(provider: &Arc<RecordingProvider>) -> crate::backend::BackendProviderHandle {
+        crate::backend::BackendProviderHandle {
+            id: "mistral-1".into(),
+            config: crate::config::LlmConfig::default(),
+            client: Arc::clone(provider) as Arc<dyn LlmProvider>,
+        }
+    }
+
+    /// The manifest the pipeline builds for a job: `run_coder_job_pipeline`
+    /// hands `build_host_capabilities_manifest` the web surface, the autonomous
+    /// workload and the job's runner workspace, and nothing else that touches
+    /// the tool list.
+    fn coder_manifest(provider: &Arc<RecordingProvider>) -> String {
+        let routes = crate::backend::BackendRouteHandles {
+            agent: handle(provider),
+            fim: handle(provider),
+            vision: handle(provider),
+            oracle: handle(provider),
+            configured_fim_provider_id: None,
+            configured_vision_provider_id: None,
+            configured_oracle_provider_id: None,
+        };
+        let manifest = build_host_capabilities_manifest(
+            &crate::config::Config::default(),
+            &routes,
+            blazer_common::ClientSurface::Web,
+            PromptWorkload::Autonomous,
+            Some("coder-tools"),
+            None,
+            Some(("http://runner.invalid", "ws-tools")),
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        serde_json::to_string_pretty(&manifest).expect("the manifest serializes")
+    }
+
+    /// 09-12: every coder job ended after one sentence, and the recording of the
+    /// only request showed a body with no `tools` key at all. Without tools a
+    /// model can do nothing, and the turn ends there. The agent the pipeline
+    /// builds has to reach the provider asking for the tools its turn needs:
+    /// reading and writing the repo, and the runner's shell.
+    #[tokio::test]
+    async fn a_coder_job_asks_the_provider_for_the_tools_its_turn_needs() {
+        let store = tempfile::tempdir().expect("a temp dir");
+        let provider = recording_provider();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .skills_enabled(false)
+            .main_provider(Arc::clone(&provider) as Arc<dyn LlmProvider>)
+            .context_window_tokens(200_000)
+            .session_store_dir(store.path().to_path_buf())
+            .workspace_dir(store.path().to_path_buf())
+            .plans_scope(blazer_core::PlansScope::Session)
+            .host_capabilities_manifest(coder_manifest(&provider))
+            .system_prompt("You are Blazer.".into())
+            // What the job's own (provider, model) pair resolves to on the
+            // server this was reported from.
+            .tool_mode(ToolMode::Native)
+            .with_ask_user_tool_enabled(true)
+            .use_builtin_agent("build")
+            .session_id("coder-tools".into())
+            .build(event_tx)
+            .expect("the coder's agent builds");
+
+        agent
+            .run_autonomous_loop(
+                "[Autonomous task on owner/repo branch blazer-auto-x]\nrename the thing".into(),
+            )
+            .await
+            .expect("the turn runs");
+
+        let asked = provider.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "one turn, one call");
+        let names: Vec<String> = asked[0]
+            .tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        for wanted in ["read_file", "write_file", "edit_file", "bash"] {
+            assert!(
+                names.iter().any(|name| name == wanted),
+                "a coder turn has to be offered `{wanted}`: {names:?}"
+            );
+        }
     }
 }

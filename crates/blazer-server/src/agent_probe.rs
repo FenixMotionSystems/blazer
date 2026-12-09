@@ -273,14 +273,7 @@ pub async fn run_probe(
         .max_iterations(probe_steps(&definition))
         .skills_enabled(false)
         .user_generation(site.state.config.agent.generation.clone())
-        .provider_catalog(
-            site.state
-                .config
-                .normalized_provider_configs()
-                .iter()
-                .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
-                .collect(),
-        )
+        .provider_catalog(site.state.config.agent_provider_catalog())
         .model_name(
             active_backend
                 .config

@@ -13,6 +13,8 @@ number.
 | Row | What it is | Where it comes from |
 |---|---|---|
 | `Model`, `Provider` | the pair the next turn will be sent with | the same pair the header and the request use, in direct and in server mode |
+| a line under `Provider` | the provider the session names is switched off, and this is how to bring it back | `providers.<id>.enabled`; see [`providers.md`](providers.md#switching-a-provider-off) |
+| `Route disabled` | one line per route the server fell back from: which provider is off and who answers instead | `disabledRoutes` in `/api/backend`, which the server fills when a route's provider is switched off |
 | `Mode` | the session's permission mode | the session (`chat`, `ask`, `edit`, `auto`, `yolo`, `plan`) |
 | `AUTO jail` | only in `auto`: whether commands are contained | the `bwrap` probe; see [`permissions.md`](permissions.md) |
 | `Auto-mode reviewer` | whether a decision model judges `High` actions, which one, and how many blocks this session has | the Decision slot of `/models`, and the session's reviewer state |

@@ -3,6 +3,7 @@ import { noteModelUsed } from '$lib/stores/modelFavorites.svelte';
 import { modelRefFor } from '$lib/modelSelection';
 import { pickSessionModelToApply } from '$lib/sessionModel';
 import { agentModelToApply } from '$lib/agentModel';
+import { isProviderEnabled, selectableProviders } from '$lib/providerEnabled';
 import { app } from '$lib/stores/app.svelte';
 import { rememberSessionModelFor, rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
 
@@ -70,7 +71,12 @@ export async function restoreSessionModel(sessionId: string): Promise<void> {
   const current = server
     ? { providerId: conn.backend?.activeProviderId, model: conn.backend?.activeModel }
     : { model: conn.config.model };
-  const availableProviderIds = server && conn.backend ? conn.backend.providers.map((provider) => provider.id) : null;
+  // A provider that is switched off is not somewhere the pill can go back to
+  // (lote 163): the shared rule decides which ids count as available.
+  const availableProviderIds =
+    server && conn.backend
+      ? selectableProviders(conn.backend.providers).map((provider) => provider.id)
+      : null;
   const remembered = rememberedSessionModel(sessionId);
   const target =
     pickSessionModelToApply(remembered, current, server, availableProviderIds) ??
@@ -81,6 +87,24 @@ export async function restoreSessionModel(sessionId: string): Promise<void> {
   } catch (error) {
     console.warn('No se pudo restaurar el modelo de la sesión', sessionId, error);
   }
+}
+
+/**
+ * The agent's recommendation, unless it belongs to a provider that is switched
+ * off (lote 163): the server no longer routes there, so moving the pill to that
+ * pair would only ask for something it refuses.
+ */
+function agentTarget(options: {
+  agentSlug: string | null | undefined;
+  project: { agents?: { slug: string; recommendedModel?: string | null }[] } | null | undefined;
+  hasOwnModel: boolean;
+  current: { providerId?: string | null; model?: string | null };
+}): { model: string; providerId?: string } | null {
+  const providers = conn.backend?.providers ?? [];
+  const target = agentModelToApply({ ...options, providers });
+  if (!target?.providerId) return target;
+  const owner = providers.find((provider) => provider.id === target.providerId);
+  return owner && !isProviderEnabled(owner) ? null : target;
 }
 
 /**
@@ -102,10 +126,9 @@ function agentModelFor(
       (app.activeProjectSlug ??
         (sessionId ? app.chatSessions.find((session) => session.id === sessionId)?.projectSlug : null)),
   );
-  return agentModelToApply({
+  return agentTarget({
     agentSlug,
     project,
-    providers: conn.backend?.providers ?? [],
     hasOwnModel: Boolean(sessionId && rememberedSessionModel(sessionId)),
     current,
   });
@@ -121,10 +144,9 @@ export async function applyAgentModelForNewChat(agentSlug: string | null | undef
     ? { providerId: conn.backend?.activeProviderId, model: conn.backend?.activeModel }
     : { model: conn.config.model };
   const project = app.projects.find((entry) => entry.slug === app.activeProjectSlug);
-  const target = agentModelToApply({
+  const target = agentTarget({
     agentSlug,
     project,
-    providers: conn.backend?.providers ?? [],
     hasOwnModel: false,
     current,
   });

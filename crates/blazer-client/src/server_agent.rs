@@ -484,6 +484,13 @@ pub(crate) fn child_catalog(
 ) -> HashMap<String, ProviderConfig> {
     let mut catalog = HashMap::new();
     for provider in &state.providers {
+        // A provider the server switched off is not a place to put a worker
+        // (lote 163): the relay would refuse the turn, and the child would be
+        // born failing. It is out of the listing, the same as it is out of
+        // every picker.
+        if !provider.is_enabled() {
+            continue;
+        }
         let Some(model) = model_for(provider) else {
             continue;
         };

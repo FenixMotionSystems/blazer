@@ -1,19 +1,32 @@
+<script module lang="ts">
+  // One list id per mounted dropdown, so `aria-controls` and
+  // `aria-activedescendant` point at THIS list and not at a neighbour's.
+  let seq = 0;
+</script>
+
 <script lang="ts">
   /**
    * A field that opens a list — `<-` / `->` cycling stops being usable the
    * moment the list is a catalogue.
    *
-   * `searchable` adds a box at the top of the list and narrows it with the same
-   * rules as the settings screen (`$lib/dropdownFilter`, which is
-   * `providerSearch`): every word has to match, accents are folded off a plain
-   * word, and a half-typed regex is reported instead of thrown. It is opt-in
-   * because a three-option choice (a switch, a permission mode) is faster
-   * without a box; a model field, with hundreds of entries and a provider label
-   * at the end of each, is not.
+   * A list longer than `DROPDOWN_FILTER_THRESHOLD` opens with a box at the top
+   * and the caret already in it: the Coder's repository field has dozens of
+   * repos and no way to reach one but scroll. A list of eight or fewer stays as
+   * it was, because a box over a three-option choice (a switch, a permission
+   * mode) is one more click before the click.
+   *
+   * Keyboard: the arrows move the highlighted row, Enter takes it, Escape
+   * closes and hands the focus back to the button that opened the list. The
+   * highlight is announced (`role="listbox"` + `aria-activedescendant`), so a
+   * screen reader reads the row the arrows are on.
    */
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { filterDropdownOptions, type DropdownFilterOption } from '$lib/dropdownFilter';
+  import {
+    dropdownNeedsFilter,
+    filterDropdownOptions,
+    type DropdownFilterOption,
+  } from '$lib/dropdownFilter';
   import { uniqueBy } from '$lib/unique';
 
   let {
@@ -21,63 +34,134 @@
     value,
     onchange,
     placeholder = '',
-    searchable = false,
   }: {
     options: DropdownFilterOption[];
     value: string;
     onchange: (value: string) => void;
     placeholder?: string;
-    /** Long lists open with a text box that filters them. */
-    searchable?: boolean;
   } = $props();
 
   const copy = $derived(copyFor(app.locale));
 
+  const uid = `dropdown-${++seq}`;
+  const listId = `${uid}-list`;
+  const optionId = (index: number) => `${uid}-option-${index}`;
+
+  const filterable = $derived(dropdownNeedsFilter(options.length));
+
   let open = $state(false);
+  let filter = $state('');
+  // Index into the rows on screen, which is what the arrows move.
+  let active = $state(0);
+
   let rootEl: HTMLDivElement | undefined = $state();
   let popEl: HTMLDivElement | undefined = $state();
+  let triggerEl: HTMLButtonElement | undefined = $state();
   let filterEl: HTMLInputElement | undefined = $state();
-  let filter = $state('');
+  let listEl: HTMLUListElement | undefined = $state();
 
   // One row per value: the list is drawn with the value as the key, and a
   // caller that feeds it a server list (a provider's models, a catalogue) can
   // hold the same one twice. The first one wins.
   const visible = $derived.by(() => {
-    const listed = searchable ? filterDropdownOptions(options, filter) : { matches: options, error: null };
-    return { ...listed, matches: uniqueBy(listed.matches, (option) => option.value) };
+    const listed = filterable ? filterDropdownOptions(options, filter) : options;
+    return uniqueBy(listed, (option) => option.value);
   });
+
+  const activeOption = $derived(
+    visible.length > 0 && active >= 0 && active < visible.length ? optionId(active) : undefined,
+  );
 
   const selectedLabel = $derived(
     options.find((o) => o.value === value)?.label ?? placeholder
   );
 
-  function toggle() {
-    open = !open;
+  function openList() {
+    open = true;
     filter = '';
+    // The list opens on the row the field already holds, so Enter on it keeps
+    // the value instead of jumping to the first repo of the alphabet.
+    active = Math.max(0, visible.findIndex((option) => option.value === value));
+  }
+
+  function closeList(refocus = false) {
+    open = false;
+    filter = '';
+    if (refocus) triggerEl?.focus({ preventScroll: true });
+  }
+
+  function toggle() {
+    if (open) closeList();
+    else openList();
   }
 
   function choose(optionValue: string) {
     onchange(optionValue);
-    open = false;
-    filter = '';
+    // The rows disappear with the panel, so the focus has to land somewhere
+    // that is still on screen.
+    closeList(true);
+  }
+
+  function chooseActive() {
+    const option = visible[active];
+    if (option) choose(option.value);
+  }
+
+  function moveActive(step: number) {
+    const count = visible.length;
+    if (!count) return;
+    const from = active >= 0 && active < count ? active : 0;
+    active = (from + step + count) % count;
+  }
+
+  function handleFilterInput(event: Event) {
+    filter = (event.currentTarget as HTMLInputElement).value;
+    // The row that was highlighted belonged to the previous list.
+    active = 0;
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape') {
+      if (!open) return;
+      // Handled here, so an Escape does not also close the modal or the sheet
+      // this dropdown was opened from.
+      event.preventDefault();
+      event.stopPropagation();
+      closeList(true);
+      return;
+    }
+
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!open) {
+        openList();
+        return;
+      }
+      moveActive(event.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
+
+    if (event.key === 'Enter' && open) {
+      // A button fires its click on Enter: without this the list would close
+      // instead of taking the highlighted row.
+      event.preventDefault();
+      chooseActive();
+    }
   }
 
   function handleWindowClick(e: MouseEvent) {
     if (open && rootEl && !rootEl.contains(e.target as Node)) {
-      open = false;
+      closeList();
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      open = false;
-    }
-  }
-
-  // Typing is the point of opening a searchable list, so the caret is already
-  // there: no second click to start filtering.
+  // Typing is the point of opening a long list, so the caret is already there.
+  // A short list has no box: the focus goes to the listbox itself, which is
+  // what makes the arrows work without a mouse and its row announced.
   $effect(() => {
-    if (open && searchable) filterEl?.focus();
+    if (!open) return;
+    if (filterable) filterEl?.focus({ preventScroll: true });
+    else listEl?.focus({ preventScroll: true });
   });
 
   // The list opens inside the form's own scroll box, and a field near the
@@ -87,18 +171,29 @@
   $effect(() => {
     if (open) popEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
+
+  // The arrows must never walk off the visible part of the panel. Reading
+  // `visible.length` too, so the highlighted row is brought back into view when
+  // typing has replaced the list under it.
+  $effect(() => {
+    if (!open || visible.length === 0) return;
+    rootEl?.querySelector<HTMLElement>(`#${optionId(active)}`)?.scrollIntoView?.({ block: 'nearest' });
+  });
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
+<svelte:window onclick={handleWindowClick} />
 
 <div class="dropdown-root" bind:this={rootEl}>
   <button
     type="button"
     class="dropdown-trigger"
     class:open
+    bind:this={triggerEl}
     onclick={toggle}
+    onkeydown={handleKeydown}
     aria-haspopup="listbox"
     aria-expanded={open}
+    aria-controls={open ? listId : undefined}
   >
     <span class="dropdown-value">{selectedLabel}</span>
     <svg class="chevron" viewBox="0 0 16 16" fill="currentColor">
@@ -107,30 +202,47 @@
   </button>
   {#if open}
     <div class="dropdown-pop" bind:this={popEl}>
-      {#if searchable}
+      {#if filterable}
+        <!-- A combobox with a list: the focus stays in the box while the
+             arrows move the row it names. -->
         <input
           class="dropdown-filter"
           type="text"
           bind:this={filterEl}
-          bind:value={filter}
+          value={filter}
+          oninput={handleFilterInput}
+          onkeydown={handleKeydown}
           placeholder={copy.dropdownFilterPlaceholder}
           aria-label={copy.dropdownFilterPlaceholder}
+          role="combobox"
+          aria-expanded="true"
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={activeOption}
           spellcheck="false"
           autocomplete="off"
         />
       {/if}
-      {#if visible.error}
-        <div class="dropdown-note">{copy.dropdownBadFilter.replace('{error}', visible.error)}</div>
-      {:else if visible.matches.length === 0}
+      {#if visible.length === 0}
         <div class="dropdown-note">{copy.dropdownNoMatches}</div>
       {:else}
-        <ul class="dropdown-list" role="listbox">
-          {#each visible.matches as option (option.value)}
+        <ul
+          class="dropdown-list"
+          id={listId}
+          role="listbox"
+          bind:this={listEl}
+          tabindex={filterable ? undefined : -1}
+          onkeydown={handleKeydown}
+          aria-activedescendant={filterable ? undefined : activeOption}
+        >
+          {#each visible as option, index (option.value)}
             <li>
               <button
                 type="button"
+                id={optionId(index)}
                 class="dropdown-option"
-                class:active={option.value === value}
+                class:selected={option.value === value}
+                class:active={index === active}
                 role="option"
                 aria-selected={option.value === value}
                 onclick={() => choose(option.value)}
@@ -242,6 +354,13 @@
     overflow-y: auto;
   }
 
+  /* The listbox holds the focus in a short list (no box to hold it); the ring
+     would draw a frame around the rows, and the highlighted row already says
+     where the arrows are. */
+  .dropdown-list:focus {
+    outline: none;
+  }
+
   .dropdown-note {
     padding: 8px 10px;
     color: var(--text-2);
@@ -268,9 +387,20 @@
 
   /* The chosen one is marked, not shouted: a solid accent bar with white
      text was the loudest thing in any form it opened in. */
-  .dropdown-option.active {
+  .dropdown-option.selected {
     background: var(--accent-soft);
     color: var(--accent);
     font-weight: 500;
+  }
+
+  /* The row the arrows are on carries a bar on its left edge, so it never
+     looks chosen — that is the accent fill above. */
+  .dropdown-option.active {
+    background: var(--surface-3);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .dropdown-option.selected.active {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
 </style>

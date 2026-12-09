@@ -765,6 +765,32 @@ impl App {
     pub(super) fn llm_from_env_for(
         connection: &BlazerClientTomlConnection,
     ) -> std::result::Result<ResolvedLlmConfig, String> {
+        // A connection that names a provider somebody switched off is not
+        // answered with another endpoint (lote 163). The two fallbacks below
+        // exist for a file that names nothing — `tui.toml` and
+        // `blazer-server.toml` are what an install with no `[connection]`
+        // resolves against — and letting them answer for a provider that is
+        // configured and merely off is the silent move to another model this
+        // lot exists to prevent. The sentence says which provider and how to
+        // bring it back.
+        if let Some(provider) = connection
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let direct = Self::resolved_connection_mode_for(connection) != "server";
+            if direct {
+                let wanted = blazer_common::models_dev::normalize_provider_id(provider);
+                let cwd = std::env::current_dir().ok();
+                if blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+                    .iter()
+                    .any(|entry| entry.id == wanted && !entry.is_enabled())
+                {
+                    return Err(blazer_common::llm::disabled_provider_message(provider));
+                }
+            }
+        }
         let file_cfg = Self::llm_from_connection_for(connection)
             .or_else(Self::llm_from_tui_toml)
             .or_else(Self::llm_from_blazer_server_toml);
@@ -817,7 +843,52 @@ impl App {
         )
     }
 
-/// Server-mode relay target. Already `&self`, and now fully
+    /// Whether `provider_id` is one somebody switched off, as this process can
+    /// tell (lote 163).
+    ///
+    /// Server mode answers from the state the server published — its own
+    /// switch, its own answer. Direct mode answers from this machine's
+    /// catalogue: a preset is on unless a file says otherwise, and the entry
+    /// is the only place that can say it. A provider the catalogue does not
+    /// describe at all (`custom`, a ChatGPT account) is on: nothing switched
+    /// it off.
+    pub(super) fn provider_is_switched_off(&self, provider_id: &str) -> bool {
+        let wanted = blazer_common::models_dev::normalize_provider_id(provider_id);
+        if self.resolved_connection_mode_snapshot() == "server" {
+            return self.server_backend_state.as_ref().is_some_and(|state| {
+                state.providers.iter().any(|provider| {
+                    blazer_common::models_dev::normalize_provider_id(&provider.id) == wanted
+                        && !provider.is_enabled()
+                })
+            });
+        }
+        let cwd = std::env::current_dir().ok();
+        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .any(|entry| entry.id == wanted && !entry.is_enabled())
+    }
+
+    /// The provider this conversation's next turn would go out with, when it
+    /// is one somebody switched off (lote 163).
+    ///
+    /// The session's own choice comes first: a conversation that named a
+    /// provider keeps it — that is exactly the case that has to be refused out
+    /// loud instead of moving somewhere else — and a session that named none
+    /// would use the one `[connection]` names, in direct mode, so that one
+    /// counts too. `None` is the ordinary answer: everything this turn needs is
+    /// on.
+    pub(super) fn disabled_turn_provider(&self) -> Option<String> {
+        let direct = self.resolved_connection_mode_snapshot() != "server";
+        let provider = self.session_model_pair().1.or_else(|| {
+            direct
+                .then(|| Self::current_client_direct_provider_id_for(&self.connection_snapshot))
+                .flatten()
+        })?;
+        self.provider_is_switched_off(&provider)
+            .then_some(provider)
+    }
+
+    /// Server-mode relay target. Already `&self`, and now fully
     /// snapshot-backed (`resolved_server_url_snapshot`,
     /// `preferred_server_model_snapshot`, `server_api_token_snapshot` — all
     /// in `app_server_backend.rs`, next to their live-disk counterparts): the
@@ -922,7 +993,13 @@ impl App {
 
         let mut choices = blazer_common::llm::writable_providers_path()
             .map(|path| {
-                let entries = blazer_common::providers_store::load_at(&path);
+                // A provider that is switched off is not a pair a worker can be
+                // named on (lote 163). `choices_from_entries` reads the file
+                // directly, so the filter has to be here.
+                let entries: Vec<_> = blazer_common::providers_store::load_at(&path)
+                    .into_iter()
+                    .filter(|entry| entry.is_enabled())
+                    .collect();
                 choices_from_entries(&entries, origin)
             })
             .unwrap_or_default();
@@ -1022,6 +1099,12 @@ impl App {
         let entries: Vec<_> = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
             .into_iter()
             .filter(|entry| configured.contains(&entry.id))
+            // The listing child agents are given (`build_spawn_provider_listing`)
+            // and the catalogue a turn is built with (lote 163): a provider
+            // that is switched off is not a place to put a worker, and not a
+            // route or model choice either — the sentence it would get is the
+            // refusal, not a turn.
+            .filter(|entry| entry.is_enabled())
             .collect();
 
         blazer_common::llm::direct_provider_catalog_configs(&entries, |id| {
@@ -1256,6 +1339,90 @@ pub(super) fn provider_kind_for_api_format(format: &str) -> ProviderKind {
 mod tests {
     use super::*;
 
+    /// Lote 163: a `[connection]` that names a provider somebody switched off is
+    /// not answered with `tui.toml`'s endpoint. That fallback is for a file that
+    /// names nothing; here it would be the silent move to another provider the
+    /// switch exists to stop, and the person would be answered by a model they
+    /// did not pick.
+    #[test]
+    fn a_switched_off_provider_is_not_answered_by_another_endpoint() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let _env = crate::tui::test_env::env_llm_lock();
+        std::env::remove_var("CODEX_LLM_ENDPOINT");
+        std::env::remove_var("CODEX_LLM_MODEL");
+        std::env::remove_var("CODEX_LLM_API_KEY");
+        let _providers = crate::tui::test_env::ProvidersFileGuard::with(
+            r#"{"providers": [{"id": "lapsed", "baseUrl": "http://lapsed.test/v1",
+                "models": ["m1"], "defaultModel": "m1", "enabled": false}]}"#,
+        );
+
+        // The file that used to answer instead, and it can: it names a whole
+        // endpoint and a model.
+        let blazer = blazer_core::blazer_dir();
+        std::fs::create_dir_all(&blazer).unwrap();
+        std::fs::write(
+            blazer.join("tui.toml"),
+            "[llm]\nbase_url = \"http://otro.test/v1\"\nmodel_name = \"otro-modelo\"\n",
+        )
+        .unwrap();
+
+        let connection = BlazerClientTomlConnection {
+            mode: Some("direct".into()),
+            provider: Some("lapsed".into()),
+            base_url: Some("http://lapsed.test/v1".into()),
+            model: Some("m1".into()),
+            ..Default::default()
+        };
+
+        let error = App::llm_from_env_for(&connection)
+            .expect_err("a provider that is off is refused, not replaced");
+
+        assert!(error.contains("Proveedor desactivado"), "{error}");
+        assert!(error.contains("Provider disabled"), "{error}");
+        assert!(error.contains("lapsed"), "{error}");
+    }
+
+    /// Lote 163: the catalogue a turn is built with — the one
+    /// `build_spawn_provider_listing` is fed — leaves a switched-off provider
+    /// out, so no child agent is offered a pair that every turn refuses.
+    #[test]
+    fn the_child_agent_catalogue_leaves_out_a_switched_off_provider() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let _providers = crate::tui::test_env::ProvidersFileGuard::with(
+            r#"{"providers": [
+                {"id": "moonshot", "baseUrl": "https://api.moonshot.test/v1",
+                 "models": ["k2"], "defaultModel": "k2", "apiKey": "k"},
+                {"id": "lapsed", "baseUrl": "https://api.lapsed.test/v1",
+                 "models": ["m1"], "defaultModel": "m1", "apiKey": "k", "enabled": false}
+            ]}"#,
+        );
+
+        let catalog = App::direct_provider_catalog_for_namespace("tui");
+        assert!(
+            catalog.contains_key("moonshot"),
+            "the provider that is on is there: {:?}",
+            catalog.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !catalog.contains_key("lapsed"),
+            "a provider that is off is not a place to put a worker"
+        );
+
+        // Neither is it a model a worker may be named on.
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        let choices =
+            app.direct_spawn_model_choices(blazer_common::model_search::ModelOrigin::Local);
+        assert!(
+            choices.iter().any(|choice| choice.provider == "moonshot"),
+            "the pairs that are on stay: {choices:?}"
+        );
+        assert!(
+            !choices.iter().any(|choice| choice.provider == "lapsed"),
+            "and the switched-off one is not offered: {choices:?}"
+        );
+    }
+
     /// 17-11: the coordinator answered «unknown profile 'barato'». `/agents`
     /// saves profiles in `~/.blazer/config.toml`, but a direct-mode TUI built
     /// its agent from `~/.blazer/client.toml` alone, so the profile just saved
@@ -1440,10 +1607,10 @@ mod model_sampling_tests {
     use super::*;
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // The shared lock: `BLAZER_PROVIDERS_FILE` is the answer to «which
+        // providers does this machine have» for every test in this binary, and
+        // two module-local mutexes are no mutex at all.
+        crate::tui::test_env::providers_file_lock()
     }
 
     /// One providers.json for the whole test, through the variable the

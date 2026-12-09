@@ -16,7 +16,13 @@
 //!   supervisor at `BLAZER_<ID>_RESTART_URL`, because this server does not talk
 //!   to Docker; with no such address the state says the restart is unavailable
 //!   and that is the honest answer. Then, and only then, one notice per outage
-//!   goes to the event mailbox — never one every fifteen seconds.
+//!   goes to the event mailbox — never one every fifteen seconds — and a
+//!   `piece.up` takes it back when the piece answers again.
+//! - **A fall is believed, not guessed.** The first [`STARTUP_GRACE`] after the
+//!   server starts are silent (a deploy starts the server before its runners,
+//!   and the 06-12 and 09-12 notices reached the phone while the pieces had
+//!   been healthy for hours), and after that a piece has to fail
+//!   [`FAILURES_TO_ANNOUNCE`] sweeps in a row before anybody is told.
 //! - **i) Nothing here names a machine, a container or a person.** A piece is
 //!   `BLAZER_<ID>_URL`, derived from its id, and that is the only place this
 //!   code looks for it. There is no table of addresses to keep in step with a
@@ -44,6 +50,22 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often every piece is asked (§3.3, «cada 15 s»).
 pub const PROBE_EVERY: Duration = Duration::from_secs(15);
+
+/// How long a server that has just started keeps its opinion to itself.
+///
+/// A deploy starts this server and its runners from the same compose file, and
+/// the server is on its feet first: every sweep until the runners listen says
+/// `broken`, and those notices reached the phone on 06-12 and 09-12 while the
+/// pieces had been healthy for hours. Ninety seconds is a container starting
+/// plus the sweeps that confirm it did not, and it costs an outage that starts
+/// at boot ninety seconds of silence, once.
+pub const STARTUP_GRACE: Duration = Duration::from_secs(90);
+
+/// How many sweeps in a row a piece has to fail, once the grace is over, before
+/// it is announced as down. One refused connection is a piece reloading, a
+/// container being replaced or a machine swapping; two sweeps are thirty
+/// seconds of real silence.
+pub const FAILURES_TO_ANNOUNCE: u32 = 2;
 
 /// How long a restarted piece is given before it is asked again. A container
 /// that comes back needs a moment to listen; asking instantly would call every
@@ -353,16 +375,37 @@ pub async fn probe(client: &reqwest::Client, piece: &Piece) -> PieceReport {
 /// The snapshot is what `/api/capabilities` publishes; it is filled by the
 /// background probe and never by a request. `announced` is what makes the notice
 /// "once per outage": a piece that is still down twenty sweeps later is the
-/// same outage.
-#[derive(Default)]
+/// same outage. It is also what decides whether a recovery deserves its
+/// `piece.up` — taking back a scare nobody was given is noise. `failures` counts
+/// the sweeps in a row that said `broken`, because one of them is not an outage.
 pub struct PieceRegistry {
     reports: RwLock<BTreeMap<&'static str, PieceReport>>,
     announced: RwLock<BTreeSet<&'static str>>,
+    failures: RwLock<BTreeMap<&'static str, u32>>,
+    /// When this registry began asking. [`STARTUP_GRACE`] is counted from here.
+    started_at: tokio::time::Instant,
+}
+
+impl Default for PieceRegistry {
+    fn default() -> Self {
+        Self {
+            reports: RwLock::new(BTreeMap::new()),
+            announced: RwLock::new(BTreeSet::new()),
+            failures: RwLock::new(BTreeMap::new()),
+            started_at: tokio::time::Instant::now(),
+        }
+    }
 }
 
 impl PieceRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The origin the grace is counted from, for a caller that wants to know
+    /// when this server stopped being new.
+    pub fn started_at(&self) -> tokio::time::Instant {
+        self.started_at
     }
 
     /// Every catalog piece with what is known about it. A piece nobody has
@@ -381,10 +424,19 @@ impl PieceRegistry {
             .collect()
     }
 
-    /// Ask every piece, restart the ones that just fell, and return the outages
-    /// that deserve their one notice. The caller writes them down; nothing here
-    /// knows about the mailbox.
-    pub async fn refresh(&self, client: &reqwest::Client) -> Vec<PieceReport> {
+    /// Ask every piece, restart the ones that are believed to have fallen, and
+    /// return what the mailbox has to hear: the outages nobody had been told
+    /// about yet, and the pieces that were announced down and answer again. The
+    /// caller writes them down; nothing here knows about the mailbox.
+    ///
+    /// `at` is when this sweep happens. The grace is counted from
+    /// [`PieceRegistry::started_at`], so the caller's clock — and a test's — is
+    /// the only clock this decision reads.
+    pub async fn refresh(
+        &self,
+        client: &reqwest::Client,
+        at: tokio::time::Instant,
+    ) -> Vec<PieceChange> {
         let probed: Vec<PieceReport> =
             futures::future::join_all(PIECES.iter().map(|piece| probe(client, piece))).await;
         let previous = self
@@ -393,37 +445,80 @@ impl PieceRegistry {
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
 
+        // Before the grace is over, a piece that does not answer is a deploy
+        // that is still starting: nothing is said, and nothing is restarted
+        // either — a piece being brought up is not a piece that fell.
+        let believed = at.saturating_duration_since(self.started_at) >= STARTUP_GRACE;
+
         let mut reports = Vec::with_capacity(probed.len());
         for (piece, mut report) in PIECES.iter().zip(probed) {
-            let fell = report.state == PieceState::Broken
-                && previous.get(piece.id).map(|last| last.state) != Some(PieceState::Broken);
-            if fell {
-                report = restart_and_ask(client, piece, report).await;
+            if report.state == PieceState::Broken {
+                let last = previous
+                    .get(piece.id)
+                    .filter(|last| last.state == PieceState::Broken);
+                let attempted = last.is_some_and(|last| last.restart != RestartOutcome::NotNeeded);
+                if believed && !attempted {
+                    // The restart comes before anybody is told (decision f): a
+                    // piece a supervisor brings back is not an outage. Once per
+                    // outage, and on the first sweep that counts — a grace that
+                    // swallowed the fall is not a reason to skip it.
+                    report = restart_and_ask(client, piece, report).await;
+                } else if let Some(last) = last {
+                    // A later sweep of the same outage keeps what was tried for
+                    // it, and the sentence that says so: the notice is written
+                    // fifteen seconds after the restart, and it has to name the
+                    // line that would have made the restart possible, not say
+                    // that nothing was attempted. The probe's own reason is the
+                    // same failure, one sweep older.
+                    report.restart = last.restart;
+                    if last.restart != RestartOutcome::NotNeeded {
+                        report.reason = last.reason.clone();
+                    }
+                }
             }
             reports.push(report);
         }
 
-        let down: BTreeSet<&'static str> = reports
-            .iter()
-            .filter(|report| report.state == PieceState::Broken)
-            .map(|report| report.id)
-            .collect();
-        let fresh: Vec<PieceReport> = {
+        // How many sweeps in a row said `broken`, per piece. The lock is taken
+        // and released before the next one: the two maps are never held at once.
+        let strikes: BTreeMap<&'static str, u32> = {
             // A poisoned lock means another thread panicked while holding it;
-            // the set itself is still usable, and the probe is the only writer.
+            // the maps are still usable, and the probe is the only writer.
+            let mut failures = self
+                .failures
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut strikes = BTreeMap::new();
+            for report in &reports {
+                if report.state == PieceState::Broken {
+                    let count = failures.entry(report.id).or_insert(0);
+                    *count += 1;
+                    strikes.insert(report.id, *count);
+                } else {
+                    failures.remove(report.id);
+                }
+            }
+            strikes
+        };
+        let changes: Vec<PieceChange> = {
             let mut announced = self
                 .announced
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let fresh = reports
-                .iter()
-                .filter(|report| {
-                    report.state == PieceState::Broken && !announced.contains(report.id)
-                })
-                .cloned()
-                .collect();
-            *announced = down;
-            fresh
+            let mut changes = Vec::new();
+            for report in &reports {
+                if report.state == PieceState::Broken {
+                    let failed = strikes.get(report.id).copied().unwrap_or(0);
+                    if believed && failed >= FAILURES_TO_ANNOUNCE && announced.insert(report.id) {
+                        changes.push(PieceChange::Down(report.clone()));
+                    }
+                } else if announced.remove(report.id) {
+                    // A piece that answers again closes its outage, and the one
+                    // who was told it fell is told it is back.
+                    changes.push(PieceChange::Up(report.clone()));
+                }
+            }
+            changes
         };
         {
             let mut stored = self
@@ -434,7 +529,7 @@ impl PieceRegistry {
                 stored.insert(report.id, report.clone());
             }
         }
-        fresh
+        changes
     }
 
     /// Ask for one piece to be restarted right now, and answer with the row it
@@ -576,15 +671,68 @@ async fn restart_and_ask(
     again
 }
 
+/// What a sweep has to say about a piece: the notice of an outage, or the one
+/// that closes it. The registry hands these back and knows nothing about the
+/// mailbox; [`PieceChange::event`] is the envelope either one travels in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PieceChange {
+    /// It fell, it stayed down long enough to be believed, and nobody had been
+    /// told yet (`piece.down`).
+    Down(PieceReport),
+    /// A piece whose fall was announced answers again (`piece.up`).
+    Up(PieceReport),
+}
+
+impl PieceChange {
+    /// The piece this is about, in the state the sweep left it.
+    pub fn report(&self) -> &PieceReport {
+        match self {
+            Self::Down(report) | Self::Up(report) => report,
+        }
+    }
+
+    /// The envelope this change goes into the mailbox with.
+    pub fn event(&self) -> Event {
+        match self {
+            Self::Down(report) => outage_event(report),
+            Self::Up(report) => recovery_event(report),
+        }
+    }
+}
+
+/// The restart clause of a notice, in the two languages every screen speaks.
+fn restart_clause(outcome: RestartOutcome) -> (&'static str, &'static str) {
+    match outcome {
+        RestartOutcome::Restarted => ("la reinicié y volvió", "restarted"),
+        RestartOutcome::Failed => ("la reinicié y no volvió", "restart failed"),
+        RestartOutcome::Unavailable => ("sin reinicio disponible", "restart unavailable"),
+        RestartOutcome::NotNeeded => ("sin reinicio", "no restart attempted"),
+    }
+}
+
+/// The payload both notices carry: the piece, its state, and the sentence and
+/// the name in the two languages every screen of Blazer speaks, so a phone in
+/// Spanish says it in Spanish. `title` stays the English sentence, which is
+/// what a client that knows no better shows.
+fn piece_payload(report: &PieceReport, title_es: String, title_en: String) -> serde_json::Value {
+    serde_json::json!({
+        "piece": report.id,
+        "state": report.state,
+        "restart": report.restart,
+        "reason": report.reason,
+        "address": report.address,
+        "name": report.name,
+        "title": { "es": title_es, "en": title_en },
+        "capabilities": report.capabilities,
+    })
+}
+
 /// The one notice an outage gets (decision f), for the event mailbox the server
 /// already keeps: `POST /api/events` is the same envelope any producer sends.
 pub fn outage_event(report: &PieceReport) -> Event {
-    let restart = match report.restart {
-        RestartOutcome::Restarted => "restarted",
-        RestartOutcome::Failed => "restart failed",
-        RestartOutcome::Unavailable => "restart unavailable",
-        RestartOutcome::NotNeeded => "no restart attempted",
-    };
+    let (restart_es, restart_en) = restart_clause(report.restart);
+    let title_es = format!("{}: sin respuesta ({restart_es})", report.name.es);
+    let title_en = format!("{} is down ({restart_en})", report.name.en);
     Event {
         id: String::new(),
         ts: String::new(),
@@ -592,21 +740,36 @@ pub fn outage_event(report: &PieceReport) -> Event {
         module: "pieces".to_string(),
         event_type: "piece.down".to_string(),
         severity: "warning".to_string(),
-        title: format!("{} is down ({restart})", report.name.en),
+        title: title_en.clone(),
         summary: report.reason.clone(),
         entity: Some(EventEntity {
             kind: "piece".to_string(),
             id: report.id.to_string(),
         }),
-        payload: serde_json::json!({
-            "piece": report.id,
-            "state": report.state,
-            "restart": report.restart,
-            "reason": report.reason,
-            "address": report.address,
-            "name": report.name,
-            "capabilities": report.capabilities,
+        payload: piece_payload(report, title_es, title_en),
+    }
+}
+
+/// The notice that takes the scare back: the piece answers again, so the phone
+/// that was told it fell is told it is back, with severity `success`. It is
+/// written once per outage, by the sweep that sees the piece answer.
+pub fn recovery_event(report: &PieceReport) -> Event {
+    let title_es = format!("{}: vuelve a responder", report.name.es);
+    let title_en = format!("{} is back", report.name.en);
+    Event {
+        id: String::new(),
+        ts: String::new(),
+        source: "blazer-server".to_string(),
+        module: "pieces".to_string(),
+        event_type: "piece.up".to_string(),
+        severity: "success".to_string(),
+        title: title_en.clone(),
+        summary: None,
+        entity: Some(EventEntity {
+            kind: "piece".to_string(),
+            id: report.id.to_string(),
         }),
+        payload: piece_payload(report, title_es, title_en),
     }
 }
 
@@ -624,14 +787,20 @@ pub fn spawn_prober(state: std::sync::Arc<crate::AppState>) {
             .build()
             .unwrap_or_default();
         loop {
-            for report in state.pieces.refresh(&client).await {
-                tracing::warn!(
-                    piece = report.id,
-                    reason = report.reason.as_deref().unwrap_or(""),
-                    restart = ?report.restart,
-                    "a piece is down"
-                );
-                state.events.append(outage_event(&report));
+            let at = tokio::time::Instant::now();
+            for change in state.pieces.refresh(&client, at).await {
+                match &change {
+                    PieceChange::Down(report) => tracing::warn!(
+                        piece = report.id,
+                        reason = report.reason.as_deref().unwrap_or(""),
+                        restart = ?report.restart,
+                        "a piece is down"
+                    ),
+                    PieceChange::Up(report) => {
+                        tracing::info!(piece = report.id, "a piece is back");
+                    }
+                }
+                state.events.append(change.event());
             }
             tokio::time::sleep(PROBE_EVERY).await;
         }
@@ -833,6 +1002,26 @@ mod tests {
             .into_iter()
             .find(|report| report.id == id)
             .unwrap_or_else(|| panic!("no report for {id}"))
+    }
+
+    /// The instant the test says it is, counted from the moment the registry
+    /// started asking. The grace and the sweeps are measured against that
+    /// origin, so a test decides how long the server has been up without
+    /// waiting a second of it: the sweeps below are the ones a real prober
+    /// would make, only with the clock in the test's hand.
+    fn at(registry: &PieceRegistry, seconds: u64) -> tokio::time::Instant {
+        registry.started_at() + Duration::from_secs(seconds)
+    }
+
+    /// The sweeps a real prober made between boot and `seconds`: one at the
+    /// first instant and one every [`PROBE_EVERY`] after it. A piece broken
+    /// since boot has these behind it when the grace ends.
+    async fn sweeps_before(registry: &PieceRegistry, client: &reqwest::Client, seconds: u64) {
+        let mut second = 0;
+        while second < seconds {
+            registry.refresh(client, at(registry, second)).await;
+            second += PROBE_EVERY.as_secs();
+        }
     }
 
     #[test]
@@ -1045,29 +1234,144 @@ mod tests {
         let registry = PieceRegistry::new();
         let client = client();
 
-        let first = registry.refresh(&client).await;
+        // Still down when the grace ends: that is the outage, and it is said
+        // once. The sweeps in the grace left the piece broken, silently.
+        sweeps_before(&registry, &client, 90).await;
+        let first = registry.refresh(&client, at(&registry, 90)).await;
         assert_eq!(first.len(), 1, "one piece is down: {first:?}");
-        assert_eq!(first[0].id, "runner");
-        assert_eq!(first[0].state, PieceState::Broken);
+        assert!(matches!(first[0], PieceChange::Down(_)), "{first:?}");
+        assert_eq!(first[0].report().id, "runner");
+        assert_eq!(first[0].report().state, PieceState::Broken);
 
-        let second = registry.refresh(&client).await;
-        assert!(
-            second.is_empty(),
-            "the same outage is not announced again: {second:?}"
+        for seconds in [105, 120, 135] {
+            let second = registry.refresh(&client, at(&registry, seconds)).await;
+            assert!(
+                second.is_empty(),
+                "the same outage is not announced again at {seconds}s: {second:?}"
+            );
+        }
+    }
+
+    /// The 06-12 and 09-12 notices: the deploy started the server before its
+    /// runners, the probes said `broken`, and the phone was told the pieces had
+    /// fallen while they had been healthy for hours. The first seconds of a
+    /// server are a deploy, not an outage.
+    #[tokio::test]
+    async fn a_server_that_boots_before_its_runners_says_nothing_while_the_grace_lasts() {
+        let _env = CleanEnv::new();
+        let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
+        let supervisor =
+            Fake::spawn_restoring(ok("{}"), Some((Arc::clone(&fake.reply), ok("{}")))).await;
+        _env.set("BLAZER_RUNNER_URL", &fake.base);
+        _env.set("BLAZER_RUNNER_RESTART_URL", &supervisor.base);
+        let registry = PieceRegistry::new();
+        let client = client();
+
+        for seconds in [0, 15, 30, 45, 60, 75] {
+            let changes = registry.refresh(&client, at(&registry, seconds)).await;
+            assert!(
+                changes.is_empty(),
+                "nothing is said in the grace, and {seconds}s is inside it: {changes:?}"
+            );
+        }
+        assert_eq!(
+            supervisor.asked(),
+            0,
+            "nothing is restarted either: a piece that is starting is not a piece that fell"
         );
+        assert_eq!(snapshot_of(&registry, "runner").state, PieceState::Broken);
 
-        fake.set(ok("{}"));
-        assert!(registry.refresh(&client).await.is_empty());
-        let recovered = snapshot_of(&registry, "runner");
-        assert_eq!(recovered.state, PieceState::On, "{recovered:?}");
+        // The grace is over and it is still down: now it is believed, and the
+        // restart comes before anybody is told.
+        let changes = registry.refresh(&client, at(&registry, 90)).await;
+        assert_eq!(
+            supervisor.asked(),
+            1,
+            "the restart of a real outage was skipped"
+        );
+        assert!(
+            changes.is_empty(),
+            "the restart brought it back, so there is nothing to say: {changes:?}"
+        );
+        assert_eq!(snapshot_of(&registry, "runner").state, PieceState::On);
+    }
+
+    #[tokio::test]
+    async fn outside_the_grace_a_piece_has_to_fail_two_sweeps_in_a_row() {
+        let _env = CleanEnv::new();
+        let fake = Fake::spawn(ok("{}")).await;
+        _env.set("BLAZER_RUNNER_URL", &fake.base);
+        let registry = PieceRegistry::new();
+        let client = client();
+
+        let healthy = registry.refresh(&client, at(&registry, 600)).await;
+        assert!(
+            healthy.is_empty(),
+            "a piece that answers says nothing: {healthy:?}"
+        );
+        assert_eq!(snapshot_of(&registry, "runner").state, PieceState::On);
 
         fake.set(Reply::Status(500, "{}".into()));
-        let again = registry.refresh(&client).await;
+        let one = registry.refresh(&client, at(&registry, 615)).await;
+        assert!(
+            one.is_empty(),
+            "one failed sweep is a piece reloading, not an outage: {one:?}"
+        );
+        let two = registry.refresh(&client, at(&registry, 630)).await;
+        assert_eq!(two.len(), 1, "two in a row is an outage: {two:?}");
+        assert!(matches!(two[0], PieceChange::Down(_)), "{two:?}");
+    }
+
+    #[tokio::test]
+    async fn a_piece_that_was_announced_down_says_it_is_back_exactly_once() {
+        let _env = CleanEnv::new();
+        let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
+        _env.set("BLAZER_RUNNER_URL", &fake.base);
+        let registry = PieceRegistry::new();
+        let client = client();
+
+        sweeps_before(&registry, &client, 90).await;
+        let down = registry.refresh(&client, at(&registry, 90)).await;
+        assert_eq!(down.len(), 1, "{down:?}");
+
+        fake.set(ok("{}"));
+        let back = registry.refresh(&client, at(&registry, 105)).await;
+        assert_eq!(
+            back.len(),
+            1,
+            "the phone that was told it fell is told it is back: {back:?}"
+        );
+        assert!(matches!(back[0], PieceChange::Up(_)), "{back:?}");
+        let event = back[0].event();
+        assert_eq!(event.event_type, "piece.up");
+        assert_eq!(event.severity, "success");
+        assert_eq!(
+            event.payload["state"],
+            serde_json::json!("on"),
+            "{event:?}"
+        );
+        let entity = event.entity.expect("a piece that is back points at it");
+        assert_eq!(entity.kind, "piece");
+        assert_eq!(entity.id, "runner");
+
+        for seconds in [120, 135] {
+            let again = registry.refresh(&client, at(&registry, seconds)).await;
+            assert!(
+                again.is_empty(),
+                "being back is said once, not every sweep ({seconds}s): {again:?}"
+            );
+        }
+
+        fake.set(Reply::Status(500, "{}".into()));
+        let one = registry.refresh(&client, at(&registry, 150)).await;
+        assert!(one.is_empty(), "one failed sweep is not an outage: {one:?}");
+        let again = registry.refresh(&client, at(&registry, 165)).await;
         assert_eq!(
             again.len(),
             1,
             "it fell again, so it is a new outage: {again:?}"
         );
+        assert!(matches!(again[0], PieceChange::Down(_)), "{again:?}");
     }
 
     #[tokio::test]
@@ -1080,7 +1384,7 @@ mod tests {
         _env.set("BLAZER_RUNNER_RESTART_URL", &supervisor.base);
 
         let registry = PieceRegistry::new();
-        let announced = registry.refresh(&client()).await;
+        let announced = registry.refresh(&client(), at(&registry, 600)).await;
         assert!(
             announced.is_empty(),
             "a restart that brings the piece back is not an outage: {announced:?}"
@@ -1100,15 +1404,20 @@ mod tests {
         _env.set("BLAZER_RUNNER_RESTART_URL", &supervisor.base);
 
         let registry = PieceRegistry::new();
-        let announced = registry.refresh(&client()).await;
+        let one = registry.refresh(&client(), at(&registry, 600)).await;
+        assert!(
+            one.is_empty(),
+            "the restart is asked on the first failed sweep, and nothing is said yet: {one:?}"
+        );
+        let announced = registry.refresh(&client(), at(&registry, 615)).await;
         assert_eq!(announced.len(), 1, "{announced:?}");
         assert_eq!(
-            announced[0].restart,
+            announced[0].report().restart,
             RestartOutcome::Failed,
             "{announced:?}"
         );
 
-        let second = registry.refresh(&client()).await;
+        let second = registry.refresh(&client(), at(&registry, 630)).await;
         assert!(second.is_empty(), "still the same outage: {second:?}");
         assert_eq!(
             supervisor.asked(),
@@ -1124,9 +1433,10 @@ mod tests {
         _env.set("BLAZER_RUNNER_URL", &fake.base);
 
         let registry = PieceRegistry::new();
-        let announced = registry.refresh(&client()).await;
+        registry.refresh(&client(), at(&registry, 600)).await;
+        let announced = registry.refresh(&client(), at(&registry, 615)).await;
         assert_eq!(announced.len(), 1, "{announced:?}");
-        let report = &announced[0];
+        let report = announced[0].report();
         assert_eq!(report.restart, RestartOutcome::Unavailable, "{report:?}");
         let reason = report.reason.as_deref().unwrap_or_default();
         assert!(
@@ -1162,7 +1472,7 @@ mod tests {
         let registry = PieceRegistry::new();
         let client = client();
         // Down, and nobody to ask: the state says so.
-        registry.refresh(&client).await;
+        registry.refresh(&client, at(&registry, 600)).await;
         assert_eq!(snapshot_of(&registry, "runner").state, PieceState::Broken);
 
         env.set("BLAZER_RUNNER_RESTART_URL", &supervisor.base);
@@ -1278,8 +1588,9 @@ mod tests {
         let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
         _env.set("BLAZER_RUNNER_URL", &fake.base);
         let registry = PieceRegistry::new();
-        let announced = registry.refresh(&client()).await;
-        let event = outage_event(&announced[0]);
+        sweeps_before(&registry, &client(), 90).await;
+        let announced = registry.refresh(&client(), at(&registry, 90)).await;
+        let event = announced[0].event();
 
         assert_eq!(event.source, "blazer-server");
         assert_eq!(event.module, "pieces");
@@ -1298,5 +1609,48 @@ mod tests {
             "{:?}",
             event.payload
         );
+
+        // The sentence travels in both languages, with the piece named the way
+        // each one names it: a phone in Spanish says it in Spanish, not in the
+        // English the envelope falls back to.
+        let title_es = event.payload["title"]["es"].as_str().unwrap_or_default();
+        let title_en = event.payload["title"]["en"].as_str().unwrap_or_default();
+        assert!(
+            title_es.contains("Ejecutor en jaula") && title_es.contains("sin respuesta"),
+            "the Spanish notice names the piece in Spanish: {title_es}"
+        );
+        assert!(
+            title_en.contains("Sandboxed runner") && title_en.contains("is down"),
+            "the English notice is the envelope's own title: {title_en}"
+        );
+        assert_eq!(event.title, title_en);
+    }
+
+    #[tokio::test]
+    async fn a_piece_that_is_back_says_so_in_both_languages() {
+        let _env = CleanEnv::new();
+        let fake = Fake::spawn(Reply::Status(500, "{}".into())).await;
+        _env.set("BLAZER_RUNNER_URL", &fake.base);
+        let registry = PieceRegistry::new();
+        sweeps_before(&registry, &client(), 90).await;
+        registry.refresh(&client(), at(&registry, 90)).await;
+        fake.set(ok("{}"));
+        let back = registry.refresh(&client(), at(&registry, 105)).await;
+        let event = back[0].event();
+
+        assert_eq!(event.event_type, "piece.up");
+        assert_eq!(event.severity, "success");
+        let title_es = event.payload["title"]["es"].as_str().unwrap_or_default();
+        let title_en = event.payload["title"]["en"].as_str().unwrap_or_default();
+        assert!(
+            title_es.contains("Ejecutor en jaula") && title_es.contains("vuelve"),
+            "the Spanish recovery says it is back: {title_es}"
+        );
+        assert!(
+            title_en.contains("Sandboxed runner") && title_en.contains("back"),
+            "{title_en}"
+        );
+        assert_eq!(event.title, title_en);
+        assert_eq!(event.payload["name"]["es"], "Ejecutor en jaula");
     }
 }

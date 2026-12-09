@@ -82,6 +82,14 @@ pub(crate) struct RemoveProviderRequest {
     id: String,
 }
 
+/// The switch of Ajustes → Proveedores (lote 163): on or off, nothing else.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetProviderEnabledRequest {
+    provider_id: String,
+    enabled: bool,
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct SetExaKeyRequest {
     #[serde(rename = "apiKey", default)]
@@ -840,6 +848,22 @@ pub(crate) async fn remove_provider_handler(
     Json(request): Json<RemoveProviderRequest>,
 ) -> impl IntoResponse {
     match state.backend.remove_provider(&request.id).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// Turn one provider off, or back on. The key and every setting stay in
+/// `providers.json`; only the choice of using it changes (lote 163).
+pub(crate) async fn set_provider_enabled_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SetProviderEnabledRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .set_provider_enabled(&request.provider_id, request.enabled)
+        .await
+    {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }
@@ -2478,7 +2502,10 @@ mod diagnostics_tests {
         });
         let _runner_url = EnvOverride::value("BLAZER_RUNNER_URL", Some(address.as_str()));
         let client = reqwest::Client::new();
-        state.pieces.refresh(&client).await;
+        state
+            .pieces
+            .refresh(&client, tokio::time::Instant::now())
+            .await;
 
         let body = capabilities_body(&state).await;
         let runner = body["pieces"]

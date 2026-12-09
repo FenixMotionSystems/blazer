@@ -1,102 +1,109 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { filterDropdownOptions, type DropdownFilterOption } from './dropdownFilter';
+import {
+  DROPDOWN_FILTER_THRESHOLD,
+  dropdownNeedsFilter,
+  filterDropdownOptions,
+  type DropdownFilterOption,
+} from './dropdownFilter';
 
 /**
- * An agent's model field holds every model this server serves: fifteen in the
- * mock, hundreds with a real catalogue, and a handful of providers whose ids
- * look nothing like their labels. Without a filter the only way to reach
- * «ornith» is to scroll and hope, which is the defect the TUI's profile editor
- * had and the settings screen never did (`providerSearch`).
+ * The Coder's repository field lists dozens of the person's repos, and a long
+ * list with no box is a list you scroll and lose. The box narrows it: case and
+ * accents do not matter, the word may sit anywhere in the row, and a repo is
+ * findable by its own name even when the row spells it `owner/repo`.
  */
-const OPTIONS: DropdownFilterOption[] = [
-  { value: '', label: 'El que elija la persona (por defecto)' },
-  { value: 'xiaomi-token-plan-ams/mimo-v2.6-flash', label: 'mimo-v2.6-flash · Xiaomi Token Plan (Europe)' },
-  { value: 'xiaomi-token-plan-ams/mimo-v2.6-pro', label: 'mimo-v2.6-pro · Xiaomi Token Plan (Europe)' },
-  { value: 'primalabs/primalabs-ai/MiMo-V2.6-Pro-RL', label: 'primalabs-ai/MiMo-V2.6-Pro-RL · PrimaLabs' },
-  { value: 'primalabs/primalabs-ai/GLM-5.3-Flash', label: 'primalabs-ai/GLM-5.3-Flash · PrimaLabs' },
-  { value: 'local/ornith-1.5-35b', label: 'ornith-1.5-35b · Local model' },
+const REPOS: DropdownFilterOption[] = [
+  { value: 'FenixMotionSystems/blazer', label: 'FenixMotionSystems/blazer' },
+  { value: 'FenixMotionSystems/blazer-coder-playground', label: 'FenixMotionSystems/blazer-coder-playground' },
+  { value: 'FenixMotionSystems/studio-deck', label: 'FenixMotionSystems/studio-deck' },
+  { value: 'FenixMotionSystems/orbit-api', label: 'FenixMotionSystems/orbit-api' },
+  { value: 'FenixMotionSystems/orbit-deck', label: 'FenixMotionSystems/orbit-deck' },
+  { value: 'acme/correo', label: 'acme/correo' },
+  { value: 'acme/Fénix-panel', label: 'acme/Fénix-panel' },
+  { value: 'acme/lora-gimnasio', label: 'acme/lora-gimnasio' },
+  { value: 'acme/kicad-mcp', label: 'acme/kicad-mcp' },
 ];
 
 const values = (options: readonly DropdownFilterOption[]) => options.map((option) => option.value);
 
 describe('filterDropdownOptions', () => {
   test('an empty filter leaves every option where it was', () => {
-    expect(values(filterDropdownOptions(OPTIONS, '').matches)).toEqual(values(OPTIONS));
-    expect(values(filterDropdownOptions(OPTIONS, '   ').matches)).toEqual(values(OPTIONS));
-    expect(filterDropdownOptions(OPTIONS, '').error).toBeNull();
+    expect(values(filterDropdownOptions(REPOS, ''))).toEqual(values(REPOS));
+    expect(values(filterDropdownOptions(REPOS, '   '))).toEqual(values(REPOS));
   });
 
-  test('a plain word narrows the list by the model', () => {
-    expect(values(filterDropdownOptions(OPTIONS, 'glm').matches)).toEqual([
-      'primalabs/primalabs-ai/GLM-5.3-Flash',
+  test('a word narrows the list to the rows that contain it', () => {
+    expect(values(filterDropdownOptions(REPOS, 'nexus'))).toEqual([
+      'FenixMotionSystems/orbit-api',
+      'FenixMotionSystems/orbit-deck',
     ]);
   });
 
-  test('the provider label is searchable too, accents folded', () => {
-    // Nobody knows which models PrimaLabs serves; they know the provider.
-    expect(values(filterDropdownOptions(OPTIONS, 'primalabs').matches)).toEqual([
-      'primalabs/primalabs-ai/MiMo-V2.6-Pro-RL',
-      'primalabs/primalabs-ai/GLM-5.3-Flash',
+  test('case does not matter', () => {
+    expect(values(filterDropdownOptions(REPOS, 'NEXUS'))).toEqual(
+      values(filterDropdownOptions(REPOS, 'nexus')),
+    );
+  });
+
+  test('accents are folded off the word and off the row', () => {
+    expect(values(filterDropdownOptions(REPOS, 'fenix-panel'))).toEqual(['acme/Fénix-panel']);
+    expect(values(filterDropdownOptions(REPOS, 'FÉNIX-panel'))).toEqual(['acme/Fénix-panel']);
+  });
+
+  test('a repo is found by its own name, without the owner', () => {
+    // The row is `owner/repo`, and nobody types the owner first.
+    expect(values(filterDropdownOptions(REPOS, 'orbit-api'))).toEqual([
+      'FenixMotionSystems/orbit-api',
     ]);
-    expect(values(filterDropdownOptions(OPTIONS, 'suscripcion').matches)).toEqual([]);
-    const accented: DropdownFilterOption[] = [
-      { value: 'chatgpt', label: 'gpt-5.5 · ChatGPT (suscripción)' },
-      { value: 'local', label: 'ornith-1.5-35b · Local model' },
-    ];
-    expect(values(filterDropdownOptions(accented, 'suscripcion').matches)).toEqual(['chatgpt']);
+    expect(values(filterDropdownOptions(REPOS, 'deck'))).toEqual([
+      'FenixMotionSystems/studio-deck',
+      'FenixMotionSystems/orbit-deck',
+    ]);
+  });
+
+  test('the word may sit in the middle of a row', () => {
+    expect(values(filterDropdownOptions(REPOS, 'coder'))).toEqual([
+      'FenixMotionSystems/blazer-coder-playground',
+    ]);
   });
 
   test('every word has to match, in any order', () => {
-    expect(values(filterDropdownOptions(OPTIONS, 'europe mimo').matches)).toEqual([
-      'xiaomi-token-plan-ams/mimo-v2.6-flash',
-      'xiaomi-token-plan-ams/mimo-v2.6-pro',
-    ]);
-    expect(values(filterDropdownOptions(OPTIONS, 'primalabs miMo').matches)).toEqual([
-      'primalabs/primalabs-ai/MiMo-V2.6-Pro-RL',
-    ]);
+    expect(values(filterDropdownOptions(REPOS, 'acme correo'))).toEqual(['acme/correo']);
+    expect(values(filterDropdownOptions(REPOS, 'correo acme'))).toEqual(['acme/correo']);
+    expect(values(filterDropdownOptions(REPOS, 'acme nexus'))).toEqual([]);
   });
 
   test('a filter nobody answers is an empty list, not the whole catalogue', () => {
-    expect(filterDropdownOptions(OPTIONS, 'no-existe-este-modelo').matches).toEqual([]);
-    expect(filterDropdownOptions(OPTIONS, 'no-existe-este-modelo').error).toBeNull();
+    expect(filterDropdownOptions(REPOS, 'no-existe-este-repo')).toEqual([]);
   });
 
-  test('a half-typed regex is reported, not thrown', () => {
-    // The list is a text box, so `open(` happens. The house rule: report it and
-    // list nothing rather than blow up the panel.
-    const result = filterDropdownOptions(OPTIONS, 'open(');
-    expect(result.matches).toEqual([]);
-    expect(result.error).not.toBeNull();
+  test('punctuation is text, not a pattern', () => {
+    // The box is a plain text box: `(` is a character someone may type, and a
+    // repo name may hold it. A half-typed regex used to empty the list and
+    // report an error; a plain filter just finds nothing.
+    expect(filterDropdownOptions(REPOS, 'o(')).toEqual([]);
+    expect(filterDropdownOptions([{ value: 'a(b', label: 'a(b' }], 'a(')).toEqual([
+      { value: 'a(b', label: 'a(b' },
+    ]);
+    expect(filterDropdownOptions(REPOS, '.*')).toEqual([]);
   });
-});
 
-const DROPDOWN_SOURCE = readFileSync(
-  new URL('./components/ui/Dropdown.svelte', import.meta.url),
-  'utf8',
-);
-
-const PANEL_SOURCE = readFileSync(
-  new URL('./components/agentes/AgentProjectPanel.svelte', import.meta.url),
-  'utf8',
-);
-
-describe('the dropdown that holds a long list', () => {
-  test('draws its filter with the shared rules', () => {
-    expect(DROPDOWN_SOURCE).toContain("from '$lib/dropdownFilter'");
-    expect(DROPDOWN_SOURCE).toContain('filterDropdownOptions');
-    expect(DROPDOWN_SOURCE).toContain('searchable');
+  test('the label is searched too, not only the value', () => {
+    const options: DropdownFilterOption[] = [
+      { value: 'xiaomi-token-plan-ams/mimo-v2.6-flash', label: 'mimo-v2.6-flash · Xiaomi Token Plan (Europe)' },
+      { value: 'local/ornith-1.5-35b', label: 'ornith-1.5-35b · Local model' },
+    ];
+    expect(values(filterDropdownOptions(options, 'europe'))).toEqual([
+      'xiaomi-token-plan-ams/mimo-v2.6-flash',
+    ]);
   });
 });
 
-describe('the agent editor', () => {
-  test('turns the filter on for its model field', () => {
-    // The field the defect was reported on: «Modelo recomendado». A box on the
-    // permission or the thinking picker would be noise, so it stays opt-in.
-    const field = PANEL_SOURCE.slice(
-      PANEL_SOURCE.indexOf('{copy.recommendedModel}'),
-      PANEL_SOURCE.indexOf('{copy.agentModelHint}'),
-    );
-    expect(field).toContain('searchable');
+describe('dropdownNeedsFilter', () => {
+  test('a list of eight is read, not filtered; nine is filtered', () => {
+    expect(DROPDOWN_FILTER_THRESHOLD).toBe(8);
+    expect(dropdownNeedsFilter(0)).toBe(false);
+    expect(dropdownNeedsFilter(8)).toBe(false);
+    expect(dropdownNeedsFilter(9)).toBe(true);
   });
 });

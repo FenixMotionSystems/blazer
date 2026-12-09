@@ -286,6 +286,12 @@ fn write_atomic(path: &Path, store: &ProviderStoreFile) -> std::io::Result<()> {
     let mut store = store.clone();
     for entry in &mut store.providers {
         crate::llm::clear_legacy_model_maps(entry);
+        // «On» is the absence of the field: writing it back as `true` would
+        // put a line in every entry anybody ever touched and make the file
+        // disagree with itself about what on looks like.
+        if entry.enabled == Some(true) {
+            entry.enabled = None;
+        }
     }
     let text = serde_json::to_string_pretty(&store).map_err(std::io::Error::other)?;
     let tmp: PathBuf = path.with_extension("json.tmp");
@@ -537,6 +543,47 @@ mod tests {
         let local = entries.iter().find(|entry| entry.id == "local").unwrap();
         assert!(local.model_variants.is_empty());
         assert_eq!(local.models, ["qwen4-35b-a3b"]);
+    }
+
+    /// A provider can be switched off without being deleted: the key and every
+    /// setting stay in the file, and only a switch-off writes the field. Absent
+    /// means on, so a file written before this existed keeps working untouched.
+    #[test]
+    fn disabling_a_provider_writes_enabled_false_and_enabling_takes_the_field_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(
+            &path,
+            r#"{"providers": [{"id": "kimi", "baseUrl": "https://api.example/v1", "models": ["k2"]}]}"#,
+        )
+        .unwrap();
+
+        // Absent in the file: on.
+        let kimi = load_at(&path).into_iter().find(|e| e.id == "kimi").unwrap();
+        assert!(kimi.is_enabled(), "a file without the field is a file of active providers");
+
+        assert!(patch_existing_at(&path, "kimi", |entry| {
+            entry.enabled = Some(false);
+            true
+        })
+        .unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"enabled\": false"), "{text}");
+        assert!(!load_at(&path).into_iter().find(|e| e.id == "kimi").unwrap().is_enabled());
+        // The rest of the entry is untouched: this is a switch, not a re-write.
+        assert!(text.contains("https://api.example/v1"), "{text}");
+        assert!(text.contains("\"k2\""), "{text}");
+
+        // Switching it back on answers the shape every older file has: the
+        // field goes away instead of being written as `true`.
+        assert!(patch_existing_at(&path, "kimi", |entry| {
+            entry.enabled = Some(true);
+            true
+        })
+        .unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("enabled"), "{text}");
+        assert!(load_at(&path).into_iter().find(|e| e.id == "kimi").unwrap().is_enabled());
     }
 
     /// The LoRA case, end to end through the file: it loads, it is a model of

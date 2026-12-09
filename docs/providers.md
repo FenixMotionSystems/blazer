@@ -65,6 +65,53 @@ badged — and warns when the saved active model is one of them, on the chip and
 the picker. Nothing answered means nothing is claimed: absent is not an empty
 list, and a server that has not started yet keeps its catalogue on screen.
 
+## Switching a provider off
+
+A provider can be **switched off without being deleted**: the key, the models and
+every per-model setting stay exactly where they are, and nothing uses it. The
+case it exists for is a subscription that lapsed — a conversation that went on
+choosing the provider failed with the service's own 403, which says nothing
+about what to do next.
+
+```toml
+[providers.kimi]
+provider = "openai_compat"
+source = "cloud"
+base_url = "https://api.moonshot.test/v1"
+model_name = "k2"
+models = ["k2"]
+enabled = false          # off; the key and the models stay
+```
+
+The same field in `providers.json` is `"enabled": false`. **Absent means on**, so
+a file written before this existed is a file of active providers, and switching a
+provider back on removes the field instead of writing `true`.
+
+While it is off:
+
+- it is not offered anywhere it could be chosen: no provider picker or model
+  picker, in the web or in the terminal, and not in the catalogue a child agent
+  reads;
+- it cannot be the active provider and no route may name it. A route that named
+  it — `vision_provider`, `title_provider`, `ocr_provider`, `fim_provider`,
+  `designer_provider`, the web filter — falls back to the next valid one exactly
+  as it does for a provider that no longer exists, says so in the log, and the
+  backend state carries the pair in `disabledRoutes` so a surface can say it too;
+- it is not retried: nothing resolves to it, so nothing backs off against it;
+- its models are in no model list the server answers with.
+
+What it does **not** do is silently move a conversation that had it chosen. A
+session that kept it fails on its next send with the sentence that names the way
+back — «Proveedor desactivado: actívalo en Ajustes → Proveedores o elige otro» /
+*Provider disabled: turn it on in Settings → Providers or choose another* —
+rather than with the endpoint's error.
+
+Where it is flipped: **Ajustes → Proveedores** in the web (one switch per row),
+the provider management screen of the terminal, or `set_config` on
+`providers.<id>.enabled` if you let the agent do it. Deleting a provider is a
+different operation: it removes the entry and its tombstone (`disconnected`) and
+the key goes with it.
+
 ## Where the key comes from
 
 In this order, and the first one that answers wins:
