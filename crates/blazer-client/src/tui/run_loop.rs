@@ -451,7 +451,7 @@ mod event_pump_tests {
     use super::{App, EventPump, PasteBurst};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use futures::stream;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn ch(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
@@ -490,23 +490,30 @@ mod event_pump_tests {
         let mut app = App::default();
         app.startup_complete = true;
         let mut burst = PasteBurst::default();
-        let mut applied = Vec::new();
         while let Some(stamped) = pump.next().await {
             std::thread::sleep(Duration::from_millis(20));
-            if let Some(key) = app.apply_burst_key(&mut burst, as_key(stamped.event), stamped.arrived_at)
-            {
-                applied.push(key);
+            let Some(key) = app.apply_burst_key(&mut burst, as_key(stamped.event), stamped.arrived_at)
+            else {
+                continue;
+            };
+            // What the dispatcher does with the keys the burst lets through: a
+            // plain Enter would send the message here, which is the failure.
+            match key.code {
+                KeyCode::Char(c) => app.insert_text_at_cursor(&c.to_string()),
+                KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => {
+                    app.insert_text_at_cursor("\n")
+                }
+                other => panic!("the burst let a {other:?} through: a line break would send"),
             }
         }
-        let enters: Vec<KeyEvent> = applied
-            .into_iter()
-            .filter(|key| key.code == KeyCode::Enter)
-            .collect();
         assert!(
-            enters
-                .iter()
-                .all(|key| key.modifiers == KeyModifiers::SHIFT),
-            "a line break inside a paste must not send the message"
+            app.flush_burst_if_due(&mut burst, Instant::now() + Duration::from_secs(1)),
+            "the paste is still held"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "hola\nadios\n",
+            "one block, both line breaks, nothing sent"
         );
     }
 
