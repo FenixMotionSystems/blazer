@@ -77,7 +77,7 @@
       mode: app.mode,
       // A temporary conversation has no address: it dies with the tab, so
       // naming it in the bar only gives the next reload an id to open — and the
-      // next temporary a transcript to write into (design 09-12, Javiju).
+      // next temporary a transcript to write into (design 09-12).
       activeChatId: chatIdOutsideTheTab({
         activeChatId: app.activeChatId,
         incognito: app.incognito,

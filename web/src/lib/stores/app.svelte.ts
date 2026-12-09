@@ -901,7 +901,7 @@ export function showServerChatSession(id: string): void {
   // Deliberately no memory write: naming a conversation is not yet knowing what
   // it is. The address says which one this is (lote 157) and `session_loaded`
   // says it back; writing it here is how the id of a temporary was remembered as
-  // an ordinary chat and survived the reload (Javiju, 09-12).
+  // an ordinary chat and survived the reload (09-12).
 }
 
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
