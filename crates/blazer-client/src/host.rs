@@ -338,7 +338,13 @@ pub struct LaunchSpec {
     /// what the TUI uses; `false` is `blazer run --no-coauthor` and the MCP's
     /// `coauthor: false`.
     pub coauthor: bool,
+    /// Tools switched on that a session starts without: `blazer run --tools
+    /// script`. Checked in [`LaunchSpec::from_request`]; today only `script`.
+    pub tools: Vec<String>,
 }
+
+/// The tools a start may switch on, by the name `/tools` uses in the TUI.
+pub const AGENT_OPENABLE_TOOLS: &[&str] = &["script"];
 
 /// The reasoning-effort levels an agent can be launched with: the vocabulary
 /// `/effort` takes (`GENERIC_EFFORT_LEVELS` in the TUI), so the MCP, the TUI
@@ -431,10 +437,21 @@ impl LaunchSpec {
             origin,
             wait_replies,
             coauthor,
+            tools,
         } = req
         else {
             return Err(anyhow!("not a start request"));
         };
+        let tools: Vec<String> = tools.iter().map(|tool| tool.trim().to_lowercase()).collect();
+        if let Some(unknown) = tools
+            .iter()
+            .find(|tool| !AGENT_OPENABLE_TOOLS.contains(&tool.as_str()))
+        {
+            return Err(anyhow!(
+                "herramienta desconocida «{unknown}»: solo se puede encender {}",
+                AGENT_OPENABLE_TOOLS.join(", ")
+            ));
+        }
         // `direct` or `server`, normalized here so the rest of the host never
         // has to wonder what a caller meant by `Server`. Anything else is a
         // typo, and refusing it beats quietly taking the other route.
@@ -492,7 +509,15 @@ impl LaunchSpec {
             origin,
             wait_replies: *wait_replies,
             coauthor: *coauthor,
+            tools,
         })
+    }
+
+    /// The switches the agent is built with: closed, plus what `tools` opens.
+    pub fn session_tools(&self) -> blazer_core::tools::SessionTools {
+        let mut switches = blazer_core::tools::SessionTools::CLOSED;
+        switches.run_script = self.tools.iter().any(|tool| tool == "script");
+        switches
     }
 }
 
@@ -1586,6 +1611,10 @@ struct PersistedAgent {
     /// commits; a record from before this field signs like the default.
     #[serde(default = "coauthor_default")]
     coauthor: bool,
+    /// The tools it was started with open (`script`), so a recovered agent
+    /// keeps them; a record from before this field opens none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<String>,
     #[serde(default)]
     last_prompt: String,
     #[serde(default)]
@@ -1643,6 +1672,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         max_steps: slot.spec.max_steps,
         wait_replies: slot.spec.wait_replies,
         coauthor: slot.spec.coauthor,
+        tools: slot.spec.tools.clone(),
         last_prompt: slot.spec.prompt.clone(),
         crash_pending: slot.crash_pending,
         pending_stops: slot.stops.iter().cloned().collect(),
@@ -1701,6 +1731,7 @@ impl PersistedAgent {
             origin: self.origin.clone(),
             wait_replies: self.wait_replies,
             coauthor: self.coauthor,
+            tools: self.tools.clone(),
         }
     }
 }
@@ -3734,6 +3765,9 @@ impl Host {
             // `BLAZER_COAUTHOR=off` still signs nothing. Only an explicit
             // `false` (`--no-coauthor`, `coauthor: false`) overrides it.
             .coauthor((!spec.coauthor).then_some(false))
+            // `blazer run --tools script`: code mode open from the first turn,
+            // as `/tools script` leaves it in the TUI.
+            .session_tools(spec.session_tools())
             .host_message_receiver(host_rx)
             .skills_enabled(true)
             .with_hook(Arc::new(PolicyHook { capped }))
@@ -6600,6 +6634,7 @@ mod tests {
             origin: "cli".into(),
             wait_replies: false,
             coauthor: true,
+            tools: Vec::new(),
         }
     }
 
@@ -7109,6 +7144,7 @@ mod tests {
             origin: "cli".into(),
             wait_replies: false,
             coauthor: true,
+            tools: Vec::new(),
         }
     }
 
@@ -7456,6 +7492,42 @@ mod tests {
         assert_eq!(rapido.base.as_deref(), Some("execute"));
     }
 
+    /// `tools: ["script"]` (`blazer run --tools script`) opens code mode for
+    /// that agent, the way `/tools script` does in the TUI; the agent is built
+    /// with the door open. A tool nobody can open that way is refused here.
+    #[test]
+    fn a_start_can_open_code_mode_and_nothing_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |tools: &[&str]| Request::Start {
+            prompt: "hola".into(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            connection: None,
+            effort: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: true,
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+        };
+        let open = LaunchSpec::from_request(&start(&["script"])).unwrap();
+        assert!(open.session_tools().run_script);
+        assert!(!open.session_tools().browser && !open.session_tools().computer_use);
+        let closed = LaunchSpec::from_request(&start(&[])).unwrap();
+        assert_eq!(closed.session_tools(), blazer_core::tools::SessionTools::CLOSED);
+        let error = LaunchSpec::from_request(&start(&["navegador"]))
+            .expect_err("a tool nobody knows is refused")
+            .to_string();
+        assert!(error.contains("«navegador»"), "the error names it: {error}");
+        // Kept as asked, so the record a recovered agent restarts from says it.
+        assert_eq!(open.tools, vec!["script".to_string()]);
+    }
+
     /// `connection` is `direct` or `server`, nothing else: a typo must be an
     /// error here, not a launch that quietly takes the other route.
     #[test]
@@ -7476,6 +7548,7 @@ mod tests {
             origin: "cli".into(),
             wait_replies: false,
             coauthor: true,
+            tools: Vec::new(),
         };
         for asked in ["direct", "server", " Server "] {
             let spec = LaunchSpec::from_request(&start(Some(asked)))
@@ -8190,6 +8263,7 @@ mod tests {
             origin: origin.into(),
             wait_replies: false,
             coauthor: true,
+            tools: Vec::new(),
         };
         for origin in ["cli", "mcp", "deck", "fenixpad", "a", "deck-2"] {
             let spec = LaunchSpec::from_request(&start(origin)).unwrap();
@@ -9883,6 +9957,7 @@ mod tests {
             origin: "cli".into(),
             wait_replies: false,
             coauthor: true,
+            tools: Vec::new(),
         }
     }
 
@@ -12020,6 +12095,7 @@ mod tests {
             origin: "cli".into(),
             wait_replies: false,
             coauthor: false,
+            tools: Vec::new(),
         };
         let (name, _session_id, _) = host
             .start_with_test_provider(spec, provider.clone(), "fake", "fake-model")

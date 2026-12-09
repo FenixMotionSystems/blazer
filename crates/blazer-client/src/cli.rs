@@ -99,6 +99,9 @@ pub struct RunOptions {
     /// `blazer run --no-coauthor`: this agent's commits do not carry the Blazer
     /// co-author line, whatever `BLAZER_COAUTHOR` says for the process.
     pub no_coauthor: bool,
+    /// `blazer run --tools script`: tools this agent starts with open that a
+    /// session starts without, as `/tools` opens them in the TUI.
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,6 +341,21 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
             }
             "--wait-replies" => options.wait_replies = true,
             "--no-coauthor" => options.no_coauthor = true,
+            "--tools" => {
+                for tool in take_value(args, &mut index, "--tools")?.split(',') {
+                    let tool = tool.trim();
+                    if tool != "script" {
+                        return Err(ParseError {
+                            message: format!(
+                                "herramienta desconocida «{tool}»: `--tools` solo enciende `script`."
+                            ),
+                        });
+                    }
+                    if !options.tools.iter().any(|known| known == tool) {
+                        options.tools.push(tool.to_string());
+                    }
+                }
+            }
             other if other.starts_with('-') => {
                 return Err(ParseError {
                     message: format!("No conozco la opción «{other}» de `blazer run`."),
@@ -850,6 +868,10 @@ pub fn command_help(topic: &str) -> String {
                     "--no-coauthor",
                     "Sus commits no llevan la firma de Blazer como coautor.",
                 ),
+                (
+                    "--tools script",
+                    "Enciende code mode para este agente, como `/tools script` en la TUI.",
+                ),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
@@ -1122,6 +1144,19 @@ mod tests {
         }
     }
 
+    /// `--tools script` opens code mode for that one agent, as `/tools script`
+    /// does in the TUI; a tool nobody can open that way is refused here.
+    #[test]
+    fn run_can_open_code_mode_and_refuses_other_tools() {
+        match parse(&["run", "arregla", "--tools", "script"]) {
+            Ok(Cli::Run(options)) => assert_eq!(options.tools, vec!["script".to_string()]),
+            other => panic!("unexpected {other:?}"),
+        }
+        let error = parse(&["run", "arregla", "--tools", "navegador"]).expect_err("refused");
+        assert!(error.message.contains("«navegador»"), "{:?}", error);
+        assert!(command_help("run").contains("--tools script"));
+    }
+
     /// `--connection` says where the model call goes, and a value nobody knows
     /// is refused here, before anything is launched.
     #[test]
@@ -1173,6 +1208,7 @@ mod tests {
                 output: "jsonl".into(),
                 wait_replies: false,
                 no_coauthor: false,
+                tools: Vec::new(),
             }))
         );
     }
