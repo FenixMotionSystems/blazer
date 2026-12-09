@@ -327,15 +327,6 @@ html, body {
 /* Stop no es la acción principal y sigue en gris, también aquí. */
 :root.fenix .send-btn.stop { background: var(--surface-2); }
 
-/* Nuevo chat: texto rojo (legible) y filo azul. */
-:root.fenix .new-btn {
-  border-color: color-mix(in srgb, var(--accent-2) 45%, transparent);
-}
-:root.fenix .new-btn:hover {
-  border-color: color-mix(in srgb, var(--accent-2) 70%, transparent);
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-}
-
 /* El cuadro de chat enfocado: filo azul y resplandor azul. */
 :root.fenix .input-card:focus-within {
   border-color: color-mix(in srgb, var(--accent-2) 60%, var(--border));
@@ -371,9 +362,9 @@ html, body {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-2) 8%, transparent);
 }
 
-/* El botón de chat nuevo lleva el texto en rojo, y el aro que pinta el
-   navegador cuando un control no trae el suyo sale del color del texto: salía
-   rojo. Se le pone el aro de los demás controles. */
+/* El aro que pinta el navegador cuando un control no trae el suyo sale del
+   color del texto. Al botón de chat nuevo se le pone el de los demás
+   controles. */
 :root.fenix .new-btn:focus-visible {
   outline: 2px solid var(--accent-2);
   outline-offset: 2px;
@@ -459,6 +450,46 @@ html, body {
 :root.fenix .gh-open-btn { color: #14121f !important; }
 /* La flecha del reproductor de audio no es texto: se pinta con `fill`. */
 :root.fenix .play-btn svg { fill: #14121f; }
+
+/* ─── Fénix: las tarjetas vino ────────────────────────────────────────
+   «Nuevo chat» y las acciones principales no se rellenan del rojo del
+   detalle: van en tarjeta de vino oscuro (el de la burbuja del agente) con
+   tinta blanca, 16:1, y el filo vino de la burbuja. Va después de la tinta
+   oscura de arriba para ganarle a los botones que están en las dos listas.
+   Las chapas pequeñas (historial, pestaña activa, cita) siguen en rojo. */
+:root.fenix .new-btn,
+:root.fenix .btn-primary,
+:root.fenix .confirm-accept,
+:root.fenix .launch-btn,
+:root.fenix .run-btn.primary,
+:root.fenix .submit-btn,
+:root.fenix .submit,
+:root.fenix .save-btn,
+:root.fenix .create-agent-btn,
+:root.fenix .memory-confirm,
+:root.fenix .aside-send {
+  background: #3b0f1a;
+  border-color: #6b1d2c;
+  color: #ffffff;
+}
+:root.fenix .new-btn:hover,
+:root.fenix .btn-primary:hover:not(:disabled),
+:root.fenix .confirm-accept:hover,
+:root.fenix .launch-btn:hover:not(:disabled),
+:root.fenix .run-btn.primary:hover:not(:disabled),
+:root.fenix .submit-btn:hover:not(:disabled),
+:root.fenix .submit:hover:not(:disabled),
+:root.fenix .save-btn:hover:not(:disabled),
+:root.fenix .create-agent-btn:hover:not(:disabled),
+:root.fenix .memory-confirm:hover:not(:disabled),
+:root.fenix .aside-send:hover:not(:disabled) {
+  background: #4c1422;
+  border-color: color-mix(in srgb, #6b1d2c 65%, #fb7185);
+  filter: none;
+}
+:root.fenix .new-btn svg,
+:root.fenix .btn-primary svg,
+:root.fenix .aside-send svg { color: #ffffff; }
 
 /* ─── Fénix: la luz que recorre el cuadro de chat ─────────────────────
    Una vez por aparición del cuadro (carga de página, chat nuevo, o al

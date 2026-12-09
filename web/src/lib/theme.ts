@@ -34,6 +34,12 @@ export const FENIX_USER_BUBBLE = '#172554';
 export const FENIX_AGENT_BUBBLE = '#3b0f1a';
 export const FENIX_BUBBLE_TEXT = '#e4e4ed';
 
+/** Las tarjetas de acción («Nuevo chat», los botones principales): el mismo
+ *  vino oscuro de la burbuja del agente, con tinta blanca. El vino no se lee
+ *  como texto sobre el fondo, así que pinta la tarjeta y el texto va encima. */
+export const FENIX_WINE_CARD = FENIX_AGENT_BUBBLE;
+export const FENIX_CARD_INK = '#ffffff';
+
 /** El filo de 1 px de cada burbuja: el mismo color un punto más claro, lo justo
  *  para que la pieza tenga contorno sin encenderse (1,5:1 y 1,4:1 contra su
  *  propio relleno). */

@@ -7,10 +7,12 @@ import {
   FENIX_BACKGROUND,
   FENIX_BLUE,
   FENIX_BUBBLE_TEXT,
+  FENIX_CARD_INK,
   FENIX_RED,
   FENIX_SELECTION,
   FENIX_USER_BUBBLE,
   FENIX_USER_EDGE,
+  FENIX_WINE_CARD,
   THEMES,
   THEME_STORAGE_KEY,
   contrastRatio,
@@ -188,6 +190,21 @@ describe('la paleta de Fénix', () => {
     }
   });
 
+  test('las tarjetas de acción son vino oscuro con tinta blanca: 7:1 o más', () => {
+    expect(contrastRatio(FENIX_CARD_INK, FENIX_WINE_CARD)).toBeGreaterThanOrEqual(7);
+    expect(contrastRatio(FENIX_WINE_CARD, FENIX_BACKGROUND)).toBeLessThan(3);
+  });
+
+  test('app.css pinta «Nuevo chat» y las acciones principales con la tarjeta vino', () => {
+    const css = readFileSync(new URL('../app.css', import.meta.url), 'utf8');
+    const block = css.slice(css.indexOf('/* ─── Fénix: las tarjetas vino'));
+    const rule = block.slice(0, block.indexOf('}') + 1);
+    expect(rule).toContain(':root.fenix .new-btn');
+    expect(rule).toContain(':root.fenix .btn-primary');
+    expect(rule).toContain(`background: ${FENIX_WINE_CARD}`);
+    expect(rule).toContain(`color: ${FENIX_CARD_INK}`);
+  });
+
   test('el filo de 1 px se ve, y sigue siendo el color apagado de su familia', () => {
     const edges = [
       [FENIX_USER_EDGE, FENIX_USER_BUBBLE, FENIX_BLUE],
@@ -226,10 +243,13 @@ describe('app.css', () => {
   const to = css.indexOf('@media (prefers-reduced-motion', from);
   const withoutComments = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, '');
 
-  test('el rojo y el azul puros solo quedan en el borde del cuadro', () => {
+  test('el rojo y el azul puros solo quedan en el borde del cuadro y en enviar', () => {
     expect(from).toBeGreaterThan(0);
     expect(to).toBeGreaterThan(from);
-    const rest = withoutComments(css.slice(0, from) + css.slice(to));
+    const sendRule = /:root\.fenix \.send-btn[^{]*\{[^}]*\}/g;
+    const outside = withoutComments(css.slice(0, from) + css.slice(to));
+    expect(outside.match(sendRule)?.some((rule) => rule.includes('#ff0000'))).toBe(true);
+    const rest = outside.replace(sendRule, '');
     for (const pure of ['#ff0000', '#0000ff']) {
       expect(rest).not.toContain(pure);
       expect(withoutComments(css.slice(from, to))).toContain(pure);
