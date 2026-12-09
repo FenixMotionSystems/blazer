@@ -465,6 +465,17 @@ pub const KEYS: &[ConfigKey] = &[
         note: None,
         doc: "The most tokens one answer may have, per model and provider, on the server.",
     },
+    ConfigKey {
+        key: "providers.{id}.enabled",
+        kind: Kind::Bool,
+        home: Home::ProvidersStore,
+        applies: Applies::Now,
+        gate: Gate::Asks,
+        note: None,
+        doc: "Whether one server provider may be used. `false` switches it off and keeps its key \
+              and settings; absent is on, which is what every file says until somebody switches \
+              it off.",
+    },
     // ---- los ajustes de usuario avanzado de un modelo local (lotes 149, 151) ---
     //
     // Sin pantalla que los edite, por decisión del 06-12: se tocan a mano o por

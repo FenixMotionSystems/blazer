@@ -1227,6 +1227,18 @@ pub struct DirectProviderCatalogEntry {
     pub default_model: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Whether this provider may be used. `None` is «on»: absent from the file
+    /// means active, so every `providers.json` written before this field
+    /// existed keeps every provider it declares, and switching one off is the
+    /// only thing that ever writes it.
+    ///
+    /// Off is not gone. The key, the models and every setting stay in the file
+    /// — a subscription that lapsed keeps its entry, and the day it is paid
+    /// again the whole provider comes back with one boolean. What changes is
+    /// that nothing chooses it: no picker, no route, no retry, no child agent.
+    /// `None`/`Some(true)` both mean on; see [`Self::is_enabled`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub api_key_env: Option<String>,
     #[serde(default)]
@@ -1408,6 +1420,32 @@ pub struct DirectProviderCatalogEntry {
     /// Ceiling, in GB, for those files. Absent takes the built-in 10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_cache_max_gb: Option<u32>,
+}
+
+impl DirectProviderCatalogEntry {
+    /// Whether this provider is on. Absent — and an explicit `true` — both
+    /// mean on; only `Some(false)` switches it off. One answer for every
+    /// surface, so a picker and a route cannot disagree about what the same
+    /// file says.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
+    }
+}
+
+/// The sentence a surface shows when a session asks for a provider that is
+/// switched off: what happened, and the two ways out.
+///
+/// Shared and written here, in both languages, because the same mistake is
+/// reachable from every surface — the web's Ajustes and the TUI's `/provider`
+/// are the two doors to the same switch, and the person reading it is looking
+/// at a failed turn, not at a configuration file. Naming the provider matters:
+/// a session that kept it can be weeks old, and «a provider is disabled» does
+/// not say which one.
+pub fn disabled_provider_message(provider_id: &str) -> String {
+    format!(
+        "Proveedor desactivado: actívalo en Ajustes → Proveedores o elige otro ({provider_id}). / \
+         Provider disabled: turn it on in Settings → Providers or choose another ({provider_id})."
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1836,6 +1874,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             base_url: preset.base_url.to_string(),
             default_model: Some(preset.default_model.to_string()),
             models: vec![preset.default_model.to_string()],
+            enabled: None,
             removed_models: Vec::new(),
             api_key_env: preset.api_key_env.map(|s| s.to_string()),
             api_key: None,
@@ -2229,7 +2268,7 @@ pub fn load_provider_catalog_templates(anchor: Option<&Path>) -> Vec<DirectProvi
     let declared = declared_provider_ids(anchor);
     load_direct_provider_catalog(anchor)
         .into_iter()
-        .filter(|entry| !declared.contains(&entry.id))
+        .filter(|entry| !declared.contains(&entry.id) && entry.is_enabled())
         .collect()
 }
 
@@ -2242,10 +2281,17 @@ pub fn load_provider_catalog_templates(anchor: Option<&Path>) -> Vec<DirectProvi
 /// One answer for both the agents form and the per-task model modal; the
 /// source marker (`"cloud"`) cannot tell them apart, which is what the old
 /// `source == "models.dev"` filter got wrong.
+///
+/// A provider switched off is not one of them: this is the list every picker
+/// and every child agent reads, and the whole point of the switch is that the
+/// key stays and nothing chooses it (lote 163). The full catalogue still
+/// resolves it, `load_direct_provider_catalog`, for the one screen that names
+/// it and for a session that has to be told what is off.
 pub fn load_configured_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let declared = declared_provider_ids(anchor);
     load_direct_provider_catalog(anchor)
         .into_iter()
+        .filter(|entry| entry.is_enabled())
         .filter(|entry| declared.contains(&entry.id) || entry_has_available_key(entry))
         .collect()
 }
@@ -2272,7 +2318,7 @@ pub fn load_keyed_provider_catalog(
     let already: std::collections::HashSet<String> =
         entries.iter().map(|entry| entry.id.clone()).collect();
     for entry in load_direct_provider_catalog(anchor) {
-        if already.contains(entry.id.as_str()) {
+        if already.contains(entry.id.as_str()) || !entry.is_enabled() {
             continue;
         }
         if namespaces
@@ -12249,5 +12295,61 @@ mod config_path_barrier_tests {
         for (name, path) in writable_config_paths() {
             assert_eq!(path.parent(), Some(dir), "{name}: {path:?}");
         }
+    }
+
+    /// A provider that is switched off is not a choice: it is out of every list
+    /// a picker or an agent reads. It is still in the full catalogue, because
+    /// the screen that shows the switch has to name the row it is asking you to
+    /// turn back on, and a session that kept it has to be told WHAT is off.
+    #[test]
+    fn a_disabled_provider_is_out_of_the_configured_catalog_and_still_in_the_full_one() {
+        let _home_lock = crate::env::test_env::home_lock();
+        let dir = crate::machine_guard::unique_temp_dir("blazer-catalog-test-enabled");
+        let _home = crate::env::test_env::HomeGuard::with_home(&dir);
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [
+                {"id": "moonshot", "baseUrl": "https://api.moonshot.test/v1", "models": ["k2"]},
+                {"id": "expired", "baseUrl": "https://api.expired.test/v1", "models": ["m1"], "enabled": false}
+            ]}"#,
+        )
+        .unwrap();
+
+        let configured = load_configured_provider_catalog(Some(&dir));
+        assert!(
+            configured.iter().any(|entry| entry.id == "moonshot"),
+            "the active one is still offered"
+        );
+        assert!(
+            !configured.iter().any(|entry| entry.id == "expired"),
+            "a disabled provider must not be offered to a picker or an agent"
+        );
+
+        let all = load_direct_provider_catalog(Some(&dir));
+        let expired = all
+            .iter()
+            .find(|entry| entry.id == "expired")
+            .expect("the full catalogue still resolves it by id");
+        assert!(!expired.is_enabled());
+        assert!(
+            all.iter()
+                .any(|entry| entry.id == "moonshot" && entry.is_enabled())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One sentence, two languages, and it says the way back instead of naming
+    /// the service that answered with a 403.
+    #[test]
+    fn the_disabled_provider_message_says_the_way_back_in_both_languages() {
+        let message = disabled_provider_message("expired");
+        assert!(message.contains("Proveedor desactivado"), "{message}");
+        assert!(message.contains("Ajustes → Proveedores"), "{message}");
+        assert!(message.contains("Provider disabled"), "{message}");
+        assert!(message.contains("Settings → Providers"), "{message}");
+        assert!(message.contains("expired"), "{message}");
     }
 }
