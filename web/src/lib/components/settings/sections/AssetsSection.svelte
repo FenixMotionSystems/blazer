@@ -48,6 +48,18 @@
   );
   let busy = $state(false);
   const copy = $derived(copyFor(app.locale));
+  // The row and the delete confirmation get their words from here: the module
+  // that decides WHAT to say does not own the language it is said in.
+  const rowCopy = $derived({
+    yours: copy.assetsCountMine,
+    agent: copy.assetsCountAgent,
+    empty: copy.assetsProjectEmpty,
+  });
+  const impactCopy = $derived({
+    alone: copy.assetsImpactNone,
+    keptByOne: copy.assetsImpactOne,
+    keptByMany: copy.assetsImpactMany,
+  });
 
   // id → title for the loose rows' subtitle. The client already lists the
   // sessions it knows; an asset from a session it does not (a project-scoped
@@ -123,14 +135,14 @@
   async function askToDelete(id: string, name: string, scope: string | null) {
     try {
       const references = await fetchAssetReferences(id, scope);
-      pending = { id, name, impact: describeDeleteImpact(references, id), scope };
+      pending = { id, name, impact: describeDeleteImpact(references, id, impactCopy), scope };
     } catch {
       // If the references cannot be read we still offer the delete, but say so
       // rather than implying the consequences are known.
       pending = {
         id,
         name,
-        impact: 'No se ha podido comprobar qué sesiones lo enlazan.',
+        impact: copy.assetsRefCheckFailed,
         scope,
       };
     }
@@ -163,9 +175,9 @@
 
 <div class="assets">
   <div class="head">
-    <nav class="crumbs" aria-label="Ruta">
+    <nav class="crumbs" aria-label={copy.memoryPath}>
       <button class="crumb" class:active={!settingsData.assetsScope} onclick={() => fetchAssets()}>
-        Compartidos
+        {copy.assetsShared}
       </button>
       {#if settingsData.assetsScope}
         <span class="sep">›</span>
@@ -175,8 +187,8 @@
 
     {#if settingsData.assetsScope}
       <div class="sorts">
-        <button class:on={sort === 'recent'} onclick={() => (sort = 'recent')}>Recientes</button>
-        <button class:on={sort === 'largest'} onclick={() => (sort = 'largest')}>Tamaño</button>
+        <button class:on={sort === 'recent'} onclick={() => (sort = 'recent')}>{copy.recent}</button>
+        <button class:on={sort === 'largest'} onclick={() => (sort = 'largest')}>{copy.assetsSize}</button>
       </div>
     {/if}
   </div>
@@ -185,9 +197,9 @@
     {#if settingsData.assetsError}
       <p class="error">{settingsData.assetsError}</p>
     {:else if settingsData.assetsLoading}
-      <p class="muted">Cargando…</p>
+      <p class="muted">{copy.loading}</p>
     {:else if scopeRows.length === 0}
-      <p class="muted">Nada guardado todavía.</p>
+      <p class="muted">{copy.assetsEmpty}</p>
     {:else}
       <ul class="list">
         {#each scopeRows as row (row.key)}
@@ -197,7 +209,7 @@
                 <span class="icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
                 <span class="body">
                   <span class="name">{row.name}</span>
-                  <span class="meta">{describeProject(row.summary)}</span>
+                  <span class="meta">{describeProject(row.summary, rowCopy)}</span>
                 </span>
                 <span class="size">{formatSize(row.sizeBytes)}</span>
                 <span class="when">{shortDate(row.at)}</span>
@@ -244,7 +256,7 @@
                 <button
                   class="del"
                   onclick={() => askToDelete(row.file.id, row.file.originalName || row.file.id, settingsData.assetsScope)}
-                >Borrar</button>
+                >{copy.libraryDelete}</button>
               </div>
             {/if}
           </li>
@@ -276,7 +288,7 @@
               <span class="icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
               <span class="body">
                 <span class="name">{project.slug}</span>
-                <span class="meta">{describeProject(project)}</span>
+                <span class="meta">{describeProject(project, rowCopy)}</span>
               </span>
               <span class="size">{formatSize(project.sizeBytes)}</span>
               <span class="when">{shortDate(project.newestAt ?? '')}</span>
@@ -290,12 +302,12 @@
 
   {#if pending}
     <div class="confirm">
-      <p class="what">Borrar <strong>{pending.name}</strong></p>
+      <p class="what">{copy.libraryDelete} <strong>{pending.name}</strong></p>
       <p class="impact">{pending.impact}</p>
       <div class="actions">
-        <button class="cancel" onclick={() => (pending = null)} disabled={busy}>Cancelar</button>
+        <button class="cancel" onclick={() => (pending = null)} disabled={busy}>{copy.cancel}</button>
         <button class="go" onclick={confirmDelete} disabled={busy}>
-          {busy ? 'Borrando…' : 'Borrar'}
+          {busy ? copy.assetsDeleting : copy.libraryDelete}
         </button>
       </div>
     </div>

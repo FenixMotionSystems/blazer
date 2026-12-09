@@ -98,25 +98,34 @@ describe('buildAssetRows', () => {
   });
 });
 
+// Las palabras las pone la pantalla (i18n), no este módulo: lo que se prueba aquí
+// es qué se cuenta y en qué orden, no en qué idioma.
+const rowCopy = { yours: '{count} tuyos', agent: '{count} del agente', empty: 'vacío' };
+const impactCopy = {
+  alone: 'Nada más lo enlaza: se borrará el fichero.',
+  keptByOne: 'Otra sesión lo sigue enlazando, así que el fichero se conserva.',
+  keptByMany: 'Otras {count} sesiones lo siguen enlazando, así que el fichero se conserva.',
+};
+
 describe('describeProject', () => {
   test('names both origins so the row says what is inside', () => {
-    expect(describeProject(project())).toBe('2 tuyos · 1 del agente');
+    expect(describeProject(project(), rowCopy)).toBe('2 tuyos · 1 del agente');
   });
 
   test('omits an origin that has nothing rather than printing a zero', () => {
-    expect(describeProject(project({ artifactCount: 0 }))).toBe('2 tuyos');
-    expect(describeProject(project({ fileCount: 0, artifactCount: 0 }))).toBe('vacío');
+    expect(describeProject(project({ artifactCount: 0 }), rowCopy)).toBe('2 tuyos');
+    expect(describeProject(project({ fileCount: 0, artifactCount: 0 }), rowCopy)).toBe('vacío');
   });
 });
 
 describe('describeDeleteImpact', () => {
   test('says plainly when this is the last reference', () => {
-    expect(describeDeleteImpact([file({ id: 'f1' })], 'f1')).toContain('se borrará');
+    expect(describeDeleteImpact([file({ id: 'f1' })], 'f1', impactCopy)).toBe(impactCopy.alone);
   });
 
   test('says the file survives when others hold it — or nobody dares press it', () => {
     const refs = [file({ id: 'f1', sessionId: 's1' }), file({ id: 'f2', sessionId: 's2' })];
-    expect(describeDeleteImpact(refs, 'f1')).toContain('se conserva');
+    expect(describeDeleteImpact(refs, 'f1', impactCopy)).toBe(impactCopy.keptByOne);
   });
 
   test('counts sessions, not records, so two refs from one session read as one', () => {
@@ -125,7 +134,13 @@ describe('describeDeleteImpact', () => {
       file({ id: 'f2', sessionId: 's2' }),
       file({ id: 'f3', sessionId: 's2' }),
     ];
-    expect(describeDeleteImpact(refs, 'f1')).toContain('Otra sesión');
+    expect(describeDeleteImpact(refs, 'f1', impactCopy)).toBe(impactCopy.keptByOne);
+    const twoOthers = [
+      file({ id: 'f1', sessionId: 's1' }),
+      file({ id: 'f2', sessionId: 's2' }),
+      file({ id: 'f3', sessionId: 's3' }),
+    ];
+    expect(describeDeleteImpact(twoOthers, 'f1', impactCopy)).toContain('Otras 2 sesiones');
   });
 });
 

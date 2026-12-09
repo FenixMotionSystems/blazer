@@ -44,6 +44,12 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   pipelineError: 'error',
   toggleerror: 'error',
   spendTotal: 'Total',
+  // The settings nav groups "Personal", "Models"… — «Personal» is a Spanish
+  // word spelled exactly like the English one, and the skills screen counts
+  // them with the loanword «skill», as the rest of that copy does.
+  settingsGroupPersonal: 'Personal',
+  skillsCountOne: 'skill',
+  skillsCountMany: 'skills',
   // Technical vocabulary the es block already uses in its own sentences, so
   // translating it only here would contradict the copy around it.
   coder: 'Coder', // "El coder no está disponible en este servidor."

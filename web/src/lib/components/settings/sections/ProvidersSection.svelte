@@ -182,7 +182,7 @@
       // path, speaks only Responses, and authenticates by linking an account.
       // None of it is a choice, so none of it is offered as one.
       newProviderId = 'chatgpt';
-      newProviderLabel = 'ChatGPT (suscripción)';
+      newProviderLabel = copy.providerChatGptSubscription;
       newProviderBaseUrl = 'https://chatgpt.com/backend-api/codex/responses';
       newProviderModel = '';
       newProviderEngine = 'responses';
