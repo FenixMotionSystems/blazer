@@ -1428,12 +1428,17 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     } else if has_runner && drives_a_bash_shell {
         // The coder: a shell with no wrapper around it. The tool block teaches
         // the command; this line says which shell it is, where it starts and
-        // that the jail — not a prompt — is what contains it.
+        // that the jail — not a prompt — is what contains it. The last sentence
+        // is there because the web surface's own text is the chat's: it talks
+        // about publishing files to a panel a job does not have.
+        let deliverable = " A job's deliverable is the branch and the pull request, not a file to publish: there is no artifact panel here.";
         match repo_dir {
             Some(repo_dir) => format!(
-                "\nYour shell is `bash`, and `git` runs in the same place: every command executes INSIDE this workspace's bubblewrap jail (network available) and starts in the repo at {repo_dir}. The file tools read and edit that repo directly — they are what you edit with; `bash` is for running builds, tests and git. There is no wrapper tool to call: the command IS the call."
+                "\nYour shell is `bash`, and `git` runs in the same place: every command executes INSIDE this workspace's bubblewrap jail (network available) and starts in the repo at {repo_dir}. The file tools read and edit that repo directly — they are what you edit with; `bash` is for running builds, tests and git. There is no wrapper tool to call: the command IS the call.{deliverable}"
             ),
-            None => "\nYour shell is `bash`, and `git` runs in the same place: every command executes INSIDE this workspace's bubblewrap jail (network available). The file tools read and edit this workspace directly — they are what you edit with; `bash` is for running builds, tests and git. There is no wrapper tool to call: the command IS the call.".to_string(),
+            None => format!(
+                "\nYour shell is `bash`, and `git` runs in the same place: every command executes INSIDE this workspace's bubblewrap jail (network available). The file tools read and edit this workspace directly — they are what you edit with; `bash` is for running builds, tests and git. There is no wrapper tool to call: the command IS the call.{deliverable}"
+            ),
         }
     } else {
         String::new()

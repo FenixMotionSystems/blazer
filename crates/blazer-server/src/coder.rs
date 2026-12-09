@@ -2302,6 +2302,15 @@ mod agent_tools_tests {
             coder["workspace"]["repoDir"], "/workspaces/ws-tools/repo/blazer",
             "and names the clone the shell starts in"
         );
+        // What the model reads every turn: the turn's own hint. It says which
+        // shell it has, and never the wrapper's name.
+        let hint = build_host_capabilities_prompt_hint(&coder);
+        assert!(hint.contains("`bash`"), "{hint}");
+        assert!(
+            hint.contains("/workspaces/ws-tools/repo/blazer"),
+            "the hint says where commands start: {hint}"
+        );
+        assert!(!hint.contains("workspace_exec"), "{hint}");
 
         // The web chat's block is unchanged: there the wrapper IS the shell.
         let web = build_host_capabilities_manifest(
@@ -2553,3 +2562,4 @@ mod agent_tools_tests {
         );
     }
 }
+
