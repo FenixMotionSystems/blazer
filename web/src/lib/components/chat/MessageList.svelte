@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import type { IconName } from '$lib/components/ui/Icon.svelte';
-  import { fade, slide } from 'svelte/transition';
+  import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { copyText } from '$lib/clipboard';
   import { app, openReportCanvas, awaitingUserGate } from '$lib/stores/app.svelte';
@@ -21,9 +21,8 @@
   import { runningToolCall, formatToolProgress, secondsSince } from '$lib/toolProgress';
   import Citations from './Citations.svelte';
   import GenerationCard from './GenerationCard.svelte';
-  import Nebula from './Nebula.svelte';
+  import GeneratedMedia from './GeneratedMedia.svelte';
   import { isGenerationTool } from '$lib/generationCard';
-  import { NEBULA_FADE_MS } from '$lib/nebula';
   import ResearchCard from '$lib/components/research/ResearchCard.svelte';
   import 'katex/dist/katex.min.css';
 
@@ -719,21 +718,6 @@
                     </div>
                   {/if}
                 {/if}
-                {#if isGenerationTool(tc.name) && tc.status === 'running' && !awaitingApproval}
-                  <!-- The wait (lote 158). The call is approved and running:
-                       the picture is being painted somewhere else, and the row
-                       is the hole it will fill. The nebula is that hole, at the
-                       shape of the request, and it goes away in the same 400 ms
-                       the fade takes — a slow collapse, never a jump. -->
-                  <div class="tool-nebula" transition:slide={{ duration: NEBULA_FADE_MS }}>
-                    <div transition:fade={{ duration: NEBULA_FADE_MS }}>
-                      <Nebula
-                        kind={tc.name === 'generate_video' ? 'video' : 'image'}
-                        args={tc.args}
-                      />
-                    </div>
-                  </div>
-                {/if}
                 {#if toolOpen}
                   {@const callText = prettyToolArgs(tc.args)}
                   {@const shownOutput = toolOutputForDisplay(tc.output ?? '')}
@@ -754,6 +738,24 @@
                   </div>
                 {/if}
               </div>
+              {#if isGenerationTool(tc.name) && !awaitingApproval}
+                <!-- What the call produces is not the call (lote 165). The row
+                     stays one line you can open — the prompt, the parameters,
+                     the result — and the picture gets its own card under it:
+                     the nebula while it is being painted, then the picture
+                     itself. Inside the row it was a block at the width of the
+                     text, which read as a broken tool. `{#key}` gives every
+                     call its own card, so a second image starts again instead
+                     of inheriting the first one's state. -->
+                {#key tc.id ?? `${tc.name}:${tc.args}`}
+                  <GeneratedMedia
+                    tool={tc.name}
+                    args={tc.args}
+                    output={tc.output ?? ''}
+                    status={tc.status}
+                  />
+                {/key}
+              {/if}
             {/if}
           {/each}
         {/if}
@@ -1399,9 +1401,6 @@
 }
 .tool-chevron { color: var(--text-3); flex-shrink: 0; width: 10px; }
 .tool-row .tool-approval { margin: 0; padding: 0 12px 8px; }
-/* The nebula takes the row's own padding, so the box is as wide as the call's
-   summary above it and nothing else moves while it runs. */
-.tool-row .tool-nebula { padding: 2px 12px 10px; }
 .tool-detail {
   border-top: 1px solid var(--border);
   padding: 8px 12px 10px;

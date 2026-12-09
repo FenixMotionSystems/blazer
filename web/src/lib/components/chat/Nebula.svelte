@@ -3,32 +3,36 @@
   import { design } from '$lib/stores/design.svelte';
   import { copyFor } from '$lib/i18n';
   import {
+    NEBULA_CONDENSE_MS,
     boxFor,
-    diagonalProgress,
     dotColor,
-    dotGrid,
-    dotRadius,
-    dotRadiusBounds,
+    nebulaField,
     nebulaMotion,
     nebulaPalette,
     parseHex,
+    particleAt,
     requestedAspect,
-    stillRadius,
+    stillDot,
     wantsFrame,
-    type NebulaDot,
+    type NebulaDotState,
+    type NebulaParticle,
   } from '$lib/nebula';
 
-  // The wait before a generated picture, video or audio (lote 158): a fine
-  // halftone of coloured dots, the size of the thing that is coming, with a
-  // band of light crossing it on the diagonal. The dots swell and brighten at
-  // the crest and settle behind it, and the whole field breathes slowly so it
-  // never reads as a grid. No dependency, no WebGL: Canvas 2D, and nothing at
-  // all while the tab is hidden or the box is scrolled away.
+  // The wait before a generated picture, video or audio (lotes 158 and 165):
+  // not a grid — a cloud. Particles of uneven size and colour, irregularly
+  // placed, carried by a curl-noise field that evolves on its own, with zones
+  // that condense and dissolve and sparks that light up and go out. When the
+  // media arrives the card flips `revealing`: the cloud drains into the middle
+  // over NEBULA_CONDENSE_MS while the picture fades in behind it.
+  //
+  // No dependency, no WebGL: Canvas 2D, and nothing at all while the tab is
+  // hidden or the box is scrolled away.
   let {
     kind = 'image',
     args = null,
     maxWidth = 420,
     maxHeight = 320,
+    revealing = false,
   }: {
     /** Which generation is being waited for: it only changes the words. */
     kind?: 'image' | 'video' | 'audio';
@@ -37,6 +41,8 @@
     args?: string | Record<string, unknown> | null;
     maxWidth?: number;
     maxHeight?: number;
+    /** The media has landed: the cloud condenses and is done. */
+    revealing?: boolean;
   } = $props();
 
   const copy = $derived(copyFor(app.locale));
@@ -50,22 +56,24 @@
   const palette = $derived(nebulaPalette(app.theme, design));
   const box = $derived(boxFor(requestedAspect(args), maxWidth, maxHeight));
 
-  /** Colour steps across the diagonal and size steps of the dots: the field is
-   *  painted as one path per pair, not one path per dot. Size steps are enough
-   *  that a dot growing does not jump from one brush to the next. */
+  /** Colour, size and brightness steps: a frame is one path per combination,
+   *  not one path per particle. */
   const COLOUR_STEPS = 8;
-  const SIZE_STEPS = 10;
+  const SIZE_STEPS = 6;
+  const ALPHA_STEPS = 3;
 
   let canvas = $state<HTMLCanvasElement | null>(null);
   let context: CanvasRenderingContext2D | null = null;
-  let grid: NebulaDot[] = [];
+  let particles: NebulaParticle[] = [];
   let colours: string[] = [];
+  let maxRadius = 1;
   let width = 0;
   let height = 0;
   let ratio = 1;
   let raf = 0;
   let lastFrame = 0;
-  /** The three conditions that stop the loop, kept in one place. */
+  /** When the condensation started, or 0 while nothing has landed. */
+  let revealStart = 0;
   let reducedMotion = false;
   let hidden = false;
   let onScreen = true;
@@ -77,34 +85,49 @@
     return `rgba(${r}, ${g}, ${b}, ${alpha})`;
   }
 
-  /** One brush stroke per colour and size: two passes (a wide, faint halo and
-   *  the dot itself) keep «glowing» cheap enough for a phone. */
+  /** 0 → the cloud is whole, 1 → it is the picture. With reduced motion there
+   *  is no animation: it is over as soon as it starts. */
+  function revealAmount(now: number): number {
+    if (!revealing) return 0;
+    if (reducedMotion || !revealStart) return reducedMotion ? 1 : 0;
+    return Math.min(1, Math.max(0, (now - revealStart) / NEBULA_CONDENSE_MS));
+  }
+
+  /** One stroke per colour, size and brightness. Two passes — a wide, faint
+   *  halo and the dot itself — keep «glowing» cheap enough for a phone. */
   function paint(timeMs: number): void {
     if (!context || !(width > 0) || !(height > 0)) return;
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, width, height);
 
-    const moving = nebulaMotion(conditions()) === 'running';
-    const limits = dotRadiusBounds();
-    const span = Math.max(0.0001, limits.max - limits.min);
-    const batches = new Map<number, { points: number[]; radius: number; colour: string }>();
+    const still = nebulaMotion(conditions()) !== 'running';
+    const reveal = still ? 0 : revealAmount(timeMs);
+    const batches = new Map<
+      number,
+      { points: number[]; radius: number; colour: string; alpha: number }
+    >();
 
-    for (const dot of grid) {
-      const colourIndex = Math.min(
-        COLOUR_STEPS - 1,
-        Math.floor(diagonalProgress(dot.x, dot.y, width, height) * COLOUR_STEPS),
+    for (const particle of particles) {
+      const dot: NebulaDotState = still
+        ? stillDot(particle)
+        : particleAt(particle, width, height, timeMs, reveal);
+      if (!(dot.radius > 0.05) || !(dot.alpha > 0.01)) continue;
+      const colourIndex = Math.min(COLOUR_STEPS - 1, Math.floor(dot.tint * COLOUR_STEPS));
+      const sizeIndex = Math.min(
+        SIZE_STEPS - 1,
+        Math.floor((dot.radius / maxRadius) * SIZE_STEPS),
       );
-      const radius = moving
-        ? dotRadius(dot.x, dot.y, width, height, timeMs)
-        : stillRadius();
-      const sizeIndex = Math.round(((radius - limits.min) / span) * (SIZE_STEPS - 1));
-      const key = colourIndex * SIZE_STEPS + sizeIndex;
+      const alphaIndex = Math.min(ALPHA_STEPS - 1, Math.floor(dot.alpha * ALPHA_STEPS));
+      const key = (colourIndex * SIZE_STEPS + sizeIndex) * ALPHA_STEPS + alphaIndex;
       let batch = batches.get(key);
       if (!batch) {
         batch = {
           points: [],
-          radius: limits.min + (sizeIndex / (SIZE_STEPS - 1)) * span,
+          // The middle of the step, so a particle that grows does not jump
+          // from one brush to the next.
+          radius: ((sizeIndex + 0.5) / SIZE_STEPS) * maxRadius,
           colour: colours[colourIndex] ?? palette.from,
+          alpha: (alphaIndex + 0.5) / ALPHA_STEPS,
         };
         batches.set(key, batch);
       }
@@ -112,21 +135,17 @@
     }
 
     for (const batch of batches.values()) {
-      // How lit a dot is follows how big it got: the crest glows, the rest
-      // fades back into the card. With the wave off there is no crest to make
-      // anything stand out, so the trama itself carries the light.
-      const heat = (batch.radius - limits.min) / span;
-      context.fillStyle = rgba(batch.colour, moving ? 0.03 + 0.09 * heat : 0.05);
+      context.fillStyle = rgba(batch.colour, batch.alpha * 0.16);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];
         const y = batch.points[i + 1];
-        context.moveTo(x + batch.radius * 2.1, y);
-        context.arc(x, y, batch.radius * 2.1, 0, Math.PI * 2);
+        context.moveTo(x + batch.radius * 2.2, y);
+        context.arc(x, y, batch.radius * 2.2, 0, Math.PI * 2);
       }
       context.fill();
 
-      context.fillStyle = rgba(batch.colour, moving ? 0.4 + 0.55 * heat : 0.62);
+      context.fillStyle = rgba(batch.colour, 0.18 + 0.72 * batch.alpha);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];
@@ -146,6 +165,9 @@
       paint(time);
       lastFrame = time;
     }
+    // Condensed into the picture: the card is about to hide this box, and
+    // there is nothing left to animate.
+    if (motion === 'running' && revealAmount(time) >= 1) return;
     if (motion === 'running') raf = requestAnimationFrame(frame);
   }
 
@@ -157,7 +179,7 @@
   }
 
   /** The canvas follows the box CSS gives it, in real pixels: without this the
-   *  trama is soft on every screen with a scale factor. */
+   *  cloud is soft on every screen with a scale factor. */
   function measure(): void {
     if (!canvas) return;
     // The layout size, not the painted rect: the row arrives with a scale
@@ -166,7 +188,7 @@
     const nextWidth = Math.max(1, Math.round(canvas.offsetWidth));
     const nextHeight = Math.max(1, Math.round(canvas.offsetHeight));
     // A 3x phone is the top: the box is a picture, not a full screen, and the
-    // dots are two or three CSS pixels wide.
+    // particles are one or two CSS pixels wide.
     const nextRatio = Math.min(3, window.devicePixelRatio || 1);
     if (nextWidth === width && nextHeight === height && nextRatio === ratio) return;
     width = nextWidth;
@@ -175,7 +197,8 @@
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
     context = canvas.getContext('2d');
-    grid = dotGrid(width, height);
+    particles = nebulaField(width, height);
+    maxRadius = particles.reduce((tallest, p) => Math.max(tallest, p.size), 1) * 1.6;
     lastFrame = 0;
     paint(0);
     kick();
@@ -195,7 +218,7 @@
     const onMediaChange = () => {
       reducedMotion = media?.matches ?? false;
       lastFrame = 0;
-      paint(lastFrame);
+      paint(performance.now());
       kick();
     };
     media?.addEventListener('change', onMediaChange);
@@ -244,7 +267,7 @@
   });
 
   // A theme or accent change repaints the whole field with the new tokens
-  // without waiting for the next wave.
+  // without waiting for the next frame of wind.
   $effect(() => {
     colours = Array.from({ length: COLOUR_STEPS }, (_, i) =>
       dotColor(palette, (i + 0.5) / COLOUR_STEPS),
@@ -253,10 +276,20 @@
     paint(performance.now());
     kick();
   });
+
+  // The media landed: the cloud starts draining into it.
+  $effect(() => {
+    if (!revealing) return;
+    revealStart = reducedMotion ? 1 : performance.now();
+    lastFrame = 0;
+    paint(performance.now());
+    kick();
+  });
 </script>
 
 <div
   class="nebula"
+  class:revealing
   role="img"
   aria-label={label}
   style:width="{box.width}px"
@@ -267,7 +300,7 @@
 </div>
 
 <style>
-  /* The card the picture will land in: the same rectangle, the size the
+  /* The box the picture will land in: the same rectangle, the size the
      request asked for, so nothing moves when it arrives. */
   .nebula {
     position: relative;
@@ -275,10 +308,26 @@
     overflow: hidden;
     border-radius: var(--r-sm);
     border: 1px solid var(--border);
+    transition: border-color 500ms ease-out;
+  }
+  /* The card's own surface, in a layer of its own: when the media lands it
+     fades away, so the picture shows through and the particles condense over
+     it instead of vanishing in one frame. */
+  .nebula::before {
+    content: '';
+    position: absolute;
+    inset: 0;
     background:
       radial-gradient(130% 130% at 18% 0%, var(--accent-glow), transparent 62%),
       var(--bg);
     box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 4%, transparent);
+    transition: opacity 600ms ease-out;
+  }
+  .nebula.revealing {
+    border-color: transparent;
+  }
+  .nebula.revealing::before {
+    opacity: 0;
   }
   .nebula canvas {
     position: absolute;

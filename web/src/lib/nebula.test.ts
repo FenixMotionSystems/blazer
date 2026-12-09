@@ -1,39 +1,40 @@
-// La nebulosa de «generando imagen» (lote 158), sin navegador.
+// La nebulosa de «generando imagen» (lotes 158 y 165), sin navegador.
 //
-// Lo que se prueba es lo que decide cómo se ve y cuándo se para: los dos
-// colores del tema, el radio de cada punto según la onda, la rejilla, la caja
-// que ocupa (el aspecto de la imagen pedida) y las tres condiciones que apagan
-// el bucle. El lienzo en sí lo pinta `Nebula.svelte` con estas respuestas.
+// Lo que se prueba es lo que decide cómo se ve y cuándo se para: la nube de
+// partículas (irregular, con grumos y claros), el viento que la mueve, la
+// mezcla de los dos colores del tema, la condensación en la imagen y las tres
+// condiciones que apagan el bucle. El lienzo en sí lo pinta `Nebula.svelte` con
+// estas respuestas.
 
 import { describe, expect, test } from 'bun:test';
 import { DEFAULT_DESIGN, type DesignPrefs } from './design';
 import {
-  NEBULA_WAVE,
   boxFor,
-  diagonalProgress,
+  condenseAmount,
   dotColor,
-  dotGrid,
-  dotRadius,
-  dotRadiusBounds,
+  nebulaCurl,
+  nebulaField,
   nebulaMotion,
   nebulaPalette,
   parseAspect,
+  particleAt,
+  presenceAt,
   requestedAspect,
-  stillRadius,
+  stillDot,
   wantsFrame,
-  wavePhase,
+  type NebulaParticle,
 } from './nebula';
 import {
   FENIX_BLUE,
   FENIX_RED,
   contrastRatio,
-  relativeLuminance,
   themeAccent,
   type Theme,
 } from './theme';
 
 const ACCENTS: DesignPrefs['accent'][] = ['purple', 'blue', 'teal', 'green', 'orange', 'red', 'pink'];
 const BG: Record<Theme, string> = { dark: '#0c0c0f', light: '#f4f5fa', fenix: '#0c0c0f' };
+const BOX = { width: 420, height: 260 };
 
 const prefs = (accent: DesignPrefs['accent']): DesignPrefs => ({ ...DEFAULT_DESIGN, accent });
 
@@ -56,7 +57,7 @@ describe('los dos colores de la nebulosa', () => {
   });
 
   test('los dos extremos se ven sobre el fondo de su tema', () => {
-    // Un punto que no se distingue del fondo no es una trama: es nada.
+    // Un punto que no se distingue del fondo no es una nube: es nada.
     const themes: Theme[] = ['dark', 'light'];
     for (const theme of themes) {
       for (const accent of ACCENTS) {
@@ -66,139 +67,206 @@ describe('los dos colores de la nebulosa', () => {
         }
       }
     }
-    // Y los de Fénix, sobre su base oscura.
     for (const colour of [FENIX_RED, FENIX_BLUE]) {
       expect(contrastRatio(colour, BG.fenix)).toBeGreaterThan(4.5);
     }
   });
 
-  test('el color de un punto va del primer extremo al segundo por la diagonal', () => {
+  test('el color de una partícula va del primer extremo al segundo, y por el medio', () => {
     const palette = nebulaPalette('fenix', DEFAULT_DESIGN);
     expect(dotColor(palette, 0)).toBe(FENIX_RED);
     expect(dotColor(palette, 1)).toBe(FENIX_BLUE);
-    // A mitad de camino no es ninguno de los dos: es la mezcla.
     const middle = dotColor(palette, 0.5);
     expect(middle).not.toBe(FENIX_RED);
     expect(middle).not.toBe(FENIX_BLUE);
     expect(middle).toMatch(/^#[0-9a-f]{6}$/);
-    // Fuera de rango no inventa colores.
     expect(dotColor(palette, -1)).toBe(FENIX_RED);
     expect(dotColor(palette, 7)).toBe(FENIX_BLUE);
   });
 });
 
-describe('la diagonal', () => {
-  test('arriba a la izquierda es 0 y abajo a la derecha es 1', () => {
-    expect(diagonalProgress(0, 0, 400, 300)).toBe(0);
-    expect(diagonalProgress(400, 300, 400, 300)).toBe(1);
-    // Un punto del medio va por la mitad, y nunca se sale de [0, 1].
-    expect(diagonalProgress(200, 150, 400, 300)).toBeCloseTo(0.5, 5);
-    expect(diagonalProgress(-50, -50, 400, 300)).toBe(0);
-    expect(diagonalProgress(900, 900, 400, 300)).toBe(1);
+describe('la nube: los sitios, los tamaños y los colores', () => {
+  test('la misma caja y la misma semilla dan la misma nube', () => {
+    const a = nebulaField(BOX.width, BOX.height, { seed: 7 });
+    const b = nebulaField(BOX.width, BOX.height, { seed: 7 });
+    expect(a).toEqual(b);
+    // Otra semilla, otra nube: la de la próxima espera no es un calco.
+    const other = nebulaField(BOX.width, BOX.height, { seed: 8 });
+    expect(other.map((p) => `${p.x},${p.y}`)).not.toEqual(a.map((p) => `${p.x},${p.y}`));
+  });
+
+  test('hay muchas partículas, pero acotadas: ni una trama vacía ni una piedra', () => {
+    expect(nebulaField(420, 260).length).toBeGreaterThan(200);
+    // Una caja diez veces mayor no trae diez veces más puntos.
+    expect(nebulaField(4200, 2600).length).toBeLessThanOrEqual(900);
+    // Y una caja pequeña no se queda sin nada.
+    expect(nebulaField(90, 60).length).toBeGreaterThanOrEqual(120);
+  });
+
+  test('la densidad se pide, no se adivina', () => {
+    const sparse = nebulaField(600, 400, { density: 0.3 });
+    const dense = nebulaField(600, 400, { density: 1.5 });
+    expect(dense.length).toBeGreaterThan(sparse.length);
+  });
+
+  test('cabe en la caja y una caja sin tamaño no pinta nada', () => {
+    const field = nebulaField(BOX.width, BOX.height);
+    for (const particle of field) {
+      expect(particle.x).toBeGreaterThanOrEqual(0);
+      expect(particle.x).toBeLessThanOrEqual(BOX.width);
+      expect(particle.y).toBeGreaterThanOrEqual(0);
+      expect(particle.y).toBeLessThanOrEqual(BOX.height);
+    }
+    expect(nebulaField(0, 100)).toEqual([]);
+    expect(nebulaField(100, 0)).toEqual([]);
+  });
+
+  test('no es una rejilla: ni los huecos ni las filas se repiten', () => {
+    const field = nebulaField(BOX.width, BOX.height);
+    const xs = field.map((p) => p.x).sort((a, b) => a - b);
+    const gaps = xs.slice(1).map((x, i) => x - xs[i]);
+    const spread = Math.max(...gaps) - Math.min(...gaps);
+    // Una rejilla tendría un hueco constante entre x consecutivas.
+    expect(spread).toBeGreaterThan(4);
+    // Y en una rejilla cada fila comparte su `y`: habría una veintena de
+    // valores distintos, no cientos.
+    const rows = new Set(field.map((p) => Math.round(p.y)));
+    expect(rows.size).toBeGreaterThan(80);
+  });
+
+  test('los tamaños son desiguales: hay granos y hay alguna que se ve de lejos', () => {
+    const sizes = nebulaField(BOX.width, BOX.height).map((p) => p.size);
+    const smallest = Math.min(...sizes);
+    const biggest = Math.max(...sizes);
+    expect(smallest).toBeGreaterThan(0);
+    expect(biggest).toBeGreaterThan(smallest * 2.5);
+  });
+
+  test('rojo y azul se mezclan por toda la nube, no en dos mitades fijas', () => {
+    // El color de una partícula no sale de dónde está: la mitad izquierda y la
+    // derecha llevan los dos extremos y la mezcla.
+    const field = nebulaField(BOX.width, BOX.height, { seed: 3 });
+    const left = field.filter((p) => p.x < BOX.width / 3).map((p) => p.tint);
+    const right = field.filter((p) => p.x > (BOX.width * 2) / 3).map((p) => p.tint);
+    for (const side of [left, right]) {
+      expect(side.length).toBeGreaterThan(10);
+      expect(Math.min(...side)).toBeLessThan(0.35);
+      expect(Math.max(...side)).toBeGreaterThan(0.65);
+      const mean = side.reduce((sum, value) => sum + value, 0) / side.length;
+      expect(Math.abs(mean - 0.5)).toBeLessThan(0.25);
+    }
   });
 });
 
-describe('la onda', () => {
-  const size = { width: 420, height: 260 };
+describe('el viento', () => {
+  const particle = (): NebulaParticle => nebulaField(BOX.width, BOX.height)[0];
 
-  test('la cresta del seno hace el punto más grande que el valle', () => {
-    // La fase se mide sobre la diagonal: 0 en la esquina de arriba a la
-    // izquierda. La cresta es fase π/2 (+2πk) y el valle π/2+π, y los dos se
-    // buscan en la diagonal de esta caja.
-    const diagonal = size.width + size.height;
-    const pointAt = (rad: number) => {
-      const along = rad / (2 * Math.PI * NEBULA_WAVE.crests); // 0..1 sobre la diagonal
-      const travelled = along * diagonal;
-      const x = Math.min(travelled, size.width);
-      return { x, y: Math.max(0, travelled - size.width) };
-    };
-    const crest = pointAt(Math.PI / 2);
-    const trough = pointAt(Math.PI / 2 + Math.PI);
-    expect(wavePhase(crest.x, crest.y, size.width, size.height, 0)).toBeCloseTo(Math.PI / 2, 6);
-    expect(wavePhase(trough.x, trough.y, size.width, size.height, 0)).toBeCloseTo(
-      Math.PI / 2 + Math.PI,
-      6,
-    );
-    const crestRadius = dotRadius(crest.x, crest.y, size.width, size.height, 0);
-    const troughRadius = dotRadius(trough.x, trough.y, size.width, size.height, 0);
-    expect(crestRadius).toBeGreaterThan(troughRadius * 1.5);
+  test('el remolino da un desplazamiento finito y no nulo', () => {
+    const [x, y] = nebulaCurl(200, 120, 1000);
+    expect(Number.isFinite(x)).toBe(true);
+    expect(Number.isFinite(y)).toBe(true);
+    expect(Math.hypot(x, y)).toBeGreaterThan(0);
   });
 
-  test('ningún punto desaparece ni se come la rejilla, con el tiempo que sea', () => {
-    const { min, max } = dotRadiusBounds();
-    expect(min).toBeGreaterThan(0);
-    expect(max).toBeLessThan(NEBULA_WAVE.spacing / 2);
-    for (let t = 0; t < 5000; t += 250) {
-      for (let x = 0; x < size.width; x += 37) {
-        for (let y = 0; y < size.height; y += 29) {
-          const radius = dotRadius(x, y, size.width, size.height, t);
-          expect(radius).toBeGreaterThanOrEqual(min);
-          expect(radius).toBeLessThanOrEqual(max);
-        }
+  test('con el tiempo la nube se mueve, y no se va de la caja', () => {
+    const field = nebulaField(BOX.width, BOX.height);
+    let moved = 0;
+    for (const p of field) {
+      const a = particleAt(p, BOX.width, BOX.height, 1000);
+      const b = particleAt(p, BOX.width, BOX.height, 1400);
+      if (Math.hypot(a.x - b.x, a.y - b.y) > 0.5) moved += 1;
+      for (const dot of [a, b]) {
+        expect(dot.x).toBeGreaterThan(-BOX.width * 0.15);
+        expect(dot.x).toBeLessThan(BOX.width * 1.15);
+        expect(dot.y).toBeGreaterThan(-BOX.height * 0.15);
+        expect(dot.y).toBeLessThan(BOX.height * 1.15);
       }
     }
+    // Casi todas se han movido: un campo quieto no es una nube.
+    expect(moved).toBeGreaterThan(field.length * 0.9);
   });
 
-  test('la luz viaja hacia abajo y a la derecha', () => {
-    // La misma cresta que estaba en `x` a los 0 ms está, 700 ms después, en un
-    // punto más avanzado de la diagonal: la onda va hacia abajo y a la derecha,
-    // a la velocidad que dice el pulso.
-    const elapsed = 700;
-    const shifted = ((NEBULA_WAVE.speed * (elapsed / 1000)) / (Math.PI * 2 * NEBULA_WAVE.crests)) *
-      (size.width + size.height);
-    expect(shifted).toBeGreaterThan(0);
-    for (const x of [30, 120, 210]) {
-      const y = 40;
-      expect(wavePhase(x + shifted, y, size.width, size.height, elapsed)).toBeCloseTo(
-        wavePhase(x, y, size.width, size.height, 0),
-        6,
-      );
+  test('el mismo instante da siempre lo mismo', () => {
+    const p = particle();
+    expect(particleAt(p, BOX.width, BOX.height, 1234)).toEqual(
+      particleAt(p, BOX.width, BOX.height, 1234),
+    );
+  });
+
+  test('hay zonas condensadas y zonas disueltas', () => {
+    const values: number[] = [];
+    for (let x = 0; x < BOX.width; x += 21) {
+      for (let y = 0; y < BOX.height; y += 17) {
+        values.push(presenceAt(x, y, 0));
+      }
+    }
+    expect(Math.min(...values)).toBeLessThan(0.08);
+    expect(Math.max(...values)).toBeGreaterThan(0.55);
+  });
+
+  test('unos brillos están encendidos y otros apagados a la vez', () => {
+    const field = nebulaField(BOX.width, BOX.height);
+    const alphas = field.map((p) => particleAt(p, BOX.width, BOX.height, 800).alpha);
+    expect(Math.min(...alphas)).toBeLessThan(0.2);
+    expect(Math.max(...alphas)).toBeGreaterThan(0.5);
+  });
+
+  test('sin movimiento queda la misma nube, quieta', () => {
+    const field = nebulaField(BOX.width, BOX.height);
+    const dots = field.map((p) => stillDot(p));
+    expect(dots.map((d) => d.x)).toEqual(field.map((p) => p.x));
+    expect(dots.map((d) => d.y)).toEqual(field.map((p) => p.y));
+    // Los tamaños siguen siendo desiguales y nada depende del reloj.
+    expect(new Set(dots.map((d) => d.radius)).size).toBeGreaterThan(3);
+    expect(dots.every((d) => d.alpha > 0.3)).toBe(true);
+  });
+});
+
+describe('la condensación en la imagen', () => {
+  test('va de 0 a 1 sin saltos y se posa en los extremos', () => {
+    expect(condenseAmount(-1)).toBe(0);
+    expect(condenseAmount(0)).toBe(0);
+    expect(condenseAmount(1)).toBe(1);
+    expect(condenseAmount(4)).toBe(1);
+    expect(condenseAmount(0.5)).toBeCloseTo(0.5, 5);
+    let previous = -1;
+    for (let t = 0; t <= 1; t += 0.05) {
+      const value = condenseAmount(t);
+      expect(value).toBeGreaterThanOrEqual(previous);
+      previous = value;
     }
   });
 
-  test('la misma entrada da siempre el mismo tamaño', () => {
-    const a = dotRadius(123, 45, size.width, size.height, 1234);
-    const b = dotRadius(123, 45, size.width, size.height, 1234);
-    expect(a).toBe(b);
+  test('al final las partículas se han ido al centro y no queda nada que pintar', () => {
+    const field = nebulaField(BOX.width, BOX.height);
+    for (const p of field) {
+      const start = particleAt(p, BOX.width, BOX.height, 1000, 0);
+      const end = particleAt(p, BOX.width, BOX.height, 1000, 1);
+      expect(Math.abs(end.x - BOX.width / 2)).toBeLessThan(Math.abs(start.x - BOX.width / 2) + 1);
+      expect(Math.abs(end.y - BOX.height / 2)).toBeLessThan(Math.abs(start.y - BOX.height / 2) + 1);
+      expect(end.radius).toBeLessThan(start.radius);
+      expect(end.radius).toBeCloseTo(0, 6);
+      expect(end.alpha).toBeCloseTo(0, 6);
+    }
   });
 
-  test('sin movimiento la trama se queda quieta, sin onda', () => {
-    // El radio quieto no depende de nada: ni del tiempo, ni del punto. Un
-    // tamaño distinto sin onda se lee como una mancha, no como la trama.
-    const radius = stillRadius();
-    expect(radius).toBe(NEBULA_WAVE.rest);
-    // Y cabe en los mismos límites que el que se mueve.
-    const { min, max } = dotRadiusBounds();
-    expect(radius).toBeGreaterThanOrEqual(min);
-    expect(radius).toBeLessThanOrEqual(max);
-  });
-});
-
-describe('la rejilla', () => {
-  test('cubre la caja, de margen a margen', () => {
-    const dots = dotGrid(100, 70, 10);
-    expect(dots.length).toBe(10 * 7);
-    expect(dots[0]).toEqual({ x: 5, y: 5 });
-    const last = dots[dots.length - 1];
-    expect(last.x).toBeLessThan(100);
-    expect(last.y).toBeLessThan(70);
-    expect(last.x).toBeGreaterThan(94);
-  });
-
-  test('una caja sin tamaño o un paso imposible no pintan nada', () => {
-    expect(dotGrid(0, 100, 7)).toEqual([]);
-    expect(dotGrid(100, 0, 7)).toEqual([]);
-    expect(dotGrid(100, 100, 0)).toEqual([]);
-    expect(dotGrid(100, 100, -3)).toEqual([]);
-  });
-
-  test('la rejilla es fina: entre 6 y 8 px', () => {
-    expect(NEBULA_WAVE.spacing).toBeGreaterThanOrEqual(6);
-    expect(NEBULA_WAVE.spacing).toBeLessThanOrEqual(8);
+  test('la nube se apaga sin desaparecer de golpe', () => {
+    // Una partícula que en ese instante está encendida: hay huecos, y en el
+    // hueco no hay nada que apagar.
+    const field = nebulaField(BOX.width, BOX.height);
+    const p = field.find(
+      (particle) => particleAt(particle, BOX.width, BOX.height, 1000, 0).alpha > 0.3,
+    );
+    if (!p) throw new Error('la nube no tiene ninguna partícula encendida');
+    const half = particleAt(p, BOX.width, BOX.height, 1000, 0.5);
+    const start = particleAt(p, BOX.width, BOX.height, 1000, 0);
+    expect(half.alpha).toBeLessThan(start.alpha);
+    expect(half.alpha).toBeGreaterThan(0);
+    expect(half.radius).toBeGreaterThan(0);
   });
 });
 
-describe('la caja de la espera', () => {
+describe('la caja de la espera y de la imagen', () => {
   test('el aspecto de la petición manda', () => {
     expect(parseAspect('16:9')).toBeCloseTo(16 / 9, 5);
     expect(parseAspect('9:16')).toBeCloseTo(9 / 16, 5);
@@ -248,7 +316,7 @@ describe('cuándo se para', () => {
     expect(nebulaMotion({ reducedMotion: false, visible: true, onScreen: false })).toBe('idle');
   });
 
-  test('con reduced-motion queda la trama quieta', () => {
+  test('con reduced-motion queda la nube quieta', () => {
     expect(nebulaMotion({ reducedMotion: true, visible: true, onScreen: true })).toBe('still');
   });
 

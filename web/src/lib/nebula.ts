@@ -1,13 +1,23 @@
 /**
- * La nebulosa de «generando imagen»: la trama de puntos que ocupa el sitio de
- * la imagen que va a llegar, con una onda de luz cruzándola en diagonal.
+ * La nebulosa de «generando imagen» (lotes 158 y 165): la nube de partículas
+ * que ocupa el sitio de la imagen que va a llegar.
  *
- * Todo lo que decide cómo se ve y cuándo se para vive aquí, sin Svelte y sin
- * lienzo, para poder probarlo sin navegador: `Nebula.svelte` se limita a
+ * La primera versión era una rejilla de puntos con una onda cruzándola. Se
+ * leía como una trama, no como algo formándose. Esta es lo contrario, y a
+ * propósito: partículas de tamaño, color y sitio irregulares, que se
+ * arremolinan con un ruido que evoluciona, en zonas que se condensan y se
+ * disuelven, con brillos que aparecen y se apagan. Cuando llega la imagen, la
+ * nube se condensa en ella (`NEBULA_CONDENSE_MS`).
+ *
+ * Nada de esto acumula estado: el sitio de cada partícula en un instante sale
+ * de su ancla y del tiempo, así que se puede probar sin navegador y el
+ * fotograma 1000 no depende de los 999 anteriores. `Nebula.svelte` se limita a
  * pintar lo que estas funciones devuelven.
  *
- * Los colores salen del tema, nunca de aquí: en Fénix son su rojo y su azul, y
- * en los demás el acento elegido en Diseño y su propia variante.
+ * Los colores salen del tema, nunca de aquí: en Fénix son su rojo y su azul,
+ * mezclados los dos por toda la nube (lo que se mueve es la mezcla, no una
+ * frontera entre dos mitades), y en los demás el acento elegido en Diseño y su
+ * propia variante.
  */
 
 import { ACCENTS, type DesignPrefs } from './design';
@@ -16,24 +26,43 @@ import { FENIX_BLUE, FENIX_RED, type Theme } from './theme';
 
 const TAU = Math.PI * 2;
 
-/** Cuánto tarda la nebulosa en irse cuando la llamada acaba. */
-export const NEBULA_FADE_MS = 400;
+/** Cuánto tarda la nube en condensarse en la imagen que llega. */
+export const NEBULA_CONDENSE_MS = 720;
 
-/** Cuánto respira el campo entero, y cuánto lo despeina el ruido. Las dos se
- *  usan en el radio y en sus límites, para que no puedan discrepar. */
-const BREATH_AMPLITUDE = 0.09;
-const GRAIN_AMPLITUDE = 0.14;
-/** Píxeles (y milisegundos) de una celda del ruido suave. */
-const NOISE_CELL_PX = 30;
-const NOISE_CELL_MS = 6000;
+/** Píxeles de caja por partícula: una caja grande no lleva más densidad, lleva
+ *  las mismas partículas más separadas. */
+const PX_PER_PARTICLE = 150;
+const MIN_PARTICLES = 120;
+const MAX_PARTICLES = 900;
+
+/** Radianes del giro lento de la nube entera, y cada cuánto da la vuelta. */
+const SWIRL_RADIANS = 0.1;
+const SWIRL_PERIOD_MS = 15000;
+
+/** Escala del ruido: cada cuántos píxeles cambia de valor, y cada cuánto
+ *  tiempo. Un campo que cambia despacio se lee como algo que fluye. */
+const FLOW_CELL_PX = 120;
+const FLOW_CELL_MS = 5200;
+/** Zonas que se condensan y se disuelven: más grandes y más lentas. */
+const CLOUD_CELL_PX = 92;
+const CLOUD_CELL_MS = 5600;
+/** El parpadeo de un brillo: rápido y pequeño. */
+const SPARK_CELL_PX = 70;
+const SPARK_CELL_MS = 900;
+/** Lo que tarda un color de la nube en mudar al otro. */
+const TINT_CELL_PX = 190;
+const TINT_CELL_MS = 11000;
+/** Cuánto cambia el color con la posición y el tiempo: con esto, un rojo y un
+ *  azul vecinos se mezclan en vez de repartirse el cuadro. */
+const TINT_DRIFT = 0.42;
 
 const clamp01 = (value: number): number => (value < 0 ? 0 : value > 1 ? 1 : value);
 
-/** Los dos extremos de la diagonal, en `#rrggbb`. */
+/** Los dos extremos de la mezcla, en `#rrggbb`. */
 export interface NebulaPalette {
-  /** Esquina de arriba a la izquierda. */
+  /** El primer color del tema. */
   from: string;
-  /** Esquina de abajo a la derecha. */
+  /** El segundo. */
   to: string;
 }
 
@@ -68,13 +97,12 @@ export function mixHex(a: string, b: string, t: number): string {
 }
 
 /**
- * Los dos colores que le tocan a un tema.
+ * Los dos colores de la nube en un tema.
  *
- * Fénix tiene los suyos y no se negocian: el rojo del tema arriba a la
- * izquierda y el azul abajo a la derecha, los dos tokens de `theme.ts`. En
- * oscuro y claro, el acento de la persona y su propia variante (aclarada sobre
- * fondo oscuro, oscurecida sobre fondo claro), que es la misma familia que el
- * resto de la interfaz y se lee sobre el fondo del tema.
+ * Fénix tiene los suyos y no se negocian: su rojo y su azul, los dos tokens de
+ * `theme.ts`. En oscuro y claro, el acento de la persona y su propia variante
+ * (aclarada sobre fondo oscuro, oscurecida sobre fondo claro), que es la misma
+ * familia que el resto de la interfaz y se lee sobre el fondo del tema.
  */
 export function nebulaPalette(theme: Theme, prefs: DesignPrefs): NebulaPalette {
   if (theme === 'fenix') return { from: FENIX_RED, to: FENIX_BLUE };
@@ -84,149 +112,276 @@ export function nebulaPalette(theme: Theme, prefs: DesignPrefs): NebulaPalette {
     : { from: accent, to: mixHex(accent, '#ffffff', 0.55) };
 }
 
-/** Lo lejos que está un punto del principio de la diagonal: 0 arriba a la
- *  izquierda, 1 abajo a la derecha. Es lo que elige cuál de los dos colores
- *  lleva. */
-export function diagonalProgress(x: number, y: number, width: number, height: number): number {
-  const span = width + height;
-  if (!(span > 0)) return 0;
-  return clamp01((x + y) / span);
+/** El color de una partícula según lo que se haya metido en la mezcla: 0 el
+ *  primero del tema, 1 el segundo, y todo lo de en medio existe. */
+export function dotColor(palette: NebulaPalette, tint: number): string {
+  return mixHex(palette.from, palette.to, tint);
 }
 
-/** El color de un punto según lo que haya avanzado por la diagonal. */
-export function dotColor(palette: NebulaPalette, progress: number): string {
-  return mixHex(palette.from, palette.to, progress);
+// ── Ruido ───────────────────────────────────────────────────────────────────
+
+/** Ruido de valor entero: el mismo número para las mismas coordenadas, en
+ *  cualquier máquina, y sin `Math.sin` (que es lo que hace caro el ruido de
+ *  toda la vida y lo que lo hace distinto de una GPU a otra). */
+function hash3(ix: number, iy: number, it: number): number {
+  let h = Math.imul(ix | 0, 374761393) ^ Math.imul(iy | 0, 668265263) ^ Math.imul(it | 0, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967295;
 }
 
-/** El seno con el que se mide la onda: su fase en un punto, en radianes. */
-export interface NebulaWave {
-  /** Píxeles entre los centros de dos puntos. */
-  spacing: number;
-  /** Radio de un punto al que la onda ya dejó atrás. */
-  rest: number;
-  /** Cuánto crece un punto en la cresta. */
-  crest: number;
-  /** Crestas por diagonal: así una caja pequeña y una grande se parecen. */
-  crests: number;
-  /** Radianes por segundo que viaja la onda. */
-  speed: number;
-  /** Radianes por segundo del «respiro» de todo el campo. */
-  breath: number;
-}
+const fade = (t: number): number => t * t * (3 - 2 * t);
+const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
 
-export const NEBULA_WAVE: NebulaWave = {
-  spacing: 7,
-  rest: 0.9,
-  crest: 1.45,
-  crests: 2,
-  speed: 1.6,
-  breath: 0.5,
-};
-
-/** La fase (radianes) de la onda en un punto y un instante. */
-export function wavePhase(
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  timeMs: number,
-  wave: NebulaWave = NEBULA_WAVE,
-): number {
-  const along = diagonalProgress(x, y, width, height);
-  return along * TAU * wave.crests - (timeMs / 1000) * wave.speed;
-}
-
-/** Ruido de valor, interpolado: devuelve de −1 a 1, siempre el mismo para el
- *  mismo punto y el mismo instante, y casi el mismo para el punto de al lado. */
-export function smoothNoise(
-  x: number,
-  y: number,
-  timeMs: number,
-  cellPx = NOISE_CELL_PX,
-  cellMs = NOISE_CELL_MS,
-): number {
-  const lattice = (ix: number, iy: number, it: number): number => {
-    const n = Math.sin(ix * 127.1 + iy * 311.7 + it * 74.7) * 43758.5453;
-    return n - Math.floor(n);
-  };
-  const fade = (t: number): number => t * t * (3 - 2 * t);
-  const fx = x / cellPx;
-  const fy = y / cellPx;
-  const ft = timeMs / cellMs;
-  const x0 = Math.floor(fx);
-  const y0 = Math.floor(fy);
-  const t0 = Math.floor(ft);
-  const ux = fade(fx - x0);
-  const uy = fade(fy - y0);
-  const ut = fade(ft - t0);
-  const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
+/**
+ * Ruido de valor tridimensional, interpolado: de −1 a 1, el mismo para el
+ * mismo punto y el mismo instante, y casi el mismo para el punto de al lado.
+ * Es el potencial del que sale el remolino.
+ */
+export function smoothNoise(x: number, y: number, t: number): number {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const t0 = Math.floor(t);
+  const ux = fade(x - x0);
+  const uy = fade(y - y0);
+  const ut = fade(t - t0);
   const plane = (dt: number): number =>
     lerp(
-      lerp(lattice(x0, y0, t0 + dt), lattice(x0 + 1, y0, t0 + dt), ux),
-      lerp(lattice(x0, y0 + 1, t0 + dt), lattice(x0 + 1, y0 + 1, t0 + dt), ux),
+      lerp(hash3(x0, y0, t0 + dt), hash3(x0 + 1, y0, t0 + dt), ux),
+      lerp(hash3(x0, y0 + 1, t0 + dt), hash3(x0 + 1, y0 + 1, t0 + dt), ux),
       uy,
     );
   return lerp(plane(0), plane(1), ut) * 2 - 1;
 }
 
-/** El radio de un punto: crece al pasar la cresta de la onda, respira con el
- *  campo entero y el ruido lento le quita la pinta de cuadrícula. */
-export function dotRadius(
-  x: number,
-  y: number,
+/**
+ * El remolino en un punto: el rotacional del potencial, en píxeles de
+ * desplazamiento. Un campo de velocidades así no converge ni diverge — no hay
+ * nada que absorba las partículas —, y justo por eso la nube se arremolina en
+ * vez de caer hacia un punto.
+ */
+export function nebulaCurl(x: number, y: number, timeMs: number): [number, number] {
+  const nx = x / FLOW_CELL_PX;
+  const ny = y / FLOW_CELL_PX;
+  const nt = timeMs / FLOW_CELL_MS;
+  const eps = 0.6;
+  const dy = (smoothNoise(nx, ny + eps, nt) - smoothNoise(nx, ny - eps, nt)) / (2 * eps);
+  const dx = (smoothNoise(nx + eps, ny, nt) - smoothNoise(nx - eps, ny, nt)) / (2 * eps);
+  return [dy, -dx];
+}
+
+// ── El campo de partículas ──────────────────────────────────────────────────
+
+/**
+ * Una partícula: dónde vive cuando no sopla nada, cuánto la mueve el viento y
+ * de qué color es. Nada de esto cambia con el tiempo; lo que cambia lo calcula
+ * `particleAt`.
+ */
+export interface NebulaParticle {
+  /** Su sitio de reposo, en píxeles de la caja. */
+  x: number;
+  y: number;
+  /** Radio de reposo, en píxeles: las hay diminutas y las hay gordas. */
+  size: number;
+  /** Su sitio en la mezcla de los dos colores, 0 a 1. */
+  tint: number;
+  /** Desfase propio: dos vecinas no respiran a la vez. */
+  phase: number;
+  /** Cuántos píxeles la aparta el remolino. */
+  drift: number;
+  /** Radianes por milisegundo de su parpadeo. */
+  twinkle: number;
+}
+
+/** El generador de siempre: pequeña, determinista y con semilla. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export interface NebulaFieldOptions {
+  /** Semilla: la misma caja y la misma semilla dan la misma nube. */
+  seed?: number;
+  /** Partículas por cada 100 000 píxeles cuadrados. */
+  density?: number;
+}
+
+/**
+ * Las partículas de una caja.
+ *
+ * Los anclajes salen de una rejilla con dos pasos de desorden: cada partícula
+ * se aparta dentro de su celda y además el campo entero se deforma con ruido,
+ * que es lo que convierte una retícula con ruido encima en una nube con
+ * grumos y claros. Los tamaños siguen una cola larga (muchas pequeñas, unas
+ * pocas grandes) y el color de cada una es suyo.
+ */
+export function nebulaField(
+  width: number,
+  height: number,
+  options: NebulaFieldOptions = {},
+): NebulaParticle[] {
+  const particles: NebulaParticle[] = [];
+  if (!(width > 0) || !(height > 0)) return particles;
+  const { seed = 1, density = 1 } = options;
+  const rnd = mulberry32(seed);
+  const count = Math.round(
+    Math.min(
+      MAX_PARTICLES,
+      Math.max(
+        MIN_PARTICLES,
+        ((width * height) / PX_PER_PARTICLE) * (density > 0 ? density : 1),
+      ),
+    ),
+  );
+  const columns = Math.max(1, Math.round(Math.sqrt((count * width) / height)));
+  const rows = Math.max(1, Math.ceil(count / columns));
+  const cellWidth = width / columns;
+  const cellHeight = height / rows;
+  const cell = Math.min(cellWidth, cellHeight);
+  // Lo que el ruido puede mover un anclaje: casi una celda, para que dos
+  // partículas puedan acercarse sin que la nube se deshaga en una línea.
+  const warp = cell * 0.55;
+
+  for (let i = 0; i < columns; i += 1) {
+    for (let j = 0; j < rows; j += 1) {
+      if (particles.length >= count) break;
+      const jitterX = (rnd() - 0.5) * cellWidth * 0.95;
+      const jitterY = (rnd() - 0.5) * cellHeight * 0.95;
+      const homeX = (i + 0.5) * cellWidth + jitterX;
+      const homeY = (j + 0.5) * cellHeight + jitterY;
+      // El campo se deforma con dos ruidos de frecuencia distinta y sin
+      // tiempo: el dibujo de la nube es suyo, no del reloj.
+      const warpX = smoothNoise(homeX / (width * 0.5), homeY / (height * 0.5), 3.1) * warp;
+      const warpY = smoothNoise(homeX / (width * 0.5) + 7.7, homeY / (height * 0.5) + 1.3, 8.6) * warp;
+      const x = Math.min(width - 1, Math.max(1, homeX + warpX));
+      const y = Math.min(height - 1, Math.max(1, homeY + warpY));
+      // Cola larga: la mitad son granos, y de vez en cuando sale una que se ve
+      // desde lejos. Un tamaño único se lee como una trama.
+      const big = rnd();
+      const size = (0.35 + 1.9 * big * big) * Math.max(0.65, Math.min(2.4, cell * 0.32));
+      particles.push({
+        x,
+        y,
+        size,
+        // Sin sesgo hacia un lado: el color de cada partícula es suyo, y su
+        // vecina tiene otro.
+        tint: rnd(),
+        phase: rnd() * TAU,
+        drift: cell * (0.55 + 0.9 * rnd()),
+        twinkle: (0.5 + 1.6 * rnd()) / 1000,
+      });
+    }
+  }
+  return particles;
+}
+
+/** Lo que hay que pintar de una partícula en un instante. */
+export interface NebulaDotState {
+  x: number;
+  y: number;
+  radius: number;
+  /** 0 a 1, ya con la condensación aplicada. */
+  alpha: number;
+  /** Su sitio en la mezcla de colores, 0 a 1. */
+  tint: number;
+}
+
+/**
+ * Cuánto está condensada la nube: 0 entera, 1 convertida en la imagen.
+ * La curva arranca despacio y termina despacio — la nube se posa, no choca.
+ */
+export function condenseAmount(reveal: number): number {
+  const t = clamp01(reveal);
+  return t * t * (3 - 2 * t);
+}
+
+/** La presencia de una zona: 0 disuelta, 1 condensada. Lo que hace que haya
+ *  huecos con nada y grumos con todo, en vez de una nube uniforme. */
+export function presenceAt(x: number, y: number, timeMs: number): number {
+  const raw = smoothNoise(x / CLOUD_CELL_PX, y / CLOUD_CELL_PX, timeMs / CLOUD_CELL_MS);
+  // smoothstep: el centro de la zona está lleno, el borde se apaga del todo.
+  return clamp01((raw + 0.2) / 0.9);
+}
+
+/**
+ * El estado de una partícula en un instante, con la condensación ya aplicada.
+ *
+ * `reveal` va de 0 (nube entera) a 1 (convertida en la imagen): las partículas
+ * se van al centro, encogen y se apagan. El componente lo mueve con el reloj
+ * durante `NEBULA_CONDENSE_MS`.
+ */
+export function particleAt(
+  particle: NebulaParticle,
   width: number,
   height: number,
   timeMs: number,
-  wave: NebulaWave = NEBULA_WAVE,
-): number {
-  // Cubo, no cuadrado: media onda iluminada se lee como una niebla; la banda
-  // estrecha es la que se ve viajar.
-  const crest = (0.5 + 0.5 * Math.sin(wavePhase(x, y, width, height, timeMs, wave))) ** 3;
-  const breath = 1 + BREATH_AMPLITUDE * Math.sin((timeMs / 1000) * wave.breath);
-  const grain = 1 + GRAIN_AMPLITUDE * smoothNoise(x, y, timeMs);
-  return (wave.rest + wave.crest * crest) * breath * grain;
-}
+  reveal = 0,
+): NebulaDotState {
+  const [curlX, curlY] = nebulaCurl(particle.x, particle.y, timeMs);
+  let x = particle.x + curlX * particle.drift;
+  let y = particle.y + curlY * particle.drift;
 
-/** Los límites entre los que cae cualquier radio: lo que usa el lienzo para
- *  agrupar puntos del mismo tamaño y lo que comprueba la prueba. */
-export function dotRadiusBounds(wave: NebulaWave = NEBULA_WAVE): { min: number; max: number } {
+  // Un giro lento de toda la nube alrededor de su centro. Sin él cada punto
+  // vibra en su sitio y no hay nada que se lea como algo que fluye.
+  const angle =
+    SWIRL_RADIANS * Math.sin((timeMs / SWIRL_PERIOD_MS) * TAU + particle.phase * 0.15);
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const midX = width / 2;
+  const midY = height / 2;
+  const offX = x - midX;
+  const offY = y - midY;
+  x = midX + offX * cos - offY * sin;
+  y = midY + offX * sin + offY * cos;
+
+  // La mezcla de colores viaja por la nube: rojos y azules que se cruzan, no
+  // dos mitades.
+  const tintDrift =
+    smoothNoise(x / TINT_CELL_PX, y / TINT_CELL_PX, timeMs / TINT_CELL_MS) * TINT_DRIFT;
+  const tint = clamp01(particle.tint + tintDrift);
+
+  const presence = presenceAt(x, y, timeMs);
+  // Un brillo que aparece y se apaga: el parpadeo mueve el radio y la
+  // transparencia a la vez, que es lo que lo hace parecer luz.
+  const spark = 0.5 + 0.5 * smoothNoise(x / SPARK_CELL_PX, y / SPARK_CELL_PX, timeMs / SPARK_CELL_MS + particle.phase);
+  const life = 0.25 + 0.75 * spark;
+
+  const k = condenseAmount(reveal);
+  const pull = 0.92 * k;
+  x += (midX - x) * pull;
+  y += (midY - y) * pull;
+
   return {
-    min: wave.rest * (1 - BREATH_AMPLITUDE) * (1 - GRAIN_AMPLITUDE),
-    max: (wave.rest + wave.crest) * (1 + BREATH_AMPLITUDE) * (1 + GRAIN_AMPLITUDE),
+    x,
+    y,
+    radius: particle.size * (0.5 + 0.8 * presence) * (0.75 + 0.45 * life) * (1 - k),
+    alpha: presence * life * (1 - k),
+    tint,
   };
 }
 
 /**
- * El radio con la onda apagada (`prefers-reduced-motion`): todos los puntos
- * iguales. La trama se queda, la luz no — y el grano tampoco, porque sin onda
- * un punto un poco más grande no se lee como movimiento sino como una mancha.
+ * La nube con el movimiento apagado (`prefers-reduced-motion`): las mismas
+ * partículas, en su sitio de reposo, todas igual de encendidas. La forma
+ * irregular se queda; lo que no hay es viento.
  */
-export function stillRadius(wave: NebulaWave = NEBULA_WAVE): number {
-  return wave.rest;
+export function stillDot(particle: NebulaParticle): NebulaDotState {
+  return {
+    x: particle.x,
+    y: particle.y,
+    radius: particle.size,
+    alpha: 0.62,
+    tint: particle.tint,
+  };
 }
 
-export interface NebulaDot {
-  x: number;
-  y: number;
-}
-
-/** Los centros de los puntos que cubren la caja, medio paso desde el borde. */
-export function dotGrid(
-  width: number,
-  height: number,
-  spacing: number = NEBULA_WAVE.spacing,
-): NebulaDot[] {
-  const dots: NebulaDot[] = [];
-  if (!(spacing >= 1) || !(width > 0) || !(height > 0)) return dots;
-  const columns = Math.floor(width / spacing);
-  const rows = Math.floor(height / spacing);
-  for (let i = 0; i < columns; i += 1) {
-    for (let j = 0; j < rows; j += 1) {
-      dots.push({ x: spacing * (i + 0.5), y: spacing * (j + 0.5) });
-    }
-  }
-  return dots;
-}
+// ── La caja, el movimiento y los fotogramas ─────────────────────────────────
 
 /** «16:9» → 1,77…; lo que no sea una proporción, `null`. */
 export function parseAspect(value: unknown): number | null {
@@ -258,8 +413,8 @@ export function requestedAspect(args: unknown, fallback = 1): number {
   return fallback;
 }
 
-/** La caja de la espera: el rectángulo del aspecto pedido, lo más grande que
- *  quepa en el hueco y nunca una estampa. */
+/** La caja de la espera y de la imagen: el rectángulo del aspecto pedido, lo
+ *  más grande que quepa en el hueco y nunca una estampa. */
 export function boxFor(
   aspect: number,
   maxWidth: number,
@@ -294,7 +449,7 @@ export interface NebulaConditions {
 
 /**
  * Con la pestaña oculta o la caja fuera de la vista no se pinta ni un
- * fotograma; con `prefers-reduced-motion` queda la trama quieta, sin onda.
+ * fotograma; con `prefers-reduced-motion` queda la nube quieta, sin viento.
  */
 export function nebulaMotion(conditions: NebulaConditions): NebulaMotion {
   if (!conditions.visible || !conditions.onScreen) return 'idle';
