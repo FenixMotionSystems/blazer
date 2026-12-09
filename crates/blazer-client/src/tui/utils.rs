@@ -101,6 +101,8 @@ pub enum SyncCommand {
     Goal,
     ComputerUse,
     Browser,
+    /// Code mode: the session's `run_script` door (`/tools script`).
+    Script,
     Sk,
     Exa,
     Help,
@@ -491,6 +493,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Browser),
+    },
+    // Code mode (`run_script`, 08-12). Off by default and the session's, like
+    // the two above: a model that writes a script well is not every model, and
+    // this is the switch that says which one gets the door.
+    CommandSpec {
+        name: "script",
+        short: "scr",
+        aliases: &[],
+        desc: "cmddesc-script",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Script),
     },
     CommandSpec {
         name: "exa",
@@ -1931,6 +1946,7 @@ mod command_wiring_tests {
                             | SyncCommand::Goal
                             | SyncCommand::ComputerUse
                             | SyncCommand::Browser
+                            | SyncCommand::Script
                             | SyncCommand::Sk
                             | SyncCommand::Exa
                             | SyncCommand::Help

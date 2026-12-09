@@ -663,11 +663,11 @@ mod tests {
             "it starts on, so a click that does nothing is visible"
         );
 
-        let (x, y) = point_at(&app, 3);
+        let (x, y) = point_at(&app, 4);
         assert!(app.handle_modal_hover(x, y));
-        assert_eq!(tools_selected(&app), 3, "row 3 is the thinking switch");
+        assert_eq!(tools_selected(&app), 4, "row 4 is the thinking switch");
 
-        let (x, y) = point_at(&app, 3);
+        let (x, y) = point_at(&app, 4);
         app.handle_click(x, y);
         app.answer_pending_modal_click().await;
         assert!(

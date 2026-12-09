@@ -915,6 +915,7 @@ tools-state-off = off
 tools-line = { $mark } { $label } — { $state }
 tools-label-computer-use = Computer-use (mouse, keyboard, screenshots)
 tools-label-browser = Browser (Chromium)
+tools-label-script = Code mode (run_script)
 tools-label-extras = Connectors (YouTube)
 tools-label-thinking = Thinking block
 tools-label-coauthor = Sign commits as Blazer
@@ -1194,6 +1195,8 @@ cmd-rename-save-failed = Could not save the title: { $error }
 cmd-rename-open-failed = Could not open the session: { $error }
 cmd-browser-disabled = Browser OFF in this session.
 cmd-browser-enabled = Browser ON in this session (browser_open, browser_screenshot, browser_click, …). Forgotten when the session closes.
+cmd-script-disabled = Code mode OFF in this session.
+cmd-script-enabled = Code mode ON in this session: the model may write a script (#) whose calls to the tools each keep their own permission. Forgotten when the session closes.
 cmd-exa-key-deleted = Exa key deleted.
 cmd-exa-key-saved = Exa key saved ({ $mask }). Applies on the next turn.
 cmd-exa-key-save-failed = Could not save the Exa key: { $error }
@@ -1421,6 +1424,7 @@ cmd-goal-usage = usage: /goal <objective>
 cmddesc-agents = Manage agent profiles (create / delete / list)
 cmddesc-computer-use = Toggle computer-use tools (screenshot, mouse, keyboard)
 cmddesc-browser = Toggle browser tools (headed Chromium automation)
+cmddesc-script = Toggle code mode: the model writes a script that calls the tools (run_script)
 cmddesc-exa = Configure the Exa API key (web search)
 cmddesc-context = View/declare the active model's context (tokens)
 cmddesc-usage = Spend, subscription windows and context used
@@ -1635,14 +1639,32 @@ help-cmd-tools-summary = The tool switches, in one panel.
 help-cmd-tools-detail =
     `/tools` gathers the switches that used to be loose orders:
     `/tools computer-use` (also `/computer-use`) turns mouse, keyboard and
-    screenshots on or off; `/tools browser` (also `/browser`) the browser.
-    Those two belong to the session you are in: every session starts with them
+    screenshots on or off; `/tools browser` (also `/browser`) the browser;
+    and `/tools script` (also `/script`, `/scr`) code mode, a JavaScript
+    snippet that calls the tools one at a time. Those three belong to the
+    session you are in: every session starts with them
     off, they change only for it, and closing it forgets them (nothing is
     written down). `/tools extras` (also `/extras`) keeps the connectors
     (YouTube); `/tools thinking` (also `/thinking`) the thinking block; and
     `/tools coauthor` (also `/coauthor`) signing commits as Blazer, which is
     saved with the session. With no argument it opens the panel, where Enter
     flips them; a bare `/tools` sends nothing to the model.
+
+help-cmd-script-title = /script, /scr
+help-cmd-script-summary = Turn code mode (the `run_script` tool) on or off in this session.
+help-cmd-script-detail =
+    With code mode on, the model may call `run_script`: a piece of JavaScript
+    where every Blazer tool is an async function with its own name and its own
+    arguments (`await read_file(...)`, `await grep(...)`). The snippet
+    chains steps without coming back to the model, and returns only what
+    matters. Every call it makes goes through the same permission as a normal
+    call, and the screen shows the calls, not the code. Inside there is no
+    `ask_user`, `switch_mode`, `propose_plan`, no sub-agents, no swarm and no
+    `run_script`; a script gets at most 200 calls and 10 minutes. It starts
+    off, because a model writes a snippet well or badly and it is worth
+    measuring with each one first; `/script` with no argument says how it
+    stands, `/script on` and `/script off` change it, and it is in the
+    `/tools` panel too. It belongs to the session: closing it forgets it.
 
 help-cmd-coauthor-title = /coauthor
 help-cmd-coauthor-summary = Sign commits as Blazer (on by default).

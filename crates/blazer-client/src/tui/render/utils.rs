@@ -621,6 +621,25 @@ fn with_message_snippet(row: String, args: &serde_json::Value) -> String {
 }
 
 pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
+    // Code mode: the row says how much code it is and where it starts, never
+    // the whole script — the person reads the calls it makes, one row each,
+    // and the code itself is not what they are being asked about.
+    if let Some(code) = args.get("code").and_then(|v| v.as_str()) {
+        let lines = code.lines().count().max(1);
+        let first = code
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(56)
+            .collect::<String>();
+        return if first.is_empty() {
+            format!("{lines} lines of JavaScript")
+        } else {
+            format!("{lines} lines of JavaScript · {first}…")
+        };
+    }
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         match args.get("description").and_then(|v| v.as_str()) {
             Some(description) if !description.is_empty() => {

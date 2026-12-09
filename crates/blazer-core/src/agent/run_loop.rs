@@ -155,7 +155,7 @@ fn drop_refused_media_in(messages: &mut [ChatMessage]) -> Vec<(String, String)> 
 /// request as permission to run, so a refused call must never be sent as one.
 /// The person may have watched the call stream in, so the row it gets is
 /// marked as not run rather than left reading as ok.
-async fn announce_not_run(
+pub(super) async fn announce_not_run(
     event_tx: &mpsc::Sender<AgentMessage>,
     tool_id: &str,
     tool_name: &str,
@@ -481,7 +481,7 @@ fn request_body_over_ceiling(body_bytes: u64, ceiling: u64) -> bool {
 }
 
 /// Image and video generation share one flow; this names which one a call is.
-fn generation_kind(tool: &ToolType) -> Option<blazer_common::generation::GenerationKind> {
+pub(super) fn generation_kind(tool: &ToolType) -> Option<blazer_common::generation::GenerationKind> {
     match tool {
         ToolType::GenerateImage => Some(blazer_common::generation::GenerationKind::Image),
         ToolType::GenerateVideo => Some(blazer_common::generation::GenerationKind::Video),
@@ -3296,555 +3296,37 @@ impl Agent {
                         }
                     }
 
-                    // Hard guardrails run before ANY approval logic, so no mode
-                    // and no subagent shortcut can get past them: the call is
-                    // refused outright and the model is told why.
-                    let guard_ctx = crate::tools::guardrails::GuardContext::for_workspace(
-                        self.workspace_dir.as_deref(),
-                    );
-                    let guarded = crate::tools::guardrails::hard_block_reason(
-                        &tool_type,
-                        &call.arguments,
-                        &guard_ctx,
-                    )
-                    .or_else(|| {
-                        // Git that would lose work never runs in the shell, in
-                        // any mode: the git tool saves a recovery point first,
-                        // and the shell does not. It used to be consulted only
-                        // in YOLO, so `auto` ran `git reset --hard` with no
-                        // backup at all (report of lot 102, §5.8).
-                        crate::tools::guardrails::loses_work_in_shell(
-                            &tool_type,
-                            &call.arguments,
-                        )
-                        .map(|sub| {
-                            format!(
-                                "`git {sub}` by shell must go through the git tool, which saves a recovery point first. Call the git tool with subcommand \"{sub}\" instead of running it in the shell."
-                            )
-                        })
-                    });
-                    // The person's own rules (~/.blazer/permissions.json and the
-                    // project's .blazer/permissions.json). Read on every call so an
-                    // edit takes effect without restarting anything.
-                    let rule_verdict =
-                        blazer_common::permission_rules::PermissionRules::load_effective(
-                            self.workspace_dir.as_deref(),
-                        )
-                        .evaluate(
-                            &tool_type,
-                            &call.arguments,
-                            &blazer_common::permission_rules::RuleContext {
-                                workspace_root: self.workspace_dir.clone(),
-                            },
-                        );
-                    let rule_denied = match &rule_verdict {
-                        blazer_common::permission_rules::RuleVerdict::Deny(rule) => Some(format!(
-                            "Blocked by the person's permission rule `{rule}` (deny list in permissions.json). Do not retry it: take another route, or tell the person what you needed and why."
-                        )),
-                        _ => None,
-                    };
-                    if let Some(reason) = guarded.or(rule_denied).or_else(|| {
-                        self.blocked_tool_reason(&tool_type, &call.name, &call.arguments)
-                    }) {
-                        let _ = self
-                            .event_tx
-                            .send(AgentMessage::ToolCompleted {
-                                tool_id: tool_id.clone(),
-                                result: ToolResult {
-                                    success: false,
-                                    output: String::new(),
-                                    error: Some(reason.clone()),
-                                },
-                            })
-                            .await;
-                        self.record_tool_outcome(
-                            &mut tool_results_block,
-                            &call.name,
-                            &format!("Error: {reason}"),
-                            native_call_id.as_deref(),
-                        )
+                    // Every call goes through the one door: the hard
+                    // guardrails, the person's rules, the tools a session
+                    // blocks, the risk of the shell line or of where a write
+                    // lands, a child's policy and its reviewer, the `auto`
+                    // reviewer, and whether a person has to be asked. Code mode
+                    // calls the same gate for the calls a script makes
+                    // (`super::gate`), so the sequence cannot drift.
+                    let gate = self
+                        .gate_tool_call(&tool_type, &call.name, &call.arguments, doom_loop_detected)
                         .await;
-                        continue;
-                    }
-
-                    // A paid generation that cannot run (no prompt, an unreadable
-                    // input, a model that cannot do it, no key) is the model's
-                    // to fix: say so now, before asking anyone to approve it.
-                    if let Some(kind) = generation_kind(&tool_type) {
-                        if let Err(reason) = crate::tools::generate::preflight(
-                            kind,
-                            &call.arguments,
-                            self.workspace_dir.as_deref(),
-                        )
-                        .await
-                        {
-                            let _ = self
-                                .event_tx
-                                .send(AgentMessage::ToolCompleted {
-                                    tool_id: tool_id.clone(),
-                                    result: ToolResult {
-                                        success: false,
-                                        output: String::new(),
-                                        error: Some(reason.clone()),
-                                    },
-                                })
-                                .await;
-                            self.record_tool_outcome(
-                                &mut tool_results_block,
-                                &call.name,
-                                &format!("Error: {reason}"),
-                                native_call_id.as_deref(),
-                            )
+                    if gate.refusal.is_some() {
+                        gate.announce_refusal(&self.event_tx, &tool_id, &call.name, &call.arguments)
                             .await;
-                            continue;
-                        }
-                    }
-
-                    // What the server says about the tool this `mcp_call`
-                    // names, resolved once: the mode and the person's rules
-                    // are applied to what the call really is.
-                    let mcp_kind = self.mcp_call_kind(&tool_type, &call.arguments);
-                    let requires_approval = !self
-                        .allows_tool_without_host_approval_with(&tool_type, mcp_kind)
-                        || doom_loop_detected;
-                    let mut approval_origin = if requires_approval {
-                        "pending_user_approval".to_string()
-                    } else {
-                        format!("autoapproved_by_mode:{}", self.permission_mode.as_str())
-                    };
-                    let tool_request_args = if tool_type == ToolType::McpCall {
-                        self.resolve_mcp_call(&call.arguments)
-                            .map(|resolved| resolved.as_tool_request_args())
-                            .unwrap_or_else(|_| call.arguments.clone())
-                    } else {
-                        call.arguments.clone()
-                    };
-
-                    // TEMP DIAGNOSTIC: the agent builder's "Instrucciones" field
-                    // sometimes stays empty though the model claims it set it.
-                    // Log which keys actually arrived server-side + the parsed
-                    // instructions length so we can tell if the parser dropped it
-                    // (→ server) or the client fails to apply it (→ web). Logged
-                    // at warn so it shows regardless of RUST_LOG level. Remove
-                    // once the root cause is pinned.
-                    if call.name == "update_agent_draft" {
-                        let keys: Vec<String> = tool_request_args
-                            .as_object()
-                            .map(|o| o.keys().cloned().collect())
+                        let record = gate
+                            .refusal
+                            .as_ref()
+                            .map(|refusal| refusal.record.clone())
                             .unwrap_or_default();
-                        let instructions_len = tool_request_args
-                            .get("instructions")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.len());
-                        // target = "blazer_server" so it shows under the log
-                        // filter that's actually enabled on the deployment
-                        // (blazer_core is filtered out by RUST_LOG).
-                        tracing::warn!(
-                            target: "blazer_server",
-                            keys = ?keys,
-                            instructions_len = ?instructions_len,
-                            "update_agent_draft args received (diagnostic)"
-                        );
-                    }
-
-                    // Risk-graded approval for command-running tools, and for
-                    // file writes that leave the working folder (P3). The
-                    // classifier decides by what each piece does and where;
-                    // `decision_for` is the mode × level matrix.
-                    //
-                    // Lote 114, §5.3 — the tools whose text is a shell line are
-                    // all graded, not just `bash`: `workspace_exec`, which runs
-                    // on the person's machine in the TUI, and the supershell's
-                    // keystrokes, which run when the Enter lands. The web
-                    // chat's `workspace_exec` is the runner's bubblewrap and
-                    // approves everything on purpose, so it keeps no level.
-                    let cwd_arg = tool_request_args
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .map(std::path::PathBuf::from);
-                    let shell_level = match tool_type {
-                        ToolType::Bash => Some(crate::tools::classify_bash_command_in(
-                            tool_request_args
-                                .get("command")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(""),
-                            self.workspace_dir.as_deref(),
-                            cwd_arg.as_deref(),
-                        )),
-                        ToolType::WorkspaceExec
-                            if !self.tool_executor.runs_in_the_server_jail() =>
-                        {
-                            // `cwd` here is relative to the workspace root.
-                            let cwd = cwd_arg.as_deref().map(|cwd| {
-                                match self.workspace_dir.as_deref() {
-                                    Some(root) if cwd.is_relative() => root.join(cwd),
-                                    _ => cwd.to_path_buf(),
-                                }
-                            });
-                            Some(crate::tools::classify_bash_command_in(
-                                tool_request_args
-                                    .get("command")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(""),
-                                self.workspace_dir.as_deref(),
-                                cwd.as_deref(),
-                            ))
-                        }
-                        // Keystrokes into a live terminal, not a command: the
-                        // line is whatever was typed before this write plus
-                        // this write, and it only runs if the Enter is in it.
-                        // `None` when nothing runs (a partial line, the answer
-                        // to a question the shell is asking).
-                        ToolType::SuperShellWrite => {
-                            crate::tools::supershell::write_risk(
-                                tool_request_args
-                                    .get("shell_id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(""),
-                                tool_request_args
-                                    .get("text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(""),
-                                tool_request_args
-                                    .get("submit")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(true),
-                                self.workspace_dir.as_deref(),
-                            )
-                            .await
-                        }
-                        _ => None,
-                    };
-                    // The risk level of this call, before anything decides what
-                    // to do with it: the shell's classification, and where a
-                    // file write lands (P3).
-                    let writes_outside_the_project =
-                        crate::tools::guardrails::writes_outside_workspace(
-                            &tool_type,
-                            &tool_request_args,
-                            &guard_ctx,
-                        );
-                    let level = match &shell_level {
-                        Some(level) => Some(level.clone()),
-                        // One question, asked in one place: `file_write_risk`
-                        // is also what the permission matrix asks, so the two
-                        // can never disagree about which tools get a level.
-                        None => crate::tools::guardrails::file_write_risk(
-                            &tool_type,
-                            &tool_request_args,
-                            &guard_ctx,
-                        ),
-                    };
-                    // Lote 75, tarea 4, and lote 87 — a child never asks the
-                    // person, and what it may do with nobody's permission is
-                    // decided in one place (`subagent_policy`): the list it may
-                    // run, the reviewer its coordinator inherited for anything
-                    // off that list, and a refusal with a reason for the fixed
-                    // ones. No profile, rule or parent mode routes around it,
-                    // and the coordinator is told.
-                    //
-                    // The review happens HERE and not in the mode matrix
-                    // below: a child runs at the ceiling (`auto`), so the
-                    // matrix would answer `Review` and ask the person's three
-                    // questions. A child's action is measured against its
-                    // brief, one question, and a reviewer that cannot answer
-                    // fails closed on the child.
-                    let mut judged_by_the_reviewer = false;
-                    if self.is_subagent {
-                        // The person's own `allow` rules vouch for a child too
-                        // (lote 87, tarea 3): a connector is not on the child's
-                        // list, so a rule that lets their own turn call it is
-                        // the only thing that lets a child call it as well.
-                        let allowed_by_person = matches!(
-                            rule_verdict,
-                            blazer_common::permission_rules::RuleVerdict::Allow(_)
-                        );
-                        // Two doors are older than the reviewer and neither is
-                        // its business: an `ask` rule of the person's (they said
-                        // they want to be asked, so the child is refused and the
-                        // coordinator told, never quietly reviewed) and a
-                        // connector whose card always asks. The fixed door
-                        // below refuses both with `NeedsThePerson`.
-                        let the_person_speaks_first = matches!(
-                            rule_verdict,
-                            blazer_common::permission_rules::RuleVerdict::Ask(_)
-                        ) || mcp_kind == super::McpCallKind::AlwaysAsk;
-                        match super::subagent_policy::verdict(
-                            &tool_type,
-                            level.as_ref(),
-                            writes_outside_the_project,
-                            self.parent_permission_mode.as_ref(),
-                            allowed_by_person,
-                        ) {
-                            super::subagent_policy::Verdict::Pass => {}
-                            super::subagent_policy::Verdict::Review if !the_person_speaks_first => {
-                                match self.review_within_the_brief(&call.name, &tool_request_args).await {
-                                    crate::reviewer::ReviewOutcome::Allow { origin } => {
-                                        approval_origin = origin;
-                                        judged_by_the_reviewer = true;
-                                    }
-                                    crate::reviewer::ReviewOutcome::Block { reason } => {
-                                        // Not run, and said so: the child gets
-                                        // the reviewer's words as the tool's
-                                        // result, so it can find a way that
-                                        // stays inside its brief.
-                                        announce_not_run(
-                                            &self.event_tx,
-                                            &tool_id,
-                                            &call.name,
-                                            &call.arguments,
-                                            &reason,
-                                        )
-                                        .await;
-                                        self.record_tool_outcome(
-                                            &mut tool_results_block,
-                                            &call.name,
-                                            &format!("Error: {reason}"),
-                                            native_call_id.as_deref(),
-                                        )
-                                        .await;
-                                        self.report_refusal_to_coordinator(
-                                            &call.name,
-                                            &call.arguments,
-                                            &super::subagent_policy::Refusal::ReviewerUnavailable,
-                                        );
-                                        continue;
-                                    }
-                                    crate::reviewer::ReviewOutcome::AskPerson => {
-                                        // Only reached when the reviewer is
-                                        // absent, failed, or escalated after
-                                        // too many blocks. A child has nobody
-                                        // to escalate to: refused, on the child.
-                                        let refusal = super::subagent_policy::Refusal::ReviewerUnavailable;
-                                        let reason = refusal.reason().to_string();
-                                        announce_not_run(
-                                            &self.event_tx,
-                                            &tool_id,
-                                            &call.name,
-                                            &call.arguments,
-                                            &reason,
-                                        )
-                                        .await;
-                                        self.record_tool_outcome(
-                                            &mut tool_results_block,
-                                            &call.name,
-                                            &format!("Error: {reason}"),
-                                            native_call_id.as_deref(),
-                                        )
-                                        .await;
-                                        self.report_refusal_to_coordinator(
-                                            &call.name,
-                                            &call.arguments,
-                                            &refusal,
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                            super::subagent_policy::Verdict::Review => {}
-                            super::subagent_policy::Verdict::Refuse(refusal) => {
-                                let reason = refusal.reason().to_string();
-                                announce_not_run(
-                                    &self.event_tx,
-                                    &tool_id,
-                                    &call.name,
-                                    &call.arguments,
-                                    &reason,
-                                )
-                                .await;
-                                self.record_tool_outcome(
-                                    &mut tool_results_block,
-                                    &call.name,
-                                    &format!("Error: {reason}"),
-                                    native_call_id.as_deref(),
-                                )
-                                .await;
-                                self.report_refusal_to_coordinator(
-                                    &call.name,
-                                    &call.arguments,
-                                    &refusal,
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    let risk_decision = if judged_by_the_reviewer {
-                        // The reviewer spoke for this call: the matrix does not
-                        // get a second say, or a child's allowed action would
-                        // come back as a person's question.
-                        Some(crate::tools::Decision::Pass)
-                    } else {
-                        level.as_ref().map(|level| {
-                            // §5.6 — `auto` with no reviewer asks what it cannot
-                            // have reviewed, the row `edit` has for that level.
-                            if self.action_reviewer.is_some() {
-                                crate::tools::decision_for(level.clone(), &self.permission_mode)
-                            } else {
-                                crate::tools::decision_without_a_reviewer(
-                                    level.clone(),
-                                    &self.permission_mode,
-                                )
-                            }
-                        })
-                    };
-                    // P4 — the `auto`-mode reviewer. The matrix answered
-                    // `Decision::Review` for a High action in `auto`; here it
-                    // becomes `Pass` when the reviewer allowed it, `Ask`
-                    // (escalated after too many blocks, or the reviewer failed
-                    // closed), or the turn stops here and the model receives the
-                    // block reason as the tool's result. A host with no reviewer
-                    // never gets here: `decision_without_a_reviewer` already
-                    // answered `Ask` for that cell (§5.6). The person's own
-                    // rules speak first: an allow vouches for the action, an ask
-                    // goes straight to them — the reviewer only judges what
-                    // nobody has ruled on.
-                    let risk_decision = match risk_decision {
-                        Some(crate::tools::Decision::Review) => match &rule_verdict {
-                            blazer_common::permission_rules::RuleVerdict::Allow(rule) => {
-                                approval_origin = format!("autoapproved_by_rule:{rule}");
-                                Some(crate::tools::Decision::Pass)
-                            }
-                            blazer_common::permission_rules::RuleVerdict::Ask(_) => {
-                                Some(crate::tools::Decision::Ask)
-                            }
-                            _ => match self.auto_review(&call.name, &tool_request_args).await {
-                                crate::reviewer::ReviewOutcome::Allow { origin } => {
-                                    approval_origin = origin;
-                                    Some(crate::tools::Decision::Pass)
-                                }
-                                crate::reviewer::ReviewOutcome::Block { reason } => {
-                                    // Not run, and said so: the screen gets the
-                                    // row, the model gets the reason to find
-                                    // another path.
-                                    let detail = format!("Error: {reason}");
-                                    announce_not_run(
-                                        &self.event_tx,
-                                        &tool_id,
-                                        &call.name,
-                                        &call.arguments,
-                                        &detail,
-                                    )
-                                    .await;
-                                    self.record_tool_outcome(
-                                        &mut tool_results_block,
-                                        &call.name,
-                                        &detail,
-                                        native_call_id.as_deref(),
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                crate::reviewer::ReviewOutcome::AskPerson => {
-                                    // A child has nobody to escalate to: a
-                                    // reviewer that does not answer fails
-                                    // closed on the CHILD, with a reason it can
-                                    // act on, never on the person.
-                                    if self.is_subagent {
-                                        let refusal = super::subagent_policy::Refusal::ReviewerUnavailable;
-                                        let reason = refusal.reason().to_string();
-                                        announce_not_run(
-                                            &self.event_tx,
-                                            &tool_id,
-                                            &call.name,
-                                            &call.arguments,
-                                            &reason,
-                                        )
-                                        .await;
-                                        self.record_tool_outcome(
-                                            &mut tool_results_block,
-                                            &call.name,
-                                            &format!("Error: {reason}"),
-                                            native_call_id.as_deref(),
-                                        )
-                                        .await;
-                                        self.report_refusal_to_coordinator(
-                                            &call.name,
-                                            &call.arguments,
-                                            &refusal,
-                                        );
-                                        continue;
-                                    }
-                                    Some(crate::tools::Decision::Ask)
-                                }
-                            },
-                        },
-                        other => other,
-                    };
-                    let risk_warning = match &level {
-                        Some(level) => crate::tools::risk_warning(level.clone()),
-                        None => None,
-                    };
-                    let critical_shell =
-                        shell_level == Some(crate::tools::RiskLevel::Critical);
-                    let by_mode = risk_decision
-                        .map(|decision| decision != crate::tools::Decision::Pass)
-                        .unwrap_or_else(|| {
-                            !self.allows_tool_without_host_approval_with(&tool_type, mcp_kind)
-                        });
-                    let mcp_always_asks = mcp_kind == super::McpCallKind::AlwaysAsk;
-                    let requires_approval = super::approval_with_rules(
-                        by_mode,
-                        &rule_verdict,
-                        super::always_requires_approval(&tool_type)
-                            || critical_shell
-                            || mcp_always_asks,
-                    ) || doom_loop_detected;
-                    let rule_asks = matches!(
-                        rule_verdict,
-                        blazer_common::permission_rules::RuleVerdict::Ask(_)
-                    );
-                    if !requires_approval && !doom_loop_detected {
-                        if let blazer_common::permission_rules::RuleVerdict::Allow(rule) =
-                            &rule_verdict
-                        {
-                            if by_mode {
-                                approval_origin = format!("autoapproved_by_rule:{rule}");
-                            }
-                        }
-                    }
-
-                    // A subagent has nobody to ask: its approvals used to be
-                    // auto-granted, which let critical bash and always-ask
-                    // tools through unseen. Anything that genuinely needs a
-                    // human is refused and sent back to the parent instead.
-                    let needs_human = super::always_requires_approval(&tool_type)
-                        || mcp_always_asks
-                        || risk_decision
-                            .is_some_and(|decision| decision != crate::tools::Decision::Pass)
-                            && !matches!(
-                                rule_verdict,
-                                blazer_common::permission_rules::RuleVerdict::Allow(_)
-                            )
-                        || rule_asks;
-                    if self.is_subagent && needs_human {
-                        // The same door as the fixed list: one sentence and one
-                        // notice. A `Review` (the matrix's answer for `High`), a
-                        // rule that asks, or a tool that always asks all mean a
-                        // person's yes, and a child has nobody to ask.
-                        let refusal = super::subagent_policy::Refusal::NeedsThePerson;
-                        let reason = refusal.reason().to_string();
-                        announce_not_run(
-                            &self.event_tx,
-                            &tool_id,
-                            &call.name,
-                            &call.arguments,
-                            &reason,
-                        )
-                        .await;
                         self.record_tool_outcome(
                             &mut tool_results_block,
                             &call.name,
-                            &format!("Error: {reason}"),
+                            &record,
                             native_call_id.as_deref(),
                         )
                         .await;
-                        self.report_refusal_to_coordinator(
-                            &call.name,
-                            &call.arguments,
-                            &refusal,
-                        );
                         continue;
                     }
+                    let requires_approval = gate.requires_approval;
+                    let mut approval_origin = gate.approval_origin;
+                    let tool_request_args = gate.tool_request_args;
+                    let risk_warning = gate.risk_warning;
 
                     // What a setting change would do, before the question:
                     // the card paints the diff, and the person answers what
@@ -4212,6 +3694,10 @@ impl Agent {
                         } else {
                             "Error: MCP is not configured for this agent run.".to_string()
                         }
+                    } else if tool_type == ToolType::RunScript {
+                        // Code mode: the script engine, with every call a
+                        // script makes answered through the same gate above.
+                        self.run_script_tool(&tool_id, &call.arguments).await
                     } else if tool_type == ToolType::SubAgent {
                         self.handle_subagent_call(&call.arguments).await
                     } else if tool_type == ToolType::SubAgentInject {

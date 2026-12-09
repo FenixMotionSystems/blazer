@@ -62,6 +62,15 @@ portable-pty = "0.9"
 # Async traits
 async-trait = "0.1"
 
+# Code mode (`run_script`, 08-12): QuickJS inside the binary, built from the C
+# sources in `rquickjs-sys` — no system library, so Windows needs nothing
+# installed either. Features kept to the minimum the design allows: `futures`
+# for the async functions a script calls, and neither `loader` (no `import`)
+# nor `dyn-load` (no shared libraries). `std` is what a normal build of the
+# crate gets; `parallel` makes the runtime `Send`, and it is not here on
+# purpose: the engine runs on a thread of its own (`tools/script.rs`).
+rquickjs = { version = "0.15", default-features = false, features = ["std", "futures"] }
+
 [features]
 # The connectors are extras, not core: on by default, off with
 # `--no-default-features` (calls then answer "built without extras").

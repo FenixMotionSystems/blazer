@@ -915,6 +915,7 @@ tools-state-off = apagado
 tools-line = { $mark } { $label } — { $state }
 tools-label-computer-use = Computer-use (ratón, teclado, capturas)
 tools-label-browser = Navegador (Chromium)
+tools-label-script = Modo código (run_script)
 tools-label-extras = Conectores (YouTube)
 tools-label-thinking = Bloque de pensamiento
 tools-label-coauthor = Firmar commits como Blazer
@@ -1194,6 +1195,8 @@ cmd-rename-save-failed = No se pudo guardar el título: { $error }
 cmd-rename-open-failed = No se pudo abrir la sesión: { $error }
 cmd-browser-disabled = Navegador DESACTIVADO en esta sesión.
 cmd-browser-enabled = Navegador ACTIVADO en esta sesión (browser_open, browser_screenshot, browser_click, …). Se olvida al cerrarla.
+cmd-script-disabled = Modo código DESACTIVADO en esta sesión.
+cmd-script-enabled = Modo código ACTIVADO en esta sesión: el modelo puede escribir un script (run_script) cuyas llamadas a las herramientas conservan cada una su permiso. Se olvida al cerrarla.
 cmd-exa-key-deleted = Exa key borrada.
 cmd-exa-key-saved = Exa key guardada ({ $mask }). Aplica en el próximo turno.
 cmd-exa-key-save-failed = No se pudo guardar la Exa key: { $error }
@@ -1422,6 +1425,7 @@ cmd-goal-usage = uso: /goal <objetivo>
 cmddesc-agents = Gestionar agent profiles (crear / borrar / listar)
 cmddesc-computer-use = Toggle computer-use tools (screenshot, mouse, keyboard)
 cmddesc-browser = Toggle browser tools (headed Chromium automation)
+cmddesc-script = Activa el modo código: el modelo escribe un script que llama a las herramientas (run_script)
 cmddesc-exa = Configurar la API key de Exa (web search)
 cmddesc-context = Ver/declarar el contexto (tokens) del modelo activo
 cmddesc-usage = Gasto, ventanas de suscripción y contexto usado
@@ -1635,14 +1639,32 @@ help-cmd-tools-summary = Los interruptores de herramientas, en un panel.
 help-cmd-tools-detail =
     `/tools` junta los interruptores que estaban en órdenes sueltas:
     `/tools computer-use` (también `/computer-use`) enciende o apaga ratón,
-    teclado y capturas; `/tools browser` (también `/browser`) el navegador.
-    Esos dos son de la sesión en la que estás: cada una arranca con ellos
+    teclado y capturas; `/tools browser` (también `/browser`) el navegador;
+    y `/tools script` (también `/script`, `/scr`) el modo código, un guion de
+    JavaScript que llama a las herramientas una a una. Esos tres son de la
+    sesión en la que estás: cada una arranca con ellos
     apagados, se cambian solo para ella y al cerrarla se olvidan (no se guardan
     en ningún sitio). `/tools extras` (también `/extras`) sigue con los
     conectores (YouTube); `/tools thinking` (también `/thinking`) el bloque de
     pensamiento; y `/tools coauthor` (también `/coauthor`) la firma de commits
     como Blazer, que sí se guarda con la sesión. Sin argumentos abre el panel,
     donde se cambian con Enter; una `/tools` sola no manda nada al modelo.
+
+help-cmd-script-title = /script, /scr
+help-cmd-script-summary = Encender o apagar el modo código (la herramienta `run_script`) en esta sesión.
+help-cmd-script-detail =
+    Con el modo código encendido, el modelo puede llamar a `run_script`: un
+    trozo de JavaScript donde cada herramienta de Blazer es una función
+    asíncrona con su nombre y sus argumentos (`await read_file(...)`,
+    `await grep(...)`). El guion encadena pasos sin volver al modelo y solo
+    devuelve lo que importa. Cada llamada del guion pasa por el mismo permiso
+    que una llamada normal, y en pantalla se ven las llamadas, no el código.
+    Dentro no existen `ask_user`, `switch_mode`, `propose_plan`, los
+    subagentes, el enjambre ni `run_script`; el guion tiene un tope de 200
+    llamadas y 10 minutos. Viene apagado, porque un modelo escribe un guion
+    bien o mal y conviene medirlo antes con cada uno; `/script` sin argumento
+    dice cómo está, `/script on` y `/script off` lo cambian, y también está en
+    el panel de `/tools`. Es de la sesión: al cerrarla se olvida.
 
 help-cmd-coauthor-title = /coauthor
 help-cmd-coauthor-summary = Firmar los commits como Blazer (encendido por defecto).

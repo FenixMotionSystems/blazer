@@ -74,6 +74,12 @@ use helpers::{
 };
 pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
+/// Code mode's half of `run_script`: the calls a script makes, answered through
+/// the gate.
+mod code_mode;
+/// The one door every tool call goes through: rules, guardrails, the risk
+/// matrix, the reviewers and the question. Shared by the loop and by code mode.
+mod gate;
 mod ledger_hook;
 mod run_loop;
 mod subagent_policy;
@@ -15429,6 +15435,7 @@ mod subagent_relay_identity_tests {
             .session_tools(crate::tools::SessionTools {
                 browser: true,
                 computer_use: false,
+                run_script: false,
             })
             .build(event_tx)
             .expect("the parent agent builds");

@@ -140,6 +140,9 @@ fn default_prompt_tools_for(
         .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
         .filter(|tool| !is_computer_use_tool(tool) || switches.computer_use)
         .filter(|tool| !is_browser_tool(tool) || switches.browser)
+        // Code mode is off by default: a model writes a script well or badly,
+        // and the switch is how somebody decides which one gets the door.
+        .filter(|tool| **tool != ToolType::RunScript || switches.run_script)
         // Offering a tool that can only answer "this runtime has no RAG" wastes
         // a turn; the TUI in direct mode has none at all.
         .filter(|tool| !is_knowledge_tool(tool) || is_knowledge_search_available())
@@ -308,6 +311,9 @@ fn should_expose_in_prompt(
             | ToolType::Glob
             | ToolType::Bash
             | ToolType::Git
+            // Code mode, offered only when the session turned it on (filtered
+            // by the two builders above, like the browser and computer use).
+            | ToolType::RunScript
             // Desktop automation, offered only when the session turned it on
             // (filtered below). It was missing from this list, so `/computer-use`
             // turned on a switch that changed nothing (lote 110).
@@ -524,6 +530,9 @@ pub(crate) fn prompt_tools_from_host_manifest_for(
         .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
         .filter(|tool| !is_computer_use_tool(tool) || switches.computer_use)
         .filter(|tool| !is_browser_tool(tool) || switches.browser)
+        // Code mode is off by default: a model writes a script well or badly,
+        // and the switch is how somebody decides which one gets the door.
+        .filter(|tool| *tool != ToolType::RunScript || switches.run_script)
         // Offering a tool that can only answer "this runtime has no RAG" wastes
         // a turn; the TUI in direct mode has none at all.
         .filter(|tool| !is_knowledge_tool(tool) || is_knowledge_search_available())
