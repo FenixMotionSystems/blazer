@@ -297,30 +297,28 @@ html, body {
   color: #fff;
 }
 
-/* El botón de enviar: del rojo al azul, que es el gesto del tema. La flecha
-   pasa a tinta oscura —la misma que .btn-primary—: blanca sobre estos dos
-   tonos aclarados se queda en 2,8:1 y 2,5:1, y en oscuro llega a 6,7:1 y
-   7,3:1. El SVG trae `fill="white"` puesto a mano en los tres botones, así
-   que se le gana desde la hoja; Stop conserva su gris y su flecha apagada. */
+/* El botón de enviar lleva los puros, como el borde del cuadro: es pequeño y
+   es la acción, y en una superficie tan chica no cansan (los aclarados se
+   leían rosa y azul suave). Flecha blanca: 4:1 sobre el rojo y 8,6:1 sobre
+   el azul. El SVG trae `fill="white"` puesto a mano en los tres botones; Stop
+   conserva su gris y su flecha apagada. */
 :root.fenix .send-btn {
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 30%, transparent),
-              0 0 14px color-mix(in srgb, var(--accent-2) 25%, transparent);
+  background: linear-gradient(135deg, #ff0000, #0000ff);
+  box-shadow: 0 2px 10px rgba(255, 0, 0, 0.3), 0 0 14px rgba(0, 0, 255, 0.25);
 }
-:root.fenix .send-btn:not(.stop) svg { fill: #14121f; }
+:root.fenix .send-btn:not(.stop) svg { fill: #ffffff; }
 :root.fenix .send-btn:not(:disabled):hover {
-  box-shadow: 0 4px 18px color-mix(in srgb, var(--accent) 42%, transparent),
-              0 0 22px color-mix(in srgb, var(--accent-2) 35%, transparent);
+  box-shadow: 0 4px 18px rgba(255, 0, 0, 0.42), 0 0 22px rgba(0, 0, 255, 0.35);
 }
-/* Sin nada que enviar, el botón no se apaga al 30 % (el degradado claro se
-   quedaba en un lila sucio): queda en el fondo con solo su filo de rojo a
-   azul y la flecha en rojo tenue, y al escribir se rellena (09-12). */
+/* Sin nada que enviar, el botón no se apaga al 30 % (el degradado se quedaba
+   en un lila sucio): queda en el fondo con solo su filo de rojo a azul puros
+   y la flecha en rojo tenue, y al escribir se rellena (09-12). */
 :root.fenix .send-btn:disabled {
   opacity: 1;
   border: 1px solid transparent;
   background:
     linear-gradient(var(--surface), var(--surface)) padding-box,
-    linear-gradient(135deg, var(--accent), var(--accent-2)) border-box;
+    linear-gradient(135deg, #ff0000, #0000ff) border-box;
   box-shadow: none;
 }
 :root.fenix .send-btn:disabled svg {
