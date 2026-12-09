@@ -15,6 +15,7 @@ import { formatModelLabel } from '$lib/modelLabel';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestDeleteSession } from '$lib/stores/ws.svelte';
 import { applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
+import { shouldFocusSessionSearch } from '$lib/sessionSearchFocus';
 import MarqueeText from './ui/MarqueeText.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
@@ -139,9 +140,26 @@ import MarqueeText from './ui/MarqueeText.svelte';
   );
   const coderTabEnabled = $derived(coderAvailable || remotesAvailable);
 
+  // The field takes the focus when it appears — the rail's search button, the
+  // keyboard shortcut, the panel mounting — but not on a phone: there the
+  // drawer opens to show sessions and the keyboard would land on top of them
+  // (09-12). Read at the moment of focusing and never tracked, so resizing the
+  // window does not move the cursor into a field nobody asked for.
+  function searchMayTakeFocus(): boolean {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+    return shouldFocusSessionSearch({
+      narrow: window.matchMedia('(max-width: 768px)').matches,
+      matches: (query) => window.matchMedia(query).matches,
+      userAgentData: (navigator as Navigator & { userAgentData?: { mobile?: boolean } })
+        .userAgentData,
+      userAgent: navigator.userAgent,
+    });
+  }
+
   $effect(() => {
     void app.chatSearchFocusNonce;
     if (app.mode !== 'chat') return;
+    if (!searchMayTakeFocus()) return;
     searchInput?.focus();
     searchInput?.select();
   });
