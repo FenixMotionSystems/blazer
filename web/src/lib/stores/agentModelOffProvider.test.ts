@@ -64,6 +64,10 @@ beforeEach(() => {
         { slug: 'reader', recommendedModel: 'old-cloud/legacy-chat-9' },
         { slug: 'writer', recommendedModel: 'home-box/qwen4-4b' },
       ],
+      // A project the app can walk: `hydrateServerChatSession` reads its
+      // sessions, and a fixture without them crashes a later test file that
+      // runs in the same worker (lote 167).
+      sessions: [],
     },
   ] as never;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
