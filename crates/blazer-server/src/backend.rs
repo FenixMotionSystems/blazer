@@ -1505,34 +1505,32 @@ impl BackendManager {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The provider one of the workloads ends up on: the first candidate that
-    /// is usable, else the manager's default one, else the first usable
-    /// provider in the map.
+    /// A route's configured provider, or `None` when it is switched off.
     ///
-    /// A workload whose provider was removed or switched off (lote 163) must
-    /// not take its endpoint down with it. It falls back exactly like the
-    /// agent's own route, and `live_role` says in the log which provider was
-    /// skipped and why.
-    fn route_provider(
-        &self,
+    /// Only the switch. A provider that no longer exists is returned as it is,
+    /// so each resolver keeps the answer it always gave — an error the
+    /// diagnostics panel reports as «failing», or its own fallback chain. A
+    /// switched-off one is skipped instead: its key and settings are still in
+    /// the file, and the person expects the workload to keep working (lote
+    /// 163). The log says which provider was skipped.
+    fn switched_off(
         providers: &BTreeMap<String, RuntimeProvider>,
         role: &str,
-        candidates: &[Option<String>],
-        active_id: &str,
+        configured: Option<String>,
     ) -> Option<String> {
-        for candidate in candidates {
-            if let Some(id) = Self::live_role(providers, role, candidate.clone()) {
-                return Some(id);
-            }
+        let id = configured?;
+        if providers
+            .get(&id)
+            .is_some_and(|runtime| !runtime.config.is_enabled())
+        {
+            tracing::warn!(
+                role,
+                provider = %id,
+                "route points at a provider that is switched off; using the next one"
+            );
+            return None;
         }
-        match Self::live_default(
-            providers,
-            active_id,
-            &self.source_config.active_provider_id(),
-        ) {
-            Some((fallback, _)) => Some(fallback),
-            None => Some(active_id.to_string()),
-        }
+        Some(id)
     }
 
     fn provider_handle_from_map(
@@ -2098,13 +2096,8 @@ impl BackendManager {
         let configured_vision = self.vision_provider_id.read().await.clone();
         let ocr_model = self.ocr_model.read().await.clone();
         let providers = self.providers.read().await;
-        let resolved = self
-            .route_provider(
-                &providers,
-                "ocr",
-                &[configured_ocr, configured_vision],
-                &active_id,
-            )
+        let resolved = Self::switched_off(&providers, "ocr", configured_ocr)
+            .or_else(|| Self::switched_off(&providers, "vision", configured_vision))
             .unwrap_or(active_id);
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = ocr_model.filter(|m| !m.is_empty()) {
@@ -2133,9 +2126,10 @@ impl BackendManager {
         let providers = self.providers.read().await;
         // No fallback here — an embeddings endpoint is a distinct service — but
         // a switch-off has to say so instead of resolving to a chat endpoint.
-        if !providers
+        // A provider that no longer exists keeps its own error.
+        if providers
             .get(&resolved)
-            .is_some_and(|runtime| runtime.config.is_enabled())
+            .is_some_and(|runtime| !runtime.config.is_enabled())
         {
             return Err(anyhow!(
                 "{}",
@@ -2154,9 +2148,7 @@ impl BackendManager {
         let configured_title = self.title_provider_id.read().await.clone();
         let title_model = self.title_model.read().await.clone();
         let providers = self.providers.read().await;
-        let resolved = self
-            .route_provider(&providers, "title", &[configured_title], &active_id)
-            .unwrap_or(active_id);
+        let resolved = Self::switched_off(&providers, "title", configured_title).unwrap_or(active_id);
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = title_model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
@@ -2177,9 +2169,7 @@ impl BackendManager {
         let configured = self.web_filter_provider_id.read().await.clone();
         let model = self.web_filter_model.read().await.clone();
         let providers = self.providers.read().await;
-        let resolved = self
-            .route_provider(&providers, "web_filter", &[configured], &active_id)
-            .unwrap_or(active_id);
+        let resolved = Self::switched_off(&providers, "web_filter", configured).unwrap_or(active_id);
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
@@ -2214,7 +2204,7 @@ impl BackendManager {
         // A designer route that is switched off reads as unset: the Inkling
         // local model below it was chosen for exactly the reason a person
         // switches a provider off (no credit left), so it gets its turn.
-        let configured_designer = Self::live_role(&providers, "designer", configured_designer);
+        let configured_designer = Self::switched_off(&providers, "designer", configured_designer);
 
         let (resolved, model) = match configured_designer {
             Some(provider_id) => (provider_id, designer_model.filter(|m| !m.is_empty())),
@@ -2278,9 +2268,9 @@ impl BackendManager {
         // Same as embeddings: no chat fallback for the reviewer, and a
         // provider that is switched off is not «no reviewer configured» — the
         // answer says which switch to flip (lote 163).
-        if !providers
+        if providers
             .get(&resolved)
-            .is_some_and(|runtime| runtime.config.is_enabled())
+            .is_some_and(|runtime| !runtime.config.is_enabled())
         {
             return Err(anyhow!(
                 "{}",
