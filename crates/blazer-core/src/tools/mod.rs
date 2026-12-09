@@ -1079,15 +1079,27 @@ fn sanitize_args_for_host_policy(
                 sanitized["to"] = serde_json::Value::String(resolved.display().to_string());
             }
         }
+        ToolType::MoveFile if shell_should_use_runner(manifest) => {
+            // `move_file` runs on the server's own disk, not in the jail, so
+            // the runner is not what contains it: both ends go through the
+            // write roots, like copy_file's destination and write_file's path.
+            // It was refused outright while its neighbours were not, so a
+            // coder job offering it could only ever fail (lote 166).
+            for key in ["from", "to"] {
+                let path = sanitized
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing '{key}' argument"))?;
+                let resolved = ensure_policy_path(path, &write_roots, &policy)?;
+                sanitized[key] = serde_json::Value::String(resolved.display().to_string());
+            }
+        }
         ToolType::MoveFile | ToolType::Bash | ToolType::Git => {
             // A runtime with a runner contains its own shell: `bash` and `git`
             // route into that jail below (`execute_via_runner`), which is what
             // makes them safe to offer — the coder's whole toolset is built on
             // it (lote 166). Without one, a web runtime still has no raw shell:
             // there is nowhere for the command to run but the server's host.
-            // `move_file` goes with them: it was refused here while its
-            // neighbours — write_file, edit_file — were not, so a coder job
-            // offering it could only ever fail.
             if shell_should_use_runner(manifest) {
                 return Ok(sanitized);
             }
@@ -4111,6 +4123,46 @@ mod coder_shell_tests {
             .expect("a coder job renames a file like the TUI does");
         assert!(repo.join("despues.txt").exists());
         assert!(!repo.join("antes.txt").exists());
+    }
+
+    /// `move_file` runs on the server's own disk, not in the jail: a runner
+    /// does not make it safe, the workspace's write roots do. A path outside
+    /// the job's workspace is refused and the file stays where it was.
+    #[tokio::test]
+    async fn the_coders_move_file_stays_inside_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws-move-out");
+        let repo = root.join("repo").join("blazer");
+        std::fs::create_dir_all(&repo).unwrap();
+        let outside = tmp.path().join("server-file.txt");
+        std::fs::write(&outside, "del servidor\n").unwrap();
+        let (base, _seen) = mock_runner(r#"{"stdout":"","stderr":"","exit_code":0}"#).await;
+        let executor =
+            ToolExecutor::new_with_host_capabilities(Some(coder_manifest(&base, &root)), None);
+
+        executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({
+                    "from": outside.display().to_string(),
+                    "to": repo.join("robado.txt").display().to_string(),
+                }),
+            )
+            .await
+            .expect_err("a file outside the workspace is not the job's to move");
+        assert!(outside.exists(), "the server's file is still where it was");
+        assert!(!repo.join("robado.txt").exists());
+
+        executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({
+                    "from": repo.join("x.txt").display().to_string(),
+                    "to": tmp.path().join("fuera.txt").display().to_string(),
+                }),
+            )
+            .await
+            .expect_err("nor is a destination outside it");
     }
 }
 
