@@ -16,6 +16,13 @@ use serde_json::Value;
 
 pub const SESSION_METADATA_REFRESH_EVERY_MESSAGES: usize = 6;
 
+/// `kind` of the hydrated message that carries a failed turn's sentence.
+///
+/// A card, not something the model said, so the surfaces that draw bubbles
+/// fold it into the message the turn belongs to instead of printing it as an
+/// answer. The string travels on the wire as `ChatMessage::kind`.
+pub const TURN_FAILED_KIND: &str = "turn_failed";
+
 /// The session belongs to another process, and this one will not write it.
 ///
 /// The facts travel here — which session, which process, since when — because
@@ -232,6 +239,19 @@ pub enum SessionEntry {
         /// disk and not only on the live research card.
         #[serde(default)]
         kind: Option<String>,
+    },
+    /// The turn that asked this question ended in a failure the person has to
+    /// see: a provider that refused the request, a context that no longer
+    /// fits, a loop that died after starting.
+    ///
+    /// The card used to exist only in the tab that ran the turn — it was the
+    /// `Error` frame and nothing else. A reload, or the same session opened on
+    /// another device, painted a question nobody had answered and no reason at
+    /// all (09-12). The sentence is a session entry now, so the transcript
+    /// carries it the way it carries every other thing the person saw.
+    TurnFailed {
+        message: String,
+        ts: String,
     },
     /// Provider-reported usage for one completed LLM call. Kept separate from
     /// Assistant because older builds stored turn-cumulative values there;
@@ -2416,6 +2436,7 @@ pub fn undo_last_emergency_compaction(
             | SessionEntry::CompactionUndo { .. }
             | SessionEntry::CompactionLink { .. }
             | SessionEntry::Artifact { .. }
+            | SessionEntry::TurnFailed { .. }
             | SessionEntry::Attachment { .. } => {}
             // Anything that actually took part in the conversation means the
             // run is over; do not undo a mixed Auto/Emergency climb blindly.
@@ -3153,6 +3174,24 @@ fn protocol_session_from_entries(
                     // Carried, not dropped: without this the research report
                     // renders as a wall of markdown again after a refresh.
                     kind,
+                    timestamp: updated_at,
+                });
+            }
+            SessionEntry::TurnFailed { message, ts } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                // A card, not a bubble: role Assistant because that is the row
+                // it belongs to when it has to stand alone, and `kind` is what
+                // tells a surface not to print it as an answer. The web folds
+                // it onto the message the turn belongs to (`mapWireMessages`),
+                // which is where the retry lives.
+                messages.push(ProtocolChatMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: MessageRole::Assistant,
+                    content: message,
+                    thinking: None,
+                    tools: Vec::new(),
+                    attachments: Vec::new(),
+                    kind: Some(TURN_FAILED_KIND.to_string()),
                     timestamp: updated_at,
                 });
             }
@@ -5040,6 +5079,113 @@ mod message_kind_tests {
             .find(|message| matches!(message.role, MessageRole::User))
             .expect("the user message must survive the load");
         assert!(user.kind.is_none());
+    }
+}
+
+#[cfg(test)]
+mod turn_failed_tests {
+    use super::*;
+
+    fn user(text: &str, ts: &str) -> SessionEntry {
+        SessionEntry::User {
+            content: text.to_string(),
+            ts: ts.to_string(),
+            kind: None,
+        }
+    }
+
+    fn failed(message: &str, ts: &str) -> SessionEntry {
+        SessionEntry::TurnFailed {
+            message: message.to_string(),
+            ts: ts.to_string(),
+        }
+    }
+
+    /// 09-12: the red card was the `Error` frame and nothing else, so it died
+    /// with the tab that saw it. A reloaded session has to paint the same
+    /// card — and it can only do that if the sentence is on disk.
+    #[test]
+    fn a_failed_turn_keeps_its_sentence_for_whoever_loads_the_session() {
+        let entries = vec![
+            SessionEntry::SessionStart {
+                session_id: "sess-failed".to_string(),
+                project_dir: None,
+                ts: "2026-12-09T10:00:00Z".to_string(),
+            },
+            user("mira el fichero", "2026-12-09T10:00:01Z"),
+            failed(
+                "HTTP 400 Bad Request: messages: roles must alternate",
+                "2026-12-09T10:00:20Z",
+            ),
+        ];
+
+        let (_session, messages) = protocol_session_from_entries("sess-failed", entries);
+
+        assert_eq!(
+            messages.len(),
+            2,
+            "the person's message and the card that explains it: {messages:?}"
+        );
+        assert_eq!(
+            messages[1].kind.as_deref(),
+            Some(TURN_FAILED_KIND),
+            "the card travels as its own kind, not as an answer"
+        );
+        assert_eq!(
+            messages[1].content,
+            "HTTP 400 Bad Request: messages: roles must alternate"
+        );
+        assert!(
+            matches!(messages[0].role, MessageRole::User),
+            "the words stay the person's"
+        );
+    }
+
+    /// A turn that died after writing half an answer keeps that answer: the
+    /// card follows it, so the transcript reads answer-then-failure.
+    #[test]
+    fn a_failure_after_half_an_answer_follows_the_answer() {
+        let entries = vec![
+            user("y el segundo?", "2026-12-09T10:00:01Z"),
+            SessionEntry::Assistant {
+                content: "El segundo es".to_string(),
+                thinking: None,
+                ts: "2026-12-09T10:00:05Z".to_string(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
+            failed("the provider closed", "2026-12-09T10:00:06Z"),
+        ];
+
+        let (_session, messages) = protocol_session_from_entries("sess-half", entries);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].kind.as_deref(), Some(TURN_FAILED_KIND));
+        assert_eq!(messages[1].content, "El segundo es");
+    }
+
+    /// The failure entry is the newest thing in the file, so it is the one an
+    /// older build would have skipped — and the one this build must read back.
+    #[test]
+    fn a_failure_entry_survives_a_round_trip_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), "sess-rt").unwrap();
+        store
+            .append(&user("hola", "2026-12-09T10:00:01Z"))
+            .unwrap();
+        store
+            .append(&failed("no cabía", "2026-12-09T10:00:02Z"))
+            .unwrap();
+        drop(store);
+
+        let path = session_file_path(dir.path(), "sess-rt");
+        let entries = load_entries_from_path(&path).unwrap();
+        assert!(matches!(
+            entries.last(),
+            Some(SessionEntry::TurnFailed { message, .. }) if message == "no cabía"
+        ));
     }
 }
 
