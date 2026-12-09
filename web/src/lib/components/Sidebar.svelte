@@ -573,6 +573,27 @@ import MarqueeText from './ui/MarqueeText.svelte';
           </div>
         {/snippet}
 
+        <!-- «Buscar a fondo»: the list filters by title and preview, and when
+             that finds nothing the person can ask for the same words inside the
+             conversations. Styled as one more session row, because that is the
+             shape the list already teaches (09-12). -->
+        {#snippet deepSearchCard()}
+          {#if app.chatSearchQuery.trim()}
+            <button
+              class="sess-item deep-search-card"
+              onclick={() => {
+                app.modal = { type: 'deepSearch', query: app.chatSearchQuery.trim() };
+                if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false;
+              }}
+              title={copy.deepSearchHint}
+            >
+              <span class="sess-dot dot-accent"></span>
+              <span class="sess-title">{copy.deepSearch}</span>
+              <span class="sess-time">«{app.chatSearchQuery.trim()}»</span>
+            </button>
+          {/if}
+        {/snippet}
+
         {#if activeProject}
           {#if showAgentPicker}
             <div class="agent-picker">
@@ -660,6 +681,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
               </div>
             {/each}
           {:else}
+            {@render deepSearchCard()}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
@@ -698,6 +720,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
             {/each}
           {/if}
           {#if (!showProjectsView || app.projects.length === 0) && looseSessions.length === 0}
+            {@render deepSearchCard()}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
@@ -1479,6 +1502,19 @@ import MarqueeText from './ui/MarqueeText.svelte';
 /* Disabled coder tab */
 .mode-tab.disabled { opacity: .38; cursor: not-allowed; }
 .lock-icon { width: 9px; height: 9px; opacity: .7; }
+
+/* «Buscar a fondo»: a row like any other session, saying what it does and the
+   words it would look for. Its time cell carries the query, so the grid keeps
+   the same three columns and the text truncates instead of pushing them. */
+.deep-search-card {
+  border: 1px dashed var(--border-2);
+  margin-bottom: 4px;
+}
+.deep-search-card .sess-title { color: var(--text); font-weight: 500; }
+.deep-search-card .sess-time {
+  max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text-3);
+}
 
 /* Empty states */
 .empty-state {

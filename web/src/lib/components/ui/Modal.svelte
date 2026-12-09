@@ -7,6 +7,7 @@
   import SettingsView from '../settings/SettingsView.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import SpendModal from '../chat/SpendModal.svelte';
+  import DeepSearchModal from '../chat/DeepSearchModal.svelte';
   import { requestMoveSessionToProject } from '$lib/stores/ws.svelte';
   import { copyFor } from '$lib/i18n';
 
@@ -45,6 +46,7 @@
           {:else if app.modal.type === 'newAgentUnbound'} {copy.newAgent ?? 'Nuevo agente'}
           {:else if app.modal.type === 'settings'} {copy.settings}
           {:else if app.modal.type === 'cost'} {copy.spendTitle}
+          {:else if app.modal.type === 'deepSearch'} {copy.deepSearch}
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>
@@ -171,6 +173,8 @@
           <SettingsView />
         {:else if app.modal.type === 'cost'}
           <SpendModal />
+        {:else if app.modal.type === 'deepSearch'}
+          <DeepSearchModal />
         {/if}
 
         </SectionBoundary>
