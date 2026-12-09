@@ -1451,7 +1451,6 @@
                 value={form.recommended_model ?? ''}
                 onchange={(value) => { form.recommended_model = value || null; markDirty(); }}
                 placeholder={copy.agentModelAny}
-                searchable
               />
               <div class="tools-hint">{copy.agentModelHint}</div>
             </div>
