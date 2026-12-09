@@ -205,6 +205,16 @@ empty paste looks at the clipboard for a picture.
   because the file travels whole inside the request. What is attached shows as
   a chip above the composer with its name; clicking it previews an image or
   says what the file is.
+- **A paste that arrives as keystrokes is one paste.** A terminal that does not
+  do bracketed paste — Windows Terminal's console API, a very old `conhost`, a
+  multiplexer that drops it — sends what was pasted as a burst of very fast key
+  presses, and so does a file dropped on the window. The burst is held back and
+  released as a single paste, so it appears at once instead of letter by letter,
+  a dropped video becomes `[Vídeo 1]` like on Linux, a long one becomes one
+  chip, and Enter inside it is a line break. Typing is untouched: a hand does
+  not type under 8 ms apart. A burst whose characters never reached the composer
+  — a modal owns the keyboard, an approval is on screen — is typed out key by
+  key as it always was.
 - **Anything else is a citation.** A PDF or a zip is not an attachment: cite it
   with `@` and up to 12,000 characters of its text travel inside the message
   (ten cited files at most), with the whole file still on disk for the agent's

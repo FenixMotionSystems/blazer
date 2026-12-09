@@ -435,6 +435,15 @@ where
             self.queued.insert(at, event);
         }
     }
+
+    /// Whether keys are already waiting to be applied.
+    ///
+    /// A burst that is still being read must not be landed between two of its
+    /// own keys: the whole paste was in the terminal queue before the first one
+    /// was applied, and one slow frame must not cut it in two.
+    fn has_queued(&self) -> bool {
+        !self.queued.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -1201,8 +1210,9 @@ where
         // A paste that arrived as keys lands here, one piece, once the short
         // pause after its last key says it is over (`paste_burst`, lote 159).
         // Before the frame below, so the text appears complete instead of being
-        // painted one letter at a time.
-        if app.flush_burst_if_due(&mut paste_burst, Instant::now()) {
+        // painted one letter at a time. Never while keys are still queued: the
+        // rest of that same paste would then land as a second one.
+        if !reader.has_queued() && app.flush_burst_if_due(&mut paste_burst, Instant::now()) {
             needs_redraw = true;
         }
         if paste_desk.in_flight() {

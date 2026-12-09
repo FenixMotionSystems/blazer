@@ -64,6 +64,17 @@ and offers the three ways that do work: Alt+V, dragging the image file into the 
 terminal pastes its path) and `/attach <path>`. Over SSH the notice changes, because Alt+V reads
 the remote machine's clipboard: only dragging or `/attach` can cross.
 
+### Terminals that do not do bracketed paste
+
+A terminal without bracketed paste — a console-API read on Windows, a very old `conhost`, a
+multiplexer that drops the sequence — sends what was pasted as a burst of very fast key presses,
+and a file dropped on the window arrives the same way, as its quoted path. Those keys are held
+back and released as one `PasteText`, the same door a bracketed paste takes, so the paste appears
+at once instead of letter by letter, a dropped image or video becomes an attachment, a long paste
+becomes one chip, and an Enter inside the burst is a line break and never a send. Typing is not
+affected: a hand does not type under 8 ms apart, and a burst whose characters never reached the
+composer — a modal owns the keyboard, an approval is on screen — is typed out key by key.
+
 ### Terminals that keep Ctrl+Tab
 
 `Ctrl+Tab` walks the sub-agent panels, and it is the chord with the least luck of the

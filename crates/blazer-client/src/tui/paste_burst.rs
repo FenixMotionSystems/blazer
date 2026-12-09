@@ -116,8 +116,8 @@ impl PasteBurst {
         // A line break or a tab inside a burst is a character of the paste: a
         // paste of twenty lines must not send twenty messages.
         if self.holding() && is_paste_control(&key) {
-            self.buffer
-                .push(if key.code == KeyCode::Enter { '\n' } else { '\t' });
+            let as_text = if key.code == KeyCode::Enter { '\n' } else { '\t' };
+            self.buffer.push(as_text);
             self.last_char_at = Some(now);
             self.extend_window(now);
             return BurstKey::Absorbed;
@@ -492,6 +492,31 @@ mod paste_burst_tests {
             "a dropped image is an attachment, not a path in the message"
         );
         assert_eq!(typing.app.active_session().unwrap().pending_images.len(), 1);
+    }
+
+    #[test]
+    fn a_long_burst_folds_into_one_chip() {
+        // Only the paste door folds a long paste into a chip: this is the proof
+        // that a burst is one `PasteText`, not twenty typed lines.
+        let text = (1..=20)
+            .map(|n| format!("línea {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut typing = Typing::new();
+        for c in text.chars() {
+            let key = if c == '\n' { enter() } else { ch(c) };
+            typing.key(key, PASTE);
+        }
+        typing.idle(IDLE);
+
+        let expected =
+            crate::tui::i18n::t(&typing.app.lang, "paste-chip-lines", &[("lines", &20isize)])
+                .to_string();
+        let session = typing.app.active_session().unwrap();
+        assert_eq!(session.input, expected);
+        assert_eq!(session.collapsed_pastes.len(), 1);
+        assert_eq!(session.collapsed_pastes[0].text, text);
+        assert_eq!(typing.sent, 0, "twenty lines are one paste, not twenty messages");
     }
 
     #[test]
