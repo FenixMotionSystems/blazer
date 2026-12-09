@@ -193,7 +193,7 @@ export function coderMessagesToChat(
   const failureMessage: ChatMessage[] = failure
     ? [{ id: 'coder-error', role: 'system', content: failure, kind: 'error' }]
     : [];
-  return taskMessage.concat(
+  const rendered = taskMessage.concat(
     raw
       .map((text, i): ChatMessage | null => {
         const id = `coder-${i}`;
@@ -231,4 +231,21 @@ export function coderMessagesToChat(
       .filter((message): message is ChatMessage => message !== null),
     failureMessage,
   );
+
+  // A thought turns only while its turn is alive (batch 167). The server hands
+  // a thought over as one whole, already closed block — it is flushed when the
+  // agent moves on — so the only one that can still be in progress is the last
+  // line of a job that is still working. Everything else is closed: an older
+  // thought of a live turn, any thought of a job that ended, and a transcript
+  // read back from a session that was already closed. `MessageList` spins a
+  // thought while `!msg.done && !msg.isThinkingDone`, and this mapping set
+  // neither, so a job that ended (or a reload of one) kept every thought
+  // spinning forever.
+  const turnAlive = status === 'cloning' || status === 'running';
+  const openThoughtId = turnAlive ? `coder-${raw.length - 1}` : null;
+  for (const message of rendered) {
+    if (!message.isThinking) continue;
+    message.isThinkingDone = message.id !== openThoughtId;
+  }
+  return rendered;
 }

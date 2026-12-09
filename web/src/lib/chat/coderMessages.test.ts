@@ -292,3 +292,80 @@ describe('doneFromProgressLine — the end of a job without a PR', () => {
     expect(messages[0].content).not.toContain('[done:');
   });
 });
+
+// Lote 167: the Coder view left every "Thinking" block spinning — the job was
+// finished, its PR open, and the thoughts kept turning. `MessageList` spins a
+// thought while `!msg.done && !msg.isThinkingDone`, and this mapping set
+// neither, so a thought was "in progress" forever: live, when the job ended,
+// and again after a reload, when the transcript is read back from disk.
+// A thought only turns while its turn is alive; anything else is closed and
+// keeps its text behind the same fold.
+describe('coderMessagesToChat — a thought only turns while its turn is alive', () => {
+  // The tags the server wraps a thought in, spelled in halves: written whole,
+  // the opening one is a control token and some tooling swallows it.
+  const OPEN = '<' + 'think>';
+  const CLOSE = '<' + '/' + 'think>';
+  const think = (text: string) => `${OPEN}Razonamiento: ${text}${CLOSE}`;
+
+  test('a thought with something after it is closed, even mid-job', () => {
+    // The turn moved on: the server flushed this thought because an answer or a
+    // tool call came next.
+    const messages = coderMessagesToChat(
+      [think('leo el repo'), '[tool:read_file]', 'Ya sé dónde está la suma.'],
+      'Arregla la suma',
+      'running',
+    );
+    const thought = messages.find((m) => m.isThinking);
+    expect(thought?.isThinkingDone).toBe(true);
+  });
+
+  test('the last thought of a live job is the one still turning', () => {
+    const messages = coderMessagesToChat(
+      [think('leo el repo'), '[tool:read_file]', think('escribo el test')],
+      'Arregla la suma',
+      'running',
+    );
+    const thoughts = messages.filter((m) => m.isThinking);
+    expect(thoughts).toHaveLength(2);
+    expect(thoughts[0].isThinkingDone).toBe(true);
+    expect(thoughts[1].isThinkingDone).toBeFalsy();
+  });
+
+  test('a job that ended closes every thought, the last one included', () => {
+    for (const status of [
+      { type: 'done' as const, pr_url: 'https://github.com/o/r/pull/7' },
+      { type: 'done' as const },
+      { type: 'error' as const, message: 'HTTP 401' },
+      'cancelled' as const,
+    ]) {
+      const messages = coderMessagesToChat(
+        [think('leo el repo'), '[tool:read_file]', think('escribo el test')],
+        'Arregla la suma',
+        status,
+      );
+      const thoughts = messages.filter((m) => m.isThinking);
+      expect(thoughts).toHaveLength(2);
+      for (const thought of thoughts) expect(thought.isThinkingDone).toBe(true);
+    }
+  });
+
+  test('a transcript read back from a closed session paints every thought closed', () => {
+    // What the reload gets: `coder_agent_messages_from_session` always hands the
+    // reasoning over as a complete ` thinking…</think>` block, so nothing in it
+    // is still being written.
+    const fromDisk = [
+      think('leo el repo'),
+      '[tool:read_file]',
+      'Hecho: 4 faltas corregidas, commit y PR abierta.',
+      '[pr] https://github.com/o/r/pull/7',
+    ];
+    const messages = coderMessagesToChat(fromDisk, 'Corrige el README', {
+      type: 'done',
+      pr_url: 'https://github.com/o/r/pull/7',
+    });
+    const thought = messages.find((m) => m.isThinking);
+    expect(thought?.isThinkingDone).toBe(true);
+    // The content is still there, behind the fold.
+    expect(thought?.thinkingContent).toContain('leo el repo');
+  });
+});
