@@ -12,12 +12,14 @@ import {
   boxFor,
   condenseAmount,
   dotColor,
+  mistPixels,
   nebulaCurl,
   nebulaField,
   nebulaMotion,
   nebulaPalette,
   parseAspect,
   particleAt,
+  polarizeTint,
   presenceAt,
   requestedAspect,
   stillDot,
@@ -83,6 +85,18 @@ describe('los dos colores de la nebulosa', () => {
     expect(dotColor(palette, -1)).toBe(FENIX_RED);
     expect(dotColor(palette, 7)).toBe(FENIX_BLUE);
   });
+
+  test('a mitad de camino el color se va a uno de los dos, no se queda en gris', () => {
+    // Rojo y azul a partes iguales dan gris: la nube empuja cada mezcla hacia
+    // su extremo, y el gris queda sólo en la frontera exacta.
+    expect(polarizeTint(0.5)).toBe(0.5);
+    expect(polarizeTint(0.6)).toBeGreaterThan(0.6);
+    expect(polarizeTint(0.4)).toBeLessThan(0.4);
+    expect(polarizeTint(0.9)).toBeGreaterThanOrEqual(0.9);
+    // Y no inventa colores fuera de la mezcla.
+    expect(polarizeTint(-3)).toBe(0);
+    expect(polarizeTint(9)).toBe(1);
+  });
 });
 
 describe('la nube: los sitios, los tamaños y los colores', () => {
@@ -98,9 +112,9 @@ describe('la nube: los sitios, los tamaños y los colores', () => {
   test('hay muchas partículas, pero acotadas: ni una trama vacía ni una piedra', () => {
     expect(nebulaField(420, 260).length).toBeGreaterThan(200);
     // Una caja diez veces mayor no trae diez veces más puntos.
-    expect(nebulaField(4200, 2600).length).toBeLessThanOrEqual(900);
+    expect(nebulaField(4200, 2600).length).toBeLessThanOrEqual(1100);
     // Y una caja pequeña no se queda sin nada.
-    expect(nebulaField(90, 60).length).toBeGreaterThanOrEqual(120);
+    expect(nebulaField(90, 60).length).toBeGreaterThanOrEqual(140);
   });
 
   test('la densidad se pide, no se adivina', () => {
@@ -121,17 +135,14 @@ describe('la nube: los sitios, los tamaños y los colores', () => {
     expect(nebulaField(100, 0)).toEqual([]);
   });
 
-  test('no es una rejilla: ni los huecos ni las filas se repiten', () => {
+  test('no es una rejilla: ni los sitios ni las filas se repiten', () => {
     const field = nebulaField(BOX.width, BOX.height);
-    const xs = field.map((p) => p.x).sort((a, b) => a - b);
-    const gaps = xs.slice(1).map((x, i) => x - xs[i]);
-    const spread = Math.max(...gaps) - Math.min(...gaps);
-    // Una rejilla tendría un hueco constante entre x consecutivas.
-    expect(spread).toBeGreaterThan(4);
-    // Y en una rejilla cada fila comparte su `y`: habría una veintena de
-    // valores distintos, no cientos.
-    const rows = new Set(field.map((p) => Math.round(p.y)));
-    expect(rows.size).toBeGreaterThan(80);
+    // Una rejilla de 950 puntos tendría unas 31 columnas: 31 valores de `x` y
+    // 31 de `y`, cada uno compartido por una fila entera. Aquí cada punto está
+    // en su sitio.
+    const grid = Math.sqrt(field.length);
+    expect(new Set(field.map((p) => Math.round(p.x))).size).toBeGreaterThan(grid * 4);
+    expect(new Set(field.map((p) => Math.round(p.y))).size).toBeGreaterThan(grid * 2);
   });
 
   test('los tamaños son desiguales: hay granos y hay alguna que se ve de lejos', () => {
@@ -263,6 +274,52 @@ describe('la condensación en la imagen', () => {
     expect(half.alpha).toBeLessThan(start.alpha);
     expect(half.alpha).toBeGreaterThan(0);
     expect(half.radius).toBeGreaterThan(0);
+  });
+});
+
+describe('la niebla', () => {
+  const palette = nebulaPalette('fenix', DEFAULT_DESIGN);
+
+  test('es una rejilla diminuta de RGBA, toda opaca o toda transparente', () => {
+    const width = 70;
+    const height = 40;
+    const pixels = mistPixels(width, height, 0, palette);
+    expect(pixels.length).toBe(width * height * 4);
+    let clear = 0;
+    let lit = 0;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] === 0) clear += 1;
+      else lit += 1;
+    }
+    // Hay huecos (la nube tiene claros) y hay cuerpo (no es un vacío).
+    expect(clear).toBeGreaterThan(width * height * 0.1);
+    expect(lit).toBeGreaterThan(width * height * 0.2);
+  });
+
+  test('lleva los dos colores del tema, no uno', () => {
+    const pixels = mistPixels(90, 60, 4000, palette);
+    let warm = 0;
+    let cool = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i + 3] < 8) continue;
+      if (pixels[i] > pixels[i + 2]) warm += 1;
+      else cool += 1;
+    }
+    expect(warm).toBeGreaterThan(20);
+    expect(cool).toBeGreaterThan(20);
+  });
+
+  test('el mismo instante da la misma niebla, y otro instante no', () => {
+    const a = mistPixels(60, 40, 1000, palette);
+    const b = mistPixels(60, 40, 1000, palette);
+    expect(a).toEqual(b);
+    const later = mistPixels(60, 40, 9000, palette);
+    expect(Array.from(later)).not.toEqual(Array.from(a));
+  });
+
+  test('una rejilla sin tamaño no pinta nada', () => {
+    expect(mistPixels(0, 10, 0, palette).length).toBe(0);
+    expect(mistPixels(10, 0, 0, palette).length).toBe(0);
   });
 });
 

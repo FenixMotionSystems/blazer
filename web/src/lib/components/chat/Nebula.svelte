@@ -3,9 +3,11 @@
   import { design } from '$lib/stores/design.svelte';
   import { copyFor } from '$lib/i18n';
   import {
+    MIST_SCALE,
     NEBULA_CONDENSE_MS,
     boxFor,
     dotColor,
+    mistPixels,
     nebulaField,
     nebulaMotion,
     nebulaPalette,
@@ -72,6 +74,12 @@
   let ratio = 1;
   let raf = 0;
   let lastFrame = 0;
+  /** The mist behind the particles: a tiny canvas, stretched. */
+  let mist: HTMLCanvasElement | null = null;
+  let mistContext: CanvasRenderingContext2D | null = null;
+  let lastMist = -Infinity;
+  /** The mist changes slowly; repainting it every frame would be waste. */
+  const MIST_REFRESH_MS = 110;
   /** When the condensation started, or 0 while nothing has landed. */
   let revealStart = 0;
   let reducedMotion = false;
@@ -93,6 +101,17 @@
     return Math.min(1, Math.max(0, (now - revealStart) / NEBULA_CONDENSE_MS));
   }
 
+  /** Repaint the mist canvas if enough time has passed. `force` is for the
+   *  first frame, a theme change or a resize, where waiting would show the
+   *  previous field for a moment. */
+  function paintMist(timeMs: number, force = false): void {
+    if (!mist || !mistContext) return;
+    if (!force && timeMs - lastMist < MIST_REFRESH_MS) return;
+    lastMist = timeMs;
+    const pixels = mistPixels(mist.width, mist.height, timeMs, palette);
+    mistContext.putImageData(new ImageData(pixels, mist.width, mist.height), 0, 0);
+  }
+
   /** One stroke per colour, size and brightness. Two passes — a wide, faint
    *  halo and the dot itself — keep «glowing» cheap enough for a phone. */
   function paint(timeMs: number): void {
@@ -102,6 +121,19 @@
 
     const still = nebulaMotion(conditions()) !== 'running';
     const reveal = still ? 0 : revealAmount(timeMs);
+
+    // The gas first, stretched from its own tiny canvas: the smoothing is the
+    // whole trick, and it costs a fortieth of the pixels.
+    if (reveal < 1) {
+      paintMist(still ? 0 : timeMs, still || lastMist < 0);
+      if (mist) {
+        context.globalAlpha = 1 - reveal;
+        context.imageSmoothingEnabled = true;
+        context.drawImage(mist, 0, 0, width, height);
+        context.globalAlpha = 1;
+      }
+    }
+
     const batches = new Map<
       number,
       { points: number[]; radius: number; colour: string; alpha: number }
@@ -135,13 +167,15 @@
     }
 
     for (const batch of batches.values()) {
-      context.fillStyle = rgba(batch.colour, batch.alpha * 0.16);
+      // The halo is much wider and much fainter than the particle: that is
+      // what turns a field of dots into patches of light where they clump.
+      context.fillStyle = rgba(batch.colour, batch.alpha * 0.1);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];
         const y = batch.points[i + 1];
-        context.moveTo(x + batch.radius * 2.2, y);
-        context.arc(x, y, batch.radius * 2.2, 0, Math.PI * 2);
+        context.moveTo(x + batch.radius * 3.6, y);
+        context.arc(x, y, batch.radius * 3.6, 0, Math.PI * 2);
       }
       context.fill();
 
@@ -197,6 +231,13 @@
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
     context = canvas.getContext('2d');
+    // The mist is its own, tiny canvas: one pixel per MIST_SCALE of box, and
+    // the browser's own smoothing does the blur when it is stretched back up.
+    mist = document.createElement('canvas');
+    mist.width = Math.max(1, Math.ceil(width / MIST_SCALE));
+    mist.height = Math.max(1, Math.ceil(height / MIST_SCALE));
+    mistContext = mist.getContext('2d');
+    lastMist = -Infinity;
     particles = nebulaField(width, height);
     maxRadius = particles.reduce((tallest, p) => Math.max(tallest, p.size), 1) * 1.6;
     lastFrame = 0;
@@ -272,6 +313,9 @@
     colours = Array.from({ length: COLOUR_STEPS }, (_, i) =>
       dotColor(palette, (i + 0.5) / COLOUR_STEPS),
     );
+    // The gas carries the theme too: a new accent has to reach the mist, not
+    // just the specks.
+    lastMist = -Infinity;
     lastFrame = 0;
     paint(performance.now());
     kick();

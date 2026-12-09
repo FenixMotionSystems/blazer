@@ -31,9 +31,9 @@ export const NEBULA_CONDENSE_MS = 720;
 
 /** Píxeles de caja por partícula: una caja grande no lleva más densidad, lleva
  *  las mismas partículas más separadas. */
-const PX_PER_PARTICLE = 150;
-const MIN_PARTICLES = 120;
-const MAX_PARTICLES = 900;
+const PX_PER_PARTICLE = 115;
+const MIN_PARTICLES = 140;
+const MAX_PARTICLES = 1100;
 
 /** Radianes del giro lento de la nube entera, y cada cuánto da la vuelta. */
 const SWIRL_RADIANS = 0.1;
@@ -50,11 +50,11 @@ const CLOUD_CELL_MS = 5600;
 const SPARK_CELL_PX = 70;
 const SPARK_CELL_MS = 900;
 /** Lo que tarda un color de la nube en mudar al otro. */
-const TINT_CELL_PX = 190;
+const TINT_CELL_PX = 130;
 const TINT_CELL_MS = 11000;
 /** Cuánto cambia el color con la posición y el tiempo: con esto, un rojo y un
  *  azul vecinos se mezclan en vez de repartirse el cuadro. */
-const TINT_DRIFT = 0.42;
+const TINT_DRIFT = 0.5;
 
 const clamp01 = (value: number): number => (value < 0 ? 0 : value > 1 ? 1 : value);
 
@@ -116,6 +116,17 @@ export function nebulaPalette(theme: Theme, prefs: DesignPrefs): NebulaPalette {
  *  primero del tema, 1 el segundo, y todo lo de en medio existe. */
 export function dotColor(palette: NebulaPalette, tint: number): string {
   return mixHex(palette.from, palette.to, tint);
+}
+
+/**
+ * Lleva una mezcla hacia uno de los dos colores.
+ *
+ * A mitad de camino, el rojo y el azul de Fénix dan gris, y una nube gris no
+ * es su nube: con esto los grumos son rojos o azules, y el gris queda sólo en
+ * el borde donde se tocan.
+ */
+export function polarizeTint(tint: number): number {
+  return clamp01(0.5 + (clamp01(tint) - 0.5) * 1.7);
 }
 
 // ── Ruido ───────────────────────────────────────────────────────────────────
@@ -261,10 +272,11 @@ export function nebulaField(
       const warpY = smoothNoise(homeX / (width * 0.5) + 7.7, homeY / (height * 0.5) + 1.3, 8.6) * warp;
       const x = Math.min(width - 1, Math.max(1, homeX + warpX));
       const y = Math.min(height - 1, Math.max(1, homeY + warpY));
-      // Cola larga: la mitad son granos, y de vez en cuando sale una que se ve
-      // desde lejos. Un tamaño único se lee como una trama.
+      // Cola larga: casi todas son granos, y de vez en cuando sale una que se
+      // ve desde lejos. Un tamaño único se lee como una trama; todas grandes,
+      // como pompas de jabón.
       const big = rnd();
-      const size = (0.35 + 1.9 * big * big) * Math.max(0.65, Math.min(2.4, cell * 0.32));
+      const size = (0.3 + 1.5 * big * big) * Math.max(0.55, Math.min(1.45, cell * 0.15));
       particles.push({
         x,
         y,
@@ -344,7 +356,7 @@ export function particleAt(
   // dos mitades.
   const tintDrift =
     smoothNoise(x / TINT_CELL_PX, y / TINT_CELL_PX, timeMs / TINT_CELL_MS) * TINT_DRIFT;
-  const tint = clamp01(particle.tint + tintDrift);
+  const tint = polarizeTint(clamp01(particle.tint + tintDrift));
 
   const presence = presenceAt(x, y, timeMs);
   // Un brillo que aparece y se apaga: el parpadeo mueve el radio y la
@@ -379,6 +391,71 @@ export function stillDot(particle: NebulaParticle): NebulaDotState {
     alpha: 0.62,
     tint: particle.tint,
   };
+}
+
+// ── La niebla ───────────────────────────────────────────────────────────────
+
+/** Cuántos píxeles de caja es un píxel de niebla: se pinta pequeña y el
+ *  navegador la estira, que es lo que la deja suave. */
+export const MIST_SCALE = 6;
+/** Lo opaca que llega a ser la niebla donde la zona está condensada. */
+const MIST_OPACITY = 0.62;
+/** Escalones de color de la niebla: la mezcla es continua, la tabla no. */
+const MIST_TINTS = 32;
+
+/**
+ * El cuerpo de la nube: presencia y color de cada célula de una rejilla
+ * diminuta, en RGBA. Los puntos son las chispas; esto es el gas que hay
+ * detrás, y es lo que hace que la caja parezca una difusión formándose y no
+ * confeti sobre negro.
+ *
+ * Se calcula a baja resolución a propósito: estirada con suavizado, una
+ * rejilla basta y cuesta una vigésima parte que pintarla al tamaño real.
+ */
+export function mistPixels(
+  mistWidth: number,
+  mistHeight: number,
+  timeMs: number,
+  palette: NebulaPalette,
+): Uint8ClampedArray<ArrayBuffer> {
+  const pixels: Uint8ClampedArray<ArrayBuffer> = new Uint8ClampedArray(
+    Math.max(0, mistWidth) * Math.max(0, mistHeight) * 4,
+  );
+  if (!(mistWidth > 0) || !(mistHeight > 0)) return pixels;
+  const tints: [number, number, number][] = Array.from({ length: MIST_TINTS }, (_, index) =>
+    parseHex(dotColor(palette, index / (MIST_TINTS - 1))),
+  );
+  for (let y = 0; y < mistHeight; y += 1) {
+    for (let x = 0; x < mistWidth; x += 1) {
+      const boxX = x * MIST_SCALE;
+      const boxY = y * MIST_SCALE;
+      const presence = presenceAt(boxX, boxY, timeMs);
+      // La niebla no llega a los bordes de la caja: se apaga antes, y así la
+      // nube tiene silueta en vez de terminar en un corte recto.
+      const toEdge = Math.min(
+        boxX,
+        mistWidth * MIST_SCALE - boxX,
+        boxY,
+        mistHeight * MIST_SCALE - boxY,
+      );
+      const edge = clamp01(toEdge / 26);
+      const alpha = Math.pow(presence, 1.6) * MIST_OPACITY * edge;
+      const index = (y * mistWidth + x) * 4;
+      if (alpha <= 0.004) continue;
+      const tintDrift =
+        smoothNoise(boxX / TINT_CELL_PX, boxY / TINT_CELL_PX, timeMs / TINT_CELL_MS) * TINT_DRIFT;
+      const tint = Math.min(
+        MIST_TINTS - 1,
+        Math.max(0, Math.round(polarizeTint(0.5 + tintDrift) * (MIST_TINTS - 1))),
+      );
+      const [r, g, b] = tints[tint];
+      pixels[index] = r;
+      pixels[index + 1] = g;
+      pixels[index + 2] = b;
+      pixels[index + 3] = Math.round(alpha * 255);
+    }
+  }
+  return pixels;
 }
 
 // ── La caja, el movimiento y los fotogramas ─────────────────────────────────
