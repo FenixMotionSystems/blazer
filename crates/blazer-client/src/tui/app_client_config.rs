@@ -453,10 +453,9 @@ mod providers_alias_notice_tests {
     use super::*;
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // The shared lock: the variable this module takes away is the one every
+        // catalogue read in this binary honours.
+        crate::tui::test_env::providers_file_lock()
     }
 
     fn with_alias<T>(run: impl FnOnce() -> T) -> T {

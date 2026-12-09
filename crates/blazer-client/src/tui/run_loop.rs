@@ -2712,6 +2712,17 @@ where
                                         continue;
                                     }
                                 }
+                                (KeyCode::Char('e' | 'E'), KeyModifiers::CONTROL) => {
+                                    // Ctrl+E switches the selected provider off, or
+                                    // back on (lote 163). A modifier for the same
+                                    // reason as Ctrl+K: bare letters belong to the
+                                    // filter box. Off is not deleted — the row stays
+                                    // here, marked, which is the only way back.
+                                    if app.toggle_provider_enabled().await {
+                                        needs_redraw = true;
+                                        continue;
+                                    }
+                                }
                                 // The dictation's key (lote 143): Ctrl+Space, or
                                 // the alternative the file names for the
                                 // terminals and input methods that keep it.

@@ -133,6 +133,7 @@ fn a_paste_with_the_provider_picker_open_narrows_its_filter() {
         scroll: 0,
         api_key_step: None,
         target: PickerTarget::Active,
+        disabled: Vec::new(),
     }));
 
     app.paste_text("xiaomi");
@@ -168,6 +169,7 @@ fn a_paste_with_the_provider_key_step_open_lands_in_the_key_field() {
             show_key: false,
         }),
         target: PickerTarget::Active,
+        disabled: Vec::new(),
     }));
 
     app.paste_text("  sk-abc\n");

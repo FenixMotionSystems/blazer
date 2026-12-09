@@ -565,6 +565,12 @@ pub struct ServerBackendProviderView {
     /// a chat provider. Defaults to true so an older server doesn't hide everything.
     #[serde(default = "default_true")]
     pub chat_selectable: bool,
+    /// Whether this provider may be used at all, as the server's switch says
+    /// (lote 163). The server sends it only when it is OFF, so an older server
+    /// — and every provider nobody switched off — deserializes as `None`,
+    /// which is on. See [`Self::is_enabled`].
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 pub fn default_true() -> bool {
@@ -594,6 +600,13 @@ pub(crate) fn lookup_model_value<T: Clone>(values: &BTreeMap<String, T>, model: 
 }
 
 impl ServerBackendProviderView {
+    /// Whether the server will use this provider. Absent and an explicit `true`
+    /// both mean on; only `Some(false)` is off (lote 163). One answer for every
+    /// surface here, so the picker and the turn cannot disagree about it.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled != Some(false)
+    }
+
     /// Reasoning effort configured for a specific model of this provider —
     /// looked up in `model_reasoning_efforts` (per-model, mirrors
     /// `model_context_sizes`). `None` means "no override" (provider/model
@@ -741,6 +754,14 @@ pub struct ServerBackendStateView {
     pub decision_threshold: Option<f64>,
     #[serde(default)]
     pub routes: Option<ServerBackendRoutesView>,
+    /// The routes whose configured provider is switched off, keyed by route
+    /// name with the provider id as the value (lote 163). The server already
+    /// fell back for them; this is how a surface says so instead of showing a
+    /// route that answers from somewhere else without a word. Empty from an
+    /// older server, and from one where every route points at a provider that
+    /// is on.
+    #[serde(default)]
+    pub disabled_routes: BTreeMap<String, String>,
     pub providers: Vec<ServerBackendProviderView>,
     /// Providers that reserved llama-server slots, and who holds each one.
     /// Absent on a server older than this, which is the same as none.

@@ -182,6 +182,59 @@ pub(crate) mod test_env {
             }
         }
     }
+
+    /// The lock over `BLAZER_PROVIDERS_FILE`, the process-global every provider
+    /// catalogue read honours.
+    ///
+    /// A test that points it at a file of its own, or takes it away, is changing
+    /// the answer to «which providers does this machine have» for every other
+    /// test running beside it: one test's `providers.json` answered another's
+    /// question, and a write landed in the other one's file. One lock, taken by
+    /// every module that touches the variable.
+    pub(crate) fn providers_file_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A `providers.json` of this test's own, pointed at through
+    /// `BLAZER_PROVIDERS_FILE` for as long as the guard lives.
+    ///
+    /// The file is created up front and its path handed out, so a test can read
+    /// back exactly what the write side wrote — the whole point of a switch that
+    /// has to survive a restart.
+    pub(crate) struct ProvidersFileGuard {
+        _lock: MutexGuard<'static, ()>,
+        /// Held, never read: dropping it would delete the file the product is
+        /// pointed at. Reached through `writable_providers_path()`, which is the
+        /// path the code under test resolves.
+        _dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ProvidersFileGuard {
+        pub(crate) fn with(json: &str) -> Self {
+            let lock = providers_file_lock();
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("providers.json");
+            std::fs::write(&path, json).expect("write providers.json");
+            let previous = std::env::var_os("BLAZER_PROVIDERS_FILE");
+            std::env::set_var("BLAZER_PROVIDERS_FILE", &path);
+            Self {
+                _lock: lock,
+                _dir: dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for ProvidersFileGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(previous) => std::env::set_var("BLAZER_PROVIDERS_FILE", previous),
+                None => std::env::remove_var("BLAZER_PROVIDERS_FILE"),
+            }
+        }
+    }
 }
 
 mod app_mcp_client;
@@ -2311,6 +2364,22 @@ impl App {
             return;
         }
 
+        // A conversation that kept a provider somebody switched off is refused
+        // here, with the text still in the box (lote 163). Otherwise the turn
+        // dies on the service's 401/403 — a sentence about a key that is fine —
+        // or, worse, the chains that resolve a provider fall through to
+        // whatever `tui.toml` names and the person is answered by a model they
+        // did not pick. The message is the one every surface shows, written
+        // once in `blazer_common::llm`.
+        if starts_turn {
+            if let Some(provider) = self.disabled_turn_provider() {
+                let sentence = blazer_common::llm::disabled_provider_message(&provider);
+                self.push_system_message(sentence.clone());
+                self.status = AppStatus::Error(sentence);
+                return;
+            }
+        }
+
         if !raw.is_empty() {
             let lower = raw.to_lowercase();
             if lower.starts_with("!reminder ")
@@ -2568,6 +2637,20 @@ impl App {
         let turn_started = Instant::now();
         let (tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
         self.server_ws_tx = None;
+        // The switch can be flipped between the submit and this build — the turn
+        // is staged on one pass of the loop and armed on the next, and the
+        // picker writes the file in between. Checked again so the refusal is
+        // the same sentence here and not «LLM not configured» about a provider
+        // that is configured and merely off (lote 163).
+        if let Some(provider) = self.disabled_turn_provider() {
+            let sentence = blazer_common::llm::disabled_provider_message(&provider);
+            self.push_system_message_to(&session_id, sentence.clone());
+            self.status = AppStatus::Error(sentence);
+            if let Some(s) = self.active_session_mut() {
+                s.streaming_response = None;
+            }
+            return;
+        }
         let llm = match if connection_mode == "server" {
             self.llm_for_server_relay()
         } else {

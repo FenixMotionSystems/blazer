@@ -43,6 +43,15 @@ pub struct StatusReport {
     pub desktop_notices: bool,
     pub workspace: String,
     pub session_id: String,
+    /// The provider this session's turn names, when somebody switched it off
+    /// (lote 163). `None` is the ordinary case: the next turn goes out with
+    /// what it says here.
+    pub provider_disabled: Option<String>,
+    /// The routes the server already fell back from, each with the provider
+    /// that is off and the one that answers instead (lote 163). Empty in direct
+    /// mode — there are no routes there and the turn is refused rather than
+    /// moved — and empty on a server where nothing is switched off.
+    pub disabled_routes: Vec<(String, String, String)>,
     // Context
     pub used: u64,
     pub max: u64,
@@ -264,6 +273,8 @@ impl App {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "—".into()),
             desktop_notices: super::desktop_notice::enabled(),
+            provider_disabled: self.disabled_turn_provider(),
+            disabled_routes: self.disabled_routes_report(),
             workspace: super::effective_workspace_dir().display().to_string(),
             session_id: self
                 .active_disk_session_id()
@@ -311,6 +322,65 @@ impl App {
             // cannot claim a person that the turn will not carry.
             person: Self::personalization(),
         }
+    }
+
+    /// The routes the server says it fell back from (lote 163), each with who
+    /// answers instead.
+    ///
+    /// The route words are the server's own (`oracle`, `vision`, `default`…):
+    /// the fallback is its decision, and a friendlier name invented here would
+    /// make `/status` disagree with the payload somebody debugs against. Who
+    /// answers comes from the same payload — the live provider the server
+    /// publishes for that route, and the default when the route has no live
+    /// entry of its own.
+    fn disabled_routes_report(&self) -> Vec<(String, String, String)> {
+        let Some(state) = self.server_backend_state.as_ref() else {
+            return Vec::new();
+        };
+        if state.disabled_routes.is_empty() {
+            return Vec::new();
+        }
+        let live_for = |route: &str| -> Option<String> {
+            let from_routes = state.routes.as_ref().and_then(|routes| {
+                let view = match route {
+                    "agent" => routes.agent.as_ref(),
+                    "fim" => routes.fim.as_ref(),
+                    "vision" => routes.vision.as_ref(),
+                    "oracle" => routes.oracle.as_ref(),
+                    "ocr" => routes.ocr.as_ref(),
+                    "title" => routes.title.as_ref(),
+                    "embeddings" => routes.embeddings.as_ref(),
+                    "decision" => routes.decision.as_ref(),
+                    _ => None,
+                };
+                view.map(|view| view.provider_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+            });
+            let from_configured = match route {
+                "default" => Some(state.active_provider_id.clone()),
+                "fim" => state.configured_fim_provider_id.clone(),
+                "vision" => state.configured_vision_provider_id.clone(),
+                "oracle" => state.configured_oracle_provider_id.clone(),
+                "ocr" => state.configured_ocr_provider_id.clone(),
+                "title" => state.configured_title_provider_id.clone(),
+                "decision" => state.configured_decision_provider_id.clone(),
+                _ => None,
+            };
+            from_routes.or(from_configured)
+        };
+        let mut rows: Vec<(String, String, String)> = state
+            .disabled_routes
+            .iter()
+            .map(|(route, off)| {
+                // A route the payload publishes no live provider for is served
+                // by the agent route — the chain the server itself falls back
+                // through for most of them.
+                let instead = live_for(route).unwrap_or_else(|| state.active_provider_id.clone());
+                (route.clone(), off.clone(), instead)
+            })
+            .collect();
+        rows.sort();
+        rows
     }
 }
 
@@ -451,6 +521,33 @@ fn build_status_lines(
         key(&t("status-row-provider")),
         Span::raw(report.provider.clone()),
     ]));
+    // Lote 163: a provider somebody switched off, said where a person looks
+    // when a turn does not answer. The session's own comes first — that is the
+    // one that will refuse the next send — then every route the server already
+    // fell back from, which would otherwise answer from somewhere else without
+    // a word.
+    if let Some(provider) = &report.provider_disabled {
+        lines.push(Line::from(Span::styled(
+            i18n::t(
+                lang,
+                "status-provider-disabled",
+                &[("provider", provider)],
+            )
+            .to_string(),
+            Style::default().fg(theme.warning),
+        )));
+    }
+    for (route, off, instead) in &report.disabled_routes {
+        lines.push(Line::from(Span::styled(
+            i18n::t(
+                lang,
+                "status-route-disabled",
+                &[("route", route), ("provider", off), ("instead", instead)],
+            )
+            .to_string(),
+            Style::default().fg(theme.warning),
+        )));
+    }
     lines.push(Line::from(vec![
         key(&t("status-row-mode")),
         Span::raw(report.mode.clone()),
@@ -1502,6 +1599,85 @@ mod tests {
             screen.contains("no publica consumo"),
             "no windows must say why, not show a blank: {screen:?}"
         );
+    }
+
+    /// Lote 163: a session whose provider somebody switched off has to read it
+    /// in the portrait, naming the provider that is off — the turn that fails
+    /// is a surprise otherwise, and `/status` is where a person looks.
+    #[test]
+    fn the_portrait_names_the_provider_that_is_switched_off() {
+        let mut app = App::default();
+        app.sessions.clear();
+        let mut state = crate::tui::session_state::TuiSessionState::new("k".into());
+        state.provider_id = Some("lapsed".into());
+        state.model = Some("m1".into());
+        app.sessions.insert("k".into(), state);
+        app.active_session_id = Some("k".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "live",
+                "activeProviderLabel": "Live",
+                "activeModel": "m1",
+                "providers": [
+                    {"id": "live", "label": "Live", "provider": "openai_compat",
+                     "baseUrl": "http://live", "activeModel": "m1", "models": ["m1"]},
+                    {"id": "lapsed", "label": "Lapsed", "provider": "openai_compat",
+                     "baseUrl": "http://lapsed", "activeModel": "m1", "models": ["m1"],
+                     "enabled": false}
+                ],
+                "disabledRoutes": {"oracle": "lapsed"}
+            }))
+            .unwrap(),
+        );
+        app.connection_snapshot.mode = Some("server".into());
+
+        let report = app.build_status_report();
+        assert_eq!(report.provider_disabled.as_deref(), Some("lapsed"));
+        assert_eq!(
+            report.disabled_routes,
+            vec![("oracle".to_string(), "lapsed".to_string(), "live".to_string())],
+            "the route that fell back says who answers instead"
+        );
+
+        let text: String = build_status_lines(&report, 78, &app.lang, &Theme::default(), app.host)
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("lapsed"), "{text}");
+        assert!(
+            text.contains("está desactivado") || text.contains("is disabled"),
+            "the portrait has to say it out loud: {text}"
+        );
+        assert!(text.contains("live"), "and who answers instead: {text}");
+    }
+
+    /// The row speaks both languages, through the catalogue like every other
+    /// sentence of the interface.
+    #[test]
+    fn the_switched_off_rows_are_in_both_catalogues() {
+        for lang in [i18n::lang_es(), i18n::lang_en()] {
+            let provider =
+                i18n::t(&lang, "status-provider-disabled", &[("provider", &"lapsed")]).to_string();
+            assert!(!provider.contains("{missing"), "{lang}: {provider}");
+            assert!(provider.contains("lapsed"), "{lang}: {provider}");
+
+            let route = i18n::t(
+                &lang,
+                "status-route-disabled",
+                &[
+                    ("route", &"oracle"),
+                    ("provider", &"lapsed"),
+                    ("instead", &"live"),
+                ],
+            )
+            .to_string();
+            assert!(!route.contains("{missing"), "{lang}: {route}");
+            assert!(
+                route.contains("lapsed") && route.contains("live"),
+                "the route row names both providers: {lang}: {route}"
+            );
+        }
     }
 
     #[test]
