@@ -15,6 +15,11 @@ export interface ChatController {
   readonly canSend: boolean;
   /** A question the agent is waiting on (AskUserQuestion); else null. */
   readonly pendingQuestion: string | null;
+  /** The hint this pane's composer carries, already worded for the reader, when
+   *  the surface knows its own states (the coder: a clarification, an answer,
+   *  or a job nobody can reach any more). Left out, the pane words it from
+   *  `pendingQuestion` and `mode`. */
+  readonly placeholder?: string;
   /** interactive: start a new turn. observe: steer/inject (or answer a
    *  pendingQuestion if one is set). */
   /** `steer`: "send now" — cut the call in progress instead of waiting. */

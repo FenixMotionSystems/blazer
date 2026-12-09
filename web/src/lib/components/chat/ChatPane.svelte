@@ -185,11 +185,12 @@
     slashCommands={slashCommands}
     draftKey={draftKey}
     showStop={controller.status === 'running'}
-    placeholder={controller.pendingQuestion
-      ? copy.answerAgent
-      : controller.mode === 'observe'
-        ? copy.sendClarification
-        : undefined}
+    placeholder={controller.placeholder
+      ?? (controller.pendingQuestion
+        ? copy.answerAgent
+        : controller.mode === 'observe'
+          ? copy.sendClarification
+          : undefined)}
     onsend={(t, a, o) => controller.send(t, a, o)}
     onstop={() => controller.stop()}
     onaside={slashCommands

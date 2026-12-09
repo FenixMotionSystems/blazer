@@ -462,6 +462,15 @@ export const I18N = {
         'Vía oficial («Sign in with ChatGPT»): OpenAI registra la app en el primer inicio de sesión y no hace falta clave de socio. La vía de Codex sigue en el código, oculta tras [chatgpt] signin = "codex" en la configuración.',
     answerAgent: 'Responde al agente…',
     sendClarification: 'Envía una aclaración (sin detener)…',
+    // Batch 167: the Coder's box, by the state of the job. Once the job is
+    // finished (or stopped, or failed) the server has nobody to hand the text
+    // to, so the hint says that instead of offering a send that goes nowhere.
+    coderComposerFinished:
+        'Trabajo terminado: aquí ya no llega nada al agente; abre otro trabajo si quieres más cambios',
+    coderComposerStopped:
+        'Trabajo parado: aquí ya no llega nada al agente; abre otro trabajo para seguir',
+    coderComposerFailed:
+        'El trabajo falló: aquí ya no llega nada al agente; abre otro trabajo para reintentar',
     // ChatInput
     dropToAttach: 'Suelta para adjuntar',
     // Lote 138: Enter does nothing while an attachment is still on its way —
@@ -1616,6 +1625,12 @@ export const I18N = {
         'Official path ("Sign in with ChatGPT"): OpenAI registers the app on the first sign-in and no partner key is needed. The Codex path is still in the code, hidden behind [chatgpt] signin = "codex" in the configuration.',
     answerAgent: 'Answer the agent…',
     sendClarification: 'Send a clarification (without stopping)…',
+    coderComposerFinished:
+        'Job finished: nothing typed here reaches the agent; start another job if you want more changes',
+    coderComposerStopped:
+        'Job stopped: nothing typed here reaches the agent; start another job to carry on',
+    coderComposerFailed:
+        'Job failed: nothing typed here reaches the agent; start another job to retry',
     // ChatInput
     dropToAttach: 'Drop to attach',
     waitForAttachment: 'Wait: the attachment is still being prepared…',
