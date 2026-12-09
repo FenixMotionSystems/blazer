@@ -121,9 +121,9 @@ use blazer_mcp::McpDetectionHook;
 use config::{Config, ProviderSource};
 use file_handlers::{
     adopt_attachment_handler, asset_references_handler, delete_asset_handler,
-    download_artifact_handler, download_file_handler, list_artifacts_handler, list_assets_handler,
-    list_files_handler, list_library_handler, list_project_assets_handler,
-    publish_artifact_handler, upload_files_handler,
+    download_artifact_handler, download_file_handler, generated_media_handler,
+    list_artifacts_handler, list_assets_handler, list_files_handler, list_library_handler,
+    list_project_assets_handler, publish_artifact_handler, upload_files_handler,
 };
 use files::{
     attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
@@ -2595,6 +2595,10 @@ async fn main() -> Result<()> {
             "/api/files/download/{session_id}/{file_id}",
             get(download_file_handler),
         )
+        // What a turn generated, as bytes (lote 165): `?path=assets/fenix.png`,
+        // resolved inside the session's own folders. The web's media card is
+        // the only reader; the TUI opens the file directly.
+        .route("/api/media/{session_id}", get(generated_media_handler))
         .route("/api/artifacts/{session_id}", get(list_artifacts_handler))
         .route(
             "/api/artifacts/publish/{session_id}",
