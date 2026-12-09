@@ -166,6 +166,9 @@ impl ImageAttachment {
             // decides which content part it becomes (see `build_messages`).
             "wav" => "audio/wav",
             "mp3" => "audio/mpeg",
+            // Raw AAC as some recorders save it (no MP4 container). Without
+            // this line it fell to `image/png` and was offered as a picture.
+            "aac" => "audio/aac",
             "ogg" | "oga" | "opus" => "audio/ogg",
             "flac" => "audio/flac",
             "m4a" => "audio/mp4",
@@ -4269,8 +4272,33 @@ fn media_part(
         Ok(bytes) => bytes,
         Err(e) => return note(format!("[{word} '{name}' could not be read: {e}]")),
     };
+    // What actually travels is what the destination takes: most endpoints only
+    // take wav or mp3, and a phone records m4a, so the conversion happens here
+    // — one place, below every surface — and the file on disk stays as it
+    // arrived (see `crate::audio_convert`).
+    let (bytes, mime_type, audio_format) = match kind {
+        MediaKind::Audio => {
+            match crate::audio_convert::for_provider(
+                &bytes,
+                &att.mime_type,
+                crate::audio_convert::DEFAULT_ACCEPTED,
+            ) {
+                Ok(prepared) => (
+                    prepared.bytes,
+                    prepared.mime_type,
+                    Some(prepared.format.as_str()),
+                ),
+                Err(error) => {
+                    return note(format!(
+                        "[audio '{name}' cannot be sent to this model: {error}]"
+                    ))
+                }
+            }
+        }
+        MediaKind::Video => (bytes, att.mime_type.as_str(), None),
+    };
     let data = B64.encode(&bytes);
-    let data_uri = format!("data:{};base64,{}", att.mime_type, data);
+    let data_uri = format!("data:{mime_type};base64,{data}");
     let part = match kind {
         // Bare base64 plus `format` for every provider: measured to work on
         // PrimaLabs and on Xiaomi's own API (both providers' docs,
@@ -4278,7 +4306,7 @@ fn media_part(
         // and was never shown to work anywhere.
         MediaKind::Audio => serde_json::json!({
             "type": "input_audio",
-            "input_audio": { "data": data, "format": audio_format(&att.mime_type) },
+            "input_audio": { "data": data, "format": audio_format.unwrap_or("wav") },
         }),
         MediaKind::Video => serde_json::json!({
             "type": "video_url",
@@ -4287,16 +4315,6 @@ fn media_part(
     };
     media_parts.push(part);
     note(format!("{MEDIA_PLACEHOLDER}{}", media_parts.len() - 1))
-}
-
-/// The `format` value OpenAI-style APIs expect for an audio MIME type.
-fn audio_format(mime: &str) -> String {
-    match mime {
-        "audio/mpeg" | "audio/mp3" => "mp3".to_string(),
-        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav".to_string(),
-        "audio/mp4" | "audio/x-m4a" => "m4a".to_string(),
-        other => other.trim_start_matches("audio/").to_string(),
-    }
 }
 
 /// Replace each media placeholder in the serialized request with its real
@@ -11571,6 +11589,7 @@ mod media_input_tests {
         assert_eq!(ImageAttachment::from_path("a.MP3").mime_type, "audio/mpeg");
         assert_eq!(ImageAttachment::from_path("a.ogg").mime_type, "audio/ogg");
         assert_eq!(ImageAttachment::from_path("a.flac").mime_type, "audio/flac");
+        assert_eq!(ImageAttachment::from_path("a.aac").mime_type, "audio/aac");
         assert_eq!(ImageAttachment::from_path("a.m4a").mime_type, "audio/mp4");
         assert_eq!(ImageAttachment::from_path("a.mp4").mime_type, "video/mp4");
         assert_eq!(
@@ -11594,6 +11613,47 @@ mod media_input_tests {
             .expect("an input_audio part");
         assert_eq!(audio["input_audio"]["format"], "wav");
         assert_eq!(audio["input_audio"]["data"], B64.encode(b"RIFF"));
+    }
+
+    /// A phone records `.m4a` (AAC in MP4) and most endpoints take only wav
+    /// or mp3, so what leaves for the provider is the converted WAV — not the
+    /// file on disk, which stays as it arrived.
+    #[test]
+    fn an_m4a_is_converted_before_it_leaves_for_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let m4a = include_bytes!("../tests/fixtures/audio/voz.m4a");
+        let parts = sent_parts(&input_with(attachment(&dir, "voz.m4a", m4a)), ALL);
+        let audio = parts
+            .iter()
+            .find(|p| p["type"] == "input_audio")
+            .expect("an input_audio part");
+        assert_eq!(
+            audio["input_audio"]["format"], "wav",
+            "the fixture is an m4a and the provider takes wav"
+        );
+        let data = B64
+            .decode(audio["input_audio"]["data"].as_str().unwrap())
+            .expect("the payload is base64");
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        assert_eq!(
+            u16::from_le_bytes(data[22..24].try_into().unwrap()),
+            1,
+            "mono"
+        );
+        assert_eq!(
+            u32::from_le_bytes(data[24..28].try_into().unwrap()),
+            16_000,
+            "16 kHz"
+        );
+        assert_eq!(
+            u16::from_le_bytes(data[34..36].try_into().unwrap()),
+            16,
+            "16 bits"
+        );
+        // 1.2 s of 16 kHz mono is ~38 kB: the tone really is there, not a
+        // header with nothing behind it.
+        assert!(data.len() > 38_000, "only {} bytes", data.len());
     }
 
     #[test]
