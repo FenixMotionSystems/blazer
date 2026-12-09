@@ -67,7 +67,7 @@
    La base oscura de arriba, con dos familias y ninguna pura: rojo #fb7185
    y azul #60a5fa, aclarados lo justo para leerse sobre #0c0c0f (~7:1 y
    7,7:1) sin encandilar. El rojo tira a rosa a propósito: un rojo claro de
-   matiz 0° (#f87171) se lee coral, casi naranja (Javiju, 09-12). El rojo es el acento de verdad (texto, botón de
+   matiz 0° (#f87171) se lee coral, casi naranja (09-12). El rojo es el acento de verdad (texto, botón de
    enviar, Nuevo chat, enlaces, viñetas, iconos activos). El azul marca lo
    resaltado y el foco —selección, ==resaltado==, anillo— y llena las
    burbujas del usuario.
@@ -314,7 +314,7 @@ html, body {
 }
 /* Sin nada que enviar, el botón no se apaga al 30 % (el degradado claro se
    quedaba en un lila sucio): queda en el fondo con solo su filo de rojo a
-   azul y la flecha en rojo tenue, y al escribir se rellena (Javiju, 09-12). */
+   azul y la flecha en rojo tenue, y al escribir se rellena (09-12). */
 :root.fenix .send-btn:disabled {
   opacity: 1;
   border: 1px solid transparent;
