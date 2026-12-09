@@ -471,6 +471,26 @@ impl JobProvider {
             },
         }
     }
+
+    /// The tool-calling mode of the pair this job runs, resolved from THAT
+    /// provider's own entry.
+    ///
+    /// A job may name a provider and a model the server is not running, and the
+    /// active model's answer is not its answer: the mode decides whether the
+    /// turn speaks the native API or the text protocol, so reading it from
+    /// somewhere else sent the wrong one (lote 160).
+    fn tool_mode(
+        &self,
+        providers: &std::collections::BTreeMap<String, crate::config::LlmConfig>,
+    ) -> blazer_common::llm::ToolMode {
+        providers
+            .get(&self.id)
+            .map(|config| config.tool_mode_for_model(self.model.as_deref().unwrap_or_default()))
+            // A provider this server has no entry for has declared nothing,
+            // which is exactly what `tool_mode_for_model` answers for a pair
+            // nothing declared anything about.
+            .unwrap_or_default()
+    }
 }
 
 impl CoderManager {
@@ -662,6 +682,11 @@ async fn run_coder_job_pipeline(
         backend_routes.agent.config.model_name.clone(),
         backend_routes.agent.config.context_size_for_active_model() as usize,
     );
+    // Which protocol the job's calls speak: the chosen (provider, model) pair's
+    // own answer, not the server's active model's. The pair the form picked can
+    // be one this server is not running, and a native model sent a text turn —
+    // or the other way round — loses its tools entirely.
+    let job_tool_mode = job_provider.tool_mode(&state.backend.providers_snapshot().await);
 
     let surface = blazer_common::ClientSurface::Web;
     let workload = PromptWorkload::Autonomous;
@@ -725,7 +750,7 @@ async fn run_coder_job_pipeline(
         .tool_runtime_hint(host_capabilities_prompt_hint)
         .host_capabilities_manifest(host_manifest_str)
         .system_prompt(system_prompt)
-        .tool_mode(backend_routes.agent.config.tool_mode_for_active_model())
+        .tool_mode(job_tool_mode)
         // Interactive controls: Stop (cancel token + host Cancel), clarifications
         // (injection channel, non-interrupting), and the agent asking the user
         // (ask tool + host UserInputResponse).
@@ -1730,6 +1755,61 @@ mod tests {
 
         assert_eq!(provider.context_window_tokens, 8_192);
         assert_eq!(provider.model.as_deref(), Some("kimi-k2"));
+    }
+
+    /// Lote 160: the mode decides whether the turn carries `tools` on the wire
+    /// or teaches the text protocol in the prompt, and it belongs to the pair
+    /// the job runs. Reading the server's ACTIVE model answered for a provider
+    /// and a model this job never mentioned.
+    #[test]
+    fn the_jobs_tool_mode_is_the_one_of_the_pair_it_chose() {
+        let mut active = crate::config::LlmConfig::default();
+        active.model_name = Some("texto-puro".into());
+        let mut chosen = crate::config::LlmConfig::default();
+        chosen.model_name = Some("deepseek-v4-1-flash-1017".into());
+        chosen
+            .model_tool_call
+            .insert("deepseek-v4-1-flash-1017".into(), true);
+
+        let job = JobProvider::resolve(
+            Some((
+                "mistral-1".into(),
+                chosen.to_provider_config_for("mistral-1"),
+            )),
+            "ornith",
+            active.model_name.clone(),
+            8_192,
+        );
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert("ornith".to_string(), active);
+        providers.insert("mistral-1".to_string(), chosen);
+
+        assert_eq!(
+            job.tool_mode(&providers),
+            blazer_common::llm::ToolMode::Native,
+            "the catalogue flags the model this job runs for native calls"
+        );
+        assert_eq!(
+            providers["ornith"].tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Text,
+            "the active model is another pair, and it says something else"
+        );
+    }
+
+    /// A provider this server has no entry for declared nothing at all, which
+    /// is the text protocol — the tool mode's own default, not a guess.
+    #[test]
+    fn a_job_on_a_provider_this_server_does_not_know_declares_nothing() {
+        let job = JobProvider {
+            id: "otro".into(),
+            model: Some("algun-modelo".into()),
+            context_window_tokens: 8_192,
+        };
+
+        assert_eq!(
+            job.tool_mode(&std::collections::BTreeMap::new()),
+            blazer_common::llm::ToolMode::Text
+        );
     }
 
     /// 2026-11-30, §4.2: the chat's builder hands its agent every configured
