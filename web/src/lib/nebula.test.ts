@@ -163,15 +163,14 @@ describe('la onda', () => {
   });
 
   test('sin movimiento la trama se queda quieta, sin onda', () => {
-    // El radio quieto no depende del tiempo (no recibe tiempo) y cabe donde
-    // cabe un punto: la cresta no está, la trama sí.
-    for (let x = 0; x < size.width; x += 41) {
-      for (let y = 0; y < size.height; y += 41) {
-        const radius = stillRadius(x, y);
-        expect(radius).toBeGreaterThan(NEBULA_WAVE.rest * 0.8);
-        expect(radius).toBeLessThan(NEBULA_WAVE.rest * 1.2);
-      }
-    }
+    // El radio quieto no depende de nada: ni del tiempo, ni del punto. Un
+    // tamaño distinto sin onda se lee como una mancha, no como la trama.
+    const radius = stillRadius();
+    expect(radius).toBe(NEBULA_WAVE.rest);
+    // Y cabe en los mismos límites que el que se mueve.
+    const { min, max } = dotRadiusBounds();
+    expect(radius).toBeGreaterThanOrEqual(min);
+    expect(radius).toBeLessThanOrEqual(max);
   });
 });
 

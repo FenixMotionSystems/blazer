@@ -196,10 +196,13 @@ export function dotRadiusBounds(wave: NebulaWave = NEBULA_WAVE): { min: number; 
   };
 }
 
-/** El radio con la onda apagada (`prefers-reduced-motion`): queda la trama,
- *  con su ruido, pero sin cresta que la recorra. */
-export function stillRadius(x: number, y: number, wave: NebulaWave = NEBULA_WAVE): number {
-  return wave.rest * (1 + GRAIN_AMPLITUDE * smoothNoise(x, y, 0));
+/**
+ * El radio con la onda apagada (`prefers-reduced-motion`): todos los puntos
+ * iguales. La trama se queda, la luz no — y el grano tampoco, porque sin onda
+ * un punto un poco más grande no se lee como movimiento sino como una mancha.
+ */
+export function stillRadius(wave: NebulaWave = NEBULA_WAVE): number {
+  return wave.rest;
 }
 
 export interface NebulaDot {

@@ -28,8 +28,8 @@
   let {
     kind = 'image',
     args = null,
-    maxWidth = 360,
-    maxHeight = 280,
+    maxWidth = 420,
+    maxHeight = 320,
   }: {
     /** Which generation is being waited for: it only changes the words. */
     kind?: 'image' | 'video' | 'audio';
@@ -52,9 +52,10 @@
   const box = $derived(boxFor(requestedAspect(args), maxWidth, maxHeight));
 
   /** Colour steps across the diagonal and size steps of the dots: the field is
-   *  painted as one path per pair, not one path per dot. */
+   *  painted as one path per pair, not one path per dot. Size steps are enough
+   *  that a dot growing does not jump from one brush to the next. */
   const COLOUR_STEPS = 8;
-  const SIZE_STEPS = 5;
+  const SIZE_STEPS = 10;
 
   let canvas = $state<HTMLCanvasElement | null>(null);
   let context: CanvasRenderingContext2D | null = null;
@@ -96,7 +97,7 @@
       );
       const radius = moving
         ? dotRadius(dot.x, dot.y, width, height, timeMs)
-        : stillRadius(dot.x, dot.y);
+        : stillRadius();
       const sizeIndex = Math.round(((radius - limits.min) / span) * (SIZE_STEPS - 1));
       const key = colourIndex * SIZE_STEPS + sizeIndex;
       let batch = batches.get(key);
@@ -113,9 +114,10 @@
 
     for (const batch of batches.values()) {
       // How lit a dot is follows how big it got: the crest glows, the rest
-      // fades back into the card.
+      // fades back into the card. With the wave off there is no crest to make
+      // anything stand out, so the trama itself carries the light.
       const heat = (batch.radius - limits.min) / span;
-      context.fillStyle = rgba(batch.colour, 0.03 + 0.09 * heat);
+      context.fillStyle = rgba(batch.colour, moving ? 0.03 + 0.09 * heat : 0.05);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];
@@ -125,7 +127,7 @@
       }
       context.fill();
 
-      context.fillStyle = rgba(batch.colour, 0.4 + 0.55 * heat);
+      context.fillStyle = rgba(batch.colour, moving ? 0.4 + 0.55 * heat : 0.62);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];

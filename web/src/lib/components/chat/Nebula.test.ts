@@ -89,15 +89,15 @@ describe('la nebulosa de la espera', () => {
   test('ocupa la forma de la imagen pedida, no un cuadrado por defecto', () => {
     const host = render({ kind: 'image', args: { aspect_ratio: '16:9' } });
     const style = host.querySelector('[role="img"]')?.getAttribute('style') ?? '';
-    // `boxFor(16/9, 360, 280)` es 360×203: el ancho manda y el alto lo sigue.
-    expect(style).toContain('360px');
-    expect(style).toContain('aspect-ratio: 360 / 203');
+    // `boxFor(16/9, 420, 320)` es 420×236: el ancho manda y el alto lo sigue.
+    expect(style).toContain('420px');
+    expect(style).toContain('aspect-ratio: 420 / 236');
   });
 
   test('sin aspecto en la petición, la caja es 1:1', () => {
     const host = render({ kind: 'image', args: {} });
     const style = host.querySelector('[role="img"]')?.getAttribute('style') ?? '';
-    expect(style).toContain('aspect-ratio: 280 / 280');
+    expect(style).toContain('aspect-ratio: 320 / 320');
   });
 
   test('con reduced-motion se monta igual y no encadena fotogramas', async () => {
