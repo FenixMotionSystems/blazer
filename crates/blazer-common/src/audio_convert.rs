@@ -13,9 +13,9 @@
 //! that is about to leave for the provider, not to the upload. The original is
 //! stored as it arrived (a person can download what they sent), and every
 //! surface that builds the request — the web chat in `blazer-server`, the TUI
-//! in direct mode, FenixPad, Aura through the relay — inherits the conversion
-//! because it happens inside `crate::llm`'s `input_audio` part, below all of
-//! them.
+//! in direct mode, and any client that embeds this engine or reaches it
+//! through the relay — inherits the conversion because it happens inside
+//! `crate::llm`'s `input_audio` part, below all of them.
 //!
 //! Opus needs one crate of its own: Symphonia has no decoder for it, and a C
 //! `libopus` would have to be built into every Windows binary we ship.
