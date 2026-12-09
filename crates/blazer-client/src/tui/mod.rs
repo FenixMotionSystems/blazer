@@ -230,6 +230,7 @@ mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
 mod paste;
+mod paste_burst;
 mod prompt_guard;
 mod prompt_history;
 pub mod chrome;
