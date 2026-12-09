@@ -119,6 +119,37 @@ fn refused_media_notice(dropped: &[(String, String)]) -> String {
     parts.join(" ")
 }
 
+/// The surgery [`Agent::drop_refused_media`] applies to one list of messages:
+/// every audio and video part leaves, a note says which file it was and where it
+/// still lives, and the pictures stay exactly as they were. Returns what it
+/// dropped as `(file name, mime type)`.
+fn drop_refused_media_in(messages: &mut [ChatMessage]) -> Vec<(String, String)> {
+    let mut dropped: Vec<(String, String)> = Vec::new();
+    for message in messages.iter_mut() {
+        if message.images.is_empty() {
+            continue;
+        }
+        let (refused, kept): (Vec<_>, Vec<_>) = message
+            .images
+            .iter()
+            .cloned()
+            .partition(|att| is_audio_or_video(&att.mime_type));
+        if refused.is_empty() {
+            continue;
+        }
+        let notes: Vec<String> = refused.iter().map(refused_media_note).collect();
+        for att in &refused {
+            dropped.push((file_name_of(&att.path), att.mime_type.clone()));
+        }
+        message.images = kept;
+        if !message.content.trim().is_empty() {
+            message.content.push_str("\n\n");
+        }
+        message.content.push_str(&notes.join("\n"));
+    }
+    dropped
+}
+
 /// Shows a call the turn decided not to run as an outcome, with the reason.
 /// It is deliberately not a `ToolRequest`: a client that runs tools treats a
 /// request as permission to run, so a refused call must never be sent as one.
@@ -569,29 +600,12 @@ impl Agent {
     /// Returns the files it dropped, as `(file name, mime type)`, so the caller
     /// can tell the person which one was and in which format.
     fn drop_refused_media(&mut self) -> Vec<(String, String)> {
-        let mut dropped: Vec<(String, String)> = Vec::new();
-        for message in self.history.iter_mut() {
-            if message.images.is_empty() {
-                continue;
-            }
-            let (refused, kept): (Vec<_>, Vec<_>) = message
-                .images
-                .iter()
-                .cloned()
-                .partition(|att| is_audio_or_video(&att.mime_type));
-            if refused.is_empty() {
-                continue;
-            }
-            let notes: Vec<String> = refused.iter().map(refused_media_note).collect();
-            for att in &refused {
-                dropped.push((file_name_of(&att.path), att.mime_type.clone()));
-            }
-            message.images = kept;
-            if !message.content.trim().is_empty() {
-                message.content.push_str("\n\n");
-            }
-            message.content.push_str(&notes.join("\n"));
-        }
+        let mut dropped = drop_refused_media_in(&mut self.history);
+        // In native mode the turn in flight is also sent from its own tail
+        // (`native_wire_messages`), and a message that arrived mid-turn — a
+        // steer, an injection — is in both lists. Dropping it from one only
+        // would send the audio again in the request this retry exists for.
+        dropped.extend(drop_refused_media_in(&mut self.native_turn_tail));
         // The anchor keeps a copy of the turn's opening message, and
         // `finish_wire_turn` writes the wire only while it still matches what
         // the model was sent. Leaving the old copy there would skip the write
@@ -6437,6 +6451,65 @@ pub(crate) mod native_loop_tests {
             seen.iter()
                 .any(|m| matches!(m, AgentMessage::ResponseChunk(text) if text.contains("te leo"))),
             "the answer arrives: {seen:?}"
+        );
+    }
+
+    /// El audio que el proveedor rechaza sale de la lista y deja su nota; la
+    /// foto que iba en el mismo mensaje se queda. Es la cirugía que el bucle
+    /// aplica al historial y, en modo nativo, también a la cola del turno: el
+    /// mismo mensaje vive en las dos listas y quitarlo de una sola reenviaría el
+    /// audio en la petición que el reintento existe para arreglar.
+    #[test]
+    fn a_refused_media_part_leaves_its_note_and_the_pictures_stay() {
+        let mut messages = vec![
+            ChatMessage::with_images(
+                "user",
+                "resume esto",
+                vec![
+                    blazer_common::llm::ImageAttachment {
+                        path: "/s/attachments/nota-de-voz.m4a".into(),
+                        mime_type: "audio/mp4".into(),
+                    },
+                    blazer_common::llm::ImageAttachment {
+                        path: "/s/attachments/foto.png".into(),
+                        mime_type: "image/png".into(),
+                    },
+                ],
+            ),
+            ChatMessage::text("user", "y esto otro"),
+        ];
+
+        let dropped = drop_refused_media_in(&mut messages);
+
+        assert_eq!(
+            dropped,
+            vec![("nota-de-voz.m4a".to_string(), "audio/mp4".to_string())]
+        );
+        assert_eq!(
+            messages[0]
+                .images
+                .iter()
+                .map(|att| att.mime_type.as_str())
+                .collect::<Vec<_>>(),
+            vec!["image/png"],
+            "the picture is not the file the provider refused"
+        );
+        assert!(messages[0].content.starts_with("resume esto"), "the words stay");
+        assert!(
+            messages[0].content.contains("nota-de-voz.m4a")
+                && messages[0].content.contains("audio/mp4")
+                && messages[0].content.contains("/s/attachments/nota-de-voz.m4a"),
+            "the model is told which file and where it still is: {}",
+            messages[0].content
+        );
+        assert!(
+            !messages[0].content.contains("foto.png"),
+            "a file that travels keeps its own line: {}",
+            messages[0].content
+        );
+        assert_eq!(
+            messages[1].content, "y esto otro",
+            "a message with no media is untouched"
         );
     }
 
