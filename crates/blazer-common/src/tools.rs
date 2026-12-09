@@ -98,6 +98,14 @@ pub enum ToolType {
     /// Read ops (status/log/diff) are safe; write ops (commit/push) need approval.
     Git,
 
+    /// Run a piece of JavaScript that calls the other tools, one permitted call
+    /// at a time, and returns only what matters. `RunScript` is code mode
+    /// (`intern/diseno/2026-12-08-code-mode.md`): the safe way to chain steps
+    /// that today is written as one line of bash with `&&`, `;` and pipes,
+    /// where every step keeps its own permission and is visible on screen.
+    /// Turned on per session and off by default.
+    RunScript,
+
     /// Execute a command inside the current session workspace using a
     /// constrained process environment and profile-aware default directories.
     WorkspaceExec,
@@ -538,6 +546,7 @@ impl ToolType {
             Self::Glob => "glob",
             Self::Bash => "bash",
             Self::Git => "git",
+            Self::RunScript => "run_script",
             Self::WorkspaceExec => "workspace_exec",
             Self::WorkspacePersist => "workspace_persist",
             Self::WorkspacePutAttachment => "workspace_put_attachment",
@@ -676,6 +685,9 @@ impl ToolType {
             "glob" | "find" | "Glob" => Some(Self::Glob),
             "bash" | "shell" | "Bash" | "terminal" => Some(Self::Bash),
             "git" | "Git" => Some(Self::Git),
+            // The model names it `run_script`; the other two are the spellings
+            // it reaches for when it has not read the schema yet.
+            "run_script" | "RunScript" | "run_js" | "script" => Some(Self::RunScript),
             "workspace_persist" | "WorkspacePersist" | "persist_workspace" => {
                 Some(Self::WorkspacePersist)
             }
@@ -843,6 +855,9 @@ impl ToolType {
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout. Not for reading or editing files: use read_file (with offset/limit) and edit_file instead of cat, head, tail or sed",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.). Pass cwd to run them in a repository below the workspace root.",
+            Self::RunScript => {
+                "Run a JavaScript snippet whose tool calls are real: every Blazer tool is an async function with its own name and its own arguments (await read_file({ path, offset, limit }), await grep({ pattern, path }), await edit_file({ path, old_string, new_string }), await bash({ command })...), it returns the text the tool would have given you, and a call that fails or is denied throws an Error with the reason, which you can catch and carry on. Top-level await works, console.log goes to the output, and the snippet ends with the value to return: a string as it is, an object or array as JSON. Use it instead of a chain of bash with && and pipes to read, search and filter — several reads or searches whose results you only need to trim, the same change in many files, a loop over what one call found. Do not use it for a single step (one call is clearer), when you have to think after each result, or for anything that asks the person: ask_user, switch_mode, propose_plan, the sub-agents, the swarm and run_script itself are not available inside. Return only the lines that matter, never whole files. The script has no require, import, fetch, files or network of its own — everything goes through the tools — and it gets at most 200 tool calls and 10 minutes."
+            }
             Self::WorkspacePersist => {
                 "Keep the current (ephemeral) workspace: promote it to persistent so it is not garbage-collected. Use after the user agrees it's worth keeping."
             }
@@ -1041,6 +1056,7 @@ impl ToolType {
             Self::Glob => "📂",
             Self::Bash => "⚡",
             Self::Git => "🔀",
+            Self::RunScript => "📜",
             Self::WorkspaceExec => "🧪",
             Self::WorkspacePersist => "📌",
             Self::WorkspacePutAttachment => "📎",
@@ -1254,6 +1270,9 @@ impl ToolType {
                 | Self::WorkspaceGuide // action=edit rewrites the workspace's WORKSPACE.md
                 | Self::WorkspacePutAttachment
                 | Self::ArtifactPublish
+                // A script is not a read: it writes what the tools it calls
+                // write, and each of those keeps its own question.
+                | Self::RunScript
                 // A setting is written where a reader picks it up at once: the
                 // interface, the next turn, or the next start-up (lote 135c).
                 | Self::SetConfig
@@ -1343,6 +1362,36 @@ impl ToolType {
         )
     }
 
+    /// Whether a tool can be called from inside `run_script`.
+    ///
+    /// The ones that talk to the person or change the session cannot: a script
+    /// is a stretch of work that ends with one value, not a conversation, and a
+    /// question asked from inside a loop would block a screen nobody is looking
+    /// at. Everything else can, and each call keeps its own permission.
+    pub fn can_run_inside_a_script(&self) -> bool {
+        !matches!(
+            self,
+            Self::AskUser
+                | Self::SwitchMode
+                | Self::ProposePlan
+                | Self::SubAgent
+                | Self::SubAgentInject
+                | Self::SubAgentResume
+                | Self::SwarmSpawn
+                | Self::SwarmAdd
+                | Self::SwarmMessage
+                | Self::SwarmClose
+                | Self::SwarmList
+                | Self::SwarmAskCoordinator
+                | Self::SwarmReply
+                | Self::SwarmPause
+                | Self::SwarmMove
+                | Self::SwarmMerge
+                // A script inside a script is a loop with no bottom.
+                | Self::RunScript
+        )
+    }
+
     /// Tools that are always executed server-side (even when client has `executes_tools = true`).
     pub fn is_server_side(&self) -> bool {
         matches!(
@@ -1384,6 +1433,7 @@ impl ToolType {
             Self::Glob,
             Self::Bash,
             Self::Git,
+            Self::RunScript,
             Self::WorkspaceExec,
             Self::WorkspacePersist,
             Self::WorkspacePutAttachment,
@@ -1826,6 +1876,17 @@ impl ToolType {
                     }
                 },
                 "required": ["subcommand"]
+            }),
+
+            Self::RunScript => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "JavaScript to run. Each tool is an async function named exactly like the tool, taking that tool's own arguments (`await read_file({ \"path\": \"…\", \"offset\": 1, \"limit\": 40 })`). Use `await` freely, and end with the value to return — a string, or an object to get back as JSON."
+                    }
+                },
+                "required": ["code"]
             }),
 
             Self::WebFetch => serde_json::json!({
@@ -4237,6 +4298,24 @@ impl ToolType {
                     { "subcommand": "commit", "args": ["-m", "Implement feature"], "cwd": "/abs/path/to/session/repo" }
                 ]
             }),
+            Self::RunScript => serde_json::json!({
+                "summary": "Chain several tool calls in one JavaScript snippet and return only what matters.",
+                "whenToUse": [
+                    "Where you would have written one line of bash with && and pipes to read, search and filter: several reads or searches whose results you only need to trim.",
+                    "The same change in many files, or a loop over what one call found (`for (const f of files) { await edit_file({...}) }`).",
+                    "Collecting from several sources and returning a short summary: read forty files, return three lines."
+                ],
+                "avoidWhen": [
+                    "One step: a direct call is clearer and costs the same.",
+                    "You have to think after each result; a script cannot come back to you halfway.",
+                    "It needs the person: ask_user, switch_mode and propose_plan are not available inside."
+                ],
+                "examples": [
+                    {
+                        "code": "const hits = await grep({ pattern: \"maxAttempts: 3\", path: \"src\" });\\nconst files = [...new Set(hits.split(\"\\\\n\").filter(Boolean).map(l => l.split(\":\")[0]))];\\nfor (const f of files) {\\n  await edit_file({ path: f, old_string: \"maxAttempts: 3\", new_string: \"maxAttempts: 5\" });\\n}\\n({ edited: files });"
+                    }
+                ]
+            }),
             Self::WebFetch => serde_json::json!({
                 "summary": "Fetch and clean a web page for research or documentation lookup, or render it in a browser when scripts paint it.",
                 "whenToUse": [
@@ -4561,6 +4640,7 @@ impl ToolType {
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
             Self::Git => "subcommand: str, args?: [str], cwd?: str, timeout_ms?: int",
+            Self::RunScript => "code: str (JavaScript; each tool is an async function with its own arguments)",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
@@ -4700,6 +4780,7 @@ impl ToolType {
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
             Self::Git => "subcommand: str, args?: [str], cwd?: str, timeout_ms?: int",
+            Self::RunScript => "code: str (JavaScript with the tools as async functions)",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
@@ -4867,6 +4948,11 @@ impl ToolType {
                 | Self::KillTask
                 // Git
                 | Self::Git
+                // Code mode: it is only ever offered to a model somebody
+                // switched it on for, and then the prompt is where the model
+                // learns the shape of a script. Behind `tool_search` it would
+                // be a name it never looks up.
+                | Self::RunScript
                 // Todo lists
                 | Self::TodoCreate
                 | Self::TodoEdit
@@ -7261,5 +7347,99 @@ mod argument_coercion_tests {
     fn a_manifest_of_daily_tools_only_advertises_no_families() {
         let offered = vec![ToolType::ReadFile, ToolType::Bash, ToolType::AskUser];
         assert!(tool_families_behind_search(&offered).is_empty());
+    }
+
+    /// Code mode, phase 1 (08-12, `intern/diseno/2026-12-08-code-mode.md`):
+    /// one string of JavaScript, and the tools of Blazer inside it as async
+    /// functions with their own names. The schema takes the code and nothing
+    /// else, because everything the script needs travels in the code.
+    #[test]
+    fn run_script_takes_one_string_of_code_and_teaches_when_to_use_it() {
+        assert_eq!(ToolType::RunScript.name(), "run_script");
+        assert_eq!(ToolType::from_name("run_script"), Some(ToolType::RunScript));
+        assert!(ToolType::all().contains(&ToolType::RunScript));
+
+        let schema = ToolType::RunScript.parameters_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], serde_json::json!(["code"]));
+        assert_eq!(schema["properties"]["code"]["type"], "string");
+
+        // It can do anything a tool can do, one permitted call at a time, so it
+        // is never a read and never leaves the workspace on its own.
+        assert!(!ToolType::RunScript.is_read_only());
+        assert!(ToolType::RunScript.is_destructive());
+        assert!(!ToolType::RunScript.is_network());
+        // The tools it calls live on the person's machine, so the script does
+        // too: never the server's. It is offered per model, not per surface.
+        assert!(!ToolType::RunScript.is_server_side());
+        // Offered means visible: a model that turned code mode on must read
+        // what it does in the prompt, not discover it behind `tool_search`.
+        assert!(ToolType::RunScript.is_daily());
+
+        let desc = ToolType::RunScript.description();
+        for needle in [
+            "JavaScript",
+            "await",
+            "console.log",
+            "200",
+            "10 minutes",
+            "ask_user",
+            "read_file",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "the description the model reads lacks {needle:?}: {desc}"
+            );
+        }
+        // When yes and when no, which is what the design fixed for the LoRA.
+        for needle in ["Do not use it", "one call"] {
+            assert!(
+                desc.contains(needle),
+                "the description lacks the rule {needle:?}: {desc}"
+            );
+        }
+    }
+
+    /// The tools a script may not call: they talk to the person or change the
+    /// session, and a script is a stretch of work, not a conversation. The list
+    /// lives here once, so the engine and the prompt cannot disagree.
+    #[test]
+    fn the_tools_a_script_may_not_call_are_the_ones_that_leave_it() {
+        let mut excluded: Vec<&str> = ToolType::all()
+            .iter()
+            .filter(|tool| !tool.can_run_inside_a_script())
+            .map(|tool| tool.name())
+            .collect();
+        excluded.sort_unstable();
+        assert_eq!(
+            excluded,
+            vec![
+                "ask_user",
+                "propose_plan",
+                "run_script",
+                "sub_agent",
+                "sub_agent_inject",
+                "sub_agent_resume",
+                "swarm_add",
+                "swarm_ask_coordinator",
+                "swarm_close",
+                "swarm_list",
+                "swarm_merge",
+                "swarm_message",
+                "swarm_move",
+                "swarm_pause",
+                "swarm_reply",
+                "swarm_spawn",
+                "switch_mode",
+            ]
+        );
+        // Everything else is callable, and the two it chains are the point.
+        for tool in [ToolType::ReadFile, ToolType::Grep, ToolType::EditFile, ToolType::Bash] {
+            assert!(
+                tool.can_run_inside_a_script(),
+                "`{}` is what a script chains",
+                tool.name()
+            );
+        }
     }
 }

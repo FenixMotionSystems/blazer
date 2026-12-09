@@ -178,6 +178,8 @@ pub mod result_cap;
 pub mod rewind;
 #[cfg(any(feature = "browser", feature = "computer-use"))]
 pub mod screenshot_util;
+/// Code mode (`run_script`): the script engine, and the calls it makes.
+pub mod script;
 pub mod search;
 // Public because the configuration designer's turn filters what the person
 // typed before it is composed (`secrets::redact_key_shapes`), and that filter
@@ -286,18 +288,24 @@ fn task_output_window(
     out.join("\n")
 }
 
-/// The two doors that open onto the person's own machine: the browser and
-/// computer use (desktop automation).
+/// The doors a session opens by hand: the browser, computer use (desktop
+/// automation) and code mode (`run_script`).
 ///
 /// They are the AGENT's, not the program's (lote 110): two sessions in one
-/// process can differ, a new session is born with both closed, and nothing is
-/// written down — the next process starts the same way. `/tools browser` and
-/// `/tools computer-use` are the only door that opens them, and the value
-/// travels to the prompt with the tool list this switch decides.
+/// process can differ, a new session is born with them all closed, and nothing
+/// is written down — the next process starts the same way. `/tools browser`,
+/// `/tools computer-use` and `/tools script` are the only door that opens
+/// them, and the value travels to the prompt with the tool list this switch
+/// decides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionTools {
     pub browser: bool,
     pub computer_use: bool,
+    /// Code mode: a script that calls the tools. Off by default because a
+    /// model writes a script well or badly, and the design asks for it to be
+    /// switched on per model once somebody has measured that (`intern/diseno/
+    /// 2026-12-08-code-mode.md`).
+    pub run_script: bool,
 }
 
 impl SessionTools {
@@ -305,6 +313,7 @@ impl SessionTools {
     pub const CLOSED: Self = Self {
         browser: false,
         computer_use: false,
+        run_script: false,
     };
 }
 
@@ -1336,6 +1345,15 @@ impl ToolExecutor {
 
     pub fn computer_use_enabled(&self) -> bool {
         self.session_tools().computer_use
+    }
+
+    /// Code mode's door, the same way round as the other two.
+    pub fn set_run_script_enabled(&self, on: bool) {
+        self.session_tools.lock().unwrap().run_script = on;
+    }
+
+    pub fn run_script_enabled(&self) -> bool {
+        self.session_tools().run_script
     }
 
     /// The co-author to hand the `git` tool: `None` is the built-in signature,
@@ -2685,6 +2703,13 @@ impl ToolExecutor {
                 "ProposePlan must be handled by the agent orchestrator"
             )),
 
+            // Code mode runs a script whose calls are dispatched one by one
+            // through the same gate, so it can only be driven from the loop:
+            // reaching the executor means a caller skipped the gate.
+            ToolType::RunScript => Err(anyhow::anyhow!(
+                "RunScript must be handled by the agent orchestrator, one gated call at a time"
+            )),
+
             // Todo tools — handled by agent orchestrator (state lives in TodoList)
             ToolType::TodoCreate
             | ToolType::TodoEdit
@@ -3684,6 +3709,7 @@ mod browser_dispatch_tests {
         old.set_session_tools(crate::tools::SessionTools {
             browser: true,
             computer_use: true,
+            run_script: true,
         });
         let fresh = ToolExecutor::new();
         assert_eq!(fresh.session_tools(), crate::tools::SessionTools::CLOSED);
