@@ -116,11 +116,11 @@ export interface NebulaWave {
 
 export const NEBULA_WAVE: NebulaWave = {
   spacing: 7,
-  rest: 0.85,
-  crest: 1.75,
-  crests: 2.2,
-  speed: 1.9,
-  breath: 0.55,
+  rest: 0.9,
+  crest: 1.45,
+  crests: 2,
+  speed: 1.6,
+  breath: 0.5,
 };
 
 /** La fase (radianes) de la onda en un punto y un instante. */
@@ -179,7 +179,9 @@ export function dotRadius(
   timeMs: number,
   wave: NebulaWave = NEBULA_WAVE,
 ): number {
-  const crest = (0.5 + 0.5 * Math.sin(wavePhase(x, y, width, height, timeMs, wave))) ** 2;
+  // Cubo, no cuadrado: media onda iluminada se lee como una niebla; la banda
+  // estrecha es la que se ve viajar.
+  const crest = (0.5 + 0.5 * Math.sin(wavePhase(x, y, width, height, timeMs, wave))) ** 3;
   const breath = 1 + BREATH_AMPLITUDE * Math.sin((timeMs / 1000) * wave.breath);
   const grain = 1 + GRAIN_AMPLITUDE * smoothNoise(x, y, timeMs);
   return (wave.rest + wave.crest * crest) * breath * grain;

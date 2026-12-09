@@ -115,17 +115,17 @@
       // How lit a dot is follows how big it got: the crest glows, the rest
       // fades back into the card.
       const heat = (batch.radius - limits.min) / span;
-      context.fillStyle = rgba(batch.colour, 0.06 + 0.16 * heat);
+      context.fillStyle = rgba(batch.colour, 0.03 + 0.09 * heat);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];
         const y = batch.points[i + 1];
-        context.moveTo(x + batch.radius * 2.6, y);
-        context.arc(x, y, batch.radius * 2.6, 0, Math.PI * 2);
+        context.moveTo(x + batch.radius * 2.1, y);
+        context.arc(x, y, batch.radius * 2.1, 0, Math.PI * 2);
       }
       context.fill();
 
-      context.fillStyle = rgba(batch.colour, 0.34 + 0.6 * heat);
+      context.fillStyle = rgba(batch.colour, 0.4 + 0.55 * heat);
       context.beginPath();
       for (let i = 0; i < batch.points.length; i += 2) {
         const x = batch.points[i];
@@ -159,12 +159,14 @@
    *  trama is soft on every screen with a scale factor. */
   function measure(): void {
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const nextWidth = Math.max(1, Math.round(rect.width));
-    const nextHeight = Math.max(1, Math.round(rect.height));
-    // Above 2 the extra pixels cost a lot and show nothing: the dots are a
-    // couple of CSS pixels wide.
-    const nextRatio = Math.min(2, window.devicePixelRatio || 1);
+    // The layout size, not the painted rect: the row arrives with a scale
+    // animation, and measuring inside it would leave the canvas smaller than
+    // the box it fills forever (no resize would ever arrive to fix it).
+    const nextWidth = Math.max(1, Math.round(canvas.offsetWidth));
+    const nextHeight = Math.max(1, Math.round(canvas.offsetHeight));
+    // A 3x phone is the top: the box is a picture, not a full screen, and the
+    // dots are two or three CSS pixels wide.
+    const nextRatio = Math.min(3, window.devicePixelRatio || 1);
     if (nextWidth === width && nextHeight === height && nextRatio === ratio) return;
     width = nextWidth;
     height = nextHeight;
