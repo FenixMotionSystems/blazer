@@ -846,7 +846,24 @@ async fn run_coder_job_pipeline(
     tokio::spawn(async move {
         let report = match builder.build(agent_tx) {
             Ok(mut agent) => {
-                let context = format!("[Autonomous task on {} branch {}]\n{}\n\nThe repo is already cloned at {repo} and you are on branch {branch}. Read and edit files DIRECTLY with your normal file tools (read_file/edit_file/write_file/list_dir/grep) using paths under {repo} — they work on the repo, do NOT copy it to scratch. Use bash (it runs in the same sandbox) for shell things like running `cargo test` (cd into {repo} first). When done, FINISH by: commit your changes, `git push -u origin {branch}`, and open a pull request with `gh pr create` (clear title + detailed body of what you changed and how you verified it). Auth for git and gh is already set up.", repo_c2, agent_branch_c2, prompt_c2, repo = repo_dir_clone.display(), branch = agent_branch_c2);
+                // The task itself, and where the clone is. Which tools it has,
+                // what the shell is and where commands start is the tool
+                // block's business (`host_capabilities`): naming them here by
+                // hand is how this text kept promising a `workspace_exec` the
+                // coder had been given `bash` instead of, and burning a turn on
+                // the difference (lote 166).
+                let context = format!(
+                    "[Autonomous task on {} branch {}]\n{}\n\n\
+                     The repo is already cloned at {repo} and you are on branch {branch}. \
+                     When done, FINISH by: commit your changes, push the branch, and open a \
+                     pull request with a clear title and a body saying what you changed and \
+                     how you verified it. Auth for git and gh is already set up.",
+                    repo_c2,
+                    agent_branch_c2,
+                    prompt_c2,
+                    repo = repo_dir_clone.display(),
+                    branch = agent_branch_c2
+                );
                 match agent.run_autonomous_loop(context).await {
                     Ok(()) => match agent.serve_wakes_until_settled().await {
                         // Sub-agents still working (or results waiting) after
@@ -2036,6 +2053,7 @@ mod agent_tools_tests {
     use super::*;
     use blazer_common::llm::{ChatInput, LlmHealth, LlmProvider, StreamEvent, ToolMode};
     use std::future::Future;
+    use std::collections::VecDeque;
     use std::pin::Pin;
     use std::sync::Mutex;
 
@@ -2101,6 +2119,17 @@ mod agent_tools_tests {
     /// workload and the job's runner workspace, and nothing else that touches
     /// the tool list.
     fn coder_manifest(provider: &Arc<RecordingProvider>) -> String {
+        coder_manifest_at(provider, "http://runner.invalid", "ws-tools")
+    }
+
+    /// The same manifest against a runner a test can talk to: `/workspaces/<id>`
+    /// is the jail's own view of the job, and `repo/<name>` is the clone inside
+    /// it (the pipeline points `workspace.repoDir` at it after building).
+    fn coder_manifest_at(
+        provider: &Arc<RecordingProvider>,
+        runner_base: &str,
+        workspace_id: &str,
+    ) -> String {
         let routes = crate::backend::BackendRouteHandles {
             agent: handle(provider),
             fim: handle(provider),
@@ -2110,14 +2139,14 @@ mod agent_tools_tests {
             configured_vision_provider_id: None,
             configured_oracle_provider_id: None,
         };
-        let manifest = build_host_capabilities_manifest(
+        let mut manifest = build_host_capabilities_manifest(
             &crate::config::Config::default(),
             &routes,
             blazer_common::ClientSurface::Web,
             PromptWorkload::Autonomous,
             Some("coder-tools"),
             None,
-            Some(("http://runner.invalid", "ws-tools")),
+            Some((runner_base, workspace_id)),
             None,
             None,
             None,
@@ -2125,6 +2154,17 @@ mod agent_tools_tests {
             false,
             None,
         );
+        if let Some(workspace) = manifest
+            .get_mut("workspace")
+            .and_then(|workspace| workspace.as_object_mut())
+        {
+            workspace.insert(
+                "repoDir".to_string(),
+                serde_json::Value::String(format!(
+                    "/workspaces/{workspace_id}/repo/blazer"
+                )),
+            );
+        }
         serde_json::to_string_pretty(&manifest).expect("the manifest serializes")
     }
 
@@ -2178,5 +2218,338 @@ mod agent_tools_tests {
                 "a coder turn has to be offered `{wanted}`: {names:?}"
             );
         }
+    }
+
+    /// Lote 166: the coder's model is offered the TUI's own tools — the names
+    /// and schemas a coding model is trained on — and NOT the web chat's
+    /// `workspace_exec` wrapper. Behind them the same runner jail runs the
+    /// shell, which is why the shell is `bash` here and not that wrapper.
+    #[tokio::test]
+    async fn a_coder_job_is_offered_the_tuis_tools_and_not_the_web_chats_wrapper() {
+        let store = tempfile::tempdir().expect("a temp dir");
+        let provider = recording_provider();
+        let as_llm: Arc<dyn LlmProvider> = Arc::clone(&provider) as Arc<dyn LlmProvider>;
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = coder_agent(&as_llm, store.path(), coder_manifest(&provider), event_tx);
+        agent
+            .run_autonomous_loop("[Autonomous task on owner/repo branch blazer-auto-x]\nfix it".into())
+            .await
+            .expect("the turn runs");
+
+        let asked = provider.asked.lock().unwrap();
+        let names: Vec<String> = asked[0]
+            .tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        for wanted in [
+            "bash",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "grep",
+            "glob",
+            "git",
+        ] {
+            assert!(
+                names.iter().any(|name| name == wanted),
+                "a coder job works like the TUI and needs `{wanted}`: {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|name| name == "workspace_exec"),
+            "the wrapper is the web chat's, and offering it costs the coder a turn: {names:?}"
+        );
+    }
+
+    /// Lote 166: the job's manifest is the prose its model reads about the
+    /// jail. It named `workspace_exec` for every runtime, and a coder job is
+    /// not offered that tool any more: a block that tells it to run everything
+    /// with a tool it does not have is the wasted turn this lote is about.
+    #[test]
+    fn the_jobs_manifest_describes_the_shell_the_model_was_given() {
+        let provider = recording_provider();
+        let routes = crate::backend::BackendRouteHandles {
+            agent: handle(&provider),
+            fim: handle(&provider),
+            vision: handle(&provider),
+            oracle: handle(&provider),
+            configured_fim_provider_id: None,
+            configured_vision_provider_id: None,
+            configured_oracle_provider_id: None,
+        };
+
+        let coder: serde_json::Value = serde_json::from_str(&coder_manifest(&provider)).unwrap();
+        let coder_jail = coder["workspace"]["runner"].to_string();
+        for wanted in ["bash", "git", "gh pr create"] {
+            assert!(
+                coder_jail.contains(wanted),
+                "the coder's jail must describe what it has — `{wanted}` — not the chat's wrapper: {coder_jail}"
+            );
+        }
+        assert!(
+            !coder_jail.contains("workspace_exec"),
+            "the coder has no workspace_exec to be told about: {coder_jail}"
+        );
+        assert_eq!(
+            coder["workspace"]["runner"]["shell"], "bash",
+            "the manifest says which tool drives its jail, so no reader has to guess"
+        );
+        assert_eq!(
+            coder["workspace"]["repoDir"], "/workspaces/ws-tools/repo/blazer",
+            "and names the clone the shell starts in"
+        );
+
+        // The web chat's block is unchanged: there the wrapper IS the shell.
+        let web = build_host_capabilities_manifest(
+            &crate::config::Config::default(),
+            &routes,
+            blazer_common::ClientSurface::Web,
+            PromptWorkload::Chat,
+            Some("chat-tools"),
+            None,
+            Some(("http://runner.invalid", "ws-chat")),
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        let chat_jail = web["workspace"]["runner"].to_string();
+        assert!(
+            chat_jail.contains("workspace_exec"),
+            "the web chat still drives its jail with workspace_exec: {chat_jail}"
+        );
+    }
+
+    /// A provider that answers the first call with one tool call and the rest
+    /// with a sentence — a job that gets as far as using its shell.
+    struct ShellProvider {
+        asked: Mutex<Vec<ChatInput>>,
+        script: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    impl ShellProvider {
+        fn running(name: &str, args: serde_json::Value) -> Self {
+            let done = || StreamEvent::Done {
+                tokens_predicted: 0,
+                tokens_evaluated: 0,
+                duration_ms: 0,
+                finish_reason: None,
+            };
+            Self {
+                asked: Mutex::new(Vec::new()),
+                script: Mutex::new(VecDeque::from(vec![
+                    vec![
+                        StreamEvent::ToolCalls(vec![blazer_common::llm::NativeToolCall {
+                            id: "call_1".into(),
+                            name: name.into(),
+                            arguments: args,
+                        }]),
+                        done(),
+                    ],
+                    vec![
+                        StreamEvent::Token {
+                            content: "done".into(),
+                        },
+                        done(),
+                    ],
+                ])),
+            }
+        }
+    }
+
+    impl LlmProvider for ShellProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.asked.lock().unwrap().push(input);
+            let events = self.script.lock().unwrap().pop_front().unwrap_or_default();
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
+    /// An in-process stand-in for the runner's `/exec`: it answers one record
+    /// and keeps the body of every command the jail was asked to run.
+    async fn mock_runner(payload: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + len {
+                                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            break pos + 4;
+                        }
+                    };
+                    log.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[head_end..]).to_string());
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn coder_agent(
+        provider: &Arc<dyn LlmProvider>,
+        store: &std::path::Path,
+        manifest: String,
+        event_tx: mpsc::Sender<blazer_core::AgentMessage>,
+    ) -> blazer_core::Agent {
+        AgentBuilder::new()
+            .skills_enabled(false)
+            .main_provider(Arc::clone(provider))
+            .context_window_tokens(200_000)
+            .session_store_dir(store.to_path_buf())
+            .workspace_dir(store.to_path_buf())
+            .plans_scope(blazer_core::PlansScope::Session)
+            .host_capabilities_manifest(manifest)
+            .system_prompt("You are Blazer.".into())
+            .tool_mode(ToolMode::Native)
+            .with_ask_user_tool_enabled(true)
+            .use_builtin_agent("build")
+            .session_id("coder-tools".into())
+            .build(event_tx)
+            .expect("the coder's agent builds")
+    }
+
+    /// Lote 166: `bash` on a coder job runs in the job's runner — the same jail
+    /// `workspace_exec` uses, reached over HTTP — and what the command wrote
+    /// comes back to the model as its tool result.
+    #[tokio::test]
+    async fn a_coder_jobs_bash_runs_in_the_jobs_runner() {
+        let store = tempfile::tempdir().expect("a temp dir");
+        let (base, seen) =
+            mock_runner(r#"{"stdout":"test result: ok. 3 passed\n","stderr":"","exit_code":0}"#)
+                .await;
+        let provider: Arc<dyn LlmProvider> = Arc::new(ShellProvider::running(
+            "bash",
+            serde_json::json!({ "command": "cargo test -p blazer-core" }),
+        ));
+        let recorder = Arc::clone(&provider);
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let manifest = {
+            // The engine handle only shapes the prompt: any provider will do.
+            let recording = recording_provider();
+            coder_manifest_at(&recording, &base, "ws-coder")
+        };
+        let mut agent = coder_agent(&recorder, store.path(), manifest, event_tx);
+        agent
+            .run_autonomous_loop("[Autonomous task on owner/repo branch blazer-auto-x]\nrun the tests".into())
+            .await
+            .expect("the turn runs");
+
+        let bodies = seen.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "the command went to the job's runner and nowhere else: {bodies:?}"
+        );
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(body["command"], "cargo test -p blazer-core");
+        assert_eq!(body["workspace_id"], "ws-coder");
+        assert_eq!(
+            body["cwd"], "/workspaces/ws-coder/repo/blazer",
+            "the shell starts in the repo the job cloned"
+        );
+    }
+
+    /// ...and the gate is still in front of it. A line that would lose work is
+    /// refused by the guardrails, so the jail never sees it and the model reads
+    /// why: the runner is the containment, not a way around the rules.
+    #[tokio::test]
+    async fn a_coder_jobs_bash_still_answers_to_the_guardrails() {
+        let store = tempfile::tempdir().expect("a temp dir");
+        let (base, seen) = mock_runner(r#"{"stdout":"should not run","stderr":"","exit_code":0}"#).await;
+        let provider = Arc::new(ShellProvider::running(
+            "bash",
+            serde_json::json!({ "command": "git reset --hard" }),
+        ));
+        let as_llm: Arc<dyn LlmProvider> = provider.clone();
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let manifest = {
+            let recording = recording_provider();
+            coder_manifest_at(&recording, &base, "ws-coder")
+        };
+        let mut agent = coder_agent(&as_llm, store.path(), manifest, event_tx);
+        agent
+            .run_autonomous_loop("[Autonomous task on owner/repo branch blazer-auto-x]\nundo it".into())
+            .await
+            .expect("the turn runs");
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a command that loses work must not reach the jail"
+        );
+        let inputs = provider.asked.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the model is told and answers again");
+        let told = inputs[1]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            told.contains("git tool"),
+            "the refusal names the way that saves a recovery point first: {told}"
+        );
     }
 }
