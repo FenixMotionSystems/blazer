@@ -1621,6 +1621,12 @@ impl App {
                 let message = self.toggle_tool_switch_in(&dir, "browser", on);
                 self.push_system_message(message);
             }
+            SyncCommand::Script => {
+                let dir = self.session_store_dir();
+                let on = !self.session_tools_setting().run_script;
+                let message = self.toggle_tool_switch_in(&dir, "script", on);
+                self.push_system_message(message);
+            }
             // The master skills switch. OFF is not a filter: `build_skills_prompt`
             // is never called, so the index never reaches the system prompt and
             // the agent has no idea skills exist. The messages say exactly that.

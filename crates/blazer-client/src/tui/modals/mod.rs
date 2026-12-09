@@ -2035,6 +2035,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-script-title",
+            summary_key: "help-cmd-script-summary",
+            detail_key: "help-cmd-script-detail",
+            command: Some("/script"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-lang-title",
             summary_key: "help-cmd-lang-summary",
             detail_key: "help-cmd-lang-detail",

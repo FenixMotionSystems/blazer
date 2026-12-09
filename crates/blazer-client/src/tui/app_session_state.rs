@@ -3313,9 +3313,9 @@ mod session_switch_tests {
         );
     }
 
-    /// Lote 110 — the browser and computer-use doors belong to the session and
-    /// nothing is written down: the conversation that had them open comes back
-    /// shut, in the same process that had them open a moment ago.
+    /// Lote 110 — the browser, computer-use and code-mode doors belong to the
+    /// session and nothing is written down: the conversation that had them open
+    /// comes back shut, in the same process that had them open a moment ago.
     #[test]
     fn a_session_reopened_from_disk_starts_with_the_doors_shut() {
         let _home = HomeGuard::new();
@@ -3329,6 +3329,7 @@ mod session_switch_tests {
             .session_tools = blazer_core::tools::SessionTools {
             browser: true,
             computer_use: true,
+            run_script: true,
         };
 
         // The panel closes (or the TUI restarts) and the conversation is
@@ -3341,7 +3342,7 @@ mod session_switch_tests {
         assert_eq!(
             app.active_session().expect("open").session_tools,
             blazer_core::tools::SessionTools::CLOSED,
-            "the switch is not saved, so reopening starts with both doors shut"
+            "the switch is not saved, so reopening starts with every door shut"
         );
     }
 

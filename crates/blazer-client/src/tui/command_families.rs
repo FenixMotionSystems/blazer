@@ -127,6 +127,7 @@ pub const FAMILIES: &[CommandFamily] = &[
         subcommands: &[
             sub("computer-use", "computer-use"),
             sub("browser", "browser"),
+            sub("script", "script"),
             sub("extras", "extras"),
             sub("thinking", "thinking"),
             sub("coauthor", "coauthor"),

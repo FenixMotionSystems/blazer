@@ -76,9 +76,10 @@ and reports what it could not reach when there is none.
 | `/remote` `/rem` | Follow this session from the web without moving the work | `live`, `keep`, `off`, `all`, `folder`, `archive`, `delete` |
 | `/peers` | Messages other machines left here, waiting for your yes | `accept [id]`, `reject [id]` |
 | `/deck` `/dk` | Publishes this TUI's sessions for the Deck | `on`, `off` |
-| `/tools` | The switches, in one panel | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
+| `/tools` | The switches, in one panel | `computer-use`, `browser`, `script`, `extras`, `thinking`, `coauthor` |
 | `/computer-use` `/cu` | Computer-use tools: screenshot, mouse, keyboard | this session |
 | `/browser` `/br` | Browser tools: headed Chromium automation | this session |
+| `/script` `/scr` | Code mode: the model writes a script that calls the tools (`run_script`) | this session; off by default |
 | `/thinking` `/t` | Shows or hides the thinking block | |
 | `/coauthor` | Signs commits as Blazer | `on`, `off`; on by default |
 | `/extras` `/ext` `/conectores` `/connectors` | Blazer's own connectors, each on or off | `/extras ⟨id⟩ on`, or `off` |
@@ -115,7 +116,7 @@ own name: `/model effort high` **is** `/effort high`.
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
 | `/status` | `status`, `usage`, `cost`, `recap` |
 | `/skills` | `pending` (the proposals), `on`, `off` (the switch, `/sk`) |
-| `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
+| `/tools` | `computer-use`, `browser`, `script`, `extras`, `thinking`, `coauthor` |
 
 A family typed on its own never becomes a message for the model: it lists what
 it holds, or opens its panel. A word that is not one of its subcommands gets

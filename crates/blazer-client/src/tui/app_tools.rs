@@ -48,6 +48,11 @@ impl App {
                 on: session_tools.browser,
             },
             ToolsSwitch {
+                id: "script",
+                label_key: "tools-label-script",
+                on: session_tools.run_script,
+            },
+            ToolsSwitch {
                 id: "extras",
                 label_key: "tools-label-extras",
                 on: extras_on,
@@ -131,6 +136,15 @@ impl App {
                     "cmd-browser-enabled"
                 } else {
                     "cmd-browser-disabled"
+                };
+                crate::tui::i18n::t_simple(&self.lang, key).to_string()
+            }
+            "script" => {
+                self.set_session_tools_field(|switches| switches.run_script = on);
+                let key = if on {
+                    "cmd-script-enabled"
+                } else {
+                    "cmd-script-disabled"
                 };
                 crate::tui::i18n::t_simple(&self.lang, key).to_string()
             }
@@ -296,16 +310,23 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["computer-use", "browser", "extras", "thinking", "coauthor"]
+            vec![
+                "computer-use",
+                "browser",
+                "script",
+                "extras",
+                "thinking",
+                "coauthor"
+            ]
         );
 
         let before = app.active_session().unwrap().show_thinking;
-        app.move_tools_selection(3);
+        app.move_tools_selection(4);
         let message = app.toggle_tools_switch();
         assert!(!message.trim().is_empty());
         assert_eq!(app.active_session().unwrap().show_thinking, !before);
 
-        app.move_tools_selection(1);
+        app.move_tools_selection(2);
         assert!(app.active_session().unwrap().coauthor);
         app.toggle_tools_switch();
         assert!(!app.active_session().unwrap().coauthor, "turned off");
