@@ -40,6 +40,25 @@ Surfaces discover server capabilities via `GET /api/capabilities`, which returns
   address, `BLAZER_<PIECE>_URL`, never by the name of a container: see
   `intern/diseno/2026-12-07-servidor-por-piezas.md`. Pieces never go in `/health`.
 
+### Piece notices
+
+A piece that falls is restarted first, through `BLAZER_<PIECE>_RESTART_URL`, and
+only announced if it does not come back. The announcement is one event in the
+mailbox, `piece.down`, written once per outage and never once per probe. Two
+things keep it honest:
+
+- **The first ninety seconds of a server are a deploy, not an outage.** A deploy
+  starts this server before its runners, so every probe until they listen says
+  `broken`; inside that grace nothing is said and nothing is restarted, and a
+  piece that is still down when it ends is announced then.
+- **Outside the grace, two failed probes in a row.** One refused connection is a
+  piece reloading; thirty seconds of real silence is an outage.
+
+When a piece that was announced down answers again, one `piece.up` with
+severity `success` closes the outage, so the phone that woke up to `piece.down`
+is told the scare is over. Both notices carry the sentence in Spanish and in
+English in `payload.title`, with the piece named the way each language names it.
+
 ## Authentication
 
 All API calls use Bearer token auth. The login flow:

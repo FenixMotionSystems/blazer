@@ -2478,7 +2478,10 @@ mod diagnostics_tests {
         });
         let _runner_url = EnvOverride::value("BLAZER_RUNNER_URL", Some(address.as_str()));
         let client = reqwest::Client::new();
-        state.pieces.refresh(&client).await;
+        state
+            .pieces
+            .refresh(&client, tokio::time::Instant::now())
+            .await;
 
         let body = capabilities_body(&state).await;
         let runner = body["pieces"]
