@@ -641,6 +641,11 @@ export const I18N = {
     own: 'Propia',
     accept: 'Aceptar',
     generating: 'Generando…',
+    // La espera de una generación de pago (lote 158): la nebulosa es una
+    // imagen para quien no la ve, así que dice qué está en camino.
+    generatingImage: 'Generando imagen…',
+    generatingVideo: 'Generando vídeo…',
+    generatingAudio: 'Generando audio…',
     projectsTitle: 'Proyectos',
     noConversationsTitle: 'Sin conversaciones',
     agentLabel: 'Agente',
@@ -1763,6 +1768,9 @@ export const I18N = {
     own: 'Own',
     accept: 'Accept',
     generating: 'Generating…',
+    generatingImage: 'Generating image…',
+    generatingVideo: 'Generating video…',
+    generatingAudio: 'Generating audio…',
     projectsTitle: 'Projects',
     noConversationsTitle: 'No conversations',
     agentLabel: 'Agent',
