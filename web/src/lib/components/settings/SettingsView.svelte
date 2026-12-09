@@ -17,7 +17,7 @@
   import LocalSlotsSection from './sections/LocalSlotsSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
-  import { uniqueBy } from '$lib/unique';
+  import { slotProviderPanels } from '$lib/settings/slotProviders';
   import { isSettingsSection, type SettingsSection } from '$lib/settingsSections';
   import { lastSettingsSection, rememberSettingsSection } from '$lib/settingsSectionMemory';
   import RoutingSection from './sections/RoutingSection.svelte';
@@ -415,10 +415,10 @@
 
     {#if activeSection === 'providers' && isServerMode}
       <ProvidersSection />
-      <!-- One panel per llama.cpp provider. A provider that is not llama.cpp
-           has no slots to place, and the form there would only invite someone
-           to invent slot numbers. -->
-      {#each uniqueBy((conn.backend?.providers ?? []).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined), (p) => p.id) as provider (provider.id)}
+      <!-- One panel per llama-server slots of THIS house: a provider that lives
+           on this machine or on the local network. A cloud endpoint's slots are
+           not ours to place, and neither is an Ollama's. -->
+      {#each slotProviderPanels(conn.backend?.providers ?? []) as provider (provider.id)}
         <LocalSlotsSection {provider} />
       {/each}
     {/if}
