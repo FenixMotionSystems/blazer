@@ -1,0 +1,371 @@
+//! `run_script`: the code-mode tool, wired to the agent.
+//!
+//! The engine is `crate::tools::script`. What lives here is the other half of
+//! the contract the design fixes (`intern/diseno/2026-12-08-code-mode.md`):
+//! every call a script makes goes through the same gate as a call the model
+//! makes (`super::gate`), so the jail, the person's rules, the `auto`
+//! classifier and the permission question are the ones in force at that
+//! instant, with the values of that instant. A refused or failed call comes
+//! back to the script as a rejected promise the snippet sees as an `Error`.
+//!
+//! On screen the calls are what they are: each one is announced as a normal
+//! tool request (its own row, its own question, its own completed line), and
+//! the script itself is a row that shows how much code it was, never the code.
+
+use super::*;
+use crate::tools::script::{self, Limits, ScriptRequest};
+
+impl Agent {
+    /// Run one `run_script` call: the engine, and the calls it makes answered
+    /// one at a time until it stops.
+    pub(crate) async fn run_script_tool(
+        &mut self,
+        tool_id: &str,
+        args: &serde_json::Value,
+    ) -> String {
+        let Some(code) = args.get("code").and_then(|code| code.as_str()) else {
+            return "Error: run_script takes `code`, a string of JavaScript.".to_string();
+        };
+        if code.trim().is_empty() {
+            return "Error: run_script was called with empty code.".to_string();
+        }
+        // The switch, checked where the work would start: a text-mode model can
+        // write the name of a tool nobody offered it, and a script that runs
+        // anyway is the one thing this door exists to prevent.
+        if !self.prompt_tools.contains(&ToolType::RunScript) {
+            return "Error: code mode is off in this session, so `run_script` does nothing. \
+                    The person turns it on with /tools script (or /script)."
+                .to_string();
+        }
+        // The tool's own catalog is the list: installing a function the session
+        // does not offer would only give the snippet a call that is refused
+        // later, one line further from the mistake.
+        let tools: Vec<String> = self
+            .prompt_tools
+            .iter()
+            .filter(|tool| tool.can_run_inside_a_script())
+            .map(|tool| tool.name().to_string())
+            .collect();
+
+        let (task, mut calls) = script::start(code.to_string(), tools, Limits::default());
+        let mut task = task;
+        let mut answered = 0usize;
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                finished = &mut task => {
+                    break match finished {
+                        Ok(outcome) => outcome,
+                        Err(error) => script::Outcome {
+                            error: Some(format!("the script engine stopped: {error}")),
+                            ..script::Outcome::default()
+                        },
+                    };
+                }
+                Some(call) = calls.recv() => {
+                    answered += 1;
+                    let answer = self
+                        .answer_script_call(&format!("{tool_id}-{answered}"), &call)
+                        .await;
+                    call.answer(answer);
+                }
+            }
+        };
+        // Stop listening: the engine is done, and anything it still has queued
+        // is a call that will never run.
+        calls.close();
+        outcome.render()
+    }
+
+    /// One call from a script, through the gate, the question and the executor.
+    async fn answer_script_call(
+        &mut self,
+        tool_id: &str,
+        call: &ScriptRequest,
+    ) -> Result<String, String> {
+        // The second door over the names (the first is what the engine
+        // installs): `__blazer_call` is reachable from a snippet.
+        let Some(tool) = script::callable_tool(&call.name) else {
+            return Err(format!(
+                "`{}` is not available inside a script. Call it from your own turn instead.",
+                call.name
+            ));
+        };
+        if !self.prompt_tools.contains(&tool) {
+            return Err(format!(
+                "`{}` is not one of the tools this session offers.",
+                call.name
+            ));
+        }
+
+        let gate = self
+            .gate_tool_call(&tool, &call.name, &call.arguments, false)
+            .await;
+        if let Some(refusal) = &gate.refusal {
+            // The same row the model's refused call leaves: a guardrail as a
+            // finished failure, a policy as "not run". A script's refusal that
+            // nobody saw would be a call that vanished.
+            gate.announce_refusal(&self.event_tx, tool_id, &call.name, &call.arguments)
+                .await;
+            return Err(refusal
+                .record
+                .strip_prefix("Error: ")
+                .unwrap_or(&refusal.record)
+                .to_string());
+        }
+
+        // The person's hooks see a script's call the same as the model's, so a
+        // hook that blocks a tool blocks it here too — with the same row: a
+        // failed call, never a request a client would run.
+        for hook in &self.hooks {
+            if let Ok(result) = hook.pre_tool_use(crate::hooks::HookToolContext {
+                name: &call.name,
+                args: &call.arguments,
+            }) {
+                if let Some(reason) = result.blocked {
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::ToolCompleted {
+                            tool_id: tool_id.to_string(),
+                            result: ToolResult {
+                                success: false,
+                                output: String::new(),
+                                error: Some(reason.clone()),
+                            },
+                        })
+                        .await;
+                    return Err(format!("Blocked by hook: {reason}"));
+                }
+            }
+        }
+
+        // The row, and the question when there is one. The arguments shown are
+        // the call's own, so the person reads the `bash` line or the path, not
+        // the script it came from.
+        let _ = self
+            .event_tx
+            .send(AgentMessage::ToolRequest {
+                tool_id: tool_id.to_string(),
+                tool_name: call.name.clone(),
+                args: gate.tool_request_args.clone(),
+                requires_approval: gate.requires_approval,
+                risk_warning: gate.risk_warning.clone(),
+                preview: None,
+            })
+            .await;
+        if gate.requires_approval {
+            match self.wait_for_tool_approval(tool_id, false).await {
+                Ok(ToolApprovalDecision::Approved) => {}
+                Ok(ToolApprovalDecision::ApprovedWithPayload { .. }) => {}
+                Ok(ToolApprovalDecision::ApprovedWithResult {
+                    result, is_error, ..
+                }) => {
+                    let outcome = if is_error { Err(result) } else { Ok(result) };
+                    self.announce_script_call(tool_id, &call.name, &outcome).await;
+                    return outcome;
+                }
+                Ok(ToolApprovalDecision::Rejected) => {
+                    let reason = "the person rejected this call".to_string();
+                    self.announce_script_call(tool_id, &call.name, &Err(reason.clone()))
+                        .await;
+                    return Err(reason);
+                }
+                Err(error) => return Err(format!("the call was not approved: {error}")),
+            }
+        }
+
+        let cancel = self.turn_token.child_token();
+        let outcome = self
+            .tool_executor
+            .execute_with_cancel(tool.clone(), call.arguments.clone(), Some(cancel))
+            .await;
+        let answer = match outcome {
+            Ok(result) if result.success => Ok(result.output),
+            Ok(result) => Err(result
+                .error
+                .filter(|error| !error.trim().is_empty())
+                .unwrap_or(result.output)),
+            Err(error) => Err(format!("{error}")),
+        };
+        // A result that reaches the script is the same text a call from the
+        // model would have read, cut by the same ceiling: a script is a chain
+        // of calls, not a way around the 4 KB a result is worth.
+        let answer = match answer {
+            Ok(text) => Ok(crate::tools::result_cap::cap_for_history(&text).await),
+            Err(text) => Err(text),
+        };
+        self.announce_script_call(tool_id, &call.name, &answer).await;
+        answer
+    }
+
+    /// The completed row of an inner call, so the person sees what ran and
+    /// what came of it, exactly as for any other call.
+    async fn announce_script_call(
+        &self,
+        tool_id: &str,
+        name: &str,
+        outcome: &Result<String, String>,
+    ) {
+        let (success, output, error) = match outcome {
+            Ok(text) => (true, text.clone(), None),
+            Err(text) => (false, String::new(), Some(text.clone())),
+        };
+        let _ = self
+            .event_tx
+            .send(AgentMessage::ToolCompleted {
+                tool_id: tool_id.to_string(),
+                result: ToolResult {
+                    success,
+                    output,
+                    error,
+                },
+            })
+            .await;
+        for hook in &self.hooks {
+            let text = outcome.as_ref().map(String::as_str).unwrap_or("");
+            let _ = hook.post_tool_use(name, success, text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod code_mode_tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
+    use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::{NativeToolCall, StreamEvent};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    /// The point of the whole door: a call made from inside a script is the
+    /// SAME call. The project's deny rule refuses it, nothing is written, the
+    /// script sees an `Error` carrying the rule's name, and the snippet keeps
+    /// going — it is a failed promise, not a dead script.
+    #[tokio::test]
+    async fn a_call_from_a_script_is_refused_by_the_same_rule_as_one_from_the_model() {
+        let _blazer_home = blazer_home_guard();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".blazer")).unwrap();
+        std::fs::write(
+            dir.path().join(".blazer").join("permissions.json"),
+            r#"{"deny": ["write_file(secrets/**)"]}"#,
+        )
+        .unwrap();
+        let target = dir.path().join("secrets").join("key.txt");
+
+        let code = r#"
+            const attempts = [];
+            try {
+              await write_file({ path: "secrets/key.txt", content: "x" });
+              attempts.push("the write ran");
+            } catch (error) {
+              attempts.push(String(error));
+            }
+            ({ attempts });
+        "#;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "r1".into(),
+                    name: "run_script".into(),
+                    arguments: serde_json::json!({ "code": code }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id("code-mode-deny".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .session_tools(crate::tools::SessionTools {
+                run_script: true,
+                ..crate::tools::SessionTools::CLOSED
+            })
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("guarda la clave en un guion".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert!(!target.exists(), "a denied write must never happen");
+        // What the model reads is the script's own answer: the returned object
+        // with the failed call's `Error` inside it, and the rule that refused.
+        let inputs = provider.inputs.lock().unwrap();
+        let read_by_the_model = inputs
+            .get(1)
+            .expect("the script's result opens a second turn")
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            read_by_the_model.contains("[Tool: run_script]"),
+            "the script is answered as a normal tool: {read_by_the_model}"
+        );
+        assert!(
+            read_by_the_model.contains("write_file(secrets/**)"),
+            "the model must read which rule refused the call: {read_by_the_model}"
+        );
+        assert!(
+            !read_by_the_model.contains("the write ran"),
+            "the snippet stops before the line after the refused call: {read_by_the_model}"
+        );
+        drop(inputs);
+
+        // On screen: the script is one row like any other, and the call it made
+        // is another — a finished, failed row, never a question.
+        let mut script_row: Option<String> = None;
+        let mut inner_rows: Vec<(String, bool)> = Vec::new();
+        let mut asked_inner = false;
+        while let Ok(msg) = event_rx.try_recv() {
+            match msg {
+                AgentMessage::ToolRequest {
+                    tool_id, tool_name, ..
+                } => {
+                    if tool_name == "run_script" {
+                        script_row = Some(tool_id);
+                    } else if is_an_inner_row(script_row.as_deref(), &tool_id) {
+                        asked_inner = true;
+                    }
+                }
+                AgentMessage::ToolCompleted { tool_id, result } => {
+                    if is_an_inner_row(script_row.as_deref(), &tool_id) {
+                        inner_rows.push((tool_id, result.success));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            script_row.is_some(),
+            "the script itself is announced as a tool request"
+        );
+        assert!(
+            inner_rows.iter().any(|(_, success)| !success),
+            "the refused call is a finished failure on screen: {inner_rows:?}"
+        );
+        assert!(
+            !asked_inner,
+            "a denied call is never offered for approval, not even from a script"
+        );
+    }
+
+    /// A script's calls carry the script's own id and a number after it.
+    fn is_an_inner_row(script_row: Option<&str>, tool_id: &str) -> bool {
+        script_row.is_some_and(|script| tool_id.starts_with(&format!("{script}-")))
+    }
+}

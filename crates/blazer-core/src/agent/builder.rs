@@ -2007,6 +2007,7 @@ mod tests {
         let opened = build(crate::tools::SessionTools {
             browser: true,
             computer_use: true,
+            run_script: true,
         });
         assert!(opened.tool_executor.browser_enabled());
         assert!(opened.tool_executor.computer_use_enabled());
