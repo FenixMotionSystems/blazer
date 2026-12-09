@@ -232,36 +232,13 @@ impl Agent {
         // in the TUI, and the supershell's keystrokes, which run when the Enter
         // lands. The web chat's `workspace_exec` is the runner's bubblewrap and
         // approves everything on purpose, so it keeps no level.
-        let cwd_arg = tool_request_args
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(std::path::PathBuf::from);
         let shell_level = match tool_type {
-            ToolType::Bash => Some(crate::tools::classify_bash_command_in(
-                tool_request_args
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
+            ToolType::Bash | ToolType::WorkspaceExec => shell_risk_level(
+                tool_type,
+                &tool_request_args,
                 self.workspace_dir.as_deref(),
-                cwd_arg.as_deref(),
-            )),
-            ToolType::WorkspaceExec if !self.tool_executor.runs_in_the_server_jail() => {
-                // `cwd` here is relative to the workspace root.
-                let cwd = cwd_arg
-                    .as_deref()
-                    .map(|cwd| match self.workspace_dir.as_deref() {
-                        Some(root) if cwd.is_relative() => root.join(cwd),
-                        _ => cwd.to_path_buf(),
-                    });
-                Some(crate::tools::classify_bash_command_in(
-                    tool_request_args
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    self.workspace_dir.as_deref(),
-                    cwd.as_deref(),
-                ))
-            }
+                self.tool_executor.runs_in_the_server_jail(),
+            ),
             // Keystrokes into a live terminal, not a command: the line is
             // whatever was typed before this write plus this write, and it only
             // runs if the Enter is in it. `None` when nothing runs (a partial
@@ -494,5 +471,50 @@ impl Agent {
             risk_warning,
             refusal: None,
         }
+    }
+}
+
+/// The risk level of a shell line, read from the command and where it runs.
+///
+/// The tools whose text is a command line are all graded here (lote 114, §5.3),
+/// never in a second list that could drift from the first. `runs_in_the_jail`
+/// is the executor's own question — whether the server's runner contains this
+/// shell — and it is what makes a contained shell keep no level at all: the
+/// jail is the containment.
+pub(crate) fn shell_risk_level(
+    tool_type: &ToolType,
+    args: &serde_json::Value,
+    workspace_dir: Option<&std::path::Path>,
+    runs_in_the_jail: bool,
+) -> Option<crate::tools::RiskLevel> {
+    let cwd_arg = args
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from);
+    match tool_type {
+        // A shell the runner's jail contains keeps no level: the jail is the
+        // containment, which is why the web chat's `workspace_exec` approves on
+        // purpose — and a coder job's `bash` runs in that same jail (lote 166),
+        // so it is the same answer. The guardrails above are asked first and
+        // still refuse the line that would lose work.
+        ToolType::Bash | ToolType::WorkspaceExec if runs_in_the_jail => None,
+        ToolType::Bash => Some(crate::tools::classify_bash_command_in(
+            args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+            workspace_dir,
+            cwd_arg.as_deref(),
+        )),
+        ToolType::WorkspaceExec => {
+            // `cwd` here is relative to the workspace root.
+            let cwd = cwd_arg.as_deref().map(|cwd| match workspace_dir {
+                Some(root) if cwd.is_relative() => root.join(cwd),
+                _ => cwd.to_path_buf(),
+            });
+            Some(crate::tools::classify_bash_command_in(
+                args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                workspace_dir,
+                cwd.as_deref(),
+            ))
+        }
+        _ => None,
     }
 }

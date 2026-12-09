@@ -13,7 +13,7 @@
   import { carriedAttachments, retryPlan } from '$lib/chat/retrySend';
   import { attachmentIcon, attachmentKind, attachmentTint } from '$lib/attachments';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
-  import { formatToolArgsSummary } from '$lib/toolArgs';
+  import { formatToolArgsSummary, shellCommandText } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
   import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
@@ -664,6 +664,7 @@
               {@const toolKey = tc.id ?? `${tc.name}:${tc.args}`}
               {@const toolOpen = openTools.has(toolKey)}
               {@const awaitingApproval = tc.requires_approval && tc.status === 'running'}
+              {@const shellLine = shellCommandText(tc.name, tc.args)}
               <div class="tool-row" class:awaiting={awaitingApproval} class:open={toolOpen}>
                 <button
                   class="tool-summary"
@@ -671,8 +672,14 @@
                   onclick={() => toggleTool(toolKey)}
                 >
                   <span class="tool-chevron" aria-hidden="true">{toolOpen ? '▾' : '▸'}</span>
-                  <span class="tool-name">{tc.name}</span>
-                  <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                  {#if shellLine}
+                    <!-- A shell call is the order, not a tool: the wrapper's
+                         name and its cwd/profile/timeout are not what ran. -->
+                    <span class="tool-shell-command" title={tc.name}>{shellLine}</span>
+                  {:else}
+                    <span class="tool-name">{tc.name}</span>
+                    <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                  {/if}
                   {#if !awaitingApproval}
                     <span class="tool-ok" class:tool-failed={tc.status === 'error'}>
                       {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
@@ -1482,6 +1489,12 @@
 }
 
 .tool-name { color: var(--accent-light); font-weight: 600; }
+/* A shell call is the order alone, in the middle's own face: it is what ran,
+   not a tool that was called. The `$` comes with the text (toolArgs.ts). */
+.tool-shell-command {
+  color: var(--text-1); font-family: var(--font-mono); flex: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
 .tool-ok.tool-failed { color: var(--red); }

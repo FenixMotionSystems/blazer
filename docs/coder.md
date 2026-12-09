@@ -60,11 +60,12 @@ The runner image carries `gh`, which the agent uses to open the pull request.
    signature** — cuts the agent branch **`blazer-auto-<8 hex>`** (the first eight
    characters of the job id), and puts `GH_TOKEN` in the login shell's profile so
    `gh` works for every command the agent runs after.
-5. It runs the agent with the task. The prompt tells it that the repository is
-   already there, to edit files with its file tools, to use `bash` for shells
-   such as `cargo test` (the same jail), and to finish by committing, pushing
-   that branch and running `gh pr create` with a title and a body that says what
-   changed and how it was verified. The prompt is built in `coder.rs`.
+5. It runs the agent with the task. The turn's text says only what is not in
+   the tools: where the clone is, which branch it is on, and that it finishes by
+   committing, pushing that branch and opening a pull request with a title and a
+   body that says what changed and how it was verified. Which tools it has, what
+   the shell is and where commands start is the job's host-capabilities manifest,
+   not that text (`coder.rs`, `host_capabilities.rs`).
 6. It looks for the pull request the agent opened (`gh pr view --json url`).
    When there is none, it counts the commits ahead of the base branch to tell
    the two cases apart: nothing to propose, or work that never got to a PR.
@@ -88,11 +89,25 @@ A coder job runs with the `autonomous` workload, not with the web chat's
 does not ([`connection-modes.md`](connection-modes.md)).
 
 The tools the agent gets are the ones the server writes into the job's
-host-capabilities manifest — the list that workload curates, which is why
-reading, editing and the runner's shell survive — and the protocol it calls them
-in, native or the `<tool_call>` text, is the one **Provider** and **Model**
-resolve for the job. The server's own active model is not its answer: a job may
-name a pair the server is not running.
+host-capabilities manifest. Its model sees the **TUI's own set, under the TUI's
+names** — `bash`, `git`, `read_file`, `edit_file`, `write_file`, `list_dir`,
+`grep`, `glob`, and the rest — because that is what a coding model is trained
+on. `bash` is the jail: every command the agent runs goes to the job's runner
+and is executed by the same bubblewrap jail `workspace_exec` uses, starting in
+the clone. The web chat's `workspace_exec` wrapper is **not** offered to a
+coder job (nor its `workspace_*` family, nor the artifact tools: a job has no
+panel and no download button — what it delivers is a branch and a pull
+request), so the model is never told to reach for a tool it does not have. The
+protocol the tools are called in, native or the `<tool_call>` text, is the one
+**Provider** and **Model** resolve for the job. The server's own active model is
+not its answer: a job may name a pair the server is not running.
+
+For the approval question: the runner's jail is the containment, exactly as it
+is for the web chat's `workspace_exec`, so a contained `bash` carries no risk
+level and nobody is asked. What still applies is the hard guardrail in front of
+every call — a line that would lose work (`git reset --hard` in the shell) is
+refused and the model is told to use the `git` tool, which saves a recovery
+point first — and the person's own rules in `permissions.json`.
 
 ## Following it
 
