@@ -50,19 +50,34 @@ export interface RemoveProviderState {
   message: string;
 }
 
+export interface ProviderActionsDeps {
+  addProvider(draft: ProviderDraft): Promise<void>;
+  removeProvider(id: string): Promise<void>;
+  /** `POST /api/backend/set-provider-enabled`: off leaves the key and the
+   *  settings in `providers.json`, on takes the field away again. */
+  setProviderEnabled(providerId: string, enabled: boolean): Promise<void>;
+  /** `POST /api/backend/refresh-models`; must honour the signal. */
+  refreshModels(providerId: string, signal: AbortSignal): Promise<void>;
+  modelCheckTimeoutMs?: number;
+}
+
 export interface ProviderActionLabels {
   saved: string;
   /** Prefix of the per-provider warning, already translated. */
   modelCheckFailed: string;
   disconnected: string;
+  /** After the switch saved: the provider is on again. */
+  enabled: string;
+  /** After the switch saved: it is off, with its key and settings kept. */
+  disabled: string;
 }
 
-export interface ProviderActionsDeps {
-  addProvider(draft: ProviderDraft): Promise<void>;
-  removeProvider(id: string): Promise<void>;
-  /** `POST /api/backend/refresh-models`; must honour the signal. */
-  refreshModels(providerId: string, signal: AbortSignal): Promise<void>;
-  modelCheckTimeoutMs?: number;
+/** The state of a row's switch, one per list (lote 163). */
+export interface ProviderSwitchState {
+  /** The row whose switch is being saved right now, if any. */
+  busyId: string | null;
+  tone: FormTone;
+  message: string;
 }
 
 export interface AddProviderOutcome {
@@ -190,6 +205,37 @@ export async function removeProviderById(
     await deps.removeProvider(id);
     state.tone = 'ok';
     state.message = `${labels.disconnected}: '${id}'`;
+    return true;
+  } catch (error) {
+    state.tone = 'error';
+    state.message = messageOf(error);
+    return false;
+  } finally {
+    state.busyId = null;
+  }
+}
+
+/**
+ * The switch on a provider's row: off keeps the key and the settings, on takes
+ * the field away again (lote 163). Same shape as a removal — the row goes busy
+ * before the request leaves, and a failure is a sentence next to the list, with
+ * the switch back where it was because nothing optimistic was ever written.
+ */
+export async function setProviderEnabledById(
+  deps: ProviderActionsDeps,
+  state: ProviderSwitchState,
+  id: string,
+  enabled: boolean,
+  labels: ProviderActionLabels,
+): Promise<boolean> {
+  state.busyId = id;
+  state.tone = 'idle';
+  state.message = '';
+
+  try {
+    await deps.setProviderEnabled(id, enabled);
+    state.tone = 'ok';
+    state.message = `${enabled ? labels.enabled : labels.disabled}: '${id}'`;
     return true;
   } catch (error) {
     state.tone = 'error';

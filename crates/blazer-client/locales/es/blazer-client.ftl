@@ -58,6 +58,12 @@ status-auto-reviewer-none = Revisor del modo auto: no · las acciones de riesgo 
 status-modal-title = /status — detalle de la sesión
 status-row-model = Modelo
 status-row-provider = Proveedor
+# El interruptor del lote 163, dicho en voz alta. Una sesión cuyo proveedor se
+# apagó se rechaza, no se mueve a otro sitio, así que esta fila no promete nada
+# que no vaya a pasar; una ruta que cayó nombra quién responde en su lugar,
+# porque el fallback es del servidor y si no, es silencioso.
+status-provider-disabled = El proveedor { $provider } está desactivado: el próximo turno se rechaza hasta que lo actives en Ajustes → Proveedores.
+status-route-disabled = Ruta { $route }: { $provider } está desactivado, así que responde { $instead }.
 status-row-mode = Modo
 status-row-ws-chat = WS chat
 status-row-config = Config
@@ -499,6 +505,12 @@ provider-badge-add = AÑADIR
 provider-badge-active = ACTIVO
 provider-badge-connected = CONECTADO
 provider-badge-no-key = SIN CLAVE
+# Lote 163: un proveedor apagado conserva su fila aquí y en ningún otro sitio,
+# para que el interruptor se pueda volver a encontrar. La insignia dice cuál es.
+provider-badge-disabled = DESACTIVADO
+provider-disabled-toggle-off = Proveedor '{ $id }' desactivado. Su clave y todos sus ajustes siguen donde estaban.
+provider-disabled-toggle-on = Proveedor '{ $id }' vuelve a estar activo.
+provider-disabled-toggle-error = No se pudo cambiar el interruptor: { $error }
 provider-custom-auth-none = sin clave
 provider-custom-auth-inline = clave inline
 provider-custom-auth-env = variable de entorno
@@ -2503,6 +2515,9 @@ picker-hint-add = añadir
 picker-hint-key = clave
 picker-hint-disconnect = desconectar
 picker-hint-activate = activar
+# Lote 163: la única tecla que apaga un proveedor sin borrarlo. Es un
+# interruptor, así que la etiqueta dice las dos mitades.
+picker-hint-enable = activar/desactivar
 picker-hint-delete-twice = borrar ×2
 picker-hint-mark = marcar
 picker-hint-approve = aprobar

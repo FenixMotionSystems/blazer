@@ -13,6 +13,7 @@
   import ModelPicker from './ModelPicker.svelte';
   import ModelMetadataPanel from './ModelMetadataPanel.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -53,10 +54,13 @@
       ?? conn.backend?.providers.find((provider) => provider.id === conn.backend?.activeProviderId)
       ?? null
   );
+  // A provider that is switched off is not a choice (lote 163): the shared
+  // rule first, then the configured-or-active rule this screen already had.
   const configuredBackendProviders = $derived(
-    conn.backend?.providers.filter((provider) =>
-      provider.configured !== false || provider.id === conn.backend?.activeProviderId
-    ) ?? []
+    selectableProviders(conn.backend?.providers).filter(
+      (provider) =>
+        provider.configured !== false || provider.id === conn.backend?.activeProviderId,
+    )
   );
   const visionCapableProviders = $derived(
     configuredBackendProviders.filter((p) => p.visionCapable)

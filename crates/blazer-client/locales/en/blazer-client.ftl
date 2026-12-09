@@ -59,6 +59,12 @@ status-auto-reviewer-none = Auto-mode reviewer: no · high-risk actions ask you,
 status-modal-title = /status — session detail
 status-row-model = Model
 status-row-provider = Provider
+# The switch of lote 163, said out loud. A session whose provider was turned
+# off is refused, not moved somewhere else, so this row promises nothing that
+# will not happen; a route that fell back names the provider that answered
+# instead, because the fallback is the server's and it is silent otherwise.
+status-provider-disabled = Provider { $provider } is disabled: the next turn is refused until you turn it on in Settings → Providers.
+status-route-disabled = Route { $route }: { $provider } is disabled, so { $instead } answers instead.
 status-row-mode = Mode
 status-row-ws-chat = WS chat
 status-row-config = Config
@@ -500,6 +506,12 @@ provider-badge-add = ADD
 provider-badge-active = ACTIVE
 provider-badge-connected = CONNECTED
 provider-badge-no-key = NO KEY!
+# Lote 163: a provider that is switched off keeps its row here and nowhere
+# else, so the switch can be found again. The badge says which row it is.
+provider-badge-disabled = DISABLED
+provider-disabled-toggle-off = Provider '{ $id }' switched off. Its key and every setting stay where they are.
+provider-disabled-toggle-on = Provider '{ $id }' is on again.
+provider-disabled-toggle-error = Could not flip the switch: { $error }
 provider-custom-auth-none = no key
 provider-custom-auth-inline = inline key
 provider-custom-auth-env = environment variable
@@ -2504,6 +2516,9 @@ picker-hint-add = add
 picker-hint-key = key
 picker-hint-disconnect = disconnect
 picker-hint-activate = activate
+# Lote 163: the one key that switches a provider off without deleting it. It is
+# a switch, so the label says both halves.
+picker-hint-enable = turn on/off
 picker-hint-delete-twice = delete ×2
 picker-hint-mark = mark
 picker-hint-approve = approve

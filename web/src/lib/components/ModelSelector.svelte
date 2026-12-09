@@ -12,6 +12,7 @@
   import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, serverEffortLadder, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
   import { uniqueBy } from '$lib/unique';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
@@ -53,11 +54,13 @@
       ? (conn.backend?.providers.find((provider) => provider.id === (localProviderId || conn.backend?.activeProviderId)) ?? null)
       : null
   );
-  const selectableProviders = $derived(
-    conn.backend?.providers.filter((provider) => {
+  // `selectableProviders` is the shared rule (lote 163): a provider that is
+  // switched off is not offered here at all, so neither is any of its models.
+  const pickerProviders = $derived(
+    selectableProviders(conn.backend?.providers).filter((provider) => {
       if (provider.chatSelectable === false) return false;
       return provider.configured !== false || provider.id === conn.backend?.activeProviderId;
-    }) ?? []
+    })
   );
 
   function providerKindLabel(value?: string): string {
@@ -220,7 +223,7 @@
   const providerData = $derived.by((): ProviderModelData[] => {
     if (isServerMode) {
       return uniqueBy(
-        selectableProviders.map((provider) => ({
+        pickerProviders.map((provider) => ({
           id: provider.id,
           label: providerDisplayName(provider),
           activeModel: provider.activeModel,

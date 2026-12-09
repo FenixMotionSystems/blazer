@@ -110,6 +110,7 @@ use backend_handlers::{
     get_exa_key_handler, get_search_keys_handler, health_handler, model_metadata_handler,
     provider_catalog_handler, provider_models_handler, refresh_models_handler, remove_model_handler,
     remove_provider_handler, research_settings_get_handler, research_settings_update_handler,
+    set_provider_enabled_handler,
     local_slots_props_handler, set_local_slots_handler,
     select_backend_handler, set_exa_key_handler, set_model_context_handler,
     set_model_metadata_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
@@ -2321,6 +2322,12 @@ async fn main() -> Result<()> {
         .route(
             "/api/backend/remove-provider",
             post(remove_provider_handler),
+        )
+        // The switch beside a provider's row in Ajustes → Proveedores (lote
+        // 163): off keeps the key and the settings, on brings them back.
+        .route(
+            "/api/backend/set-provider-enabled",
+            post(set_provider_enabled_handler),
         )
         .route("/api/backend/remove-model", post(remove_model_handler))
         .route(
@@ -5611,18 +5618,12 @@ async fn handle_client_message(
                 .host_message_receiver(host_rx)
                 .permission_mode(permission_mode_for_client_mode(&resolved_mode))
                 .user_generation(state.config.agent.generation.clone())
-                // Every configured provider, not only the ones some profile
-                // happens to name. A profile that pins a model without naming a
-                // provider resolves against the parent's own entry, and a
-                // profile added while the server is running has one to find.
-                .provider_catalog(
-                    state
-                        .config
-                        .normalized_provider_configs()
-                        .iter()
-                        .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
-                        .collect(),
-                )
+                // Every configured provider that is on, not only the ones some
+                // profile happens to name. A profile that pins a model without
+                // naming a provider resolves against the parent's own entry, and
+                // a profile added while the server is running has one to find.
+                // A provider switched off is not here (lote 163).
+                .provider_catalog(state.config.agent_provider_catalog())
                 // Lote 135d: donde `read_config` y `set_config` leen y escriben
                 // los ajustes del servidor — `providers.json`, los tres stores y
                 // `mcp.json`. Solo el chat de la web tiene uno: es la superficie

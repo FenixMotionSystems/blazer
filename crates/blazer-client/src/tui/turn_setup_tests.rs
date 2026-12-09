@@ -242,3 +242,143 @@ async fn the_missing_tool_modes_are_asked_for_once_in_the_background() {
     app.server_provider_catalog_snapshot();
     assert!(app.server_tool_mode_inflight.is_empty());
 }
+
+/// Lote 163: a conversation that kept a provider somebody switched off is
+/// refused with the one bilingual sentence — not with the service's 401/403,
+/// which talks about a key that is fine, and not by quietly moving to another
+/// provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_on_a_switched_off_provider_is_refused_with_the_sentence() {
+    use crate::tui::test_env::{HomeGuard, ProvidersFileGuard};
+
+    let _home = HomeGuard::new();
+    // Step one of the resolution ladder is the environment, and this process
+    // shares it with every other test.
+    let _env = crate::tui::test_env::env_llm_lock();
+    std::env::remove_var("CODEX_LLM_ENDPOINT");
+    std::env::remove_var("CODEX_LLM_MODEL");
+    std::env::remove_var("CODEX_LLM_API_KEY");
+
+    // The endpoint answers nothing at all: a turn that reached it would hang,
+    // so `bodies() == 0` is proof the request never left.
+    let fake = blazer_common::fake_llama::FakeLlama::start_with(
+        blazer_common::fake_llama::Answer::Prefill,
+        Vec::new(),
+    )
+    .await;
+    let _providers = ProvidersFileGuard::with(
+        r#"{"providers": [{"id": "lapsed", "label": "Lapsed", "baseUrl": "http://lapsed.test/v1",
+            "models": ["m1"], "defaultModel": "m1", "enabled": false}]}"#,
+    );
+
+    let mut app = App::default();
+    app.connection_snapshot.mode = Some("direct".into());
+    app.connection_snapshot.provider = Some("lapsed".into());
+    app.connection_snapshot.base_url = Some(fake.base_url());
+    app.connection_snapshot.model = Some("m1".into());
+    app.connection_snapshot.api_key = Some("una-clave-que-esta-bien".into());
+    app.connection_snapshot.auth_namespace = Some("lote163".into());
+    // The conversation kept it: exactly the session that has to be told.
+    let session = app
+        .active_session_mut()
+        .expect("a default App has one session");
+    session.provider_id = Some("lapsed".into());
+    session.model = Some("m1".into());
+    session.input = "hola".into();
+    session.input_cursor = 4;
+
+    app.handle_submit().await;
+
+    let AppStatus::Error(message) = &app.status else {
+        panic!("the send has to fail out loud: {:?}", app.status);
+    };
+    assert!(message.contains("Proveedor desactivado"), "{message}");
+    assert!(message.contains("Provider disabled"), "{message}");
+    assert!(message.contains("lapsed"), "it names the provider: {message}");
+    assert!(
+        fake.bodies().is_empty(),
+        "nothing may reach the provider: the sentence is not a 401"
+    );
+    assert!(app.pending_turns.is_empty(), "no turn is staged");
+    assert_eq!(
+        app.active_session().map(|session| session.input.as_str()),
+        Some("hola"),
+        "the text stays in the box: a refused send is not a lost message"
+    );
+    let notices: String = app
+        .active_session()
+        .map(|session| {
+            session
+                .messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    assert!(
+        notices.contains("Proveedor desactivado"),
+        "the transcript keeps it: {notices}"
+    );
+}
+
+/// The server-mode half of the same rule (lote 163): the server refuses a
+/// switched-off provider with this same sentence, and the person reads it
+/// before the relay is even asked — the state this process holds already says
+/// the provider is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_session_on_a_switched_off_provider_is_refused_with_the_sentence() {
+    use crate::tui::test_env::HomeGuard;
+
+    let _home = HomeGuard::new();
+    let fake = blazer_common::fake_llama::FakeLlama::start_with(
+        blazer_common::fake_llama::Answer::Prefill,
+        Vec::new(),
+    )
+    .await;
+    let server_url = fake
+        .base_url()
+        .trim_end_matches("/v1")
+        .trim_end_matches('/')
+        .to_string();
+
+    let mut app = App::default();
+    app.connection_snapshot.mode = Some("server".into());
+    app.connection_snapshot.server_url = Some(server_url);
+    app.connection_snapshot.auth_namespace = Some("lote163-server".into());
+    app.update_server_backend_cache(
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "p0",
+            "activeProviderLabel": "Provider 0",
+            "activeModel": "m0",
+            "providers": [
+                {"id": "p0", "label": "Provider 0", "provider": "openai_compat",
+                 "baseUrl": "http://p0.invalid/v1", "activeModel": "m0", "models": ["m0"],
+                 "configured": true, "enabled": false}
+            ]
+        }))
+        .expect("the payload the server writes"),
+    );
+    let session = app
+        .active_session_mut()
+        .expect("a default App has one session");
+    session.provider_id = Some("p0".into());
+    session.model = Some("m0".into());
+    session.input = "hola".into();
+    session.input_cursor = 4;
+
+    app.handle_submit().await;
+
+    let AppStatus::Error(message) = &app.status else {
+        panic!("the send has to fail out loud: {:?}", app.status);
+    };
+    assert!(
+        message.contains("Proveedor desactivado") && message.contains("Provider disabled"),
+        "{message}"
+    );
+    assert!(message.contains("p0"), "it names the provider: {message}");
+    assert!(
+        fake.bodies().is_empty(),
+        "the relay is not asked for an answer it would refuse"
+    );
+}

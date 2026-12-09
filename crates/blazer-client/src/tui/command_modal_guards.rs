@@ -139,6 +139,7 @@ async fn new_with_the_provider_picker_open_is_never_sent_as_text() {
         scroll: 0,
         api_key_step: None,
         target: PickerTarget::Active,
+        disabled: Vec::new(),
     }));
     enter_never_sends_new_as_text(&mut app, "ProviderPicker").await;
 }

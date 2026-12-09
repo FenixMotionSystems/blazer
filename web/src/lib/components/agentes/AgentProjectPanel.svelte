@@ -8,6 +8,7 @@
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
   import {
     defaultAgentTab,
     designerOpeners,
@@ -177,7 +178,9 @@
     const options: { value: string; label: string }[] = [
       { value: '', label: copy.agentModelAny },
     ];
-    for (const provider of conn.backend?.providers ?? []) {
+    // Only providers that are on (lote 163): a model of a switched-off provider
+    // is not something an agent can be told to use.
+    for (const provider of selectableProviders(conn.backend?.providers)) {
       // An agent holds a conversation: a model that paints, listens or embeds
       // is not one to recommend here (08-12).
       for (const model of modelsOfKind(provider, provider.models ?? [], 'chat')) {

@@ -10,6 +10,7 @@
   import { activeModelMissing } from '$lib/modelCatalog';
   import { effortOptions, effortLabelOf, modelRefFor, refsForMode, serverEffortLadder, storedEffort } from '$lib/modelSelection';
   import ModelSelector from '$lib/components/ModelSelector.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
 
   const copy = $derived(copyFor(app.locale));
   const isServerMode = $derived(isServerConnectionMode(conn.config));
@@ -48,12 +49,22 @@
       : '',
   );
 
+  /** The providers that are on (lote 163): the chip's short menu is a picker
+   *  too, and a starred model whose provider was switched off cannot be
+   *  applied — the server no longer routes there. */
+  const enabledProviderIds = $derived(
+    new Set(selectableProviders(conn.backend?.providers).map((provider) => provider.id)),
+  );
   const menu = $derived.by(() => {
     const m = menuModels(refsForMode(isServerMode, modelPrefs.favorites), refsForMode(isServerMode, modelPrefs.recents));
+    const usable = (provider: string) => !isServerMode || enabledProviderIds.has(provider);
+    const items = m.items.filter((ref) => usable(ref.provider));
     // Nothing starred and nothing used yet: at least list the model in use,
     // so the menu is never just an empty box.
-    if (m.items.length === 0 && activeRef) return { kind: 'recents' as const, items: [activeRef] };
-    return m;
+    if (items.length === 0 && activeRef && usable(activeRef.provider)) {
+      return { kind: 'recents' as const, items: [activeRef] };
+    }
+    return { kind: m.kind, items };
   });
   const levels = $derived(effortOptions(copy, validEfforts));
 

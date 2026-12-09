@@ -81,6 +81,11 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   // The same word in both languages.
   memoryGeneral: 'General',
   memoryLocal: 'Local',
+  // Route names (lote 163) that are technology names, not words: OCR is the
+  // acronym the Spanish copy already uses, and «embeddings» is the loanword it
+  // already uses for the models that produce them (`showAllModelsHint`).
+  disabledRoute_ocr: 'OCR',
+  disabledRoute_embeddings: 'embeddings',
 };
 
 /** Keys whose Spanish value is still the English copy and are not justified. */
@@ -170,6 +175,59 @@ describe('i18n', () => {
 
     if (stale.length > 0) {
       throw new Error(`IDENTICAL_BY_DESIGN needs cleaning:\n  ${stale.join('\n  ')}`);
+    }
+  });
+
+  // Lote 163: a provider can be switched off without being deleted. Its row in
+  // Ajustes → Providers says which of the two states it is in, in the reader's
+  // language — the switch is the only thing that turns it back on.
+  test('the provider switch is labelled «Activo» / «Enabled» and off is «Desactivado» / «Disabled»', () => {
+    expect(ES.providerEnabledOn).toBe('Activo');
+    expect(EN.providerEnabledOn).toBe('Enabled');
+    expect(ES.providerEnabledOff).toBe('Desactivado');
+    expect(EN.providerEnabledOff).toBe('Disabled');
+  });
+
+  // Off is not deleted, and the row has to say so: the person is looking at a
+  // provider whose key is still there and needs to know why it is not used.
+  test('the off row says the key and the settings are kept', () => {
+    expect(ES.providerDisabledKeeps).toContain('clave');
+    expect(ES.providerDisabledKeeps).toContain('ajustes');
+    expect(EN.providerDisabledKeeps).toContain('key');
+    expect(EN.providerDisabledKeeps).toContain('settings');
+  });
+
+  test('the route that fell back says so, and names the routes it is given', () => {
+    for (const copy of [ES, EN]) {
+      expect(copy.providerDisabledRoutes).toContain('{routes}');
+    }
+    expect(ES.providerDisabledRoutes).toContain('Esta ruta usaba este proveedor; ahora contesta otro');
+    expect(EN.providerDisabledRoutes).toContain(
+      'This route used this provider; another one answers now',
+    );
+  });
+
+  // The server names routes in machine words (`web_filter`, `fim`). Every one
+  // it can report has a word for a person, or the note would print half of it
+  // in English inside a Spanish sentence.
+  test('every route the server reports has a name in both languages', () => {
+    const routes = [
+      'agent',
+      'fim',
+      'vision',
+      'oracle',
+      'ocr',
+      'title',
+      'web_filter',
+      'decision',
+      'designer',
+      'embeddings',
+    ];
+    for (const route of routes) {
+      expect(ES[`disabledRoute_${route}`]).toBeTruthy();
+      expect(EN[`disabledRoute_${route}`]).toBeTruthy();
+      expect(ES[`disabledRoute_${route}`]).not.toContain('_');
+      expect(EN[`disabledRoute_${route}`]).not.toContain('_');
     }
   });
 });

@@ -528,12 +528,12 @@ fn coder_job_project(requested: Option<&str>, session_project: Option<String>) -
 /// sub-agent whose profile pins a provider other than the parent's resolves
 /// from it. A coder job's builder got none: the child either silently ran on
 /// the parent's provider or failed to find its own (2026-11-30, §4.2).
+///
+/// A provider switched off is not in it (lote 163): a profile pinned to it
+/// finds nothing, which is what makes the turn say so instead of dialling a
+/// service the person turned off.
 fn provider_catalog(config: &crate::config::Config) -> HashMap<String, ProviderConfig> {
-    config
-        .normalized_provider_configs()
-        .iter()
-        .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
-        .collect()
+    config.agent_provider_catalog().into_iter().collect()
 }
 
 async fn run_coder_job_pipeline(

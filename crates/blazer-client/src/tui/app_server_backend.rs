@@ -631,6 +631,12 @@ impl App {
         };
         let mut choices = Vec::new();
         for provider in &state.providers {
+            // A provider the server switched off is not a model a worker can be
+            // named on (lote 163): the relay refuses that turn, so offering it
+            // here would only teach the coordinator a pair that always fails.
+            if !provider.is_enabled() {
+                continue;
+            }
             for model in &provider.models {
                 choices.push(
                     ModelChoice::new(
@@ -1884,6 +1890,50 @@ mod server_tool_mode_tests {
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Native
+        );
+    }
+
+    /// Lote 163: what a worker may be named on, from the server's side. A
+    /// provider the server switched off is not one of the pairs — the relay
+    /// refuses that turn, and a listing that offered it would teach the
+    /// coordinator a combination that always fails.
+    #[test]
+    fn the_servers_switched_off_provider_is_not_a_pair_a_worker_can_be_named_on() {
+        let mut app = server_mode_app("http://127.0.0.1:1");
+        app.update_server_backend_cache(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "live",
+                "activeProviderLabel": "Live",
+                "activeModel": "m1",
+                "providers": [
+                    {"id": "live", "label": "Live", "provider": "openai_compat",
+                     "baseUrl": "http://live", "activeModel": "m1", "models": ["m1", "m2"],
+                     "configured": true},
+                    {"id": "lapsed", "label": "Lapsed", "provider": "openai_compat",
+                     "baseUrl": "http://lapsed", "activeModel": "m9", "models": ["m9"],
+                     "configured": true, "enabled": false}
+                ]
+            }))
+            .expect("the payload the server writes"),
+        );
+
+        let choices = app.server_spawn_model_choices();
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice.provider == "live" && choice.model == "m1"),
+            "the provider that is on stays: {choices:?}"
+        );
+        assert!(
+            !choices.iter().any(|choice| choice.provider == "lapsed"),
+            "the switched-off one is not offered: {choices:?}"
+        );
+
+        let catalog = app.server_provider_catalog_snapshot();
+        assert!(
+            !catalog.contains_key("lapsed"),
+            "and it is not in the listing a child agent is given: {:?}",
+            catalog.keys().collect::<Vec<_>>()
         );
     }
 
