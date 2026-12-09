@@ -13,6 +13,9 @@
     type ModelPlacement,
   } from '$lib/design';
   import { copyFor } from '$lib/i18n';
+  // The swatch shows the accent as it would look on the base in use: Fénix is
+  // dark-based, so its swatches are the dark ones.
+  import { isDarkTheme } from '$lib/theme';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -65,7 +68,7 @@
           type="button"
           class="swatch"
           class:selected={design.accent === id}
-          style="background: {ACCENTS[id][app.theme]};"
+          style="background: {ACCENTS[id][isDarkTheme(app.theme) ? 'dark' : 'light']};"
           aria-label={ACCENT_NAMES[id]}
           aria-pressed={design.accent === id}
           title={ACCENT_NAMES[id]}

@@ -1,6 +1,5 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
-  import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
@@ -34,6 +33,7 @@
   import type { LibraryChat, LibraryItem } from '$lib/artifactLibrary';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import { composerSend } from '$lib/chat/composerSend';
+  import { attachmentIcon, attachmentKind, attachmentTint } from '$lib/attachments';
   import type { AttachType, Attachment } from '$lib/types';
 
   let {
@@ -341,6 +341,9 @@
   }
   function attachmentPreviewUrl(att: Attachment): string | undefined {
     if (att.previewUrl) return serverAssetUrl(att.previewUrl);
+    // A session on the person's computer has no workspace here: the bytes came
+    // in with the message, already a `data:` URL.
+    if (att.dataUrl) return att.dataUrl;
     if (!att.id || !app.activeChatId) return undefined;
     const base = effectiveServerUrl();
     return serverAssetUrl(`${base}/api/files/download/${app.activeChatId}/${att.id}`);
@@ -796,16 +799,6 @@
     }
   }
 
-  const CHIP_COLOR: Record<string, string> = {
-    img: 'chip-green', pdf: 'chip-yellow', aud: 'chip-blue',
-    doc: 'chip-blue',  xls: 'chip-green', ppt: 'chip-red',
-    code: 'chip-accent', md: 'chip-dim',
-  };
-  const CHIP_ICON: Record<string, IconName> = {
-    img: 'image', pdf: 'file', aud: 'mic', doc: 'note',
-    xls: 'chart', ppt: 'slides', code: 'code', md: 'file',
-  };
-
   const copy = $derived(copyFor(app.locale));
 </script>
 
@@ -821,6 +814,22 @@
     ondragleave={onDragLeave}
     ondrop={onDrop}
   >
+    {#key app.activeChatId}
+      {#if app.theme === 'fenix'}
+        <!-- La secuencia del fénix (app.css): las luces recorren el borde, se
+             apagan, reaparecen de golpe y se quedan fijas. El bloque se monta
+             con el tema y con la conversación —el cuadro no se desmonta al
+             cambiar de chat, así que la clave es lo que lo hace «aparecer»—;
+             en los otros dos temas no existe, así que no hay nada que animar. -->
+        <div class="fenix-ring" aria-hidden="true">
+          <span class="fenix-glow"></span>
+          <span class="fenix-trail"></span>
+          <span class="fenix-halo"></span>
+          <span class="fenix-edge"></span>
+          <span class="fenix-flash"></span>
+        </div>
+      {/if}
+    {/key}
     {#if isDragOver}
       <div class="drop-overlay">
         <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
@@ -833,10 +842,12 @@
     {#if pending.length > 0}
       <div class="pending-atts">
         {#each pending as att, i}
-          {@const thumb = !att.uploading && att.type === 'img' ? attachmentPreviewUrl(att) : undefined}
+          {@const kind = attachmentKind(att)}
+          {@const thumb = !att.uploading && kind === 'image' ? attachmentPreviewUrl(att) : undefined}
           <button
             type="button"
-            class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
+            class="att-tile"
+            class:att-tile-img={Boolean(thumb && !thumbFailed.includes(thumb))}
             class:uploading={att.uploading}
             onclick={() => { if (!att.uploading) previewAtt(att); }}
             title={att.uploading ? `${att.name} — extrayendo texto…` : att.name}
@@ -852,14 +863,17 @@
                 onerror={() => { thumbFailed = [...thumbFailed, thumb]; }}
               />
             {:else}
-              <span class="att-body">
+              <!-- Anything else is a file card: the icon of its family in a
+                   tinted square, then the name. A pill of text made every
+                   attachment look like the same word. -->
+              <span class="att-kind tint-{attachmentTint(kind)}" aria-hidden="true">
                 {#if att.uploading}
                   <span class="chip-spinner" aria-label="Subiendo"></span>
                 {:else}
-                  <span class="att-icon" aria-hidden="true"><Icon name={CHIP_ICON[att.type] ?? 'paperclip'} size={13} /></span>
+                  <Icon name={attachmentIcon(kind)} size={15} />
                 {/if}
-                <span class="att-name">{att.name}</span>
               </span>
+              <span class="att-name">{att.name}</span>
             {/if}
             <span
               class="chip-rm"
@@ -1339,35 +1353,45 @@
 
 /* flex: 0 0 auto with a fixed width — a long filename must never widen a tile,
    it scrolls the strip instead. */
-.att-chip {
+.att-tile {
   position: relative;
   flex: 0 0 auto;
   box-sizing: border-box;
-  width: 64px; height: 64px;
-  display: flex; align-items: center; justify-content: center;
-  padding: 4px; border-radius: 12px;
+  width: 150px; height: 64px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
   font-size: 11.5px; font-weight: 500;
-  border: 1px solid transparent;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
   font-family: inherit; cursor: pointer;
   overflow: hidden;
   animation: scale-pop 0.2s ease-out;
+}
+/* An image is the photo, nothing else: a square thumbnail, and the name goes to
+   the tooltip (a caption over a photo at this size is unreadable). */
+.att-tile.att-tile-img {
+  width: 64px; padding: 0; gap: 0;
+  border: none; background: transparent;
 }
 .att-thumb {
   position: absolute; inset: 0;
   width: 100%; height: 100%;
   object-fit: cover; display: block;
 }
-.att-body {
-  display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 3px;
-  width: 100%; min-width: 0;
+/* The icon of the family in a tinted square — the same shape the sent message
+   uses, so a file looks the same before and after sending. */
+.att-kind {
+  flex: 0 0 auto;
+  width: 26px; height: 26px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 7px;
 }
-.att-icon { font-size: 15px; line-height: 1; }
 /* Two lines then clipped; the whole name stays reachable through the tooltip. */
 .att-name {
-  width: 100%; min-width: 0;
-  font-size: 9px; line-height: 1.2; text-align: center;
-  max-height: 22px; overflow: hidden;
+  min-width: 0; flex: 1;
+  font-size: 10.5px; line-height: 1.25; text-align: left;
+  max-height: 26px; overflow: hidden;
   display: -webkit-box; -webkit-box-orient: vertical;
   -webkit-line-clamp: 2; line-clamp: 2;
   overflow-wrap: anywhere;
@@ -1390,7 +1414,7 @@
 
 /* Upload in flight: the server answers only after extracting the text, which for
    a very large PDF takes ~a minute. Spin so the wait reads as progress. */
-.att-chip.uploading { opacity: .75; cursor: default; }
+.att-tile.uploading { opacity: .75; cursor: default; }
 .chip-spinner {
   width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
   border: 1.5px solid currentColor; border-top-color: transparent;
@@ -1406,13 +1430,6 @@
 .upload-note {
   margin-top: 6px; font-size: 11.5px; color: var(--dim, #9ca3af);
 }
-
-.chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
-.chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
-.chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
-.chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
-.chip-accent { background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: color-mix(in srgb, var(--accent) 25%, transparent); color: var(--accent); }
-.chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
 
 .input-row {
   display: flex; align-items: flex-end;

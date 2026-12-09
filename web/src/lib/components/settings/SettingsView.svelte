@@ -6,7 +6,7 @@
   import { mcpNeedsLogin } from '$lib/mcpOAuth';
   import { toasts } from '$lib/stores/toasts.svelte';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
-  import { app }                              from '$lib/stores/app.svelte';
+  import { app, setTheme }                    from '$lib/stores/app.svelte';
   import {
     conn,
     isServerMode as isServerConnectionMode,
@@ -453,8 +453,9 @@
         <div class="field">
           <label class="flabel">Tema</label>
           <div class="preset-row">
-            <button class="preset-btn" class:active-pill={app.theme === 'dark'} onclick={() => app.theme = 'dark'}>Oscuro</button>
-            <button class="preset-btn" class:active-pill={app.theme === 'light'} onclick={() => app.theme = 'light'}>Claro</button>
+            <button class="preset-btn" class:active-pill={app.theme === 'dark'} onclick={() => setTheme('dark')}>{copy.themeDark}</button>
+            <button class="preset-btn" class:active-pill={app.theme === 'light'} onclick={() => setTheme('light')}>{copy.themeLight}</button>
+            <button class="preset-btn" class:active-pill={app.theme === 'fenix'} onclick={() => setTheme('fenix')}>{copy.themeFenix}</button>
           </div>
         </div>
         <div class="field">

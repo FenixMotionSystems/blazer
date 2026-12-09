@@ -19,22 +19,25 @@
   import { parseRoute, routeFor, sameView, shouldReplace, viewFromState, type View } from '$lib/routes';
   import { isSettingsSection } from '$lib/settingsSections';
   import { design } from '$lib/stores/design.svelte';
-  import { accentFor, fontStepCss } from '$lib/design';
+  import { fontStepCss } from '$lib/design';
+  import { themeAccent, themeClassName } from '$lib/theme';
   import { isStaleChunkError, reloadForStaleClient } from '$lib/staleClient';
   import { chatIdOutsideTheTab } from '$lib/temporaryChatResume';
 
   let { children } = $props();
 
-  // Apply theme class and lang to <html> reactively
+  // Apply theme class and lang to <html> reactively. `dark` is the base sheet,
+  // so it carries no class; `fenix` is dark plus its own palette (app.css).
   $effect(() => {
-    document.documentElement.className = app.theme === 'light' ? 'light' : '';
+    document.documentElement.className = themeClassName(app.theme);
     document.documentElement.lang = app.locale;
   });
 
-  // Apply design preferences (accent follows the theme) to <html> reactively
+  // Apply design preferences (accent follows the theme) to <html> reactively.
+  // Fénix has an accent of its own: the red one, whatever Diseño says.
   $effect(() => {
     const root = document.documentElement;
-    root.style.setProperty('--accent', accentFor(design, app.theme === 'light' ? 'light' : 'dark'));
+    root.style.setProperty('--accent', themeAccent(design, app.theme));
     root.style.setProperty('--font-step', fontStepCss(design));
     root.dataset.answerStyle = design.answerStyle;
     root.dataset.modelPlacement = design.modelPlacement;

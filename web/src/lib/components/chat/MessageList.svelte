@@ -11,6 +11,7 @@
   import { downloadFileName, matchArtifactLink } from '$lib/artifactLinks';
   import { attachmentFromHref, turnAttachments, withAttachmentLinks } from '$lib/attachmentRefs';
   import { carriedAttachments, retryPlan } from '$lib/chat/retrySend';
+  import { attachmentIcon, attachmentKind, attachmentTint } from '$lib/attachments';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
@@ -104,6 +105,7 @@
     return () => clearInterval(timer);
   });
 
+  /* The artifact card's own tints (a published file, not a chat attachment). */
   const CHIP_COLOR: Record<string, string> = {
     img:  'chip-green', pdf:  'chip-yellow',
     aud:  'chip-blue',  doc:  'chip-blue',
@@ -116,7 +118,7 @@
   };
 
   let expandedThinking = $state(new Set<string>());
-  /** Image URLs that failed to load: those attachments fall back to the chip. */
+  /** Image URLs that failed to load: that tile keeps the file card instead. */
   let thumbFailed: string[] = $state([]);
   /** Slash-command answers: a `/cmd … — what it does` line becomes a row of
    *  the help table; anything else stays a line of text. */
@@ -145,6 +147,8 @@
 
   function getAttachmentUrl(att: Attachment) {
     if (att.previewUrl) return serverAssetUrl(att.previewUrl);
+    // A session on the person's computer sends the bytes in the message itself.
+    if (att.dataUrl) return att.dataUrl;
     if (isServerConnectionMode(conn.config)) {
       const isArtifact = !!att.relativePath && att.relativePath.includes('/artifacts/');
       if (isArtifact) {
@@ -420,14 +424,17 @@
         {#if msg.role === 'user' && msg.attachments?.length}
           <div class="att-row">
             {#each msg.attachments as att}
-              {@const thumb = att.type === 'img' ? getAttachmentUrl(att) : '#'}
+              {@const kind = attachmentKind(att)}
+              {@const thumb = kind === 'image' ? getAttachmentUrl(att) : '#'}
               {@const showThumb = thumb !== '#' && !thumbFailed.includes(thumb)}
-              <!-- An image is shown as the same tile the composer shows, so the
-                   bubble matches what was sent. The tile opens the same URL the
-                   chip did. No URL (direct mode) or a failed load keeps the chip. -->
+              <!-- An image is the photo itself, the same tile the composer showed.
+                   Every other file is a card: the icon of its family and its
+                   name — a pill of text made a datasheet look like a word. The
+                   card opens the same URL the chip did. No URL (direct mode)
+                   or a failed load keeps the card for the image too. -->
               <button
-                class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
-                class:att-chip-img={showThumb}
+                class="att-card"
+                class:att-card-img={showThumb}
                 data-artifact-id={att.id}
                 onclick={() => clickAtt(att)}
                 title={att.name}
@@ -442,9 +449,11 @@
                     onerror={() => { thumbFailed = [...thumbFailed, thumb]; }}
                   />
                 {:else}
-                  <Icon name={CHIP_ICON[att.type] ?? 'paperclip'} size={13} />
+                  <span class="att-kind tint-{attachmentTint(kind)}" aria-hidden="true">
+                    <Icon name={attachmentIcon(kind)} size={16} />
+                  </span>
                   <span class="att-name-txt">{att.name}</span>
-                  {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
+                  {#if kind !== 'image' && kind !== 'pdf' && kind !== 'audio'}
                     <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
                   {/if}
                 {/if}
@@ -1077,28 +1086,39 @@
 
 /* Attachment chips */
 .att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
-/* Start-aligned: a chip must not stretch to the height of a thumbnail next to it. */
-.msg-wrap.user .att-row { justify-content: flex-end; align-items: flex-start; }
+/* Start-aligned: a chip must not stretch to the height of a thumbnail next to it.
+   Centred, though: the file cards are 44px and a photo is 120, and a row of
+   cards hanging from the photo's top edge looks like a mistake. */
+.msg-wrap.user .att-row { justify-content: flex-end; align-items: center; }
 
-.att-chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 5px 12px; border-radius: 20px;
+.att-card {
+  display: inline-flex; align-items: center; gap: 9px;
+  padding: 7px 11px 7px 7px; border-radius: 10px;
   font-size: 12.5px; font-weight: 500; cursor: pointer;
-  background: transparent; font-family: inherit;
+  background: var(--surface-2); font-family: inherit;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-  border: 1.5px solid transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
   box-shadow: 0 2px 8px rgba(0,0,0,0.15);
 }
-.att-chip:hover { filter: brightness(1.15); transform: translateY(-2px); }
-/* An image is a tile, not a pill: the composer's tile idea, a bit larger because
-   here it is part of the message. The colour classes must not tint it. */
-.att-chip.att-chip-img {
+.att-card:hover { border-color: var(--border-2); transform: translateY(-2px); }
+/* An image is the photo, not a tile with a caption. The composer's thumbnail,
+   a bit larger because here it is part of the message. */
+.att-card.att-card-img {
   width: 120px; height: 120px;
   padding: 0; border: none; border-radius: 12px;
-  background: transparent;
+  background: transparent; box-shadow: none;
   overflow: hidden;
 }
 .att-img { display: block; width: 100%; height: 100%; object-fit: cover; }
+/* The family's colour lives in the square behind the icon, never in the card. */
+.att-kind {
+  flex: 0 0 auto;
+  width: 28px; height: 28px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 8px;
+}
+/* The artifact card's tints (a published file, not a chat attachment). */
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
 .chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
@@ -1107,7 +1127,7 @@
 .chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
 
 .att-name-txt {
-  max-width: 140px;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1118,7 +1138,7 @@
   opacity: 0.6;
   transition: opacity 0.2s;
 }
-.att-chip:hover .dl-icon { opacity: 1; }
+.att-card:hover .dl-icon { opacity: 1; }
 
 /* Artifact Cards (Model Outputs) */
 .side-artifacts {
@@ -1211,10 +1231,10 @@
   overflow: hidden;
 }
 
-/* Arrived from Settings → Files: say which card is the one. An upload's chip
-   is its card, so a chip gets the same signal. */
+/* Arrived from Settings → Files: say which card is the one. An upload's card is
+   its file, so a card gets the same signal. */
 .artifact-card.artifact-focus,
-.att-chip.artifact-focus {
+.att-card.artifact-focus {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   animation: artifact-focus-pulse 0.8s ease-in-out 2;
