@@ -21,6 +21,7 @@
   import { runningToolCall, formatToolProgress, secondsSince } from '$lib/toolProgress';
   import Citations from './Citations.svelte';
   import GenerationCard from './GenerationCard.svelte';
+  import GeneratedMedia from './GeneratedMedia.svelte';
   import { isGenerationTool } from '$lib/generationCard';
   import ResearchCard from '$lib/components/research/ResearchCard.svelte';
   import 'katex/dist/katex.min.css';
@@ -737,6 +738,24 @@
                   </div>
                 {/if}
               </div>
+              {#if isGenerationTool(tc.name) && !awaitingApproval}
+                <!-- What the call produces is not the call (lote 165). The row
+                     stays one line you can open — the prompt, the parameters,
+                     the result — and the picture gets its own card under it:
+                     the nebula while it is being painted, then the picture
+                     itself. Inside the row it was a block at the width of the
+                     text, which read as a broken tool. `{#key}` gives every
+                     call its own card, so a second image starts again instead
+                     of inheriting the first one's state. -->
+                {#key tc.id ?? `${tc.name}:${tc.args}`}
+                  <GeneratedMedia
+                    tool={tc.name}
+                    args={tc.args}
+                    output={tc.output ?? ''}
+                    status={tc.status}
+                  />
+                {/key}
+              {/if}
             {/if}
           {/each}
         {/if}
