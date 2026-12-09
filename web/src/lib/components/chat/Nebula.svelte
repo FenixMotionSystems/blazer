@@ -3,7 +3,6 @@
   import { design } from '$lib/stores/design.svelte';
   import { copyFor } from '$lib/i18n';
   import {
-    NEBULA_WAVE,
     boxFor,
     diagonalProgress,
     dotColor,
