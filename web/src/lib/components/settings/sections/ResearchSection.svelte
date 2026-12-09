@@ -11,6 +11,7 @@
     updateBackendRoutes,
     type ResearchSettingsPayload,
   } from '$lib/stores/connection.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -44,8 +45,10 @@
 
   // Only chat providers can be a research role, and the default must select
   // the "Sesión (por defecto)" option instead of a value no option carries.
+  // A provider that is switched off is not offered either (lote 163): its route
+  // already fell back, so no role can point at it.
   const providers = $derived(
-    roleProviders(conn.backend?.providers ?? [], conn.backend?.activeProviderId)
+    roleProviders(selectableProviders(conn.backend?.providers), conn.backend?.activeProviderId)
   );
 
   /** The models a role may name: one row per model, because the picker draws

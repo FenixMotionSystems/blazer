@@ -3,10 +3,12 @@ import {
   addProviderAndCheck,
   cancelModelChecks,
   removeProviderById,
+  setProviderEnabledById,
   snapshotFromAddProviderBody,
   type AddProviderFormState,
   type ProviderActionsDeps,
   type ProviderDraft,
+  type ProviderSwitchState,
   type RemoveProviderState,
 } from './providerActions';
 
@@ -22,6 +24,8 @@ const LABELS = {
   saved: 'Provider añadido y activado',
   modelCheckFailed: 'No se pudieron listar los modelos',
   disconnected: 'Provider desconectado',
+  enabled: 'Provider activado',
+  disabled: 'Provider desactivado',
 };
 
 function form(): AddProviderFormState {
@@ -61,6 +65,10 @@ function harness(): Harness {
     },
     removeProvider: (id) => {
       calls.push(`remove:${id}`);
+      return Promise.resolve();
+    },
+    setProviderEnabled: (id, enabled) => {
+      calls.push(`enabled:${id}:${enabled}`);
       return Promise.resolve();
     },
     refreshModels: (id, signal) => {
@@ -219,6 +227,7 @@ describe('addProviderAndCheck', () => {
     const deps: ProviderActionsDeps = {
       addProvider: async (draft) => void calls.push(`add:${draft.id}`),
       removeProvider: async () => {},
+      setProviderEnabled: async () => {},
       refreshModels: (_id, signal) =>
         new Promise<void>((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason));
@@ -242,6 +251,7 @@ describe('addProviderAndCheck', () => {
     const deps: ProviderActionsDeps = {
       addProvider: async (draft) => void sent.push(draft),
       removeProvider: async () => {},
+      setProviderEnabled: async () => {},
       refreshModels: async () => {},
     };
     const state = form();
@@ -271,6 +281,7 @@ describe('removeProviderById', () => {
         new Promise<void>((resolve) => {
           release = resolve;
         }),
+      setProviderEnabled: async () => {},
       refreshModels: async () => {},
     };
 
@@ -292,6 +303,7 @@ describe('removeProviderById', () => {
       removeProvider: async () => {
         throw new Error('cannot disconnect the last backend provider');
       },
+      setProviderEnabled: async () => {},
       refreshModels: async () => {},
     };
 
@@ -322,5 +334,74 @@ describe('snapshotFromAddProviderBody', () => {
   test('a body with no snapshot at all is null, not a broken backend', () => {
     expect(snapshotFromAddProviderBody(null)).toBeNull();
     expect(snapshotFromAddProviderBody({ providerId: 'mistral-1' })).toBeNull();
+  });
+});
+
+describe('setProviderEnabledById', () => {
+  function switching(): ProviderSwitchState {
+    return { busyId: null, tone: 'idle', message: '' };
+  }
+
+  test('the row goes busy while the request is out, then says it is off', async () => {
+    let release: () => void = () => {};
+    const sent: string[] = [];
+    const state = switching();
+    const deps: ProviderActionsDeps = {
+      addProvider: async () => {},
+      removeProvider: async () => {},
+      setProviderEnabled: (id, enabled) => {
+        sent.push(`${id}:${enabled}`);
+        return new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+      refreshModels: async () => {},
+    };
+
+    const run = setProviderEnabledById(deps, state, 'old-cloud', false, LABELS);
+    expect(state.busyId).toBe('old-cloud');
+    expect(state.tone).toBe('idle');
+    expect(state.message).toBe('');
+
+    release();
+    expect(await run).toBe(true);
+    expect(sent).toEqual(['old-cloud:false']);
+    expect(state.busyId).toBeNull();
+    expect(state.tone).toBe('ok');
+    expect(state.message).toBe(`${LABELS.disabled}: 'old-cloud'`);
+  });
+
+  test('turning it back on says the opposite, and asks for true', async () => {
+    const sent: string[] = [];
+    const state = switching();
+    const deps: ProviderActionsDeps = {
+      addProvider: async () => {},
+      removeProvider: async () => {},
+      setProviderEnabled: async (id, enabled) => void sent.push(`${id}:${enabled}`),
+      refreshModels: async () => {},
+    };
+
+    expect(await setProviderEnabledById(deps, state, 'old-cloud', true, LABELS)).toBe(true);
+    expect(sent).toEqual(['old-cloud:true']);
+    expect(state.message).toBe(`${LABELS.enabled}: 'old-cloud'`);
+  });
+
+  // A refused switch must not leave the row stuck on «Guardando…»: the message
+  // is where the person reads why, and the switch is back where it was.
+  test('a failure frees the row and says why', async () => {
+    const state = switching();
+    const deps: ProviderActionsDeps = {
+      addProvider: async () => {},
+      removeProvider: async () => {},
+      setProviderEnabled: async () => {
+        throw new Error('the last enabled provider cannot be switched off');
+      },
+      refreshModels: async () => {},
+    };
+
+    expect(await setProviderEnabledById(deps, state, 'home-box', false, LABELS)).toBe(false);
+    expect(state.busyId).toBeNull();
+    expect(state.tone).toBe('error');
+    expect(state.message).toBe('the last enabled provider cannot be switched off');
   });
 });

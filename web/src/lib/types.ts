@@ -78,6 +78,12 @@ export interface BackendProvider {
   apiKeyEnv?:       string;
   configured?:      boolean;
   chatSelectable?:  boolean;
+  /** Switched off by the person (lote 163): the key and the settings stay in
+   *  `providers.json`, but nothing routes to it. The field is ABSENT when the
+   *  provider is enabled, so an enabled provider's JSON is what it always was:
+   *  read it as `enabled !== false` (`$lib/providerEnabled`), never as a bare
+   *  truthiness test. */
+  enabled?:         boolean;
   /** Per-model context window overrides (model id → tokens), as configured on the
    *  server's routing. Optional: absent when the server does not expose it. */
   modelContextSizes?: Record<string, number>;
@@ -163,6 +169,13 @@ export interface BackendState {
   /** The reviewer's block threshold in force (`null`/absent = the core default). */
   decisionThreshold?:       number | null;
   providers:                 BackendProvider[];
+  /** Routes that were configured with a provider that is now switched off, and
+   *  the provider id each one used (route name → provider id). The server has
+   *  already fallen back to another provider by the time this arrives, so it is
+   *  a record of what moved, not a problem to fix. Absent or empty when nothing
+   *  moved. Keys are route names: agent, fim, vision, oracle, ocr, title,
+   *  web_filter, decision, designer, embeddings. */
+  disabledRoutes?:          Record<string, string>;
   /** Providers that reserved llama-server slots. Absent when none did. */
   localSlots?:              LocalSlotsState[];
 }

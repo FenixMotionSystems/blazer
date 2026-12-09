@@ -783,6 +783,37 @@ export async function removeProvider(id: string): Promise<void> {
   void refreshProviderCatalog().catch(() => {});
 }
 
+/**
+ * Turn a configured provider off, or back on (lote 163).
+ *
+ * Nothing is deleted: the key and the settings stay in `providers.json` and the
+ * provider simply stops being used. The answer is the WHOLE backend state, the
+ * same shape `GET /api/backend` has, so the list renders what the server did —
+ * including the `disabledRoutes` of the routes that fell back — instead of
+ * guessing. Off is stored as `enabled: false`; on removes the field again.
+ */
+export async function setProviderEnabled(providerId: string, enabled: boolean): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl || !providerId) return;
+
+  const res = await serverFetch(`${baseUrl}/api/backend/set-provider-enabled`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ providerId, enabled }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(await httpErrorMessage(res));
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  persistServerSelectionFromBackend(data);
+  // Switching a provider off moves the routes that pointed at it (vision, fim,
+  // title…), so the capability flags are stale: refreshed behind the list, the
+  // same way add and remove do it, never in front of the switch.
+  void refreshCapabilities();
+}
+
 export async function removeBackendModel(providerId: string, model: string): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
