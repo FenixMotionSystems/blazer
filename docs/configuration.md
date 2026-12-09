@@ -106,6 +106,7 @@ write them and says which file to edit instead. The three stores live beside
 
 | Key | Value | File | Applies | What it does |
 |---|---|---|---|---|
+| `providers.<id>.enabled` | bool | `providers.json` | `now` | Whether that provider may be used at all. `false` keeps its key and every setting and takes it out of the pickers, the routes, the retries and the sub-agents' catalogue; absent means on, so a file that never mentions it is a file of active providers. See [`providers.md`](providers.md#switching-a-provider-off). |
 | `providers.<id>.model_context_sizes.<model>` | tokens | `providers.json` | `now` | The context window of one model of one provider. |
 | `providers.<id>.model_output_tokens.<model>` | tokens | `providers.json` | `now` | The most tokens one answer may have, per model and provider. |
 | `providers.<id>.model_sampling.<model>` | an object | `providers.json` | `now` | Temperature, `top_p`, `top_k`, `min_p`, the two penalties and `repeat_penalty`, together. `thinking` and `plain` override them per mode; absent, the endpoint's defaults hold. |

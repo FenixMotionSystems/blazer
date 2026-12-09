@@ -76,9 +76,15 @@ enum BlockWhere {
     /// writes — and reads it back through the loader, which folds whatever
     /// older shape the file still has.
     Override(&'static str),
+    /// `<name>`: one field at the top of the provider entry, outside any
+    /// block. `enabled` is the only one — the switch is a boolean beside
+    /// `baseUrl`, not a map — and its absence means on, which is why it is
+    /// read through the same rule the server uses (lote 163).
+    Field(&'static str),
 }
 
 const PROVIDER_BLOCKS: &[(&str, BlockWhere)] = &[
+    ("enabled", BlockWhere::Field("enabled")),
     ("model_context_sizes", BlockWhere::Override("contextSize")),
     ("model_output_tokens", BlockWhere::Override("outputTokens")),
     ("model_sampling", BlockWhere::Flat("modelSampling")),
@@ -449,13 +455,20 @@ fn provider_entries(entry: &DirectProviderCatalogEntry, file: &str) -> Vec<KeyIn
         let leaves = match block {
             BlockWhere::Flat(name) => json.get(*name).cloned().unwrap_or_default(),
             BlockWhere::Override(field) => override_field(&overrides_of(&json), field),
+            BlockWhere::Field(_) => block_now(&json, block),
         };
         let Some(leaves) = leaves.as_object() else {
             continue;
         };
         for (leaf, value) in leaves {
             entries.push(KeyInForce {
-                key: format!("providers.{}.{key_segment}.{leaf}", entry.id),
+                key: if matches!(block, BlockWhere::Field(_)) {
+                    // One field, not a block with a leaf inside: the key is
+                    // `providers.<id>.enabled`.
+                    format!("providers.{}.{key_segment}", entry.id)
+                } else {
+                    format!("providers.{}.{key_segment}.{leaf}", entry.id)
+                },
                 value: Some(value.clone()),
                 file: file.to_string(),
             });
@@ -472,8 +485,15 @@ fn provider_parts(key: &str) -> Option<(String, &'static BlockWhere, String)> {
         return None;
     }
     let id = segments.next()?.to_string();
-    let block = block_of(segments.next()?)?;
-    let leaf = segments.next()?.to_string();
+    let first = segments.next()?;
+    let block = block_of(first)?;
+    let leaf = match segments.next() {
+        // `providers.<id>.enabled`: a field that is its own leaf.
+        None if matches!(block, BlockWhere::Field(name) if *name == first) => first.to_string(),
+        // `providers.<id>.<block>.<leaf>`.
+        Some(leaf) => leaf.to_string(),
+        None => return None,
+    };
     if segments.next().is_some() || id.is_empty() || leaf.is_empty() {
         return None;
     }
@@ -488,6 +508,14 @@ fn block_now(json: &Value, block: &BlockWhere) -> Value {
             .cloned()
             .unwrap_or_else(|| Value::Object(Default::default())),
         BlockWhere::Override(field) => override_field(&overrides_of(json), field),
+        BlockWhere::Field(name) => {
+            // Absent means on, the same answer the server's loader gives, so
+            // the card says `true` for a file that says nothing.
+            let value = json.get(*name).cloned().unwrap_or(Value::Bool(true));
+            let mut block = serde_json::Map::new();
+            block.insert((*name).to_string(), value);
+            Value::Object(block)
+        }
     }
 }
 
@@ -704,6 +732,11 @@ fn provider_with_change(
                     }
                 }
             }
+        }
+        BlockWhere::Field(name) => {
+            // The field IS the leaf: it goes at the top of the entry, and a
+            // `None` takes it out, which is how «on» is spelled.
+            apply_block_change(&mut json, name, value)?;
         }
     }
     let attempted = block_now(&json, block);
@@ -1413,6 +1446,64 @@ mod tests {
                 .and_then(|over| over.output_tokens),
             Some(8192),
             "a field nobody touched keeps its value"
+        );
+    }
+
+    /// Lote 163: the switch is a key of the registry, so the configurator agent
+    /// can flip it from a chat, and flipping it back leaves the file in the
+    /// shape every older file has.
+    #[tokio::test]
+    async fn the_provider_switch_is_a_key_the_desk_lists_and_flips() {
+        let home = home();
+        let listed = home.desk().entries().await.unwrap();
+        let row = listed
+            .iter()
+            .find(|row| row.key == "providers.local.enabled")
+            .expect("the switch is a key in force, and it reads as on");
+        assert_eq!(row.value, Some(json!(true)));
+
+        let applied = home
+            .desk()
+            .apply(&change("providers.local.enabled", json!(false)))
+            .await
+            .expect("a boolean the file takes");
+        assert_eq!(applied.value, Some(json!(false)));
+        assert_eq!(*home.live.providers.lock().unwrap(), 1, "the reload was asked for");
+        let file = home.providers_json();
+        assert_eq!(file["providers"][0]["enabled"], false);
+        assert_eq!(
+            file["providers"][0]["label"], "Casa",
+            "the rest of the entry is not ours to touch"
+        );
+
+        let listed = home.desk().entries().await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|row| row.key == "providers.local.enabled")
+                .unwrap()
+                .value,
+            Some(json!(false)),
+            "the desk reads back what the file says"
+        );
+
+        home.desk()
+            .apply(&change("providers.local.enabled", json!(true)))
+            .await
+            .expect("on is a value the file takes");
+        let file = home.providers_json();
+        assert!(
+            file["providers"][0].get("enabled").is_none(),
+            "switching it back on leaves no trace: {file}"
+        );
+        let listed = home.desk().entries().await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|row| row.key == "providers.local.enabled")
+                .unwrap()
+                .value,
+            Some(json!(true))
         );
     }
 
