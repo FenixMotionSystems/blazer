@@ -7,6 +7,7 @@
   import SettingsView from '../settings/SettingsView.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import SpendModal from '../chat/SpendModal.svelte';
+  import AudioPreview from './AudioPreview.svelte';
   import { requestMoveSessionToProject } from '$lib/stores/ws.svelte';
   import { copyFor } from '$lib/i18n';
 
@@ -19,11 +20,6 @@
   }
   function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
   function onOverlay(e: MouseEvent) { if (e.target === e.currentTarget) close(); }
-
-  // Generate random-ish waveform heights for audio preview
-  const waveBars = Array.from({ length: 52 }, (_, i) =>
-    8 + Math.abs(Math.sin(i * 0.7) * 28 + Math.sin(i * 1.3) * 16)
-  );
 </script>
 
 <svelte:document onkeydown={onKey} />
@@ -68,7 +64,7 @@
                   <path d="M6.002 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/>
                   <path d="M2.002 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm12 1a1 1 0 0 1 1 1v6.5l-3.777-1.947a.5.5 0 0 0-.577.093l-3.71 3.71-2.66-1.772a.5.5 0 0 0-.63.062L1.002 12V3a1 1 0 0 1 1-1z"/>
                 </svg>
-                <span>{app.modal.name} · preview</span>
+                <span>{app.modal.name} · {copy.imgNoPreview}</span>
               </div>
             {/if}
           </div>
@@ -84,32 +80,14 @@
           {/if}
 
         {:else if app.modal.type === 'aud'}
-          <div class="audio-body">
-            <div class="audio-info">Recorded · 12 seconds · 22kHz mono · Transcribed</div>
-            {#if app.modal.url}
-              <audio class="audio-preview" controls src={app.modal.url}></audio>
-            {/if}
-            <div class="waveform">
-              {#each waveBars as h}
-                <div class="bar" style:height="{h}px" style:opacity={0.35 + h / 100}></div>
-              {/each}
-            </div>
-            <div class="audio-controls">
-              <button class="play-btn">
-                <svg viewBox="0 0 16 16" fill="white">
-                  <path d="M11.596 8.697l-6.363 3.692c-.54.313-1.233-.066-1.233-.697V4.308c0-.63.692-1.01 1.233-.696l6.363 3.692a.802.802 0 0 1 0 1.393"/>
-                </svg>
-              </button>
-              <div class="progress">
-                <div class="progress-fill" style:width="35%"></div>
-              </div>
-              <span class="time">0:04 / 0:12</span>
-            </div>
-            <div class="transcription">
-              <div class="trans-label">Transcription</div>
-              <p>Yeah the Redis thing is intentional, next sprint. Just focus on the endpoint mismatch — where exactly do I fix it?</p>
-            </div>
-          </div>
+          <AudioPreview
+            url={app.modal.url}
+            sizeBytes={app.modal.sizeBytes}
+            mimeType={app.modal.mimeType}
+            sampleRate={app.modal.sampleRate}
+            channels={app.modal.channels}
+            transcript={app.modal.transcript}
+          />
         {:else if app.modal.type === 'newProject'}
           <NewProjectModal />
 
@@ -301,29 +279,8 @@
 .pdf-body { padding: 20px; }
 .pdf-body p { font-size: 13px; line-height: 1.7; color: var(--text-2); margin-bottom: 10px; }
 
-/* Audio */
-.audio-body { padding: 22px 20px; }
-.audio-info { font-size: 12.5px; color: var(--text-3); margin-bottom: 14px; }
-.audio-preview { width: 100%; margin-bottom: 14px; }
-.waveform {
-  height: 56px; background: var(--bg); border: 1px solid var(--border);
-  border-radius: var(--r-sm); margin-bottom: 14px;
-  display: flex; align-items: center; gap: 2px; padding: 0 12px; overflow: hidden;
-}
-.bar { background: var(--accent); border-radius: 2px; width: 3px; flex-shrink: 0; }
-.audio-controls { display: flex; align-items: center; gap: 10px; }
-.play-btn {
-  width: 34px; height: 34px; background: var(--accent); border: none;
-  border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center;
-  flex-shrink: 0;
-}
-.play-btn svg { width: 12px; height: 12px; }
-.progress { flex: 1; height: 3px; background: var(--border-2); border-radius: 2px; }
-.progress-fill { height: 100%; background: var(--accent); border-radius: 2px; }
-.time { font-size: 12px; color: var(--text-3); font-family: var(--font-mono); white-space: nowrap; }
-.transcription { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
-.trans-label { font-size: 10.5px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 7px; }
-.transcription p { font-size: 13px; line-height: 1.65; color: var(--text-2); }
+/* Audio — the player, its real metadata and (only when it exists) the
+   transcript live in AudioPreview.svelte. */
 
 /* Project Picker Modal */
 .project-picker-modal {

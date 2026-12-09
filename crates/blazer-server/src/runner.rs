@@ -931,6 +931,19 @@ async fn create_workspace(base_url: &str, session_id: &str, profile: &str) -> Re
 /// Push a session attachment into the runner workspace's attachments/. Reads the
 /// file from the server's sessions volume and POSTs it base64-encoded. Returns the
 /// written file name on success.
+/// Refuse here what the runner would refuse with a bare 413: the model asked to
+/// pull one file, so the answer has to be about that file — its size and the
+/// limit — not about a body it never saw (08-12).
+fn check_attachment_size(file_name: &str, bytes: usize) -> Result<()> {
+    if bytes > blazer_common::attachment_limits::MAX_ATTACHMENT_BYTES {
+        anyhow::bail!(
+            "{}",
+            blazer_common::attachment_limits::attachment_too_large(file_name, bytes)
+        );
+    }
+    Ok(())
+}
+
 pub async fn put_attachment(
     ws: &RunnerWorkspace,
     absolute_path: &std::path::Path,
@@ -940,6 +953,7 @@ pub async fn put_attachment(
     let bytes = tokio::fs::read(absolute_path)
         .await
         .with_context(|| format!("reading attachment {}", absolute_path.display()))?;
+    check_attachment_size(file_name, bytes.len())?;
     let content_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
     let client = reqwest::Client::new();
@@ -960,8 +974,20 @@ pub async fn put_attachment(
     let resp = req.send().await.context("runner put-file request failed")?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let err = resp.text().await.unwrap_or_default();
-        anyhow::bail!("runner put-file {status}: {err}");
+        let body = resp.text().await.unwrap_or_default();
+        // The runner words its own refusals (`attachment_limits`), so relay the
+        // sentence instead of a JSON blob: a 413 has to arrive with a size and
+        // a limit in it.
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|error| error.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(body);
+        anyhow::bail!("runner put-file {status}: {detail}");
     }
     Ok(file_name.to_string())
 }
@@ -1310,6 +1336,33 @@ mod tests {
             &ws("ephemeral", Some("  ")),
             Some("project-a")
         ));
+    }
+
+    /// 08-12: a 3.8 MB wav was refused by the runner's 2 MB default, and what
+    /// came back was «runner put-file 413 Payload Too Large» — no size, no
+    /// limit, nothing to act on. The size is checked here first, where the file
+    /// is, and the answer is about the file.
+    #[test]
+    fn a_file_the_upload_took_is_not_refused_by_the_push() {
+        assert!(
+            check_attachment_size("reunion.wav", 3_800_000).is_ok(),
+            "a 3.8 MB attachment is well under the upload cap"
+        );
+        assert!(check_attachment_size(
+            "grande.wav",
+            blazer_common::attachment_limits::MAX_ATTACHMENT_BYTES
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_attachment_over_the_cap_says_its_size_and_the_limit() {
+        let error = check_attachment_size("enorme.wav", 130 * 1024 * 1024)
+            .expect_err("130 MB is past the cap")
+            .to_string();
+        assert!(error.contains("enorme.wav"), "{error}");
+        assert!(error.contains("130.0 MB"), "{error}");
+        assert!(error.contains("128.0 MB"), "{error}");
     }
 }
 

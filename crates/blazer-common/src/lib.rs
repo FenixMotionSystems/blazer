@@ -2,6 +2,8 @@ pub mod access;
 pub mod accounts;
 pub mod agent_bus;
 pub mod agentsmd;
+/// What an attachment may weigh, and the body that carries it to the runner.
+pub mod attachment_limits;
 pub mod atomic_write;
 pub mod auth;
 pub mod balance;

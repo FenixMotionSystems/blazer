@@ -1,5 +1,5 @@
 use axum::{
-    extract::Request,
+    extract::{DefaultBodyLimit, Request},
     http::StatusCode,
     middleware::{self, Next},
     response::Response,
@@ -152,7 +152,13 @@ fn build_app(state: workspace::Store, token: Option<String>) -> Router {
         )
         .route(
             "/workspace/{id}/put-file",
-            axum::routing::post(api::put_file),
+            // The body is one attachment base64-encoded, so it is bigger than
+            // the file the server's upload already took. Axum's 2 MB default
+            // was the only cap here and refused a 3.8 MB wav (08-12); this one
+            // is the upload's own number, in base64.
+            axum::routing::post(api::put_file).layer(DefaultBodyLimit::max(
+                blazer_common::attachment_limits::PUT_FILE_BODY_LIMIT,
+            )),
         )
         .route(
             "/workspace/{id}/file",
@@ -278,6 +284,76 @@ mod build_app_tests {
         let store =
             workspace::Store::new(std::env::temp_dir().join("blazer-runner-build-app-test"));
         let _app = build_app(store, None);
+    }
+}
+
+#[cfg(test)]
+mod put_file_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use base64::Engine;
+    use tower::ServiceExt;
+
+    /// 08-12: a 3.8 MB wav pulled into the workspace with
+    /// `workspace_put_attachment` came back as «413 Payload Too Large». The
+    /// body is the file base64-encoded inside a JSON envelope (~5.1 MB), and
+    /// axum's own default is 2 MB — a cap nothing in the attachment path knew
+    /// about, since the server takes files up to 128 MB.
+    #[tokio::test]
+    async fn a_body_past_axums_two_megabyte_default_reaches_attachments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = workspace::Store::new(dir.path().to_path_buf());
+        let ws = store
+            .create(None, workspace::Kind::Ephemeral, None)
+            .unwrap();
+        let manifest = store.manifest(&ws.id).unwrap();
+        let app = build_app(store, None);
+
+        let audio = vec![0x5au8; 3_800_000];
+        let body = serde_json::json!({
+            "workspace_id": ws.id,
+            "file_name": "reunion.wav",
+            "content_b64": base64::engine::general_purpose::STANDARD.encode(&audio),
+        })
+        .to_string();
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "the case is the one over axum's default: {} bytes",
+            body.len()
+        );
+
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri(format!("/workspace/{}/put-file", ws.id))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a 3.8 MB attachment must land in attachments/, not be refused"
+        );
+        let written = std::fs::read(manifest.attachments_dir.join("reunion.wav")).unwrap();
+        assert_eq!(written, audio);
+    }
+
+    /// When a body IS over the cap, the answer has to name the size and the
+    /// limit: «413» on its own told nobody anything (08-12).
+    #[tokio::test]
+    async fn a_body_over_the_cap_is_refused_with_its_size_and_the_limit() {
+        let limit = 1024;
+        let error = api::read_put_file_body(Body::from(vec![b'x'; 4096]), limit)
+            .await
+            .expect_err("a body over the cap cannot be read");
+        assert!(error.contains("4096"), "the size sent is in the message: {error}");
+        assert!(error.contains("1024"), "the limit is in the message: {error}");
     }
 }
 

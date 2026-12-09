@@ -399,6 +399,7 @@
         type: file.type.includes('pdf') ? 'pdf' : 'doc',
         name: file.name,
         size: formatBytes(file.size),
+        sizeBytes: file.size,
         uploading: true,
       }));
       changePendingFor(key, (list) => [...list, ...placeholders]);
@@ -421,6 +422,7 @@
             type: classifyToAttachType(f.kind),
             name: f.originalName ?? f.original_name ?? 'upload',
             size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
+            sizeBytes: f.sizeBytes ?? f.size_bytes ?? undefined,
             mimeType: f.mimeType ?? f.mime_type,
             kind: f.kind,
             relativePath: f.relativePath ?? f.relative_path,
@@ -531,6 +533,7 @@
             type: classifyToAttachType(kind),
             name: file.name,
             size: formatBytes(file.size),
+            sizeBytes: file.size,
             mimeType: file.type || 'application/octet-stream',
             kind,
             dataUrl: `data:${header};name=${file.name};base64,${payload}`,

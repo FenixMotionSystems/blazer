@@ -2553,9 +2553,12 @@ async fn main() -> Result<()> {
         .route(
             "/api/files/upload/{session_id}",
             // Axum's default body limit is 2 MB, so larger attachments (e.g. a
-            // 2.5 MB PDF) silently failed while smaller ones worked. Raise it to
-            // match the OCR endpoint.
-            post(upload_files_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+            // 2.5 MB PDF) silently failed while smaller ones worked. The cap is
+            // the shared one: the same number `workspace_put_attachment` uses
+            // when it pushes the file on to the runner, base64 included.
+            post(upload_files_handler).layer(DefaultBodyLimit::max(
+                blazer_common::attachment_limits::MAX_ATTACHMENT_BYTES,
+            )),
         )
         .route("/api/assets", get(list_assets_handler))
         // The whole library in one list, by conversation: what the web's
