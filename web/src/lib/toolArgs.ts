@@ -35,3 +35,29 @@ export function formatToolArgsSummary(args: string): string {
 
   return args;
 }
+
+/** The tools whose arguments ARE a shell line: `bash` on the person's machine
+ *  and in a coder job, and the web chat's `workspace_exec` wrapper over the
+ *  same shell. */
+const SHELL_TOOLS = new Set(['bash', 'workspace_exec']);
+
+/** A shell call as the row paints it — `$ cargo test …` — or `null` when the
+ *  tool is not a shell or carries no command to run.
+ *
+ *  `workspace_exec` used to paint as its own name plus the whole JSON of its
+ *  arguments, which is the wrapper and not the order: what the model ran is the
+ *  command, and the command is what the reader needs. The TUI paints these
+ *  calls that way already. */
+export function shellCommandText(name: string, args: string): string | null {
+  if (!SHELL_TOOLS.has(name)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(args);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const command = (parsed as Record<string, unknown>).command;
+  if (typeof command !== 'string' || !command.trim()) return null;
+  return `$ ${command.trim()}`;
+}
