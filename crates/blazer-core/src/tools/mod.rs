@@ -1085,9 +1085,10 @@ fn sanitize_args_for_host_policy(
             // makes them safe to offer — the coder's whole toolset is built on
             // it (lote 166). Without one, a web runtime still has no raw shell:
             // there is nowhere for the command to run but the server's host.
-            if matches!(tool, ToolType::Bash | ToolType::Git)
-                && shell_should_use_runner(manifest)
-            {
+            // `move_file` goes with them: it was refused here while its
+            // neighbours — write_file, edit_file — were not, so a coder job
+            // offering it could only ever fail.
+            if shell_should_use_runner(manifest) {
                 return Ok(sanitized);
             }
             return Err(anyhow::anyhow!(
@@ -3943,7 +3944,7 @@ mod coder_shell_tests {
     fn coder_manifest(base: &str, root: &std::path::Path) -> String {
         serde_json::json!({
             "runtime": { "surface": "web", "workload": "autonomous" },
-            "tools": { "available": [{"id": "bash"}, {"id": "git"}, {"id": "read_file"}] },
+            "tools": { "available": [{"id": "bash"}, {"id": "git"}, {"id": "read_file"}, {"id": "move_file"}] },
             "workspace": {
                 "root": root,
                 "repoDir": root.join("repo").join("blazer"),
@@ -4055,12 +4056,12 @@ mod coder_shell_tests {
     }
 
     /// The door stays shut where there is no jail to put the shell in: a web
-    /// runtime with no runner still has no raw `bash`.
+    /// runtime with no runner still has no raw `bash`, and no file move either.
     #[tokio::test]
     async fn a_web_runtime_with_no_runner_still_has_no_raw_shell() {
         let manifest = serde_json::json!({
             "runtime": { "surface": "web", "workload": "chat" },
-            "tools": { "available": [{"id": "bash"}] },
+            "tools": { "available": [{"id": "bash"}, {"id": "move_file"}] },
             "workspace": { "root": "/tmp/ws-no-runner", "sessionId": "s" }
         })
         .to_string();
@@ -4074,6 +4075,42 @@ mod coder_shell_tests {
             error.to_string().contains("workspace_exec"),
             "the refusal still names the way to run a command there: {error}"
         );
+        let moved = executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({ "from": "/tmp/ws-no-runner/a", "to": "/tmp/ws-no-runner/b" }),
+            )
+            .await
+            .expect_err("and no raw move");
+        assert!(moved.to_string().contains("workspace_exec"), "{moved}");
+    }
+
+    /// The file tools move and copy the way the TUI's do on the job's repo:
+    /// `move_file` was the one of the pair the sanitizer refused, so a coder
+    /// job was offered a tool that could only ever answer with a refusal.
+    #[tokio::test]
+    async fn the_coders_move_file_works_on_the_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws-move");
+        let repo = root.join("repo").join("blazer");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("antes.txt"), "hola\n").unwrap();
+        let (base, _seen) = mock_runner(r#"{"stdout":"","stderr":"","exit_code":0}"#).await;
+        let executor =
+            ToolExecutor::new_with_host_capabilities(Some(coder_manifest(&base, &root)), None);
+
+        executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({
+                    "from": repo.join("antes.txt").display().to_string(),
+                    "to": repo.join("despues.txt").display().to_string(),
+                }),
+            )
+            .await
+            .expect("a coder job renames a file like the TUI does");
+        assert!(repo.join("despues.txt").exists());
+        assert!(!repo.join("antes.txt").exists());
     }
 }
 
