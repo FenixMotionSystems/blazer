@@ -8,7 +8,7 @@
 // tiene que asegurarse de que no queda nada de una: un id suyo que sobreviva a
 // la recarga acaba recibiendo el primer turno de la siguiente, y el servidor
 // pone las palabras de hoy debajo del transcript de ayer (el «empalme» que
-// contó Javiju el 09-12; la cadena, en temporaryChatResume.test.ts).
+// visto el 09-12; la cadena, en temporaryChatResume.test.ts).
 //
 // Antes de esto la compilación guardaba el id de la temporal abierta y la
 // reabría al recargar, que era cómo una conversación sobrevivía a la pestaña.
@@ -38,7 +38,7 @@ export function forgetTemporaryChatSlot(storage: IdStorage): void {
  *  the OR of them.
  *
  *  The address is the other half: `/chat/<id>` survives a reload, so naming a
- *  temporary there is exactly what made one survive the page (Javiju, 09-12).
+ *  temporary there is exactly what made one survive the page (09-12).
  */
 export function chatIdOutsideTheTab(input: {
   activeChatId: string | null;
