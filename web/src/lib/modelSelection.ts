@@ -39,18 +39,26 @@ export function effortLabelOf(copy: EffortLabels, value: string): string {
 }
 
 /**
- * Niveles que admite el modelo. `allowed === null` = aún se desconoce (cargando):
- * se enseñan todos para que la lista nunca salga vacía. «Auto» ('') se queda
- * siempre: no es vocabulario del backend sino «usa el valor del proveedor».
+ * Niveles que admite el modelo. `allowed === null` o vacío = nadie ha dicho qué
+ * niveles lleva: solo «Auto» (''), que no es vocabulario del backend sino «usa
+ * el valor del proveedor».
+ *
+ * Antes, desconocido significaba TODOS los niveles: un modelo que ni el
+ * catálogo, ni `/props`, ni una escalera escrita describían ofrecía
+ * Bajo/Medio/Alto inventados, y elegirlos era mandar un nivel que el modelo
+ * podía rechazar con su propio 400 (08-12).
  */
 export function effortOptions(copy: EffortLabels, allowed: string[] | null): EffortOption[] {
   const all = EFFORT_VALUES.map((value) => ({ value: value as string, label: effortLabelOf(copy, value) }));
-  if (allowed === null) return all;
-  return all.filter((option) => option.value === '' || allowed.includes(option.value));
+  const levels = allowed ?? [];
+  return all.filter((option) => option.value === '' || levels.includes(option.value));
 }
 
+/** La etiqueta de un nivel guardado, esté o no en la escalera de hoy: un nivel
+ *  escrito por la persona no deja de llamarse como se llama porque el servidor
+ *  no lo anuncie. */
 export function effortLabel(copy: EffortLabels, allowed: string[] | null, value: string): string {
-  return effortOptions(copy, allowed).find((option) => option.value === value)?.label ?? copy.reasoningEffortAuto;
+  return effortOptions(copy, allowed).find((option) => option.value === value)?.label ?? effortLabelOf(copy, value);
 }
 
 /** Lo mínimo que hace falta del provider del backend para leer su escalera. */

@@ -9,15 +9,21 @@ const copy = {
 };
 
 describe('effortOptions', () => {
-  test('desconocido: todos los niveles', () => {
-    expect(effortOptions(copy, null).map((o) => o.value)).toEqual(['', 'none', 'on', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  test('del modelo del que nadie dice nada, solo Auto', () => {
+    // Un modelo desconocido ofrecía Bajo/Medio/Alto porque se los inventaba la
+    // tabla genérica (08-12). Sin niveles escritos, en el catálogo o en
+    // `/props`, lo único honesto es «Auto»: no mandar nada y dejar al
+    // proveedor con su valor.
+    expect(effortOptions(copy, null).map((o) => o.value)).toEqual(['']);
+    expect(effortOptions(copy, []).map((o) => o.value)).toEqual(['']);
   });
   test('filtra por capacidad y conserva Auto', () => {
     expect(effortOptions(copy, ['none', 'high']).map((o) => o.value)).toEqual(['', 'none', 'high']);
   });
   test('etiquetas', () => {
     expect(effortLabel(copy, null, 'xhigh')).toBe('Muy alto');
-    expect(effortLabel(copy, ['low'], 'high')).toBe('Auto');
+    expect(effortLabel(copy, ['low'], 'high')).toBe('Alto');
+    expect(effortLabel(copy, ['low'], 'medium')).toBe('Medio');
   });
 });
 

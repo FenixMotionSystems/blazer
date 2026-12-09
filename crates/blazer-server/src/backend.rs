@@ -9602,6 +9602,75 @@ pub(crate) mod tests {
         store.save().unwrap();
     }
 
+    /// 09-12: OpenRouter's `/models` carries `context_length` per model, and a
+    /// REFRESH is where that number has to land. Ember (1 048 576) was left with
+    /// the provider's flat 16 384 — the generic default — so the web compacted
+    /// the conversation after a «hola». The parser is covered on its own
+    /// (`openrouters_context_length_is_the_models_window`); this walks the
+    /// refresh the model picker's button calls.
+    #[tokio::test]
+    async fn a_refresh_keeps_the_window_the_provider_declares() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-window.json");
+        let auth_path = unique_temp_path("auth-window.json");
+        let routes_path = unique_temp_path("routes-window.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let body = r#"{"data":[
+            {"id":"meta/muse-ember-1.1:free","context_length":1048576},
+            {"id":"sin/ventana"}
+        ]}"#;
+        let (base, _seen, upstream) = spawn_models_upstream("200 OK", body).await;
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("openrouter".into());
+        let mut provider = local_provider("OpenRouter", "meta/muse-ember-1.1:free");
+        provider.source = ProviderSource::Cloud;
+        provider.base_url = base;
+        provider.api_key = Some("sk-or-test".into());
+        provider.models = vec!["meta/muse-ember-1.1:free".into()];
+        config.providers.insert("openrouter".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let view = manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "openrouter".into(),
+            })
+            .await
+            .expect("the refresh answers");
+        upstream.abort();
+
+        let openrouter = view
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .expect("the provider is in the snapshot");
+        assert_eq!(
+            openrouter.model_context_sizes.get("meta/muse-ember-1.1:free"),
+            Some(&1_048_576),
+            "the window the endpoint declares is the model's window"
+        );
+        assert_eq!(
+            openrouter.context_size, 1_048_576,
+            "and the active model's effective window follows it"
+        );
+        assert!(
+            !openrouter.context_is_default,
+            "a declared window is not the generic default any more"
+        );
+        assert_eq!(
+            openrouter.model_context_sizes.get("sin/ventana"),
+            None,
+            "a model that declares nothing gets no invented window"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     /// The hour is gone and there is nothing to renew with: asking the provider
     /// with a dead bearer only earns the 401 the caller reads as "no news" —
     /// and, on the subscription, a 403 from the account endpoint that says

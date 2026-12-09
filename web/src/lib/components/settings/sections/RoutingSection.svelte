@@ -124,7 +124,7 @@
       await updateBackendConfig(backendProviderDraft, {
         modelName: backendModelDraft,
       });
-      backendMsg = 'Provider y modelo activo actualizados';
+      backendMsg = copy.routingActiveSaved;
       backendMsgKind = 'ok';
     } catch (error) {
       backendMsg = (error as Error).message;
@@ -141,7 +141,7 @@
     backendMsgKind = 'idle';
     try {
       await refreshBackendModels(backendProviderDraft);
-      backendMsg = 'Modelos actualizados';
+      backendMsg = copy.routingModelsRefreshed;
       backendMsgKind = 'ok';
       backendModelDraft = conn.backend?.providers.find((provider) => provider.id === backendProviderDraft)?.activeModel ?? backendModelDraft;
     } catch (error) {
@@ -154,7 +154,7 @@
 
   function removeSelectedModel() {
     if (!backendProviderDraft || backendModelPresetValue === BACKEND_CUSTOM_MODEL) return;
-    confirmModal(`¿Eliminar '${backendModelPresetValue}' de la lista de modelos?`, () => void executeRemoveSelectedModel());
+    confirmModal(copy.routingRemoveModelConfirm.replace('{model}', backendModelPresetValue), () => void executeRemoveSelectedModel());
   }
 
   async function executeRemoveSelectedModel() {
@@ -163,7 +163,7 @@
     backendMsgKind = 'idle';
     try {
       await removeBackendModel(backendProviderDraft, backendModelPresetValue);
-      backendMsg = 'Modelo eliminado';
+      backendMsg = copy.routingModelRemoved;
       backendMsgKind = 'ok';
       backendModelDraft = conn.backend?.providers.find((provider) => provider.id === backendProviderDraft)?.activeModel ?? backendModelDraft;
     } catch (error) {
@@ -188,7 +188,7 @@
         oracleProviderId: oracleProviderDraft,
         oracleModel: oracleProviderDraft ? oracleModelDraft : '',
       });
-      oracleRouteMsg = 'Oracle provider actualizado';
+      oracleRouteMsg = copy.routingOracleSaved;
       oracleRouteMsgKind = 'ok';
     } catch (error) {
       oracleRouteMsg = (error as Error).message;
@@ -311,7 +311,7 @@
 
   {#if conn.backend}
     <div class="field">
-      <label class="flabel" for="backend-provider">Provider activo</label>
+      <label class="flabel" for="backend-provider">{copy.activeProvider}</label>
       <Dropdown
         options={configuredBackendProviders.map(provider => ({
           value: provider.id,
@@ -343,13 +343,13 @@
             type="button"
             onclick={removeSelectedModel}
             disabled={backendModelPresetValue === BACKEND_CUSTOM_MODEL || backendBusy}
-            title="Eliminar este modelo de la lista"
+            title={copy.routingRemoveModelTitle}
           >
             <Icon name="trash" size={14} />
           </button>
         </div>
         <div class="hint-box">
-          Elige un modelo anunciado por el core o escribe uno manualmente abajo.
+          {copy.chooseModelHint}
         </div>
       {/if}
       <input

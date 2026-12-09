@@ -196,12 +196,21 @@ export function chatRowName(group: ChatAssetGroup, untitled: string): string {
   return group.title.trim() || untitled;
 }
 
+/** The words a project row borrows from the screen's own copy. Passing them in
+ *  is what makes the row speak the app's language instead of the Spanish one it
+ *  used to fall back to. */
+export interface ProjectRowCopy {
+  yours: string;
+  agent: string;
+  empty: string;
+}
+
 /** What a project row says under its name. */
-export function describeProject(summary: ProjectAssetSummary): string {
+export function describeProject(summary: ProjectAssetSummary, copy: ProjectRowCopy): string {
   const parts: string[] = [];
-  if (summary.fileCount) parts.push(`${summary.fileCount} tuyos`);
-  if (summary.artifactCount) parts.push(`${summary.artifactCount} del agente`);
-  return parts.join(' · ') || 'vacío';
+  if (summary.fileCount) parts.push(copy.yours.replace('{count}', String(summary.fileCount)));
+  if (summary.artifactCount) parts.push(copy.agent.replace('{count}', String(summary.artifactCount)));
+  return parts.join(' · ') || copy.empty;
 }
 
 /**
@@ -211,15 +220,28 @@ export function describeProject(summary: ProjectAssetSummary): string {
  * is one people either avoid or regret. When several hold the same bytes, say
  * that the file survives — otherwise the warning reads as "this destroys it"
  * and nobody dares press it.
+ *
+ * The three sentences are the screen's (`copy.*Del*`), not this module's: one
+ * of these texts was still Spanish-only for an English reader.
  */
-export function describeDeleteImpact(references: AssetFile[], currentId: string): string {
+export interface DeleteImpactCopy {
+  alone: string;
+  keptByOne: string;
+  keptByMany: string;
+}
+
+export function describeDeleteImpact(
+  references: AssetFile[],
+  currentId: string,
+  copy: DeleteImpactCopy,
+): string {
   const others = references.filter((ref) => ref.id !== currentId);
   if (others.length === 0) {
-    return 'Nada más lo enlaza: se borrará el fichero.';
+    return copy.alone;
   }
   const sessions = new Set(others.map((ref) => ref.sessionId));
   const count = sessions.size;
   return count === 1
-    ? 'Otra sesión lo sigue enlazando, así que el fichero se conserva.'
-    : `Otras ${count} sesiones lo siguen enlazando, así que el fichero se conserva.`;
+    ? copy.keptByOne
+    : copy.keptByMany.replace('{count}', String(count));
 }

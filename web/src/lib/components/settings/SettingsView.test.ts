@@ -48,3 +48,41 @@ describe('Ajustes con una sección que lanza', () => {
     }
   });
 });
+
+describe('Huecos de llama-server, solo donde hay un llama-server de casa', () => {
+  beforeEach(() => {
+    stubFetch();
+    app.locale = 'es';
+    conn.config.mode = 'server';
+    app.modal = { type: 'settings', section: 'providers' } as never;
+  });
+
+  function renderWith(provider: Record<string, unknown>): string {
+    conn.backend = {
+      providers: [
+        {
+          id: 'x',
+          label: 'X',
+          provider: 'llamacpp',
+          source: 'cloud',
+          baseUrl: 'https://x',
+          models: [],
+          apiKeyConfigured: true,
+          chatSelectable: true,
+          configured: true,
+          ...provider,
+        },
+      ],
+    } as never;
+    mount(SettingsView, { target: target(), props: {} });
+    flushSync();
+    return document.body.innerHTML;
+  }
+
+  test('un llama.cpp de casa lo enseña, y uno de internet no', () => {
+    expect(renderWith({ id: 'local', source: 'local' })).toContain('Huecos de llama-server');
+
+    document.body.innerHTML = '';
+    expect(renderWith({ id: 'remoto', source: 'cloud' })).not.toContain('Huecos de llama-server');
+  });
+});

@@ -860,8 +860,16 @@ export function removeChatSession(id: string): void {
   forgetSessionModelFor(id);
   delete app.chatMessages[id];
   app.chatSessions = app.chatSessions.filter((session) => session.id !== id);
+  // The turn belonged to the conversation. A deleted one can no longer report
+  // `done` or `error` here, so its generating/compacting marks have to go with
+  // it — otherwise the sidebar keeps a spinner for a chat that is gone.
+  app.generatingSessions.delete(id);
+  app.compactingSessions.delete(id);
+  delete app.pendingQuestions[id];
   if (app.activeChatId === id) {
     closeActiveChat(app);
+    app.incognito = false;
+    app.researchCard = null;
   }
   persistChatSessions();
 }

@@ -42,6 +42,10 @@ export interface ModelRow {
   kind: ListedKind;
   capabilities: Capability[];
   context?: number;
+  /** True when the window shown is the provider's generic default because
+   *  nobody said what this model's is. The picker says so instead of letting the
+   *  conversation be compacted early in silence (Ember, 08-12). */
+  contextUnknown?: boolean;
   price?: ModelPrice;
   /** Whether the endpoint admits to serving it. Undefined when nobody asked. */
   served?: boolean;
@@ -147,6 +151,11 @@ export interface ProviderModelData {
    *  must not read as one that serves nothing. */
   servedModels?: string[];
   visionSupported?: boolean;
+  /** The window the provider serves its active model with, and whether that
+   *  number is the generic default (nothing describes the model) rather than a
+   *  real ceiling somebody configured. */
+  contextSize?: number;
+  contextIsDefault?: boolean;
   modelContextSizes?: Record<string, number>;
   modelMetadataSource?: Record<string, string>;
   modelCapabilities?: Record<string, string[]>;
@@ -197,6 +206,10 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
     }),
     capabilities,
     context: typeof context === 'number' && context > 0 ? context : undefined,
+    // Only the server can tell a real provider-wide ceiling from the generic
+    // default; without its word, nothing is claimed.
+    contextUnknown:
+      provider.contextIsDefault === true && typeof context !== 'number',
     price: provider.modelPricing?.[model],
   };
 }

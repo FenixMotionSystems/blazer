@@ -19,6 +19,7 @@ import {
   ensureActiveChatSessionId,
   forgetChatTheServerDoesNotList,
   hydrateServerChatSession,
+  removeChatSession,
   startNewChat,
   updateActiveChatSession,
 } from '$lib/stores/app.svelte';
@@ -171,6 +172,40 @@ describe('una efímera nueva tras recargar', () => {
 });
 
 describe('el botón de Incógnito', () => {
+  test('borrar la conversación que estaba respondiendo deja el chat nuevo limpio', () => {
+    // Lo que dejaba el botón fuera de un chat nuevo vacío (08-12): borrar la
+    // conversación que estaba respondiendo. `closeActiveChat` vaciaba la
+    // pantalla pero no el turno, así que `isGenerating` se quedaba encendido
+    // para siempre —ni `done` ni `error` llegan por una sesión borrada— y el
+    // «Nueva conversación» salía sin Incógnito (y con un botón de parar que no
+    // paraba nada).
+    app.chatSessions = [session('saved-1', false, 2)];
+    app.activeChatId = 'saved-1';
+    app.messages = [
+      { id: 'm1', role: 'user', content: 'hola', timestamp: '19:09' },
+      { id: 'm2', role: 'assistant', content: '', timestamp: '19:09', done: false },
+    ];
+    app.isGenerating = true;
+    app.generatingSessions.add('saved-1');
+    app.compactingSessions.add('saved-1');
+
+    removeChatSession('saved-1');
+
+    expect(app.activeChatId).toBeNull();
+    expect(app.messages).toEqual([]);
+    expect(app.isGenerating).toBe(false);
+    expect(app.generatingSessions.has('saved-1')).toBe(false);
+    expect(app.compactingSessions.has('saved-1')).toBe(false);
+    expect(
+      incognitoAvailable({
+        activeChatId: app.activeChatId,
+        messageCount: app.messages.length,
+        isGenerating: app.isGenerating,
+        sessions: app.chatSessions,
+      }),
+    ).toBe(true);
+  });
+
   test('sigue ahí cuando el chat nuevo ya tiene id por un adjunto', () => {
     startNewChat();
     // Lo que hace `ChatInput.uploadFiles` al adjuntar un audio.

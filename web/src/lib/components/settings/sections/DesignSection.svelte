@@ -19,15 +19,17 @@
 
   const copy = $derived(copyFor(app.locale));
 
-  const ACCENT_NAMES: Record<AccentId, string> = {
-    purple: 'Morado',
-    blue: 'Azul',
-    teal: 'Turquesa',
-    green: 'Verde',
-    orange: 'Naranja',
-    red: 'Rojo',
-    pink: 'Rosa',
-  };
+  // Derived, not a plain constant: the names are text, so switching the language
+  // while this section is open has to rename the swatches too.
+  const ACCENT_NAMES = $derived<Record<AccentId, string>>({
+    purple: copy.designAccentPurple,
+    blue: copy.designAccentBlue,
+    teal: copy.designAccentTeal,
+    green: copy.designAccentGreen,
+    orange: copy.designAccentOrange,
+    red: copy.designAccentRed,
+    pink: copy.designAccentPink,
+  });
 
   function pickAccent(id: AccentId) {
     design.accent = id;
@@ -58,10 +60,10 @@
 </script>
 
 <section class="card">
-  <div class="card-label">Diseño</div>
+  <div class="card-label">{copy.settingsNavDesign}</div>
 
   <div class="field">
-    <span class="flabel">Color de acento</span>
+    <span class="flabel">{copy.designAccent}</span>
     <div class="swatch-row">
       {#each ACCENT_IDS as id}
         <button
@@ -79,19 +81,19 @@
   </div>
 
   <div class="field">
-    <span class="flabel">Dónde eliges el modelo</span>
+    <span class="flabel">{copy.designModelPlacement}</span>
     <div class="preset-row">
-      <button class="preset-btn" class:active-pill={design.modelPlacement === 'favorites'} onclick={() => pickPlacement('favorites')}>Favoritos en el cuadro de texto</button>
-      <button class="preset-btn" class:active-pill={design.modelPlacement === 'pill'} onclick={() => pickPlacement('pill')}>Píldora arriba</button>
+      <button class="preset-btn" class:active-pill={design.modelPlacement === 'favorites'} onclick={() => pickPlacement('favorites')}>{copy.designPlacementFavorites}</button>
+      <button class="preset-btn" class:active-pill={design.modelPlacement === 'pill'} onclick={() => pickPlacement('pill')}>{copy.designPlacementPill}</button>
     </div>
-    <div class="hint-box" style="margin-top:4px">Favoritos: un menú corto junto al botón de enviar. Píldora: el selector de arriba, como hasta ahora.</div>
+    <div class="hint-box" style="margin-top:4px">{copy.designPlacementHint}</div>
   </div>
 
   <div class="field">
-    <span class="flabel">Estilo de las respuestas</span>
+    <span class="flabel">{copy.designAnswerStyle}</span>
     <div class="preset-row">
-      <button class="preset-btn" class:active-pill={design.answerStyle === 'card'} onclick={() => pickAnswerStyle('card')}>En tarjeta</button>
-      <button class="preset-btn" class:active-pill={design.answerStyle === 'plain'} onclick={() => pickAnswerStyle('plain')}>Sobre el fondo</button>
+      <button class="preset-btn" class:active-pill={design.answerStyle === 'card'} onclick={() => pickAnswerStyle('card')}>{copy.designAnswerCard}</button>
+      <button class="preset-btn" class:active-pill={design.answerStyle === 'plain'} onclick={() => pickAnswerStyle('plain')}>{copy.designAnswerPlain}</button>
     </div>
   </div>
 

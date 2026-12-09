@@ -17,8 +17,8 @@
   import LocalSlotsSection from './sections/LocalSlotsSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
-  import { uniqueBy } from '$lib/unique';
   import { selectableProviders } from '$lib/providerEnabled';
+  import { slotProviderPanels } from '$lib/settings/slotProviders';
   import { isSettingsSection, type SettingsSection } from '$lib/settingsSections';
   import { lastSettingsSection, rememberSettingsSection } from '$lib/settingsSectionMemory';
   import RoutingSection from './sections/RoutingSection.svelte';
@@ -108,9 +108,9 @@
     const error = await upsertMcpServer(body);
     mcpBusy = null;
     if (error) {
-      mcpMsg = `No se pudo añadir: ${error}`;
+      mcpMsg = copy.settingsAddFailed.replace('{error}', String(error));
     } else {
-      mcpMsg = `${body.name} añadido. Si no conecta, te avisa.`;
+      mcpMsg = copy.mcpAdded.replace('{name}', body.name);
       mcpName = '';
       mcpCommand = '';
       mcpArgs = '';
@@ -167,7 +167,7 @@
     mcpCommand = parts[0] ?? '';
     mcpArgs = parts.slice(1).join(' ');
     mcpCatalogueOpen = false;
-    mcpMsg = 'Revisa el comando antes de añadirlo: se ejecutará en el servidor.';
+    mcpMsg = copy.mcpCheckCommand;
   }
 
   async function openMemoryFile(scope: string, name: string) {
@@ -294,25 +294,25 @@
     // connects to, the models, and the account. A heading is drawn when the
     // group changes (see the nav markup).
     [
-      { id: 'general'     as SettingsSection, label: 'General', group: 'Personal' },
-      { id: 'signature'   as SettingsSection, label: copy.coauthorTitle, group: 'Personal' },
-      { id: 'notifications' as SettingsSection, label: copy.notifySettingsTitle, group: 'Personal' },
-      { id: 'personalization' as SettingsSection, label: copy.personTitle, group: 'Personal' },
-      { id: 'design'      as SettingsSection, label: 'Diseño', group: 'Personal' },
-      { id: 'memory'      as SettingsSection, label: 'Memoria', group: 'Personal' },
-      { id: 'skills'      as SettingsSection, label: 'Skills', group: 'Personal' },
-      { id: 'assets'      as SettingsSection, label: 'Archivos', group: 'Personal' },
-      { id: 'connectors'  as SettingsSection, label: copy.connectorsTab, group: 'Integraciones' },
-      { id: 'permissions' as SettingsSection, label: copy.permissionsTab, group: 'Integraciones' },
-      { id: 'mcp'         as SettingsSection, label: 'MCP', group: 'Integraciones' },
-      { id: 'providers'   as SettingsSection, label: copy.providers, group: 'Modelos' },
-      { id: 'routing'     as SettingsSection, label: copy.routing, group: 'Modelos' },
-      { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle, group: 'Modelos' },
-      { id: 'capabilities' as SettingsSection, label: copy.capabilities, group: 'Modelos' },
-      { id: 'generation'  as SettingsSection, label: copy.generationSettingsTitle, group: 'Modelos' },
-      { id: 'connection'  as SettingsSection, label: copy.connection, group: 'Cuenta' },
-      { id: 'costs'       as SettingsSection, label: copy.spendCostsTitle, group: 'Cuenta' },
-      { id: 'account'     as SettingsSection, label: copy.account, group: 'Cuenta' },
+      { id: 'general'     as SettingsSection, label: 'General', group: copy.settingsGroupPersonal },
+      { id: 'signature'   as SettingsSection, label: copy.coauthorTitle, group: copy.settingsGroupPersonal },
+      { id: 'notifications' as SettingsSection, label: copy.notifySettingsTitle, group: copy.settingsGroupPersonal },
+      { id: 'personalization' as SettingsSection, label: copy.personTitle, group: copy.settingsGroupPersonal },
+      { id: 'design'      as SettingsSection, label: copy.settingsNavDesign, group: copy.settingsGroupPersonal },
+      { id: 'memory'      as SettingsSection, label: copy.memoryTitle, group: copy.settingsGroupPersonal },
+      { id: 'skills'      as SettingsSection, label: 'Skills', group: copy.settingsGroupPersonal },
+      { id: 'assets'      as SettingsSection, label: copy.settingsNavAssets, group: copy.settingsGroupPersonal },
+      { id: 'connectors'  as SettingsSection, label: copy.connectorsTab, group: copy.settingsGroupIntegrations },
+      { id: 'permissions' as SettingsSection, label: copy.permissionsTab, group: copy.settingsGroupIntegrations },
+      { id: 'mcp'         as SettingsSection, label: 'MCP', group: copy.settingsGroupIntegrations },
+      { id: 'providers'   as SettingsSection, label: copy.providers, group: copy.settingsGroupModels },
+      { id: 'routing'     as SettingsSection, label: copy.routing, group: copy.settingsGroupModels },
+      { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle, group: copy.settingsGroupModels },
+      { id: 'capabilities' as SettingsSection, label: copy.capabilities, group: copy.settingsGroupModels },
+      { id: 'generation'  as SettingsSection, label: copy.generationSettingsTitle, group: copy.settingsGroupModels },
+      { id: 'connection'  as SettingsSection, label: copy.connection, group: copy.settingsGroupAccount },
+      { id: 'costs'       as SettingsSection, label: copy.spendCostsTitle, group: copy.settingsGroupAccount },
+      { id: 'account'     as SettingsSection, label: copy.account, group: copy.settingsGroupAccount },
     ].filter((s) => s.id === 'general' || s.id === 'signature' || s.id === 'design' || s.id === 'notifications' || s.id === 'connection' || isServerMode)
   );
 
@@ -395,7 +395,7 @@
          app viva; `{#key}` la estrena al cambiar de sección, así que Reintentar
          nunca reabre el fallo de la anterior. -->
     {#key activeSection}
-    <SectionBoundary label={`Ajustes · ${activeSection}`}>
+    <SectionBoundary label={copy.settingsBoundaryLabel.replace('{section}', activeSection)}>
 
     {#if activeSection === 'connection'}
       <ConnectionSection />
@@ -416,10 +416,10 @@
 
     {#if activeSection === 'providers' && isServerMode}
       <ProvidersSection />
-      <!-- One panel per llama.cpp provider. A provider that is not llama.cpp
-           has no slots to place, and the form there would only invite someone
-           to invent slot numbers. -->
-      {#each uniqueBy(selectableProviders(conn.backend?.providers).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined), (p) => p.id) as provider (provider.id)}
+      <!-- One panel per llama-server slots of THIS house: a provider that lives
+           on this machine or on the local network, and that is switched on. A
+           cloud endpoint's slots are not ours to place, and neither is an Ollama's. -->
+      {#each slotProviderPanels(selectableProviders(conn.backend?.providers)) as provider (provider.id)}
         <LocalSlotsSection {provider} />
       {/each}
     {/if}
@@ -452,7 +452,7 @@
       <section class="card">
         <div class="card-label">General</div>
         <div class="field">
-          <label class="flabel">Tema</label>
+          <label class="flabel">{copy.settingsTheme}</label>
           <div class="preset-row">
             <button class="preset-btn" class:active-pill={app.theme === 'dark'} onclick={() => setTheme('dark')}>{copy.themeDark}</button>
             <button class="preset-btn" class:active-pill={app.theme === 'light'} onclick={() => setTheme('light')}>{copy.themeLight}</button>
@@ -460,9 +460,9 @@
           </div>
         </div>
         <div class="field">
-          <label class="flabel">Idioma</label>
+          <label class="flabel">{copy.settingsLanguage}</label>
           <div class="preset-row">
-            <button class="preset-btn" class:active-pill={app.locale === 'es'} onclick={() => app.locale = 'es'}>Español</button>
+            <button class="preset-btn" class:active-pill={app.locale === 'es'} onclick={() => app.locale = 'es'}>{copy.settingsLanguageSpanish}</button>
             <button class="preset-btn" class:active-pill={app.locale === 'en'} onclick={() => app.locale = 'en'}>English</button>
           </div>
         </div>
@@ -487,7 +487,7 @@
 
     {#if activeSection === 'assets' && isServerMode}
       <section class="card">
-        <div class="card-label">Archivos</div>
+        <div class="card-label">{copy.settingsNavAssets}</div>
         <p class="hint-box" style="margin:0">{copy.assetsIntro}</p>
         <AssetsSection />
       </section>
@@ -583,7 +583,7 @@
             {/if}
             <div class="input-row">
               <button class="preset-btn" onclick={saveOpenMemoryFile} disabled={memoryBusy || memoryLoadFailed}>
-                {memoryBusy ? '…' : 'Guardar'}
+                {memoryBusy ? '…' : copy.save}
               </button>
               <button class="preset-btn" type="button" onclick={closeMemoryFile}>{copy.memoryClose}</button>
               {#if memoryConfirmDelete}
@@ -608,7 +608,7 @@
     {#if activeSection === 'skills' && isServerMode}
       <section class="card">
         <div class="card-label">Skills</div>
-        <p class="hint-box" style="margin:0">Skills son módulos de conocimiento que el agente puede cargar dinámicamente, agrupados por categoría. El listado es de solo lectura; lo único que se puede cambiar desde aquí es el interruptor.</p>
+        <p class="hint-box" style="margin:0">{copy.skillsIntro}</p>
 
         <div class="field">
           <label class="flabel skills-switch">
@@ -618,42 +618,42 @@
               disabled={settingsData.skillsSettingsBusy}
               onchange={(e) => toggleSkills(e.currentTarget)}
             />
-            El agente puede usar sus skills
+            {copy.skillsSwitchLabel}
           </label>
           <!-- The point of this copy: "off" is not a filter. It is the agent
                not knowing skills exist. Anything vaguer and the user would
                reasonably expect the skills to still be there, just unused. -->
           <div class="hint-box" style="margin-top:4px">
             {#if settingsData.skillsEnabled}
-              Activado: el agente recibe el índice de sus skills en el system prompt y puede leerlas cuando le hagan falta.
+              {copy.skillsOnHint}
             {:else}
-              Desactivado: el índice no se inyecta, así que el agente <strong>no sabe siquiera que existen skills</strong> y no puede invocarlas. No es un filtro: es ceguera total. Las skills siguen en disco intactas.
+              {copy.skillsOffHintBefore} <strong>{copy.skillsOffHintStrong}</strong> {copy.skillsOffHintAfter}
             {/if}
-            Se guarda en el servidor (sobrevive a un reinicio) y se aplica en el turno siguiente.
+            {copy.skillsSavedOnServer}
           </div>
           {#if settingsData.skillsSettingsError}
             <div class="hint-box" style="color:var(--red);margin-top:4px">
-              No se pudo guardar el interruptor: {settingsData.skillsSettingsError}
+              {copy.skillsSwitchError.replace('{error}', String(settingsData.skillsSettingsError))}
             </div>
           {/if}
         </div>
 
         <div class="field">
-          <label class="flabel">Skills disponibles</label>
+          <label class="flabel">{copy.skillsAvailable}</label>
           {#if settingsData.skillsLoading}
-            <div class="hint-box">Cargando…</div>
+            <div class="hint-box">{copy.loading}</div>
           {:else if settingsData.skillsError}
-            <div class="hint-box" style="color:var(--red)">Error al cargar skills: {settingsData.skillsError}</div>
+            <div class="hint-box" style="color:var(--red)">{copy.skillsLoadError.replace('{error}', String(settingsData.skillsError))}</div>
           {:else if skillsByCategory.length === 0}
-            <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay skills instaladas todavía.</div>
+            <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.skillsEmpty}</div>
           {:else}
-            <nav class="mem-crumbs" aria-label="Ruta">
+            <nav class="mem-crumbs" aria-label={copy.memoryPath}>
               <button
                 class="mem-crumb"
                 class:active={!skillCategory}
                 onclick={() => (skillCategory = null)}
               >
-                Categorías
+                {copy.skillsCategories}
               </button>
               {#if skillCategory}
                 <span class="mem-sep">›</span>
@@ -671,7 +671,7 @@
                         <span class="mem-name">{category}</span>
                         <span class="mem-meta">
                           {entries.length}
-                          {entries.length === 1 ? 'skill' : 'skills'}
+                          {entries.length === 1 ? copy.skillsCountOne : copy.skillsCountMany}
                         </span>
                       </span>
                       <span class="mem-chev" aria-hidden="true">›</span>
@@ -705,15 +705,15 @@
     {#if activeSection === 'mcp' && isServerMode}
       <section class="card">
         <div class="card-label">MCP</div>
-        <p class="hint-box" style="margin:0">Model Context Protocol permite conectar servidores MCP externos como herramientas para los agentes.</p>
+        <p class="hint-box" style="margin:0">{copy.mcpIntro}</p>
         <div class="field">
-          <label class="flabel">Servidores MCP</label>
+          <label class="flabel">{copy.mcpServers}</label>
           {#if settingsData.mcpLoading}
-            <div class="hint-box">Cargando…</div>
+            <div class="hint-box">{copy.loading}</div>
           {:else if settingsData.mcpError}
-            <div class="hint-box" style="color:var(--red)">Error al cargar MCP: {settingsData.mcpError}</div>
+            <div class="hint-box" style="color:var(--red)">{copy.mcpLoadError.replace('{error}', String(settingsData.mcpError))}</div>
           {:else if !settingsData.mcpOverview?.servers?.length}
-            <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay servidores MCP configurados aún</div>
+            <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.mcpEmpty}</div>
           {:else}
             <div class="mcp-servers">
               {#each settingsData.mcpOverview.servers as server (server.name)}
@@ -721,18 +721,18 @@
                   <span class="mcp-dot" class:mcp-on={server.connected} class:mcp-off={!server.connected}></span>
                   <span class="mcp-server-name">{server.name}</span>
                   <span class="mcp-server-status">{server.display}</span>
-                  <span class="mcp-server-tools">{server.toolCount} tools</span>
+                  <span class="mcp-server-tools">{copy.mcpToolCount.replace('{count}', String(server.toolCount))}</span>
                   {#if server.connected}
                     <button
                       class="preset-btn"
                       onclick={() => runMcpAction('restart', server.name)}
                       disabled={mcpBusy !== null}
-                    >Reiniciar</button>
+                    >{copy.mcpRestart}</button>
                     <button
                       class="preset-btn"
                       onclick={() => runMcpAction('disconnect', server.name)}
                       disabled={mcpBusy !== null}
-                    >Desconectar</button>
+                    >{copy.mcpDisconnect}</button>
                   {:else}
                     {#if mcpNeedsLogin(server.oauth)}
                       <!-- The 401 itself says which connector wants a person: a
@@ -749,13 +749,13 @@
                       class="preset-btn"
                       onclick={() => runMcpAction('connect', server.name)}
                       disabled={mcpBusy !== null}
-                    >Conectar</button>
+                    >{copy.mcpConnect}</button>
                   {/if}
                   <button
                     class="btn-danger"
                     onclick={() => dropMcpServer(server.name)}
                     disabled={mcpBusy !== null}
-                  >Quitar</button>
+                  >{copy.remove}</button>
                 </div>
                 {#if server.lastError}
                   <div class="conn-status s-err">{server.lastError}</div>
@@ -766,9 +766,9 @@
         </div>
 
         <div class="field">
-          <label class="flabel" for="mcp-name">Añadir un servidor</label>
+          <label class="flabel" for="mcp-name">{copy.mcpAddServer}</label>
           <div class="input-row">
-            <input id="mcp-name" class="finput" bind:value={mcpName} placeholder="nombre" />
+            <input id="mcp-name" class="finput" bind:value={mcpName} placeholder={copy.mcpNamePlaceholder} />
           </div>
           <div class="input-row">
             <!-- `--token …` rides here often enough: keep password managers and
@@ -777,7 +777,7 @@
             <input
               class="finput"
               bind:value={mcpCommand}
-              placeholder="comando (p.ej. npx)"
+              placeholder={copy.mcpCommandPlaceholder}
               autocomplete="off"
               data-1p-ignore="true"
               data-lpignore="true"
@@ -787,7 +787,7 @@
             <input
               class="finput"
               bind:value={mcpArgs}
-              placeholder="argumentos"
+              placeholder={copy.mcpArgsPlaceholder}
               autocomplete="off"
               data-1p-ignore="true"
               data-lpignore="true"
@@ -823,15 +823,14 @@
           </div>
           <div class="input-row">
             <button class="preset-btn" onclick={addMcpServer} disabled={mcpBusy !== null || !mcpName.trim()}>
-              {mcpBusy === 'add' ? '…' : 'Añadir'}
+              {mcpBusy === 'add' ? '…' : copy.permissionsAdd}
             </button>
             <button class="preset-btn" onclick={searchMcpCatalogue} disabled={mcpBusy !== null}>
-              Catálogo
+              {copy.providerCatalog}
             </button>
           </div>
           <p class="hint-box" style="margin:0">
-            Un servidor MCP es un proceso del servidor, fuera de la jaula del runner: alcanza
-            lo que alcance el contenedor. Revisa el comando antes de añadirlo.
+            {copy.mcpJailHint}
           </p>
           <p class="hint-box" style="margin:0">{copy.mcpRemoteHint}</p>
           {#if mcpMsg}<div class="conn-status">{mcpMsg}</div>{/if}
@@ -839,17 +838,17 @@
 
         {#if mcpCatalogueOpen}
           <div class="field">
-            <label class="flabel" for="mcp-query">Catálogo</label>
+            <label class="flabel" for="mcp-query">{copy.providerCatalog}</label>
             <div class="input-row">
               <input
                 id="mcp-query"
                 class="finput"
                 bind:value={mcpQuery}
-                placeholder="filtrar…"
+                placeholder={copy.mcpFilterPlaceholder}
                 onkeydown={(e) => e.key === 'Enter' && searchMcpCatalogue()}
               />
-              <button class="preset-btn" onclick={searchMcpCatalogue}>Buscar</button>
-              <button class="preset-btn" onclick={() => (mcpCatalogueOpen = false)}>Cerrar</button>
+              <button class="preset-btn" onclick={searchMcpCatalogue}>{copy.searchButton}</button>
+              <button class="preset-btn" onclick={() => (mcpCatalogueOpen = false)}>{copy.libraryClose}</button>
             </div>
             <ul class="mem-list">
               {#each mcpCatalogue as entry (entry.name)}
