@@ -407,10 +407,50 @@ pub struct PutFileReq {
     pub content_b64: String,
 }
 
+/// Read a `put-file` body, or say what was sent and what the cap is.
+///
+/// The size comes from the body's own hint before it is read: once `to_bytes`
+/// gives up there is nothing left to measure, and a bare «413» with no number
+/// is exactly what made the 08-12 attachment look like a mystery.
+pub async fn read_put_file_body(
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    use axum::body::HttpBody as _;
+    // `SizeHint` counts bytes as `u64`; the cap and the sentence are `usize`.
+    let declared = body.size_hint().exact().map(|bytes| bytes as usize);
+    match axum::body::to_bytes(body, limit).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(_) => Err(blazer_common::attachment_limits::put_file_too_large(
+            declared, limit,
+        )),
+    }
+}
+
 pub async fn put_file(
     State(store): State<Store>,
-    Json(req): Json<PutFileReq>,
+    request: axum::extract::Request,
 ) -> impl axum::response::IntoResponse {
+    // Read the body here rather than through `Json`, so a body over the cap is
+    // answered with a size and a limit instead of axum's bare «413» (08-12).
+    let body = match read_put_file_body(
+        request.into_body(),
+        blazer_common::attachment_limits::PUT_FILE_BODY_LIMIT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": error }))),
+    };
+    let req: PutFileReq = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("bad put-file body: {e}") })),
+            );
+        }
+    };
     let manifest = match store.manifest(&req.workspace_id) {
         Ok(m) => m,
         Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
