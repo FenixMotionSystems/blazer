@@ -208,6 +208,12 @@ pub enum Request {
         /// line. Default true: the environment (`BLAZER_COAUTHOR`) decides.
         #[serde(default = "coauthor_default")]
         coauthor: bool,
+        /// Tools this agent gets switched on that a session starts without,
+        /// the way `/tools` opens them in the TUI. Today only `script` (code
+        /// mode). Left out of the JSON when empty, so older orders are the
+        /// same line.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
     },
     List,
     Show {
@@ -865,8 +871,29 @@ mod tests {
                     origin: "deck".into(),
                     wait_replies: true,
                     coauthor: false,
+                    tools: Vec::new(),
                 },
                 r#"{"type":"start","prompt":"revisa el PR","cwd":"/home/j/trabajo","model":"gpt-5","provider":"openai","mode":"auto","profile":"barato","connection":"direct","name":"revision","max_cost":2.5,"max_steps":40,"origin":"deck","wait_replies":true,"coauthor":false}"#,
+            ),
+            (
+                Request::Start {
+                    prompt: "regenera".into(),
+                    cwd: "/tmp".into(),
+                    model: None,
+                    provider: None,
+                    mode: None,
+                    profile: None,
+                    connection: None,
+                    effort: None,
+                    name: None,
+                    max_cost: None,
+                    max_steps: None,
+                    origin: "cli".into(),
+                    wait_replies: false,
+                    coauthor: true,
+                    tools: vec!["script".into()],
+                },
+                r#"{"type":"start","prompt":"regenera","cwd":"/tmp","model":null,"provider":null,"mode":null,"profile":null,"connection":null,"name":null,"max_cost":null,"max_steps":null,"origin":"cli","wait_replies":false,"coauthor":true,"tools":["script"]}"#,
             ),
             (Request::List, r#"{"type":"list"}"#),
             (

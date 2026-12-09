@@ -79,7 +79,7 @@ and reports what it could not reach when there is none.
 | `/tools` | The switches, in one panel | `computer-use`, `browser`, `script`, `extras`, `thinking`, `coauthor` |
 | `/computer-use` `/cu` | Computer-use tools: screenshot, mouse, keyboard | this session |
 | `/browser` `/br` | Browser tools: headed Chromium automation | this session |
-| `/script` `/scr` | Code mode: the model writes a script that calls the tools (`run_script`) | this session; off by default |
+| `/script` `/scr` | Code mode: the model writes a script that calls the tools (`run_script`) | this session; off by default; headless: `blazer run "…" --tools script` |
 | `/thinking` `/t` | Shows or hides the thinking block | |
 | `/coauthor` | Signs commits as Blazer | `on`, `off`; on by default |
 | `/extras` `/ext` `/conectores` `/connectors` | Blazer's own connectors, each on or off | `/extras ⟨id⟩ on`, or `off` |

@@ -374,6 +374,7 @@ async fn call_tool(
                     .get("coauthor")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                tools: Vec::new(),
             };
             match host::request(paths, &request).await? {
                 Response::Started {
