@@ -659,6 +659,52 @@ pub fn is_retryable(kind: ProviderErrorKind) -> bool {
     )
 }
 
+/// Wording providers use when the media part of a message is the problem: the
+/// audio clip they cannot decode, the video type they do not take.
+const MEDIA_PROBLEM_PATTERNS: &[&str] = &[
+    "unsupported",
+    "not supported",
+    "does not support",
+    "doesn't support",
+    "not accept",
+    "does not accept",
+    "invalid",
+    "unable to",
+    "could not",
+    "cannot",
+    "can't",
+    "failed to",
+    "decode",
+    "format",
+    "malformed",
+    "corrupt",
+];
+
+/// Whether this refusal is the provider saying it cannot take the audio or the
+/// video that travelled inside the message — as opposed to something about the
+/// words, the tools or the request shape.
+///
+/// The agent loop drops that attachment and asks again once without it
+/// (09-12): the file the person sent from a phone (an m4a, an ogg/opus from
+/// WhatsApp) bounced on every turn and the retry on screen carried it again,
+/// so a conversation could not go on at all. The person keeps the turn; only
+/// the clip stays out.
+///
+/// Deliberately narrow, because acting on it costs a request: only the statuses
+/// a provider actually uses to refuse a media PART (400, 415, 422 — never a
+/// 429, whose body may mention audio models for other reasons) and only when
+/// the body names the media AND a problem with it. A 400 about the JSON shape
+/// ("invalid request body", "unknown parameter: tools") names neither and is
+/// left alone.
+pub fn refuses_media(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if !matches!(status_in_text(&lower), Some(400) | Some(415) | Some(422)) {
+        return false;
+    }
+    let names_media = lower.contains("audio") || lower.contains("video");
+    names_media && matches_any(&lower, MEDIA_PROBLEM_PATTERNS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,4 +1337,40 @@ mod tests {
             "a rate limit is not a spent subscription"
         );
     }
+
+    /// 09-12: un audio del móvil que el proveedor no sabe leer. Es del adjunto,
+    /// no de las palabras, así que el turno puede seguir sin él — pero solo si
+    /// el error lo dice: el cuerpo tiene que nombrar el medio Y un problema.
+    #[test]
+    fn a_refusal_that_names_the_audio_is_about_the_attachment() {
+        for body in [
+            r#"HTTP 400: {"error":{"message":"Invalid input_audio format: m4a is not supported","type":"invalid_request_error"}}"#,
+            "HTTP 415: Unsupported Media Type — video/webm cannot be decoded",
+            "HTTP 422: audio: the format opus could not be decoded",
+        ] {
+            assert!(refuses_media(body), "{body}");
+        }
+    }
+
+    /// Lo que NO es un problema del adjunto se queda fuera, porque actuar sobre
+    /// ello gasta una petición y le quita al modelo un archivo que iba bien.
+    #[test]
+    fn a_refusal_about_anything_else_is_left_alone() {
+        for body in [
+            // El cuerpo de la petición, no el medio.
+            r#"HTTP 400: {"error":{"message":"invalid request body: unknown parameter 'reasoning'"}}"#,
+            // La forma de las herramientas.
+            "HTTP 400: tools are not supported with this model",
+            // Una ventana de suscripción gastada puede hablar de modelos de
+            // audio sin que el audio sea el problema.
+            r#"HTTP 429: {"error":{"type":"usage_limit_reached","message":"audio-model usage limit reached"}}"#,
+            // Un 413 es el peso del cuerpo y tiene su propio camino.
+            "HTTP 413: request body too large; audio part is 9 MB",
+            // Un 400 sobre audio sin decir que nada vaya mal.
+            "HTTP 400: audio transcription is not part of chat completions",
+        ] {
+            assert!(!refuses_media(body), "{body}");
+        }
+    }
+
 }

@@ -534,6 +534,11 @@ export const I18N = {
     turnNeverStarted: 'No se ha podido enviar: el turno no llegó a arrancar. Reinténtalo.',
     sendFailed: 'No se ha podido enviar',
     retrySend: 'Reintentar',
+    // 09-12: un audio del móvil que el proveedor rechaza. El reintento de
+    // siempre lleva el mismo adjunto y vuelve a fallar, así que la tarjeta
+    // ofrece mandar las mismas palabras sin él, o quitar los adjuntos uno a uno.
+    retryWithoutAttachments: 'Reintentar sin adjuntos',
+    retryWithoutAttachmentsHint: 'Ese mensaje solo llevaba adjuntos: sin ellos no queda nada que enviar. Escribe uno nuevo.',
     skillLoaded: 'Skill cargada',
     toolCallLabel: 'Llamada',
     toolResultLabel: 'Resultado',
@@ -1634,6 +1639,8 @@ export const I18N = {
     turnNeverStarted: 'Could not send: the turn never started. Try again.',
     sendFailed: 'Could not send',
     retrySend: 'Retry',
+    retryWithoutAttachments: 'Retry without attachments',
+    retryWithoutAttachmentsHint: 'That message carried only attachments: without them there is nothing left to send. Write a new one.',
     skillLoaded: 'Skill loaded',
     toolCallLabel: 'Call',
     toolResultLabel: 'Result',
