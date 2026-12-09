@@ -526,7 +526,16 @@ pub(crate) fn prompt_tools_from_host_manifest_for(
                 .and_then(|value| value.as_str())
                 .and_then(ToolType::from_name)
         })
-        .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn))
+        // The manifest is the surface's own curated answer, and for an
+        // autonomous turn it is the ONLY answer: `should_expose_in_prompt`
+        // keeps no tool at all for that workload, so asking it threw away the
+        // list the server had just written for the job. A native provider then
+        // sent no `tools` key, and the model wrote one sentence and stopped —
+        // every coder job, 09-12 (lote 160).
+        .filter(|tool| {
+            workload == Some(PromptWorkload::Autonomous)
+                || should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn)
+        })
         .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
         .filter(|tool| !is_computer_use_tool(tool) || switches.computer_use)
         .filter(|tool| !is_browser_tool(tool) || switches.browser)

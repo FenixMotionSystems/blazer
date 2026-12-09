@@ -1950,3 +1950,153 @@ mod setup_command_tests {
         assert!(!cmd.contains("Co-Authored-By:"), "{cmd}");
     }
 }
+
+#[cfg(test)]
+mod agent_tools_tests {
+    use super::*;
+    use blazer_common::llm::{ChatInput, LlmHealth, LlmProvider, StreamEvent, ToolMode};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    /// A provider that writes down what the agent asked it and answers with one
+    /// sentence — the shape of the failure this lote is about (a job that ends
+    /// after one line, with nothing done).
+    #[derive(Default)]
+    struct RecordingProvider {
+        asked: Mutex<Vec<ChatInput>>,
+    }
+
+    impl LlmProvider for RecordingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.asked.lock().unwrap().push(input);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "I'll start by looking at the relevant files.".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(StreamEvent::Done {
+                        tokens_predicted: 0,
+                        tokens_evaluated: 0,
+                        duration_ms: 0,
+                        finish_reason: None,
+                    })
+                    .await;
+            });
+            rx
+        }
+    }
+
+    fn recording_provider() -> Arc<RecordingProvider> {
+        Arc::new(RecordingProvider::default())
+    }
+
+    fn handle(provider: &Arc<RecordingProvider>) -> crate::backend::BackendProviderHandle {
+        crate::backend::BackendProviderHandle {
+            id: "mistral-1".into(),
+            config: crate::config::LlmConfig::default(),
+            client: Arc::clone(provider) as Arc<dyn LlmProvider>,
+        }
+    }
+
+    /// The manifest the pipeline builds for a job: `run_coder_job_pipeline`
+    /// hands `build_host_capabilities_manifest` the web surface, the autonomous
+    /// workload and the job's runner workspace, and nothing else that touches
+    /// the tool list.
+    fn coder_manifest(provider: &Arc<RecordingProvider>) -> String {
+        let routes = crate::backend::BackendRouteHandles {
+            agent: handle(provider),
+            fim: handle(provider),
+            vision: handle(provider),
+            oracle: handle(provider),
+            configured_fim_provider_id: None,
+            configured_vision_provider_id: None,
+            configured_oracle_provider_id: None,
+        };
+        let manifest = build_host_capabilities_manifest(
+            &crate::config::Config::default(),
+            &routes,
+            blazer_common::ClientSurface::Web,
+            PromptWorkload::Autonomous,
+            Some("coder-tools"),
+            None,
+            Some(("http://runner.invalid", "ws-tools")),
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        serde_json::to_string_pretty(&manifest).expect("the manifest serializes")
+    }
+
+    /// 09-12: every coder job ended after one sentence, and the recording of the
+    /// only request showed a body with no `tools` key at all. Without tools a
+    /// model can do nothing, and the turn ends there. The agent the pipeline
+    /// builds has to reach the provider asking for the tools its turn needs:
+    /// reading and writing the repo, and the runner's shell.
+    #[tokio::test]
+    async fn a_coder_job_asks_the_provider_for_the_tools_its_turn_needs() {
+        let store = tempfile::tempdir().expect("a temp dir");
+        let provider = recording_provider();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .skills_enabled(false)
+            .main_provider(Arc::clone(&provider) as Arc<dyn LlmProvider>)
+            .context_window_tokens(200_000)
+            .session_store_dir(store.path().to_path_buf())
+            .workspace_dir(store.path().to_path_buf())
+            .plans_scope(blazer_core::PlansScope::Session)
+            .host_capabilities_manifest(coder_manifest(&provider))
+            .system_prompt("You are Blazer.".into())
+            // What the job's own (provider, model) pair resolves to on the
+            // server this was reported from.
+            .tool_mode(ToolMode::Native)
+            .with_ask_user_tool_enabled(true)
+            .use_builtin_agent("build")
+            .session_id("coder-tools".into())
+            .build(event_tx)
+            .expect("the coder's agent builds");
+
+        agent
+            .run_autonomous_loop(
+                "[Autonomous task on owner/repo branch blazer-auto-x]\nrename the thing".into(),
+            )
+            .await
+            .expect("the turn runs");
+
+        let asked = provider.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "one turn, one call");
+        let names: Vec<String> = asked[0]
+            .tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        for wanted in ["read_file", "write_file", "edit_file", "bash"] {
+            assert!(
+                names.iter().any(|name| name == wanted),
+                "a coder turn has to be offered `{wanted}`: {names:?}"
+            );
+        }
+    }
+}
