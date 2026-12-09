@@ -47,6 +47,7 @@
     revealing?: boolean;
   } = $props();
 
+  const fieldSeed = Math.floor(Math.random() * 0x1_0000_0000);
   const copy = $derived(copyFor(app.locale));
   const label = $derived(
     kind === 'video'
@@ -238,7 +239,9 @@
     mist.height = Math.max(1, Math.ceil(height / MIST_SCALE));
     mistContext = mist.getContext('2d');
     lastMist = -Infinity;
-    particles = nebulaField(width, height);
+    // A fresh seed per nebula: two generations in a row must not draw the
+    // same cloud, and a resize keeps the one this card already has.
+    particles = nebulaField(width, height, { seed: fieldSeed });
     maxRadius = particles.reduce((tallest, p) => Math.max(tallest, p.size), 1) * 1.6;
     lastFrame = 0;
     paint(0);
