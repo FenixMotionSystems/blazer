@@ -9038,15 +9038,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             alpha.model_effort_values.get("alpha-model"),
-            Some(&vec![
-                "low".to_string(),
-                "medium".to_string(),
-                "high".to_string(),
-                "max".to_string()
-            ]),
-            "a model nobody describes still answers with the table's ladder: a \
-             surface that got nothing here fell back on its own list and showed \
-             a second ladder for the same model (lote 66)"
+            None,
+            "a model nobody describes gets no invented ladder (lote 161): the \
+             picker offers only «Auto», and the surfaces no longer fill an empty \
+             answer with a list of their own"
         );
 
         let json = serde_json::to_value(alpha).unwrap();
