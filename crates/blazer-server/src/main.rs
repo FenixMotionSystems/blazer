@@ -5618,18 +5618,12 @@ async fn handle_client_message(
                 .host_message_receiver(host_rx)
                 .permission_mode(permission_mode_for_client_mode(&resolved_mode))
                 .user_generation(state.config.agent.generation.clone())
-                // Every configured provider, not only the ones some profile
-                // happens to name. A profile that pins a model without naming a
-                // provider resolves against the parent's own entry, and a
-                // profile added while the server is running has one to find.
-                .provider_catalog(
-                    state
-                        .config
-                        .normalized_provider_configs()
-                        .iter()
-                        .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
-                        .collect(),
-                )
+                // Every configured provider that is on, not only the ones some
+                // profile happens to name. A profile that pins a model without
+                // naming a provider resolves against the parent's own entry, and
+                // a profile added while the server is running has one to find.
+                // A provider switched off is not here (lote 163).
+                .provider_catalog(state.config.agent_provider_catalog())
                 // Lote 135d: donde `read_config` y `set_config` leen y escriben
                 // los ajustes del servidor — `providers.json`, los tres stores y
                 // `mcp.json`. Solo el chat de la web tiene uno: es la superficie

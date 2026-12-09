@@ -3848,6 +3848,26 @@ impl BackendManager {
         if provider_id.is_empty() {
             return Err(anyhow!("providerId is required"));
         }
+        // The last one with a key cannot be switched off: the default route
+        // would land on a catalogue entry nobody signed up for, and every turn
+        // would fail against a service that was never configured. Same rule,
+        // and same reason, as `remove_provider`.
+        if !enabled {
+            let providers = self.providers.read().await;
+            let configured = self.configured_provider_ids.read().await;
+            let another = configured.iter().any(|id| {
+                id != provider_id
+                    && providers
+                        .get(id)
+                        .is_some_and(|runtime| runtime.config.is_enabled())
+            });
+            if !another {
+                return Err(anyhow!(
+                    "no se puede apagar el último proveedor configurado: añade otro, o bórralo. / \
+                     cannot switch off the last configured provider: add another one, or delete it."
+                ));
+            }
+        }
         let mut config = {
             let providers = self.providers.read().await;
             providers
@@ -8005,6 +8025,49 @@ pub(crate) mod tests {
             .enabled);
         let text = std::fs::read_to_string(&providers_path).unwrap();
         assert!(!text.contains("enabled"), "on is the absence of the field: {text}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The last configured provider cannot be switched off: with nothing left
+    /// that has a key, the default would land on a catalogue entry nobody
+    /// signed up for. `remove_provider` refuses for the same reason, and the
+    /// answer says what to do instead.
+    #[tokio::test]
+    async fn the_last_configured_provider_cannot_be_switched_off() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-last-off.json");
+        let auth_path = unique_temp_path("auth-last-off.json");
+        let routes_path = unique_temp_path("routes-last-off.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let refusal = manager.set_provider_enabled("alpha", false).await;
+        assert!(
+            refusal.is_err(),
+            "switching off the only configured provider must be refused"
+        );
+        let error = refusal.err().unwrap().to_string();
+        assert!(error.contains("último proveedor"), "{error}");
+        assert!(error.contains("last configured provider"), "{error}");
+        // And it is still on, with nothing written.
+        assert!(manager.providers_snapshot().await["alpha"].is_enabled());
+        assert!(
+            !providers_path.exists()
+                || !std::fs::read_to_string(&providers_path)
+                    .unwrap()
+                    .contains("enabled")
+        );
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
