@@ -526,7 +526,16 @@ pub(crate) fn prompt_tools_from_host_manifest_for(
                 .and_then(|value| value.as_str())
                 .and_then(ToolType::from_name)
         })
-        .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn))
+        // The manifest is the surface's own curated answer, and for an
+        // autonomous turn it is the ONLY answer: `should_expose_in_prompt`
+        // keeps no tool at all for that workload, so asking it threw away the
+        // list the server had just written for the job. A native provider then
+        // sent no `tools` key, and the model wrote one sentence and stopped —
+        // every coder job, 09-12 (lote 160).
+        .filter(|tool| {
+            workload == Some(PromptWorkload::Autonomous)
+                || should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn)
+        })
         .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
         .filter(|tool| !is_computer_use_tool(tool) || switches.computer_use)
         .filter(|tool| !is_browser_tool(tool) || switches.browser)
@@ -1686,6 +1695,39 @@ mod tests {
             SessionTools::CLOSED,
         );
         assert!(!tools.contains(&ToolType::AskUser));
+    }
+
+    /// An autonomous turn has no list of its own: its manifest is the curated
+    /// answer, and the filter above has to let it through. It did not, so the
+    /// coder's agent was built with zero tools and a native provider was sent a
+    /// request without `tools` — one sentence and the turn ended (lote 160).
+    #[test]
+    fn an_autonomous_manifest_keeps_the_tools_it_offers() {
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "autonomous" },
+            "tools": { "available": [
+                { "id": "read_file" },
+                { "id": "edit_file" },
+                { "id": "write_file" },
+                { "id": "bash" },
+                { "id": "git" },
+                { "id": "workspace_exec" },
+            ]},
+        })
+        .to_string();
+
+        let tools = prompt_tools_from_host_manifest(Some(&manifest), SessionTools::CLOSED);
+
+        for wanted in [
+            ToolType::ReadFile,
+            ToolType::EditFile,
+            ToolType::WriteFile,
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::WorkspaceExec,
+        ] {
+            assert!(tools.contains(&wanted), "{wanted:?} was dropped: {tools:?}");
+        }
     }
 
     #[test]
