@@ -97,6 +97,9 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
             | SessionEntry::ReviewDecision { .. }
             | SessionEntry::SessionMeta { .. }
             | SessionEntry::CompactionLink { .. }
+            // A failed turn's card is a sentence for the person; the model
+            // never received it and it costs no context.
+            | SessionEntry::TurnFailed { .. }
             | SessionEntry::CompactionUndo { .. } => vec![],
         })
         .collect()

@@ -70,6 +70,9 @@ export type ModalPayload =
    *  section, and Settings is the control that order configures. */
   | { type: 'settings'; section?: string }
   | { type: 'cost' }
+  /** «Buscar a fondo»: the words inside the conversations. The query is the one
+   *  the sidebar's list found nothing for. */
+  | { type: 'deepSearch'; query: string }
   | null;
 
 interface PersistedChatSession extends ChatSession {
@@ -258,6 +261,11 @@ export const app = $state({
    *  the artifact, and the card to reveal. MessageList clears it after the
    *  scroll, so a second click on the same row works again. */
   focusArtifact: null as { sessionId: string; artifactId: string } | null,
+
+  /** Where «Buscar a fondo» sent the reader: that conversation, and the message
+   *  the fragment came from (its index in the hydrated transcript, which is the
+   *  same number the server counted). MessageList scrolls to it and clears it. */
+  focusMessage: null as { sessionId: string; index: number } | null,
 });
 
 export function ensureCanvasState(): CanvasState {

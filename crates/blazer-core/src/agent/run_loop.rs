@@ -618,7 +618,48 @@ impl Agent {
         dropped
     }
 
+    /// One turn, and the sentence a failed one leaves behind.
+    ///
+    /// A turn can end in an error in a dozen places — a provider that refuses
+    /// the request, a context that no longer fits, a max-steps ceiling — and
+    /// each of them sets [`AgentState::Error`] with the sentence the person
+    /// reads. That sentence used to live only in the frame the surface got, so
+    /// a reload, or the same chat on another device, showed a question with no
+    /// answer and no reason at all (09-12). Writing it here, once, covers every
+    /// one of those places without a `return` having to remember it.
+    ///
+    /// A pause, a stop or a plain answer leaves the state in `Idle`/`Processing`
+    /// and writes nothing: only a failure is a failure.
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
+        // A turn begins with no error: the state an earlier turn left behind is
+        // not this one's verdict. (The server rebuilds the agent for every
+        // turn, but the TUI keeps it, and one old `Error` would make every
+        // later turn look failed in the transcript.)
+        if matches!(self.state, AgentState::Error { .. }) {
+            self.state = AgentState::Idle;
+        }
+        let result = self.run_loop_inner(user_input).await;
+        self.persist_turn_failure(result.as_ref().err());
+        result
+    }
+
+    /// Keep, on disk, why the turn that just ended died.
+    fn persist_turn_failure(&mut self, error: Option<&anyhow::Error>) {
+        let said = match (&self.state, error) {
+            (AgentState::Error { message }, _) => message.clone(),
+            (_, Some(error)) => format!("the turn could not be completed: {error:#}"),
+            _ => return,
+        };
+        if said.trim().is_empty() {
+            return;
+        }
+        let _ = self.append_session_entry(&SessionEntry::TurnFailed {
+            message: said,
+            ts: now_ts(),
+        });
+    }
+
+    async fn run_loop_inner(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
         // The agent's own ceiling, in model calls for the whole turn. `None`
@@ -6182,6 +6223,102 @@ pub(crate) mod native_loop_tests {
                 |m| matches!(m, AgentMessage::Error { message } if !message.contains("[blazer:"))
             ),
             "the person reads the refusal, with no internal mark: {seen:?}"
+        );
+    }
+
+    /// 09-12: the red card lived in the tab that ran the turn and nowhere else.
+    /// A provider that refuses the request — a 400, a spent subscription, a
+    /// context that no longer fits — sends one `Error` and closes the turn, so
+    /// the person's message stayed in the transcript with no answer and no
+    /// reason: a reload, or the same chat on another device, showed exactly
+    /// that. The sentence is written down now, and the reload paints the card.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_the_provider_refused_keeps_its_reason_in_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = "HTTP 400 Bad Request: messages: roles must alternate";
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![StreamEvent::Error {
+            message: refusal.into(),
+        }]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("refused-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        // The channel has to be drained or the loop blocks writing into it.
+        let drained = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        agent
+            .run_with_images("mira el fichero".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+        let _ = drained.await;
+
+        let path = crate::session::session_file_path(dir.path(), "refused-turn");
+        let entries = crate::session::load_entries_from_path(&path).unwrap();
+        let said = entries
+            .iter()
+            .find_map(|entry| match entry {
+                SessionEntry::TurnFailed { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("a failed turn keeps its reason on disk");
+        assert!(
+            said.contains(refusal),
+            "the provider's own words reach the card: {said}"
+        );
+
+        // And the load hands it back as its own kind, which is what lets the
+        // chat fold it onto the message that asked — retry included.
+        let (_, messages) = crate::session::load_protocol_session(dir.path(), "refused-turn")
+            .unwrap()
+            .expect("the session is on disk");
+        assert_eq!(
+            messages.len(),
+            2,
+            "the question and the card, nothing else: {messages:?}"
+        );
+        assert!(matches!(messages[0].role, blazer_common::MessageRole::User));
+        assert_eq!(
+            messages[1].kind.as_deref(),
+            Some(crate::session::TURN_FAILED_KIND)
+        );
+    }
+
+    /// A turn that ends because somebody pressed stop is not a failure: it has
+    /// its own note (`persist_stopped_before_start`) and must not grow a red
+    /// card saying the provider refused something it never sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paused_turn_is_not_written_as_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![StreamEvent::Token {
+            content: "empiezo".into(),
+        }]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("paused-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let drained = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        agent
+            .run_with_images("sigue".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+        let _ = drained.await;
+
+        let path = crate::session::session_file_path(dir.path(), "paused-turn");
+        let entries = crate::session::load_entries_from_path(&path).unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::TurnFailed { .. })),
+            "an ordinary turn says nothing about failures: {entries:?}"
         );
     }
 

@@ -90,6 +90,7 @@ mod remote;
 mod research;
 mod runner;
 mod session_manager;
+mod session_search;
 mod speech_relay;
 mod sessions;
 mod skills_api;
@@ -2462,6 +2463,14 @@ async fn main() -> Result<()> {
         .route("/api/mcp/tools", get(mcp_tools_handler))
         // Session management REST API
         .route("/api/sessions", get(list_sessions_handler))
+        // «Buscar a fondo»: the same words, but inside the conversations
+        // themselves. The list filters by title; when that finds nothing the
+        // chat offers this (09-12). A GET on a path that names no session, so
+        // it is registered before the `{id}` routes can see it.
+        .route(
+            "/api/sessions/deep-search",
+            get(session_search::deep_search_handler),
+        )
         // Moving one of those sessions to the computer that asks for it
         // (`/take`): the server asks its owner to let go, or — with the owner
         // away — waits for the person's yes before the number moves.

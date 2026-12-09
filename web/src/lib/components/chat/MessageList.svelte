@@ -81,6 +81,41 @@
     };
   });
 
+  /** «Buscar a fondo» sends the reader to one message of one conversation. The
+   *  server counted it in the transcript it handed over, so the row is
+   *  `app.messages[index]` — the list this component draws, in the same order.
+   *  Same wait as the artifact above: the session arrives over the socket after
+   *  the click, so the seek retries for a few seconds instead of giving up. */
+  $effect(() => {
+    const focus = app.focusMessage;
+    void messages;
+    if (!focus || focus.sessionId !== app.activeChatId) return;
+    const index = focus.index;
+    let cancelled = false;
+    const deadline = Date.now() + 5000;
+    const seek = () => {
+      if (cancelled) return;
+      const target = app.messages[index];
+      const row = target ? document.querySelector(`[data-msg-id="${target.id}"]`) : null;
+      if (row) {
+        cancelled = true;
+        const reveal = () => row.scrollIntoView({ block: 'center' });
+        reveal();
+        setTimeout(reveal, 300);
+        row.classList.add('message-focus');
+        setTimeout(() => row.classList.remove('message-focus'), 2500);
+        app.focusMessage = null;
+        return;
+      }
+      if (Date.now() < deadline) setTimeout(seek, 80);
+    };
+    const first = setTimeout(seek, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(first);
+    };
+  });
+
   /** Tool cards the reader has opened. Lives here and not on the call, so the
    *  stream replacing the message objects does not close what they are reading. */
   let openTools = $state(new Set<string>());
@@ -1249,6 +1284,14 @@
 }
 @keyframes artifact-focus-pulse {
   50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent); }
+}
+
+/* Arrived from «Buscar a fondo»: the row the fragment came from says so. */
+.msg-wrap.message-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--r-sm);
+  animation: artifact-focus-pulse 0.8s ease-in-out 2;
 }
 
 .artifact-card::before {

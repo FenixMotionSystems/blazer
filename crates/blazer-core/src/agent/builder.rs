@@ -1172,6 +1172,9 @@ impl AgentBuilder {
                 | SessionEntry::LlmCallUsage { .. }
                 | SessionEntry::ReviewDecision { .. }
                 | SessionEntry::CompactionLink { .. }
+                // A card for the person, not something the model said: sending
+                // it back as history would cost a turn that never happened.
+                | SessionEntry::TurnFailed { .. }
                 | SessionEntry::CompactionUndo { .. } => {}
             }
         }
