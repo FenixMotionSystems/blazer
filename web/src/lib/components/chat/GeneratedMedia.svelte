@@ -64,10 +64,20 @@
       .map((item) => ({ ...item, url: serverAssetUrl(item.url) })),
   );
 
+  // A card that appears with the file already in hand is a transcript read
+  // back — no one watched this generation happen — so it opens on the picture:
+  // ten images in an old chat would otherwise churn through ten clouds the
+  // reader has already seen. Only a call that is still running, whose result
+  // lands while the card is open, earns the collapse. Read once, at mounting:
+  // after that the answer is `revealing`, which the media itself sets.
+  function openedWithTheFile(): boolean {
+    return generatedPaths(output).length > 0;
+  }
+
   /** The media said it is there: the cloud starts draining. */
-  let revealing = $state(false);
+  let revealing = $state(openedWithTheFile());
   /** The cloud is gone and the card is just the picture. */
-  let settled = $state(false);
+  let settled = $state(openedWithTheFile());
   /** Files that could not be read: the card says so instead of pretending. */
   let broken = $state<string[]>([]);
   let reducedMotion = $state(false);

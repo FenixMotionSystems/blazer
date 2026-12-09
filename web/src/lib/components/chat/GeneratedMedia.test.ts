@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { flushSync, mount, stubFetch, target, unmount } from '$lib/testing/svelte-client';
 import { app } from '$lib/stores/app.svelte';
 import { conn } from '$lib/stores/connection.svelte';
+import { liveMedia, resetLiveMedia } from '$lib/testing/liveMediaProbe.svelte';
+import LiveMediaCard from '$lib/testing/LiveMediaCard.svelte';
 import GeneratedMedia from './GeneratedMedia.svelte';
 
 type Mounted = ReturnType<typeof mount> | null;
@@ -31,9 +33,19 @@ function render(props: Record<string, unknown>): HTMLElement {
   return host;
 }
 
+/** The same card, with props a test can move while it is mounted. */
+function renderLive(props: Partial<typeof liveMedia>): HTMLElement {
+  Object.assign(liveMedia, props);
+  const host = target();
+  mounted = mount(LiveMediaCard, { target: host });
+  flushSync();
+  return host;
+}
+
 describe('la tarjeta de imagen de una generación', () => {
   beforeEach(() => {
     stubFetch();
+    resetLiveMedia();
     app.locale = 'es';
     app.theme = 'fenix';
     app.activeChatId = 'chat-1';
@@ -95,13 +107,16 @@ describe('la tarjeta de imagen de una generación', () => {
     expect(card.style.width).toBe('520px');
   });
 
-  test('al cargar el medio, la nube se condensa y la imagen aparece debajo', () => {
-    const host = render({
-      tool: 'generate_image',
-      args: IMAGE_ARGS,
-      output: RECEIPT,
-      status: 'done',
-    });
+  test('cuando el fichero llega con la tarjeta ya abierta, la nube se condensa en él', () => {
+    const host = renderLive({ args: IMAGE_ARGS, status: 'running' });
+    expect(host.querySelector('[role="img"]')).not.toBeNull();
+    expect(host.querySelector('img')).toBeNull();
+
+    // El resultado entra mientras la tarjeta está en pantalla.
+    liveMedia.output = RECEIPT;
+    liveMedia.status = 'done';
+    flushSync();
+
     const stack = host.querySelector('.media-stack') as HTMLElement;
     expect(stack.className).not.toContain('revealing');
     host.querySelector('img')?.dispatchEvent(new Event('load'));
@@ -110,6 +125,19 @@ describe('la tarjeta de imagen de una generación', () => {
     // La nebulosa sigue ahí encima mientras dura la condensación: es la nube
     // convirtiéndose en la imagen, no un cambio de golpe.
     expect(host.querySelector('[role="img"]')).not.toBeNull();
+  });
+
+  test('una transcripción releída abre en la imagen, sin volver a condensar', () => {
+    const host = render({
+      tool: 'generate_image',
+      args: IMAGE_ARGS,
+      output: RECEIPT,
+      status: 'done',
+    });
+    // Nadie vio generarse esta: pintar la nube sería un progreso inventado.
+    expect(host.querySelector('[role="img"]')).toBeNull();
+    const stack = host.querySelector('.media-stack') as HTMLElement;
+    expect(stack.className).toContain('settled');
   });
 
   test('un fallo del fichero no deja una nebulosa eterna', () => {
