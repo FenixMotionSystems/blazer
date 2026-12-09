@@ -110,6 +110,7 @@ use backend_handlers::{
     get_exa_key_handler, get_search_keys_handler, health_handler, model_metadata_handler,
     provider_catalog_handler, provider_models_handler, refresh_models_handler, remove_model_handler,
     remove_provider_handler, research_settings_get_handler, research_settings_update_handler,
+    set_provider_enabled_handler,
     local_slots_props_handler, set_local_slots_handler,
     select_backend_handler, set_exa_key_handler, set_model_context_handler,
     set_model_metadata_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
@@ -2321,6 +2322,12 @@ async fn main() -> Result<()> {
         .route(
             "/api/backend/remove-provider",
             post(remove_provider_handler),
+        )
+        // The switch beside a provider's row in Ajustes → Proveedores (lote
+        // 163): off keeps the key and the settings, on brings them back.
+        .route(
+            "/api/backend/set-provider-enabled",
+            post(set_provider_enabled_handler),
         )
         .route("/api/backend/remove-model", post(remove_model_handler))
         .route(

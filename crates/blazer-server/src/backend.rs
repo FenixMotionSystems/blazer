@@ -545,6 +545,12 @@ pub struct BackendProviderView {
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
     pub configured: bool,
+    /// Whether this provider may be used (lote 163). Absent means on, and it is
+    /// only written when the switch is off, so the JSON of a server nobody
+    /// touched is exactly what it was. A surface that offers this provider
+    /// anywhere — a chat picker, a route, a model list — has to read this.
+    #[serde(default, skip_serializing_if = "is_true")]
+    pub enabled: bool,
     /// True when `context_size` is the generic fallback (no per-model entry).
     #[serde(default)]
     pub context_is_default: bool,
@@ -566,6 +572,12 @@ pub struct BackendProviderView {
 pub struct ModelPriceView {
     pub input: f64,
     pub output: f64,
+}
+
+/// serde helper: a flag whose `true` is left out of the JSON, so the payload
+/// of a server where nothing was switched off is byte-for-byte what it was.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// The reasoning ladder every advertised model of this provider takes, keyed by
@@ -740,11 +752,9 @@ pub fn chat_selectable_providers(
             || p.id == routes.vision.provider_id
             || p.id == routes.oracle.provider_id;
 
-        p.chat_selectable = !((is_ocr_only
-            || is_title_only
-            || is_embeddings_only
-            || is_decision_only)
-            && !is_used_elsewhere);
+        p.chat_selectable = p.enabled
+            && !((is_ocr_only || is_title_only || is_embeddings_only || is_decision_only)
+                && !is_used_elsewhere);
     }
     providers
 }
@@ -792,6 +802,13 @@ pub struct BackendStateView {
     pub configured_designer_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
+    /// The routes whose configured provider is switched off, keyed by route
+    /// name with the provider id as the value: the route already fell back, and
+    /// this is what lets a surface say so instead of showing a route that
+    /// silently answers from somewhere else (lote 163). Empty for a server
+    /// where every route points at a provider that is on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disabled_routes: BTreeMap<String, String>,
     /// For every provider that reserved llama-server slots: who holds each one,
     /// how many wait and what the disk cache takes. Empty for everything else,
     /// so a server with no local slots reports exactly what it did before.
@@ -921,8 +938,7 @@ pub struct AddProviderRequest {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AddProviderResponse {
-    pub provider_id: String,
+pub struct AddProviderResponse {    pub provider_id: String,
     /// What the provider's `/models` answered. Empty when a model was named
     /// explicitly (nothing was fetched) or when the provider has no such
     /// endpoint (see `needs_manual_model`).
@@ -1404,55 +1420,81 @@ impl BackendManager {
         Ok(RuntimeProvider::new(provider_id, config))
     }
 
-    /// A configured role provider that still exists, or `None`.
+    /// A configured role provider that is still usable, or `None`.
     ///
     /// A route can outlive its provider: removing `kimi-for-coding` left
     /// `oracle_provider_id` pointing at it, and every lookup that resolved the
     /// oracle failed, so `/api/backend` returned an error and the whole web app
     /// lost its providers and models (2026-11-02). A dangling role now behaves
     /// as unset: it falls back like any unconfigured role, and says so in the log.
+    ///
+    /// A provider that is switched off is the same thing to a route (lote 163):
+    /// its key and settings are still in the file, but nothing may choose it, so
+    /// the route falls back exactly as it does for a removed one — and the log
+    /// says which of the two happened, because one is fixed by adding the
+    /// provider back and the other by flipping a switch.
     fn live_role(
         providers: &BTreeMap<String, RuntimeProvider>,
         role: &str,
         configured: Option<String>,
     ) -> Option<String> {
         let id = configured?;
-        if providers.contains_key(&id) {
-            Some(id)
-        } else {
-            tracing::warn!(role, provider = %id, "route points at a provider that no longer exists; using the default");
-            None
+        match providers.get(&id) {
+            Some(runtime) if runtime.config.is_enabled() => Some(id),
+            Some(_) => {
+                tracing::warn!(
+                    role,
+                    provider = %id,
+                    "route points at a provider that is switched off; using the default"
+                );
+                None
+            }
+            None => {
+                tracing::warn!(role, provider = %id, "route points at a provider that no longer exists; using the default");
+                None
+            }
         }
     }
 
     /// The provider that should serve the default route, or `None` when the one
-    /// `routes.json` names still exists.
+    /// `routes.json` names is still usable.
     ///
     /// The default route is the one every request that names neither provider
     /// nor model goes through, so a dangling id here is worse than a dangling
     /// role: it took the whole server down with `provider 'x' not found` on
     /// every path (02-12). The configuration's own default takes over, and the
-    /// first provider in the map is the last resort — the same order
-    /// `reload_providers_if_changed` uses when a reload removes the default.
+    /// first usable provider in the map is the last resort — the same order
+    /// `reload_providers_if_changed` uses when a reload removes the default. A
+    /// provider switched off is skipped on the way (lote 163); the `&str` is
+    /// the reason to log.
     fn live_default(
         providers: &BTreeMap<String, RuntimeProvider>,
         provider_id: &str,
         configured_default: &str,
-    ) -> Option<String> {
-        if providers.contains_key(provider_id) {
+    ) -> Option<(String, &'static str)> {
+        let usable = |id: &str| {
+            providers
+                .get(id)
+                .is_some_and(|runtime| runtime.config.is_enabled())
+        };
+        if usable(provider_id) {
             return None;
         }
-        Some(
-            if providers.contains_key(configured_default) {
-                configured_default.to_string()
-            } else {
-                providers
-                    .keys()
-                    .next()
-                    .cloned()
-                    .unwrap_or_else(|| provider_id.to_string())
-            },
-        )
+        let reason = if providers.contains_key(provider_id) {
+            "is switched off"
+        } else {
+            "no longer exists"
+        };
+        let fallback = if usable(configured_default) {
+            configured_default.to_string()
+        } else {
+            providers
+                .iter()
+                .find(|(_, runtime)| runtime.config.is_enabled())
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| provider_id.to_string())
+        };
+        Some((fallback, reason))
     }
 
     /// How many times a default provider named by `routes.json` turned out to
@@ -1463,6 +1505,36 @@ impl BackendManager {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The provider one of the workloads ends up on: the first candidate that
+    /// is usable, else the manager's default one, else the first usable
+    /// provider in the map.
+    ///
+    /// A workload whose provider was removed or switched off (lote 163) must
+    /// not take its endpoint down with it. It falls back exactly like the
+    /// agent's own route, and `live_role` says in the log which provider was
+    /// skipped and why.
+    fn route_provider(
+        &self,
+        providers: &BTreeMap<String, RuntimeProvider>,
+        role: &str,
+        candidates: &[Option<String>],
+        active_id: &str,
+    ) -> Option<String> {
+        for candidate in candidates {
+            if let Some(id) = Self::live_role(providers, role, candidate.clone()) {
+                return Some(id);
+            }
+        }
+        match Self::live_default(
+            providers,
+            active_id,
+            &self.source_config.active_provider_id(),
+        ) {
+            Some((fallback, _)) => Some(fallback),
+            None => Some(active_id.to_string()),
+        }
+    }
+
     fn provider_handle_from_map(
         providers: &BTreeMap<String, RuntimeProvider>,
         provider_id: &str,
@@ -1470,6 +1542,17 @@ impl BackendManager {
         let provider = providers
             .get(provider_id)
             .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?;
+        // One choke point for the switch (lote 163): the routes above filter
+        // it out on their way here, and this refusal is what catches a
+        // request that names it directly — a session that kept it, a script
+        // on the relay. The answer says how to turn it back on, never «not
+        // found», because the provider is right there and its key still works.
+        if !provider.config.is_enabled() {
+            return Err(anyhow!(
+                "{}",
+                blazer_common::llm::disabled_provider_message(provider_id)
+            ));
+        }
 
         Ok(BackendProviderHandle {
             id: provider_id.to_string(),
@@ -1600,7 +1683,7 @@ impl BackendManager {
                 &self.source_config.active_provider_id(),
             )
         };
-        let active_id = if let Some(fallback) = active_fallback {
+        let active_id = if let Some((fallback, reason)) = active_fallback {
             // Said once: this runs on every request.
             if self
                 .deleted_default_fallbacks
@@ -1610,7 +1693,8 @@ impl BackendManager {
                 tracing::warn!(
                     provider = %active_id,
                     fallback = %fallback,
-                    "routes.json names a default provider that no longer exists; using the configuration's default"
+                    reason,
+                    "routes.json names a default provider that is not usable; using the configuration's default"
                 );
             }
             // Applied to the manager and not only to this route: `title`,
@@ -1821,9 +1905,27 @@ impl BackendManager {
         let matched_id = std::iter::once(&active_id)
             .chain(mine)
             .chain(catalogue)
-            .find(|id| providers.get(id.as_str()).is_some_and(lists_model))
+            .find(|id| {
+                providers
+                    .get(id.as_str())
+                    .is_some_and(|runtime| runtime.config.is_enabled() && lists_model(runtime))
+            })
             .cloned()
-            .ok_or_else(|| anyhow!("no configured provider lists model '{model}'"))?;
+            .ok_or_else(|| {
+                // A model the only provider that serves it has switched off:
+                // the answer is which switch to flip, not «nobody lists it»
+                // (lote 163). A session that kept the model keeps working the
+                // day it comes back.
+                let switched_off = providers.iter().find(|(_, runtime)| {
+                    !runtime.config.is_enabled() && lists_model(runtime)
+                });
+                match switched_off {
+                    Some((id, _)) => {
+                        anyhow!(blazer_common::llm::disabled_provider_message(id))
+                    }
+                    None => anyhow!("no configured provider lists model '{model}'"),
+                }
+            })?;
 
         let mut handle = Self::provider_handle_from_map(&providers, &matched_id)?;
         if handle.config.model_name.as_deref() != Some(model) {
@@ -1995,8 +2097,15 @@ impl BackendManager {
         let configured_ocr = self.ocr_provider_id.read().await.clone();
         let configured_vision = self.vision_provider_id.read().await.clone();
         let ocr_model = self.ocr_model.read().await.clone();
-        let resolved = configured_ocr.or(configured_vision).unwrap_or(active_id);
         let providers = self.providers.read().await;
+        let resolved = self
+            .route_provider(
+                &providers,
+                "ocr",
+                &[configured_ocr, configured_vision],
+                &active_id,
+            )
+            .unwrap_or(active_id);
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = ocr_model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
@@ -2022,6 +2131,17 @@ impl BackendManager {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "ibm-granite/granite-embedding-311m-multilingual-r2".to_string());
         let providers = self.providers.read().await;
+        // No fallback here — an embeddings endpoint is a distinct service — but
+        // a switch-off has to say so instead of resolving to a chat endpoint.
+        if !providers
+            .get(&resolved)
+            .is_some_and(|runtime| runtime.config.is_enabled())
+        {
+            return Err(anyhow!(
+                "{}",
+                blazer_common::llm::disabled_provider_message(&resolved)
+            ));
+        }
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         handle.config.model_name = Some(model);
         Ok(handle)
@@ -2033,8 +2153,10 @@ impl BackendManager {
         let active_id = self.default_provider_id.read().await.clone();
         let configured_title = self.title_provider_id.read().await.clone();
         let title_model = self.title_model.read().await.clone();
-        let resolved = configured_title.unwrap_or(active_id);
         let providers = self.providers.read().await;
+        let resolved = self
+            .route_provider(&providers, "title", &[configured_title], &active_id)
+            .unwrap_or(active_id);
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = title_model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
@@ -2054,8 +2176,10 @@ impl BackendManager {
         let active_id = self.default_provider_id.read().await.clone();
         let configured = self.web_filter_provider_id.read().await.clone();
         let model = self.web_filter_model.read().await.clone();
-        let resolved = configured.unwrap_or(active_id);
         let providers = self.providers.read().await;
+        let resolved = self
+            .route_provider(&providers, "web_filter", &[configured], &active_id)
+            .unwrap_or(active_id);
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
@@ -2087,6 +2211,10 @@ impl BackendManager {
         let configured_designer = self.designer_provider_id.read().await.clone();
         let designer_model = self.designer_model.read().await.clone();
         let providers = self.providers.read().await;
+        // A designer route that is switched off reads as unset: the Inkling
+        // local model below it was chosen for exactly the reason a person
+        // switches a provider off (no credit left), so it gets its turn.
+        let configured_designer = Self::live_role(&providers, "designer", configured_designer);
 
         let (resolved, model) = match configured_designer {
             Some(provider_id) => (provider_id, designer_model.filter(|m| !m.is_empty())),
@@ -2125,7 +2253,7 @@ impl BackendManager {
     ) -> Option<(String, String)> {
         providers
             .iter()
-            .filter(|(id, _)| configured.contains(*id))
+            .filter(|(id, runtime)| configured.contains(*id) && runtime.config.is_enabled())
             .find_map(|(id, runtime)| {
                 let config = &runtime.config;
                 config
@@ -2147,6 +2275,18 @@ impl BackendManager {
         let resolved = configured.ok_or_else(|| anyhow!("no decision provider configured"))?;
         let model = self.decision_model.read().await.clone();
         let providers = self.providers.read().await;
+        // Same as embeddings: no chat fallback for the reviewer, and a
+        // provider that is switched off is not «no reviewer configured» — the
+        // answer says which switch to flip (lote 163).
+        if !providers
+            .get(&resolved)
+            .is_some_and(|runtime| runtime.config.is_enabled())
+        {
+            return Err(anyhow!(
+                "{}",
+                blazer_common::llm::disabled_provider_message(&resolved)
+            ));
+        }
         let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
@@ -2307,6 +2447,10 @@ impl BackendManager {
         // other provider keeps the default caps and the table it had.
         let effort_caps = self.snapshot_effort_caps().await;
         let served_models = self.snapshot_served_models().await;
+        // Before `route_handles` rewrites it: a default provider that is
+        // switched off must still be named in `disabled_routes`, or the only
+        // trace of the fallback would be the log.
+        let default_before_fallback = self.default_provider_id.read().await.clone();
         let routes = self.route_handles().await?;
         let active_id = routes.agent.id.clone();
         let providers = self.providers.read().await;
@@ -2325,6 +2469,59 @@ impl BackendManager {
         let configured_web_filter_model = self.web_filter_model.read().await.clone();
         let configured_decision_model = self.decision_model.read().await.clone();
         let configured_designer_model = self.designer_model.read().await.clone();
+
+        // Which routes were pointed at a provider that is switched off. They
+        // already fell back (that is what `live_role` and `live_default` do);
+        // this is the half a surface can read, so `/status` and the settings
+        // screen can say it instead of showing a route that answers from
+        // somewhere else without a word (lote 163).
+        let disabled_routes = {
+            let mut map = BTreeMap::new();
+            let candidates: [(&str, Option<String>); 10] = [
+                ("default", Some(default_before_fallback)),
+                (
+                    "fim",
+                    self.fim_provider_id.read().await.clone(),
+                ),
+                (
+                    "vision",
+                    self.vision_provider_id.read().await.clone(),
+                ),
+                (
+                    "oracle",
+                    self.oracle_provider_id.read().await.clone(),
+                ),
+                ("ocr", self.ocr_provider_id.read().await.clone()),
+                ("title", self.title_provider_id.read().await.clone()),
+                (
+                    "web_filter",
+                    self.web_filter_provider_id.read().await.clone(),
+                ),
+                (
+                    "decision",
+                    self.decision_provider_id.read().await.clone(),
+                ),
+                (
+                    "designer",
+                    self.designer_provider_id.read().await.clone(),
+                ),
+                (
+                    "embeddings",
+                    self.embeddings_provider_id.read().await.clone(),
+                ),
+            ];
+            for (route, configured) in candidates {
+                if let Some(id) = configured {
+                    if providers
+                        .get(&id)
+                        .is_some_and(|runtime| !runtime.config.is_enabled())
+                    {
+                        map.insert(route.to_string(), id);
+                    }
+                }
+            }
+            map
+        };
 
         let no_probe = blazer_common::reasoning::ReasoningCaps::default();
         let views = providers
@@ -2373,6 +2570,7 @@ impl BackendManager {
                     api_key_configured: runtime.config.resolved_api_key().is_some(),
                     api_key_env: runtime.config.api_key_env.clone(),
                     configured: configured_ids.contains(id),
+                    enabled: runtime.config.is_enabled(),
                     context_is_default: {
                         let model = runtime.config.model_name.clone().unwrap_or_default();
                         runtime
@@ -2383,7 +2581,7 @@ impl BackendManager {
                             .filter(|v| *v > 0)
                             .is_none()
                     },
-                    chat_selectable: true,
+                    chat_selectable: runtime.config.is_enabled(),
                     agent_slots: runtime.config.agent_slots.clone(),
                     aux_slot: runtime.config.aux_slot,
                     // Only a provider that reserved slots has a cache policy to
@@ -2495,6 +2693,7 @@ impl BackendManager {
             decision_threshold: *self.decision_threshold.read().await,
             routes: routes_view,
             providers: views,
+            disabled_routes,
             local_slots: self
                 .slot_views()
                 .await
@@ -2528,6 +2727,14 @@ impl BackendManager {
             let runtime = providers
                 .get_mut(&provider_id)
                 .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
+            // A provider that is switched off cannot become the default one:
+            // every request that names nothing would go to something the
+            // person just turned off (lote 163).
+            if !runtime.config.is_enabled() {
+                return Err(anyhow!(
+                    blazer_common::llm::disabled_provider_message(&provider_id)
+                ));
+            }
 
             if let Some(model_name) = requested_model.clone() {
                 let kind = runtime.config.model_kind(&provider_id, &model_name);
@@ -2875,15 +3082,27 @@ impl BackendManager {
         let current_designer_provider_id = self.designer_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
+        // A route cannot name a provider that is switched off: it would be a
+        // route that never answers, and the fallback would quietly point it
+        // somewhere else while the file went on saying otherwise (lote 163).
+        // The person asked for this one, so the answer names the switch.
+        let routeable = |id: &str| -> Result<()> {
+            match providers.get(id) {
+                None => Err(anyhow!("provider '{}' is not configured", id)),
+                Some(runtime) if !runtime.config.is_enabled() => {
+                    Err(anyhow!(blazer_common::llm::disabled_provider_message(id)))
+                }
+                Some(_) => Ok(()),
+            }
+        };
+
         let next_active_provider_id = match request.active_provider_id {
             Some(value) => {
                 let trimmed = value.trim().to_string();
                 if trimmed.is_empty() {
                     return Err(anyhow!("active_provider_id cannot be empty"));
                 }
-                if !providers.contains_key(&trimmed) {
-                    return Err(anyhow!("provider '{}' is not configured", trimmed));
-                }
+                routeable(&trimmed)?;
                 Some(trimmed)
             }
             None => None,
@@ -2895,9 +3114,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -2910,9 +3127,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -2925,9 +3140,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -2940,9 +3153,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -2955,9 +3166,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -2970,9 +3179,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -2985,9 +3192,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -3000,9 +3205,7 @@ impl BackendManager {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    if !providers.contains_key(&trimmed) {
-                        return Err(anyhow!("provider '{}' is not configured", trimmed));
-                    }
+                    routeable(&trimmed)?;
                     Some(trimmed)
                 }
             }
@@ -3297,6 +3500,7 @@ impl BackendManager {
 
             let mut config = crate::config::LlmConfig {
                 label,
+                enabled: None,
                 provider: provider_kind.unwrap_or_else(|| "openai_compat".to_string()),
                 source,
                 first_byte_timeout_secs: None,
@@ -3359,6 +3563,7 @@ impl BackendManager {
 
             crate::config::LlmConfig {
                 label: Some(preset.label.to_string()),
+                enabled: None,
                 provider: "openai_compat".to_string(),
                 source: crate::config::ProviderSource::Cloud,
                 first_byte_timeout_secs: None,
@@ -3631,6 +3836,66 @@ impl BackendManager {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.to_string(), runtime);
         }
+        self.note_providers_file_written().await;
+
+        self.snapshot().await
+    }
+
+    /// Switch one provider off, or back on, without touching anything else in
+    /// its entry (lote 163).
+    ///
+    /// One boolean in `providers.json`: the key, the models and every setting
+    /// stay exactly where they are, which is the whole difference between this
+    /// and `remove_provider`. The runtime is rebuilt so the next turn sees the
+    /// change without a restart; the routes that named it fall back on their
+    /// own (`live_role`, `live_default`) and say so.
+    pub async fn set_provider_enabled(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+    ) -> Result<BackendStateView> {
+        let provider_id = provider_id.trim();
+        if provider_id.is_empty() {
+            return Err(anyhow!("providerId is required"));
+        }
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .map(|runtime| runtime.config.clone())
+                .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?
+        };
+
+        // «On» is the absence of the field, so a switch-on takes it away and
+        // the entry goes back to the shape every older file has. Nothing is
+        // written when the file already says it (and a provider that is not in
+        // the file at all is already on): no write, no moved stamp, no reload.
+        let wanted = (!enabled).then_some(false);
+        let stored = blazer_common::llm::writable_providers_path()
+            .map(|path| blazer_common::providers_store::load_at(&path))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|entry| entry.id == provider_id)
+            .map(|entry| entry.enabled)
+            .unwrap_or(None);
+        if stored != wanted {
+            persist_provider_patch(provider_id, &config, |entry| {
+                entry.enabled = wanted;
+            })?;
+        }
+        config.enabled = wanted;
+        let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
+        self.providers
+            .write()
+            .await
+            .insert(provider_id.to_string(), runtime);
+        // The clients of a (provider, model) pair were built for a provider
+        // that has just changed its mind; the next request builds its own.
+        self.model_clients
+            .write()
+            .await
+            .retain(|(id, _), _| id != provider_id);
+        blazer_common::ledger::forget_prices();
         self.note_providers_file_written().await;
 
         self.snapshot().await
@@ -4000,6 +4265,9 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         base_url: config.base_url.clone(),
         default_model: config.model_name.clone(),
         models: config.advertised_models(),
+        // Only an off provider writes the field: on is its absence, the shape
+        // every file had before the switch existed.
+        enabled: (!config.is_enabled()).then_some(false),
         removed_models: config.removed_models.clone(),
         api_key_env: config.api_key_env.clone(),
         api_key: None,
@@ -7573,6 +7841,186 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(routes_path);
     }
 
+    /// Lote 163: a provider that is switched off is not a choice. The default
+    /// falls to the next valid one, no route stays pointed at it, and both
+    /// say so instead of answering «provider 'x' not found» — the state view
+    /// names the route and the provider so `/status` can.
+    #[tokio::test]
+    async fn a_disabled_provider_is_not_the_default_and_its_route_falls_back() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-disabled.json");
+        let auth_path = unique_temp_path("auth-disabled.json");
+        let routes_path = unique_temp_path("routes-disabled.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let mut lapsed = local_provider("Lapsed", "lapsed-model");
+        lapsed.enabled = Some(false);
+        config.providers.insert("lapsed".into(), lapsed);
+        // `routes.json` still names it: the file outlives the subscription.
+        std::fs::write(
+            &routes_path,
+            r#"{"default_provider_id":"lapsed","default_model":"lapsed-model","oracle_provider_id":"lapsed","oracle_model":"lapsed-model"}"#,
+        )
+        .unwrap();
+
+        let manager = BackendManager::new(&config).unwrap();
+        let view = manager.snapshot().await.unwrap();
+
+        assert_eq!(
+            view.default_provider_id, "alpha",
+            "the default must fall to a provider that can answer"
+        );
+        assert!(
+            view.configured_oracle_provider_id.is_none(),
+            "a route cannot stay on a provider that is switched off"
+        );
+        assert_eq!(
+            view.disabled_routes.get("oracle").map(String::as_str),
+            Some("lapsed"),
+            "the route that fell back says which provider it left"
+        );
+        // It is still listed — with its switch off — because the settings
+        // screen is where it comes back.
+        let lapsed = view
+            .providers
+            .iter()
+            .find(|provider| provider.id == "lapsed")
+            .expect("a switched-off provider is still in the state view");
+        assert!(!lapsed.enabled);
+        assert_eq!(lapsed.models, ["lapsed-model".to_string()]);
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// A session that kept the provider answers with the sentence that says how
+    /// to switch it back on, not with the service's 403 in another shape.
+    #[tokio::test]
+    async fn a_turn_that_names_a_disabled_provider_says_how_to_switch_it_back_on() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-disabled-turn.json");
+        let auth_path = unique_temp_path("auth-disabled-turn.json");
+        let routes_path = unique_temp_path("routes-disabled-turn.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let mut lapsed = local_provider("Lapsed", "lapsed-model");
+        lapsed.enabled = Some(false);
+        config.providers.insert("lapsed".into(), lapsed);
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        // By provider id: what a session stores.
+        let error = match manager
+            .provider_handle_for_request(Some("lapsed"), None)
+            .await
+        {
+            Ok(_) => panic!("a provider that is switched off must not resolve"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Proveedor desactivado"), "{error}");
+        assert!(error.contains("Provider disabled"), "{error}");
+        assert!(error.contains("lapsed"), "{error}");
+
+        // By model alone: the model belongs to the provider that is off, so the
+        // answer is the same sentence and not «no provider lists it».
+        let error = match manager
+            .provider_handle_for_request(None, Some("lapsed-model"))
+            .await
+        {
+            Ok(_) => panic!("the model of a provider that is switched off must not resolve"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Proveedor desactivado"), "{error}");
+        assert!(error.contains("lapsed"), "{error}");
+
+        // And it cannot be chosen as the active provider either.
+        let error = manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "lapsed".into(),
+                model_name: None,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Provider disabled"), "{error}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The switch itself: one boolean in `providers.json`, the key and every
+    /// other setting left where they were, and the runtime rebuilt so the next
+    /// turn sees it without a restart.
+    #[tokio::test]
+    async fn switching_a_provider_off_persists_it_and_switching_it_back_on_clears_the_field() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-switch.json");
+        let auth_path = unique_temp_path("auth-switch.json");
+        let routes_path = unique_temp_path("routes-switch.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let view = manager.set_provider_enabled("beta", false).await.unwrap();
+        assert!(!view
+            .providers
+            .iter()
+            .find(|provider| provider.id == "beta")
+            .unwrap()
+            .enabled);
+        let stored = blazer_common::providers_store::load_at(&providers_path);
+        let beta = stored.iter().find(|entry| entry.id == "beta").unwrap();
+        assert_eq!(beta.enabled, Some(false));
+        assert_eq!(beta.base_url, "http://127.0.0.1:9/v1", "the entry is untouched");
+        assert_eq!(beta.default_model.as_deref(), Some("beta-model"));
+
+        // A turn that names it is refused until it comes back.
+        assert!(manager
+            .provider_handle_for_request(Some("beta"), None)
+            .await
+            .is_err());
+
+        let view = manager.set_provider_enabled("beta", true).await.unwrap();
+        assert!(view
+            .providers
+            .iter()
+            .find(|provider| provider.id == "beta")
+            .unwrap()
+            .enabled);
+        let text = std::fs::read_to_string(&providers_path).unwrap();
+        assert!(!text.contains("enabled"), "on is the absence of the field: {text}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn update_routes_sets_and_clears_ocr_provider() {
         let _guard = env_lock().lock().unwrap();
@@ -8245,6 +8693,7 @@ pub(crate) mod tests {
             chat_models: vec![],
             model_types: std::collections::BTreeMap::new(),
             context_size: 2048,
+            enabled: true,
             model_context_sizes: std::collections::BTreeMap::new(),
             model_output_tokens: std::collections::BTreeMap::new(),
             model_reasoning_efforts: std::collections::BTreeMap::new(),
