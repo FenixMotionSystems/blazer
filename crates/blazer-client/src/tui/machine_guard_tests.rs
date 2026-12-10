@@ -18,14 +18,19 @@ use std::sync::MutexGuard;
 
 use crate::tui::test_env::home_lock;
 
-/// The programs the TUI's doors spawn on this platform. Empty where the doors
-/// talk to a system API instead of a program (Windows: `arboard`).
+/// The programs the TUI's doors spawn on this platform, and the ones they used
+/// to spawn before the door grew a system API (a notice no longer goes out
+/// through `gdbus`/`notify-send`, lote 169 — the shim stays to catch a
+/// regression). Empty where the doors talk to a system API instead of a
+/// program (Windows: `arboard`).
 fn programs() -> &'static [&'static str] {
     #[cfg(target_os = "linux")]
     {
         &[
             "xdg-open",
             "notify-send",
+            "gdbus",
+            "dbus-send",
             "wl-copy",
             "wl-paste",
             "xclip",

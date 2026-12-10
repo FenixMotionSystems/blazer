@@ -978,6 +978,37 @@ mod transport_tests {
         assert!(first.starts_with(&own), "{first}");
         assert!(second.starts_with(&own), "{second}");
     }
+
+    /// A notice on a real desktop: it goes out, the notification server gives
+    /// it an id, and `CloseNotification` takes it back.
+    ///
+    /// `#[ignore]`, because it needs a session bus and a person looking at the
+    /// screen. Run by hand with
+    /// `cargo test -p blazer-client --bin blazer a_real_notice -- --ignored`.
+    ///
+    /// It calls `notify` rather than `show` on purpose: `barred` is true in
+    /// every test build, and this is the one test that was asked to go out.
+    /// What it cannot check is the banner itself — D-Bus answers a
+    /// `CloseNotification` with silence — so the sleep is for the eyes, and the
+    /// id is the proof that the desktop took the notice.
+    #[test]
+    #[ignore = "needs a session bus and someone looking at the screen"]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn a_real_notice_goes_out_and_is_taken_back() {
+        if !session_bus_present() {
+            eprintln!("no session bus: nothing to show");
+            return;
+        }
+        let notice = DesktopNotice {
+            title: "Blazer · prueba del lote 169".into(),
+            body: "Este aviso se retira solo en cinco segundos".into(),
+            urgent: false,
+        };
+        let id = notify(&notify_call(&notice)).expect("the desktop took the notice and gave an id");
+        assert!(id != 0, "ids start at 1");
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        close_notification(id);
+    }
 }
 
 #[cfg(test)]
