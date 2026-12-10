@@ -1353,12 +1353,53 @@ impl App {
                         messages.push(card);
                     }
                 }
+                SessionEntry::TurnFailed { message, ts } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: Self::turn_failed_notice(lang, message),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        kind: None,
+                        timestamp,
+                    });
+                }
                 // SessionStart, SessionMeta, CompactionLink, Artifact → skip
                 _ => {}
             }
         }
 
         messages
+    }
+
+    /// What the transcript says about a turn that died: one title and the
+    /// reason, the same while it happens and after a reload.
+    pub(super) fn turn_failed_notice(lang: &unic_langid::LanguageIdentifier, error: &str) -> String {
+        format!(
+            "{}\n{}",
+            i18n::t_simple(lang, "turn-failed-title"),
+            blazer_common::provider_error::reason_for_a_notice(error)
+        )
+    }
+
+    /// The shared loader hands a failed turn over as an assistant message with a
+    /// kind, because the web folds it onto the question. Here it is a notice of
+    /// its own: under Blazer's name it read as something Blazer had said.
+    pub(super) fn show_failures_as_notices(
+        lang: &unic_langid::LanguageIdentifier,
+        messages: &mut [ChatMessage],
+    ) {
+        for message in messages {
+            if message.kind.as_deref() == Some(blazer_core::TURN_FAILED_KIND) {
+                message.role = MessageRole::System;
+                message.kind = None;
+                message.content = Self::turn_failed_notice(lang, &message.content);
+            }
+        }
     }
 
     pub(super) fn start_new_session(&mut self, reason: Option<&str>) {
@@ -3132,6 +3173,37 @@ mod session_switch_tests {
         app.load_session_from_picker_entry_in_dir(entry, dir)
             .expect("open the session from the picker");
         app
+    }
+
+    /// A turn that failed comes back as the notice it was when it happened, not
+    /// as something Blazer said, and with the reason instead of the JSON of two
+    /// routers (10-12).
+    #[tokio::test]
+    async fn a_failed_turn_is_a_notice_after_a_reload_too() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = seed_session(dir.path(), "failed", "Fallida", "¿sigues?", "Sigo.");
+        let body = r#"the provider sent an error inside the stream: HTTP 400: {"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"error\":{\"code\":null,\"message\":\"Duplicate function_call_output for call_id 'c1'.\",\"param\":\"call_id\"}}"#;
+        let mut store = SessionStore::new_in_dir(dir.path(), "failed").unwrap();
+        let failed = SessionEntry::TurnFailed {
+            message: body.into(),
+            ts: "2026-12-10T12:45:00Z".into(),
+        };
+        store.append(&failed).unwrap();
+        drop(store);
+
+        let app = app_with_open_session(&entry, dir.path());
+        let opened = &app.active_session().unwrap().messages;
+        let repainted = App::session_entries_to_chat_messages(&[failed], &crate::tui::i18n::lang_es());
+        for messages in [opened, &repainted] {
+            let notice = messages
+                .iter()
+                .find(|message| message.content.contains("Duplicate function_call_output"))
+                .expect("the person can still read why the turn died");
+            assert!(matches!(notice.role, MessageRole::System), "{notice:?}");
+            assert!(notice.content.contains("(HTTP 400)"), "{}", notice.content);
+            assert!(!notice.content.contains('{'), "no JSON: {}", notice.content);
+        }
     }
 
     /// The main reported case (Windows, 10-11): one conversation is answering, the

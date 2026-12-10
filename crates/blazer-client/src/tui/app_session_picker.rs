@@ -617,6 +617,7 @@ impl App {
                 messages = history_messages;
             }
         }
+        Self::show_failures_as_notices(&self.lang, &mut messages);
 
         // Persist the CURRENT active session before leaving it — but only if it's
         // a *different* session (re-selecting the same one is a no-op). The away
