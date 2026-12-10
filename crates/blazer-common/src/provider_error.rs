@@ -34,8 +34,22 @@ pub enum ProviderErrorKind {
     /// provider sends with the refusal — instead of five backoffs and a JSON
     /// body (03-12, ChatGPT).
     SubscriptionLimit,
+    /// The API key itself has spent its own limit. The same HTTP 402 as an
+    /// empty account, and the opposite answer: the balance is fine, and what
+    /// has to move is the key's cap (10-12, OpenRouter). Its own case because
+    /// the person was told to top up an account that was not the problem.
+    KeyLimit,
     Other,
 }
+
+/// What [`describe`] calls [`ProviderErrorKind::KeyLimit`].
+///
+/// It is both the label and one of the phrases [`classify`] looks for: the agent
+/// loop classifies from the text alone, and by the time it reads a message this
+/// module wrote, the JSON that carried `metadata.limit_source` has already been
+/// replaced by this label (see [`without_the_json_body`]). Matching Blazer's own
+/// label is a contract, not a guess at a provider's prose.
+const KEY_LIMIT_LABEL: &str = "provider key limit";
 
 /// Wording providers use when they mean "this HTTP body is too big", the
 /// 2026-11-11 case being OpenCode Go's "Failed to buffer the request body:
@@ -215,6 +229,41 @@ fn matches_any(haystack_lower: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| haystack_lower.contains(p))
 }
 
+/// The meter OpenRouter says ran out, from `error.metadata.limit_source`: the
+/// account's money (`openrouter_credits`) or the key's own cap
+/// (`openrouter_key_limit`). Only the key is a [`ProviderErrorKind::KeyLimit`].
+///
+/// The field rides inside a JSON document that may arrive as a whole body, as a
+/// document a router escaped once more, or as the label Blazer already wrote
+/// into the text — the three readers below, in that order.
+fn names_the_key_limit(lower: &str, message: &str) -> bool {
+    if lower.contains(KEY_LIMIT_LABEL) {
+        return true;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(message.trim()) {
+        if let Some(source) = value
+            .get("error")
+            .and_then(|error| error.get("metadata"))
+            .and_then(|metadata| metadata.get("limit_source"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return source.to_ascii_lowercase().contains("key");
+        }
+    }
+    // A body a router wrapped in its own message, or one that was cut: the
+    // field is still readable as text once the escapes are gone.
+    let flat = message.replace('\\', "");
+    let marker = "\"limit_source\"";
+    flat.match_indices(marker)
+        .filter_map(|(at, _)| {
+            let value = flat[at + marker.len()..]
+                .trim_start_matches(['"', ':', '=', ' '])
+                .strip_prefix('"')?;
+            Some(value[..value.find('"')?].to_ascii_lowercase())
+        })
+        .any(|source| source.contains("key"))
+}
+
 /// Classify a provider error from optional HTTP status + body/message text.
 ///
 /// Pattern-matching on the message wins over HTTP status alone: a 400 with
@@ -276,6 +325,13 @@ pub fn classify_with_attachments(
     // exceeded` and `insufficient_quota` stay rate limits — those are meters.
     if matches_any(&lower, SUBSCRIPTION_LIMIT_PATTERNS) {
         return ProviderErrorKind::SubscriptionLimit;
+    }
+    // The key's own cap, before the rate-limit words and long before the bare
+    // 402 below: OpenRouter says "Key limit exceeded" beside `metadata`, and a
+    // body about the limit of a key is not a body about a meter that refills
+    // (10-12).
+    if names_the_key_limit(&lower, message) {
+        return ProviderErrorKind::KeyLimit;
     }
     // A code that names the request as wrong outranks the transient words
     // below: a `response.failed` with a terminal code may carry OpenAI's
@@ -379,6 +435,7 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
         ProviderErrorKind::FirstByteStall => "no first byte from the provider",
         ProviderErrorKind::RateLimit => "rate limit / quota",
         ProviderErrorKind::SubscriptionLimit => "subscription window spent",
+        ProviderErrorKind::KeyLimit => KEY_LIMIT_LABEL,
         ProviderErrorKind::InsufficientBalance => "provider balance exhausted",
         ProviderErrorKind::Auth => "authentication failed",
         ProviderErrorKind::ServerError => "provider server error",
@@ -416,6 +473,15 @@ pub fn advice(kind: ProviderErrorKind, message: &str) -> Option<String> {
              proveedor o modelo con /model. Reintentar no lo arregla. / The provider account \
              is out of balance: top it up, or pick another provider or model with /model. \
              Retrying does not fix it."
+                .to_string(),
+        ),
+        ProviderErrorKind::KeyLimit => Some(
+            "El tope de gasto de esta clave está agotado, no el saldo de la cuenta: sube o \
+             reinicia el tope de la clave en el panel del proveedor, o usa otra clave o \
+             modelo con /model. Reintentar no lo arregla. / This key's own spend limit is \
+             spent, not the account's balance: raise or reset the key's limit in the \
+             provider's panel, or use another key or model with /model. Retrying does not \
+             fix it."
                 .to_string(),
         ),
         ProviderErrorKind::RateLimit => {
@@ -623,7 +689,8 @@ fn number_after(haystack: &str, needle: &str) -> Option<i64> {
 ///
 /// The provider's own words stay in front, except where they are a JSON body
 /// that says nothing a person can act on: a spent subscription is replaced
-/// whole, in both languages, with the hour it comes back.
+/// whole, in both languages, with the hour it comes back, and any other JSON
+/// document is replaced by the sentence inside it.
 pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String {
     // Blazer's own marks exist for the classifier (a stream the guard cut), so
     // they never travel to the screen: the person reads the sentence they
@@ -632,9 +699,11 @@ pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String 
     if let Some(notice) = subscription_limit_notice(kind, message) {
         return notice;
     }
+    // The advice is read off the provider's own text, JSON included: the
+    // figures it names (the wait, the window) live in there.
     match advice(kind, message) {
-        Some(advice) => format!("{message}\n\n{advice}"),
-        None => message.to_string(),
+        Some(advice) => format!("{}\n\n{advice}", without_the_json_body(message)),
+        None => without_the_json_body(message),
     }
 }
 
@@ -646,22 +715,8 @@ pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String 
 /// something. Text with no such thing comes back as it was. The whole body stays
 /// in the session file.
 pub fn reason_for_a_notice(message: &str) -> String {
-    const MARK: &str = "\"message\":";
     let flat = message.replace('\\', "");
-    let reason = flat
-        .match_indices(MARK)
-        .filter_map(|(at, _)| {
-            let value = flat[at + MARK.len()..].trim_start().strip_prefix('"')?;
-            // Cut mid-sentence, there is no closing quote: what is left is it.
-            let end = ["\",", "\"}", "\"]"]
-                .iter()
-                .filter_map(|close| value.find(close))
-                .min()
-                .unwrap_or(value.len());
-            Some(value[..end].trim())
-        })
-        .find(|reason| !reason.is_empty() && *reason != "Provider returned error");
-    let Some(reason) = reason else {
+    let Some(reason) = sentence_in(&flat) else {
         return message.trim().to_string();
     };
     let status = flat.split("HTTP ").nth(1).map(|rest| {
@@ -673,6 +728,83 @@ pub fn reason_for_a_notice(message: &str) -> String {
         Some(status) => format!("{reason} (HTTP {status})"),
         None => reason.to_string(),
     }
+}
+
+/// The first `"message"` in an error that says something, its escapes already
+/// removed: the sentence a router put inside its own document, if any.
+///
+/// `Provider returned error` is what a router says when the real sentence is
+/// beside it, so it is skipped rather than reported.
+fn sentence_in(flat: &str) -> Option<String> {
+    const MARK: &str = "\"message\":";
+    flat.match_indices(MARK)
+        .filter_map(|(at, _)| {
+            let value = flat[at + MARK.len()..].trim_start().strip_prefix('"')?;
+            // Cut mid-sentence, there is no closing quote: what is left is it.
+            let end = ["\",", "\"}", "\"]"]
+                .iter()
+                .filter_map(|close| value.find(close))
+                .min()
+                .unwrap_or(value.len());
+            Some(value[..end].trim().to_string())
+        })
+        .find(|reason| !reason.is_empty() && reason != "Provider returned error")
+}
+
+/// `HTTP 402 (provider key limit): Key limit exceeded (total limit)`: the same
+/// message with the provider's JSON document replaced by the sentence inside
+/// it, and everything around the document left where it was.
+///
+/// A bubble that paints the document shows the balance, the key's cap, the
+/// links and a body every router on the way escaped once more (10-12). What a
+/// person can act on is the sentence, and Blazer's own prefix (`HTTP NNN
+/// (label): `) still names the class in front of it.
+///
+/// Text with no JSON, and a document whose sentence cannot be read, come back
+/// untouched: a screen that says nothing is worse than one that says too much.
+pub fn without_the_json_body(message: &str) -> String {
+    let Some(start) = message.find('{') else {
+        return message.to_string();
+    };
+    let Some(end) = closing_brace(message, start) else {
+        return message.to_string();
+    };
+    let flat = message[start..=end].replace('\\', "");
+    let Some(said) = sentence_in(&flat) else {
+        return message.to_string();
+    };
+    format!("{}{}{}", &message[..start], said, &message[end + 1..])
+}
+
+/// The index of the `}` that closes the `{` at `start`, ignoring braces inside
+/// strings: a router nests the provider's whole document inside one of its own.
+fn closing_brace(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether this error class is worth retrying with the same payload, on the
@@ -796,6 +928,94 @@ mod tests {
         assert_eq!(
             advice(ProviderErrorKind::ServerError, "HTTP 503: down"),
             None
+        );
+    }
+
+    /// OpenRouter cobra el mismo 402 por dos motivos que piden cosas distintas:
+    /// la cuenta sin saldo, o el tope de la propia clave. `metadata.limit_source`
+    /// es el único dato que los separa, y sin leerlo se le decía «saldo agotado»
+    /// a quien sólo tenía que subir el tope de su clave (10-12).
+    #[test]
+    fn the_402_that_names_the_keys_own_limit_says_so() {
+        const KEY_BODY: &str = r#"{"error":{"message":"Key limit exceeded (total limit)","code":402,"metadata":{"limit_source":"openrouter_key_limit","limit":50,"limit_remaining":0}}}"#;
+
+        assert_eq!(
+            classify(Some(402), KEY_BODY),
+            ProviderErrorKind::KeyLimit,
+            "the key's own limit is not the account's balance"
+        );
+        // The other source of the same status stays a balance error: what was
+        // right is not reworded.
+        const ACCOUNT_BODY: &str = r#"{"error":{"message":"Insufficient credits","code":402,"metadata":{"limit_source":"openrouter_credits"}}}"#;
+        assert_eq!(
+            classify(Some(402), ACCOUNT_BODY),
+            ProviderErrorKind::InsufficientBalance
+        );
+        // A 402 that names no meter at all is still the balance.
+        assert_eq!(
+            classify(Some(402), "HTTP 402: payment required"),
+            ProviderErrorKind::InsufficientBalance
+        );
+
+        assert_eq!(describe(ProviderErrorKind::KeyLimit), "provider key limit");
+        assert!(
+            !is_retryable(ProviderErrorKind::KeyLimit),
+            "a key limit does not refill by waiting"
+        );
+
+        let instruction = advice(ProviderErrorKind::KeyLimit, KEY_BODY).expect("an instruction");
+        assert!(instruction.contains("tope"), "{instruction}");
+        assert!(instruction.contains("clave"), "{instruction}");
+        assert!(instruction.contains("/model"), "{instruction}");
+        // The English half: the web reads the same text as the TUI.
+        assert!(instruction.contains("limit"), "{instruction}");
+        assert!(instruction.contains("key"), "{instruction}");
+    }
+
+    /// Lo que lee la persona es la frase del proveedor, no su JSON entero: la
+    /// burbuja pintaba el documento con el saldo, el tope y los enlaces. Y el
+    /// texto tiene que seguir diciendo de qué clase es.
+    #[test]
+    fn the_key_limit_reaches_the_screen_without_the_json() {
+        const BODY: &str = r#"{"error":{"message":"Key limit exceeded (total limit)","code":402,"metadata":{"limit_source":"openrouter_key_limit","limit":50}}}"#;
+
+        let raw = crate::llm::normalize_http_error_impl(402, BODY);
+        let kind = classify(None, &raw);
+        assert_eq!(kind, ProviderErrorKind::KeyLimit, "{raw}");
+
+        let shown = message_for_the_person(kind, &raw);
+        assert!(
+            !shown.contains('{'),
+            "the bubble paints a sentence, not the document: {shown}"
+        );
+        assert!(shown.contains("Key limit exceeded (total limit)"), "{shown}");
+        assert!(shown.contains("tope"), "the advice rides along: {shown}");
+        assert!(
+            shown.contains("provider key limit"),
+            "and the class still names itself: {shown}"
+        );
+    }
+
+    /// Un documento JSON se cambia por su frase y lo de alrededor no se mueve;
+    /// un texto sin JSON se queda igual, porque no hay nada que quitar.
+    #[test]
+    fn a_json_body_gives_way_to_its_sentence_and_nothing_else_moves() {
+        assert_eq!(
+            without_the_json_body(
+                r#"HTTP 429 (rate limit / quota): {"error":{"message":"slow down","type":"rate_limit"}} [resets_in_seconds=30]"#
+            ),
+            "HTTP 429 (rate limit / quota): slow down [resets_in_seconds=30]"
+        );
+        // A document whose sentence cannot be read is left whole: a screen that
+        // says nothing is worse than one that says too much.
+        assert_eq!(
+            without_the_json_body(r#"HTTP 502: {"error":{"code":502}}"#),
+            r#"HTTP 502: {"error":{"code":502}}"#
+        );
+        assert_eq!(without_the_json_body("HTTP 502: {oops"), "HTTP 502: {oops");
+        assert_eq!(
+            without_the_json_body("the context no longer fits"),
+            "the context no longer fits"
         );
     }
 
