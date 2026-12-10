@@ -63,11 +63,13 @@ export function selectedPair(sessionId: string | null | undefined): SessionModel
     return model ? { model } : null;
   }
   const key = sessionId?.trim() || null;
-  const remembered = key ? rememberedSessionModel(key) : undefined;
-  if (remembered?.providerId && remembered.model) return remembered;
+  // The pick made in this tab is the freshest answer: the memory is what a
+  // previous run left, and it is read only until the person chooses again.
   if (picked && (picked.sessionId === null || picked.sessionId === key)) {
     return { providerId: picked.providerId, model: picked.model };
   }
+  const remembered = key ? rememberedSessionModel(key) : undefined;
+  if (remembered?.providerId && remembered.model) return remembered;
   const providerId = conn.backend?.activeProviderId?.trim();
   const model = conn.backend?.activeModel?.trim();
   return providerId && model ? { providerId, model } : null;

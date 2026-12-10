@@ -7,7 +7,7 @@ import { isProviderEnabled, selectableProviders } from '$lib/providerEnabled';
 import { app } from '$lib/stores/app.svelte';
 import {
   clearSelectedPair,
-  rememberSessionModelFor,
+  rememberSessionPairFor,
   rememberedSessionModel,
   selectPairForTurn,
   selectedPair,
@@ -64,7 +64,13 @@ export async function applyModelSelection(model: string, providerId?: string | n
   if (!trimmed) return;
   const server = isServerMode(conn.config);
   const usedProvider = await applyModelOnly(trimmed, providerId);
-  rememberSessionModelFor(app.activeChatId);
+  // The pair just applied, not the one read back: the session may have had
+  // another model remembered, and reading it back would put the old one over
+  // the pick the person just made.
+  rememberSessionPairFor(
+    app.activeChatId,
+    usedProvider ? { providerId: usedProvider, model: trimmed } : { model: trimmed },
+  );
 
   const ref = modelRefFor(server, usedProvider, trimmed);
   if (ref) noteModelUsed(ref);

@@ -85,6 +85,19 @@ describe('la web no mueve el par por defecto del servidor', () => {
     expect(selectedPair('sin-recuerdo')).toEqual({ providerId: 'local', model: 'ornith' });
   });
 
+  test('elegir otro modelo en un chat con recuerdo pisa el recordado', async () => {
+    rememberSessionPairFor('cuarta-sesion', { providerId: 'local', model: 'ornith' });
+    app.activeChatId = 'cuarta-sesion';
+    await restoreSessionModel('cuarta-sesion');
+    recordFetch();
+
+    await applyModelSelection('mimo', 'local');
+
+    // The pick just made, not the one the session had remembered before it.
+    expect(selectedPair('cuarta-sesion')).toEqual({ providerId: 'local', model: 'mimo' });
+    expect(writesToTheDefaultPair()).toEqual([]);
+  });
+
   test('/provider cambia el proveedor del chat sin llamar a select', async () => {
     app.activeChatId = 'tercera-sesion';
     recordFetch();
