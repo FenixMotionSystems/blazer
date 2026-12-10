@@ -52,7 +52,7 @@ const _reloadGate = new ReloadGate();
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
-import { rememberSessionModelFor } from '$lib/stores/sessionModel.svelte';
+import { rememberSessionModelFor, selectedPair } from '$lib/stores/sessionModel.svelte';
 import { observeCoderFrame, observeServerFrame } from './notifications.svelte';
 import type { ResearchCardData } from '$lib/types';
 import {
@@ -1405,6 +1405,9 @@ function dispatchTurn(messageId: string, content: string, attachments: Attachmen
   const canvas = ensureCanvasState();
   canvas.userClosed = false;
   rememberSessionModelFor(app.activeChatId);
+  // What this turn travels with, read once: the frame and the session's memory
+  // must not disagree about the pair.
+  const turnPair = selectedPair(app.activeChatId);
   _generatingSessionId = app.activeChatId;
   const attachmentIds = attachments
     .map((attachment) => attachment.id?.trim())
@@ -1437,8 +1440,11 @@ function dispatchTurn(messageId: string, content: string, attachments: Attachmen
       workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
       ephemeral:  app.incognito,
       client_context: clientContext(),
-      provider_id: conn.config.serverProviderId?.trim() || undefined,
-      model:       conn.config.serverModel?.trim() || undefined,
+      // The pair of THIS chat, named in every message (design 2026-11-14,
+      // step 7). Omitted only when the tab knows none: then the server's
+      // default pair answers.
+      provider_id: turnPair?.providerId,
+      model:       turnPair?.model,
       // Bind the turn to its project so the server injects the knowledge
       // manifest and scopes knowledge_search to it (project-agent chats).
       // Omitted = global.

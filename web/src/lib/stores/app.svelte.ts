@@ -8,7 +8,7 @@ import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
 import { keepLocalIds } from '$lib/chat/reloadedTurns';
-import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
+import { clearSelectedPair, forgetSessionModelFor, selectPairForTurn, selectedPair } from '$lib/stores/sessionModel.svelte';
 import {
   chatIdForTurn,
   chatIdOutsideTheTab,
@@ -1002,6 +1002,12 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
   app.canvas = rebuildCanvasFromMessages(app.messages);
   app.researchCard = null;
   app.activeChatId = session.id;
+  // The pair this chat talks with: the one the tab remembers for it, else the
+  // server's default. Naming a chat is not choosing a model, so a pick made for
+  // another conversation does not follow it here (design 2026-11-14, step 7).
+  const pair = selectedPair(session.id);
+  if (pair) selectPairForTurn(pair, session.id);
+  else clearSelectedPair();
   app.incognito = Boolean(session.ephemeral);
   if (session.ephemeral) {
     // Ephemeral sessions are kept in the sidebar (in-memory only) so the
@@ -1087,6 +1093,9 @@ export function startNewChat(): void {
   app.canvas = createEmptyCanvas() as CanvasState;
   app.mode = 'chat';
   app.pendingAgentSlug = null;
+  // A new chat starts at the server's default pair, not at the model of the
+  // chat that was open before (design 2026-11-14, step 7).
+  clearSelectedPair();
   persistActiveChatId();
 }
 

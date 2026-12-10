@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import '$lib/testing/svelte-client';
 import { conn } from '$lib/stores/connection.svelte';
 import { applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
+import { clearSelectedPair, selectedPair } from '$lib/stores/sessionModel.svelte';
 import { app } from '$lib/stores/app.svelte';
 import type { BackendState } from '$lib/types';
 
@@ -51,6 +52,7 @@ let selects: unknown[] = [];
 beforeEach(() => {
   selects = [];
   localStorage.clear();
+  clearSelectedPair();
   conn.config.mode = 'server';
   conn.config.serverUrl = 'http://localhost:8080';
   conn.backend = SNAPSHOT;
@@ -91,13 +93,18 @@ describe('an agent whose model lives on a switched-off provider', () => {
     await applyAgentModelForNewChat('reader');
     await settle();
     expect(selects).toEqual([]);
+    // Still the server's default: an off provider is not somewhere to go.
+    expect(selectedPair(null)).toEqual({ providerId: 'home-box', model: 'qwen4-35b-a3b' });
   });
 
   // The guard is about off providers only: an enabled one is still applied.
-  test('but an agent on a provider that is on still switches the pill', async () => {
+  // Since step 7 of the per-session model, applying it is the tab's choice and
+  // never a `select`: the server's default pair is not touched.
+  test('an agent on a provider that is on still moves the pill', async () => {
     await applyAgentModelForNewChat('writer');
     await settle();
 
-    expect(selects).toEqual([{ providerId: 'home-box', modelName: 'qwen4-4b' }]);
+    expect(selectedPair(null)).toEqual({ providerId: 'home-box', model: 'qwen4-4b' });
+    expect(selects).toEqual([]);
   });
 });
