@@ -577,18 +577,32 @@ fn toast_tag() -> String {
     format!("blazer-{}-{sequence}", std::process::id())
 }
 
+/// How the toast's PowerShell is started: its arguments and its creation flags.
+///
+/// A console child shares the console of the TUI that starts it, so the old
+/// `-WindowStyle Hidden` hid *that* console — Windows Terminal answered by
+/// minimising itself, once to show the toast and once more to take it back
+/// (10-12). `CREATE_NO_WINDOW` gives the child a console of its own that is
+/// never shown, which is what the rest of the tree does for its own children
+/// (`process_tree.rs`, `user_hooks.rs`), and the child asks nothing of a window.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_launch(script: &str) -> (Vec<String>, u32) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let args = ["-NoProfile", "-NonInteractive", "-Command", script]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    (args, CREATE_NO_WINDOW)
+}
+
 #[cfg(windows)]
 fn spawn_powershell(script: &str, environment: &[(&str, &str)]) {
+    use std::os::windows::process::CommandExt;
+    let (args, flags) = powershell_launch(script);
     let mut command = std::process::Command::new("powershell");
     command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
+        .args(&args)
+        .creation_flags(flags)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -831,6 +845,27 @@ fn turn_in_flight(session: &crate::tui::session_state::TuiSessionState) -> bool 
             stream.last_error.is_none()
                 && (!stream.content.trim().is_empty() || !stream.thinking.trim().is_empty())
         })
+}
+
+#[cfg(test)]
+mod powershell_launch_tests {
+    use super::*;
+
+    /// The toast's PowerShell must not touch the TUI's own window (10-12).
+    /// A console child shares the terminal's console, so `-WindowStyle Hidden`
+    /// hid that console — and Windows Terminal minimised itself, once to show
+    /// the toast and once more to take it back. The child gets a console of its
+    /// own that nobody sees (`CREATE_NO_WINDOW`), and asks nothing of a window.
+    #[test]
+    fn the_toasts_powershell_gets_its_own_hidden_console() {
+        let (args, flags) = powershell_launch("$null");
+        assert!(
+            !args.iter().any(|a| a.eq_ignore_ascii_case("-WindowStyle")),
+            "no window style: the only console it could act on is the TUI's: {args:?}"
+        );
+        assert_eq!(flags & 0x0800_0000, 0x0800_0000, "CREATE_NO_WINDOW");
+        assert_eq!(args.last().map(String::as_str), Some("$null"));
+    }
 }
 
 #[cfg(test)]
