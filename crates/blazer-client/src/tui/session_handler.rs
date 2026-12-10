@@ -195,6 +195,7 @@ impl App {
                 requires_approval,
                 risk_warning,
                 preview,
+                review_note,
             } => {
                 // P11 — clear the early "preparando X…" label as soon
                 // as the real ToolRequest lands. The status bar will
@@ -522,6 +523,7 @@ impl App {
                             args,
                             risk_warning,
                             preview,
+                            review_note,
                         });
                     } else {
                         let tool_id2 = tool_id.clone();
@@ -1867,6 +1869,7 @@ mod tool_call_pending_tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         let s = app.sessions.get(&sid).unwrap();
@@ -1905,6 +1908,7 @@ mod tool_call_pending_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         let s = app.sessions.get(&sid).unwrap();
@@ -2444,6 +2448,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         assert!(
@@ -2501,6 +2506,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         assert_eq!(app.live_sub_agents_ordered(), vec![child.to_string()]);
@@ -2561,6 +2567,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
 
@@ -2625,6 +2632,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
 
@@ -2646,6 +2654,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
 
@@ -3334,6 +3343,7 @@ mod generation_split_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         app.handle_session_agent_message(

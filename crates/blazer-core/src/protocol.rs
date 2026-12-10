@@ -160,6 +160,12 @@ pub enum AgentMessage {
         /// call's JSON. `None` for every other tool.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview: Option<blazer_common::config_change::Preview>,
+        /// Why the `auto` reviewer would stop this call, when its block became
+        /// this question (lote 168): the card paints it above the options, so
+        /// the person answers with the reviewer's reason in view. `None` for
+        /// every question that is not a reviewer's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_note: Option<String>,
     },
 
     /// A call the turn decided not to run (refused, or stopped before it

@@ -691,6 +691,7 @@ mod apply_tests {
                 args: serde_json::json!({ "command": "cargo test" }),
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             }];
         let prompt = app.pending_prompt_id();
         app.prompt_guard

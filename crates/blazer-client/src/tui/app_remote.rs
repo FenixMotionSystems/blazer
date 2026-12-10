@@ -2676,6 +2676,7 @@ mod tests {
                     args: serde_json::json!({}),
                     risk_warning: None,
                     preview: None,
+                    review_note: None,
                 });
             }
             RemoteSessionState::WaitingAnswer => {
@@ -2782,6 +2783,7 @@ mod tests {
             requires_approval: false,
             risk_warning: None,
             preview: None,
+            review_note: None,
         }));
         assert!(App::remote_message_is_a_step(&AgentMessage::AskUserQuestion {
             question: "¿?".into(),
@@ -2912,6 +2914,7 @@ mod tests {
                 args: serde_json::json!({ "command": "ls" }),
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             });
         }
         app.remote.offered.insert(
