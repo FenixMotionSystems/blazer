@@ -3087,6 +3087,11 @@ pub fn server_relay_provider_config(
         // truly supports vision, but local clients must not drop images before
         // they reach the relay.
         vision_supported: true,
+        // Same for audio and video: the relay carries them and the server
+        // drops what the real model does not take, with the note. Dropping
+        // them here told the model "does not accept video" for one that does.
+        audio_supported: true,
+        video_supported: true,
         reasoning_effort: None,
         // The relay enforces the real provider's limits and says which one
         // tripped; this client only bounds a relay that is itself dead.
@@ -6273,6 +6278,17 @@ mod openai_compat_tests {
         assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
         assert!(config.api_key.is_none());
         assert!(config.vision_supported);
+    }
+
+    /// The relay carries audio and video now (`de70590b`), and the server knows
+    /// what the real model takes. A client that drops them first tells the
+    /// model "the current model does not accept video" for Ember, which does.
+    #[test]
+    fn a_relay_client_hands_audio_and_video_to_the_server_to_judge() {
+        let config = server_relay_provider_config("http://server:8181", "meta/muse-ember-1.1").unwrap();
+
+        assert!(config.audio_supported, "audio must reach the relay");
+        assert!(config.video_supported, "video must reach the relay");
     }
 
     #[test]
