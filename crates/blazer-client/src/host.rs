@@ -1952,6 +1952,11 @@ pub struct Host {
     /// the agent that went on to finish, is the same one who still has its
     /// card on screen (04-12).
     notices: Mutex<Box<dyn desktop_notice::DesktopNotifier>>,
+    /// The book this host's agents bill into. `None` — the daemon, always —
+    /// leaves them on the process-wide one, as before. A test hands in a book
+    /// of its own, so what it reads back holds only the calls it launched and
+    /// no other test's agent can land a line there.
+    ledger: Option<blazer_common::ledger::Ledger>,
 }
 
 /// The blocks a headless session sends about itself, kept out of
@@ -2068,7 +2073,20 @@ impl Host {
             peer_wakes: Mutex::new(peer_wakes),
             peer_wake_tx,
             notices: Mutex::new(default_notifier()),
+            ledger: None,
         }
+    }
+
+    /// Tests only: bill this host's agents into a book of their own.
+    ///
+    /// The book is one per process, so a test that switched the global one on
+    /// read whatever every other agent in the run wrote meanwhile (lote 180,
+    /// punto 3). Agents started by this host write to this book instead, and
+    /// nothing else in the run can.
+    #[cfg(test)]
+    pub fn with_ledger(mut self, ledger: blazer_common::ledger::Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Tests only: watch the notices instead of showing them.
@@ -3852,6 +3870,9 @@ impl Host {
         // draw on. Without this every host agent filed as `tui`, and `/cost`
         // could not tell a swarm of MCP agents from the person's own typing.
         builder = builder.ledger_surface(Some(spec.origin.clone()));
+        // The book this agent bills into. `None` in the daemon: the
+        // process-wide book, exactly as before.
+        builder = builder.ledger(self.ledger.clone());
         if let Some(steps) = spec.max_steps {
             builder = builder.max_iterations(steps.max(1));
         }
@@ -6679,11 +6700,17 @@ mod tests {
     async fn a_host_agent_books_its_call_under_the_surface_that_launched_it() {
         let dir = tempfile::tempdir().unwrap();
         let ledger_dir = tempfile::tempdir().unwrap();
+        // The host's agents bill into a book of this test's own, not the
+        // process-wide one: with the global one active, another test whose
+        // agent finished a call wrote its line here (`left: 2 right: 1`, seen
+        // 02-12 — its `fake` provider is this test's too, so nothing could
+        // tell them apart). Lote 180, punto 3.
         let host = Arc::new(
             Host::new(2)
                 .with_sessions_root(dir.path().join("sessions"))
                 .with_mailbox_root(dir.path().join("swarm-runtime"))
-                .with_state_dir(dir.path().join("runtime")),
+                .with_state_dir(dir.path().join("runtime"))
+                .with_ledger(blazer_common::ledger::Ledger::new(ledger_dir.path())),
         );
         // A call that reports no usage books nothing (`record_call` needs a
         // number), so this double says what a real provider says.
@@ -6701,28 +6728,18 @@ mod tests {
         let mut spec = spec(dir.path(), "de-la-mcp");
         spec.origin = "mcp".into();
 
-        // The book is one per process, so the test that turns a directory into
-        // it takes the lock the other ledger tests take.
-        let _book = blazer_common::ledger::activation_lock().lock().await;
-        blazer_common::ledger::activate(ledger_dir.path());
         let (name, _, _) = host
             .start_with_test_provider(spec, provider, "fake", "fake-model")
             .unwrap();
         let stop = host
             .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
             .await;
-        blazer_common::ledger::deactivate();
         drop(host);
         assert!(stop.is_some(), "the agent finished");
 
-        // The book is process-wide: another test's agent running alongside can
-        // land its own line here (seen 02-12: a `cli` line from provider
-        // `opencode-go`). Count only this agent's call: its provider is "fake".
-        let entries: Vec<_> = blazer_common::ledger::Ledger::new(ledger_dir.path())
-            .read_all()
-            .into_iter()
-            .filter(|entry| entry.provider == "fake")
-            .collect();
+        // Nobody else writes to this book, so every line in it is this agent's
+        // and no filter is needed to say what it left.
+        let entries = blazer_common::ledger::Ledger::new(ledger_dir.path()).read_all();
         assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
         assert_eq!(
             entries[0].surface, "mcp",
