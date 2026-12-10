@@ -822,8 +822,10 @@ fn tool_stop(tool: &ToolType) -> ToolStop {
 /// What a panic said, as one line for a log and for the model.
 ///
 /// `panic!` carries either a `&str` or a `String`; anything else is a payload
-/// nobody can read, and a tool error still has to say SOMETHING.
-fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+/// nobody can read, and a tool error still has to say SOMETHING. Public because
+/// the TUI reads the payload of a panicked task the same way, when the turn's
+/// own task dies instead of a tool's.
+pub fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         (*text).to_string()
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -831,6 +833,20 @@ fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
     } else {
         "sin mensaje / no message".to_string()
     }
+}
+
+/// The failed result a tool's panic turns into, worded once for the two places
+/// that catch one: [`ToolExecutor::execute_with_cancel`], which runs almost
+/// every tool, and the orchestrator's own dispatch in the agent loop, which
+/// runs the few the executor refuses (`subagent`, `mcp_call`, `run_script`,
+/// the swarm). The model reads the same thing from both.
+pub(crate) fn failed_after_panic(payload: &Box<dyn std::any::Any + Send>) -> anyhow::Error {
+    let detail = panic_text(payload);
+    anyhow::anyhow!(
+        "la herramienta falló internamente: {detail}. / the tool failed \
+         internally: {detail}. Nothing was left half-done that a retry cannot \
+         finish; say what you were doing and try another way."
+    )
 }
 
 /// Lote 114, §5.3 — the one question that separates a `workspace_exec` the
@@ -901,11 +917,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Fire the armed panic, once, if this is the tool it was armed for.
+/// Fire the armed panic, once, if this is the tool it was armed for, by name:
+/// the tools the orchestrator answers itself never reach
+/// [`ToolExecutor::execute_unprotected`], and they are armed and fired from
+/// their own dispatch (see `catching_panics` in the run loop).
 #[cfg(test)]
-fn panic_on_purpose(tool: &ToolType) {
+pub(crate) fn panic_on_purpose_named(tool: &str) {
     let armed = PANICKING_TOOL.with(|cell| {
-        let armed = cell.get() == Some(tool.name());
+        let armed = cell.get() == Some(tool);
         if armed {
             cell.set(None);
         }
@@ -914,6 +933,12 @@ fn panic_on_purpose(tool: &ToolType) {
     if armed {
         panic!("the tool blew up on purpose (test hook)");
     }
+}
+
+/// Fire the armed panic, once, if this is the tool it was armed for.
+#[cfg(test)]
+fn panic_on_purpose(tool: &ToolType) {
+    panic_on_purpose_named(tool.name());
 }
 
 /// Resolve the relative paths in a local runtime's arguments against `root`,
@@ -2136,16 +2161,13 @@ impl ToolExecutor {
                 match futures::FutureExt::catch_unwind(run).await {
                     Ok(result) => result,
                     Err(payload) => {
-                        let detail = panic_text(&payload);
+                        let error = failed_after_panic(&payload);
                         tracing::error!(
                             tool = %name,
-                            "the tool panicked; it goes back to the model as a failed result: {detail}"
+                            error = %error,
+                            "the tool panicked; it goes back to the model as a failed result"
                         );
-                        Err(anyhow::anyhow!(
-                            "la herramienta falló internamente: {detail}. / the tool failed \
-                             internally: {detail}. Nothing was left half-done that a retry cannot \
-                             finish; say what you were doing and try another way."
-                        ))
+                        Err(error)
                     }
                 }
             };
