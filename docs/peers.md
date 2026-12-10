@@ -183,7 +183,10 @@ same way it reads any peer message.
   the sender to be **offering** a session; if it is not, the receiving TUI says
   it could not tell it, and that is the truth. Moving that answer onto the
   owner's own link is the next thing this feature wants (`PeerVerdict`).
-- Held messages live in memory: a TUI that exits loses the ones waiting for it.
+- Held messages are kept in `~/.blazer/peers/held-peers.json`, written whole
+  and read back at startup: a TUI that exits and starts again still has the
+  ones waiting for it. Answering one is saved too, so a restart does not ask
+  the same question twice.
 
 ## See also
 

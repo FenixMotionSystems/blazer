@@ -1482,6 +1482,13 @@ impl App {
         // the registry starts asking and only a file saying otherwise moves it.
         app.session_peers
             .set_remote_policy(Self::peers_remote_policy());
+        // The messages waiting for a yes survive a restart: they go in a file
+        // of the registry's own under `~/.blazer`, the shape the session copies
+        // use (recap, decision 13). Read here, before the first frame, so the
+        // notice for one is painted at startup instead of on the next arrival.
+        app.session_peers
+            .set_held_store(&blazer_core::blazer_dir().join("peers"));
+        app.paint_held_peer_notice();
         // The way out for a message to another machine. This window is what
         // holds the server address and the credential, so the registry hands
         // each one here and the loop posts it; a session on another machine is
