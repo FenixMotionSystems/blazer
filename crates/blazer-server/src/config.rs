@@ -951,30 +951,23 @@ impl LlmConfig {
     /// `vision`, `audio`, `video` (from its input modalities, or its vision
     /// flag), `tools` and `reasoning`. Models with nothing to report are left
     /// out rather than listed empty.
+    ///
+    /// The rule itself lives in `blazer_common::llm::capabilities_from`: the
+    /// direct TUI paints its picker from the same one, so the two surfaces
+    /// cannot describe one model differently (lote 190).
     pub fn model_capabilities(&self) -> BTreeMap<String, Vec<String>> {
         let mut out = BTreeMap::new();
         for model in self.advertised_models() {
-            let modalities =
-                self.model_value(&self.model_input_modalities, &model).unwrap_or_default();
-            let has = |m: &str| modalities.iter().any(|x| x.eq_ignore_ascii_case(m));
+            let modalities = self.model_value(&self.model_input_modalities, &model);
             let flag = |map: &BTreeMap<String, bool>| {
                 self.model_value(map, &model).unwrap_or(false)
             };
-            let mut caps = Vec::new();
-            if has("image") || flag(&self.model_vision_support) {
-                caps.push("vision".to_string());
-            }
-            for kind in ["audio", "video"] {
-                if has(kind) {
-                    caps.push(kind.to_string());
-                }
-            }
-            if flag(&self.model_tool_call) {
-                caps.push("tools".to_string());
-            }
-            if flag(&self.model_reasoning_support) {
-                caps.push("reasoning".to_string());
-            }
+            let caps = blazer_common::llm::capabilities_from(
+                modalities.as_ref(),
+                flag(&self.model_vision_support),
+                flag(&self.model_tool_call),
+                flag(&self.model_reasoning_support),
+            );
             if !caps.is_empty() {
                 out.insert(model, caps);
             }

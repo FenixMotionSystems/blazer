@@ -93,6 +93,9 @@ modal even though the server is what reads it.
 | `recap.model` | a model name | `client.toml` | `next session` | Which model writes it. Absent, the session's own. |
 | `connection.model_context_sizes.<model>` | tokens | `client.toml` | `next turn` | The context window of one model, when the catalogue is wrong about it. |
 | `connection.model_output_tokens.<model>` | tokens | `client.toml` | `next turn` | The most tokens one answer may have, per model. |
+| `connection.model_input_modalities.<model>` | a list: `text`, `image`, `audio`, `video` | `client.toml` | `next turn` | What the provider's own `/models` declared the model takes, written by the direct refresh. A per-model entry in `providers.json` still wins. See [`providers.md`](providers.md#what-the-endpoint-says-its-models-take). |
+| `connection.model_tool_call.<model>` | bool | `client.toml` | `next turn` | Whether the model declared native tool calling (`supported_parameters`), from the same refresh. Painted in the model picker. |
+| `connection.model_reasoning_support.<model>` | bool | `client.toml` | `next turn` | Whether the model declared reasoning, from the same refresh. Painted in the model picker. |
 | `workloads.<mode>.<task>.provider` | a provider id | `client.toml` | `next turn` | The provider for one task: `mode` is `direct` or `server`, and `task` is `title`, `web_filter`, `vision`, `recap`, `review`, `compaction`, `decision`, `default` or `voice`. |
 | `workloads.<mode>.<task>.model` | a model name | `client.toml` | `next turn` | The model for that task. |
 | `agents.<name>.provider` | a provider id | `blazer-server.toml`, `[agents.*]` | `restart` | The provider one profile runs on. The server builds its agents at start-up. |

@@ -409,6 +409,7 @@ mod tests {
             subtitle: String::new(),
             all_models: vec!["a".into(), "b".into(), "c".into()],
             model_labels: vec![None; 3],
+            model_capabilities: vec![Vec::new(); 3],
             filtered_indices: vec![0, 1, 2],
             filter: String::new(),
             regex_error: None,

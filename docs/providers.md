@@ -249,6 +249,43 @@ with examples, with the instruction repeated — produced a usable `<tool_call>`
 `/toolmode native` gives the model its tools back. If a tool is never used while
 the prompt clearly asks for one, read `/toolmode` before rewriting the prompt.
 
+## What the endpoint says its models take
+
+A gateway's `/models` answer says more than the ids: the window, what each model
+accepts (`architecture.input_modalities` — `text`, `image`, `audio`, `video`) and
+what it can do (`supported_parameters` — `tools`, `reasoning`). OpenRouter is the
+one that says all of it; the rest say the ids and little else.
+
+Both surfaces read that answer and keep it:
+
+- the **server** writes it into the provider's live configuration when it
+  refreshes the list — at start-up and from Settings → Providers;
+- the **TUI**, in **direct mode**, writes it into `client.toml` under
+  `[connection]`, beside the context windows it already kept:
+  `model_input_modalities`, `model_tool_call` and `model_reasoning_support`, per
+  model id. It lands the first time the TUI arrives at the provider
+  (`/provider <id>`), when `/model` opens its list, and when `/provider models`
+  runs. From then on a start does not have to ask again, and it is a file a
+  person can read and edit.
+
+Why it matters: a model released after the baked catalogue was built is described
+by nobody, so `read_file` on a `.mp4` used to reach it as «the current model does
+not accept video, file ignored» — a note, and the file dropped. With the
+endpoint's own word the video travels as a `video_url` part, and the picker paints
+`Visión · Audio · Vídeo · Herramientas · Razonamiento` on its row.
+
+**What wins**, first that answers — the same order in both surfaces
+(`blazer_common::llm::declared_input_modalities`):
+
+1. the catalogue's per-model entry, which is where your own `providers.json`
+   lands: a value you wrote by hand is a decision, and it wins;
+2. what the endpoint declared on its last `/models`;
+3. the provider-wide `input_modalities` of the entry.
+
+A model nobody describes shows no capability words at all rather than claiming
+«no». A very long row is clipped by the width of the terminal, as every row here
+is; the words come last.
+
 ## Per-model sampling (`modelSampling`)
 
 Every sampling knob can be set for one model, in the provider entry that serves

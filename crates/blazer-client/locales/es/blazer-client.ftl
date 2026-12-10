@@ -2662,3 +2662,11 @@ dictation-retry-none = no hay audio guardado que reintentar
 dictation-retry-unreadable = no pude leer el audio guardado: { $why }
 dictation-retry-done = reintentado: { $words } palabras en la caja
 dictation-usage = dictado: on, off, local, api, server, retry, key o doctor; no entiendo «{ $word }»
+
+# Lo que un modelo acepta y sabe hacer, en la fila del selector de modelos.
+# El nombre va con mayúscula porque encabeza la lista de la fila.
+model-capability-vision = Visión
+model-capability-audio = Audio
+model-capability-video = Vídeo
+model-capability-tools = Herramientas
+model-capability-reasoning = Razonamiento

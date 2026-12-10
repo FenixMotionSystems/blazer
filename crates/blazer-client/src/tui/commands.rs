@@ -996,12 +996,24 @@ impl App {
                             let lang = self.lang.clone();
                             let base_url = provider_config.base_url.clone();
                             let display_url = base_url.clone();
+                            let known = self.connection_snapshot.model_context_sizes.clone();
                             tokio::spawn(async move {
-                                let result = blazer_common::llm::fetch_openai_compat_models(
-                                    &provider_config,
-                                )
-                                .await
-                                .map_err(|error| error.to_string());
+                                // The whole answer, not just the ids: this is
+                                // one of the three places the direct TUI
+                                // refreshes a provider's models, and the facts
+                                // it declares are written down here too.
+                                let listing =
+                                    blazer_common::llm::fetch_openai_compat_model_listing(
+                                        &provider_config,
+                                    )
+                                    .await;
+                                let result = match &listing {
+                                    Ok(listing) => {
+                                        App::store_declared_listing(&base_url, listing, &known);
+                                        Ok(listing.models.clone())
+                                    }
+                                    Err(error) => Err(error.to_string()),
+                                };
                                 let message =
                                     super::app_provider_picker::provider_models_message(
                                         &lang, &base_url, result,
@@ -1327,7 +1339,7 @@ impl App {
                                 // unknown in between, and "abre el selector una
                                 // vez" is not something anyone should have to
                                 // know.
-                                self.refresh_declared_contexts();
+                                self.refresh_declared_models();
                                 crate::tr!(
                                     self,
                                     "provider-active-direct",

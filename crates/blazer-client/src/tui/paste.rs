@@ -980,6 +980,7 @@ mod paste_routing_tests {
             subtitle: String::new(),
             all_models: models.iter().map(|m| m.to_string()).collect(),
             model_labels: vec![None; models.len()],
+            model_capabilities: vec![Vec::new(); models.len()],
             filtered_indices: (0..models.len()).collect(),
             filter: String::new(),
             regex_error: None,

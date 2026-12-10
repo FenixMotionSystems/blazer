@@ -1746,6 +1746,14 @@ pub struct ModelPickerModal {
     /// Human label per entry of `all_models`, same length and order. `None`
     /// means the catalog has nothing for that id, so the id is all we can show.
     pub model_labels: Vec<Option<String>>,
+    /// What each entry of `all_models` is known to take and do, same length and
+    /// order (`vision`, `audio`, `video`, `tools`, `reasoning`). Empty for a
+    /// model nobody describes — a row that says nothing, rather than one that
+    /// claims «no» (lote 190).
+    ///
+    /// Filled when the picker opens, like `model_labels`: the catalogue load
+    /// behind it is not something a frame can afford.
+    pub model_capabilities: Vec<Vec<String>>,
     pub filtered_indices: Vec<usize>,
     pub filter: String,
     pub regex_error: Option<String>,
@@ -3424,6 +3432,30 @@ pub enum ProviderPickerSource {
     TaskRow,
 }
 
+/// The words a model row uses for what a model can do, in the person's
+/// language: «Visión · Audio · Vídeo · Herramientas · Razonamiento».
+///
+/// The capability names are `blazer_common::llm::model_capabilities`' own; an
+/// unknown one is dropped rather than painted raw, so a future capability never
+/// shows up as an English token in a Spanish screen.
+fn capability_words(lang: &unic_langid::LanguageIdentifier, capabilities: &[String]) -> String {
+    capabilities
+        .iter()
+        .filter_map(|capability| {
+            let key = match capability.as_str() {
+                "vision" => "model-capability-vision",
+                "audio" => "model-capability-audio",
+                "video" => "model-capability-video",
+                "tools" => "model-capability-tools",
+                "reasoning" => "model-capability-reasoning",
+                _ => return None,
+            };
+            Some(i18n::t_simple(lang, key).to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(60, 60, f.area());
     app.modal_rendered_area = Some(area);
@@ -3522,21 +3554,32 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             // A served id is what the API wants; a person wants the name.
             // Show both — the id still has to be readable, because it is what
             // gets typed to filter and what appears in errors.
-            if let Some(label) = modal.model_labels.get(idx).and_then(Option::as_ref) {
-                return ListItem::new(Line::from(vec![
+            let mut spans = if let Some(label) = modal.model_labels.get(idx).and_then(Option::as_ref)
+            {
+                vec![
                     Span::styled(label.clone(), row_style),
                     Span::styled(format!("  {name}"), dim_style),
-                ]));
-            }
-            let line = if let Some((namespace, model)) = name.split_once('/') {
-                Line::from(vec![
+                ]
+            } else if let Some((namespace, model)) = name.split_once('/') {
+                vec![
                     Span::raw(model),
                     Span::styled(format!("  {}", namespace), dim_style),
-                ])
+                ]
             } else {
-                Line::from(name.as_str())
+                vec![Span::raw(name.clone())]
             };
-            ListItem::new(line).style(row_style)
+            // What the model is known to do, when somebody says: an endpoint
+            // that declares video and tools used to look exactly like one that
+            // declares nothing, and the person picked blind (lote 190).
+            if let Some(word) = modal
+                .model_capabilities
+                .get(idx)
+                .map(|capabilities| capability_words(&lang, capabilities))
+                .filter(|word| !word.is_empty())
+            {
+                spans.push(Span::styled(format!("  {word}"), dim_style));
+            }
+            ListItem::new(Line::from(spans)).style(row_style)
         })
         .collect();
 

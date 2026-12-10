@@ -48,6 +48,7 @@ fn model_picker() -> AppModal {
         subtitle: String::new(),
         all_models: vec!["claude-sonnet-4".into(), "gpt-5.1".into()],
         model_labels: vec![None, None],
+        model_capabilities: vec![Vec::new(), Vec::new()],
         filtered_indices: vec![0, 1],
         filter: String::new(),
         regex_error: None,
