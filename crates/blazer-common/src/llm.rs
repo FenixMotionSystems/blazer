@@ -4138,11 +4138,37 @@ pub(crate) fn media_unsupported_note(path: &str, kind: MediaKind) -> String {
         MediaKind::Audio => "audio",
         MediaKind::Video => "video",
     };
-    let name = std::path::Path::new(path)
+    let name = media_label(path, word);
+    format!("[{word} attached: '{name}' — the current model does not accept {word}, file ignored]")
+}
+
+/// What a note calls an audio/video attachment: its file name, or "inline
+/// audio" when the path IS the recording — a note must never carry megabytes
+/// of base64 into the prompt.
+fn media_label(path: &str, word: &str) -> String {
+    if path.starts_with("data:") {
+        return format!("inline {word}");
+    }
+    std::path::Path::new(path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string());
-    format!("[{word} attached: '{name}' — the current model does not accept {word}, file ignored]")
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// The bytes of an audio/video attachment: from disk, or unpacked from an
+/// inline `data:<mime>;base64,<data>` path, which is how one arrives through
+/// the relay.
+fn media_bytes(path: &str) -> Result<Vec<u8>, String> {
+    match path.strip_prefix("data:") {
+        Some(inline) => {
+            let (_, data) = inline
+                .split_once(";base64,")
+                .ok_or_else(|| "not a base64 data URI".to_string())?;
+            B64.decode(data.trim())
+                .map_err(|e| format!("invalid base64 ({e})"))
+        }
+        None => std::fs::read(path).map_err(|e| e.to_string()),
+    }
 }
 
 /// The note for an image attachment sent to a model without vision — same
@@ -4305,16 +4331,11 @@ fn media_part(
         MediaKind::Audio => ("audio", media.audio),
         MediaKind::Video => ("video", media.video),
     };
-    let name = std::path::Path::new(&att.path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| att.path.clone());
+    let name = media_label(&att.path, word);
     if !supported {
-        return note(format!(
-            "[{word} attached: '{name}' — the current model does not accept {word}, file ignored]"
-        ));
+        return note(media_unsupported_note(&att.path, kind));
     }
-    let bytes = match std::fs::read(&att.path) {
+    let bytes = match media_bytes(&att.path) {
         Ok(bytes) => bytes,
         Err(e) => return note(format!("[{word} '{name}' could not be read: {e}]")),
     };
@@ -11757,6 +11778,38 @@ mod media_input_tests {
             video["video_url"]["url"],
             format!("data:video/mp4;base64,{}", B64.encode(b"ftyp"))
         );
+    }
+
+    /// Through the relay there is no file: the recording is the path.
+    #[test]
+    fn an_inline_recording_goes_out_like_one_on_disk() {
+        let inline = |path: &str| ImageAttachment {
+            path: path.into(),
+            mime_type: "audio/wav".into(),
+        };
+        let parts = sent_parts(&input_with(inline("data:audio/wav;base64,UklGRg==")), ALL);
+        let audio = parts
+            .iter()
+            .find(|p| p["type"] == "input_audio")
+            .expect("an input_audio part");
+        assert_eq!(audio["input_audio"]["data"], "UklGRg==");
+
+        // Neither note may carry the recording itself into the prompt.
+        let deaf = MediaInputs {
+            audio: false,
+            ..ALL
+        };
+        for (path, media) in [
+            ("data:audio/wav;base64,UklGRg==", deaf),
+            ("data:audio/wav;base64,%%%%", ALL),
+        ] {
+            let parts = sent_parts(&input_with(inline(path)), media);
+            let text = serde_json::to_string(&parts).unwrap();
+            assert!(text.contains("inline audio"), "{text}");
+            assert!(!text.contains("base64,"), "{text}");
+        }
+        let note = media_unsupported_note("data:audio/wav;base64,UklGRg==", MediaKind::Audio);
+        assert!(note.contains("inline audio") && !note.contains("UklGR"), "{note}");
     }
 
     // Same courtesy images already get: the model is told, so it can say so.

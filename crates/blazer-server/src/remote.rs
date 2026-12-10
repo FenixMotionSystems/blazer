@@ -798,6 +798,9 @@ pub fn remote_session_frame(info: &RemoteSessionInfo, title: String, message_cou
         machine: Some(info.machine.clone()),
         connected: Some(true),
         state: Some(info.state.as_str().to_string()),
+        // Which model the person's computer is on: the header of the pane says
+        // it small, and this is the only place the browser learns it.
+        model: info.model.clone(),
     }
 }
 
@@ -1058,6 +1061,9 @@ async fn handle_copy_watch(
             machine: Some(marker.machine.clone()),
             connected: Some(false),
             state: Some(RemoteSessionState::Idle.as_str().to_string()),
+            // A copy does not keep the model it was written with: there is
+            // nobody on that computer to ask, and the header simply says less.
+            model: None,
         },
         messages: marker.messages,
     };
@@ -1664,6 +1670,9 @@ mod tests {
         assert_eq!(frame.state.as_deref(), Some("idle"));
         assert_eq!(frame.name, "otro");
         assert_eq!(frame.message_count, 3);
+        // The model is the owner's business: the browser is told it in this
+        // frame or not at all, and the header has nothing else to say it with.
+        assert_eq!(frame.model.as_deref(), Some("deepseek"));
     }
 
     // ── With a copy (`/remote keep`) ─────────────────────────────────────────

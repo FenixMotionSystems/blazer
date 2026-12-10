@@ -74,6 +74,11 @@ pub struct AgentBuilder {
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
+    /// Somebody is in front and can answer a question (lote 168). Set by the
+    /// surface — never by a profile — and `false` unless it says so: the
+    /// `auto` reviewer's block only becomes a question where a person can
+    /// answer one.
+    person_present: bool,
     /// Whether this child's one answer is the whole deliverable: a `sub_agent`
     /// hands one result back and ends, where a swarm member is addressed again
     /// and again. Only the first kind gets the reads-before-concluding note.
@@ -179,6 +184,7 @@ impl AgentBuilder {
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
             is_subagent: false,
+            person_present: false,
             concludes_once: false,
             parent_permission_mode: None,
             task_brief: None,
@@ -624,6 +630,17 @@ impl AgentBuilder {
         self
     }
 
+    /// Somebody is in front of this session and can answer a question (lote
+    /// 168). Only a surface that has a person to ask sets it — the TUI's own
+    /// turn, and a headless agent whose caller waits for replies. Left alone it
+    /// is `false`, which is the whole of a child, a coder job, the web chat and
+    /// an MCP run: there, a question is a hang or a silent approval, so nothing
+    /// turns into one.
+    pub fn person_present(mut self, val: bool) -> Self {
+        self.person_present = val;
+        self
+    }
+
     /// A child whose single answer IS the deliverable (`sub_agent`, and a
     /// resumed one). A swarm member is addressed again and again, and the next
     /// message can say what was missing, so it is not this.
@@ -806,6 +823,7 @@ impl AgentBuilder {
             mcp_tools,
             mcp_summary_hint,
             is_subagent,
+            person_present,
             concludes_once,
             parent_permission_mode,
             task_brief,
@@ -1673,6 +1691,7 @@ impl AgentBuilder {
             permission_mode,
             agent_definition,
             is_subagent,
+            person_present,
             concludes_once,
             action_reviewer,
             reviewer_state: crate::reviewer::ReviewerStore::in_state_dir(
@@ -1683,7 +1702,9 @@ impl AgentBuilder {
                 &crate::session::session_state_dir(&base_dir, &sid),
             ),
             todo_list,
-            todo_reminder: TodoReminder::new(),
+            todo_reminder: TodoReminder::in_state_dir(&crate::session::session_state_dir(
+                &base_dir, &sid,
+            )),
             todo_store,
             plans_dir,
             compaction_config,

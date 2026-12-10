@@ -227,10 +227,11 @@ impl App {
             };
             s.streaming_response.take()
         };
-        if let Some(mut stream) = stream {
-            if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
-                stream.content = Self::summarize_tool_activity(&self.lang, &stream.tool_results);
-            }
+        if let Some(stream) = stream {
+            // A turn that only ran tools carries no prose: the tool rows are
+            // its record (`tools` below). A summary written into `content` was
+            // painted twice — the bubble and the row it repeats — and it went
+            // out on the wire that way, which is where the web saw it.
             let has_visible_payload = !stream.content.trim().is_empty()
                 || stream.thinking.chars().any(|ch| !ch.is_whitespace())
                 || !stream.tool_results.is_empty();
@@ -407,48 +408,6 @@ impl App {
         &mut stream.tool_results[index]
     }
 
-    pub(super) fn summarize_tool_activity(
-        lang: &LanguageIdentifier,
-        tool_results: &[ToolExecution],
-    ) -> String {
-        // The question call is drawn as the question card, never as activity.
-        let tool_results: Vec<&ToolExecution> = tool_results
-            .iter()
-            .filter(|tool| !crate::tui::render::utils::is_question_tool(&tool.tool_name))
-            .collect();
-        if tool_results.is_empty() {
-            return String::new();
-        }
-        let mut parts = Vec::new();
-        for tool in tool_results.iter().take(4) {
-            let status = match &tool.status {
-                ToolStatus::Success { .. } => "ok",
-                ToolStatus::Error { .. } => "error",
-                ToolStatus::AwaitingApproval => "approval",
-                ToolStatus::Rejected => "rejected",
-                ToolStatus::Running { .. } => "running",
-                ToolStatus::Pending => "pending",
-            };
-            // The list marker belongs to the code, never to the locale: Fluent
-            // trims trailing whitespace off a value, so a "\n- " kept in the
-            // translated string arrived as "\n-" and welded itself to the
-            // first tool name, leaving only the later items as list entries.
-            parts.push(format!("- {} ({})", tool.tool_name, status));
-        }
-
-        let mut summary = i18n::t_simple(lang, "tool-activity-header").to_string();
-        summary.push('\n');
-        summary.push_str(&parts.join("\n"));
-        if tool_results.len() > 4 {
-            summary.push_str("\n- ");
-            summary.push_str(&i18n::t(
-                lang,
-                "tool-activity-more",
-                &[("count", &(tool_results.len() - 4).to_string())],
-            ));
-        }
-        summary
-    }
 }
 
 #[cfg(test)]
@@ -1017,54 +976,42 @@ mod queue_kind_tests {
 }
 
 #[cfg(test)]
-mod tool_activity_summary_tests {
+mod a_turn_of_tools_only_tests {
     use super::*;
 
-    fn finished_tool(name: &str) -> ToolExecution {
-        ToolExecution {
-            id: name.into(),
-            tool_name: name.into(),
+    /// Lote 171: a turn that only ran tools has no prose of its own. Its record
+    /// is the tool rows; a summary written into `content` was painted a second
+    /// time as a text bubble right above the row it repeats — here, and on the
+    /// wire the web reads, where it arrived as «Actividad de herramientas: •
+    /// read_file (ok)».
+    #[test]
+    fn a_turn_of_tools_only_keeps_its_prose_empty() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        let mut stream = crate::tui::models::StreamingResponse::new();
+        stream.tool_results.push(ToolExecution {
+            id: "t1".into(),
+            tool_name: "read_file".into(),
             args: serde_json::json!({}),
             status: ToolStatus::Success { duration_ms: 1 },
             result: None,
-        }
-    }
+        });
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
 
-    #[test]
-    fn a_two_tool_summary_gives_both_lines_the_same_prefix() {
-        let lang = App::default().lang.clone();
-        let summary = App::summarize_tool_activity(
-            &lang,
-            &[finished_tool("edit_file"), finished_tool("read_file")],
-        );
+        app.finalize_streaming_message();
 
-        let items: Vec<&str> = summary.lines().skip(1).collect();
-        assert_eq!(items.len(), 2, "one line per tool: {summary:?}");
-        assert!(
-            items.iter().all(|line| line.starts_with("- ")),
-            "both items must be list items with the same prefix: {summary:?}"
-        );
-    }
-
-    #[test]
-    fn the_more_line_carries_the_same_single_bullet() {
-        let lang = App::default().lang.clone();
-        let tools: Vec<ToolExecution> = ["a", "b", "c", "d", "e"]
-            .iter()
-            .map(|name| finished_tool(name))
-            .collect();
-        let summary = App::summarize_tool_activity(&lang, &tools);
-
-        let last = summary.lines().last().expect("a summary line");
-        assert!(
-            last.starts_with("- ") && !last.starts_with("- - "),
-            "the surplus line needs exactly one bullet: {summary:?}"
-        );
+        let message = app
+            .active_session()
+            .unwrap()
+            .messages
+            .last()
+            .expect("the turn is in the transcript");
         assert_eq!(
-            summary.matches("- ").count(),
-            5,
-            "four tools plus the surplus line: {summary:?}"
+            message.content, "",
+            "the row says it, not a text summary: {:?}",
+            message.content
         );
+        assert_eq!(message.tools.len(), 1, "the row itself is still there");
     }
 }
 

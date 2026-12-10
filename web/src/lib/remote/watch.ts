@@ -28,6 +28,9 @@ export interface RemoteView {
   /** The computer's name, as the first frame says it. */
   machine: string;
   workspace: string;
+  /** The model the owner is on (`muse-ember-1.1:free`), small in the header.
+   *  Empty until the first frame: only that computer knows it. */
+  model: string;
   connected: boolean;
   state: RemoteState;
   mode: RemoteMode;
@@ -59,6 +62,7 @@ export function emptyRemoteView(id: string): RemoteView {
     title: '',
     machine: '',
     workspace: '',
+    model: '',
     connected: true,
     state: 'idle',
     mode: 'chat',
@@ -80,6 +84,26 @@ export function viewFromRow(row: RemoteSessionRow): RemoteView {
     state: row.state,
     connected: row.connected,
   };
+}
+
+/** How long a page may stay hidden before the socket it holds stops being
+ *  trusted. A phone freezes a backgrounded tab: the socket is not closed, it
+ *  is just not read, and the network may have moved on (wifi to mobile data)
+ *  without either end noticing. Coming back from that, the conversation has to
+ *  be asked for again — the server keeps no copy of it while the owner is
+ *  there, so only a fresh snapshot tells the truth. */
+export const FROZEN_WATCH_MS = 30_000;
+
+/** The `readyState` of a socket that is up. `WebSocket.OPEN` without a socket
+ *  at all — nothing followed here — is spelled the same on purpose. */
+const SOCKET_OPEN = 1;
+
+/** Whether the watch socket has to be opened again when the page comes back:
+ *  one that is not open is dead, and one that stayed open through a long
+ *  freeze may be half-open on a network that changed while the phone slept. */
+export function shouldReopenWatch(readyState: number, hiddenForMs: number): boolean {
+  if (readyState !== SOCKET_OPEN) return true;
+  return hiddenForMs >= FROZEN_WATCH_MS;
 }
 
 /** The mode the TUI's picker would show for a name from the wire. The agent
@@ -232,6 +256,10 @@ export function reduceRemoteFrame(
         title: text(session.name) || view.title,
         machine: text(session.machine) || view.machine,
         workspace: text(session.workspace) || view.workspace,
+        // Only the computer that owns the session knows its model, and it says
+        // so in this frame: a header with no model is a header with nothing to
+        // show, never a blank line with a label.
+        model: text(session.model) || view.model,
         connected: session.connected !== false,
         state: asRemoteState(session.state),
         mode: remoteModeFromWire(session.mode) ?? view.mode,

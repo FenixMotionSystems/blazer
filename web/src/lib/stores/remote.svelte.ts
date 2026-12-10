@@ -34,6 +34,7 @@ import {
   clearQuestion,
   emptyRemoteView,
   reduceRemoteFrame,
+  shouldReopenWatch,
   withMode,
   withToolDecision,
   withUserMessage,
@@ -213,8 +214,73 @@ function retryLater(id: string): void {
   );
 }
 
+/** Let go of a socket without saying the session went away: the handlers go
+ *  first, so the close this causes cannot schedule a retry of its own. */
+function dropWatchSocket(id: string): void {
+  const socket = sockets.get(id);
+  sockets.delete(id);
+  if (!socket) return;
+  socket.onopen = null;
+  socket.onclose = null;
+  socket.onmessage = null;
+  socket.onerror = null;
+  try {
+    socket.close();
+  } catch {
+    /* already gone */
+  }
+}
+
+/** On the way back from the background (or from a network that changed): a
+ *  socket that is not open is dead and one that survived a freeze is not
+ *  trusted either. Opening it again is also what asks for the conversation, so
+ *  nothing that happened while the phone slept is lost. */
+function reopenWatches(hiddenForMs: number): void {
+  for (const id of Object.keys(remoteWatch.views)) {
+    const socket = sockets.get(id);
+    if (!shouldReopenWatch(socket?.readyState ?? WebSocket.CLOSED, hiddenForMs)) continue;
+    dropWatchSocket(id);
+    const timer = retryTimers.get(id);
+    if (timer) clearTimeout(timer);
+    retryTimers.delete(id);
+    retryAttempts.delete(id);
+    openWatchSocket(id);
+  }
+}
+
+let resumeHooksInstalled = false;
+let hiddenSince: number | null = null;
+
+function installResumeHooks(): void {
+  if (resumeHooksInstalled || typeof document === 'undefined') return;
+  resumeHooksInstalled = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      hiddenSince = Date.now();
+      return;
+    }
+    const hiddenFor = hiddenSince === null ? 0 : Date.now() - hiddenSince;
+    hiddenSince = null;
+    reopenWatches(hiddenFor);
+  });
+  // A phone that changes network keeps the page in front: the socket it was
+  // holding is the one that just stopped working.
+  window.addEventListener('online', () => reopenWatches(0));
+}
+
 function openWatchSocket(id: string): void {
-  if (sockets.has(id)) return;
+  const existing = sockets.get(id);
+  if (existing) {
+    // A socket that is open (or still shaking hands) is the one to keep; one
+    // that has closed while its handlers were late is rubbish to replace.
+    if (
+      existing.readyState === WebSocket.OPEN ||
+      existing.readyState === WebSocket.CONNECTING
+    ) {
+      return;
+    }
+    dropWatchSocket(id);
+  }
   if (!isServerMode(conn.config)) return;
   let socket: WebSocket;
   try {
@@ -255,6 +321,7 @@ export function watchRemoteSession(id: string): RemoteView {
     const row = remoteList.rows.find((entry) => entry.id === id);
     remoteWatch.views[id] = row ? viewFromRow(row) : emptyRemoteView(id);
   }
+  installResumeHooks();
   if (!sockets.has(id) && !retryTimers.has(id)) openWatchSocket(id);
   return remoteWatch.views[id];
 }
@@ -265,18 +332,7 @@ export function unwatchRemoteSession(id: string): void {
   if (timer) clearTimeout(timer);
   retryTimers.delete(id);
   retryAttempts.delete(id);
-  const socket = sockets.get(id);
-  sockets.delete(id);
-  if (socket) {
-    socket.onclose = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    try {
-      socket.close();
-    } catch {
-      /* already gone */
-    }
-  }
+  dropWatchSocket(id);
   delete remoteWatch.views[id];
 }
 

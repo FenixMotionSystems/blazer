@@ -56,7 +56,7 @@
             </svg>
             {copy.connectGithub}
           </h3>
-          <button onclick={close} class="gh-modal-close" aria-label="Close modal">×</button>
+          <button onclick={close} class="gh-modal-close" aria-label={copy.closeModal}>×</button>
         </div>
 
         <div class="gh-modal-body">

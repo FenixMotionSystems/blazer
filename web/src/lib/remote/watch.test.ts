@@ -1,11 +1,13 @@
 import { describe, test, expect } from 'bun:test';
 import type { ChatMessage } from '$lib/types';
 import {
+  FROZEN_WATCH_MS,
   REMOTE_MODES,
   emptyRemoteView,
   modeLabelKey,
   reduceRemoteFrame,
   remoteModeFromWire,
+  shouldReopenWatch,
   viewFromRow,
   withToolDecision,
   withUserMessage,
@@ -247,10 +249,71 @@ describe('remote watch: before the first frame', () => {
       id: 'tui-9', title: 'Cambiar el logo', machine: 'workstation', workspace: '/home/user/proyectos/blazer',
       state: 'waiting_permission', connected: true, loading: true, messages: [],
     });
+    // Nothing is said about the model before the owner says it.
+    expect(view.model).toBe('');
 
     // An owner that is gone says so from the first moment, not after a timeout.
     expect(viewFromRow({
       id: 'tui-9', title: 'x', machine: 'workstation', state: 'idle', connected: false, workspace: '', lastAt: '',
     }).connected).toBe(false);
+  });
+});
+
+describe('remote watch: the model in the header', () => {
+  test('the first frame names the model the session is on', () => {
+    const withModel = {
+      ...snapshot,
+      session: { ...snapshot.session, model: 'muse-ember-1.1:free' },
+    };
+    expect(reduce(emptyRemoteView('tui-1'), withModel).model).toBe('muse-ember-1.1:free');
+
+    // An owner that says nothing about it leaves the header without a model,
+    // never with a blank one to draw.
+    expect(reduce(emptyRemoteView('tui-2'), snapshot).model).toBe('');
+
+    // A later photo that does not mention it keeps what was said: the header
+    // does not flicker on every snapshot.
+    expect(reduce(reduce(emptyRemoteView('tui-1'), withModel), snapshot).model).toBe('muse-ember-1.1:free');
+  });
+});
+
+describe('remote watch: a question that was already waiting', () => {
+  test('the photo and then the card, exactly as the live step sends it', () => {
+    // What the owner sends when somebody opens the page mid-question: the
+    // conversation, then the question it is waiting on, with the id an answer
+    // is matched against.
+    let view = reduce(emptyRemoteView('tui-1'), {
+      ...snapshot,
+      session: { ...snapshot.session, state: 'waiting_answer' },
+    });
+    view = reduce(view, {
+      type: 'ask_user_question', session_id: 'tui-1', id: 'q-pending',
+      question: '¿Sigo con el refactor?', options: ['Sí', 'No'], allow_freeform: true,
+    });
+
+    expect(view.loading).toBe(false);
+    expect(view.state).toBe('waiting_answer');
+    expect(view.question).toEqual({
+      id: 'q-pending', text: '¿Sigo con el refactor?', options: ['Sí', 'No'], allowFreeform: true,
+    });
+    // The conversation above it is the photo's, untouched by the card.
+    expect(view.messages.map((m) => m.content)).toEqual(['arregla el build', 'Voy a mirar.']);
+  });
+});
+
+describe('remote watch: coming back from the background', () => {
+  test('a socket that is not open is opened again', () => {
+    // CONNECTING / CLOSING / CLOSED: none of them is a subscription.
+    expect(shouldReopenWatch(0, 0)).toBe(true);
+    expect(shouldReopenWatch(2, 0)).toBe(true);
+    expect(shouldReopenWatch(3, 0)).toBe(true);
+  });
+
+  test('an open socket is kept, unless the page was frozen for long', () => {
+    expect(shouldReopenWatch(1, 0)).toBe(false);
+    expect(shouldReopenWatch(1, FROZEN_WATCH_MS - 1)).toBe(false);
+    // A phone that slept for longer may come back on another network, with a
+    // socket that is open on paper and dead in fact.
+    expect(shouldReopenWatch(1, FROZEN_WATCH_MS)).toBe(true);
   });
 });

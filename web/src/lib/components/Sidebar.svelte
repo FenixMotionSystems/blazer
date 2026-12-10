@@ -4,7 +4,7 @@
   import { tick } from 'svelte';
   import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
   import { recentSessions } from '$lib/sessionTitle';
-import { app, startNewChat, setPendingAgentSlug, toggleLocale, cycleTheme, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
+import { app, startNewChat, setPendingAgentSlug, toggleLocale, cycleTheme, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderHome, closeSidebarOnPick }  from '$lib/stores/app.svelte';
 import { openConversation, openSettings as showSettings } from '$lib/navigate';
 import { remoteList, startRemoteListSync, stopRemoteListSync, setRemoteCopyArchived, confirmDeleteRemoteCopy } from '$lib/stores/remote.svelte';
 import { copyActionsFor } from '$lib/remote/copies';
@@ -33,10 +33,9 @@ import MarqueeText from './ui/MarqueeText.svelte';
       const res = await serverFetch(`${baseUrl}/api/coder/jobs/${id}`, { method: 'DELETE' });
       if (res.ok) {
         app.coderJobs = app.coderJobs.filter(j => j.id !== id);
-        if (app.activeJobId === id) {
-          app.activeJobId = app.coderJobs[0]?.id ?? null;
-          if (!app.activeJobId) app.coderState = 'idle';
-        }
+        // Deleting the job you are looking at leaves the form, not the next
+        // job in the list: nothing opens itself.
+        if (app.activeJobId === id) openNewCoderJob();
       }
     } catch { /* ignore */ }
   }
@@ -192,9 +191,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   }
 
   function openSession(id: string) {
-    if (typeof window !== 'undefined' && window.innerWidth < 768) {
-      app.sidebarOpen = false;
-    }
+    closeSidebarOnPick();
     // Opening a conversation is one thing wherever it comes from: the row here,
     // a notice, a link. The address follows (lote 157).
     openConversation(id);
@@ -203,10 +200,20 @@ import MarqueeText from './ui/MarqueeText.svelte';
   /** A session on the person's computer: the pane follows it over its own
    *  socket, so it never goes through `load_session`. */
   function openRemote(id: string) {
-    if (typeof window !== 'undefined' && window.innerWidth < 768) {
-      app.sidebarOpen = false;
-    }
+    closeSidebarOnPick();
     openRemoteSession(id);
+  }
+
+  /** A job of this server: the pane shows it and the drawer gets out of the way. */
+  function openJob(id: string) {
+    closeSidebarOnPick();
+    openCoderJob(id);
+    app.coderState = 'running';
+  }
+
+  function newJob() {
+    closeSidebarOnPick();
+    openNewCoderJob();
   }
 
   // The copies put away are out of the list and folded under it: the count is
@@ -228,9 +235,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   let agentPickerOptions = $state<{ slug: string; name: string }[]>([]);
 
   async function newChat() {
-    if (typeof window !== 'undefined' && window.innerWidth < 768) {
-      app.sidebarOpen = false;
-    }
+    closeSidebarOnPick();
     if (activeProject && shouldPromptForAgent(activeProject.agentCount)) {
       try {
         const res = await serverFetch(`/api/projects/${activeProject.slug}/agents`);
@@ -404,7 +409,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     <div class="brand">
       <div class="brand-icon"><img src="/favicon.png" alt="B" style="width:100%;height:100%;object-fit:contain;" /></div>
       <div class="brand-name">Blazer<em>{app.mode === 'coder' ? ' Coder' : ''}</em></div>
-      <button class="gear-btn sidebar-close" aria-label="Close Sidebar" title="Close Sidebar" onclick={() => app.sidebarOpen = false}>
+      <button class="gear-btn sidebar-close" aria-label={copy.closeSidebar} title={copy.closeSidebar} onclick={() => app.sidebarOpen = false}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
         </svg>
@@ -416,7 +421,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
       <button
         class="mode-tab"
         class:active={app.mode === 'chat'}
-        onclick={() => { app.mode = 'chat'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
+        onclick={() => { app.mode = 'chat'; closeSidebarOnPick(); }}
       >
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/>
@@ -430,9 +435,10 @@ import MarqueeText from './ui/MarqueeText.svelte';
         disabled={!coderTabEnabled}
         onclick={() => {
           if (coderTabEnabled) {
-            app.mode = 'coder';
-            openCoderJobOnRefresh();
-            if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false;
+            // The tab is the Coder's home: the form, not the job or the
+            // session that was open when you left.
+            openCoderHome();
+            closeSidebarOnPick();
           }
         }}
         title={!coderTabEnabled ? copy.coderUnavailable : (!coderAvailable ? copy.coderLockedTitle : '')}
@@ -589,7 +595,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
               class="sess-item deep-search-card"
               onclick={() => {
                 app.modal = { type: 'deepSearch', query: app.chatSearchQuery.trim() };
-                if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false;
+                closeSidebarOnPick();
               }}
               title={copy.deepSearchHint}
             >
@@ -745,7 +751,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     <div class="sessions-panel">
       {#if coderAvailable}
         <div class="panel-actions">
-          <button class="new-btn" onclick={() => openNewCoderJob()}>
+          <button class="new-btn" onclick={() => newJob()}>
             <svg viewBox="0 0 16 16" fill="currentColor">
               <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
             </svg>
@@ -848,7 +854,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
             <button
               class="coder-job"
               class:active={app.activeJobId === job.id}
-              onclick={() => { openCoderJob(job.id); app.coderState = 'running'; }}
+              onclick={() => openJob(job.id)}
             >
               <div class="cj-top">
                 <span class="cj-status {jobStatusDotClass(job.status)}"></span>
@@ -857,8 +863,8 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 {#if job.status !== 'running' && job.status !== 'cloning'}
                   <button
                     class="cj-delete"
-                    title="Borrar job"
-                    aria-label="Borrar job"
+                    title={copy.deleteJob}
+                    aria-label={copy.deleteJob}
                     onclick={(e) => { e.stopPropagation(); deleteCoderJob(job.id); }}
                   >×</button>
                 {/if}
@@ -933,7 +939,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
       class="gear-btn"
       class:active={app.mode === 'settings'}
       aria-label={copy.settings}
-      onclick={() => { openSettings(); if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
+      onclick={() => { openSettings(); closeSidebarOnPick(); }}
     >
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M9.405 1.05c-.413-1.4-2.397-1.4-2.81 0l-.1.34a1.464 1.464 0 0 1-2.105.872l-.31-.17c-1.283-.698-2.686.705-1.987 1.987l.169.311c.446.82.023 1.841-.872 2.105l-.34.1c-1.4.413-1.4 2.397 0 2.81l.34.1a1.464 1.464 0 0 1 .872 2.105l-.17.31c-.698 1.283.705 2.686 1.987 1.987l.311-.169a1.464 1.464 0 0 1 2.105.872l.1.34c.413 1.4 2.397 1.4 2.81 0l.1-.34a1.464 1.464 0 0 1 2.105-.872l.31.17c1.283.698 2.686-.705 1.987-1.987l-.169-.311a1.464 1.464 0 0 1 .872-2.105l.34-.1c1.4-.413 1.4-2.397 0-2.81l-.34-.1a1.464 1.464 0 0 1-.872-2.105l.17-.31c.698-1.283-.705-2.686-1.987-1.987l-.311.169a1.464 1.464 0 0 1-2.105-.872l-.1-.34zM8 10.93a2.929 2.929 0 1 1 0-5.858 2.929 2.929 0 0 1 0 5.858z"/>

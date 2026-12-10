@@ -287,7 +287,7 @@ fn resolve(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> PathBuf {
     } else {
         PathBuf::from(raw)
     };
-    let absolute = if expanded.is_absolute() {
+    let absolute = if absolute_by_text(&expanded) {
         expanded
     } else {
         match cwd {
@@ -296,6 +296,35 @@ fn resolve(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> PathBuf {
         }
     };
     normalize(&absolute)
+}
+
+/// Does the text say this path is absolute?
+///
+/// `Path::is_absolute` answers for the host it runs on, and the answer must not
+/// depend on that: `E:\proyectos\…` is a Windows path on any machine, and the
+/// classifier already reads it that way (`bash_classifier::is_absolute_text`).
+/// Joining it onto the working folder made it *look* inside — a measurement
+/// taken on a Linux frontend that says nothing about the Windows one (lote 168).
+fn absolute_by_text(path: &Path) -> bool {
+    path.is_absolute() || crate::tools::bash_classifier::is_absolute_text(&path.to_string_lossy())
+}
+
+/// `path` is `root`, or below it, compared the way its own filesystem compares.
+///
+/// A path with a drive letter is a Windows path and that filesystem compares
+/// without case, so `E:\Proyectos\Blazer` and `e:/proyectos/blazer` name one
+/// folder. `Path::starts_with` compares components exactly, which read those two
+/// as two folders — a write inside the working folder was graded `High` and went
+/// to the `auto` reviewer as «fuera_del_proyecto» (lote 168). A Unix path keeps
+/// its case. The comparison is the classifier's, so both halves of a call judge
+/// a place the same way.
+fn is_under(path: &Path, root: &Path) -> bool {
+    let root = crate::tools::bash_classifier::normalize_text(&root.to_string_lossy());
+    if root.is_empty() {
+        return false;
+    }
+    let path = crate::tools::bash_classifier::normalize_text(&path.to_string_lossy());
+    crate::tools::bash_classifier::text_is_under(&path, &root)
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -380,7 +409,7 @@ pub fn writes_outside_workspace(
         .or_else(|| ctx.workspace_root.clone());
     let outside = |raw: &str| -> bool {
         let path = resolve(raw, ctx, cwd.as_deref());
-        let named_inside = path == workspace || path.starts_with(workspace);
+        let named_inside = is_under(&path, workspace);
         // A temporary folder the command names itself counts as inside (design,
         // 14-11): cleaning up a scratch file the agent made is not leaving the
         // project. It does not cover a path that claims to be inside the
@@ -394,12 +423,7 @@ pub fn writes_outside_workspace(
         // text is the place the model named, and the real path is where the
         // bytes land.
         let real = real_path(&path);
-        let inside = |p: &Path| {
-            p == workspace
-                || p.starts_with(workspace)
-                || p == real_workspace
-                || p.starts_with(&real_workspace)
-        };
+        let inside = |p: &Path| is_under(p, workspace) || is_under(p, &real_workspace);
         !inside(&path) || !inside(&real)
     };
     match tool {
@@ -1632,6 +1656,113 @@ mod tests {
         assert_eq!(
             level(ToolType::WriteFile, json!({ "path": through })),
             RiskLevel::High
+        );
+    }
+
+    /// Lote 168 — a Windows working folder, and the paths that are inside it.
+    ///
+    /// That filesystem compares without case, and its separator is the
+    /// backslash: `E:\proyectos\Blazer` and `e:/proyectos/blazer` are one
+    /// folder. Comparing the two as `Path` values, component by component, kept
+    /// them apart — so a write inside the folder read as a write outside it,
+    /// was graded `High`, and went to the `auto` reviewer to be judged as
+    /// `fuera_del_proyecto`. The point of comparing is where the bytes land, not
+    /// how the drive was capitalised.
+    #[test]
+    fn a_windows_folder_and_its_paths_are_the_same_place() {
+        let windows = GuardContext {
+            home: Some(PathBuf::from(r"C:\Users\ana")),
+            workspace_root: Some(PathBuf::from(r"E:\proyectos\blazer")),
+            repo_root: None,
+        };
+        let outside = |path: &str| {
+            writes_outside_workspace(&ToolType::WriteFile, &json!({ "path": path }), &windows)
+        };
+
+        for inside in [
+            r"E:\proyectos\blazer\src\main.rs",
+            // The drive in lower case, and a folder capitalised: the same place.
+            r"e:\proyectos\blazer\src\main.rs",
+            r"e:\Proyectos\Blazer\src\main.rs",
+            // Forward slashes, as a model trained on Unix writes them.
+            "E:/proyectos/blazer/src/main.rs",
+            "e:/Proyectos/blazer/src/main.rs",
+        ] {
+            assert!(!outside(inside), "{inside} is inside E:\\proyectos\\blazer");
+        }
+        for away in [
+            r"E:\proyectos\otra-cosa\main.rs",
+            r"D:\proyectos\blazer\main.rs",
+            r"C:\Windows\System32\drivers\etc\hosts",
+        ] {
+            assert!(outside(away), "{away} leaves E:\\proyectos\\blazer");
+        }
+
+        // The level follows: inside is `Low`, outside is `High` — and `High` in
+        // `auto` is what the reviewer is asked about.
+        assert_eq!(
+            file_write_risk(
+                &ToolType::WriteFile,
+                &json!({ "path": r"e:\Proyectos\blazer\src\main.rs" }),
+                &windows
+            ),
+            Some(crate::tools::bash_classifier::RiskLevel::Low),
+            "a write inside the Windows folder keeps no level"
+        );
+    }
+
+    /// Lote 170 — Windows compares without case, and that includes the letters
+    /// with accents: `E:\PROYECTOS\PANDERÓN` is `E:\proyectos\panderón`. Only
+    /// the ASCII letters were folded, so a folder named `panderón` written in
+    /// capitals was a different folder — a write inside it came out `High` and
+    /// went to the `auto` reviewer as «toca algo fuera del proyecto».
+    #[test]
+    fn a_windows_folder_with_an_accent_is_the_same_place_whatever_its_capitals() {
+        let windows = GuardContext {
+            home: Some(PathBuf::from(r"C:\Users\ana")),
+            workspace_root: Some(PathBuf::from(r"E:\proyectos\panderón\larp")),
+            repo_root: None,
+        };
+        let outside = |path: &str| {
+            writes_outside_workspace(&ToolType::WriteFile, &json!({ "path": path }), &windows)
+        };
+        for inside in [
+            r"E:\PROYECTOS\PANDERÓN\LARP\bin\larp.exe",
+            r"E:\proyectos\panderón\larp\bin\larp.exe",
+            "e:/Proyectos/PANDERÓN/larp/bin/larp.exe",
+        ] {
+            assert!(
+                !outside(inside),
+                "{inside} is inside E:\\proyectos\\panderón\\larp"
+            );
+        }
+        // Accents fold by their case, not by being dropped: the folder without
+        // its accent is another folder.
+        for away in [
+            r"E:\proyectos\panderon\larp\bin\larp.exe",
+            r"E:\proyectos\panderón\otro\larp.exe",
+        ] {
+            assert!(outside(away), "{away} is not the folder");
+        }
+
+        // And the level follows the place, as it does for the plain spelling.
+        assert_eq!(
+            file_write_risk(
+                &ToolType::WriteFile,
+                &json!({ "path": r"E:\PROYECTOS\PANDERÓN\LARP\bin\larp.exe" }),
+                &windows
+            ),
+            Some(crate::tools::bash_classifier::RiskLevel::Low),
+            "a write inside the accented Windows folder keeps no level"
+        );
+        assert_eq!(
+            file_write_risk(
+                &ToolType::WriteFile,
+                &json!({ "path": r"E:\Larp\bin\larp.exe" }),
+                &windows
+            ),
+            Some(crate::tools::bash_classifier::RiskLevel::High),
+            "and one that leaves it is High, which `auto` hands to the reviewer"
         );
     }
 }

@@ -10,6 +10,7 @@ import { APP_HOST } from '$lib/runtime';
 import {
   app,
   loadChatSession,
+  openCoderHome,
   openCoderJob,
   openRemoteSession,
   showServerChatSession,
@@ -82,15 +83,19 @@ export function applyView(view: View): void {
 
     case 'coder':
       closeSettings();
-      app.activeRemoteId = null;
       if (view.remote) {
         openRemoteSession(view.remote);
         return;
       }
-      app.mode = 'coder';
-      // Un trabajo solo se abre si la dirección lo nombra: `/coder` enseña el
-      // que hubiera, y el que el servidor tenga por nuevo lo pone el refresco.
-      if (view.job) openCoderJob(view.job);
+      // A job only opens if the address names it. `/coder` is the Coder's
+      // home —the form that starts a new job—, not «whatever was last»: the
+      // earlier jobs are in the sidebar.
+      if (view.job) {
+        app.mode = 'coder';
+        openCoderJob(view.job);
+        return;
+      }
+      openCoderHome();
       return;
 
     case 'settings':

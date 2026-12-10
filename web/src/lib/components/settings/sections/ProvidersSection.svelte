@@ -500,7 +500,7 @@
         data-lpignore="true"
         data-bwignore="true"
         data-protonpass-ignore="true"
-        placeholder="Local model / My provider"
+        placeholder={copy.providerNamePlaceholder}
       />
     </div>
 

@@ -195,6 +195,7 @@ impl App {
                 requires_approval,
                 risk_warning,
                 preview,
+                review_note,
             } => {
                 // P11 — clear the early "preparando X…" label as soon
                 // as the real ToolRequest lands. The status bar will
@@ -294,29 +295,50 @@ impl App {
                     _ if matches!(tt, ToolType::Bash) => requires_approval,
                     _ if rule_allows => false,
                     "ask" => !matches!(tt, ToolType::AskUser),
-                    "auto" => false,
+                    // `auto` runs what nobody had to be asked about, and asks
+                    // about what the agent held back for a person: a `High` the
+                    // reviewer stopped (lote 168's card), an escalation after
+                    // too many blocks, a `Critical` or a loop. Its answer used
+                    // to be «nothing to ask» for every tool but `bash`, so the
+                    // same destination was the person's question by `Copy-Item`
+                    // and no question at all by `copy_file` — and the host
+                    // approved it silently (lote 170).
+                    // `auto` runs what nobody had to be asked about, and asks
+                    // about what the agent held back for a person: a `High` the
+                    // reviewer stopped (lote 168's card), an escalation after
+                    // too many blocks, a `Critical` or a loop. Its answer used
+                    // to be «nothing to ask» for every tool but `bash`, so the
+                    // same destination was the person's question by `Copy-Item`
+                    // and no question at all by `copy_file` — and the host
+                    // approved it silently (lote 170).
+                    "auto" => requires_approval && !session_approved_contains,
                     "edit" => {
                         if session_approved_contains {
                             false
                         } else {
-                            !matches!(
-                                tt,
-                                ToolType::ReadFile
-                                    | ToolType::ListDir
-                                    | ToolType::Grep
-                                    | ToolType::Glob
-                                    | ToolType::Search
-                                    | ToolType::Lsp
-                                    | ToolType::ToolSearch
-                                    | ToolType::HostCapabilities
-                                    | ToolType::ArtifactList
-                                    | ToolType::ArtifactRead
-                                    | ToolType::TodoRead
-                                    | ToolType::WriteFile
-                                    | ToolType::EditFile
-                                    | ToolType::MoveFile
-                                    | ToolType::CopyFile
-                            )
+                            // A write outside the folder is `High` in `edit`,
+                            // which is a question there: honouring the agent's
+                            // answer is what keeps the four file tools from
+                            // being let through past it (lote 170).
+                            requires_approval
+                                || !matches!(
+                                    tt,
+                                    ToolType::ReadFile
+                                        | ToolType::ListDir
+                                        | ToolType::Grep
+                                        | ToolType::Glob
+                                        | ToolType::Search
+                                        | ToolType::Lsp
+                                        | ToolType::ToolSearch
+                                        | ToolType::HostCapabilities
+                                        | ToolType::ArtifactList
+                                        | ToolType::ArtifactRead
+                                        | ToolType::TodoRead
+                                        | ToolType::WriteFile
+                                        | ToolType::EditFile
+                                        | ToolType::MoveFile
+                                        | ToolType::CopyFile
+                                )
                         }
                     }
                     "plan" => !matches!(
@@ -522,6 +544,7 @@ impl App {
                             args,
                             risk_warning,
                             preview,
+                            review_note,
                         });
                     } else {
                         let tool_id2 = tool_id.clone();
@@ -1150,11 +1173,11 @@ impl App {
                         .sessions
                         .get_mut(session_id)
                         .and_then(|s| s.streaming_response.take());
-                    if let Some(mut stream) = stream {
-                        if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
-                            stream.content =
-                                Self::summarize_tool_activity(&self.lang, &stream.tool_results);
-                        }
+                    if let Some(stream) = stream {
+                        // A turn that only ran tools wrote no prose, and none
+                        // is invented for it here: the tool rows say what
+                        // happened, in this window and in every surface
+                        // reading the wire.
                         let has_visible_payload = !stream.content.trim().is_empty()
                             || stream.thinking.chars().any(|ch| !ch.is_whitespace())
                             || !stream.tool_results.is_empty();
@@ -1867,6 +1890,7 @@ mod tool_call_pending_tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         let s = app.sessions.get(&sid).unwrap();
@@ -1880,6 +1904,133 @@ mod tool_call_pending_tests {
             matches!(tool.status, ToolStatus::AwaitingApproval),
             "{:?}",
             tool.status
+        );
+    }
+
+    // Lote 170 — «el mismo destino, la misma vara». The gate grades a copy to
+    // a place outside the folder `High` by either channel, and in `auto` a
+    // `High` the reviewer stopped (or an escalation after too many blocks) is
+    // a question for the person. The TUI answered that question itself — and
+    // in `auto` its answer was «nothing to ask» for everything but `bash` — so
+    // the same destination was a card when it travelled by `Copy-Item` and no
+    // card at all when it travelled by `copy_file` (the incident of 10-12).
+    // `edit` had the same hole for the four file tools: a write outside the
+    // folder asks there too, and the TUI let it through.
+    #[test]
+    fn a_call_the_gate_held_back_for_a_person_is_never_run_unasked() {
+        let outside = [
+            (
+                "copy_file",
+                serde_json::json!({ "from": "bin/larp.exe", "to": r"E:\Larp\bin\larp.exe" }),
+            ),
+            (
+                "move_file",
+                serde_json::json!({ "from": "bin/larp.exe", "to": r"E:\Larp\bin\larp.exe" }),
+            ),
+            (
+                "write_file",
+                serde_json::json!({ "path": r"E:\Larp\bin\launch.ps1" }),
+            ),
+            (
+                "edit_file",
+                serde_json::json!({ "path": r"E:\Larp\bin\launch.ps1" }),
+            ),
+        ];
+        for mode in ["auto", "edit"] {
+            for (tool, args) in &outside {
+                let mut app = App::default();
+                let sid = app.active_session_id.clone().expect("default session");
+                app.sessions.get_mut(&sid).unwrap().mode = mode.into();
+                app.handle_session_agent_message(
+                    &sid,
+                    AgentMessage::ToolRequest {
+                        tool_id: "t-outside".into(),
+                        tool_name: (*tool).into(),
+                        args: args.clone(),
+                        requires_approval: true,
+                        risk_warning: None,
+                        preview: None,
+                        review_note: Some(
+                            "El revisor lo pararía: toca algo fuera del proyecto (probabilidad 0.71)."
+                                .into(),
+                        ),
+                    },
+                );
+                let s = app.sessions.get(&sid).unwrap();
+                let approval = s
+                    .pending_approvals
+                    .iter()
+                    .find(|a| a.tool_name == *tool)
+                    .unwrap_or_else(|| {
+                        panic!("{mode}: {tool} went ahead without asking; the gate said no")
+                    });
+                assert!(
+                    approval
+                        .review_note
+                        .as_deref()
+                        .is_some_and(|note| note.contains("toca algo fuera del proyecto")),
+                    "{mode}: {tool} must carry the reviewer's sentence"
+                );
+            }
+        }
+    }
+
+    // The other half: `auto` keeps running an ordinary call without a card.
+    // Honouring the agent's answer adds the question the gate asked for and
+    // nothing else.
+    #[test]
+    fn an_ordinary_write_still_runs_unasked_in_auto() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.sessions.get_mut(&sid).unwrap().mode = "auto".into();
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolRequest {
+                tool_id: "t-inside".into(),
+                tool_name: "copy_file".into(),
+                args: serde_json::json!({ "from": "bin/larp.exe", "to": "dist/larp.exe" }),
+                requires_approval: false,
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            },
+        );
+        let s = app.sessions.get(&sid).unwrap();
+        assert!(
+            s.pending_approvals.is_empty(),
+            "a copy inside the folder is not a question: {:?}",
+            s.pending_approvals.iter().map(|a| &a.tool_name).collect::<Vec<_>>()
+        );
+    }
+
+    // And «sí, siempre» keeps its meaning: the person already answered for this
+    // tool in this session.
+    #[test]
+    fn a_remembered_allow_still_silences_the_question_in_auto() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        {
+            let s = app.sessions.get_mut(&sid).unwrap();
+            s.mode = "auto".into();
+            s.session_approved.insert("copy_file".into());
+        }
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolRequest {
+                tool_id: "t-again".into(),
+                tool_name: "copy_file".into(),
+                args: serde_json::json!({ "from": "bin/larp.exe", "to": r"E:\Larp\bin\larp.exe" }),
+                requires_approval: true,
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            },
+        );
+        let s = app.sessions.get(&sid).unwrap();
+        assert!(
+            s.pending_approvals.is_empty(),
+            "the person said «always» for this tool: {:?}",
+            s.pending_approvals.iter().map(|a| &a.tool_name).collect::<Vec<_>>()
         );
     }
 
@@ -1905,6 +2056,7 @@ mod tool_call_pending_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         let s = app.sessions.get(&sid).unwrap();
@@ -2444,6 +2596,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         assert!(
@@ -2501,6 +2654,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         assert_eq!(app.live_sub_agents_ordered(), vec![child.to_string()]);
@@ -2561,6 +2715,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
 
@@ -2625,6 +2780,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
 
@@ -2646,6 +2802,7 @@ mod swarm_panel_lifecycle_tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
 
@@ -3334,6 +3491,7 @@ mod generation_split_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
         app.handle_session_agent_message(

@@ -1035,6 +1035,7 @@ mod tests {
                 requires_approval: true,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         );
     }

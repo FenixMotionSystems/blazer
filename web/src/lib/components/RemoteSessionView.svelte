@@ -77,14 +77,21 @@
 
     <div class="remote-titles">
       <div class="remote-title"><MarqueeText text={view?.title || copy.remoteListLabel} /></div>
+      <!-- One line, in this order: where the work is, what it is doing, and
+           which model it is on. The state keeps its room at 360 px; the
+           computer and the model give theirs up with an ellipsis. -->
       <div class="remote-sub">
         <span class="sess-dot {remoteStateDotClass(presence)}"></span>
-        <span class="remote-machine">{view?.machine || '—'}</span>
+        <span class="remote-machine" title={view?.machine ?? ''}>{view?.machine || '—'}</span>
         <span class="remote-dot">·</span>
         <span class="remote-state">{copy[remoteStateLabelKey(presence)]}</span>
+        {#if view?.model}
+          <span class="remote-dot remote-model-sep">·</span>
+          <span class="remote-model" title={view.model}>{view.model}</span>
+        {/if}
         {#if view?.workspace}
           <span class="remote-dot remote-path-sep">·</span>
-          <span class="remote-path">{view.workspace}</span>
+          <span class="remote-path" title={view.workspace}>{view.workspace}</span>
         {/if}
       </div>
     </div>
@@ -173,7 +180,11 @@
     font-weight: 600;
     color: var(--text);
     overflow: hidden;
+    white-space: nowrap;
   }
+  /* One line that never grows past its box: the pieces that may be cut say so
+     with an ellipsis, and the state — the one thing a phone is being held for —
+     keeps its width. */
   .remote-sub {
     display: flex;
     align-items: center;
@@ -182,15 +193,28 @@
     margin-top: 2px;
     font-size: 11px;
     color: var(--text-3);
+    overflow: hidden;
   }
   .remote-sub .sess-dot { flex-shrink: 0; }
-  .remote-machine { color: var(--text-2); white-space: nowrap; }
-  .remote-dot { color: var(--text-3); }
-  .remote-state { white-space: nowrap; }
+  /* Where the work is and what it is doing are always whole; the model and the
+     computer give way, each down to a stub, because a phone can live without
+     reading either in full but not without seeing that they are there. */
+  .remote-machine {
+    color: var(--text-2);
+    white-space: nowrap;
+    min-width: 3em;
+  }
+  .remote-dot { color: var(--text-3); flex-shrink: 0; }
+  .remote-state { white-space: nowrap; flex-shrink: 0; }
+  .remote-machine,
+  .remote-model,
   .remote-path {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+  .remote-model { font-variant-numeric: tabular-nums; min-width: 5.5em; }
+  .remote-path {
     direction: rtl;
     text-align: left;
   }
@@ -213,14 +237,20 @@
     flex-shrink: 0;
   }
   .remote-mode-label { font-size: 11px; color: var(--text-3); }
+  /* A short pill, never a dropdown that spills over the title: the name of the
+     mode is the whole of it, so it costs the header the width of one word. */
   .remote-mode-select {
     font-family: inherit;
-    font-size: 12px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
     color: var(--text);
     background: var(--surface-2);
     border: 1px solid var(--border);
-    border-radius: var(--r-sm);
-    padding: 4px 6px;
+    border-radius: 999px;
+    padding: 3px 8px;
+    max-width: 7.5em;
     cursor: pointer;
   }
   .remote-mode-select:disabled { opacity: 0.5; cursor: default; }
@@ -236,11 +266,26 @@
 
   .remote-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
+  /* A phone in portrait: 360 px wide. The icon goes (the title says where the
+     work is anyway), the path goes, and what is left is one row of title plus
+     the pill, and one row of computer · state · model that cannot overlap
+     anything because every piece is cut, not pushed. */
   @media (max-width: 768px) {
     .remote-topbar { padding: 8px 10px; gap: 8px; }
     .remote-mode-label { display: none; }
     .remote-path, .remote-path-sep { display: none; }
     .remote-title { font-size: 13px; }
+  }
+  @media (max-width: 480px) {
+    .remote-icon { display: none; }
+    .remote-close { width: 24px; height: 24px; }
+    .remote-mode-select { font-size: 10.5px; padding: 3px 7px; }
+    /* A little smaller buys each of the three pieces a readable stub: the
+       computer's name and the model both end in an ellipsis, never in a
+       single letter. */
+    .remote-sub { font-size: 10.5px; gap: 4px; }
+    .remote-machine { min-width: 4.5em; }
+    .remote-model { min-width: 4.5em; }
   }
   @media (prefers-reduced-motion: reduce) {
     :global(.dot-accent) { animation: none; }

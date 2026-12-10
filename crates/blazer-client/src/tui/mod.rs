@@ -3050,6 +3050,10 @@ impl App {
         if let Some(reviewer) = self.auto_reviewer() {
             builder = builder.action_reviewer(reviewer);
         }
+        // Lote 168 — this turn has somebody in front: the card is where a
+        // question goes, and the reviewer's block becomes one. Children of this
+        // turn are built elsewhere and never carry it.
+        builder = builder.person_present(true);
         if let Some(provider) = compaction_provider {
             builder = builder.compaction_provider(provider);
         }
@@ -4625,6 +4629,7 @@ mod swarm_panel_visibility_tests {
                 args: serde_json::json!({}),
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             });
         assert!(sub_agent_panel_is_live(&s));
         s.pending_approvals.clear();

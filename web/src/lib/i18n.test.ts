@@ -92,6 +92,9 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   // already uses for the models that produce them (`showAllModelsHint`).
   disabledRoute_ocr: 'OCR',
   disabledRoute_embeddings: 'embeddings',
+  // The header of the price column in the models modal: dollars per million
+  // tokens. A unit is not translated (lot 172).
+  modelsColumnPrice: '$ / M',
 };
 
 /** Keys whose Spanish value is still the English copy and are not justified. */

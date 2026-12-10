@@ -151,6 +151,7 @@ impl Agent {
                 requires_approval: gate.requires_approval,
                 risk_warning: gate.risk_warning.clone(),
                 preview: None,
+                review_note: gate.review_note.clone(),
             })
             .await;
         if gate.requires_approval {
@@ -165,7 +166,12 @@ impl Agent {
                     return outcome;
                 }
                 Ok(ToolApprovalDecision::Rejected) => {
-                    let reason = "the person rejected this call".to_string();
+                    // Lote 168 — when the card was the reviewer's block, a «no»
+                    // answers with the reviewer's own words.
+                    let reason = gate
+                        .review_refusal
+                        .clone()
+                        .unwrap_or_else(|| "the person rejected this call".to_string());
                     self.announce_script_call(tool_id, &call.name, &Err(reason.clone()))
                         .await;
                     return Err(reason);

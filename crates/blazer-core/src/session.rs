@@ -3422,6 +3422,7 @@ fn protocol_session_from_entries(
             machine: None,
             connected: None,
             state: None,
+            model: None,
         },
         messages,
     )

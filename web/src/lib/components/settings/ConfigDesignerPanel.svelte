@@ -416,7 +416,10 @@
     border: 1px solid var(--border, #2a2f3a);
     border-radius: 14px;
     width: min(1180px, 100%);
+    /* `dvh`, not `vh`: with the browser bar inside `vh`, the panel runs off
+       the top and the bottom on a phone (lot 172). */
     height: min(88vh, 900px);
+    height: min(88dvh, 900px);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -642,6 +645,7 @@
     }
     .designer-panel {
       height: 100vh;
+      height: 100dvh;
       border-radius: 0;
     }
     .designer-body {

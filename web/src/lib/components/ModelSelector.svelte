@@ -1,5 +1,6 @@
 <script lang="ts">
   import { portal } from '$lib/actions/portal';
+  import { edgeFade } from '$lib/actions/edgeFade';
   import { formatModelLabel } from '$lib/modelLabel';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
@@ -25,7 +26,7 @@
     return [
       formatModelLabel(row.id) !== row.id ? row.id : '',
       showFavs ? row.providerLabel ?? '' : '',
-      row.source ? `datos de ${row.source}` : '',
+      row.source ? copy.modelsDataFrom.replace('{source}', row.source) : '',
     ].filter(Boolean).join(' · ');
   }
   // Las dos prisas del modal (recargar la lista, aplicar un modelo) y su nota
@@ -451,14 +452,17 @@
         </div>
 
         <div class="selector-body">
-          <nav class="prov-col" class:is-focus={providerHighlight} aria-label="Proveedores">
+          <!-- On a phone this is a row that scrolls sideways: with no edge
+               gradient, «ChatGPT (suscripción)» and «Gra…» showed up clipped
+               and nothing said there was more behind (lot 172). -->
+          <nav class="prov-col" class:is-focus={providerHighlight} aria-label={copy.modelsProvidersNav} use:edgeFade>
             <button
               class="prov-tab"
               class:is-active={showFavs}
               type="button"
               onclick={() => { showFavs = true; }}
             >
-              <span class="prov-star">★</span><span class="prov-name">Favoritos</span>
+              <span class="prov-star">★</span><span class="prov-name">{copy.modelsFavoritesTab}</span>
               <span class="prov-count">{favRows.length}</span>
             </button>
             {#each providerTabs as tab (tab.id)}
@@ -480,8 +484,8 @@
               <input
                 class="selector-search"
                 bind:value={filter}
-                placeholder="Buscar por nombre o capacidad: visión, herramientas, audio…"
-                aria-label="Buscar modelos"
+                placeholder={copy.modelsSearchPlaceholder}
+                aria-label={copy.modelsSearchAria}
                 spellcheck="false"
               />
               <button
@@ -527,12 +531,12 @@
               </div>
             {/if}
 
-            <div class="selector-list" role="list" aria-label="Modelos">
+            <div class="selector-list" role="list" aria-label={copy.modelsListAria}>
               <div class="trow thead">
-                <span>Modelo</span>
-                <span>Capacidades</span>
-                <span>Contexto</span>
-                <span title="Precio por millón de tokens: entrada / salida">$ / M</span>
+                <span>{copy.modelsColumnModel}</span>
+                <span>{copy.modelsColumnCaps}</span>
+                <span>{copy.modelsColumnContext}</span>
+                <span title={copy.modelsPriceHint}>{copy.modelsColumnPrice}</span>
                 <span></span>
               </div>
               {#if visibleRows.length > 0}
@@ -568,16 +572,16 @@
                           </svg>
                         </span>
                       {:else}
-                        <span class="cap-none" title="Sin datos de capacidades">—</span>
+                        <span class="cap-none" title={copy.modelsNoCaps}>—</span>
                       {/each}
                     </div>
                     <div
                       class="cell-ctx"
                       class:is-unknown-window={row.contextUnknown}
-                      data-label="Contexto"
+                      data-label={copy.modelsColumnContext}
                       title={row.contextUnknown ? copy.contextUnknownTitle : ''}
                     >{formatContext(row.context)}</div>
-                    <div class="cell-price" class:is-unknown={!row.price} data-label="Precio" title={row.price ? 'Entrada / salida por millón de tokens' : 'Precio desconocido'}>{row.price ? formatPrice(row.price) : '—'}</div>
+                    <div class="cell-price" class:is-unknown={!row.price} data-label={copy.modelsPriceLabel} title={row.price ? copy.modelsPriceCell : copy.modelsPriceUnknown}>{row.price ? formatPrice(row.price) : '—'}</div>
                     <div class="cell-star">
                       {#if favRef}
                         <button
@@ -585,8 +589,8 @@
                           class:is-on={faved}
                           type="button"
                           aria-pressed={faved}
-                          aria-label={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
-                          title={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
+                          aria-label={faved ? copy.modelsFavoriteRemove : copy.modelsFavoriteAdd}
+                          title={faved ? copy.modelsFavoriteRemove : copy.modelsFavoriteAdd}
                           onclick={(e) => { e.stopPropagation(); toggleFavoriteModel(favRef); }}
                         >{faved ? '★' : '☆'}</button>
                       {/if}
@@ -594,7 +598,7 @@
                   </div>
                 {/each}
               {:else if showFavs && favRows.length === 0}
-                <div class="empty-state">Aún no hay favoritos. Marca la estrella de un modelo para tenerlo aquí.</div>
+                <div class="empty-state">{copy.modelsFavoritesEmpty}</div>
               {:else if baseRows.length > 0 && hiddenCount > 0 && !showAllModels && !filter.trim()}
                 <div class="empty-state">{copy.noChatModels.replace('{count}', String(hiddenCount))}</div>
               {:else if baseRows.length > 0}
@@ -772,7 +776,13 @@
      inside it, so the footer can never be pushed over the rows (it used to
      be — the body had no min-height:0 and the list kept its own 42vh). */
   width: min(940px, calc(100vw - 32px));
+  /* `dvh`: the window you can see. With `vh` an 88vh modal is taller than a
+     phone screen (the browser bar counts as `vh`) and the title and the footer
+     went off the top and the bottom (lot 172). The `vh` line stays for a
+     browser that does not know `dvh`. */
   height: min(88vh, 680px);
+  height: min(88dvh, 680px);
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1309,13 +1319,20 @@
 
 @media (max-width: 840px) {
   .selector-overlay { padding: 14px; }
-  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; height: 92vh; }
+  /* `dvh`, not `vh`: on a phone, 92vh with the browser bar inside leaves the
+     modal taller than the screen and eats the header and the footer. With
+     `max-height: 100%` it never outgrows the veil either, whatever its air. */
+  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; height: 92vh; height: 92dvh; max-height: 100%; }
   .selector-title { font-size: 18px; }
   .selector-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   /* Proveedores como pestañas en una fila que se desplaza dentro de su caja. */
   .prov-col { flex-direction: row; max-height: none; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
   .prov-tab { width: auto; flex: none; white-space: nowrap; }
-  .prov-name { flex: none; max-width: 160px; }
+  /* 128 px, not 160: with the tab at full width not one pixel of the next one
+     stayed in sight, so the row looked like it ended there. At 128 the next
+     tab peeks out just enough to be half readable, and the edge gradient
+     (edgeFade) finishes the hint that there is more (lot 172). */
+  .prov-name { flex: none; max-width: 128px; }
   .thead { display: none; }
   .trow {
     grid-template-columns: minmax(0, 1fr) auto auto 34px;
@@ -1368,6 +1385,12 @@
   .cap-none { visibility: hidden; }
   .selector-body { grid-template-rows: auto minmax(0, 1fr); }
   .selector-foot { flex-wrap: wrap; gap: 10px; }
+  /* The effort label («Esfuerzo de razonamiento», 153 px) and its 152 px
+     selector do not fit side by side in a phone footer: the row measured 315
+     in a 302 box and the selector ran out of the modal on the right. It gives
+     up width instead of overflowing (lot 172). */
+  .effort-row { flex: 1 1 100%; }
+  .effort-select-wrap { flex: 1 1 120px; min-width: 96px; }
   .manual-row { flex-basis: 100%; }
   .manual-label { display: none; }
   .refresh-btn,
