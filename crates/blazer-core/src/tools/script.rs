@@ -160,12 +160,13 @@ pub fn start(
     code: String,
     tools: Vec<String>,
     limits: Limits,
+    stop: tokio_util::sync::CancellationToken,
 ) -> (
     tokio::task::JoinHandle<Outcome>,
     mpsc::Receiver<ScriptRequest>,
 ) {
     let (tx, rx) = mpsc::channel::<ScriptRequest>(4);
-    let task = tokio::task::spawn_blocking(move || run_blocking(code, tools, limits, tx));
+    let task = tokio::task::spawn_blocking(move || run_blocking(code, tools, limits, tx, stop));
     (task, rx)
 }
 
@@ -180,6 +181,10 @@ struct Engine {
     late: AtomicBool,
     /// The caller is gone or the turn was cancelled: stop.
     cancelled: AtomicBool,
+    /// The turn's own stop, as a token: a script that never awaits still has to
+    /// end when the person stops the turn, and its thread is not reachable any
+    /// other way (see `should_interrupt`).
+    stop: tokio_util::sync::CancellationToken,
     deadline: Instant,
     timeout: Duration,
     stdout: std::sync::Mutex<Vec<String>>,
@@ -188,6 +193,12 @@ struct Engine {
 
 impl Engine {
     fn should_interrupt(&self) -> bool {
+        // The turn's stop comes first: it is the person's, and it must be read
+        // as a stop and not as a script that ran too long.
+        if self.stop.is_cancelled() {
+            self.cancelled.store(true, Ordering::Relaxed);
+            return true;
+        }
         if self.cancelled.load(Ordering::Relaxed) {
             return true;
         }
@@ -228,6 +239,7 @@ fn run_blocking(
     tools: Vec<String>,
     limits: Limits,
     tx: mpsc::Sender<ScriptRequest>,
+    stop: tokio_util::sync::CancellationToken,
 ) -> Outcome {
     let engine = Arc::new(Engine {
         calls_made: AtomicUsize::new(0),
@@ -235,6 +247,7 @@ fn run_blocking(
         over_the_cap: AtomicBool::new(false),
         late: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
+        stop,
         deadline: Instant::now() + limits.timeout,
         timeout: limits.timeout,
         stdout: std::sync::Mutex::new(Vec::new()),
@@ -654,6 +667,7 @@ mod tests {
             code.to_string(),
             tools.iter().map(|tool| tool.to_string()).collect(),
             limits,
+            tokio_util::sync::CancellationToken::new(),
         );
         let mut task = task;
         loop {

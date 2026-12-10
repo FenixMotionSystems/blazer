@@ -793,6 +793,46 @@ pub(super) fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Opti
     }
 }
 
+/// Wait for a blocking child to answer, or for the turn that asked for it to
+/// stop.
+///
+/// A `sub_agent` call is a wait like `wait_task`'s: the child's turn can take
+/// minutes. The stop ends the wait AND the child — a child left running with
+/// nobody reading it is work nobody will ever see — and answers `true`, so the
+/// caller can close the call without a result (`lote 179`, the 10-12 report).
+pub(super) async fn wait_for_a_blocking_child(
+    child_rx: &mut tokio::sync::mpsc::Receiver<AgentMessage>,
+    bridge_tx: Option<&tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
+    session_id: &str,
+    stop: &tokio_util::sync::CancellationToken,
+    child: &tokio_util::sync::CancellationToken,
+    last_msg: &mut String,
+) -> bool {
+    loop {
+        tokio::select! {
+            // The person's stop comes first: an answer that landed at the same
+            // moment must not be read as one they are waiting for.
+            biased;
+            _ = stop.cancelled() => {
+                child.cancel();
+                return true;
+            }
+            message = child_rx.recv() => {
+                let Some(message) = message else {
+                    return false;
+                };
+                if let Some(tx) = bridge_tx {
+                    let _ = tx.send((session_id.to_string(), message.clone()));
+                }
+                if let Some(failure) = fold_subagent_result(last_msg, &message) {
+                    *last_msg = failure;
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1417,5 +1457,35 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "bash");
         assert_eq!(parsed[0].arguments["command"], "ls -la");
+    }
+
+    /// A blocking `sub_agent` waited on a child that may take minutes, and the
+    /// stop could not reach the wait: the parent's turn outlived the person's
+    /// Esc. The wait now ends with the token, and the child with it — a child
+    /// left running is work nobody will read.
+    #[tokio::test]
+    async fn a_blocking_child_wait_ends_with_the_turn() {
+        let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(8);
+        // The child holds its channel open and says nothing: a turn in flight.
+        let _open = child_tx;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let child = tokio_util::sync::CancellationToken::new();
+        let (trigger, child_seen) = (stop.clone(), child.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let mut said = String::new();
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_for_a_blocking_child(&mut child_rx, None, "child-1", &stop, &child, &mut said),
+        )
+        .await
+        .expect("the stop has to end the wait");
+        assert!(stopped, "the stop is what ended it");
+        assert!(
+            child_seen.is_cancelled(),
+            "the child is told too, so nothing keeps running behind the stop"
+        );
     }
 }

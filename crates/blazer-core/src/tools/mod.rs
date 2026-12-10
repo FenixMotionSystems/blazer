@@ -781,6 +781,44 @@ fn cut_arguments(args: &serde_json::Value) -> anyhow::Error {
     )
 }
 
+/// What the model reads when the turn's stop took the call with it.
+///
+/// It says what happened and nothing else: a stop is the person's decision, not
+/// a failure of the tool, and the model must not go looking for a bug in it.
+const STOPPED_WITH_THE_TURN: &str = "Stopped: the turn was interrupted while this call was \
+     running, so it was cut short and has no result.";
+
+/// How a tool takes the end of its turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolStop {
+    /// Dropping its future IS the stop: the socket closes, the handle is
+    /// released, nothing is left running behind. Almost every tool is here.
+    AtOnce,
+    /// It stops itself, and only it knows how: `bash` and `git` own the process
+    /// tree they started and kill it before answering, and `workspace_exec` a
+    /// sandbox. Dropping them halfway would leave the command running with
+    /// nobody left to stop it.
+    InItsOwnHands,
+    /// It cannot be stopped: the request is already out — a paid generation, a
+    /// video that will land on disk whatever happens here. Its answer is kept
+    /// out of the session instead (see the stop door in the agent's run loop),
+    /// so a call the person cancelled never writes into the next turn.
+    AlreadyOut,
+}
+
+/// What stopping the turn may do to this tool.
+fn tool_stop(tool: &ToolType) -> ToolStop {
+    match tool {
+        ToolType::Bash | ToolType::Git | ToolType::WorkspaceExec => ToolStop::InItsOwnHands,
+        // `wait_task` stops itself too, and its answer is the one worth having:
+        // the task is left RUNNING and the model is told so (`7f362713`). Cut
+        // from the outside, that sentence would be lost.
+        ToolType::WaitTask => ToolStop::InItsOwnHands,
+        ToolType::GenerateImage | ToolType::GenerateVideo => ToolStop::AlreadyOut,
+        _ => ToolStop::AtOnce,
+    }
+}
+
 /// What a panic said, as one line for a log and for the model.
 ///
 /// `panic!` carries either a `&str` or a `String`; anything else is a payload
@@ -2073,21 +2111,37 @@ impl ToolExecutor {
     > {
         Box::pin(async move {
             let name = tool.name().to_string();
-            let run = std::panic::AssertUnwindSafe(self.execute_unprotected(tool, args, cancel));
-            match futures::FutureExt::catch_unwind(run).await {
-                Ok(result) => result,
-                Err(payload) => {
-                    let detail = panic_text(&payload);
-                    tracing::error!(
-                        tool = %name,
-                        "the tool panicked; it goes back to the model as a failed result: {detail}"
-                    );
-                    Err(anyhow::anyhow!(
-                        "la herramienta falló internamente: {detail}. / the tool failed \
-                         internally: {detail}. Nothing was left half-done that a retry cannot \
-                         finish; say what you were doing and try another way."
-                    ))
+            // What this tool may be left halfway through (see `tool_stop`).
+            let stop = tool_stop(&tool);
+            let turn_token = cancel.clone();
+            let work = async move {
+                let run =
+                    std::panic::AssertUnwindSafe(self.execute_unprotected(tool, args, cancel));
+                match futures::FutureExt::catch_unwind(run).await {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let detail = panic_text(&payload);
+                        tracing::error!(
+                            tool = %name,
+                            "the tool panicked; it goes back to the model as a failed result: {detail}"
+                        );
+                        Err(anyhow::anyhow!(
+                            "la herramienta falló internamente: {detail}. / the tool failed \
+                             internally: {detail}. Nothing was left half-done that a retry cannot \
+                             finish; say what you were doing and try another way."
+                        ))
+                    }
                 }
+            };
+            let Some(turn_token) = turn_token.filter(|_| stop == ToolStop::AtOnce) else {
+                return work.await;
+            };
+            tokio::select! {
+                // The stop wins over a poll already in flight: a token that has
+                // fired never starts the work at all.
+                biased;
+                _ = turn_token.cancelled() => Err(anyhow::anyhow!(STOPPED_WITH_THE_TURN)),
+                result = work => result,
             }
         })
     }
@@ -5557,5 +5611,99 @@ mod args_not_an_object_tests {
                 let _ = resolve_local_args(&tool, &args, Some(&root));
             }
         }
+    }
+}
+
+/// A stop has to end the call, not only the turn.
+///
+/// `wait_task` learned it first (10-12): it waited its ten minutes in a turn the
+/// person had left, and its late answer landed in the next one. The same hole
+/// was under every other long call — a `web_fetch` against a server that does
+/// not answer, a connector forwarded to the server, an MCP request — because the
+/// token reached only the tools that remembered to look at it.
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// A server that takes the connection and never answers: what a stop has to
+    /// be able to walk away from.
+    async fn a_server_that_never_answers() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            // Nothing else: the request is in and the answer never comes.
+            std::future::pending::<()>().await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// The turn's stop, sent 200 ms in, and the sentence the model gets back.
+    /// The call outliving the stop is the failure, so the wait is bounded.
+    async fn stopped_after_200ms(
+        executor: &ToolExecutor,
+        tool: ToolType,
+        args: serde_json::Value,
+    ) -> String {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let called = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            executor.execute_with_cancel(tool, args, Some(cancel)),
+        )
+        .await
+        .expect("the stop must end the call");
+        match called {
+            Ok(result) => result.output,
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// `web_fetch` in server mode: the request is out and the server never
+    /// answers. Nothing in that path looked at the turn's token, so the call sat
+    /// there while the person had already started another turn.
+    #[tokio::test]
+    async fn web_fetch_stops_when_the_turn_does() {
+        let base = a_server_that_never_answers().await;
+        let executor = ToolExecutor::new();
+        executor.set_server_tool_base_url(Some(base));
+        let said = stopped_after_200ms(
+            &executor,
+            ToolType::WebFetch,
+            serde_json::json!({ "url": "https://example.com/lento" }),
+        )
+        .await;
+        assert!(
+            said.to_lowercase().contains("stop"),
+            "the call has to say it was stopped, and instead said: {said}"
+        );
+    }
+
+    /// A connector is the same door (`/api/tools/execute`), so it stops with the
+    /// turn as well: `web_fetch`, `github_read`, `mail_read` and the rest share
+    /// `execute_server_side_via_remote`.
+    #[cfg(feature = "extras")]
+    #[tokio::test]
+    async fn a_connector_call_stops_the_same_way_as_a_fetch() {
+        let base = a_server_that_never_answers().await;
+        let executor = ToolExecutor::new();
+        executor.set_server_tool_base_url(Some(base));
+        let said = stopped_after_200ms(
+            &executor,
+            ToolType::StorageRead,
+            serde_json::json!({ "key": "notas.txt" }),
+        )
+        .await;
+        assert!(
+            said.to_lowercase().contains("stop"),
+            "the connector has to say it was stopped, and instead said: {said}"
+        );
     }
 }

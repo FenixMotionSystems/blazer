@@ -37,6 +37,16 @@ pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la sa
 pub(crate) const STOPPED_BEFORE_START_MARK: &str =
     "_[Turno detenido antes de empezar: el modelo no llegó a responder. Vuelve a enviar el mensaje.]_";
 
+/// What a call the stop took with it answers, in the turn's wire only.
+///
+/// A native turn may not end in a call without a result: the next request would
+/// be refused. The call already has its row in the turn the person stopped, and
+/// nothing of it reaches the screen or the session file, so this sentence is
+/// read by the model as the result of a call the person cancelled.
+pub(crate) const STOPPED_WITH_THE_TURN_NOTE: &str =
+    "Not run: the turn was interrupted while this call was running, so it was cut short and was \
+     not waited for.";
+
 /// Why a `/goal` check could not run: a goal is judged on a project's files
 /// and its own diff, and this session has no folder.
 ///
@@ -3700,12 +3710,16 @@ impl Agent {
                         if let Some(mcp) = &self.mcp_executor {
                             match self.resolve_mcp_call(&call.arguments) {
                                 Ok(resolved) => {
+                                    // The call's own token, not the turn's: Esc
+                                    // cancels this one, and a server that never
+                                    // answers must not keep the turn alive after
+                                    // the person has left it (lote 179).
                                     crate::tools::mcp_job::run_mcp_call(
                                         mcp.clone(),
                                         resolved.server_name,
                                         resolved.tool_name,
                                         resolved.arguments,
-                                        &self.turn_token,
+                                        &tool_cancel,
                                         Some(&self.tool_injection_tx),
                                     )
                                     .await
@@ -3973,6 +3987,41 @@ impl Agent {
                     };
 
                     self.current_tool_cancel = None;
+
+                    // The stop that landed while this call ran takes the call
+                    // with it. The person has left the turn and the next one may
+                    // already have begun — a new agent, over the same session
+                    // file — so nothing of this call goes in: no row, no result
+                    // on the screen, no tool log, no post-tool hook. A result
+                    // written now lands inside that next turn, which is what
+                    // broke the session on 10-12.
+                    //
+                    // The turn's wire still has to be whole: a call without a
+                    // result is a request the provider refuses, and
+                    // `finish_wire_turn` writes that wire for this turn. So the
+                    // calls this door takes get their "not run" answer in the
+                    // wire alone, named by the list the model was given.
+                    if self.cancel.is_cancelled() || self.turn_pause_reason.is_some() {
+                        if native {
+                            for undone in effective_native_calls.iter().skip(call_index) {
+                                self.native_turn_tail.push(ChatMessage::tool_result(
+                                    &undone.id,
+                                    STOPPED_WITH_THE_TURN_NOTE,
+                                ));
+                            }
+                        }
+                        // A closed CHILD still hands over what the close
+                        // resolved — the typed `Closed` of an ask it had
+                        // open — because its transcript is where that
+                        // resolution belongs (see the same door below). The
+                        // main agent writes nothing: its host asked for the
+                        // stop and is the one that shows it.
+                        if self.is_subagent {
+                            self.drain_durable_events();
+                        }
+                        let _ = self.set_state(AgentState::Idle).await;
+                        return Ok(());
+                    }
                     // The guide for a tool used for the first time, and for the
                     // tools a `tool_search` has just introduced. Both go down
                     // the tail as reminders: the system prompt is the session's
@@ -20701,7 +20750,7 @@ mod stopped_turn_tests {
     use super::*;
     use crate::session::{SessionEntry, SessionStore};
     use crate::test_support::blazer_home_guard;
-    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+    use blazer_common::llm::{ChatInput, LlmHealth, NativeToolCall, StreamEvent};
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
@@ -20931,6 +20980,246 @@ mod stopped_turn_tests {
         );
     }
 
+    /// A stop that lands while a tool runs takes the call with it.
+    ///
+    /// 10-12: the turn was stopped inside a long call, the call answered
+    /// minutes later, and its row was written into a session where the next turn
+    /// had already begun. The person's new turn grew a result for a call it
+    /// never made. Nothing of a stopped call goes in now — not the row, not the
+    /// result on the screen — and the turn ends when the stop does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_inside_a_tool_writes_nothing_of_that_call() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        // A command that says it started and then does not end on its own.
+        let started = dir.path().join("empezó");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "s1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({
+                        "command": format!("touch {} && sleep 30", started.display()),
+                    }),
+                }]),
+                done(),
+            ],
+            // If the loop goes back to the model after the stop, this is what
+            // it would answer, and the test counts the calls.
+            vec![
+                StreamEvent::Token {
+                    content: "no debería llegar".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("stopped-inside-a-tool".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let stopper = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !started.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the command never started"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            host_tx.send(HostMessage::Cancel).expect("cancel send");
+        };
+        let turn = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            agent.run_with_images("duerme un rato".into(), vec![]),
+        );
+        let (turn, ()) = tokio::join!(turn, stopper);
+        turn.expect("the stop has to end the turn, not leave it inside the tool")
+            .expect("a stopped turn is not an error");
+
+        let store = SessionStore::new_in_dir(dir.path(), "stopped-inside-a-tool").unwrap();
+        let entries = store.load().unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::ToolCall { .. })),
+            "a call the stop took with it leaves no row: {entries:#?}"
+        );
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a stopped turn must not go back to the model"
+        );
+        let mut completed = Vec::new();
+        while let Ok(message) = event_rx.try_recv() {
+            if let AgentMessage::ToolCompleted { tool_id, .. } = message {
+                completed.push(tool_id);
+            }
+        }
+        assert!(
+            completed.is_empty(),
+            "the stopped call never reports a result: {completed:?}"
+        );
+    }
+
+    /// `run_script` runs JavaScript of the model's own writing, with a budget of
+    /// ten minutes, and every call it makes was handed the PAUSE token. Esc
+    /// cancels the call's own token, so a script that was waiting on a command
+    /// outlived the turn it belonged to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_script_stops_when_the_turn_does() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "r1".into(),
+                    name: "run_script".into(),
+                    // A command that does not end soon, called from inside the
+                    // script: the half of the stop that was missing.
+                    arguments: serde_json::json!({
+                        "code": "await bash({ command: 'sleep 5' });",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "no debería llegar".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("stopped-inside-a-script".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .session_tools(crate::tools::SessionTools {
+                run_script: true,
+                ..crate::tools::SessionTools::CLOSED
+            })
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let stopper = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            host_tx.send(HostMessage::Cancel).expect("cancel send");
+        };
+        let turn = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            agent.run_with_images("lanza el guion".into(), vec![]),
+        );
+        let (turn, ()) = tokio::join!(turn, stopper);
+        turn.expect("the stop has to cut the script's own call, not wait it out")
+            .expect("a stopped turn is not an error");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a stopped turn must not go back to the model"
+        );
+    }
+
+    /// An MCP server that takes the call and never answers: someone else's
+    /// program, so the turn must not be able to wait on it for ever.
+    struct NeverAnswers;
+
+    #[async_trait::async_trait]
+    impl crate::agent::McpToolExecutor for NeverAnswers {
+        async fn call_mcp_tool(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            std::future::pending::<()>().await;
+            unreachable!("a call that never answers")
+        }
+
+        fn live_mcp_tools(&self) -> Option<Vec<crate::tools::search::McpToolEntry>> {
+            Some(vec![crate::tools::search::McpToolEntry {
+                server_name: "kicad".into(),
+                tool_name: "open_board".into(),
+                description: "abre un tablero".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                // A tool that says nothing about itself is the careful reading:
+                // asking is the default. Bypass mode answers yes here.
+                annotations: Default::default(),
+            }])
+        }
+    }
+
+    /// `mcp_call` waited on someone else's server with the PAUSE token, and Esc
+    /// cancels the call's own token: the stop reached every tool but this one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_call_stops_when_the_turn_does() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "m1".into(),
+                    name: "mcp_call".into(),
+                    arguments: serde_json::json!({
+                        "server_name": "kicad",
+                        "tool_name": "open_board",
+                        "arguments": {},
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "no debería llegar".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("stopped-inside-mcp".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .mcp_executor(Arc::new(NeverAnswers))
+            // The tool the model is offered comes from the hint: without it the
+            // batch is a nameless call and nothing runs.
+            .mcp_summary_hint("kicad: open_board".to_string())
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let stopper = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            host_tx.send(HostMessage::Cancel).expect("cancel send");
+        };
+        let turn = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            agent.run_with_images("abre el tablero".into(), vec![]),
+        );
+        let (turn, ()) = tokio::join!(turn, stopper);
+        turn.expect("the stop has to end the MCP call, not wait on the server")
+            .expect("a stopped turn is not an error");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a stopped turn must not go back to the model"
+        );
+    }
 }
 
 #[cfg(test)]

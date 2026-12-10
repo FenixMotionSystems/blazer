@@ -47,12 +47,33 @@ impl Agent {
             .map(|tool| tool.name().to_string())
             .collect();
 
-        let (task, mut calls) = script::start(code.to_string(), tools, Limits::default());
+        let (task, mut calls) = script::start(
+            code.to_string(),
+            tools,
+            Limits::default(),
+            // The call's own token: Esc cancels this one, and the script's
+            // thread — and every call it makes — has to end with the turn
+            // (lote 179).
+            self.current_tool_cancel.clone().unwrap_or_default(),
+        );
         let mut task = task;
         let mut answered = 0usize;
+        let stop = self.current_tool_cancel.clone().unwrap_or_default();
         let outcome = loop {
             tokio::select! {
                 biased;
+                _ = stop.cancelled() => {
+                    // The engine was told too (it holds the token), so its
+                    // thread ends at the next statement; it is dropped rather
+                    // than waited for, and the calls it still has queued are
+                    // nobody's to answer.
+                    drop(task);
+                    calls.close();
+                    break script::Outcome {
+                        error: Some("the script was stopped with the turn".to_string()),
+                        ..script::Outcome::default()
+                    };
+                }
                 finished = &mut task => {
                     break match finished {
                         Ok(outcome) => outcome,
@@ -193,7 +214,10 @@ impl Agent {
             }
         }
 
-        let cancel = self.turn_token.child_token();
+        // The call's own token, not the turn's: Esc, a steer and a pause all
+        // cancel this one, and a command a script started is a command the
+        // person stopped when they stopped the turn (lote 179).
+        let cancel = self.current_tool_cancel.clone().unwrap_or_default();
         let outcome = self
             .tool_executor
             .execute_with_cancel(tool.clone(), call.arguments.clone(), Some(cancel))

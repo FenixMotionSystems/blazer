@@ -70,7 +70,7 @@ use helpers::{
     is_model_internal_only_response, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
     repair_native_pairs, split_mcp_tool_reference, string_field, strip_model_internal_blocks,
-    text_protocol_view, tool_name_field,
+    text_protocol_view, tool_name_field, wait_for_a_blocking_child,
 };
 pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
@@ -6322,14 +6322,24 @@ impl Agent {
             });
             let mut last_msg = String::new();
             let bridge_tx = self.swarm_events_tx.clone();
-            while let Some(msg) = child_rx.recv().await {
-                if let Some(tx) = &bridge_tx {
-                    let _ = tx.send((session_id.clone(), msg.clone()));
-                }
-                if let Some(err) = fold_subagent_result(&mut last_msg, &msg) {
-                    last_msg = err;
-                    break;
-                }
+            // The wait ends with the turn: a child may take minutes, and Esc
+            // must not leave the parent inside it (lote 179).
+            let stopped = wait_for_a_blocking_child(
+                &mut child_rx,
+                bridge_tx.as_ref(),
+                &session_id,
+                &self.current_tool_cancel.clone().unwrap_or_default(),
+                &child_cancel,
+                &mut last_msg,
+            )
+            .await;
+            if stopped {
+                // The child was told too: its own token ends its turn, so no
+                // thread is left writing into a session nobody reads.
+                return format!(
+                    "[{name}]\nThe sub-agent was stopped with the turn. Ask again when you \
+                     want its answer."
+                );
             }
             let _ = runner.await;
             if last_msg.trim().is_empty() {
