@@ -1962,7 +1962,20 @@ struct HostBlocks {
     host_manifest: String,
 }
 
-fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
+/// The project's memory on the server, for the prompt block and for the tools.
+///
+/// A folder linked to a project (`/link`) has two memories and they coexist
+/// (DA6): this machine's notes and the project's own on the server. The TUI
+/// carries both; the host passed `&[]` and `None`, so an agent started from the
+/// MCP saw half of what the person sees and could not open a `shared:` note at
+/// all.
+struct HostSharedMemory {
+    base_url: String,
+    slug: String,
+    entries: Vec<blazer_common::agentsmd::RemoteMemoryEntry>,
+}
+
+fn host_blocks(spec: &LaunchSpec, shared: Option<&HostSharedMemory>) -> HostBlocks {
     let memory = crate::memory_dirs::MemoryDirs::for_workspace(&spec.cwd);
     memory.create_all();
     // Memory left out of the base prompt: the block below is where the
@@ -1989,18 +2002,65 @@ fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
     );
     HostBlocks {
         system_prompt,
-        // No `shared` here: the server's project memory belongs to a TUI
-        // linked to a project (`/server link`), and a host agent has no such
-        // link yet (DA6 leaves it here on purpose).
-        memory_prompt: memory.prompt(&spec.cwd, claude_memory_enabled(&spec.cwd), &[]),
+        memory_prompt: memory.prompt(
+            &spec.cwd,
+            claude_memory_enabled(&spec.cwd),
+            shared.map(|shared| shared.entries.as_slice()).unwrap_or(&[]),
+        ),
         // Only the memory section: a manifest is also what confines a
         // session's file tools, and a host agent keeps the whole machine, as
         // it always has.
         host_manifest: serde_json::json!({
-            "memory": memory.manifest_section(&spec.cwd, None),
+            "memory": memory.manifest_section(
+                &spec.cwd,
+                shared.map(|shared| (shared.base_url.as_str(), shared.slug.as_str())),
+            ),
         })
         .to_string(),
     }
+}
+
+/// The project's memory on the server, for a launch that can reach it.
+///
+/// DA6, as the TUI has it: a folder linked to a project (`/link`) reads that
+/// project's notes from the server as well as this machine's, and a run in
+/// server mode is one that can ask. `None` — direct mode, no link, no server —
+/// leaves the prompt exactly as it was.
+///
+/// The titles and the `shared` scope travel together on purpose: the block
+/// names a note as `shared:<name>`, which is what `memory_read` takes, so
+/// naming it and being able to open it are one decision. A server that does
+/// not answer the index leaves the entries empty and the scope in place; the
+/// block then says nothing about a memory that is not there, and saving the
+/// first note of the project still works.
+async fn shared_memory_for(
+    spec: &LaunchSpec,
+    resolved: &ResolvedProvider,
+) -> Option<HostSharedMemory> {
+    if resolved.connection != "server" {
+        return None;
+    }
+    // The relay's own address and bearer: the same pair the server's tools
+    // travel with.
+    let base_url = resolved.server_tool_base_url.clone()?;
+    let token = resolved.server_auth_token.clone()?;
+    let slug = crate::folder_link::project_for(
+        &blazer_core::blazer_workspaces_dir(),
+        &spec.cwd,
+        None,
+    )?;
+    let entries = crate::folder_link::fetch_memory_entries(
+        &server_agent::http_client(Some(&token)),
+        &base_url,
+        &token,
+        &slug,
+    )
+    .await;
+    Some(HostSharedMemory {
+        base_url,
+        slug,
+        entries,
+    })
 }
 
 /// The desktop notifier a new host starts with. In test builds it shows
@@ -3747,7 +3807,11 @@ impl Host {
         };
         self.lock().announce(name);
 
-        let blocks = host_blocks(&spec);
+        // The project's memory on the server, when this launch can reach one:
+        // read once, before the prompt is built, so the block the model gets
+        // is the list the person sees in the TUI.
+        let shared = shared_memory_for(&spec, &resolved).await;
+        let blocks = host_blocks(&spec, shared.as_ref());
 
         let mut builder = AgentBuilder::new()
             .main_provider(resolved.provider.clone())
@@ -6747,7 +6811,7 @@ mod tests {
         )
         .expect("write the note");
 
-        let blocks = host_blocks(&spec_in(&project));
+        let blocks = host_blocks(&spec_in(&project), None);
 
         assert!(
             blocks.memory_prompt.contains("aprendido.md"),
@@ -6770,7 +6834,7 @@ mod tests {
         let project = home.path().join("project");
         std::fs::create_dir_all(&project).expect("create the project");
 
-        let blocks = host_blocks(&spec_in(&project));
+        let blocks = host_blocks(&spec_in(&project), None);
         let saved = blazer_core::tools::memory::memory_save(
             &serde_json::json!({
                 "scope": "global",
@@ -6792,6 +6856,77 @@ mod tests {
             written.is_file(),
             "expected {}\nanswer was: {saved}",
             written.display()
+        );
+    }
+
+    /// DA6, the half the host was missing: the project's memory on the server
+    /// rides in the prompt of an agent started from the MCP too, exactly as it
+    /// rides in the TUI's. A folder linked to a project and a connection in
+    /// server mode are what make it reachable — the host passed `&[]` for the
+    /// entries, so the person saw the notes of their project and the agent they
+    /// launched to work on it did not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_agent_sees_the_projects_memory_on_the_server() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-de-la-tui", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-de-la-tui");
+        crate::folder_link::write_in(
+            &blazer_core::blazer_workspaces_dir(),
+            dir.path(),
+            "simracing",
+        )
+        .expect("the folder is linked to the project");
+
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start(server_spec(dir.path(), "di algo"))
+            .expect("the server-mode agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let calls = relay.chat_calls();
+        let first = calls.first().expect("the agent called the relay");
+        let sent = serde_json::to_string(&first.body).expect("the call is JSON");
+        assert!(
+            sent.contains("shared:decisiones.md"),
+            "the project's memory is missing from the host's prompt: {sent}"
+        );
+    }
+
+    /// The other half of the same block: what the memory tools resolve their
+    /// scopes against. A note the block names has to be one `memory_read` can
+    /// open, or the index advertises a file nobody can read.
+    #[test]
+    fn a_host_agent_gets_the_shared_scope_in_its_memory_manifest() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project");
+        let shared = HostSharedMemory {
+            base_url: "http://127.0.0.1:9".into(),
+            slug: "simracing".into(),
+            entries: vec![blazer_common::agentsmd::RemoteMemoryEntry {
+                scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
+                name: "decisiones.md".into(),
+                title: Some("Decisiones del proyecto".into()),
+            }],
+        };
+
+        let blocks = host_blocks(&spec_in(&project), Some(&shared));
+
+        assert!(
+            blocks.memory_prompt.contains("shared:decisiones.md"),
+            "the block must name the note the way `memory_read` takes it:\n{}",
+            blocks.memory_prompt
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&blocks.host_manifest).expect("the manifest is JSON");
+        assert_eq!(
+            manifest["memory"]["remote"]["projectScope"],
+            serde_json::json!("project:simracing"),
+            "the tools cannot resolve `shared:` for a host agent: {manifest}"
         );
     }
 
@@ -9085,6 +9220,11 @@ mod tests {
         ]
     }"#;
 
+    /// What `/api/memory/project:<slug>` answers: one note of the project's
+    /// memory, named the way `memory_read` takes it (`shared:decisiones.md`).
+    const SHARED_MEMORY_INDEX: &str =
+        r#"[{"name":"decisiones.md","title":"Decisiones del proyecto"}]"#;
+
     #[derive(Clone, Debug)]
     struct RelayCall {
         path: String,
@@ -9092,9 +9232,10 @@ mod tests {
         body: serde_json::Value,
     }
 
-    /// A `blazer-server` stand-in: `/api/backend`, `/api/backend/model-metadata`
-    /// and the SSE relay, all behind the bearer the real one demands. Every
-    /// call is recorded so a test can say what actually went over the wire.
+    /// A `blazer-server` stand-in: `/api/backend`, `/api/backend/model-metadata`,
+    /// the project's memory index and the SSE relay, all behind the bearer the
+    /// real one demands. Every call is recorded so a test can say what actually
+    /// went over the wire.
     struct FakeRelay {
         url: String,
         calls: Arc<StdMutex<Vec<RelayCall>>>,
@@ -9129,6 +9270,12 @@ mod tests {
                         )
                     } else if call.path == "/api/backend" {
                         ("200 OK", "application/json", state.to_string())
+                    } else if call.path.starts_with("/api/memory/project:") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            SHARED_MEMORY_INDEX.to_string(),
+                        )
                     } else if call.path.starts_with("/v1/chat/completions") {
                         let text = answer(&call.body);
                         (
