@@ -1649,10 +1649,98 @@ pub fn writable_providers_path() -> Option<PathBuf> {
 /// Whether `model` on this provider accepts `modality` as input: the model's
 /// own catalogue entry first, then the provider-wide declaration, else no.
 fn accepts_input(entry: &DirectProviderCatalogEntry, model: Option<&str>, modality: &str) -> bool {
-    model
-        .and_then(|name| entry.model_input_modalities.get(name))
-        .or(entry.input_modalities.as_ref())
-        .is_some_and(|inputs| inputs.iter().any(|input| input == modality))
+    declared_input_modalities(Some(entry), None, model)
+        .is_some_and(|inputs| inputs.iter().any(|input| input.eq_ignore_ascii_case(modality)))
+}
+
+/// The input modalities declared for `model`, in the order every surface reads
+/// them — the same order the server resolves with: the catalogue's per-model
+/// list (that is where the person's own `providers.json` lands, and a value
+/// written by hand wins), then the per-model list in `declared` (what the
+/// provider's own `/models` said, stored by whoever refreshed it), and only
+/// then the provider-wide `input_modalities`. A per-model answer always beats a
+/// provider-wide one.
+pub fn declared_input_modalities<'a>(
+    entry: Option<&'a DirectProviderCatalogEntry>,
+    declared: Option<&'a std::collections::BTreeMap<String, Vec<String>>>,
+    model: Option<&str>,
+) -> Option<&'a Vec<String>> {
+    let per_model = model.and_then(|name| {
+        entry
+            .and_then(|entry| entry.model_input_modalities.get(name))
+            .or_else(|| declared.and_then(|declared| declared.get(name)))
+    });
+    per_model.or_else(|| entry.and_then(|entry| entry.input_modalities.as_ref()))
+}
+
+/// What one model is known to do, as the pickers paint it: `vision`, `audio`,
+/// `video`, `tools`, `reasoning`. Empty when nothing declares anything, so a
+/// row says nothing rather than claiming «no».
+///
+/// The per-model layers are the same ones `declared_input_modalities` reads,
+/// so a picker and a turn cannot disagree about what a model takes.
+pub fn model_capabilities(
+    entry: Option<&DirectProviderCatalogEntry>,
+    declared: Option<&DeclaredModelFacts>,
+    model: &str,
+) -> Vec<String> {
+    let inputs = declared_input_modalities(
+        entry,
+        declared.map(|facts| &facts.model_input_modalities),
+        Some(model),
+    );
+    let flag = |map: Option<&std::collections::BTreeMap<String, bool>>| {
+        map.and_then(|map| map.get(model)).copied().unwrap_or(false)
+    };
+    capabilities_from(
+        inputs,
+        entry
+            .and_then(|entry| entry.model_vision_support.get(model).copied())
+            .unwrap_or(false)
+            || flag(declared.map(|facts| &facts.model_vision_support)),
+        entry
+            .and_then(|entry| entry.model_tool_call.get(model).copied())
+            .unwrap_or(false)
+            || flag(declared.map(|facts| &facts.model_tool_call)),
+        entry
+            .and_then(|entry| entry.model_reasoning_support.get(model).copied())
+            .unwrap_or(false)
+            || flag(declared.map(|facts| &facts.model_reasoning_support)),
+    )
+}
+
+/// The list the pickers paint, from the four facts that decide it. One rule for
+/// the terminal and the web: the server resolves its own maps with this, and so
+/// does the direct TUI.
+pub fn capabilities_from(
+    inputs: Option<&Vec<String>>,
+    vision_flag: bool,
+    tool_flag: bool,
+    reasoning_flag: bool,
+) -> Vec<String> {
+    let has = |modality: &str| {
+        inputs.is_some_and(|inputs| {
+            inputs
+                .iter()
+                .any(|input| input.eq_ignore_ascii_case(modality))
+        })
+    };
+    let mut capabilities = Vec::new();
+    if has("image") || vision_flag {
+        capabilities.push("vision".to_string());
+    }
+    for kind in ["audio", "video"] {
+        if has(kind) {
+            capabilities.push(kind.to_string());
+        }
+    }
+    if tool_flag {
+        capabilities.push("tools".to_string());
+    }
+    if reasoning_flag {
+        capabilities.push("reasoning".to_string());
+    }
+    capabilities
 }
 
 /// Whether the catalogue says `model` takes images: the per-model flag, then
@@ -3247,6 +3335,65 @@ pub struct ModelListing {
     pub models: Vec<String>,
     pub contexts: std::collections::BTreeMap<String, u32>,
     pub declared: std::collections::BTreeMap<String, DeclaredModel>,
+}
+
+/// What a provider's own `/models` declares, per model, already in the shape
+/// every surface stores it in.
+///
+/// The translation from the endpoint's own words (`architecture.input_modalities`,
+/// `supported_parameters`) to the facts a picker and a turn read happens HERE,
+/// once: the server writes these maps into its `LlmConfig`, the TUI writes them
+/// into `[connection]`, and neither re-decides what `video` or `tools` mean.
+/// A model newer than the baked catalogue (a `:free` variant, a release from
+/// this morning) was described by nobody until this existed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredModelFacts {
+    /// `true` where the model takes images, from `input_modalities`.
+    pub model_vision_support: std::collections::BTreeMap<String, bool>,
+    pub model_input_modalities: std::collections::BTreeMap<String, Vec<String>>,
+    pub model_output_modalities: std::collections::BTreeMap<String, Vec<String>>,
+    pub model_tool_call: std::collections::BTreeMap<String, bool>,
+    pub model_reasoning_support: std::collections::BTreeMap<String, bool>,
+}
+
+impl DeclaredModelFacts {
+    /// The facts one listing declared. A model the endpoint said nothing about
+    /// is left out entirely, so filling holes with this never writes a guess.
+    pub fn from_declared(declared: &std::collections::BTreeMap<String, DeclaredModel>) -> Self {
+        let mut facts = Self::default();
+        for (model, data) in declared {
+            if let Some(inputs) = &data.input_modalities {
+                facts
+                    .model_vision_support
+                    .insert(model.clone(), inputs.iter().any(|input| input == "image"));
+                facts
+                    .model_input_modalities
+                    .insert(model.clone(), inputs.clone());
+            }
+            if let Some(outputs) = &data.output_modalities {
+                facts
+                    .model_output_modalities
+                    .insert(model.clone(), outputs.clone());
+            }
+            if let Some(tools) = data.tool_call {
+                facts.model_tool_call.insert(model.clone(), tools);
+            }
+            if let Some(reasoning) = data.reasoning {
+                facts
+                    .model_reasoning_support
+                    .insert(model.clone(), reasoning);
+            }
+        }
+        facts
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.model_vision_support.is_empty()
+            && self.model_input_modalities.is_empty()
+            && self.model_output_modalities.is_empty()
+            && self.model_tool_call.is_empty()
+            && self.model_reasoning_support.is_empty()
+    }
 }
 
 /// A provider answered `/models` with a non-success HTTP status. Kept as a

@@ -4424,29 +4424,26 @@ fn same_model(a: &str, b: &str) -> bool {
 /// has never seen (`google/gemini-nano-banana-3`, 08-12) stop being offered as
 /// a chat model: they land in `model_output_modalities`, which is the last
 /// word on the kind before the built-in «it's chat».
+///
+/// What each field means is decided once, in `DeclaredModelFacts`; the TUI
+/// writes the same facts into its own store, so the two surfaces cannot
+/// describe one model differently (lote 190).
 fn apply_declared_models(
     config: &mut LlmConfig,
     declared: &std::collections::BTreeMap<String, blazer_common::llm::DeclaredModel>,
 ) {
-    for (model, data) in declared {
-        if let Some(inputs) = &data.input_modalities {
-            config
-                .model_vision_support
-                .insert(model.clone(), inputs.iter().any(|input| input == "image"));
-            config.model_input_modalities.insert(model.clone(), inputs.clone());
-        }
-        if let Some(outputs) = &data.output_modalities {
-            config
-                .model_output_modalities
-                .insert(model.clone(), outputs.clone());
-        }
-        if let Some(tools) = data.tool_call {
-            config.model_tool_call.insert(model.clone(), tools);
-        }
-        if let Some(reasoning) = data.reasoning {
-            config.model_reasoning_support.insert(model.clone(), reasoning);
-        }
-    }
+    let facts = blazer_common::llm::DeclaredModelFacts::from_declared(declared);
+    config.model_vision_support.extend(facts.model_vision_support);
+    config
+        .model_input_modalities
+        .extend(facts.model_input_modalities);
+    config
+        .model_output_modalities
+        .extend(facts.model_output_modalities);
+    config.model_tool_call.extend(facts.model_tool_call);
+    config
+        .model_reasoning_support
+        .extend(facts.model_reasoning_support);
 }
 
 fn models_after_refresh(config: &LlmConfig, fetched: Vec<String>) -> Vec<String> {
