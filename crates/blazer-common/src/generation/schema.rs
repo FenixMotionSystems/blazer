@@ -67,7 +67,7 @@ impl FalSchemaReader {
             cache_ttl: Duration::from_secs(Self::DEFAULT_TTL_SECS),
             offline_only: false,
             http_client: Some(
-                reqwest::Client::builder()
+                crate::llm::provider_client_builder()
                     .timeout(Duration::from_secs(15))
                     .build()
                     .unwrap_or_default(),

@@ -196,7 +196,7 @@ pub async fn fetch(kind: BalanceKind, key: &str, base: Option<&str>) -> Result<B
             parse_deepseek,
         ),
     };
-    let client = reqwest::Client::builder()
+    let client = crate::llm::provider_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;

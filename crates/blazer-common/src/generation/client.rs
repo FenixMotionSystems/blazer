@@ -61,7 +61,7 @@ pub struct OpenRouterClient {
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::llm::provider_client_builder()
         .connect_timeout(Duration::from_secs(30))
         // An image generated synchronously can take a minute or two; status
         // polls are quick. Long enough for the first, bounded for both.

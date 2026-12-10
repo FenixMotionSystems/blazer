@@ -108,7 +108,7 @@ pub async fn fetch_fal_prices(
     if wanted.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::llm::provider_client_builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
@@ -150,7 +150,7 @@ pub async fn fetch_fal_typical_call(
     endpoint: &str,
     base: Option<&str>,
 ) -> Result<GenerationCost, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::llm::provider_client_builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;

@@ -826,7 +826,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         });
     }
 
-    let catalog_entries = llm::load_direct_provider_catalog(Some(&spec.cwd));
+    let catalog_entries = llm::load_direct_provider_catalog_shared(Some(&spec.cwd));
     let provider_id = spec
         .provider
         .clone()
@@ -955,7 +955,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
     // Build the config once per configured provider so a profile or a resume
     // can switch provider without re-reading the catalogue.
     let mut catalog = HashMap::new();
-    for candidate in &catalog_entries {
+    for candidate in catalog_entries.iter() {
         // What a child may be put on (lote 163): a provider that is switched
         // off is not one of the choices, exactly as in the TUI's own listing.
         if !candidate.is_enabled() {

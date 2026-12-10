@@ -214,9 +214,10 @@ impl App {
         };
         let cwd = std::env::current_dir().ok();
         let wanted = blazer_common::models_dev::normalize_provider_id(&id);
-        let Some(entry) = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
+        let Some(entry) = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
+            .iter()
             .find(|entry| entry.id == wanted)
+            .cloned()
         else {
             return;
         };
@@ -236,9 +237,10 @@ impl App {
         let entry = Self::current_client_direct_provider_id_for(connection).and_then(|id| {
             let cwd = std::env::current_dir().ok();
             let wanted = blazer_common::models_dev::normalize_provider_id(&id);
-            blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-                .into_iter()
+            blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
+                .iter()
                 .find(|entry| entry.id == wanted)
+                .cloned()
         });
         match entry {
             Some(entry) => blazer_common::llm::stream_limits_for_entry(&entry),
@@ -783,7 +785,7 @@ impl App {
             if direct {
                 let wanted = blazer_common::models_dev::normalize_provider_id(provider);
                 let cwd = std::env::current_dir().ok();
-                if blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+                if blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
                     .iter()
                     .any(|entry| entry.id == wanted && !entry.is_enabled())
                 {
@@ -863,8 +865,8 @@ impl App {
             });
         }
         let cwd = std::env::current_dir().ok();
-        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
+        blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
+            .iter()
             .any(|entry| entry.id == wanted && !entry.is_enabled())
     }
 
@@ -1096,16 +1098,18 @@ impl App {
         }
 
         let cwd = std::env::current_dir().ok();
-        let entries: Vec<_> = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
-            .filter(|entry| configured.contains(&entry.id))
-            // The listing child agents are given (`build_spawn_provider_listing`)
-            // and the catalogue a turn is built with (lote 163): a provider
-            // that is switched off is not a place to put a worker, and not a
-            // route or model choice either — the sentence it would get is the
-            // refusal, not a turn.
-            .filter(|entry| entry.is_enabled())
-            .collect();
+        let entries: Vec<_> =
+            blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
+                .iter()
+                .filter(|entry| configured.contains(&entry.id))
+                // The listing child agents are given (`build_spawn_provider_listing`)
+                // and the catalogue a turn is built with (lote 163): a provider
+                // that is switched off is not a place to put a worker, and not a
+                // route or model choice either — the sentence it would get is the
+                // refusal, not a turn.
+                .filter(|entry| entry.is_enabled())
+                .cloned()
+                .collect();
 
         blazer_common::llm::direct_provider_catalog_configs(&entries, |id| {
             blazer_common::resolve_provider_api_key(&namespaces, id)
@@ -1209,8 +1213,8 @@ impl App {
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())?;
         let cwd = std::env::current_dir().ok();
-        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
+        blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
+            .iter()
             .find(|entry| {
                 entry.id == blazer_common::models_dev::normalize_provider_id(&provider_id)
             })?

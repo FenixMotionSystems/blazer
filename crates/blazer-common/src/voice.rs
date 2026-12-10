@@ -273,7 +273,9 @@ pub mod mistral {
                 model: REALTIME_MODEL.to_string(),
                 language: Some("es".to_string()),
                 timeout: Duration::from_secs(60),
-                http: reqwest::Client::new(),
+                http: crate::llm::provider_client_builder()
+                    .build()
+                    .unwrap_or_default(),
             }
         }
 

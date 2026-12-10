@@ -298,7 +298,7 @@ pub async fn measure_chat(
     model: &str,
     extra_headers: &[(String, String)],
 ) -> Measured {
-    let client = match reqwest::Client::builder()
+    let client = match crate::llm::provider_client_builder()
         .timeout(Duration::from_secs(60))
         .build()
     {

@@ -655,10 +655,10 @@ impl App {
             })
             .or_else(|| {
                 let cwd = std::env::current_dir().ok();
-                blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-                    .into_iter()
+                blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref())
+                    .iter()
                     .find(|entry| entry.id == provider_id)
-                    .and_then(|entry| entry.label)
+                    .and_then(|entry| entry.label.clone())
             })
             .map(|label| label.trim().to_string())
             .filter(|label| !label.is_empty());

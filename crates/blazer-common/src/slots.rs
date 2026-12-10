@@ -820,7 +820,9 @@ impl SlotPinnedProvider {
             inner,
             scheduler,
             base_url: base_url.to_string(),
-            http: reqwest::Client::new(),
+            http: crate::llm::provider_client_builder()
+                .build()
+                .unwrap_or_default(),
             api_key,
         }
     }

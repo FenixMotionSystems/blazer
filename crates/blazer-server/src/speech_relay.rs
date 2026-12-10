@@ -37,6 +37,17 @@ pub(crate) fn upstream_request(
     (url, body)
 }
 
+/// The client that carries a phrase to the provider.
+///
+/// The relay is the server's ear in front of a remote voice model, so its
+/// requests are provider traffic: they name Blazer the same way the chat relay
+/// does instead of arriving as an anonymous HTTP library.
+fn upstream_client() -> reqwest::Client {
+    blazer_common::llm::provider_client_builder()
+        .build()
+        .unwrap_or_default()
+}
+
 /// `(provider_id, model)` as the caller named them.
 fn named_pair(body: &Value) -> (Option<String>, Option<String>) {
     let text = |key: &str| {
@@ -76,7 +87,7 @@ pub async fn relay_audio_speech(
         .unwrap_or_default();
     let (url, body) = upstream_request(&handle.config.base_url, body, &upstream_model);
 
-    let mut request = reqwest::Client::new().post(&url).json(&body);
+    let mut request = upstream_client().post(&url).json(&body);
     if let Some(key) = handle.config.resolved_api_key() {
         request = request.bearer_auth(key);
     }
@@ -131,5 +142,51 @@ mod tests {
         let (provider, model) = named_pair(&json!({"model": " openrouter/m ", "provider_id": ""}));
         assert_eq!(provider, None);
         assert_eq!(model.as_deref(), Some("openrouter/m"));
+    }
+
+    /// A phrase relayed to a provider is provider traffic: whoever serves it
+    /// must be able to tell whose it is, the same way the chat relay says so.
+    #[tokio::test]
+    async fn the_speech_relay_names_blazer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorder = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                let agent = asked.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("user-agent")
+                        .then(|| value.trim().to_string())
+                });
+                *recorder.lock().unwrap() = agent;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: audio/mpeg\r\n\
+                          connection: close\r\ncontent-length: 0\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let sent = upstream_client()
+            .post(format!("http://{addr}/audio/speech"))
+            .json(&json!({"model": "fish-audio/s3-pro"}))
+            .send()
+            .await
+            .expect("the fake answers");
+        assert!(sent.status().is_success());
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some(blazer_common::llm::LLM_USER_AGENT),
+            "the relay must name Blazer"
+        );
     }
 }

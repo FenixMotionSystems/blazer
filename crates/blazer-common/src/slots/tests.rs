@@ -22,6 +22,8 @@ struct Seen {
 struct FakeLlama {
     base_url: String,
     seen: Arc<StdMutex<Vec<Seen>>>,
+    /// The `user-agent` every request carried, with the path it went to.
+    agents: Arc<StdMutex<Vec<(String, String)>>>,
 }
 
 impl FakeLlama {
@@ -41,12 +43,15 @@ impl FakeLlama {
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
+        let agents = Arc::new(StdMutex::new(Vec::new()));
+        let agent_recorder = Arc::clone(&agents);
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
                 let recorder = Arc::clone(&recorder);
+                let agent_recorder = Arc::clone(&agent_recorder);
                 tokio::spawn(async move {
                     let Some((head, body)) = read_request(&mut socket).await else {
                         return;
@@ -57,6 +62,19 @@ impl FakeLlama {
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("")
                         .to_string();
+                    let agent = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("user-agent")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    agent_recorder
+                        .lock()
+                        .unwrap()
+                        .push((path.clone(), agent));
                     let (status, payload) = if let Some(rest) = path.strip_prefix("/slots/") {
                         let (slot, action) = rest.split_once("?action=").unwrap_or((rest, ""));
                         recorder.lock().unwrap().push(Seen {
@@ -134,11 +152,17 @@ impl FakeLlama {
         Self {
             base_url: format!("http://{addr}/v1"),
             seen,
+            agents,
         }
     }
 
     fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
+    }
+
+    /// The `user-agent` each request carried, with the path it went to.
+    fn user_agents(&self) -> Vec<(String, String)> {
+        self.agents.lock().unwrap().clone()
     }
 
     fn chats(&self) -> Vec<String> {
@@ -1084,5 +1108,39 @@ fn the_slots_view_names_the_conversation_not_the_model() {
             .find(|slot| slot.slot == 0)
             .and_then(|slot| slot.session.as_deref()),
         Some("conv-a")
+    );
+}
+
+/// A slot action is provider traffic like any other, and it used to be the one
+/// request that went out without a name: `POST /slots/0?action=save` carried
+/// nothing but the HTTP library's defaults, while the completion beside it
+/// introduced itself as `blazer/<version>`. One provider, two clients.
+#[tokio::test]
+async fn every_request_to_llama_server_names_blazer() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    // conv-b has a cache on disk, so the first turn restores it; conv-a then
+    // leaves the slot and is saved, which is the action under test.
+    provider.scheduler().note_cache_saved("conv-b", Some(1024));
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(Some("conv-b"), CallKind::Session)).await;
+    assert!(
+        !fake.slot_actions().is_empty(),
+        "a save and a restore happened: {:?}",
+        fake.slot_actions()
+    );
+
+    let requests = fake.user_agents();
+    let unnamed: Vec<&(String, String)> = requests
+        .iter()
+        .filter(|(_, agent)| agent != crate::llm::LLM_USER_AGENT)
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "these requests did not introduce themselves as {}: {unnamed:?}",
+        crate::llm::LLM_USER_AGENT
     );
 }

@@ -610,10 +610,11 @@ mod price_book_precedence_tests {
     #[test]
     fn the_batch_lookup_agrees_with_the_single_one_and_is_quick() {
         let models: Vec<String> = crate::models_dev::baked_snapshot()
-            .into_iter()
+            .iter()
             .find(|e| e.id == "openrouter")
             .expect("openrouter is in the snapshot")
-            .models;
+            .models
+            .clone();
         assert!(models.len() > 100, "a provider with many models");
         let started = std::time::Instant::now();
         let batch = costs_for_models_using(None, "openrouter", &models, None);

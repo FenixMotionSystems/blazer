@@ -1181,11 +1181,12 @@ mod tests {
                 .into_iter()
                 .map(|entry| entry.id)
                 .collect();
-        let candidate = blazer_common::llm::load_direct_provider_catalog(Some(&anchor))
-            .into_iter()
+        let candidate = blazer_common::llm::load_direct_provider_catalog_shared(Some(&anchor))
+            .iter()
             .find(|entry| {
                 !configured.contains(&entry.id) && !entry.models.is_empty()
             })
+            .cloned()
             .expect("the catalogue knows a provider this machine has not configured");
         blazer_common::auth::store_provider_api_key("tui", &candidate.id, "clave-guardada")
             .expect("the auth store is writable");
@@ -1246,7 +1247,7 @@ mod tests {
     #[test]
     fn the_form_reads_the_real_effort_ladders_of_the_catalogue() {
         let _home = crate::tui::test_env::HomeGuard::new();
-        let catalog = blazer_common::llm::load_direct_provider_catalog(None);
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(None);
         let (provider, model, declared) = catalog
             .iter()
             .find_map(|entry| {
