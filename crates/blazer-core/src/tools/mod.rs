@@ -867,6 +867,22 @@ mod server_jail_tests {
             "no manifest is the TUI: no jail"
         );
     }
+
+    /// 183, §4, lote 4: the last place that read `HOME` and nothing else. On
+    /// Windows there is no `HOME` — the person's folder is `USERPROFILE` — so
+    /// the jail was handed no home at all and `~` inside it was the sandbox's
+    /// own. `env::home_dir` is the one answer both platforms share.
+    #[test]
+    fn the_jail_mounts_the_home_windows_names() {
+        let _home = crate::test_support::home_guard();
+        std::env::remove_var("HOME");
+        std::env::set_var("USERPROFILE", r"C:\Users\ana");
+
+        let mounted = ToolExecutor::new().jail_home_path();
+
+        std::env::remove_var("USERPROFILE");
+        assert_eq!(mounted, Some(PathBuf::from(r"C:\Users\ana")));
+    }
 }
 
 /// A tool that panics on purpose, in the calling thread's test only.
@@ -1811,16 +1827,16 @@ impl ToolExecutor {
 
     /// The home the jail mounts: the person's own unless a test pointed it
     /// somewhere else.
+    ///
+    /// `env::home_dir` and not `HOME`: Windows has no `HOME` — the folder is
+    /// `USERPROFILE` — and reading the variable by hand left the jail with no
+    /// home to mount there, so `~` inside it was the sandbox's own.
     fn jail_home_path(&self) -> Option<PathBuf> {
         self.jail_home
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|home| !home.is_empty())
-                    .map(PathBuf::from)
-            })
+            .or_else(blazer_common::env::home_dir)
     }
 
     fn is_probe(&self) -> bool {
