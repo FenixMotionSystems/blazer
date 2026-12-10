@@ -100,6 +100,9 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
             // A failed turn's card is a sentence for the person; the model
             // never received it and it costs no context.
             | SessionEntry::TurnFailed { .. }
+            // The cut, already applied by `apply_rewinds` when the entries
+            // came from the file: it carries no words of its own.
+            | SessionEntry::Rewind { .. }
             | SessionEntry::CompactionUndo { .. } => vec![],
         })
         .collect()

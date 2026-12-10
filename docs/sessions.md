@@ -99,7 +99,7 @@ goes back once you pick one:
 
 | Choice | Effect |
 |---|---|
-| Only the conversation | That message and everything after it are removed |
+| Only the conversation | That message and everything after it leave the conversation |
 | The conversation and the files | Also restores the files to how they were at that message |
 | Only the files | Restores the files and keeps the whole conversation |
 
@@ -108,6 +108,23 @@ the agent saves one before every edit — so this is a real undo of the edits, n
 of the conversation. With no file touched, or no snapshot that far back, the
 conversation is cut anyway and the message says the files were left alone.
 `↑` `↓` choose, `Enter` confirms, `Esc` steps back.
+
+**The cut is written, not erased.** A rewind appends one line to the session's
+transcript saying where the conversation ends; nothing is deleted, so a copy, a
+sync and an export still hold every message. Every reader that rebuilds the
+conversation — the screen, the next turn of the model, the web, the context
+meter — applies that line, so what the model stops reading is exactly what left
+the screen, in this window and in the session reopened tomorrow.
+
+- The list is read back from the transcript when `/rewind` opens, and the cut is
+  the line of the entry you picked: two messages that say the same words are
+  still two different lines.
+- Cutting before a compaction undoes it: the summary stops standing in for the
+  turns it replaced, and they come back. Cutting after it keeps it.
+- What you say after a cut is the conversation from there on, and a second rewind
+  further back adds a span of its own.
+- `/fork` after a rewind copies the transcript with its cut, so the copy shows
+  and reads the same thing the original does.
 
 ## `/take` — the hand-over
 

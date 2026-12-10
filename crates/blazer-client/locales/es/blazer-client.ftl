@@ -904,6 +904,7 @@ rewind-files-none = Esta sesión no ha tocado ningún archivo: no hay nada que r
 rewind-files-too-early = No hay instantánea de archivos tan atrás: los archivos se quedan como están.
 rewind-files-failed = No se pudieron restaurar los archivos: { $error }
 rewind-nothing = No hay mensajes a los que volver.
+rewind-not-saved = No se cortó nada: no se pudo marcar el fichero de la sesión ({ $error }).
 fork-done = Sesión bifurcada: { $title } ({ $id }). La original sigue como estaba.
 fork-default-title = Copia de una sesión
 fork-failed = No se pudo bifurcar la sesión: { $error }

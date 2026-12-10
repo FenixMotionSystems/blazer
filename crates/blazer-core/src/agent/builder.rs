@@ -21,7 +21,9 @@ use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
 
-use super::helpers::{build_profile_listing, build_spawn_provider_listing};
+use super::helpers::{
+    build_profile_listing, build_spawn_provider_listing, trim_unfinished_tail,
+};
 use super::todo_reminder::TodoReminder;
 use super::types::*;
 use super::{Agent, BackgroundAgentEvent};
@@ -1214,8 +1216,22 @@ impl AgentBuilder {
                 // A card for the person, not something the model said: sending
                 // it back as history would cost a turn that never happened.
                 | SessionEntry::TurnFailed { .. }
-                | SessionEntry::CompactionUndo { .. } => {}
+                | SessionEntry::CompactionUndo { .. }
+                // The cut itself, already applied by `apply_rewinds`: what it
+                // hides never reached this loop.
+                | SessionEntry::Rewind { .. } => {}
             }
+        }
+        // A cut can land in the middle of a turn — the person aims at the
+        // sentence they answered, not at a step. What is left has to be a
+        // history a provider accepts, so the last half-written step goes: a
+        // call without its result is a request that never leaves. Only after a
+        // rewind, so a file an old build left mid-turn keeps loading as it did.
+        if entries
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::Rewind { .. }))
+        {
+            trim_unfinished_tail(&mut history);
         }
         let persisted_entries = session.load()?;
         // The project's lists (design 2026-09-18): this session's own comes
@@ -3287,6 +3303,253 @@ mod tests {
             raw.matches("\"provider_id\":\"chatgpt\"").count(),
             1,
             "the pair is written once, not on every turn:\n{raw}"
+        );
+    }
+
+    /// Lote 175 — `/rewind` cut the screen and left the file whole, so the
+    /// agent, which is built anew on every turn and re-reads
+    /// `conversation.jsonl`, kept receiving what had been «deleted»: a session
+    /// the provider refused stayed refused after the person cut four turns.
+    /// The marker the rewind appends is what the load obeys, and nothing is
+    /// removed from the file.
+    #[test]
+    fn a_rewind_keeps_the_cut_turn_out_of_what_the_model_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "rewound-session";
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        for (question, answer) in [
+            ("uno", "primera respuesta"),
+            ("dos", "segunda respuesta"),
+            ("tres", "tercera respuesta"),
+        ] {
+            store
+                .append(&SessionEntry::User {
+                    content: question.into(),
+                    ts: format!("t-{question}"),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: answer.into(),
+                    thinking: None,
+                    ts: format!("ta-{question}"),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        // SessionStart is line 1, so the second turn's question is line 4:
+        // the person asked to go back to «dos», which removes it and its
+        // answer, and leaves the third turn in the file but out of the
+        // conversation.
+        let anchor = 4;
+        drop(store);
+        let file = dir.path().join(session_id).join("conversation.jsonl");
+        let mut marker = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            marker,
+            "{}",
+            serde_json::json!({"type": "rewind", "anchor": anchor, "ts": "t-rewind"})
+        )
+        .unwrap();
+        drop(marker);
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent rebuilds from the stored session");
+
+        let seen: Vec<&str> = agent
+            .history
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            seen,
+            vec!["uno", "primera respuesta"],
+            "the cut turn is not part of what the model reads"
+        );
+
+        // And the file is untouched: a copy, a sync or a later build still
+        // have every line.
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            raw.contains("tercera respuesta"),
+            "nothing is deleted from the transcript:\n{raw}"
+        );
+    }
+
+    /// Cutting *before* a compaction leaves it without effect: the summary was
+    /// written after the point the person went back to, so it goes with the
+    /// turns it had replaced, and the model reads what was there before it ran.
+    #[test]
+    fn a_rewind_before_a_compaction_leaves_it_without_effect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "cut-before-compaction";
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        for (question, answer) in [("uno", "primera"), ("dos", "segunda")] {
+            store
+                .append(&SessionEntry::User {
+                    content: question.into(),
+                    ts: format!("t-{question}"),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: answer.into(),
+                    thinking: None,
+                    ts: format!("ta-{question}"),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        // Line 6: everything above is replaced by this summary.
+        store
+            .append(&SessionEntry::Compaction {
+                summary: "resumen de todo".into(),
+                part: 1,
+                ts: "t-compact".into(),
+                rung: None,
+                trigger: Some(crate::session::CompactionTrigger::Manual),
+                report: None,
+                replay_history: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "tres".into(),
+                ts: "t3".into(),
+                kind: None,
+            })
+            .unwrap();
+        // Back to «dos» (line 4), which is above the compaction.
+        store.append_rewind(4).unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent rebuilds");
+
+        let seen: Vec<&str> = agent
+            .history
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(seen, vec!["uno", "primera"]);
+        assert!(
+            !seen.iter().any(|line| line.contains("resumen")),
+            "the summary left with the turns it replaced: {seen:?}"
+        );
+    }
+
+    /// Cutting *after* a compaction respects it: the summary still stands in
+    /// for everything above, and the model reads it and nothing of the turn
+    /// that was cut.
+    #[test]
+    fn a_rewind_after_a_compaction_keeps_it_there() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "cut-after-compaction";
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        for (question, answer) in [("uno", "primera"), ("dos", "segunda")] {
+            store
+                .append(&SessionEntry::User {
+                    content: question.into(),
+                    ts: format!("t-{question}"),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: answer.into(),
+                    thinking: None,
+                    ts: format!("ta-{question}"),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        store
+            .append(&SessionEntry::Compaction {
+                summary: "resumen de todo".into(),
+                part: 1,
+                ts: "t-compact".into(),
+                rung: None,
+                trigger: Some(crate::session::CompactionTrigger::Manual),
+                report: None,
+                replay_history: None,
+            })
+            .unwrap();
+        // Line 7: the turn that goes, below the compaction.
+        store
+            .append(&SessionEntry::User {
+                content: "tres".into(),
+                ts: "t3".into(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "tercera".into(),
+                thinking: None,
+                ts: "ta3".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+        store.append_rewind(7).unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent rebuilds");
+
+        let seen: Vec<&str> = agent
+            .history
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].contains("resumen de todo"),
+            "the summary is what the model reads from above the cut: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|line| line.contains("tercera")),
+            "and not the turn that was cut: {seen:?}"
         );
     }
 

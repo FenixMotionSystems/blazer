@@ -49,6 +49,15 @@ pub struct TuiSessionState {
     /// without the jail (P5). The notice is worth one line, not one per turn.
     pub auto_jail_said: bool,
     pub messages: Vec<ChatMessage>,
+    /// Where each of `messages` came from: the 1-based line of the entry that
+    /// produced it, filled when the transcript is read back from the session
+    /// file.
+    ///
+    /// It covers a prefix of `messages` (a message pushed afterwards — a
+    /// notice, a card, a turn still streaming — has no line yet) and it is what
+    /// `/rewind` cuts by: the screen and the file do not hold the same things,
+    /// and two messages that say the same words are still two different lines.
+    pub message_lines: Vec<u64>,
     pub input: String,
     pub input_cursor: usize,
     /// Last rendered width available to this session's input text, excluding the prompt prefix.
@@ -257,6 +266,7 @@ impl TuiSessionState {
             mode: "chat".into(),
             auto_jail_said: false,
             messages: vec![],
+            message_lines: Vec::new(),
             input: String::new(),
             input_cursor: 0,
             input_available_width: 0,

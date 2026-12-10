@@ -421,6 +421,23 @@ pub enum SessionEntry {
     /// mistake. The reload skips the named parts, so the conversation starts
     /// above the undone marker again and the original text comes back whole.
     CompactionUndo { parts: Vec<u32>, ts: String },
+    /// Where the conversation was cut: what `/rewind` writes.
+    ///
+    /// The JSONL is the only copy of what the person was shown, so a rewind
+    /// appends this marker instead of deleting the lines it hides — the same
+    /// bargain `CompactionUndo` makes above. `anchor` is the 1-based line of
+    /// the entry the cut starts at; the file is append-only, so a line number
+    /// never moves. Every conversation entry from that line up to this marker
+    /// is out of the conversation, and every reader rebuilds it through
+    /// [`apply_rewinds`] — the one place that decides what a rewind hides.
+    /// What was written *after* the marker is the conversation that went on
+    /// from the cut, and a later rewind further back simply adds a span of its
+    /// own.
+    ///
+    /// Bookkeeping (titles, the model pair, the token counters of calls that
+    /// were paid for, the markers themselves) is left alone: a cut is about
+    /// the conversation, not about forgetting that the session happened.
+    Rewind { anchor: u64, ts: String },
 }
 
 // =============================================================================
@@ -661,22 +678,15 @@ impl SessionStore {
     }
 
     /// Load all entries from the session file (for resuming a session).
+    ///
+    /// What comes back is the conversation as the last `/rewind` left it: the
+    /// spans a marker hides are gone, and the file keeps every line.
     pub fn load(&self) -> anyhow::Result<Vec<SessionEntry>> {
         if !self.path.exists() {
             self.replace_recorded_event_ids(&[]);
             return Ok(Vec::new());
         }
-        let reader = BufReader::new(File::open(&self.path)?);
-        let mut entries = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(e) = serde_json::from_str::<SessionEntry>(&line) {
-                entries.push(e);
-            }
-        }
+        let entries = load_entries_from_path(&self.path)?;
         self.replace_recorded_event_ids(&entries);
         Ok(entries)
     }
@@ -694,7 +704,17 @@ impl SessionStore {
             Ok(session_id) => session_id,
             Err(_) => return Ok(0),
         };
-        let entries = self.load()?;
+        // The whole file, cuts included: this rewrites history and keys the
+        // injected events by their position in it, so a span a `/rewind`
+        // hides must not make an injection look unmigrated. A session whose
+        // file does not exist yet has nothing to migrate.
+        let lines = if self.path.exists() {
+            read_session_lines(&self.path)?
+        } else {
+            Vec::new()
+        };
+        let cut = rewound_spans(&lines);
+        let entries: Vec<SessionEntry> = lines.into_iter().map(|line| line.entry).collect();
         if entries.iter().any(|entry| {
             matches!(
                 entry,
@@ -727,6 +747,12 @@ impl SessionStore {
                 continue;
             };
             legacy_candidates += 1;
+            // An injection the person rewound away stays away: migrating it
+            // would write its words back into the conversation as a new entry,
+            // after the marker that hides them.
+            if line_is_cut(sequence as u64 + 1, &cut) {
+                continue;
+            }
             let correlation_id = format!("legacy-jsonl:{sequence}");
             if already_migrated.contains(correlation_id.as_str()) {
                 continue;
@@ -1033,6 +1059,24 @@ impl SessionStore {
             ts: now_ts(),
         })
     }
+
+    /// Cut the conversation at `anchor` — the 1-based line of the entry the
+    /// person aimed at — and write nothing else.
+    ///
+    /// The marker is the cut: [`apply_rewinds`] is what every reader rebuilds
+    /// the conversation with, so this one line is enough for the screen, the
+    /// next turn of the model and a session reopened tomorrow.
+    pub fn append_rewind(&mut self, anchor: u64) -> anyhow::Result<()> {
+        self.append(&SessionEntry::Rewind {
+            anchor,
+            ts: now_ts(),
+        })
+    }
+}
+
+/// Mark a session on disk as cut at `anchor`; see [`SessionStore::append_rewind`].
+pub fn mark_rewind_in_dir(base_dir: &Path, session_id: &str, anchor: u64) -> anyhow::Result<()> {
+    SessionStore::new_in_dir(base_dir, session_id)?.append_rewind(anchor)
 }
 
 struct LegacySwarmInjection {
@@ -1926,6 +1970,27 @@ pub fn load_protocol_session(
     base_dir: &Path,
     session_id: &str,
 ) -> Result<Option<(ProtocolSession, Vec<ProtocolChatMessage>)>> {
+    Ok(load_protocol_session_with_lines(base_dir, session_id)?
+        .map(|(session, messages)| {
+            (
+                session,
+                messages.into_iter().map(|(message, _)| message).collect(),
+            )
+        }))
+}
+
+/// The same conversation, each message with the 1-based line of the entry it
+/// came from.
+///
+/// That line is what a `/rewind` needs: the screen and the file do not hold the
+/// same things — one message of the screen can come from several entries, and
+/// two messages that say the same words are still two different lines — so the
+/// picker carries the line of the message it shows instead of guessing which
+/// entry a text belongs to.
+pub fn load_protocol_session_with_lines(
+    base_dir: &Path,
+    session_id: &str,
+) -> Result<Option<(ProtocolSession, Vec<(ProtocolChatMessage, u64)>)>> {
     // Root guard against path traversal from client-supplied ids (WS LoadSession,
     // HTTP path params). An unsafe id is simply "not found".
     if !is_safe_session_id(session_id) {
@@ -1936,8 +2001,8 @@ pub fn load_protocol_session(
         return Ok(None);
     }
 
-    let entries = load_entries_from_path(&path)?;
-    let (session, messages) = protocol_session_from_entries(session_id, entries);
+    let lines = load_entries_with_lines_from_path(&path)?;
+    let (session, messages) = protocol_session_from_lines(session_id, lines);
     Ok(Some((session, messages)))
 }
 
@@ -2287,19 +2352,115 @@ pub fn migrate_flat_sessions(base_dir: &Path) -> anyhow::Result<usize> {
     Ok(migrated)
 }
 
-pub fn load_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>> {
+/// One line of a session file, as it was read.
+///
+/// The number travels with the entry because a `/rewind` marker points at a
+/// line: it is what makes a cut exact, in a file that only ever grows.
+#[derive(Debug, Clone)]
+pub struct SessionLine {
+    /// 1-based, counted over every line of the file — blank and unreadable
+    /// ones included — so a line that fails to parse never shifts the rest.
+    pub line: u64,
+    pub entry: SessionEntry,
+}
+
+/// Every readable line of a session file, with its number and nothing applied.
+///
+/// The raw file is what copying, syncing and exporting need, and they read it
+/// as bytes; this is for the readers that rebuild a conversation.
+pub fn read_session_lines(path: &Path) -> Result<Vec<SessionLine>> {
     let reader = BufReader::new(File::open(path)?);
-    let mut entries = Vec::new();
-    for line in reader.lines() {
+    let mut lines = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         if let Ok(entry) = serde_json::from_str::<SessionEntry>(&line) {
-            entries.push(entry);
+            lines.push(SessionLine {
+                line: index as u64 + 1,
+                entry,
+            });
         }
     }
-    Ok(entries)
+    Ok(lines)
+}
+
+/// What a `/rewind` leaves alone: the session's own bookkeeping.
+///
+/// A title, the model it was left on, a migration mark, the contracts the
+/// session read, the counters of calls that were really paid for — a cut is
+/// about the conversation, and forgetting these would make the session look
+/// like it had never happened. The markers themselves stay too: the spans are
+/// computed from the whole file, so hiding an earlier rewind would silently
+/// bring its span back.
+fn survives_a_rewind(entry: &SessionEntry) -> bool {
+    matches!(
+        entry,
+        SessionEntry::SessionStart { .. }
+            | SessionEntry::SessionMeta { .. }
+            | SessionEntry::Migration { .. }
+            | SessionEntry::SkillLoaded { .. }
+            | SessionEntry::SkillUnloaded { .. }
+            | SessionEntry::Coauthor { .. }
+            | SessionEntry::LlmCallUsage { .. }
+            | SessionEntry::ReviewDecision { .. }
+            | SessionEntry::CompactionLink { .. }
+            | SessionEntry::CompactionUndo { .. }
+            | SessionEntry::Rewind { .. }
+    )
+}
+
+/// Apply every `/rewind` the file carries: the one place that decides what a
+/// cut hides.
+///
+/// A marker hides the span `[anchor, the marker's own line)`: the entry the
+/// person aimed at, everything after it, and nothing written after the marker
+/// — that is the conversation which carried on. Spans compose by union, so two
+/// rewinds in a row (or a second one further back than the first) need no
+/// order and no bookkeeping: cutting before a compaction hides the compaction
+/// itself, and the summary stops standing in for the turns it replaced; cutting
+/// after it leaves it in place.
+pub fn apply_rewinds(lines: Vec<SessionLine>) -> Vec<SessionLine> {
+    let spans = rewound_spans(&lines);
+    if spans.is_empty() {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .filter(|line| {
+            survives_a_rewind(&line.entry) || !line_is_cut(line.line, &spans)
+        })
+        .collect()
+}
+
+/// The spans the file's `/rewind` markers hide, as `[anchor, marker line)`.
+fn rewound_spans(lines: &[SessionLine]) -> Vec<(u64, u64)> {
+    lines
+        .iter()
+        .filter_map(|line| match &line.entry {
+            SessionEntry::Rewind { anchor, .. } => Some((*anchor, line.line)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn line_is_cut(line: u64, spans: &[(u64, u64)]) -> bool {
+    spans
+        .iter()
+        .any(|(anchor, end)| line >= *anchor && line < *end)
+}
+
+/// The conversation as the cut left it, each entry still carrying its line.
+pub fn load_entries_with_lines_from_path(path: &Path) -> Result<Vec<SessionLine>> {
+    Ok(apply_rewinds(read_session_lines(path)?))
+}
+
+pub fn load_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>> {
+    Ok(load_entries_with_lines_from_path(path)?
+        .into_iter()
+        .map(|line| line.entry)
+        .collect())
 }
 
 const MAX_CHAIN_DEPTH: usize = 50;
@@ -2448,6 +2609,7 @@ pub fn undo_last_emergency_compaction(
             | SessionEntry::CompactionLink { .. }
             | SessionEntry::Artifact { .. }
             | SessionEntry::TurnFailed { .. }
+            | SessionEntry::Rewind { .. }
             | SessionEntry::Attachment { .. } => {}
             // Anything that actually took part in the conversation means the
             // run is over; do not undo a mixed Auto/Emergency climb blindly.
@@ -3084,10 +3246,35 @@ fn compact_token_count(value: u64) -> String {
     }
 }
 
+/// The same conversation from entries alone, for the tests that build a file's
+/// content in memory. The line is the position, which is what the file would
+/// say.
+#[cfg(test)]
 fn protocol_session_from_entries(
     session_id: &str,
     entries: Vec<SessionEntry>,
 ) -> (ProtocolSession, Vec<ProtocolChatMessage>) {
+    // Entries with no file behind them (a test, a rebuilt transcript): the
+    // line is the position, which is what the file would say.
+    let lines: Vec<SessionLine> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| SessionLine {
+            line: index as u64 + 1,
+            entry,
+        })
+        .collect();
+    let (session, messages) = protocol_session_from_lines(session_id, lines);
+    (
+        session,
+        messages.into_iter().map(|(message, _)| message).collect(),
+    )
+}
+
+fn protocol_session_from_lines(
+    session_id: &str,
+    entries: Vec<SessionLine>,
+) -> (ProtocolSession, Vec<(ProtocolChatMessage, u64)>) {
     let mut project_dir: Option<String> = None;
     let mut title: Option<String> = None;
     let mut preview: Option<String> = None;
@@ -3095,10 +3282,10 @@ fn protocol_session_from_entries(
     let mut ephemeral = false;
     let mut created_at = Utc::now();
     let mut updated_at = created_at;
-    let mut messages: Vec<ProtocolChatMessage> = Vec::new();
+    let mut messages: Vec<(ProtocolChatMessage, u64)> = Vec::new();
     let mut pending_attachments: Vec<ProtocolChatAttachment> = Vec::new();
 
-    for entry in entries {
+    for SessionLine { line, entry } in entries {
         match entry {
             // Bookkeeping, not a message: nothing to show a client. The wire
             // copy of a turn is for the model; the client reads the entries.
@@ -3154,18 +3341,21 @@ fn protocol_session_from_entries(
                 updated_at = parse_rfc3339_ts(&ts);
                 let sanitized_content =
                     sanitize_user_content(&person_mid_turn_text(&content, &kind));
-                messages.push(ProtocolChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::User,
-                    content: sanitized_content,
-                    thinking: None,
-                    tools: Vec::new(),
-                    attachments: std::mem::take(&mut pending_attachments),
-                    // Carried, not dropped: this is the only place a reloaded
-                    // session learns what kind of message it is reading.
-                    kind,
-                    timestamp: updated_at,
-                });
+                messages.push((
+                    ProtocolChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::User,
+                        content: sanitized_content,
+                        thinking: None,
+                        tools: Vec::new(),
+                        attachments: std::mem::take(&mut pending_attachments),
+                        // Carried, not dropped: this is the only place a reloaded
+                        // session learns what kind of message it is reading.
+                        kind,
+                        timestamp: updated_at,
+                    },
+                    line,
+                ));
             }
             SessionEntry::Assistant {
                 content,
@@ -3175,18 +3365,21 @@ fn protocol_session_from_entries(
                 ..
             } => {
                 updated_at = parse_rfc3339_ts(&ts);
-                messages.push(ProtocolChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::Assistant,
-                    content: sanitize_assistant_content(&content),
-                    thinking,
-                    tools: Vec::new(),
-                    attachments: Vec::new(),
-                    // Carried, not dropped: without this the research report
-                    // renders as a wall of markdown again after a refresh.
-                    kind,
-                    timestamp: updated_at,
-                });
+                messages.push((
+                    ProtocolChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: sanitize_assistant_content(&content),
+                        thinking,
+                        tools: Vec::new(),
+                        attachments: Vec::new(),
+                        // Carried, not dropped: without this the research report
+                        // renders as a wall of markdown again after a refresh.
+                        kind,
+                        timestamp: updated_at,
+                    },
+                    line,
+                ));
             }
             SessionEntry::TurnFailed { message, ts } => {
                 updated_at = parse_rfc3339_ts(&ts);
@@ -3195,16 +3388,19 @@ fn protocol_session_from_entries(
                 // tells a surface not to print it as an answer. The web folds
                 // it onto the message the turn belongs to (`mapWireMessages`),
                 // which is where the retry lives.
-                messages.push(ProtocolChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::Assistant,
-                    content: message,
-                    thinking: None,
-                    tools: Vec::new(),
-                    attachments: Vec::new(),
-                    kind: Some(TURN_FAILED_KIND.to_string()),
-                    timestamp: updated_at,
-                });
+                messages.push((
+                    ProtocolChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: message,
+                        thinking: None,
+                        tools: Vec::new(),
+                        attachments: Vec::new(),
+                        kind: Some(TURN_FAILED_KIND.to_string()),
+                        timestamp: updated_at,
+                    },
+                    line,
+                ));
             }
             SessionEntry::ToolCall {
                 name,
@@ -3254,21 +3450,25 @@ fn protocol_session_from_entries(
                     name.as_str(),
                     "sub_agent_result" | "swarm_member_result" | "swarm_message"
                 ) {
-                    messages.push(ProtocolChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: MessageRole::Assistant,
-                        content: String::new(),
-                        thinking: None,
-                        tools: vec![tool],
-                        attachments: Vec::new(),
-                        kind: None,
-                        timestamp: updated_at,
-                    });
+                    messages.push((
+                        ProtocolChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: MessageRole::Assistant,
+                            content: String::new(),
+                            thinking: None,
+                            tools: vec![tool],
+                            attachments: Vec::new(),
+                            kind: None,
+                            timestamp: updated_at,
+                        },
+                        line,
+                    ));
                     continue;
                 }
                 if let Some(last_assistant) = messages
                     .iter_mut()
                     .rev()
+                    .map(|(message, _)| message)
                     .find(|message| matches!(message.role, MessageRole::Assistant))
                 {
                     last_assistant.tools.push(tool);
@@ -3309,6 +3509,7 @@ fn protocol_session_from_entries(
                 if let Some(last_assistant) = messages
                     .iter_mut()
                     .rev()
+                    .map(|(message, _)| message)
                     .find(|message| matches!(message.role, MessageRole::Assistant))
                 {
                     last_assistant.attachments.push(ProtocolChatAttachment {
@@ -3346,16 +3547,19 @@ fn protocol_session_from_entries(
                     crate::swarm_event::EndpointKind::Agent
                     | crate::swarm_event::EndpointKind::Unknown(_) => MessageRole::Assistant,
                 };
-                messages.push(ProtocolChatMessage {
-                    id: event.event_id.to_string(),
-                    role,
-                    content: event.project_for_model(),
-                    thinking: None,
-                    tools: Vec::new(),
-                    attachments: std::mem::take(&mut pending_attachments),
-                    kind: None,
-                    timestamp: updated_at,
-                });
+                messages.push((
+                    ProtocolChatMessage {
+                        id: event.event_id.to_string(),
+                        role,
+                        content: event.project_for_model(),
+                        thinking: None,
+                        tools: Vec::new(),
+                        attachments: std::mem::take(&mut pending_attachments),
+                        kind: None,
+                        timestamp: updated_at,
+                    },
+                    line,
+                ));
             }
             SessionEntry::Compaction {
                 summary,
@@ -3367,26 +3571,30 @@ fn protocol_session_from_entries(
                 replay_history: _,
             } => {
                 updated_at = parse_rfc3339_ts(&ts);
-                messages.push(ProtocolChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::System,
-                    content: compaction_reload_marker_content(&summary, rung, report.as_ref()),
-                    thinking: None,
-                    tools: Vec::new(),
-                    attachments: std::mem::take(&mut pending_attachments),
-                    // The rung tag and full before/after report already live
-                    // in `content` (`"[Compactado:{tag}]\n{collapsed}\n{expanded}"`,
-                    // legacy entries as `"[Compactado]\n{summary}"`) — the only
-                    // shape both the TUI's `parse_compaction_marker` and the
-                    // web's `parseCompactionMarker` need (design point B/D).
-                    kind: Some("compaction".to_string()),
-                    timestamp: updated_at,
-                });
+                messages.push((
+                    ProtocolChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: compaction_reload_marker_content(&summary, rung, report.as_ref()),
+                        thinking: None,
+                        tools: Vec::new(),
+                        attachments: std::mem::take(&mut pending_attachments),
+                        // The rung tag and full before/after report already live
+                        // in `content` (`"[Compactado:{tag}]\n{collapsed}\n{expanded}"`,
+                        // legacy entries as `"[Compactado]\n{summary}"`) — the only
+                        // shape both the TUI's `parse_compaction_marker` and the
+                        // web's `parseCompactionMarker` need (design point B/D).
+                        kind: Some("compaction".to_string()),
+                        timestamp: updated_at,
+                    },
+                    line,
+                ));
             }
             SessionEntry::CompactionLink { .. }
             | SessionEntry::LlmCallUsage { .. }
             | SessionEntry::ReviewDecision { .. }
-            | SessionEntry::CompactionUndo { .. } => {}
+            | SessionEntry::CompactionUndo { .. }
+            | SessionEntry::Rewind { .. } => {}
         }
     }
 
@@ -3400,6 +3608,7 @@ fn protocol_session_from_entries(
     let derived_title = title.unwrap_or_else(|| {
         messages
             .iter()
+            .map(|(message, _)| message)
             .find(|message| matches!(message.role, MessageRole::User))
             .map(|message| truncate(&message.content, 60))
             .filter(|value| !value.is_empty())
@@ -3407,7 +3616,7 @@ fn protocol_session_from_entries(
     });
 
     let derived_preview = preview.or_else(|| {
-        messages.iter().rev().find_map(|message| {
+        messages.iter().rev().map(|(message, _)| message).find_map(|message| {
             let snippet = truncate(&message.content, 120);
             if snippet.is_empty() {
                 None
@@ -5815,5 +6024,280 @@ mod owner_lock_windows_tests {
             kind: None,
         })
         .expect("the store owns it now on Windows too");
+    }
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    /// A session file with the turns given, as the agent writes them, and the
+    /// base directory it lives in.
+    fn session_with_turns(id: &str, turns: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), id).unwrap();
+        for (index, (ask, answer)) in turns.iter().enumerate() {
+            store
+                .append(&SessionEntry::User {
+                    content: ask.to_string(),
+                    ts: format!("t{index}-ask"),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: answer.to_string(),
+                    thinking: None,
+                    ts: format!("t{index}-answer"),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        let file = session_file_path(dir.path(), id);
+        (dir, file)
+    }
+
+    fn said(messages: &[ProtocolChatMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    /// The cut is a line, and a line is a line: two messages that say the same
+    /// words are told apart by where they are, never by what they say.
+    #[test]
+    fn a_cut_at_a_repeated_message_cuts_only_from_that_one() {
+        let (dir, _file) = session_with_turns("dobles", &[("sí", "sí"), ("sí", "sí"), ("luego", "vale")]);
+        let mut store = SessionStore::new_in_dir(dir.path(), "dobles").unwrap();
+        // SessionStart is line 1, so the second turn's question is line 4.
+        store.append_rewind(4).unwrap();
+
+        let (_, messages) = load_protocol_session(dir.path(), "dobles")
+            .unwrap()
+            .expect("the session reads back");
+        assert_eq!(said(&messages), vec!["sí", "sí"], "the first turn stays whole");
+    }
+
+    /// Nothing is deleted: the file keeps every line, and the raw read is what a
+    /// copy, a sync or an export still gets.
+    #[test]
+    fn the_file_keeps_every_line_after_a_cut() {
+        let (dir, file) = session_with_turns("intacta", &[("uno", "primera"), ("dos", "segunda")]);
+        let before = std::fs::read_to_string(&file).unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), "intacta").unwrap();
+        store.append_rewind(4).unwrap();
+
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.starts_with(&before), "the cut only appends:\n{after}");
+        assert!(after.contains("segunda"), "no line was removed:\n{after}");
+        assert_eq!(
+            read_session_lines(&file).unwrap().len(),
+            6,
+            "five entries and the marker"
+        );
+    }
+
+    /// Cutting before a compaction leaves it without effect: the summary stops
+    /// standing in for the turns it replaced, and they come back.
+    #[test]
+    fn a_cut_before_a_compaction_brings_back_what_it_had_replaced() {
+        let (dir, _file) = session_with_turns("antes", &[("uno", "primera"), ("dos", "segunda")]);
+        let mut store = SessionStore::new_in_dir(dir.path(), "antes").unwrap();
+        store
+            .append(&SessionEntry::Compaction {
+                summary: "resumen de todo".into(),
+                part: 1,
+                ts: "t-compact".into(),
+                rung: None,
+                trigger: Some(CompactionTrigger::Manual),
+                report: None,
+                replay_history: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "tres".into(),
+                ts: "t2-ask".into(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "tercera".into(),
+                thinking: None,
+                ts: "t2-answer".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+
+        // Aimed at the first question (line 2): the compaction was written
+        // after it, so it is inside the cut.
+        store.append_rewind(2).unwrap();
+
+        let (_, messages) = load_protocol_session(dir.path(), "antes")
+            .unwrap()
+            .expect("the session reads back");
+        assert_eq!(
+            said(&messages),
+            Vec::<String>::new(),
+            "the summary is gone with the turns it replaced, and nothing is left above it"
+        );
+    }
+
+    /// Cutting after a compaction respects it: the transcript still shows the
+    /// summary that stands in for the turns above, and the cut removes only
+    /// what came after it. What the *model* reads is the builder's business
+    /// (`a_rewind_after_a_compaction_keeps_it_there` in `agent::builder`).
+    #[test]
+    fn a_cut_after_a_compaction_keeps_it_in_the_transcript() {
+        let (dir, _file) = session_with_turns("despues", &[("uno", "primera"), ("dos", "segunda")]);
+        let mut store = SessionStore::new_in_dir(dir.path(), "despues").unwrap();
+        store
+            .append(&SessionEntry::Compaction {
+                summary: "resumen de todo".into(),
+                part: 1,
+                ts: "t-compact".into(),
+                rung: None,
+                trigger: Some(CompactionTrigger::Manual),
+                report: None,
+                replay_history: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "tres".into(),
+                ts: "t2-ask".into(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "tercera".into(),
+                thinking: None,
+                ts: "t2-answer".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+
+        // The compaction is line 6 and «tres» is line 7, right after it.
+        store.append_rewind(7).unwrap();
+
+        let (_, messages) = load_protocol_session(dir.path(), "despues")
+            .unwrap()
+            .expect("the session reads back");
+        let said = said(&messages);
+        assert_eq!(
+            said.len(),
+            5,
+            "two turns, the summary card, and nothing from the cut turn: {said:?}"
+        );
+        assert!(
+            said[4].contains("resumen de todo"),
+            "the summary still stands in for the turns above it: {said:?}"
+        );
+        assert!(
+            !said.iter().any(|line| line.contains("tercera")),
+            "the turn after the compaction is the one that was cut: {said:?}"
+        );
+    }
+
+    /// A second cut further back subsumes the first: the spans are a union, and
+    /// nothing depends on the order they were written in.
+    #[test]
+    fn a_second_cut_further_back_wins_over_the_first() {
+        let (dir, _file) = session_with_turns(
+            "dos-veces",
+            &[("uno", "primera"), ("dos", "segunda"), ("tres", "tercera")],
+        );
+        let mut store = SessionStore::new_in_dir(dir.path(), "dos-veces").unwrap();
+        store.append_rewind(6).unwrap(); // back to «tres»
+        store.append_rewind(4).unwrap(); // and then further back, to «dos»
+
+        let (_, messages) = load_protocol_session(dir.path(), "dos-veces")
+            .unwrap()
+            .expect("the session reads back");
+        assert_eq!(said(&messages), vec!["uno", "primera"]);
+    }
+
+    /// A build that does not know the entry skips it and reads everything, as
+    /// `load()` treats any line it cannot parse — the cut is then simply not
+    /// applied, and no session is lost. This is the mirror of what the release
+    /// that did know it does.
+    #[test]
+    fn an_unknown_entry_is_skipped_and_the_rest_still_loads() {
+        let (dir, file) = session_with_turns("vieja", &[("uno", "primera")]);
+        let mut appended = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        use std::io::Write as _;
+        writeln!(appended, "{{\"type\":\"rewind_from_the_future\",\"what\":1}}").unwrap();
+        drop(appended);
+
+        let entries = SessionStore::new_in_dir(dir.path(), "vieja")
+            .unwrap()
+            .load()
+            .expect("the file still loads");
+        assert_eq!(entries.len(), 3, "the turn and nothing else");
+    }
+
+    /// Every entry either reader touches is either part of the conversation or
+    /// bookkeeping, and bookkeeping survives the cut: a title, the model pair,
+    /// the counters of calls that were paid for.
+    #[test]
+    fn a_cut_leaves_the_sessions_own_bookkeeping_alone() {
+        let (dir, file) = session_with_turns("libro", &[("uno", "primera"), ("dos", "segunda")]);
+        let mut store = SessionStore::new_in_dir(dir.path(), "libro").unwrap();
+        store
+            .append(&SessionEntry::SessionMeta {
+                title: Some("Conversación con nombre".into()),
+                preview: None,
+                mode: None,
+                ephemeral: None,
+                title_locked: Some(true),
+                model: Some("inkling-2-mini".into()),
+                provider_id: Some("openrouter".into()),
+                ts: "t-meta".into(),
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::LlmCallUsage {
+                input_tokens: 1_200,
+                output_tokens: 340,
+                cached_input_tokens: None,
+                cache_write_input_tokens: None,
+                ts: "t-usage".into(),
+            })
+            .unwrap();
+        // Then the whole conversation goes, back to the first line of it.
+        store.append_rewind(2).unwrap();
+
+        let entries = store.load().unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::User { .. } | SessionEntry::Assistant { .. })),
+            "the conversation is cut"
+        );
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::SessionMeta { title: Some(title), .. } if title == "Conversación con nombre")));
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::LlmCallUsage { input_tokens: 1_200, .. })));
+        // And what the session spent is still what it spent.
+        assert_eq!(session_token_totals(&entries).total_input, 0);
+        assert_eq!(load_session_latest_token_usage(dir.path(), "libro").unwrap().input, Some(1_200));
+        assert!(file.exists());
     }
 }
