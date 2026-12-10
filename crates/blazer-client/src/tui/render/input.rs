@@ -464,7 +464,9 @@ fn mode_line(app: &App, theme: &Theme) -> Line<'static> {
         };
         return Line::from(Span::styled(
             crate::tui::i18n::t_simple(&app.lang, key).to_string(),
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     let (label, colour) = crate::tui::chrome::mode_label_and_color(app, theme);
@@ -546,11 +548,10 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
         });
         // The same chip is the file itself under Ctrl+click, and its rectangle
         // is exact here — a chip is painted, not wrapped (lote 152).
-        app.chip_links
-            .push(crate::tui::open_with::OpenRegion {
-                rect: Rect::new(x_offset, inner.y, body_width, 1),
-                path: img.path.clone(),
-            });
+        app.chip_links.push(crate::tui::open_with::OpenRegion {
+            rect: Rect::new(x_offset, inner.y, body_width, 1),
+            path: img.path.clone(),
+        });
         x_offset += body_width;
 
         // × → removes the image
@@ -578,18 +579,40 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
     f.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
+/// How many orders the menu shows at a time.
+const COMMAND_MENU_ROWS: usize = 12;
+
+/// The rows `[first, last)` of a list of `len` that fit in `rows`, scrolled
+/// so `selected` is always among them.
+fn visible_window(len: usize, selected: usize, rows: usize) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(len - 1);
+    let first = selected
+        .saturating_sub(rows.saturating_sub(1))
+        .min(len.saturating_sub(rows));
+    (first, (first + rows).min(len))
+}
+
 pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme: &Theme) {
     if app.command_menu_selected.is_none() {
         return;
     }
     let filtered = app.filtered_commands();
 
+    // Sits right on top of the box and scrolls: with every order listed (~50)
+    // the menu used to grow to the top of the screen and cover the chat (10-12).
+    let room = input_area.y.saturating_sub(2) as usize;
+    let rows = COMMAND_MENU_ROWS.min(room).max(1);
+    let selected_row = app.command_menu_selected.unwrap_or(0);
+    let (first, last) = visible_window(filtered.len(), selected_row, rows);
     let menu_height = if filtered.is_empty() {
         3u16
     } else {
-        (filtered.len() + 2) as u16
+        (last - first + 2) as u16
     };
-    let menu_width = 46u16.min(input_area.width);
+    let menu_width = 72u16.min(input_area.width);
     let menu_y = input_area.y.saturating_sub(menu_height);
     let menu_area = Rect::new(input_area.x, menu_y, menu_width, menu_height);
 
@@ -623,11 +646,11 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
     let mut lines: Vec<Line> = Vec::new();
     // Inside a family the shortcut is not what is being taught: the family
     // spelling is.
-    let in_family = app.active_session().is_some_and(|s| {
-        crate::tui::command_families::family_being_typed(&s.input).is_some()
-    });
+    let in_family = app
+        .active_session()
+        .is_some_and(|s| crate::tui::command_families::family_being_typed(&s.input).is_some());
 
-    for (visual_idx, &cmd_idx) in filtered.iter().enumerate() {
+    for (visual_idx, &cmd_idx) in filtered.iter().enumerate().take(last).skip(first) {
         let spec = &COMMANDS[cmd_idx];
         let (name, short, desc) = (spec.name, spec.short, spec.desc);
         // Inside a family the menu teaches its spelling (`/model effort`), not
@@ -651,10 +674,7 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
 
         lines.push(Line::from(vec![
             Span::styled(format!(" {} ", bullet), style_main.clone()),
-            Span::styled(
-                spelling,
-                style_main.clone().add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(spelling, style_main.clone().add_modifier(Modifier::BOLD)),
             Span::styled(
                 if in_family {
                     String::new()
@@ -670,7 +690,7 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
         ]));
 
         // Register clickable region for mouse
-        let y = inner.y + visual_idx as u16;
+        let y = inner.y + (visual_idx - first) as u16;
         app.clickable_regions.push(ClickableRegion {
             rect: Rect::new(inner.x, y, inner.width, 1),
             action: ClickAction::SelectCommand(cmd_idx),
@@ -694,7 +714,10 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
     // popup used to show the first eight and nothing else, so the ninth result
     // of a big project could not be reached (12-11).
     const VISIBLE: usize = 8;
-    let selected = app.mention_popup_selected.unwrap_or(0).min(mentions.len() - 1);
+    let selected = app
+        .mention_popup_selected
+        .unwrap_or(0)
+        .min(mentions.len() - 1);
     let first = selected
         .saturating_sub(VISIBLE - 1)
         .min(mentions.len().saturating_sub(VISIBLE));
@@ -740,7 +763,10 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
             Span::styled(format!(" {} ", bullet), style_main.clone()),
             Span::styled(label.clone(), style_main),
         ];
-        let used = spans.iter().map(|span| span.content.chars().count()).sum::<usize>();
+        let used = spans
+            .iter()
+            .map(|span| span.content.chars().count())
+            .sum::<usize>();
         let origin_len = origin.chars().count();
         if used + origin_len + 2 < menu_width as usize {
             let pad = menu_width as usize - used - origin_len - 2;
@@ -837,6 +863,39 @@ mod input_render_tests {
     use super::*;
     use crate::tui::theme::Theme;
     use ratatui::{backend::TestBackend, Terminal};
+
+    /// The order menu shows a window of rows that follows the selection,
+    /// instead of every order at once.
+    #[test]
+    fn the_command_menu_scrolls_with_the_selection() {
+        assert_eq!(visible_window(50, 0, 12), (0, 12));
+        assert_eq!(visible_window(50, 11, 12), (0, 12));
+        assert_eq!(visible_window(50, 12, 12), (1, 13));
+        assert_eq!(visible_window(50, 49, 12), (38, 50));
+        assert_eq!(visible_window(5, 3, 12), (0, 5));
+        assert_eq!(visible_window(0, 0, 12), (0, 0));
+    }
+
+    /// With every order listed, the menu sits on top of the box and does not
+    /// climb to the top of the screen.
+    #[test]
+    fn the_command_menu_stays_above_the_input() {
+        let mut app = App::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
+        app.command_menu_selected = Some(0);
+        let input = Rect::new(0, 50, 100, 5);
+        terminal
+            .draw(|f| render_command_menu(f, input, &mut app, &Theme::default()))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let top = (0..50)
+            .find(|&y| (0..100).any(|x| buffer[(x, y)].symbol() != " "))
+            .expect("the menu is drawn");
+        assert!(
+            top >= 50 - (COMMAND_MENU_ROWS as u16 + 2),
+            "the menu starts at row {top}"
+        );
+    }
 
     // P5a — the top border of the input box carries a primary→secondary
     // gradient, matching the topbar's bottom rule. The first and last
@@ -955,7 +1014,10 @@ mod input_render_tests {
             .map(|cell| cell.symbol())
             .collect();
 
-        assert!(text.contains("▶ primera"), "first row marks the next out: {text}");
+        assert!(
+            text.contains("▶ primera"),
+            "first row marks the next out: {text}"
+        );
         assert!(text.contains("segunda (+2 img)"), "{text}");
         assert!(text.contains("tercera"), "{text}");
     }
@@ -1136,8 +1198,8 @@ mod input_render_tests {
     #[test]
     fn the_composer_title_says_the_text_answers_the_pending_question() {
         let mut app = App::default();
-        app.active_session_mut().unwrap().pending_user_question = Some(
-            crate::tui::models::PendingUserQuestion {
+        app.active_session_mut().unwrap().pending_user_question =
+            Some(crate::tui::models::PendingUserQuestion {
                 question: "¿Cómo sigo?".into(),
                 options: vec!["uno".into()],
                 allow_freeform: true,
@@ -1149,8 +1211,7 @@ mod input_render_tests {
                 parked_input: Some(String::new()),
                 parked_input_cursor: 0,
                 parked_images: vec![],
-            },
-        );
+            });
         let expected = crate::tui::i18n::t_simple(&app.lang, "input-title-answer").into_owned();
 
         let area = Rect::new(0, 0, 40, 4);

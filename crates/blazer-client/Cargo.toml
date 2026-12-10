@@ -122,7 +122,13 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 # Desktop notices, as WinRT itself (`Windows.UI.Notifications`), so no
 # PowerShell is started to show or withdraw a toast (lote 169). Already in the
 # tree at this version through `uiautomation` (computer-use) and `xcap`.
-windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    # The toast identity of an app with no installer (10-12).
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
 
 # Desktop notices on macOS, through `NSUserNotificationCenter` (lote 169). The
 # modern `UNUserNotificationCenter` refuses to work without a bundle, which a

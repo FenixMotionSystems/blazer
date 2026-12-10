@@ -458,7 +458,8 @@ fn session_bus_present() -> bool {
 fn notify(call: &NotifyCall) -> Option<u32> {
     use zbus::zvariant::Value;
     let connection = zbus::blocking::Connection::session().ok()?;
-    let mut hints: std::collections::HashMap<&str, Value<'static>> = std::collections::HashMap::new();
+    let mut hints: std::collections::HashMap<&str, Value<'static>> =
+        std::collections::HashMap::new();
     hints.insert("urgency", Value::U8(call.urgency));
     let reply = connection
         .call_method(
@@ -523,8 +524,72 @@ pub(crate) struct WindowsNotifier;
 
 #[cfg(windows)]
 const TOAST_GROUP: &str = "blazer-tui";
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 const TOAST_APP_ID: &str = "Blazer.TUI";
+/// The name Windows puts on Blazer's toasts.
+#[cfg_attr(not(windows), allow(dead_code))]
+const TOAST_DISPLAY_NAME: &str = "Blazer";
+
+/// Where Windows looks up who an app id belongs to, under `HKEY_CURRENT_USER`.
+///
+/// A program with no installer and no Start-menu shortcut has an app id nobody
+/// registered, and Windows drops its toasts without a word: that is why the
+/// notices never showed on Windows (10-12). Writing the id here, with a display
+/// name, is how an unpackaged app gets its toasts shown; it needs no admin.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn toast_identity_key(app_id: &str) -> String {
+    format!(r"Software\Classes\AppUserModelId\{app_id}")
+}
+
+/// Register Blazer's app id once per process, before the first toast. A
+/// failure is silent: the toast is then dropped, as it was before.
+#[cfg(windows)]
+fn register_toast_identity() {
+    use std::sync::Once;
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let path = HSTRING::from(toast_identity_key(TOAST_APP_ID));
+        let mut key = HKEY::default();
+        // SAFETY: plain Win32 calls with owned, NUL-terminated strings and a
+        // key handle that is closed below.
+        unsafe {
+            let created = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &path,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            );
+            if created != ERROR_SUCCESS {
+                return;
+            }
+            let name: Vec<u16> = TOAST_DISPLAY_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let bytes = std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), name.len() * 2);
+            let _ = RegSetValueExW(
+                key,
+                &HSTRING::from("DisplayName"),
+                None,
+                REG_SZ,
+                Some(bytes),
+            );
+            let _ = RegCloseKey(key);
+        }
+    });
+}
 
 #[cfg(windows)]
 impl DesktopNotifier for WindowsNotifier {
@@ -594,6 +659,7 @@ fn show_toast(tag: &str, xml: &str) {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
+    register_toast_identity();
     let Ok(document) = XmlDocument::new() else {
         return;
     };
@@ -603,7 +669,9 @@ fn show_toast(tag: &str, xml: &str) {
     let Ok(toast) = ToastNotification::CreateToastNotification(&document) else {
         return;
     };
-    if toast.SetTag(&HSTRING::from(tag)).is_err() || toast.SetGroup(&HSTRING::from(TOAST_GROUP)).is_err() {
+    if toast.SetTag(&HSTRING::from(tag)).is_err()
+        || toast.SetGroup(&HSTRING::from(TOAST_GROUP)).is_err()
+    {
         return;
     }
     if let Ok(notifier) =
@@ -764,7 +832,11 @@ impl crate::tui::App {
         self.pending_desktop_notices.push(QueuedNotice {
             session_id: session_id.to_string(),
             kind,
-            notice: DesktopNotice { title, body, urgent },
+            notice: DesktopNotice {
+                title,
+                body,
+                urgent,
+            },
         });
     }
 
@@ -858,11 +930,7 @@ impl crate::tui::App {
     /// - the turn the news was about is over and no new one has begun,
     /// - the window is back in front of that session, so what it announced is
     ///   on screen anyway.
-    pub(super) fn desktop_notice_still_applies(
-        &self,
-        session_id: &str,
-        kind: &NoticeKind,
-    ) -> bool {
+    pub(super) fn desktop_notice_still_applies(&self, session_id: &str, kind: &NoticeKind) -> bool {
         let Some(session) = self.sessions.get(session_id) else {
             // The panel is gone: nothing is waiting there any more.
             return false;
@@ -934,7 +1002,11 @@ mod transport_tests {
     fn the_toast_escapes_quotes_and_cannot_grow_elements() {
         let xml = toast_xml("dijo \"hola\"", "x</text><text>evil</text><text>y");
         assert!(xml.contains("&quot;hola&quot;"), "{xml}");
-        assert_eq!(xml.matches("<text>").count(), 2, "two lines, never more: {xml}");
+        assert_eq!(
+            xml.matches("<text>").count(),
+            2,
+            "two lines, never more: {xml}"
+        );
         assert_eq!(xml.matches("</text>").count(), 2, "{xml}");
         assert!(xml_escape("it's") == "it&apos;s");
     }
@@ -1014,6 +1086,17 @@ mod transport_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows only shows the toasts of an app id registered under the user's
+    /// classes, with a name to put on them.
+    #[test]
+    fn the_windows_app_id_is_registered_where_windows_looks() {
+        assert_eq!(
+            toast_identity_key(TOAST_APP_ID),
+            r"Software\Classes\AppUserModelId\Blazer.TUI"
+        );
+        assert_eq!(TOAST_DISPLAY_NAME, "Blazer");
+    }
     use crate::tui::App;
     use blazer_core::AgentMessage;
     use std::sync::Mutex;
@@ -1063,9 +1146,7 @@ mod tests {
         fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle> {
             self.shown.lock().unwrap().push(notice.clone());
             let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-            Some(NoticeHandle::NotificationId(Arc::new(AtomicU32::new(
-                id,
-            ))))
+            Some(NoticeHandle::NotificationId(Arc::new(AtomicU32::new(id))))
         }
 
         fn close(&mut self, handle: &NoticeHandle) {
@@ -1334,7 +1415,10 @@ mod tests {
             "a notice is never redrawn in place: the old one goes and a new one comes"
         );
         assert_eq!(call.urgency, 1, "normal, never critical");
-        assert_eq!(call.expire_timeout, 10_000, "an expiry of its own, never -1");
+        assert_eq!(
+            call.expire_timeout, 10_000,
+            "an expiry of its own, never -1"
+        );
         assert_eq!(call.summary, "Blazer · agente-1");
         assert_eq!(call.body, "Espera tu permiso para skill_write");
         assert!(call.actions.is_empty(), "no buttons to press");
@@ -1560,7 +1644,11 @@ mod tests {
         app.sync_desktop_notices();
         assert_eq!(pending_approvals(&mut app, &sid), 2);
 
-        app.sessions.get_mut(&sid).unwrap().pending_approvals.clear();
+        app.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .pending_approvals
+            .clear();
         app.sync_desktop_notices();
 
         assert_eq!(fake.closed().len(), 2);
