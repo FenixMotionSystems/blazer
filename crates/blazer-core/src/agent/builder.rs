@@ -1683,7 +1683,9 @@ impl AgentBuilder {
                 &crate::session::session_state_dir(&base_dir, &sid),
             ),
             todo_list,
-            todo_reminder: TodoReminder::new(),
+            todo_reminder: TodoReminder::in_state_dir(&crate::session::session_state_dir(
+                &base_dir, &sid,
+            )),
             todo_store,
             plans_dir,
             compaction_config,
