@@ -2412,7 +2412,13 @@ async fn main() -> Result<()> {
         .route("/api/decision", post(decision_handlers::decision_handler))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
-        .route("/v1/chat/completions", post(relay::relay_chat_completions))
+        // A relayed conversation carries its images, audio and video inline, and
+        // all of them again on every turn: under the default 2 MB cap a couple
+        // of screenshots or a minute of speech were a 413.
+        .route(
+            "/v1/chat/completions",
+            post(relay::relay_chat_completions).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/v1/audio/speech", post(speech_relay::relay_audio_speech))
         .route("/api/tools", get(tools_handler))
         .route("/api/agent-tools", get(agent_tools_handler))

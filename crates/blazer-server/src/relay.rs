@@ -206,12 +206,51 @@ enum OpenAiContent {
 struct OpenAiContentPart {
     #[serde(default)]
     text: Option<String>,
-    image_url: Option<OpenAiImageUrl>,
+    image_url: Option<OpenAiMediaUrl>,
+    video_url: Option<OpenAiMediaUrl>,
+    input_audio: Option<OpenAiInputAudio>,
 }
 
 #[derive(Debug, Deserialize)]
-struct OpenAiImageUrl {
+struct OpenAiMediaUrl {
     url: String,
+}
+
+/// Bare base64 plus the name of its container (`wav`, `mp3`…).
+#[derive(Debug, Deserialize)]
+struct OpenAiInputAudio {
+    data: String,
+    format: String,
+}
+
+impl OpenAiInputAudio {
+    fn into_attachment(self) -> ImageAttachment {
+        // The one table of container names; what it does not know keeps its
+        // own name, and the converter says whether it can read it.
+        let known = ImageAttachment::from_path(format!("audio.{}", self.format)).mime_type;
+        let mime_type = if known.starts_with("audio/") {
+            known
+        } else {
+            format!("audio/{}", self.format)
+        };
+        ImageAttachment {
+            path: format!("data:{mime_type};base64,{}", self.data),
+            mime_type,
+        }
+    }
+}
+
+/// An inline video as an attachment. Only `data:`: an attachment's path is read
+/// from this machine's disk, and a caller must not get to name one.
+fn inline_video(url: String) -> Option<ImageAttachment> {
+    let (mime_type, _) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let mime_type = mime_type
+        .starts_with("video/")
+        .then(|| mime_type.to_string())?;
+    Some(ImageAttachment {
+        path: url,
+        mime_type,
+    })
 }
 
 /// What one relayed call ended with, gathered as the events go by.
@@ -1931,6 +1970,18 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
                             mime_type: mime_type.to_string(),
                         });
                     }
+                    if let Some(audio) = part.input_audio {
+                        images.push(audio.into_attachment());
+                    }
+                    if let Some(video) = part.video_url {
+                        match inline_video(video.url) {
+                            Some(attachment) => images.push(attachment),
+                            None => text_parts.push(
+                                "[video attached, but not inline (data:video/…;base64,…): it was not sent to the model]"
+                                    .to_string(),
+                            ),
+                        }
+                    }
                 }
                 let content = text_parts.join("\n");
                 if role == "system" {
@@ -2933,6 +2984,76 @@ mod tests {
     fn split_request(json: serde_json::Value) -> (String, Vec<ChatMessage>) {
         let request: OpenAiChatRequest = serde_json::from_value(json).unwrap();
         split_messages(request.messages)
+    }
+
+    /// Audio and video a client sends inline reach the provider as the same
+    /// parts. The relay used to read only text and images: the recording
+    /// vanished without a word and the model answered the instruction next to
+    /// it as if nobody had spoken.
+    #[tokio::test]
+    async fn inline_audio_and_video_reach_the_provider() {
+        let (base_url, upstream) = spawn_upstream(UPSTREAM_LENGTH_SSE).await;
+        let (system, messages) = split_request(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "escucha"},
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,ZnR5cA=="}}
+            ]}]
+        }));
+        let provider = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            base_url,
+            model_name: Some("test-model".into()),
+            audio_supported: true,
+            video_supported: true,
+            ..Default::default()
+        });
+        let mut rx = stream_with_retry(
+            provider,
+            ChatInput {
+                system,
+                messages,
+                ..Default::default()
+            },
+            relay_backstop(StreamLimits::CLOUD),
+            CancellationToken::new(),
+        )
+        .await;
+        while rx.recv().await.is_some() {}
+
+        let body: serde_json::Value =
+            serde_json::from_str(&upstream.await.expect("upstream task panicked")).unwrap();
+        let parts = body["messages"][0]["content"].as_array().expect("parts");
+        let part = |kind: &str| {
+            parts
+                .iter()
+                .find(|part| part["type"] == kind)
+                .unwrap_or_else(|| panic!("no {kind} in {body}"))
+        };
+        assert_eq!(part("text")["text"], "escucha");
+        assert_eq!(
+            part("input_audio")["input_audio"],
+            serde_json::json!({"data": "UklGRg==", "format": "wav"})
+        );
+        assert_eq!(
+            part("video_url")["video_url"]["url"],
+            "data:video/mp4;base64,ZnR5cA=="
+        );
+    }
+
+    /// An attachment's path is read from THIS machine's disk, so a video that
+    /// is not inline must never become one: the caller would be naming a file
+    /// of the server's. The model is told instead.
+    #[test]
+    fn a_video_that_is_not_inline_never_becomes_a_path() {
+        for url in ["/etc/hostname", "file:///etc/hostname", "https://example.com/a.mp4"] {
+            let (_, turns) = split_request(serde_json::json!({
+                "messages": [{"role": "user", "content": [
+                    {"type": "video_url", "video_url": {"url": url}}
+                ]}]
+            }));
+            assert!(turns[0].images.is_empty(), "{url}");
+            assert!(turns[0].content.contains("video"), "{url}: {}", turns[0].content);
+        }
     }
 
     /// Other Chat Completions clients spell "no calls" as an explicit null, and
