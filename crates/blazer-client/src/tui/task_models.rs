@@ -487,7 +487,7 @@ impl super::App {
         // is resolved by exactly the code every other task's is.
         let mode = Self::resolved_connection_mode_for(connection);
         let workloads = workloads_for_slot(&config, slot, &mode);
-        // `direct_provider_catalog_for()`, NOT the raw `load_direct_provider_catalog`.
+        // `direct_provider_catalog_for()`, NOT the raw shared catalogue loader.
         // The raw catalog describes what COULD be configured — presets and
         // models.dev entries the user never set up — and its `api_key` is empty
         // for every provider that keys from `api_key_env`, which is most of the
@@ -1149,12 +1149,12 @@ mod tests {
 
     /// Full TUI-side path: a PrimaLabs connection (not in models.dev at all)
     /// declared in a project's `.blazer/providers.json`, read through
-    /// `load_direct_provider_catalog` exactly like `app_context_metrics.rs`
+    /// `load_direct_provider_catalog_shared` exactly like `app_context_metrics.rs`
     /// and `app_model_selection.rs` do, then filtered by the vision row the
     /// same way `task_model_options` always has. MiMo must be offered,
     /// DeepSeek V4 Flash must not — with nothing in the hand-written
     /// providers.json saying either way, only the shared origin fallback in
-    /// blazer-common's `load_direct_provider_catalog`.
+    /// blazer-common's catalogue loader.
     #[test]
     fn primalabs_models_resolve_their_vision_capability_through_the_shared_catalog_loader() {
         let dir = blazer_common::machine_guard::unique_temp_dir("blazer-tui-task-models-primalabs");
@@ -1170,7 +1170,7 @@ mod tests {
         )
         .unwrap();
 
-        let catalog = blazer_common::llm::load_direct_provider_catalog(Some(&dir));
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(Some(&dir));
         let (_, models_by_provider) = task_model_options(TaskSlot::Vision, false, &[], &catalog);
         let primalabs = models_by_provider
             .iter()

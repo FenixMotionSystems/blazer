@@ -326,7 +326,7 @@ pub fn choices_from_catalog(
     if catalog.is_empty() {
         return Vec::new();
     }
-    let entries = crate::llm::load_direct_provider_catalog(None);
+    let entries = crate::llm::load_direct_provider_catalog_shared(None);
     let mut choices: Vec<ModelChoice> = Vec::new();
     for (provider_id, config) in catalog {
         let declared: Vec<ModelChoice> = entries

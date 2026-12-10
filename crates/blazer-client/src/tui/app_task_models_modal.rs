@@ -720,9 +720,10 @@ mod tests {
                 .into_iter()
                 .map(|entry| entry.id)
                 .collect();
-        let candidate = blazer_common::llm::load_direct_provider_catalog(anchor.as_deref())
-            .into_iter()
+        let candidate = blazer_common::llm::load_direct_provider_catalog_shared(anchor.as_deref())
+            .iter()
             .find(|entry| !configured.contains(&entry.id) && !entry.models.is_empty())
+            .cloned()
             .expect("the catalogue knows a provider this machine has not configured");
         blazer_common::auth::store_provider_api_key("tui", &candidate.id, "clave-guardada")
             .expect("the auth store is writable");

@@ -2,7 +2,9 @@ use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 use super::app_selector_inbox::SelectorOutcome;
 
-use blazer_common::llm::{fetch_openai_compat_models_with_context, load_direct_provider_catalog};
+use blazer_common::llm::{
+    fetch_openai_compat_models_with_context, load_direct_provider_catalog_shared,
+};
 
 impl App {
     /// Human labels for a served model list, in the same order.
@@ -13,7 +15,7 @@ impl App {
     /// stays `None` and shows as its id, which is the honest fallback.
     pub(super) fn catalog_model_labels(models: &[String]) -> Vec<Option<String>> {
         let cwd = std::env::current_dir().ok();
-        let catalog = load_direct_provider_catalog(cwd.as_deref());
+        let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
         models
             .iter()
             .map(|model| {
@@ -427,7 +429,7 @@ impl App {
                                     let models = Self::models_with_declared_variants(
                                         &base_url,
                                         models,
-                                        &load_direct_provider_catalog(
+                                        &load_direct_provider_catalog_shared(
                                             std::env::current_dir().ok().as_deref(),
                                         ),
                                     );

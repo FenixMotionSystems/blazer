@@ -5878,8 +5878,9 @@ impl Agent {
             .get(provider_id)
             .map(|config| config.base_url.as_str())
             .unwrap_or_default();
-        let catalog =
-            blazer_common::llm::load_direct_provider_catalog(self.workspace_dir.as_deref());
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(
+            self.workspace_dir.as_deref(),
+        );
         // Lote 75 — the catalogue lists a provider by its own id, whatever side
         // of a clash this is.
         if let Some(entry) = blazer_common::models_dev::catalog_entry_for_provider(

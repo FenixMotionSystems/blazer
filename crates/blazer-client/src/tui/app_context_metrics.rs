@@ -2,7 +2,7 @@ use super::*;
 
 use super::text_utils::compact_token_count;
 use blazer_common::build_system_prompt_with_workspace;
-use blazer_common::llm::load_direct_provider_catalog;
+use blazer_common::llm::load_direct_provider_catalog_shared;
 use blazer_core::{
     build_tool_definitions, compute_context_window_metrics, prompt_tools_from_host_manifest, Agent,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
@@ -350,7 +350,7 @@ impl App {
     ) -> Option<usize> {
         let model = model.map(str::trim).filter(|m| !m.is_empty())?;
         let cwd = std::env::current_dir().ok();
-        let catalog = load_direct_provider_catalog(cwd.as_deref());
+        let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
         model_context_from_catalog(&catalog, provider_id, model)
     }
 }
@@ -524,11 +524,12 @@ impl App {
             Self::current_client_direct_provider_id_for(connection)
                 .and_then(|pid| {
                     let cwd = std::env::current_dir().ok()?;
-                    load_direct_provider_catalog(Some(cwd.as_path()))
-                        .into_iter()
+                    load_direct_provider_catalog_shared(Some(cwd.as_path()))
+                        .iter()
                         .find(|entry| {
                             entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
                         })
+                        .cloned()
                 })
                 .map(|entry| {
                     (
@@ -576,11 +577,12 @@ impl App {
             .current_client_direct_provider_id_snapshot()
             .and_then(|pid| {
                 let cwd = std::env::current_dir().ok()?;
-                load_direct_provider_catalog(Some(cwd.as_path()))
-                    .into_iter()
+                load_direct_provider_catalog_shared(Some(cwd.as_path()))
+                    .iter()
                     .find(|entry| {
                         entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
                     })
+                    .cloned()
             })
             .and_then(|entry| resolve_context_from_map(&entry.model_output_tokens, model));
         let declared = user_override.is_some() || catalog_output.is_some();

@@ -1,7 +1,7 @@
 //! blazer-server configuration (loaded from TOML).
 
 use anyhow::{Context, Result};
-use blazer_common::llm::load_direct_provider_catalog;
+use blazer_common::llm::load_direct_provider_catalog_shared;
 use blazer_common::{
     auth_lookup_namespaces, expand_env_placeholders, load_dotenv_for_path, ClientSurface,
     PromptWorkload,
@@ -2090,10 +2090,10 @@ impl Config {
     fn config_provider_configs(&self) -> BTreeMap<String, LlmConfig> {
         let mut providers = BTreeMap::new();
 
-        for entry in load_direct_provider_catalog(self.config_dir.as_deref()) {
+        for entry in load_direct_provider_catalog_shared(self.config_dir.as_deref()).iter() {
             providers.insert(
                 entry.id.clone(),
-                LlmConfig::from_catalog_entry(&self.llm, entry),
+                LlmConfig::from_catalog_entry(&self.llm, entry.clone()),
             );
         }
 

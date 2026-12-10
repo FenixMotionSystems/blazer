@@ -2215,12 +2215,6 @@ pub fn load_direct_provider_catalog_shared(
     catalog
 }
 
-/// The provider catalog as an owned list. Callers that only look something up
-/// should prefer [`load_direct_provider_catalog_shared`], which does not copy.
-pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
-    load_direct_provider_catalog_shared(anchor).as_ref().clone()
-}
-
 /// Ids of the providers declared in a providers file the user or the project
 /// owns (`provider_catalog_paths`), regardless of whether a key is present:
 /// writing an endpoint down *is* configuring it.
@@ -2266,9 +2260,10 @@ fn entry_has_available_key(entry: &DirectProviderCatalogEntry) -> bool {
 /// template.
 pub fn load_provider_catalog_templates(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let declared = declared_provider_ids(anchor);
-    load_direct_provider_catalog(anchor)
-        .into_iter()
+    load_direct_provider_catalog_shared(anchor)
+        .iter()
         .filter(|entry| !declared.contains(&entry.id) && entry.is_enabled())
+        .cloned()
         .collect()
 }
 
@@ -2285,14 +2280,15 @@ pub fn load_provider_catalog_templates(anchor: Option<&Path>) -> Vec<DirectProvi
 /// A provider switched off is not one of them: this is the list every picker
 /// and every child agent reads, and the whole point of the switch is that the
 /// key stays and nothing chooses it (lote 163). The full catalogue still
-/// resolves it, `load_direct_provider_catalog`, for the one screen that names
-/// it and for a session that has to be told what is off.
+/// resolves it, `load_direct_provider_catalog_shared`, for the one screen that
+/// names it and for a session that has to be told what is off.
 pub fn load_configured_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let declared = declared_provider_ids(anchor);
-    load_direct_provider_catalog(anchor)
-        .into_iter()
+    load_direct_provider_catalog_shared(anchor)
+        .iter()
         .filter(|entry| entry.is_enabled())
         .filter(|entry| declared.contains(&entry.id) || entry_has_available_key(entry))
+        .cloned()
         .collect()
 }
 
@@ -2317,7 +2313,7 @@ pub fn load_keyed_provider_catalog(
     };
     let already: std::collections::HashSet<String> =
         entries.iter().map(|entry| entry.id.clone()).collect();
-    for entry in load_direct_provider_catalog(anchor) {
+    for entry in load_direct_provider_catalog_shared(anchor).iter() {
         if already.contains(entry.id.as_str()) || !entry.is_enabled() {
             continue;
         }
@@ -2325,7 +2321,7 @@ pub fn load_keyed_provider_catalog(
             .iter()
             .any(|namespace| store.get_api_key(namespace, &entry.id).is_some())
         {
-            entries.push(entry);
+            entries.push(entry.clone());
         }
     }
     entries
@@ -2347,7 +2343,7 @@ fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCat
     let mut models_dev_ids = std::collections::HashSet::new();
     for entry in crate::models_dev::baked_snapshot() {
         models_dev_ids.insert(entry.id.clone());
-        merged.insert(entry.id.clone(), entry);
+        merged.insert(entry.id.clone(), entry.clone());
     }
 
     // Refreshed models.dev cache (~/.blazer/models.json) — fresher than the baked
@@ -5676,7 +5672,7 @@ pub fn effort_ladder_of(entry: &DirectProviderCatalogEntry, model: &str) -> Opti
 fn catalog_lists_none_for_endpoint(base_url: &str, model: &str) -> bool {
     let wanted = base_url.trim_end_matches('/');
     let cwd = std::env::current_dir().ok();
-    load_direct_provider_catalog(cwd.as_deref())
+    load_direct_provider_catalog_shared(cwd.as_deref())
         .iter()
         .filter(|entry| entry.base_url.trim_end_matches('/') == wanted)
         .any(|entry| {
@@ -6295,9 +6291,9 @@ mod openai_compat_tests {
         assert!(input.top_p.is_none());
     }
 
-    /// `load_direct_provider_catalog` is what the TUI (direct mode) reads its
-    /// per-model data from. A user-configured PrimaLabs connection has none
-    /// of its own — models.dev has neither the "primalabs" id nor its
+    /// `load_direct_provider_catalog_shared` is what the TUI (direct mode)
+    /// reads its per-model data from. A user-configured PrimaLabs connection
+    /// has none of its own — models.dev has neither the "primalabs" id nor its
     /// base_url — but the fill pass wired into this function must resolve
     /// its models against their real origin elsewhere in the merged
     /// catalog, the same way the server does.
@@ -6325,7 +6321,7 @@ mod openai_compat_tests {
         )
         .unwrap();
 
-        let catalog = load_direct_provider_catalog(Some(&dir));
+        let catalog = load_direct_provider_catalog_shared(Some(&dir));
         let primalabs = catalog
             .iter()
             .find(|e| e.id == "primalabs")
@@ -6464,7 +6460,7 @@ mod openai_compat_tests {
 
         // The merged catalog keeps the user's entry, because resolving a
         // configured provider by id goes through it.
-        let merged = load_direct_provider_catalog(Some(&dir));
+        let merged = load_direct_provider_catalog_shared(Some(&dir));
         assert!(
             merged.iter().any(|entry| entry.id == "mistral-1"),
             "the merged catalog still resolves the provider the user configured"
@@ -6482,13 +6478,13 @@ mod openai_compat_tests {
     /// debugging this feature). Bounded generously so this fails fast, long
     /// before anything downstream would time out.
     #[test]
-    fn load_direct_provider_catalog_is_fast_even_with_the_full_baked_snapshot() {
+    fn the_catalog_load_is_fast_even_with_the_full_baked_snapshot() {
         let start = std::time::Instant::now();
-        let _ = load_direct_provider_catalog(None);
+        let _ = load_direct_provider_catalog_shared(None);
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(5),
-            "load_direct_provider_catalog took {elapsed:?} — the origin fallback is \
+            "the catalog load took {elapsed:?} — the origin fallback is \
              probably running over models.dev's own entries again, not just the \
              uncatalogued ones"
         );
@@ -6496,7 +6492,7 @@ mod openai_compat_tests {
 
     #[test]
     fn local_providers_present_in_catalog() {
-        let cat = load_direct_provider_catalog(None);
+        let cat = load_direct_provider_catalog_shared(None);
         assert!(cat
             .iter()
             .any(|e| e.id == "ollama" && e.base_url == "http://localhost:11434/v1"));
@@ -12436,7 +12432,7 @@ mod config_path_barrier_tests {
             "a disabled provider must not be offered to a picker or an agent"
         );
 
-        let all = load_direct_provider_catalog(Some(&dir));
+        let all = load_direct_provider_catalog_shared(Some(&dir));
         let expired = all
             .iter()
             .find(|entry| entry.id == "expired")

@@ -3,7 +3,7 @@ use super::*;
 use super::app_selector_inbox::SelectorOutcome;
 
 use super::text_utils::prev_char_boundary;
-use blazer_common::llm::load_direct_provider_catalog;
+use blazer_common::llm::load_direct_provider_catalog_shared;
 use blazer_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
 use regex::RegexBuilder;
 use unicode_normalization::UnicodeNormalization;
@@ -1360,7 +1360,7 @@ impl App {
                 // IS the switch (lote 163). They arrive marked and are not
                 // activatable, which is what makes them a row to find rather
                 // than a provider on offer.
-                let catalog = load_direct_provider_catalog(cwd.as_deref());
+                let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
                 let disabled: Vec<String> = catalog
                     .iter()
                     .filter(|entry| !entry.is_enabled())
@@ -1368,7 +1368,7 @@ impl App {
                     .collect();
                 entries.extend(
                     catalog
-                        .into_iter()
+                        .iter()
                         .map(|entry| {
                             let api_key_configured = if let Some(ref k) = entry.api_key {
                                 !k.trim().is_empty()
@@ -1397,7 +1397,7 @@ impl App {
                                 provider_kind: entry.provider.clone(),
                                 base_url: Some(entry.base_url.clone()),
                                 model_name: entry.default_model.clone(),
-                                provider_id: entry.id,
+                                provider_id: entry.id.clone(),
                                 source: ProviderPickerSource::Direct,
                                 api_key_configured,
                                 configured,
@@ -2361,9 +2361,9 @@ mod tests {
     /// it. Runs the real search over the real catalogue.
     #[test]
     fn the_real_catalogue_finds_the_xiaomi_token_plan_by_brand_and_by_model() {
-        let catalog = blazer_common::llm::load_direct_provider_catalog(None);
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(None);
         let entries: Vec<ProviderPickerEntry> = catalog
-            .into_iter()
+            .iter()
             .map(|entry| ProviderPickerEntry {
                 label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
                 detail: format!(
@@ -2376,7 +2376,7 @@ mod tests {
                 provider_kind: entry.provider.clone(),
                 base_url: Some(entry.base_url.clone()),
                 model_name: entry.default_model.clone(),
-                provider_id: entry.id,
+                provider_id: entry.id.clone(),
                 source: ProviderPickerSource::Direct,
                 api_key_configured: false,
                 configured: false,

@@ -510,10 +510,10 @@ impl App {
         }
         modal.accounts_asked = true;
         let cwd = std::env::current_dir().ok();
-        let catalog = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref());
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
         let mut rows: Vec<AccountRow> = Vec::new();
         let mut jobs: Vec<(usize, balance::BalanceKind, String, Option<String>)> = Vec::new();
-        for entry in &catalog {
+        for entry in catalog.iter() {
             let spent_here = modal.entries.iter().any(|e| e.provider == entry.id);
             let kind = balance::kind_for(&entry.id, &entry.base_url);
             // Only the providers that matter here: one with a balance to ask
