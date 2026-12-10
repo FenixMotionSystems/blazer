@@ -552,6 +552,9 @@ pub struct PushReport {
     pub gone: usize,
     pub failed: usize,
     pub skipped_visible: bool,
+    /// No browser opened this session, so none was woken: the notice had no
+    /// owner to belong to.
+    pub skipped_unowned: bool,
 }
 
 #[derive(Clone)]
@@ -594,21 +597,33 @@ impl PushNotifier {
         // One subscription is one browser, and the session belongs to the
         // browser that opened it. Ownership outlives the tab on purpose: the
         // notice exists for the case where that tab is closed. A session no
-        // browser claimed, or one whose only owner is no longer subscribed,
-        // goes to every browser — a notice nobody receives is worse than one
-        // that reaches a browser that was not there.
+        // browser claimed — a remote session, a coder job, a chat nobody has
+        // opened yet — belongs to nobody, and so does one whose only owner has
+        // rotated its endpoint or turned notices off: it is not announced
+        // anywhere. Waking a phone for a conversation it does not hold is worse
+        // than a notice nobody receives, and the decision is logged either way
+        // (10-12).
         let owners = self.presence.owners(&event.session_id);
-        let mut targets: Vec<PushSubscription> = if owners.is_empty() {
-            subscriptions.clone()
-        } else {
-            subscriptions
-                .iter()
-                .filter(|subscription| owners.contains(&subscription.endpoint))
-                .cloned()
-                .collect()
-        };
+        if owners.is_empty() {
+            debug!(
+                "web push: nobody opened {}, not notifying",
+                event.session_id
+            );
+            report.skipped_unowned = true;
+            return report;
+        }
+        let targets: Vec<PushSubscription> = subscriptions
+            .iter()
+            .filter(|subscription| owners.contains(&subscription.endpoint))
+            .cloned()
+            .collect();
         if targets.is_empty() {
-            targets = subscriptions;
+            debug!(
+                "web push: the browser that opened {} is no longer subscribed, not notifying",
+                event.session_id
+            );
+            report.skipped_unowned = true;
+            return report;
         }
         for subscription in targets {
             let payload = payload_for(event, &subscription.locale);
@@ -880,8 +895,25 @@ mod tests {
         }
     }
 
-    fn notifier(store: Arc<PushStore>, sender: Arc<dyn PushSender>) -> PushNotifier {
-        PushNotifier::new(store, Arc::new(Presence::new(PRESENCE_TTL)), sender)
+    /// The presence a notice is decided against, with `session` claimed by the
+    /// browsers that opened it, the way the page posts it. A session nobody
+    /// claimed is announced nowhere, so every test that expects a delivery has
+    /// to name its browser.
+    fn presence_claiming(session: &str, endpoints: &[&str]) -> Arc<Presence> {
+        let presence = Arc::new(Presence::new(PRESENCE_TTL));
+        for endpoint in endpoints {
+            presence.set(session, true, Some(endpoint));
+        }
+        presence.set(session, false, None);
+        presence
+    }
+
+    fn notifier(
+        store: Arc<PushStore>,
+        presence: Arc<Presence>,
+        sender: Arc<dyn PushSender>,
+    ) -> PushNotifier {
+        PushNotifier::new(store, presence, sender)
     }
 
     #[test]
@@ -950,7 +982,11 @@ mod tests {
             .subscribe("user", subscription("https://push.example/en", "en"))
             .expect("english browser");
         let sender = Recording::new(Ok(PushOutcome::Delivered));
-        let report = notifier(store, sender.clone())
+        let presence = presence_claiming(
+            "tui-workstation",
+            &["https://push.example/es", "https://push.example/en"],
+        );
+        let report = notifier(store, presence, sender.clone())
             .notify(&PushEvent::remote(
                 "tui-workstation",
                 "Arreglar el build",
@@ -961,7 +997,7 @@ mod tests {
             ))
             .await;
 
-        assert_eq!(report, PushReport { sent: 2, gone: 0, failed: 0, skipped_visible: false });
+        assert_eq!(report, PushReport { sent: 2, gone: 0, failed: 0, skipped_visible: false, skipped_unowned: false });
         let payloads = sender.payloads();
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[0]["title"], "Blazer · workstation");
@@ -988,7 +1024,7 @@ mod tests {
         let presence = Arc::new(Presence::new(PRESENCE_TTL));
         let push = PushNotifier::new(store, presence.clone(), sender.clone());
 
-        presence.set("s1", true, None);
+        presence.set("s1", true, Some("https://push.example/a"));
         let report = push
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
@@ -996,7 +1032,8 @@ mod tests {
         assert_eq!(report.sent, 0);
         assert!(sender.payloads().is_empty());
 
-        // Same session, tab no longer visible: the notice comes back.
+        // Same session, tab no longer visible: the notice comes back, to the
+        // browser that had opened it.
         presence.set("s1", false, None);
         let report = push
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
@@ -1016,10 +1053,6 @@ mod tests {
             .expect("laptop");
     }
 
-    fn owner_push(store: Arc<PushStore>, presence: Arc<Presence>, sender: Arc<Recording>) -> PushNotifier {
-        PushNotifier::new(store, presence, sender)
-    }
-
     #[tokio::test]
     async fn a_notice_wakes_only_the_browser_that_opened_the_session() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1031,7 +1064,7 @@ mod tests {
         // The tab goes away (or is hidden): the session is still the phone's.
         presence.set("s1", false, Some("https://push.example/phone"));
 
-        let report = owner_push(store, presence, sender.clone())
+        let report = notifier(store, presence, sender.clone())
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
 
@@ -1040,23 +1073,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_no_browser_opened_wakes_every_browser() {
+    async fn a_session_no_browser_opened_is_not_announced_anywhere() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
         two_browsers(&store);
         let sender = Recording::new(Ok(PushOutcome::Delivered));
 
         // A remote session, a coder job or a chat nobody has opened yet: no
-        // tab to name, so everyone is told.
-        let report = owner_push(store, Arc::new(Presence::new(PRESENCE_TTL)), sender.clone())
+        // browser claimed it, so nobody is told. Picking one of the two at
+        // random would wake a phone for a conversation it does not hold (10-12).
+        let report = notifier(store, Arc::new(Presence::new(PRESENCE_TTL)), sender.clone())
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
 
-        assert_eq!(report.sent, 2);
-        assert_eq!(
-            sender.endpoints(),
-            vec!["https://push.example/phone", "https://push.example/laptop"]
+        assert_eq!(report.sent, 0, "a notice nobody owns goes nowhere");
+        assert!(
+            report.skipped_unowned,
+            "the decision is recorded, not silent: {report:?}"
         );
+        assert!(sender.endpoints().is_empty());
     }
 
     #[tokio::test]
@@ -1071,31 +1106,67 @@ mod tests {
         // Both tabs close: the notice is for this case.
         presence.set("s1", false, None);
 
-        let report = owner_push(store, presence, sender.clone())
+        let report = notifier(store, presence, sender.clone())
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
 
         assert_eq!(report.sent, 2);
     }
 
+    /// Two sessions, one browser each: the notice follows the session, never
+    /// the person. The laptop is not told about what the phone is holding.
     #[tokio::test]
-    async fn an_owner_that_is_no_longer_subscribed_falls_back_to_every_browser() {
+    async fn each_session_wakes_only_its_own_browser() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
+        two_browsers(&store);
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let presence = Arc::new(Presence::new(PRESENCE_TTL));
+        presence.set("chat-phone", true, Some("https://push.example/phone"));
+        presence.set("chat-laptop", true, Some("https://push.example/laptop"));
+        presence.set("chat-phone", false, None);
+        presence.set("chat-laptop", false, None);
+        let push = notifier(store, presence, sender.clone());
+
+        let report = push
+            .notify(&PushEvent::chat("chat-phone", "USB", PushReason::Done))
+            .await;
+        assert_eq!(report.sent, 1);
+        assert_eq!(sender.endpoints(), vec!["https://push.example/phone"]);
+
+        let report = push
+            .notify(&PushEvent::chat("chat-laptop", "USB", PushReason::Done))
+            .await;
+        assert_eq!(report.sent, 1);
+        assert_eq!(
+            sender.endpoints(),
+            vec![
+                "https://push.example/phone",
+                "https://push.example/laptop"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_is_no_longer_subscribed_gets_no_notice_anywhere() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
         two_browsers(&store);
         let sender = Recording::new(Ok(PushOutcome::Delivered));
         let presence = Arc::new(Presence::new(PRESENCE_TTL));
         // The browser that opened it rotated its endpoint or turned notices
-        // off: its old subscription is gone. A notice nobody can receive is
-        // worse than one that reaches a browser that was not there.
+        // off: its old subscription is gone. The browser that did not open the
+        // session still does not hold it, so it is not the one to wake.
         presence.set("s1", true, Some("https://push.example/old-phone"));
         presence.set("s1", false, None);
 
-        let report = owner_push(store, presence, sender.clone())
+        let report = notifier(store, presence, sender.clone())
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
 
-        assert_eq!(report.sent, 2);
+        assert_eq!(report.sent, 0);
+        assert!(report.skipped_unowned, "{report:?}");
+        assert!(sender.endpoints().is_empty());
     }
 
     #[test]
@@ -1131,7 +1202,8 @@ mod tests {
             .subscribe("user", subscription("https://push.example/a", "es"))
             .expect("subscription");
         let sender = Recording::new(Err("push service down".to_string()));
-        let report = notifier(store, sender)
+        let presence = presence_claiming("job-1", &["https://push.example/a"]);
+        let report = notifier(store, presence, sender)
             .notify(&PushEvent::coder("job-1", "Arreglar el build", PushReason::Done))
             .await;
         assert_eq!(report.failed, 1);
@@ -1146,7 +1218,8 @@ mod tests {
             .subscribe("user", subscription("https://push.example/a", "es"))
             .expect("subscription");
         let sender = Recording::new(Ok(PushOutcome::Gone));
-        let report = notifier(store.clone(), sender)
+        let presence = presence_claiming("s1", &["https://push.example/a"]);
+        let report = notifier(store.clone(), presence, sender)
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
         assert_eq!(report.gone, 1);
