@@ -1405,6 +1405,29 @@ mod tests {
         );
     }
 
+    /// A line that names the provider a phrase heard with never carries the key:
+    /// the startup log is the one place a deployment reads this back.
+    #[test]
+    fn naming_the_provider_never_prints_its_key() {
+        let provider = MistralProvider {
+            id: "mistral-1".to_string(),
+            base_url: "https://api.mistral.ai/v1".to_string(),
+            key: "sk-live-0123456789abcdef".to_string(),
+        };
+        let line = format!("{provider:?}");
+        assert!(line.contains("mistral-1"), "it names the provider: {line}");
+        assert!(!line.contains("sk-live"), "and not the key: {line}");
+
+        let route = Route {
+            key: Some("sk-live-0123456789abcdef".to_string()),
+            base: "https://api.mistral.ai/v1".to_string(),
+            provider: Some("mistral-1".to_string()),
+        };
+        let line = format!("{route:?}");
+        assert!(line.contains("keyed: true"), "it says there is a key: {line}");
+        assert!(!line.contains("sk-live"), "and not which one: {line}");
+    }
+
     /// One Parakeet for every client: the factory is asked once, and the second
     /// phrase rides the same worker.
     #[tokio::test]
