@@ -87,17 +87,46 @@ pub(crate) fn file_url(path: &Path) -> Option<String> {
     if !path.is_absolute() {
         return None;
     }
+    let path = path.to_string_lossy();
+    let path = if cfg!(windows) {
+        url_path_of_windows(&path)
+    } else {
+        path.into_owned()
+    };
+    Some(format!("file://{}", percent_encoded(&path)))
+}
+
+/// What follows `file://` for a Windows path: `/D:/Temp/a.png` for a drive,
+/// `server/share/a.png` for a network one, without the `\\?\` some APIs add.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn url_path_of_windows(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    let path = match slashed.strip_prefix("//?/") {
+        Some(rest) => match rest.strip_prefix("UNC/") {
+            Some(share) => return share.to_string(),
+            None => rest,
+        },
+        None => &slashed,
+    };
+    match path.strip_prefix("//") {
+        Some(share) => share.to_string(),
+        None => format!("/{path}"),
+    }
+}
+
+/// `:` stays: it is legal in a path, and `D%3A` is not a drive to Windows.
+fn percent_encoded(path: &str) -> String {
     let mut encoded = String::new();
-    for byte in path.to_string_lossy().as_bytes() {
+    for byte in path.as_bytes() {
         let keep =
-            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~' | b'/');
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
         if keep {
             encoded.push(*byte as char);
         } else {
             encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    Some(format!("file://{encoded}"))
+    encoded
 }
 
 /// The two halves of an OSC 8 link. Control characters are dropped from the
@@ -374,6 +403,29 @@ mod tests {
         assert_eq!(
             file_url(Path::new("/tmp/100%.png")).as_deref(),
             Some("file:///tmp/100%25.png")
+        );
+    }
+
+    /// `file://D%3A%5CTemp%5Cfoto.png` made Windows say the link was not valid
+    /// when the marker was clicked (10-12).
+    #[test]
+    fn a_windows_path_becomes_a_url_windows_opens() {
+        assert_eq!(
+            url_path_of_windows(r"D:\Temp\una foto.png"),
+            "/D:/Temp/una foto.png"
+        );
+        assert_eq!(url_path_of_windows(r"\\?\D:\Temp\a.png"), "/D:/Temp/a.png");
+        assert_eq!(url_path_of_windows(r"\\nas\fotos\a.png"), "nas/fotos/a.png");
+        assert_eq!(url_path_of_windows(r"\\?\UNC\nas\fotos\a.png"), "nas/fotos/a.png");
+        assert_eq!(percent_encoded("/D:/Temp/una foto.png"), "/D:/Temp/una%20foto.png");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_on_this_windows_machine_is_a_whole_link() {
+        assert_eq!(
+            file_url(Path::new(r"D:\Temp\una foto.png")).as_deref(),
+            Some("file:///D:/Temp/una%20foto.png")
         );
     }
 

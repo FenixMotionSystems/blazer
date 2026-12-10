@@ -457,6 +457,84 @@ pub(super) fn text_protocol_view(
     out
 }
 
+/// Make every call id name one call, with one result.
+///
+/// A provider refuses the whole request over a repeated id («Duplicate
+/// function_call_output for call_id …»), and the history goes out again on every
+/// turn, so one repetition ended the session for good. Wherever it came from:
+///
+/// - an id a second call already uses gets a suffix, and so does that call's
+///   result (the first result answers the first call, the second the second);
+/// - a result left over once its call has one is joined to it.
+///
+/// Deterministic, and a history with nothing repeated comes out untouched: the
+/// provider caches these bytes.
+fn one_result_per_call(
+    messages: Vec<blazer_common::llm::ChatMessage>,
+) -> Vec<blazer_common::llm::ChatMessage> {
+    /// One call of the reply being read.
+    struct Slot {
+        given: String,
+        name: String,
+        /// Where its result went.
+        result: Option<usize>,
+    }
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // How many suffixes an id has taken, so a model that says `call_0` every
+    // time does not count from the start on each call.
+    let mut repeats: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<blazer_common::llm::ChatMessage> = Vec::with_capacity(messages.len());
+    let mut messages = messages.into_iter().peekable();
+    while let Some(mut message) = messages.next() {
+        let mut slots: Vec<Slot> = Vec::new();
+        for call in message.tool_calls.iter_mut().flatten() {
+            let given = call.id.clone();
+            while !used.insert(call.id.clone()) {
+                let n = repeats.entry(given.clone()).or_insert(1);
+                *n += 1;
+                call.id = format!("{given}_r{n}");
+            }
+            slots.push(Slot {
+                given,
+                name: call.id.clone(),
+                result: None,
+            });
+        }
+        out.push(message);
+        if slots.is_empty() {
+            continue;
+        }
+        while let Some(mut result) = messages.next_if(|message| message.role == "tool") {
+            let given = result.tool_call_id.clone().unwrap_or_default();
+            if let Some(slot) = slots
+                .iter_mut()
+                .find(|slot| slot.given == given && slot.result.is_none())
+            {
+                slot.result = Some(out.len());
+                result.tool_call_id = Some(slot.name.clone());
+                out.push(result);
+                continue;
+            }
+            match slots.iter().rev().find(|slot| slot.given == given) {
+                Some(Slot {
+                    result: Some(at), ..
+                }) => {
+                    tracing::warn!(call_id = %given, "a second result for one call; joined to the first");
+                    let kept = &mut out[*at];
+                    if !kept.content.contains(&result.content) {
+                        kept.content.push('\n');
+                        kept.content.push_str(&result.content);
+                    }
+                    kept.images.append(&mut result.images);
+                }
+                // No such call in this reply: the pair repair deals with it.
+                _ => out.push(result),
+            }
+        }
+    }
+    out
+}
+
 /// Keep native call/result pairs whole. Trimming a long history can drop an
 /// assistant message with calls but keep its results, or the reverse, and a
 /// provider refuses a `tool` message with no call before it. Any pair that is
@@ -464,6 +542,7 @@ pub(super) fn text_protocol_view(
 pub(super) fn repair_native_pairs(
     messages: Vec<blazer_common::llm::ChatMessage>,
 ) -> Vec<blazer_common::llm::ChatMessage> {
+    let messages = one_result_per_call(messages);
     let n = messages.len();
     let mut keep_native = vec![true; n];
     let mut i = 0;
@@ -1190,6 +1269,89 @@ mod tests {
             "the whole pair stays native"
         );
         assert_eq!(repaired[3].role, "tool");
+    }
+
+    /// What every provider asks of a native history, whatever went in: an id
+    /// names one call, and that call has one result, right after it.
+    fn assert_one_result_per_call(messages: &[blazer_common::llm::ChatMessage]) {
+        let mut seen = std::collections::HashSet::new();
+        let mut waiting: Vec<String> = Vec::new();
+        for message in messages {
+            if message.role == "tool" {
+                let id = message.tool_call_id.clone().expect("a result names its call");
+                let at = waiting
+                    .iter()
+                    .position(|call| *call == id)
+                    .unwrap_or_else(|| panic!("a second or orphan result for {id}"));
+                waiting.remove(at);
+                continue;
+            }
+            assert!(waiting.is_empty(), "calls without a result: {waiting:?}");
+            for call in message.tool_calls.iter().flatten() {
+                assert!(seen.insert(call.id.clone()), "{} names two calls", call.id);
+                waiting.push(call.id.clone());
+            }
+        }
+        assert!(waiting.is_empty(), "calls without a result: {waiting:?}");
+    }
+
+    /// Two results for one call: the provider refuses the whole history, and
+    /// since the history is sent again on every turn the session was dead
+    /// (10-12, «Duplicate function_call_output»). They travel as one.
+    #[test]
+    fn two_results_for_one_call_travel_as_one() {
+        use blazer_common::llm::ChatMessage;
+        let repaired = repair_native_pairs(vec![
+            ChatMessage::assistant_tool_calls("", vec![native_call("c1"), native_call("c2")]),
+            ChatMessage::tool_result("c1", "uno"),
+            ChatMessage::tool_result("c2", "dos"),
+            ChatMessage::tool_result("c2", "dos"),
+            ChatMessage::tool_result("c1", "otra cosa"),
+            ChatMessage::text("user", "sigue"),
+        ]);
+        assert_one_result_per_call(&repaired);
+        assert_eq!(repaired.len(), 4);
+        assert!(repaired[0].tool_calls.is_some(), "the pair stays native");
+        assert!(
+            repaired[1].content.contains("uno") && repaired[1].content.contains("otra cosa"),
+            "nothing a tool said is lost: {}",
+            repaired[1].content
+        );
+        assert_eq!(repaired[2].content, "dos", "the same result is not said twice");
+    }
+
+    /// The same id on two calls, in one reply or in two: each call keeps its own
+    /// result under a name of its own, the same on every request.
+    #[test]
+    fn an_id_used_twice_names_two_calls_apart() {
+        use blazer_common::llm::ChatMessage;
+        let history = vec![
+            ChatMessage::assistant_tool_calls("", vec![native_call("c1"), native_call("c1")]),
+            ChatMessage::tool_result("c1", "uno"),
+            ChatMessage::tool_result("c1", "dos"),
+            ChatMessage::assistant_tool_calls("", vec![native_call("c1")]),
+            ChatMessage::tool_result("c1", "tres"),
+        ];
+        let repaired = repair_native_pairs(history.clone());
+        assert_one_result_per_call(&repaired);
+        let said: Vec<&str> = repaired
+            .iter()
+            .filter(|message| message.role == "tool")
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(said, ["uno", "dos", "tres"]);
+        assert_eq!(
+            repaired[0].tool_calls.as_ref().unwrap()[0].id,
+            "c1",
+            "the first keeps the id the provider gave it"
+        );
+        let bytes = |messages: &[ChatMessage]| serde_json::to_string(messages).unwrap();
+        assert_eq!(
+            bytes(&repair_native_pairs(history)),
+            bytes(&repaired),
+            "a cached prefix is bytes"
+        );
+        assert_eq!(bytes(&repair_native_pairs(repaired.clone())), bytes(&repaired));
     }
 
     #[test]
