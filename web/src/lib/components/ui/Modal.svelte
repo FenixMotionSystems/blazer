@@ -168,6 +168,8 @@
   position: fixed; inset: 0;
   background: rgba(0,0,0,0.75);
   backdrop-filter: blur(8px);
+  /* A floating element below this veil (the toasts, see Toasts.svelte) stays
+     under an open modal: nothing covers the form being filled in. */
   z-index: 200;
   display: flex; align-items: center; justify-content: center;
   padding: 32px;
@@ -181,7 +183,12 @@
   border: 1px solid var(--border-2);
   border-radius: var(--r-lg);
   max-width: 720px; width: 100%;
+  /* `dvh` = the window you can see, browser bar already discounted. With `vh`
+     an 80vh modal on a phone is taller than the screen: the header and the
+     footer went off the top and the bottom (lot 172). The `vh` line stays for
+     a browser without `dvh`. */
   max-height: 80vh;
+  max-height: 80dvh;
   display: flex; flex-direction: column;
   overflow: hidden;
   box-shadow: 0 24px 64px rgba(0,0,0,0.6);
@@ -211,10 +218,10 @@
 /* Image — let the modal shrink-wrap a large preview (75% of the viewport in the
    dominant dimension; the aspect ratio is preserved via object-fit). */
 .modal.img-modal {
-  max-width: 90vw; width: auto; max-height: 92vh;
+  max-width: 90vw; width: auto; max-height: 92dvh;
 }
 .modal.img-modal .img-wrap { padding: 12px; min-height: 0; background: var(--bg); }
-.modal.img-modal .img-preview { max-width: 75vw; max-height: 75vh; }
+.modal.img-modal .img-preview { max-width: 75vw; max-height: 75dvh; }
 
 .img-wrap {
   display: flex; align-items: center; justify-content: center;
@@ -231,18 +238,18 @@
 .img-preview {
   display: block;
   max-width: 100%;
-  max-height: 68vh;
+  max-height: 68dvh;
   object-fit: contain;
   border-radius: var(--r);
   background: var(--surface-2);
 }
 
 /* Agent Project */
-.modal.agent-project-modal { max-width: 1100px; height: 85vh; }
+.modal.agent-project-modal { max-width: 1100px; height: 85vh; height: 85dvh; }
 .modal.agent-project-modal .modal-body { display: flex; }
 
 /* Settings */
-.modal.settings-modal { max-width: 900px; width: 95vw; height: 85vh; }
+.modal.settings-modal { max-width: 900px; width: 95vw; height: 85vh; height: 85dvh; }
 .modal.settings-modal .modal-body { display: flex; overflow: hidden; }
 
 /* Confirm */
@@ -268,7 +275,7 @@
 .modal.pdf-modal { max-width: 90vw; width: 900px; }
 .pdf-frame {
   width: 100%;
-  height: 78vh;
+  height: 78dvh;
   border: 0;
   background: var(--bg);
 }
@@ -285,6 +292,14 @@
 
 /* Audio — the player, its real metadata and (only when it exists) the
    transcript live in AudioPreview.svelte. */
+
+/* On a phone the 32 px of air around the veil eat half the screen: the modal
+   has to sit against the edges, with only a sliver left so it does not look
+   like it is falling out of the glass. */
+@media (max-width: 720px) {
+  .overlay { padding: 8px; }
+  .modal.settings-modal { width: 100%; height: 92dvh; }
+}
 
 /* Project Picker Modal */
 .project-picker-modal {

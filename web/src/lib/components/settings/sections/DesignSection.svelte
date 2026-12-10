@@ -15,9 +15,21 @@
   import { copyFor } from '$lib/i18n';
   // The swatch shows the accent as it would look on the base in use: Fénix is
   // dark-based, so its swatches are the dark ones.
-  import { isDarkTheme } from '$lib/theme';
+  import { accentFollowsDesign, isDarkTheme, type Theme } from '$lib/theme';
+  import { setTheme } from '$lib/stores/app.svelte';
 
   const copy = $derived(copyFor(app.locale));
+
+  // Fénix is picked here even though it is also in General: it is a theme, not
+  // an accent, and looking for it under «Color de acento» is what nobody did
+  // (lot 172). The same `setTheme` as General, so both say the same thing.
+  const THEME_CHOICES: { id: Theme; label: string }[] = $derived([
+    { id: 'dark', label: copy.themeDark },
+    { id: 'light', label: copy.themeLight },
+    { id: 'fenix', label: copy.themeFenix },
+  ]);
+  /** With Fénix the accent never reaches the screen: its red rules. */
+  const accentApplies = $derived(accentFollowsDesign(app.theme));
 
   // Derived, not a plain constant: the names are text, so switching the language
   // while this section is open has to rename the swatches too.
@@ -63,6 +75,21 @@
   <div class="card-label">{copy.settingsNavDesign}</div>
 
   <div class="field">
+    <span class="flabel">{copy.settingsTheme}</span>
+    <div class="preset-row">
+      {#each THEME_CHOICES as choice (choice.id)}
+        <button
+          type="button"
+          class="preset-btn"
+          class:active-pill={app.theme === choice.id}
+          aria-pressed={app.theme === choice.id}
+          onclick={() => setTheme(choice.id)}
+        >{choice.label}</button>
+      {/each}
+    </div>
+  </div>
+
+  <div class="field">
     <span class="flabel">{copy.designAccent}</span>
     <div class="swatch-row">
       {#each ACCENT_IDS as id}
@@ -78,6 +105,11 @@
         ></button>
       {/each}
     </div>
+    <!-- With Fénix the accent is not visible: saying so beats seven colours
+         that do nothing (lot 172). -->
+    {#if !accentApplies}
+      <div class="hint-box">{copy.designAccentFenixHint}</div>
+    {/if}
   </div>
 
   <div class="field">

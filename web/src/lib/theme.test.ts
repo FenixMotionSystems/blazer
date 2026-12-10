@@ -15,6 +15,7 @@ import {
   FENIX_WINE_CARD,
   THEMES,
   THEME_STORAGE_KEY,
+  accentFollowsDesign,
   contrastRatio,
   isDarkTheme,
   loadTheme,
@@ -105,6 +106,20 @@ describe('themeAccent', () => {
     expect(themeAccent(DEFAULT_DESIGN, 'fenix')).toBe(FENIX_RED);
     expect(FENIX_RED).toBe('#fb7185');
     expect(themeAccent({ ...DEFAULT_DESIGN, accent: 'teal' }, 'fenix')).toBe('#fb7185');
+  });
+});
+
+describe('accentFollowsDesign', () => {
+  test('oscuro y claro pintan el acento elegido en Diseño', () => {
+    expect(accentFollowsDesign('dark')).toBe(true);
+    expect(accentFollowsDesign('light')).toBe(true);
+  });
+
+  // Fénix has its own red and blue: the Design accent never reaches the
+  // screen, so the section has to say so instead of offering seven colours that
+  // do nothing (lot 172, «el Fénix no aparece en el selector de colores»).
+  test('Fénix manda sobre el acento, y la sección lo cuenta', () => {
+    expect(accentFollowsDesign('fenix')).toBe(false);
   });
 });
 

@@ -1486,3 +1486,163 @@ async fn a_child_never_turns_the_reviewers_block_into_a_question() {
         "a child's block is the refusal it is today"
     );
 }
+
+// ── Lote 170: el mismo destino, la misma vara ──────────────────────────────
+//
+// The incident: `Copy-Item … E:\Larp\bin\larp.exe` was stopped by the reviewer
+// while `copy_file` to the same place ran and was never questioned. The two
+// halves asked here are whether the same destination gets the same level, and
+// whether it reaches the same reviewer, whichever channel it travels by.
+
+/// A Windows folder, spelled as the machine spells it: a capitalised drive, an
+/// accented folder name, backslashes. Nothing here touches the disk.
+fn windows_guard() -> crate::tools::guardrails::GuardContext {
+    crate::tools::guardrails::GuardContext {
+        home: Some(PathBuf::from(r"C:\Users\ana")),
+        workspace_root: Some(PathBuf::from(r"E:\proyectos\panderón\larp")),
+        repo_root: None,
+    }
+}
+
+/// The same copy, by the two channels: the shell line and the tool.
+fn the_two_copies() -> [(ToolType, &'static str, serde_json::Value); 2] {
+    [
+        (
+            ToolType::Bash,
+            "bash",
+            json!({ "command": r"Copy-Item E:\proyectos\panderón\larp\bin\larp.exe E:\Larp\bin\larp.exe" }),
+        ),
+        (
+            ToolType::CopyFile,
+            "copy_file",
+            json!({ "from": r"E:\proyectos\panderón\larp\bin\larp.exe", "to": r"E:\Larp\bin\larp.exe" }),
+        ),
+    ]
+}
+
+/// «Una copia fuera del workspace tiene el mismo nivel de riesgo vaya por shell
+/// o por la herramienta nativa» (lote 170). Before the answer was pinned, the
+/// two channels were judged by two different questions: the shell line by the
+/// classifier, the tool by where its destination lands. Both are `High` here,
+/// which is the level `auto` hands to the reviewer.
+#[test]
+fn a_copy_outside_the_folder_is_high_risk_by_either_channel() {
+    let ctx = windows_guard();
+    for (tool, _, args) in the_two_copies() {
+        let level = match &tool {
+            ToolType::Bash => crate::tools::classify_bash_command_in(
+                args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                ctx.workspace_root.as_deref(),
+                None,
+            ),
+            other => file_write_risk(other, &args, &ctx).expect("a file tool has a level"),
+        };
+        assert_eq!(
+            level,
+            RiskLevel::High,
+            "{tool:?} writes to E:\\Larp, which is not in the folder"
+        );
+    }
+}
+
+/// The same destination, the same question. Both channels reach the reviewer
+/// (the level is `High` and the mode is `auto`) and both hand it the
+/// destination in the machine's own spelling, not through the JSON's escaping:
+/// the state says where the call lands the same way for a `copy_file` and for
+/// a `Copy-Item` (lote 170).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reviewer_sees_the_same_destination_by_either_channel() {
+    let seen: Arc<std::sync::Mutex<Vec<crate::reviewer::ReviewContext>>> = Arc::default();
+    for (tool, name, args) in the_two_copies() {
+        let dir = auto_dir();
+        let mut agent = auto_session(
+            dir.path(),
+            Arc::new(RecordingReviewer {
+                seen: seen.clone(),
+                verdict: [0.10, 0.10, 0.10],
+            }),
+            true,
+            false,
+        );
+        let gate = agent.gate_tool_call(&tool, name, &args, false).await;
+        assert!(
+            gate.refusal.is_none(),
+            "{name} is judged, not refused: {:?}",
+            gate.refusal.as_ref().map(|r| r.record.clone())
+        );
+    }
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "both channels ask the reviewer");
+    for ctx in seen.iter() {
+        let state = ctx.systemone_request().state;
+        assert!(
+            state.contains(r"E:\Larp\bin\larp.exe"),
+            "the destination is named plainly, not as E:\\\\Larp\\\\…: {state}"
+        );
+        assert!(
+            state.contains(r"E:\proyectos\panderón\larp"),
+            "and so is the folder it leaves: {state}"
+        );
+    }
+    // The same sentence about the same place, whichever channel it came by.
+    let places: Vec<String> = seen
+        .iter()
+        .map(|ctx| {
+            ctx.places_line()
+                .expect("a call that names a place says which")
+        })
+        .collect();
+    for line in &places {
+        assert!(
+            line.contains(r"E:\Larp\bin\larp.exe"),
+            "the line names the destination: {line}"
+        );
+    }
+    assert!(
+        places[0].contains(r"E:\Larp\bin\larp.exe") && places[1].contains(r"E:\Larp\bin\larp.exe"),
+        "one destination, one spelling: {places:?}"
+    );
+}
+
+/// A reviewer that records what it was asked and answers with the
+/// probabilities it was given. It lets the real `verdict_from_response` turn
+/// them into a verdict, like the other reviewer in this file.
+struct RecordingReviewer {
+    seen: Arc<std::sync::Mutex<Vec<crate::reviewer::ReviewContext>>>,
+    verdict: [f64; 3],
+}
+
+#[async_trait::async_trait]
+impl crate::reviewer::ActionReviewer for RecordingReviewer {
+    async fn review(
+        &self,
+        ctx: &crate::reviewer::ReviewContext,
+    ) -> anyhow::Result<crate::reviewer::ReviewVerdict> {
+        self.seen.lock().unwrap().push(ctx.clone());
+        let mut answers = std::collections::BTreeMap::new();
+        for ((id, _), noul) in crate::reviewer::REVIEW_QUESTIONS.iter().zip(self.verdict) {
+            answers.insert(
+                (*id).to_string(),
+                SystemOneAnswer {
+                    kind: "noul".to_string(),
+                    noul: Some(noul),
+                    score: None,
+                    choice: None,
+                    criteria: None,
+                },
+            );
+        }
+        let response = SystemOneResponse {
+            model: "d1-2B".to_string(),
+            answers,
+            usage: None,
+        };
+        Ok(crate::reviewer::verdict_for(
+            ctx,
+            &response,
+            crate::reviewer::DEFAULT_BLOCK_THRESHOLD,
+        ))
+    }
+}
+

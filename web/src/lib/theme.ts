@@ -97,6 +97,13 @@ export function themeAccent(prefs: DesignPrefs, theme: Theme): string {
   return accentFor(prefs, theme === 'light' ? 'light' : 'dark');
 }
 
+/** Does the colour picked in the accent section reach the screen with this
+ *  theme? With Fénix it does not: its red rules. The Design section asks this to
+ *  say so instead of offering seven colours that do nothing (lot 172). */
+export function accentFollowsDesign(theme: Theme): boolean {
+  return theme !== 'fenix';
+}
+
 type ReadableStorage = Pick<Storage, 'getItem'>;
 type WritableStorage = Pick<Storage, 'setItem'>;
 
