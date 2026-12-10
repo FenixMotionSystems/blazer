@@ -343,6 +343,11 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
+    // The refresh writes the entries it built, so the filter runs here too: the
+    // cache must not offer what the baked snapshot has learned to hide.
+    for entry in &mut out {
+        drop_opencode_free_tier(entry);
+    }
     Ok(out)
 }
 
@@ -354,7 +359,74 @@ pub fn baked_snapshot() -> Vec<DirectProviderCatalogEntry> {
     const SNAPSHOT: &str = include_str!("../data/models_dev_catalog.json");
     let mut entries = parse_provider_catalog_bytes(SNAPSHOT);
     apply_baked_tool_mode_overrides(&mut entries);
+    for entry in &mut entries {
+        drop_opencode_free_tier(entry);
+    }
     entries
+}
+
+/// The catalogue ids whose free tier only their own client may call.
+///
+/// `opencode` and `opencode-go` serve their free models — the `…-free` ones and
+/// the couple the provider names without the suffix — to OpenCode alone; any
+/// other client gets a 403. Another provider's `:free` models (OpenRouter's,
+/// kenari's) really are served to whoever asks, so the filter below is about
+/// these ids and never about the word in a model name.
+const OPENCODE_PROVIDER_IDS: &[&str] = &["opencode", "opencode-go"];
+
+/// Drop a provider's free tier from its catalogue entry.
+///
+/// The tier is read from the price, the way the rest of this tree decides the
+/// same question (`ModelCost::is_free`): a model of those two providers the
+/// catalogue prices at zero is a free one, and offering it offers a call that
+/// answers 403. In today's snapshot that is the 44 `…-free` models plus
+/// `big-pickle` and `grok-code`, whose names say nothing. An unpriced model is
+/// unknown, not free, and stays: absence is not a zero in this file.
+///
+/// Every picker in every surface reads this list, so the entry arrives without
+/// them — data and default model included, because a default that names a
+/// dropped model names nothing.
+fn drop_opencode_free_tier(entry: &mut DirectProviderCatalogEntry) {
+    if !OPENCODE_PROVIDER_IDS.contains(&entry.id.as_str()) {
+        return;
+    }
+    let free: std::collections::BTreeSet<String> = entry
+        .models
+        .iter()
+        .filter(|model| {
+            entry
+                .model_costs
+                .get(*model)
+                .is_some_and(crate::cost::ModelCost::is_free)
+        })
+        .cloned()
+        .collect();
+    if free.is_empty() {
+        return;
+    }
+    entry.models.retain(|model| !free.contains(model));
+    entry.model_names.retain(|model, _| !free.contains(model));
+    entry.model_costs.retain(|model, _| !free.contains(model));
+    entry.model_context_sizes.retain(|model, _| !free.contains(model));
+    entry.model_output_tokens.retain(|model, _| !free.contains(model));
+    entry.model_api_formats.retain(|model, _| !free.contains(model));
+    entry.model_effort_values.retain(|model, _| !free.contains(model));
+    entry.model_vision_support.retain(|model, _| !free.contains(model));
+    entry.model_input_modalities.retain(|model, _| !free.contains(model));
+    entry.model_output_modalities.retain(|model, _| !free.contains(model));
+    entry.model_reasoning_support.retain(|model, _| !free.contains(model));
+    entry.model_tool_call.retain(|model, _| !free.contains(model));
+    if entry
+        .default_model
+        .as_ref()
+        .is_some_and(|model| free.contains(model))
+    {
+        entry.default_model = entry.models.first().cloned();
+        entry.context_size = entry
+            .default_model
+            .as_ref()
+            .and_then(|model| entry.model_context_sizes.get(model).copied());
+    }
 }
 
 /// Per-model tool-mode overrides applied on top of any models.dev data (baked
@@ -466,6 +538,9 @@ pub fn cached_entries() -> Vec<DirectProviderCatalogEntry> {
         .map(|cache| cache.providers)
         .unwrap_or_default();
     apply_baked_tool_mode_overrides(&mut entries);
+    for entry in &mut entries {
+        drop_opencode_free_tier(entry);
+    }
     entries
 }
 
@@ -1521,6 +1596,105 @@ mod tests {
         include_str!("../tests/fixtures/models_dev_sample.json")
     }
 
+    /// OpenCode's free tier — the `:free` / `-free` models, plus the two it
+    /// names without the suffix — answers 403 to every client that is not
+    /// OpenCode itself. Offering one is offering a call that cannot work, and
+    /// the picker and the catalogue both read this list, so the entry has to
+    /// arrive without them.
+    #[test]
+    fn opencodes_free_tier_is_never_offered() {
+        let json = r#"{
+            "openrouter": {"id": "openrouter", "name": "OpenRouter",
+                "api": "https://openrouter.ai/api/v1",
+                "models": {
+                    "google/gemma-4-31b-it:free": {"cost": {"input": 0, "output": 0}},
+                    "meta/muse-ember-1.1": {"cost": {"input": 3, "output": 15}}
+                }},
+            "opencode": {"id": "opencode", "name": "OpenCode",
+                "api": "https://opencode.ai/inference/openai/v1",
+                "models": {
+                    "beam-free": {"cost": {"input": 0, "output": 0}},
+                    "big-pickle": {"cost": {"input": 0, "output": 0}},
+                    "grok-code": {"cost": {"input": 0, "output": 0}},
+                    "claude-sonnet-5": {"cost": {"input": 3, "output": 15}}
+                }},
+            "opencode-go": {"id": "opencode-go", "name": "OpenCode Go",
+                "api": "https://opencode.ai/inference/go/openai/v1",
+                "models": {
+                    "cat-jam-free": {"cost": {"input": 0, "output": 0}},
+                    "claude-haiku-5-5": {"cost": {"input": 0.1, "output": 0.5}}
+                }}
+        }"#;
+        let entries = map_models_dev(json).expect("parse");
+
+        let opencode = entries.iter().find(|e| e.id == "opencode").expect("opencode");
+        assert_eq!(
+            opencode.models,
+            vec!["claude-sonnet-5".to_string()],
+            "the free tier cannot be called from here"
+        );
+        assert!(
+            opencode.model_costs.get("beam-free").is_none(),
+            "and its data goes with it"
+        );
+        assert_eq!(
+            opencode.default_model.as_deref(),
+            Some("claude-sonnet-5"),
+            "a default that points at a dropped model names nothing"
+        );
+
+        let go = entries
+            .iter()
+            .find(|e| e.id == "opencode-go")
+            .expect("opencode-go");
+        assert_eq!(go.models, vec!["claude-haiku-5-5".to_string()]);
+
+        // A `:free` model on a provider that does serve it stays: OpenRouter's
+        // free tier answers anyone, and it is not OpenCode's to hide.
+        let openrouter = entries
+            .iter()
+            .find(|e| e.id == "openrouter")
+            .expect("openrouter");
+        assert!(
+            openrouter
+                .models
+                .iter()
+                .any(|model| model == "google/gemma-4-31b-it:free"),
+            "another provider's free tier is offered: {:?}",
+            openrouter.models
+        );
+    }
+
+    /// The snapshot baked into the binary is a file on disk: whatever the
+    /// parser does from now on, what it carries today has to be filtered too,
+    /// and the price is the field.
+    #[test]
+    fn the_baked_snapshot_offers_no_opencode_free_model() {
+        let entries = baked_snapshot();
+        for id in ["opencode", "opencode-go"] {
+            let entry = entries.iter().find(|entry| entry.id == id).expect(id);
+            let free: Vec<&String> = entry
+                .models
+                .iter()
+                .filter(|model| {
+                    entry
+                        .model_costs
+                        .get(*model)
+                        .is_some_and(crate::cost::ModelCost::is_free)
+                })
+                .collect();
+            assert!(free.is_empty(), "{id} still offers {free:?}");
+            assert!(
+                entry
+                    .default_model
+                    .as_ref()
+                    .is_some_and(|model| entry.models.contains(model)),
+                "{id}'s default model is not one of its models: {:?}",
+                entry.default_model
+            );
+        }
+    }
+
     // Audio and video input (2026-09-27): vision alone was all the catalogue
     // kept, so a model that hears and watches (MiMo V2.6, most Gemini 3.x)
     // looked like an image-only one. The full input list is kept per model.
@@ -2128,6 +2302,13 @@ mod tests {
                          "context_over_200k": {"input": 4, "output": 12, "cache_read": 0.6}}
               }
             }
+          },
+          "groq": {
+            "id": "groq", "api": "https://api.groq.com/openai/v1",
+            "env": ["GROQ_API_KEY"],
+            "models": {
+              "allam-2-7b": {"cost": {"input": 0, "output": 0}}
+            }
           }
         }"#;
 
@@ -2153,18 +2334,25 @@ mod tests {
 
         let opencode = entries.iter().find(|e| e.id == "opencode").expect("entry");
         assert!(
-            opencode
-                .model_costs
-                .get("grok-code")
-                .expect("grok-code is priced (at zero)")
-                .is_free(),
-            "grok-code is free and has no 'free' in its name — substring \
-             matching on the id is not a substitute for reading the price"
+            !opencode.models.contains(&"grok-code".to_string()),
+            "OpenCode's free tier is not offered at all: {:?}",
+            opencode.models
         );
         // Tiered pricing carries keys we do not model; the base rates still parse.
         let grok45 = opencode.model_costs.get("grok-4.5").expect("priced");
         assert_eq!(grok45.input, 2.0);
         assert!(!grok45.is_free());
+
+        // A free model on a provider that does serve it: the price is read,
+        // never the name (`allam-2-7b` says nothing).
+        let groq = entries.iter().find(|e| e.id == "groq").expect("entry");
+        assert!(
+            groq.model_costs
+                .get("allam-2-7b")
+                .expect("allam-2-7b is priced (at zero)")
+                .is_free(),
+            "a zero price is free however the model is named"
+        );
 
         // The provider's key variable is what names the missing key in the UI.
         assert_eq!(opencode.api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
@@ -2178,11 +2366,11 @@ mod tests {
         use crate::cost::{cost_in_entry, ModelAccess, ModelCost};
 
         let api_json = r#"{
-          "opencode": {
-            "id": "opencode", "api": "https://opencode.ai/zen/v1",
-            "env": ["OPENCODE_API_KEY"],
+          "groq": {
+            "id": "groq", "api": "https://api.groq.com/openai/v1",
+            "env": ["GROQ_API_KEY"],
             "models": {
-              "grok-code": {"cost": {"input": 0, "output": 0}},
+              "allam-2-7b": {"cost": {"input": 0, "output": 0}},
               "claude-opus-5": {"cost": {"input": 5, "output": 25, "cache_read": 0.5}},
               "local-ish": {}
             }
@@ -2191,19 +2379,19 @@ mod tests {
         let entry = map_models_dev(api_json)
             .expect("parse")
             .into_iter()
-            .find(|e| e.id == "opencode")
+            .find(|e| e.id == "groq")
             .expect("entry");
         let env = entry.api_key_env.as_deref();
 
         assert_eq!(
-            cost_in_entry(&entry, "grok-code").map(|c| c.access(env)),
+            cost_in_entry(&entry, "allam-2-7b").map(|c| c.access(env)),
             Some(ModelAccess::Free),
             "free → green, no key needed"
         );
         assert_eq!(
             cost_in_entry(&entry, "claude-opus-5").map(|c| c.access(env)),
             Some(ModelAccess::NeedsKey {
-                env: Some("OPENCODE_API_KEY".to_string())
+                env: Some("GROQ_API_KEY".to_string())
             }),
             "paid → red, and we can name the variable"
         );
@@ -2241,25 +2429,27 @@ mod tests {
 
     /// The bug this whole map exists for.
     ///
-    /// OpenCode Zen serves two wire formats at once. Before the per-model
+    /// OpenCode serves two wire formats at once. Before the per-model
     /// `provider` block was parsed, every one of its models inherited Chat
     /// Completions, and asking for Muse that way came back as a bare
-    /// `500 Internal server error` with nothing to diagnose from.
+    /// `500 Internal server error` with nothing to diagnose from. Muse is free
+    /// tier and so no longer offered at all (lote 188), which is why the
+    /// mechanism is pinned with models that are.
     #[test]
-    fn opencode_muse_is_responses_and_nemotron_is_not() {
+    fn opencode_a_per_model_package_decides_the_wire_format() {
         let json = r#"{
           "opencode": {
             "id": "opencode",
             "api": "https://opencode.ai/zen/v1",
             "models": {
-              "muse-spark-1.3-contributor-free": {
-                "name": "Muse Spark 1.3 Free",
+              "gpt-6-luna": {
+                "name": "GPT-6 Luna",
                 "provider": { "npm": "@ai-sdk/openai" },
-                "cost": { "input": 0, "output": 0 }
+                "cost": { "input": 1, "output": 4 }
               },
-              "nemotron-3.5-lightning-free": {
-                "name": "Nemotron 3.5 Lightning Free",
-                "cost": { "input": 0, "output": 0 }
+              "kimi-k3": {
+                "name": "Kimi K3",
+                "cost": { "input": 1, "output": 4 }
               },
               "claude-opus-5": {
                 "provider": { "npm": "@ai-sdk/anthropic" }
@@ -2274,20 +2464,16 @@ mod tests {
             .expect("opencode present");
 
         assert_eq!(
-            entry
-                .model_api_formats
-                .get("muse-spark-1.3-contributor-free"),
+            entry.model_api_formats.get("gpt-6-luna"),
             Some(&"responses".to_string()),
-            "Muse must resolve to the Responses API"
+            "a model on the OpenAI SDK must resolve to the Responses API"
         );
         assert_eq!(
             entry.model_api_formats.get("claude-opus-5"),
             Some(&"anthropic".to_string())
         );
         assert!(
-            !entry
-                .model_api_formats
-                .contains_key("nemotron-3.5-lightning-free"),
+            !entry.model_api_formats.contains_key("kimi-k3"),
             "a model with no per-model package must inherit the provider format, \
              not be pinned to one"
         );
