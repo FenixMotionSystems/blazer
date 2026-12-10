@@ -404,7 +404,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     <div class="brand">
       <div class="brand-icon"><img src="/favicon.png" alt="B" style="width:100%;height:100%;object-fit:contain;" /></div>
       <div class="brand-name">Blazer<em>{app.mode === 'coder' ? ' Coder' : ''}</em></div>
-      <button class="gear-btn sidebar-close" aria-label="Close Sidebar" title="Close Sidebar" onclick={() => app.sidebarOpen = false}>
+      <button class="gear-btn sidebar-close" aria-label={copy.closeSidebar} title={copy.closeSidebar} onclick={() => app.sidebarOpen = false}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
         </svg>
@@ -857,8 +857,8 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 {#if job.status !== 'running' && job.status !== 'cloning'}
                   <button
                     class="cj-delete"
-                    title="Borrar job"
-                    aria-label="Borrar job"
+                    title={copy.deleteJob}
+                    aria-label={copy.deleteJob}
                     onclick={(e) => { e.stopPropagation(); deleteCoderJob(job.id); }}
                   >×</button>
                 {/if}

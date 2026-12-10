@@ -882,7 +882,7 @@
               class="chip-rm"
               role="button"
               tabindex="0"
-              aria-label="Remove attachment"
+              aria-label={copy.removeAttachment}
               onclick={(event) => { event.stopPropagation(); removeAtt(i); }}
               onkeydown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -1136,7 +1136,7 @@
         {:else}
           <button
             class="send-btn"
-            aria-label="Send"
+            aria-label={copy.send}
             onclick={() => send()}
             title={uploadInFlight || preparing > 0 ? copy.waitForAttachment : undefined}
             disabled={(!text.trim() && !pending.length) || uploadInFlight || preparing > 0}

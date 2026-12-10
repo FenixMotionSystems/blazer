@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
+  import { edgeFade } from '$lib/actions/edgeFade';
   import { memoryFileCount, memoryScopeLabel } from '$lib/memoryScopes';
   import { buildMcpServerBody, mcpFormProblem } from '$lib/mcpForm';
   import { mcpNeedsLogin } from '$lib/mcpOAuth';
@@ -375,7 +376,9 @@
 <div class="settings-view">
 
   <div class="s-layout">
-    <nav class="s-nav">
+    <!-- `edgeFade`: on a phone this is a row that scrolls, and it has to say
+         that there are still sections behind the edge (lot 172). -->
+    <nav class="s-nav" use:edgeFade>
       {#each NAV_SECTIONS as s, i}
         {#if i === 0 || NAV_SECTIONS[i - 1].group !== s.group}
           <div class="s-nav-group">{s.group}</div>
@@ -1055,9 +1058,12 @@
    setting with a value (theme, language, key or no key). It is drawn as a
    single segmented box — same look as `.seg` in app.css — so it cannot be
    mistaken for the action buttons that share the screen. Keyed on the row
-   holding a chosen button, so every such row in every section gets it. */
+   holding a chosen button, so every such row in every section gets it.
+   Wraps, like the row of actions below: «Favoritos en el cuadro de texto |
+   Píldora» measures 326 px and on a 360 phone the box around it measures 260,
+   so without wrapping it sliced the card on the right (lot 172, 10-12). */
 .s-panel :global(.preset-row:has(> .active-pill)) {
-  display: inline-flex; flex-wrap: nowrap; gap: 2px; padding: 3px;
+  display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px;
   width: fit-content; max-width: 100%;
   background: var(--bg); border: 1px solid var(--border-2);
   border-radius: var(--r-sm);
@@ -1318,6 +1324,13 @@
   .s-panel { padding: 16px; }
   .s-panel :global(.caps-grid) { grid-template-columns: 1fr 1fr; }
   .s-panel :global(.mode-grid) { grid-template-columns: 1fr; }
+  /* A provider row is a name, its endpoint and a switch with its button: on a
+     360 phone they do not fit on one line, and squeezing them leaves the name
+     at 21 px — one letter per line, and the URL vertical (lot 172). It breaks
+     in two: the identity above, the actions below and to the right. */
+  .s-panel :global(.provider-row) { flex-wrap: wrap; }
+  .s-panel :global(.prov-id-cell) { flex: 1 1 100%; }
+  .s-panel :global(.prov-row-actions) { margin-left: auto; }
 }
 /* Deliberately the same language as Archivos: breadcrumbs, then rows of
    icon + body + chevron. Duplicated rather than shared because AssetsSection
