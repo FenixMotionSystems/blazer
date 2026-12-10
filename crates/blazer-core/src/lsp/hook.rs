@@ -77,14 +77,17 @@ impl LspDiagnosticsHook {
         }
     }
 
-    fn collect_errors_for_files(&self, files: &[PathBuf]) -> Vec<Diagnostic> {
+    fn collect_errors_for_files(&self, files: &[PathBuf], session_id: &str) -> Vec<Diagnostic> {
         let mut all_errors = Vec::new();
         for path in files {
             let lang = match Language::from_path(path) {
                 Some(l) => l,
                 None => continue,
             };
-            let client = match registry::get_or_spawn(&self.workspace_root, &lang) {
+            // The session is named so that the registry can close the server
+            // when that session ends and nobody else is using it: a turn is
+            // not a session, and the agent is rebuilt for every turn.
+            let client = match registry::get_or_spawn(session_id, &self.workspace_root, &lang) {
                 Some(c) => c,
                 None => continue, // LSP binary not in PATH
             };
@@ -145,7 +148,7 @@ impl AgentHook for LspDiagnosticsHook {
         })
     }
 
-    fn post_model_turn(&self, _session_id: &str) -> Result<HookPostModelTurnResult> {
+    fn post_model_turn(&self, session_id: &str) -> Result<HookPostModelTurnResult> {
         let files: Vec<PathBuf> = {
             let mut guard = self.files_touched_this_turn.lock().unwrap();
             std::mem::take(&mut *guard)
@@ -158,7 +161,7 @@ impl AgentHook for LspDiagnosticsHook {
             });
         }
 
-        let errors = self.collect_errors_for_files(&files);
+        let errors = self.collect_errors_for_files(&files, session_id);
 
         if errors.is_empty() {
             self.consecutive_stuck_turns.store(0, Ordering::Relaxed);

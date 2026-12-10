@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -16,11 +16,23 @@ pub fn global_registry() -> &'static Mutex<LspRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(LspRegistry::new(5)))
 }
 
-/// Return an LspClient for `(workspace_root, language)`, spawning if needed.
-/// Returns None if the LSP binary is not in PATH.
-pub fn get_or_spawn(workspace_root: &Path, lang: &Language) -> Option<Arc<LspClient>> {
+/// Return an LspClient for `(workspace_root, language)`, spawning if needed,
+/// and note that `session` is using it. Returns None if the LSP binary is not
+/// in PATH.
+pub fn get_or_spawn(session: &str, workspace_root: &Path, lang: &Language) -> Option<Arc<LspClient>> {
     let mut reg = global_registry().lock().unwrap();
-    reg.get_or_spawn(workspace_root, lang)
+    reg.get_or_spawn(session, workspace_root, lang)
+}
+
+/// The session that asked is over: close the servers nobody else is using.
+///
+/// Returns how many were closed. Called where a session really ends — the
+/// margin leaving, a web session removed — and never on a turn's end: the
+/// agent is rebuilt for every turn, and a server killed there would index the
+/// project again on the next one.
+pub fn release_session(session: &str) -> usize {
+    let mut reg = global_registry().lock().unwrap();
+    reg.release_session(session)
 }
 
 // =============================================================================
@@ -81,6 +93,12 @@ pub fn server_key(workspace_root: &Path, server: &str) -> ServerKey {
 pub struct RegistryEntry {
     pub key: ServerKey,
     pub client: Arc<LspClient>,
+    /// The sessions that have asked for this server and not closed yet.
+    ///
+    /// One project can be worked in by several sessions at once (a margin, a
+    /// sub-agent, another panel), and they share the one server. It goes when
+    /// the last of them does, never when the first one closes.
+    sessions: BTreeSet<String>,
 }
 
 pub struct LspRegistry {
@@ -118,14 +136,23 @@ impl LspRegistry {
 
     /// The live server for `(workspace_root, lang)`, starting one if there is
     /// none and the program is installed. `None` when it is not.
-    pub fn get_or_spawn(&mut self, workspace_root: &Path, lang: &Language) -> Option<Arc<LspClient>> {
+    ///
+    /// `session` is the conversation asking: it is noted on the server so that
+    /// closing that session can close what only it was using.
+    pub fn get_or_spawn(
+        &mut self,
+        session: &str,
+        workspace_root: &Path,
+        lang: &Language,
+    ) -> Option<Arc<LspClient>> {
         let key = server_key(workspace_root, lang.server_name());
 
         // A hit costs nothing — not even the PATH lookup — and marks the server
         // as used, which is what keeps it out of the way of the eviction.
         if let Some(position) = self.servers.iter().position(|entry| entry.key == key) {
-            if let Some(entry) = self.servers.remove(position) {
+            if let Some(mut entry) = self.servers.remove(position) {
                 let client = Arc::clone(&entry.client);
+                entry.sessions.insert(session.to_string());
                 self.servers.push_back(entry);
                 return Some(client);
             }
@@ -142,6 +169,7 @@ impl LspRegistry {
                 self.servers.push_back(RegistryEntry {
                     key,
                     client: Arc::clone(&client),
+                    sessions: BTreeSet::from([session.to_string()]),
                 });
                 Some(client)
             }
@@ -150,6 +178,43 @@ impl LspRegistry {
                 None
             }
         }
+    }
+
+    /// `session` is over: forget it everywhere, and close the servers left with
+    /// nobody using them. Returns how many were closed.
+    ///
+    /// Closing by session and not by folder is the whole point: another panel
+    /// (or another agent) may be working in the same project, and its server
+    /// must outlive the session that closed.
+    pub fn release_session(&mut self, session: &str) -> usize {
+        let mut closed = 0;
+        let mut kept: VecDeque<RegistryEntry> = VecDeque::with_capacity(self.servers.len());
+        while let Some(mut entry) = self.servers.pop_front() {
+            if !entry.sessions.remove(session) || !entry.sessions.is_empty() {
+                kept.push_back(entry);
+                continue;
+            }
+            tracing::debug!(
+                lang = entry.key.1,
+                root = %entry.key.0.display(),
+                "closing the LSP server of a session that ended"
+            );
+            entry.client.shutdown();
+            closed += 1;
+        }
+        self.servers = kept;
+        closed
+    }
+
+    /// The sessions using the server for this folder and program, in the order
+    /// they first asked for it.
+    pub fn sessions_for(&self, workspace_root: &Path, lang: &Language) -> Vec<String> {
+        let key = server_key(workspace_root, lang.server_name());
+        self.servers
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.sessions.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Close the servers that have gone unused the longest until there is room
@@ -241,10 +306,10 @@ mod tests {
         let mut registry = LspRegistry::with_spawner(5, spawner.clone());
 
         let in_first = registry
-            .get_or_spawn(first.path(), &Language::Rust)
+            .get_or_spawn("sesion-a", first.path(), &Language::Rust)
             .expect("a server for the first project");
         let in_second = registry
-            .get_or_spawn(second.path(), &Language::Rust)
+            .get_or_spawn("sesion-b", second.path(), &Language::Rust)
             .expect("a server for the second project");
 
         assert!(
@@ -278,10 +343,10 @@ mod tests {
         let mut registry = LspRegistry::with_spawner(5, spawner.clone());
 
         let plain = registry
-            .get_or_spawn(project.path(), &Language::Rust)
+            .get_or_spawn("sesion-a", project.path(), &Language::Rust)
             .expect("a server");
         let linked = registry
-            .get_or_spawn(&through_link, &Language::Rust)
+            .get_or_spawn("sesion-a", &through_link, &Language::Rust)
             .expect("the same server");
 
         assert!(
@@ -311,17 +376,17 @@ mod tests {
         let mut registry = LspRegistry::with_spawner(2, spawner.clone());
 
         let in_first = registry
-            .get_or_spawn(first.path(), &Language::Rust)
+            .get_or_spawn("sesion-a", first.path(), &Language::Rust)
             .expect("a server");
         let in_second = registry
-            .get_or_spawn(second.path(), &Language::Rust)
+            .get_or_spawn("sesion-b", second.path(), &Language::Rust)
             .expect("a server");
         // Use the first one, so the second is now the oldest.
         registry
-            .get_or_spawn(first.path(), &Language::Rust)
+            .get_or_spawn("sesion-a", first.path(), &Language::Rust)
             .expect("its own server");
         let in_third = registry
-            .get_or_spawn(third.path(), &Language::Rust)
+            .get_or_spawn("sesion-c", third.path(), &Language::Rust)
             .expect("a server");
 
         assert_eq!(registry.len(), 2, "the cap is a cap on live servers");
@@ -334,6 +399,87 @@ mod tests {
         assert!(!registry.contains(second.path(), &Language::Rust));
     }
 
+    /// 183, §4, lote 4: a session that closes left its language server behind,
+    /// indexing a project nobody was looking at until the LRU cap pushed it
+    /// out. The one it belonged to goes when it goes — and no other folder's
+    /// server goes with it.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_session_stops_its_server_and_leaves_the_other_folder_alone() {
+        let first = tempfile::tempdir().expect("a project folder");
+        let second = tempfile::tempdir().expect("another project folder");
+        let spawner = StandInSpawner::installed();
+        let mut registry = LspRegistry::with_spawner(5, spawner.clone());
+
+        let in_first = registry
+            .get_or_spawn("sesion-a", first.path(), &Language::Rust)
+            .expect("a server for the first project");
+        let in_second = registry
+            .get_or_spawn("sesion-b", second.path(), &Language::Rust)
+            .expect("a server for the second project");
+
+        assert_eq!(
+            registry.release_session("sesion-a"),
+            1,
+            "the server of the session that closed is the one that goes"
+        );
+        assert!(in_first.is_shut_down(), "its project is nobody's now");
+        assert!(
+            !in_second.is_shut_down(),
+            "the other folder's session is still working: its server must stay"
+        );
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.contains(first.path(), &Language::Rust));
+        assert!(registry.contains(second.path(), &Language::Rust));
+    }
+
+    /// Two sessions in one project share one server (a margin, a sub-agent,
+    /// another panel). Closing one must not pull the ground from under the
+    /// other.
+    #[cfg(unix)]
+    #[test]
+    fn two_sessions_in_one_folder_share_their_server_until_both_are_gone() {
+        let project = tempfile::tempdir().expect("a project folder");
+        let spawner = StandInSpawner::installed();
+        let mut registry = LspRegistry::with_spawner(5, spawner.clone());
+
+        let mine = registry
+            .get_or_spawn("sesion-a", project.path(), &Language::Rust)
+            .expect("a server");
+        let theirs = registry
+            .get_or_spawn("sesion-b", project.path(), &Language::Rust)
+            .expect("the same server");
+        assert!(Arc::ptr_eq(&mine, &theirs), "one project, one server");
+        assert_eq!(
+            registry.sessions_for(project.path(), &Language::Rust),
+            vec!["sesion-a".to_string(), "sesion-b".to_string()]
+        );
+
+        assert_eq!(registry.release_session("sesion-a"), 0);
+        assert!(
+            !theirs.is_shut_down(),
+            "a session closed while another works in the same project"
+        );
+        assert_eq!(registry.release_session("sesion-b"), 1);
+        assert!(theirs.is_shut_down(), "the last session of it is over");
+        assert!(registry.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_session_nobody_knows_closes_nothing() {
+        let project = tempfile::tempdir().expect("a project folder");
+        let spawner = StandInSpawner::installed();
+        let mut registry = LspRegistry::with_spawner(5, spawner.clone());
+        let running = registry
+            .get_or_spawn("sesion-a", project.path(), &Language::Rust)
+            .expect("a server");
+
+        assert_eq!(registry.release_session("sesion-z"), 0);
+        assert!(!running.is_shut_down());
+        assert_eq!(registry.len(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_server_that_is_not_installed_leaves_no_entry() {
@@ -342,7 +488,7 @@ mod tests {
         let mut registry = LspRegistry::with_spawner(2, spawner.clone());
 
         assert!(registry
-            .get_or_spawn(project.path(), &Language::Rust)
+            .get_or_spawn("sesion-a", project.path(), &Language::Rust)
             .is_none());
         assert!(
             registry.is_empty(),
