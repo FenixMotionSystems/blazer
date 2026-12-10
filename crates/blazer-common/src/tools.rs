@@ -856,7 +856,7 @@ impl ToolType {
             Self::Bash => "Execute a shell command with configurable timeout. Not for reading or editing files: use read_file (with offset/limit) and edit_file instead of cat, head, tail or sed",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.). Pass cwd to run them in a repository below the workspace root.",
             Self::RunScript => {
-                "Run a JavaScript snippet whose tool calls are real: every Blazer tool is an async function with its own name and its own arguments (await read_file({ path, offset, limit }), await grep({ pattern, path }), await edit_file({ path, old_string, new_string }), await bash({ command })...), it returns the text the tool would have given you, and a call that fails or is denied throws an Error with the reason, which you can catch and carry on. Top-level await works, console.log goes to the output, and the snippet's value is its last expression or its own top-level `return`, with a promise waited for: a string as it is, an object or array as JSON. Use it instead of a chain of bash with && and pipes to read, search and filter — several reads or searches whose results you only need to trim, the same change in many files, a loop over what one call found. Do not use it for a single step (one call is clearer), when you have to think after each result, or for anything that asks the person: ask_user, switch_mode, propose_plan, the sub-agents, the swarm and run_script itself are not available inside. Return only the lines that matter, never whole files. The script has no require, import, fetch, files or network of its own — everything goes through the tools — and it gets at most 200 tool calls and 10 minutes."
+                "Run a JavaScript snippet whose tool calls are real: every Blazer tool is an async function with its own name and its own arguments (await read_file({ path, offset, limit }), await grep({ pattern, path }), await edit_file({ path, old_string, new_string }), await bash({ command })...), it returns the same text the tool would have given you outside a script — `await list_dir({ path })` is those formatted lines, not an array of files — and a call that fails or is denied throws an Error with the reason, which you can catch and carry on. Top-level await works, console.log goes to the output, and the snippet's value is its last expression or its own top-level `return`, with a promise waited for: a string as it is, an object or array as JSON. Use it instead of a chain of bash with && and pipes to read, search and filter — several reads or searches whose results you only need to trim, the same change in many files, a loop over what one call found. Do not use it for a single step (one call is clearer), when you have to think after each result, or for anything that asks the person: ask_user, switch_mode, propose_plan, the sub-agents, the swarm and run_script itself are not available inside. Return only the lines that matter, never whole files. The script has no require, import, fetch, files or network of its own — everything goes through the tools — and it gets at most 200 tool calls and 10 minutes."
             }
             Self::WorkspacePersist => {
                 "Keep the current (ephemeral) workspace: promote it to persistent so it is not garbage-collected. Use after the user agrees it's worth keeping."
@@ -7398,6 +7398,26 @@ mod argument_coercion_tests {
                 "the description lacks the rule {needle:?}: {desc}"
             );
         }
+    }
+
+    /// Inside a script a tool returns the same text it returns outside, not a
+    /// structure. The description did not say so, and a model that supposed an
+    /// array from `list_dir` read zero files and lost a turn (10-12).
+    #[test]
+    fn run_script_says_what_a_call_inside_returns() {
+        let desc = ToolType::RunScript.description();
+        for needle in ["the same text", "list_dir", "not an array"] {
+            assert!(
+                desc.contains(needle),
+                "the description the model reads lacks {needle:?}: {desc}"
+            );
+        }
+        // The line the prompt prints is the shorthand plus this very
+        // description, so the sentence reaches the model in both tool modes.
+        assert!(
+            ToolType::RunScript.prompt_description().contains("not an array"),
+            "the prompt's line for run_script lost the sentence"
+        );
     }
 
     /// The tools a script may not call: they talk to the person or change the
