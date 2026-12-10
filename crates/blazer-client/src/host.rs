@@ -1556,6 +1556,13 @@ struct AgentSlot {
     pending: Option<PendingRequest>,
     stops: VecDeque<StopEvent>,
     trace: Vec<TraceRecord>,
+    /// Whether `trace` is only the tail a **previous** host wrote down.
+    ///
+    /// A record keeps [`PERSISTED_TRACE_LINES`] of the run, and a live trace
+    /// keeps [`TRACE_LIMIT`]: either way what is in memory is a tail. The
+    /// session store keeps the whole conversation, so an agent this process
+    /// did not run is read from there (`show`) instead of from the tail.
+    trace_from_record: bool,
     tool_args: HashMap<String, Value>,
     write_paths: Vec<String>,
     touched_paths: Vec<String>,
@@ -2229,6 +2236,15 @@ impl Host {
         self
     }
 
+    /// Where this agent's session lives: the same directory its run wrote it
+    /// to (`run_agent_with_prompt`), so a read-back finds the file the run
+    /// left and not one invented for the occasion.
+    fn sessions_dir_for(&self, cwd: &Path) -> PathBuf {
+        self.sessions_root
+            .clone()
+            .unwrap_or_else(|| blazer_core::blazer_sessions_dir_for_project(cwd))
+    }
+
     pub fn max_concurrent(&self) -> usize {
         self.lock().max_concurrent
     }
@@ -2450,6 +2466,7 @@ impl Host {
                         pending: None,
                         stops,
                         trace: record.trace.clone(),
+                        trace_from_record: true,
                         tool_args: HashMap::new(),
                         write_paths: Vec::new(),
                         touched_paths: Vec::new(),
@@ -2675,6 +2692,7 @@ impl Host {
                 pending: None,
                 stops: VecDeque::new(),
                 trace: Vec::new(),
+                trace_from_record: false,
                 tool_args: HashMap::new(),
                 write_paths: Vec::new(),
                 touched_paths: Vec::new(),
@@ -2889,18 +2907,46 @@ impl Host {
         agents
     }
 
+    /// One agent, and the lines of its run after `since`.
+    ///
+    /// An agent this process did not run — one read back from a record, so a
+    /// host that restarted still lists it — answers with its conversation from
+    /// the session store. The record only carries the tail of the trace
+    /// ([`PERSISTED_TRACE_LINES`]), and `agent_read` of a finished agent is a
+    /// reader of a conversation, not of the last 200 lines of one.
     pub fn show(&self, name: &str, since: Option<u64>) -> Option<(AgentSummary, Vec<TraceRecord>)> {
-        let state = self.lock();
-        let slot = state.agents.get(name)?;
         let since = since.unwrap_or(0);
-        let events = slot
-            .trace
-            .iter()
+        // Read what the answer needs under the lock, and the file outside it:
+        // a transcript can be thousands of lines and the state lock is what
+        // every other order waits on.
+        let (mut summary, trace, from_record, session_id, cwd) = {
+            let state = self.lock();
+            let slot = state.agents.get(name)?;
+            (
+                summary_of(slot),
+                slot.trace.clone(),
+                slot.trace_from_record,
+                slot.summary.session_id.clone(),
+                slot.summary.cwd.clone(),
+            )
+        };
+        let lines = if from_record {
+            let transcript =
+                transcript_lines(&self.sessions_dir_for(Path::new(&cwd)), &session_id, name);
+            // A session store that is gone, or empty, leaves the tail the
+            // record brought: half a run is better than none.
+            if transcript.is_empty() {
+                trace
+            } else {
+                transcript
+            }
+        } else {
+            trace
+        };
+        let events = lines
+            .into_iter()
             .filter(|event| event.seq > since)
-            .cloned()
             .collect();
-        let mut summary = summary_of(slot);
-        drop(state);
         self.enrich_children(&mut summary);
         Some((summary, events))
     }
@@ -5318,6 +5364,55 @@ fn short_text(text: &str) -> String {
     }
 }
 
+/// The conversation an agent left in its session store, as trace lines.
+///
+/// The session file is the complete record of a run; the trace and a record
+/// keep only its tail. Reading it back gives `agent_read` the whole
+/// conversation of an agent that finished before this process started —
+/// what the person asked and what the model answered, with one line per tool
+/// call — under the line numbers `1..n`, in the order the file wrote them.
+///
+/// Kinds are the ones the live trace uses where they exist (`text` for the
+/// model's prose, `tool_finished` for a call, `error` for a failed turn).
+/// Written by a person is `user`: no other line kind says who spoke, and a
+/// reader that mixes the two is reading a conversation with one voice.
+fn transcript_lines(sessions_dir: &Path, session_id: &str, agent: &str) -> Vec<TraceRecord> {
+    let path = blazer_core::session::session_file_path(sessions_dir, session_id);
+    let Ok(entries) = blazer_core::session::load_entries_from_path(&path) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for entry in entries {
+        let (kind, tool, text, ts) = match entry {
+            blazer_core::session::SessionEntry::User { content, ts, .. } => {
+                ("user", None, content, ts)
+            }
+            blazer_core::session::SessionEntry::Assistant { content, ts, .. } => {
+                ("text", None, content, ts)
+            }
+            blazer_core::session::SessionEntry::ToolCall {
+                name, result, ts, ..
+            } => ("tool_finished", Some(name), result, ts),
+            blazer_core::session::SessionEntry::TurnFailed { message, ts } => {
+                ("error", None, message, ts)
+            }
+            // Everything else is bookkeeping: usage, the wire copy of the
+            // turn, skills, markers. A conversation is what was said.
+            _ => continue,
+        };
+        let seq = lines.len() as u64 + 1;
+        lines.push(TraceRecord {
+            agent: agent.to_string(),
+            seq,
+            ts,
+            kind: kind.to_string(),
+            tool,
+            text: short_text(&text),
+        });
+    }
+    lines
+}
+
 fn notice_line(message: &AgentMessage) -> Option<String> {
     match message {
         AgentMessage::Compacting => Some("compactando…".into()),
@@ -7375,6 +7470,7 @@ mod tests {
             pending: None,
             stops: VecDeque::new(),
             trace: Vec::new(),
+            trace_from_record: false,
             tool_args: HashMap::new(),
             write_paths: Vec::new(),
             touched_paths: Vec::new(),
@@ -8928,7 +9024,72 @@ mod tests {
         let texts = |traces: &[TraceRecord]| -> Vec<String> {
             traces.iter().map(|line| line.text.clone()).collect()
         };
-        assert_eq!(texts(&recovered), texts(&lines));
+        // The lines of a record are the last 200 of the run, so what comes back
+        // is the conversation the run left in its session store: the answer it
+        // ended with is in it, and more of it than the tail of the trace.
+        assert!(
+            texts(&recovered)
+                .iter()
+                .any(|text| text.contains(&report.response)),
+            "the answer must survive the restart: {:?}",
+            texts(&recovered)
+        );
+        assert!(
+            texts(&recovered).len() > texts(&lines).len(),
+            "the whole conversation, not the tail of the trace: {:?}",
+            texts(&recovered)
+        );
+    }
+
+    /// The report's question (183, §4, lote 4): a record keeps only the last
+    /// 200 lines of a run, so `agent_read` of an agent that finished before
+    /// this process started answered a tail — the prompt that started it was
+    /// not in it at all, and neither was most of what it said. The session
+    /// store has the whole conversation; that is what it is for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_read_reads_the_whole_conversation_of_a_finished_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("la respuesta del agente")]);
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "la pregunta del encargo"),
+                provider,
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let (_, conversation) = restarted
+            .show(&name, None)
+            .expect("the agent is still there after the restart");
+        let texts: Vec<String> = conversation
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "la pregunta del encargo"),
+            "the prompt that started the agent is missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "la respuesta del agente"),
+            "the answer is missing: {texts:?}"
+        );
+        assert!(
+            conversation.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+            "the lines come in the order the conversation was written"
+        );
     }
 
     /// 16-11 (Deck, point 4): the ring on a key is a percentage of the window
