@@ -74,13 +74,14 @@ describe('de la dirección a la vista', () => {
     expect(app.activeRemoteId).toBe('r-1');
   });
 
-  test('/coder deja el trabajo que estuviera abierto', () => {
-    // La pestaña del coder no elige trabajo: enseña el que había (o el más
-    // nuevo, cuando la lista llegue) y la dirección se completa sola.
+  test('/coder es la página de inicio del Coder', () => {
+    // La pestaña del coder abre el formulario de un trabajo nuevo, no el
+    // trabajo que hubiera delante ni el más nuevo de la lista (09-12): esos
+    // se abren a mano, o por su dirección (`/coder/<id>`).
     app.activeJobId = 'job-3';
     applyView(parseRoute('/coder'));
     expect(app.mode).toBe('coder');
-    expect(app.activeJobId).toBe('job-3');
+    expect(app.activeJobId).toBeNull();
     expect(app.activeRemoteId).toBeNull();
   });
 
