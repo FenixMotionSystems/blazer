@@ -322,6 +322,7 @@ server-back = Server is back after { $secs } s.
 create-config-hint = Create blazer-client.toml, ~/.blazer/client.toml or blazer-server.toml
 compact-failed = Auto-compaction failed: { $error }
 generation-cancelled = Generation cancelled by user.
+queue-goes-out = Esc stopped the turn: what was queued goes out now, in its order.
 queue-recovered-all = Queued messages returned to the input box: { $count }.
 queue-nothing-recoverable = Nothing of yours to recover: only commands are queued.
 queue-recovered = First queue item recovered to input for editing.
@@ -1892,7 +1893,9 @@ help-key-esc-detail =
     Context-dependent: closes open modals, cancels tool approvals, dismisses an
     open notice or menu, cancels the Ctrl+C exit warning, or in the help modal
     goes back from the sheet to the list before closing. While the agent is
-    working, cancels the current generation.
+    working, cancels the current generation and what you had queued goes out
+    now, in its order, as if the turn had ended by itself; nothing comes back
+    to the input box (Ctrl+T and Ctrl+Shift+T are for that).
     Esc never wipes what you have written. Two Escs in a row clean the message,
     and Ctrl+Z brings it back: the clean goes on the undo stack like any other
     delete.
