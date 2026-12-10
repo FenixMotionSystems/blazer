@@ -543,6 +543,10 @@ pub async fn delete_session_files(
     // not a coordinator anything can reach any more.
     blazer_core::swarm_registry::forget_session(id);
 
+    // The language servers it was the only user of go with it: they index a
+    // project on behalf of a conversation, and that conversation is gone.
+    blazer_core::lsp::registry::release_session(id);
+
     Ok(())
 }
 

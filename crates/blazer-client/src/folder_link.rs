@@ -145,6 +145,82 @@ pub(crate) fn instructions_for(projects: &[ServerProject], slug: &str) -> Option
         .filter(|text| !text.is_empty())
 }
 
+/// Where the index of the project's memory lives.
+pub(crate) fn memory_index_url(base_url: &str, slug: &str) -> String {
+    format!(
+        "{}/api/memory/project:{}",
+        base_url.trim_end_matches('/'),
+        slug
+    )
+}
+
+/// `GET /api/memory/project:<slug>` → the titles of the project's memory, for
+/// the prompt block.
+///
+/// Titles only: the block is an index, and the note itself is read with
+/// `memory_read shared:<name>` when the model needs it. Anything that is not a
+/// list of named notes leaves an empty index — the prompt then says nothing
+/// about a memory that is not there, instead of naming a note nobody can open.
+pub(crate) fn memory_entries_from_api(
+    body: &str,
+) -> Vec<blazer_common::agentsmd::RemoteMemoryEntry> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|parsed| parsed.as_array().cloned())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.get("name")?.as_str()?.trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(blazer_common::agentsmd::RemoteMemoryEntry {
+                        scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
+                        name: name.to_string(),
+                        title: entry
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The project's memory titles, asked of the server.
+///
+/// One answer for both surfaces: the TUI's block and the prompt of a host
+/// agent (`blazer run`, the MCP) are the same list, fetched the same way, so
+/// two people looking at one project cannot be told two different things. A
+/// server that does not answer is an empty index, not an error: the session
+/// carries on with the notes of this machine.
+pub(crate) async fn fetch_memory_entries(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    slug: &str,
+) -> Vec<blazer_common::agentsmd::RemoteMemoryEntry> {
+    let url = memory_index_url(base_url, slug);
+    let Ok(response) = client
+        .get(&url)
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = response.text().await else {
+        return Vec::new();
+    };
+    memory_entries_from_api(&body)
+}
+
 /// The body of the announcement the server stores: which machine, which path.
 ///
 /// The path is the folder as **this** machine spells it. The two computers of
@@ -421,6 +497,39 @@ mod tests {
                 name: "blog".into(),
                 instructions: String::new(),
             }]
+        );
+    }
+
+    /// The project's memory index: the notes the prompt block can name, each
+    /// one addressed the way `memory_read` takes it.
+    #[test]
+    fn the_memory_index_keeps_the_notes_with_a_name() {
+        let entries = memory_entries_from_api(
+            &serde_json::json!([
+                { "name": "decisiones.md", "title": "Decisiones" },
+                { "name": "  " },
+                { "title": "sin nombre" }
+            ])
+            .to_string(),
+        );
+
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "decisiones.md");
+        assert_eq!(entries[0].scope, blazer_core::tools::memory::SHARED_SCOPE);
+        assert_eq!(entries[0].title.as_deref(), Some("Decisiones"));
+    }
+
+    #[test]
+    fn a_memory_index_that_is_not_a_list_names_no_notes() {
+        assert!(memory_entries_from_api(r#"{"error":"nope"}"#).is_empty());
+        assert!(memory_entries_from_api("not json").is_empty());
+    }
+
+    #[test]
+    fn the_memory_index_lives_under_the_project_it_belongs_to() {
+        assert_eq!(
+            memory_index_url("http://localhost:8080/", "simracing"),
+            "http://localhost:8080/api/memory/project:simracing"
         );
     }
 }

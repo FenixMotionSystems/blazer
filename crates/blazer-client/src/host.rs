@@ -1556,6 +1556,13 @@ struct AgentSlot {
     pending: Option<PendingRequest>,
     stops: VecDeque<StopEvent>,
     trace: Vec<TraceRecord>,
+    /// Whether `trace` is only the tail a **previous** host wrote down.
+    ///
+    /// A record keeps [`PERSISTED_TRACE_LINES`] of the run, and a live trace
+    /// keeps [`TRACE_LIMIT`]: either way what is in memory is a tail. The
+    /// session store keeps the whole conversation, so an agent this process
+    /// did not run is read from there (`show`) instead of from the tail.
+    trace_from_record: bool,
     tool_args: HashMap<String, Value>,
     write_paths: Vec<String>,
     touched_paths: Vec<String>,
@@ -1962,7 +1969,20 @@ struct HostBlocks {
     host_manifest: String,
 }
 
-fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
+/// The project's memory on the server, for the prompt block and for the tools.
+///
+/// A folder linked to a project (`/link`) has two memories and they coexist
+/// (DA6): this machine's notes and the project's own on the server. The TUI
+/// carries both; the host passed `&[]` and `None`, so an agent started from the
+/// MCP saw half of what the person sees and could not open a `shared:` note at
+/// all.
+struct HostSharedMemory {
+    base_url: String,
+    slug: String,
+    entries: Vec<blazer_common::agentsmd::RemoteMemoryEntry>,
+}
+
+fn host_blocks(spec: &LaunchSpec, shared: Option<&HostSharedMemory>) -> HostBlocks {
     let memory = crate::memory_dirs::MemoryDirs::for_workspace(&spec.cwd);
     memory.create_all();
     // Memory left out of the base prompt: the block below is where the
@@ -1989,18 +2009,65 @@ fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
     );
     HostBlocks {
         system_prompt,
-        // No `shared` here: the server's project memory belongs to a TUI
-        // linked to a project (`/server link`), and a host agent has no such
-        // link yet (DA6 leaves it here on purpose).
-        memory_prompt: memory.prompt(&spec.cwd, claude_memory_enabled(&spec.cwd), &[]),
+        memory_prompt: memory.prompt(
+            &spec.cwd,
+            claude_memory_enabled(&spec.cwd),
+            shared.map(|shared| shared.entries.as_slice()).unwrap_or(&[]),
+        ),
         // Only the memory section: a manifest is also what confines a
         // session's file tools, and a host agent keeps the whole machine, as
         // it always has.
         host_manifest: serde_json::json!({
-            "memory": memory.manifest_section(&spec.cwd, None),
+            "memory": memory.manifest_section(
+                &spec.cwd,
+                shared.map(|shared| (shared.base_url.as_str(), shared.slug.as_str())),
+            ),
         })
         .to_string(),
     }
+}
+
+/// The project's memory on the server, for a launch that can reach it.
+///
+/// DA6, as the TUI has it: a folder linked to a project (`/link`) reads that
+/// project's notes from the server as well as this machine's, and a run in
+/// server mode is one that can ask. `None` — direct mode, no link, no server —
+/// leaves the prompt exactly as it was.
+///
+/// The titles and the `shared` scope travel together on purpose: the block
+/// names a note as `shared:<name>`, which is what `memory_read` takes, so
+/// naming it and being able to open it are one decision. A server that does
+/// not answer the index leaves the entries empty and the scope in place; the
+/// block then says nothing about a memory that is not there, and saving the
+/// first note of the project still works.
+async fn shared_memory_for(
+    spec: &LaunchSpec,
+    resolved: &ResolvedProvider,
+) -> Option<HostSharedMemory> {
+    if resolved.connection != "server" {
+        return None;
+    }
+    // The relay's own address and bearer: the same pair the server's tools
+    // travel with.
+    let base_url = resolved.server_tool_base_url.clone()?;
+    let token = resolved.server_auth_token.clone()?;
+    let slug = crate::folder_link::project_for(
+        &blazer_core::blazer_workspaces_dir(),
+        &spec.cwd,
+        None,
+    )?;
+    let entries = crate::folder_link::fetch_memory_entries(
+        &server_agent::http_client(Some(&token)),
+        &base_url,
+        &token,
+        &slug,
+    )
+    .await;
+    Some(HostSharedMemory {
+        base_url,
+        slug,
+        entries,
+    })
 }
 
 /// The desktop notifier a new host starts with. In test builds it shows
@@ -2167,6 +2234,15 @@ impl Host {
     pub fn with_sessions_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.sessions_root = Some(root.into());
         self
+    }
+
+    /// Where this agent's session lives: the same directory its run wrote it
+    /// to (`run_agent_with_prompt`), so a read-back finds the file the run
+    /// left and not one invented for the occasion.
+    fn sessions_dir_for(&self, cwd: &Path) -> PathBuf {
+        self.sessions_root
+            .clone()
+            .unwrap_or_else(|| blazer_core::blazer_sessions_dir_for_project(cwd))
     }
 
     pub fn max_concurrent(&self) -> usize {
@@ -2390,6 +2466,7 @@ impl Host {
                         pending: None,
                         stops,
                         trace: record.trace.clone(),
+                        trace_from_record: true,
                         tool_args: HashMap::new(),
                         write_paths: Vec::new(),
                         touched_paths: Vec::new(),
@@ -2615,6 +2692,7 @@ impl Host {
                 pending: None,
                 stops: VecDeque::new(),
                 trace: Vec::new(),
+                trace_from_record: false,
                 tool_args: HashMap::new(),
                 write_paths: Vec::new(),
                 touched_paths: Vec::new(),
@@ -2829,18 +2907,46 @@ impl Host {
         agents
     }
 
+    /// One agent, and the lines of its run after `since`.
+    ///
+    /// An agent this process did not run — one read back from a record, so a
+    /// host that restarted still lists it — answers with its conversation from
+    /// the session store. The record only carries the tail of the trace
+    /// ([`PERSISTED_TRACE_LINES`]), and `agent_read` of a finished agent is a
+    /// reader of a conversation, not of the last 200 lines of one.
     pub fn show(&self, name: &str, since: Option<u64>) -> Option<(AgentSummary, Vec<TraceRecord>)> {
-        let state = self.lock();
-        let slot = state.agents.get(name)?;
         let since = since.unwrap_or(0);
-        let events = slot
-            .trace
-            .iter()
+        // Read what the answer needs under the lock, and the file outside it:
+        // a transcript can be thousands of lines and the state lock is what
+        // every other order waits on.
+        let (mut summary, trace, from_record, session_id, cwd) = {
+            let state = self.lock();
+            let slot = state.agents.get(name)?;
+            (
+                summary_of(slot),
+                slot.trace.clone(),
+                slot.trace_from_record,
+                slot.summary.session_id.clone(),
+                slot.summary.cwd.clone(),
+            )
+        };
+        let lines = if from_record {
+            let transcript =
+                transcript_lines(&self.sessions_dir_for(Path::new(&cwd)), &session_id, name);
+            // A session store that is gone, or empty, leaves the tail the
+            // record brought: half a run is better than none.
+            if transcript.is_empty() {
+                trace
+            } else {
+                transcript
+            }
+        } else {
+            trace
+        };
+        let events = lines
+            .into_iter()
             .filter(|event| event.seq > since)
-            .cloned()
             .collect();
-        let mut summary = summary_of(slot);
-        drop(state);
         self.enrich_children(&mut summary);
         Some((summary, events))
     }
@@ -3747,7 +3853,11 @@ impl Host {
         };
         self.lock().announce(name);
 
-        let blocks = host_blocks(&spec);
+        // The project's memory on the server, when this launch can reach one:
+        // read once, before the prompt is built, so the block the model gets
+        // is the list the person sees in the TUI.
+        let shared = shared_memory_for(&spec, &resolved).await;
+        let blocks = host_blocks(&spec, shared.as_ref());
 
         let mut builder = AgentBuilder::new()
             .main_provider(resolved.provider.clone())
@@ -5254,6 +5364,55 @@ fn short_text(text: &str) -> String {
     }
 }
 
+/// The conversation an agent left in its session store, as trace lines.
+///
+/// The session file is the complete record of a run; the trace and a record
+/// keep only its tail. Reading it back gives `agent_read` the whole
+/// conversation of an agent that finished before this process started —
+/// what the person asked and what the model answered, with one line per tool
+/// call — under the line numbers `1..n`, in the order the file wrote them.
+///
+/// Kinds are the ones the live trace uses where they exist (`text` for the
+/// model's prose, `tool_finished` for a call, `error` for a failed turn).
+/// Written by a person is `user`: no other line kind says who spoke, and a
+/// reader that mixes the two is reading a conversation with one voice.
+fn transcript_lines(sessions_dir: &Path, session_id: &str, agent: &str) -> Vec<TraceRecord> {
+    let path = blazer_core::session::session_file_path(sessions_dir, session_id);
+    let Ok(entries) = blazer_core::session::load_entries_from_path(&path) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for entry in entries {
+        let (kind, tool, text, ts) = match entry {
+            blazer_core::session::SessionEntry::User { content, ts, .. } => {
+                ("user", None, content, ts)
+            }
+            blazer_core::session::SessionEntry::Assistant { content, ts, .. } => {
+                ("text", None, content, ts)
+            }
+            blazer_core::session::SessionEntry::ToolCall {
+                name, result, ts, ..
+            } => ("tool_finished", Some(name), result, ts),
+            blazer_core::session::SessionEntry::TurnFailed { message, ts } => {
+                ("error", None, message, ts)
+            }
+            // Everything else is bookkeeping: usage, the wire copy of the
+            // turn, skills, markers. A conversation is what was said.
+            _ => continue,
+        };
+        let seq = lines.len() as u64 + 1;
+        lines.push(TraceRecord {
+            agent: agent.to_string(),
+            seq,
+            ts,
+            kind: kind.to_string(),
+            tool,
+            text: short_text(&text),
+        });
+    }
+    lines
+}
+
 fn notice_line(message: &AgentMessage) -> Option<String> {
     match message {
         AgentMessage::Compacting => Some("compactando…".into()),
@@ -6747,7 +6906,7 @@ mod tests {
         )
         .expect("write the note");
 
-        let blocks = host_blocks(&spec_in(&project));
+        let blocks = host_blocks(&spec_in(&project), None);
 
         assert!(
             blocks.memory_prompt.contains("aprendido.md"),
@@ -6770,7 +6929,7 @@ mod tests {
         let project = home.path().join("project");
         std::fs::create_dir_all(&project).expect("create the project");
 
-        let blocks = host_blocks(&spec_in(&project));
+        let blocks = host_blocks(&spec_in(&project), None);
         let saved = blazer_core::tools::memory::memory_save(
             &serde_json::json!({
                 "scope": "global",
@@ -6792,6 +6951,77 @@ mod tests {
             written.is_file(),
             "expected {}\nanswer was: {saved}",
             written.display()
+        );
+    }
+
+    /// DA6, the half the host was missing: the project's memory on the server
+    /// rides in the prompt of an agent started from the MCP too, exactly as it
+    /// rides in the TUI's. A folder linked to a project and a connection in
+    /// server mode are what make it reachable — the host passed `&[]` for the
+    /// entries, so the person saw the notes of their project and the agent they
+    /// launched to work on it did not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_agent_sees_the_projects_memory_on_the_server() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-de-la-tui", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-de-la-tui");
+        crate::folder_link::write_in(
+            &blazer_core::blazer_workspaces_dir(),
+            dir.path(),
+            "simracing",
+        )
+        .expect("the folder is linked to the project");
+
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start(server_spec(dir.path(), "di algo"))
+            .expect("the server-mode agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let calls = relay.chat_calls();
+        let first = calls.first().expect("the agent called the relay");
+        let sent = serde_json::to_string(&first.body).expect("the call is JSON");
+        assert!(
+            sent.contains("shared:decisiones.md"),
+            "the project's memory is missing from the host's prompt: {sent}"
+        );
+    }
+
+    /// The other half of the same block: what the memory tools resolve their
+    /// scopes against. A note the block names has to be one `memory_read` can
+    /// open, or the index advertises a file nobody can read.
+    #[test]
+    fn a_host_agent_gets_the_shared_scope_in_its_memory_manifest() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project");
+        let shared = HostSharedMemory {
+            base_url: "http://127.0.0.1:9".into(),
+            slug: "simracing".into(),
+            entries: vec![blazer_common::agentsmd::RemoteMemoryEntry {
+                scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
+                name: "decisiones.md".into(),
+                title: Some("Decisiones del proyecto".into()),
+            }],
+        };
+
+        let blocks = host_blocks(&spec_in(&project), Some(&shared));
+
+        assert!(
+            blocks.memory_prompt.contains("shared:decisiones.md"),
+            "the block must name the note the way `memory_read` takes it:\n{}",
+            blocks.memory_prompt
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&blocks.host_manifest).expect("the manifest is JSON");
+        assert_eq!(
+            manifest["memory"]["remote"]["projectScope"],
+            serde_json::json!("project:simracing"),
+            "the tools cannot resolve `shared:` for a host agent: {manifest}"
         );
     }
 
@@ -7240,6 +7470,7 @@ mod tests {
             pending: None,
             stops: VecDeque::new(),
             trace: Vec::new(),
+            trace_from_record: false,
             tool_args: HashMap::new(),
             write_paths: Vec::new(),
             touched_paths: Vec::new(),
@@ -8793,7 +9024,72 @@ mod tests {
         let texts = |traces: &[TraceRecord]| -> Vec<String> {
             traces.iter().map(|line| line.text.clone()).collect()
         };
-        assert_eq!(texts(&recovered), texts(&lines));
+        // The lines of a record are the last 200 of the run, so what comes back
+        // is the conversation the run left in its session store: the answer it
+        // ended with is in it, and more of it than the tail of the trace.
+        assert!(
+            texts(&recovered)
+                .iter()
+                .any(|text| text.contains(&report.response)),
+            "the answer must survive the restart: {:?}",
+            texts(&recovered)
+        );
+        assert!(
+            texts(&recovered).len() > texts(&lines).len(),
+            "the whole conversation, not the tail of the trace: {:?}",
+            texts(&recovered)
+        );
+    }
+
+    /// The report's question (183, §4, lote 4): a record keeps only the last
+    /// 200 lines of a run, so `agent_read` of an agent that finished before
+    /// this process started answered a tail — the prompt that started it was
+    /// not in it at all, and neither was most of what it said. The session
+    /// store has the whole conversation; that is what it is for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_read_reads_the_whole_conversation_of_a_finished_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("la respuesta del agente")]);
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "la pregunta del encargo"),
+                provider,
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let (_, conversation) = restarted
+            .show(&name, None)
+            .expect("the agent is still there after the restart");
+        let texts: Vec<String> = conversation
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "la pregunta del encargo"),
+            "the prompt that started the agent is missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "la respuesta del agente"),
+            "the answer is missing: {texts:?}"
+        );
+        assert!(
+            conversation.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+            "the lines come in the order the conversation was written"
+        );
     }
 
     /// 16-11 (Deck, point 4): the ring on a key is a percentage of the window
@@ -9085,6 +9381,11 @@ mod tests {
         ]
     }"#;
 
+    /// What `/api/memory/project:<slug>` answers: one note of the project's
+    /// memory, named the way `memory_read` takes it (`shared:decisiones.md`).
+    const SHARED_MEMORY_INDEX: &str =
+        r#"[{"name":"decisiones.md","title":"Decisiones del proyecto"}]"#;
+
     #[derive(Clone, Debug)]
     struct RelayCall {
         path: String,
@@ -9092,9 +9393,10 @@ mod tests {
         body: serde_json::Value,
     }
 
-    /// A `blazer-server` stand-in: `/api/backend`, `/api/backend/model-metadata`
-    /// and the SSE relay, all behind the bearer the real one demands. Every
-    /// call is recorded so a test can say what actually went over the wire.
+    /// A `blazer-server` stand-in: `/api/backend`, `/api/backend/model-metadata`,
+    /// the project's memory index and the SSE relay, all behind the bearer the
+    /// real one demands. Every call is recorded so a test can say what actually
+    /// went over the wire.
     struct FakeRelay {
         url: String,
         calls: Arc<StdMutex<Vec<RelayCall>>>,
@@ -9129,6 +9431,12 @@ mod tests {
                         )
                     } else if call.path == "/api/backend" {
                         ("200 OK", "application/json", state.to_string())
+                    } else if call.path.starts_with("/api/memory/project:") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            SHARED_MEMORY_INDEX.to_string(),
+                        )
                     } else if call.path.starts_with("/v1/chat/completions") {
                         let text = answer(&call.body);
                         (

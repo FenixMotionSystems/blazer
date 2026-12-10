@@ -213,45 +213,13 @@ impl App {
         let Some(token) = Self::server_api_token() else {
             return;
         };
-        let url = format!(
-            "{}/api/memory/project:{}",
-            Self::resolved_server_url().trim_end_matches('/'),
-            slug
-        );
-        let Ok(resp) = Self::server_http_client()
-            .get(&url)
-            .bearer_auth(&token)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-        else {
-            return;
-        };
-        let Ok(body) = resp.json::<serde_json::Value>().await else {
-            return;
-        };
-        self.shared_memory_entries = body
-            .as_array()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| {
-                        let name = entry.get("name")?.as_str()?.trim();
-                        if name.is_empty() {
-                            return None;
-                        }
-                        Some(blazer_common::agentsmd::RemoteMemoryEntry {
-                            scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
-                            name: name.to_string(),
-                            title: entry
-                                .get("title")
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.shared_memory_entries = crate::folder_link::fetch_memory_entries(
+            &Self::server_http_client(),
+            &Self::resolved_server_url(),
+            &token,
+            &slug,
+        )
+        .await;
     }
 
     /// The instructions of the project this folder is linked to, for the prompt.

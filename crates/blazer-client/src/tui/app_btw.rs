@@ -254,6 +254,10 @@ impl App {
             self.abandon_active_turn();
         }
         self.sessions.remove(&key);
+        // A margin is a session of its own, and it is over: the language
+        // servers only it was using go with it. The conversation it came from
+        // keeps the ones it shares.
+        blazer_core::lsp::registry::release_session(&key);
         if let Some(dir) = dir {
             // Best effort: a leftover in the temp folder is a stray copy, not
             // a session; the sweeper of the OS empties it eventually.
