@@ -5218,6 +5218,7 @@ mod rewind_modal_tests {
             index: 3,
             role: blazer_common::MessageRole::User,
             text: "vuelve aquí\ncon más texto".to_string(),
+            line: Some(7),
         };
         let modal = RewindPickerModal {
             entries: vec![entry.clone()],

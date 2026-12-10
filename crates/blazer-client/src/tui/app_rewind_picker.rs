@@ -13,10 +13,15 @@ use std::path::Path;
 /// One line of the picker: a message of this conversation.
 #[derive(Clone)]
 pub struct RewindEntry {
-    /// Position in `session.messages`; what the rewind cuts at.
+    /// Position in `session.messages`; what the rewind cuts at on screen.
     pub index: usize,
     pub role: MessageRole,
     pub text: String,
+    /// The 1-based line of the entry this message came from, when the file
+    /// holds it. It is what the cut is written as: the screen and the file do
+    /// not hold the same things, so the row remembers which entry it was
+    /// instead of guessing it back from the words.
+    pub line: Option<u64>,
 }
 
 /// What the person asked to undo.
@@ -76,8 +81,9 @@ impl RewindPickerModal {
 ///
 /// Only what was said: a tool result or a system notice is not a point anyone
 /// remembers, and an assistant turn with no text (tools only) is not a place to
-/// aim at either.
-pub fn rewind_entries(messages: &[ChatMessage]) -> Vec<RewindEntry> {
+/// aim at either. `lines` is where each message came from in the session file,
+/// when it did; the row carries it so the cut can be a line and not a guess.
+pub fn rewind_entries(messages: &[ChatMessage], lines: &[u64]) -> Vec<RewindEntry> {
     messages
         .iter()
         .enumerate()
@@ -89,6 +95,7 @@ pub fn rewind_entries(messages: &[ChatMessage]) -> Vec<RewindEntry> {
             index,
             role: message.role.clone(),
             text: message.content.clone(),
+            line: lines.get(index).copied(),
         })
         .collect::<Vec<_>>()
         .into_iter()
@@ -129,9 +136,14 @@ impl App {
     }
 
     pub(super) fn open_rewind_picker(&mut self) -> Result<(), String> {
+        // The rows are the conversation the file holds, not the last frame of
+        // this panel: a cut is written as a line of that file, and after it the
+        // screen and a reopened session have to be the same list. Reading it
+        // back is what makes them the same one.
+        self.reload_conversation_from_store();
         let entries = self
             .active_session()
-            .map(|session| rewind_entries(&session.messages))
+            .map(|session| rewind_entries(&session.messages, &session.message_lines))
             .unwrap_or_default();
         if entries.is_empty() {
             return Err(i18n::t_simple(&self.lang, "rewind-nothing").to_string());
@@ -183,9 +195,10 @@ impl App {
             return true;
         }
 
-        let (index, scope) = match self.modal.as_ref() {
+        let (index, line, scope) = match self.modal.as_ref() {
             Some(AppModal::RewindPicker(modal)) => {
-                (modal.confirming.unwrap_or_default(), modal.scope())
+                let line = modal.confirming_entry().and_then(|entry| entry.line);
+                (modal.confirming.unwrap_or_default(), line, modal.scope())
             }
             _ => return true,
         };
@@ -195,7 +208,7 @@ impl App {
         self.modal_scroll = 0;
 
         let workspace = Self::workspace_root_for_snapshots();
-        let message = self.rewind_to_message_in(index, scope, &workspace);
+        let message = self.rewind_to_message_in(index, line, scope, &workspace);
         self.push_system_message(message);
         self.save_history();
         true
@@ -205,9 +218,15 @@ impl App {
     /// the newest snapshot taken at or before that message. Returns what to
     /// tell the person. The workspace is a parameter so a test can point it at
     /// a temporary shadow repo instead of the project's.
+    ///
+    /// `line` is the entry the cut starts at in the session file, from the row
+    /// the person picked. The cut is written there as a marker before anything
+    /// moves on screen: a cut the file does not know about is the one the model
+    /// keeps reading, so it is not done at all when it cannot be written.
     pub(super) fn rewind_to_message_in(
         &mut self,
         index: usize,
+        line: Option<u64>,
         scope: RewindScope,
         workspace: &Path,
     ) -> String {
@@ -228,6 +247,17 @@ impl App {
             return self.restore_files_for_rewind(workspace, cutoff, session_id.as_deref());
         }
 
+        if let Some(line) = line {
+            if let Err(error) = self.write_rewind_marker(line) {
+                return i18n::t(
+                    &self.lang,
+                    "rewind-not-saved",
+                    &[("error", &error.to_string())],
+                )
+                .to_string();
+            }
+        }
+
         let mut message = i18n::t(
             &self.lang,
             "rewind-cut",
@@ -242,9 +272,49 @@ impl App {
 
         if let Some(session) = self.active_session_mut() {
             session.messages.truncate(cut);
+            session.message_lines.truncate(cut);
             session.scroll_offset = usize::MAX;
         }
         message
+    }
+
+    /// Read the active conversation back from its session file, keeping the
+    /// line each message came from.
+    ///
+    /// Best effort: a session with no file yet (or one this process cannot
+    /// find) keeps the transcript it has, and its rows then carry no line —
+    /// which is also what a margin (`/btw`) gets, since its transcript is a
+    /// temporary folder and not a session anyone reopens.
+    fn reload_conversation_from_store(&mut self) {
+        let Some(session_id) = self.active_disk_session_id() else {
+            return;
+        };
+        let sessions_dir = self.session_store_dir();
+        let Ok(Some((_, sourced))) =
+            blazer_core::load_protocol_session_with_lines(&sessions_dir, &session_id)
+        else {
+            return;
+        };
+        let Some(state) = self.active_session_mut() else {
+            return;
+        };
+        let mut messages = Vec::with_capacity(sourced.len());
+        let mut lines = Vec::with_capacity(sourced.len());
+        for (message, line) in sourced {
+            messages.push(message);
+            lines.push(line);
+        }
+        state.messages = messages;
+        state.message_lines = lines;
+        state.scroll_offset = usize::MAX;
+    }
+
+    /// Write the cut into the session file: one marker, nothing deleted.
+    fn write_rewind_marker(&self, line: u64) -> anyhow::Result<()> {
+        let session_id = self
+            .active_disk_session_id()
+            .ok_or_else(|| anyhow::anyhow!("no session to cut"))?;
+        blazer_core::mark_rewind_in_dir(&self.session_store_dir(), &session_id, line)
     }
 
     /// The file half. Never fatal: a conversation cut with a warning about the
@@ -338,13 +408,78 @@ mod tests {
         app
     }
 
+    /// What the conversation shows: the messages, without the app's own
+    /// notices (`push_system_message` lines are feedback, not conversation).
     fn texts(app: &App) -> Vec<String> {
         app.active_session()
             .unwrap()
             .messages
             .iter()
+            .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
             .map(|message| message.content.clone())
             .collect()
+    }
+
+    /// A session on disk with the turns given, opened the way the selector
+    /// opens one: the file is the transcript, so a rewind has a line to cut at.
+    fn seeded_app(dir: &Path, id: &str, turns: &[(&str, &str)]) -> App {
+        let mut store = blazer_core::SessionStore::new_in_dir(dir, id).unwrap();
+        for (ask, answer) in turns {
+            store
+                .append(&blazer_core::SessionEntry::User {
+                    content: ask.to_string(),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&blazer_core::SessionEntry::Assistant {
+                    content: answer.to_string(),
+                    thinking: None,
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        let entry = blazer_core::SessionIndexEntry {
+            id: id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: Some(dir.display().to_string()),
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        };
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.sessions.clear();
+        app.active_session_id = None;
+        app.load_session_from_picker_entry_in_dir(&entry, dir)
+            .expect("the session opens from its file");
+        app
+    }
+
+    /// Walk the picker to a row and take the conversation scope, as two Enters
+    /// do. Rows are newest first, so `row` counts from the end.
+    fn pick_row(app: &mut App, row: usize) {
+        app.open_rewind_picker().expect("there is something to cut");
+        let last = match app.modal.as_ref() {
+            Some(AppModal::RewindPicker(modal)) => modal.entries.len() - 1,
+            _ => panic!("the picker did not open"),
+        };
+        if let Some(AppModal::RewindPicker(modal)) = app.modal.as_mut() {
+            modal.selected = last.saturating_sub(row);
+        }
+        assert!(app.confirm_rewind_picker(), "the first Enter chooses");
+        assert!(app.confirm_rewind_picker(), "the second Enter cuts");
     }
 
     #[test]
@@ -355,10 +490,14 @@ mod tests {
             message(MessageRole::Assistant, "dos", 2),
             message(MessageRole::User, "tres", 3),
         ]);
-        let entries = rewind_entries(&app.active_session().unwrap().messages);
+        let entries = rewind_entries(&app.active_session().unwrap().messages, &[]);
         let labels: Vec<&str> = entries.iter().map(|entry| entry.text.as_str()).collect();
         assert_eq!(labels, vec!["tres", "dos", "uno"]);
         assert_eq!(entries[0].index, 3, "the index is where the cut lands");
+        assert_eq!(
+            entries[0].line, None,
+            "a message with no file behind it has no line to cut at"
+        );
     }
 
     /// Choosing a message removes it and everything after it, and leaves the
@@ -372,9 +511,166 @@ mod tests {
             message(MessageRole::User, "tres", 30),
         ]);
 
-        let answer = app.rewind_to_message_in(2, RewindScope::Conversation, workspace.path());
+        let answer = app.rewind_to_message_in(2, None, RewindScope::Conversation, workspace.path());
         assert_eq!(texts(&app), vec!["uno", "dos"]);
         assert!(!answer.trim().is_empty());
+    }
+
+    /// The cut is written to the file as a marker and nothing is deleted: the
+    /// screen, the reopened session and the next turn of the model all read the
+    /// same conversation from it.
+    #[test]
+    fn a_rewind_marks_the_file_and_leaves_every_line_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = seeded_app(
+            dir.path(),
+            "sesion-cortada",
+            &[
+                ("uno", "primera respuesta"),
+                ("dos", "segunda respuesta"),
+                ("tres", "tercera respuesta"),
+            ],
+        );
+        assert_eq!(
+            texts(&app),
+            vec!["uno", "primera respuesta", "dos", "segunda respuesta", "tres", "tercera respuesta"]
+        );
+
+        // Newest first: row 4 is «tres», the third question.
+        pick_row(&mut app, 4);
+        assert_eq!(texts(&app), vec!["uno", "primera respuesta", "dos", "segunda respuesta"]);
+
+        let file = dir.path().join("sesion-cortada").join("conversation.jsonl");
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            raw.contains("\"type\":\"rewind\""),
+            "the cut is in the file:\n{raw}"
+        );
+        assert!(
+            raw.contains("tercera respuesta"),
+            "nothing is deleted from the transcript:\n{raw}"
+        );
+        // SessionStart is line 1 and the first turn is lines 2-3, so the third
+        // question — «tres» — is line 6.
+        assert!(
+            raw.contains("\"anchor\":6"),
+            "the marker points at the entry the person aimed at:\n{raw}"
+        );
+
+        // Reopening the session shows exactly what the cut left on screen.
+        let reopened = seeded_app(
+            dir.path(),
+            "sesion-cortada",
+            &[],
+        );
+        assert_eq!(texts(&reopened), texts(&app));
+    }
+
+    /// Two messages that say the same words are two different lines: the cut
+    /// lands on the one that was picked, never on the other one.
+    #[test]
+    fn two_identical_answers_are_not_confused_by_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = seeded_app(
+            dir.path(),
+            "dos-sies",
+            &[("sí", "sí"), ("sí", "sí"), ("otra cosa", "claro")],
+        );
+
+        // Newest first: row 2 is the second question, and the two «sí» above it
+        // are the first turn. Cutting there keeps that turn and only it: the
+        // line, not the words, is what the cut was written as.
+        pick_row(&mut app, 2);
+        assert_eq!(
+            texts(&app),
+            vec!["sí", "sí"],
+            "the first turn, and only it, survives"
+        );
+
+        let raw =
+            std::fs::read_to_string(dir.path().join("dos-sies").join("conversation.jsonl")).unwrap();
+        // SessionStart 1, first turn 2-3, second turn 4-5, third 6-7.
+        assert!(raw.contains("\"anchor\":4"), "cut at the second turn:\n{raw}");
+    }
+
+    /// After a cut the conversation goes on: what is written after the marker
+    /// is the conversation, and it reloads with the kept part.
+    #[test]
+    fn talking_after_a_rewind_reloads_the_kept_part_and_the_new_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = seeded_app(
+            dir.path(),
+            "sigue-la-charla",
+            &[("uno", "primera"), ("dos", "segunda")],
+        );
+
+        // Newest first: row 2 is the second question.
+        pick_row(&mut app, 2);
+        assert_eq!(texts(&app), vec!["uno", "primera"]);
+
+        let mut store = blazer_core::SessionStore::new_in_dir(dir.path(), "sigue-la-charla").unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "de nuevo".to_string(),
+                ts: chrono::Utc::now().to_rfc3339(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&blazer_core::SessionEntry::Assistant {
+                content: "otra respuesta".to_string(),
+                thinking: None,
+                ts: chrono::Utc::now().to_rfc3339(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+
+        let reopened = seeded_app(dir.path(), "sigue-la-charla", &[]);
+        assert_eq!(
+            texts(&reopened),
+            vec!["uno", "primera", "de nuevo", "otra respuesta"],
+            "the turn written after the cut is the conversation that carried on"
+        );
+
+        // And a second rewind works on what is left: row 3 is the answer the
+        // cut turn wrote, the newest thing in the conversation now.
+        let mut again = reopened;
+        pick_row(&mut again, 3);
+        assert_eq!(texts(&again), vec!["uno", "primera", "de nuevo"]);
+    }
+
+    /// A fork taken after a rewind copies the file with its marker, so the copy
+    /// shows and reads the same conversation the original does.
+    #[test]
+    fn a_fork_after_a_rewind_carries_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = seeded_app(
+            dir.path(),
+            "original",
+            &[("uno", "primera"), ("dos", "segunda"), ("tres", "tercera")],
+        );
+        pick_row(&mut app, 4);
+        let kept = texts(&app);
+        app.fork_session_in(dir.path(), Some("copia"));
+
+        let fork_id = app.active_session().unwrap().id.clone();
+        assert_ne!(fork_id, "original");
+        assert_eq!(
+            texts(&app),
+            kept,
+            "the copy shows what the cut left"
+        );
+        let reopened = seeded_app(dir.path(), &fork_id, &[]);
+        assert_eq!(
+            texts(&reopened),
+            kept,
+            "and reads the same conversation the original does"
+        );
     }
 
     /// The file half restores the newest snapshot at or before the message —
@@ -443,7 +739,7 @@ mod tests {
         ];
 
         let mut keeping = app_with(messages.clone());
-        keeping.rewind_to_message_in(2, RewindScope::Conversation, workspace.path());
+        keeping.rewind_to_message_in(2, None, RewindScope::Conversation, workspace.path());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "segunda");
 
         let mut restoring = app_with(messages);
@@ -462,7 +758,7 @@ mod tests {
                 last_updated: String::new(),
             });
         }
-        let answer = restoring.rewind_to_message_in(2, RewindScope::ConversationAndFiles, workspace.path());
+        let answer = restoring.rewind_to_message_in(2, None, RewindScope::ConversationAndFiles, workspace.path());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "primera",
@@ -481,7 +777,7 @@ mod tests {
         if let Some(session) = files_only.active_session_mut() {
             session.session = restoring.active_session().and_then(|s| s.session.clone());
         }
-        let answer = files_only.rewind_to_message_in(2, RewindScope::FilesOnly, workspace.path());
+        let answer = files_only.rewind_to_message_in(2, None, RewindScope::FilesOnly, workspace.path());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "primera", "{answer}");
         assert_eq!(texts(&files_only), vec!["uno", "dos", "tres"], "the conversation stays");
     }
@@ -505,6 +801,7 @@ mod tests {
 
         let answer = app.rewind_to_message_in(
             1,
+            None,
             RewindScope::ConversationAndFiles,
             workspace.path(),
         );

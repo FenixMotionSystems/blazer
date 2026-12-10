@@ -904,6 +904,7 @@ rewind-files-none = This session has not touched any file: nothing to restore.
 rewind-files-too-early = There is no file snapshot that far back: the files stay as they are.
 rewind-files-failed = The files could not be restored: { $error }
 rewind-nothing = There are no messages to go back to.
+rewind-not-saved = Nothing was cut: the session file could not be marked ({ $error }).
 fork-done = Session forked: { $title } ({ $id }). The original is as it was.
 fork-default-title = Copy of a session
 fork-failed = The session could not be forked: { $error }
