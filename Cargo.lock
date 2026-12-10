@@ -811,6 +811,8 @@ dependencies = [
  "image",
  "libc",
  "mimalloc",
+ "objc2",
+ "objc2-foundation",
  "ratatui",
  "ratatui-image",
  "regex",
@@ -838,6 +840,8 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+ "windows 0.62.2",
+ "zbus",
  "zstd 0.13.3",
 ]
 

@@ -119,9 +119,35 @@ libc = "0.2"
 # platform has a clipboard and Cargo has a use for arboard on each of them.
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
+# Desktop notices, as WinRT itself (`Windows.UI.Notifications`), so no
+# PowerShell is started to show or withdraw a toast (lote 169). Already in the
+# tree at this version through `uiautomation` (computer-use) and `xcap`.
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
+
+# Desktop notices on macOS, through `NSUserNotificationCenter` (lote 169). The
+# modern `UNUserNotificationCenter` refuses to work without a bundle, which a
+# TUI launched from a shell does not have. `objc2` is already in the tree at
+# these versions through `arboard`. Only the classes the notifier touches are
+# asked for: this crate's default is all of Foundation.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSString",
+    "NSUserNotification",
+] }
 
 # Linux: text only — the image keeps going through `wl-paste`/`xclip`, which
 # hand over the encoded file as it is. `wayland-data-control` is what makes
 # arboard prefer the compositor, and it falls back to X11 by itself.
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+# Desktop notices on every unix that is not macOS, by talking
+# `org.freedesktop.Notifications` over the session bus itself instead of asking
+# `gdbus` or `notify-send` (lote 169). `zbus` is already in the tree and is
+# built for this target anyway (`mk`, the computer-use tools), so the same
+# features as it: the default ones, which bring `blocking-api`.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = "5"

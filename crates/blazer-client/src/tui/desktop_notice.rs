@@ -21,9 +21,14 @@
 //! Taking one back needs the desktop's receipt, a [`NoticeHandle`]. Linux has
 //! `org.freedesktop.Notifications` (`Notify` answers with an id,
 //! `CloseNotification` takes it back); Windows has a toast with a tag and a
-//! group, and `History.Remove` for the Action Center's copy; macOS's
-//! `osascript` gives nothing back, so a notice shown there is never taken back
-//! (see `MacNotifier`).
+//! group, and `RemoveGroupedTagWithId` for the Action Center's copy; macOS has
+//! a `NSUserNotification` named by an identifier, which the centre takes back
+//! too (see `MacNotifier` for why that one and not the modern API).
+//!
+//! Every one of those is spoken in this process (lote 169). It used to be a
+//! child per notice — `gdbus` on Linux, `powershell` on Windows, `osascript` on
+//! macOS — which cost a process to show and another to take back, and left
+//! macOS with nothing to take back at all.
 //!
 //! And no notice is sticky (04-12). A permission used to be shown with
 //! `critical` urgency, which in GNOME means «stay on screen until somebody
@@ -105,6 +110,9 @@ pub(crate) enum NoticeHandle {
     NotificationId(IdSlot),
     /// A Windows toast's tag. Its group and app id are this app's constants.
     ToastTag(String),
+    /// macOS: the identifier the delivered `NSUserNotification` was named
+    /// with, which is how the one to withdraw is found in the centre again.
+    UserNotificationId(String),
 }
 
 impl std::fmt::Display for NoticeHandle {
@@ -112,6 +120,7 @@ impl std::fmt::Display for NoticeHandle {
         match self {
             NoticeHandle::NotificationId(id) => write!(out, "d-bus {}", id.load(Ordering::SeqCst)),
             NoticeHandle::ToastTag(tag) => write!(out, "toast {tag}"),
+            NoticeHandle::UserNotificationId(id) => write!(out, "notification {id}"),
         }
     }
 }
@@ -139,13 +148,12 @@ pub(crate) struct PublishedNotice {
 /// notice is shown and when it is withdrawn, without a desktop anywhere near
 /// the test (the real ones are `#[cfg]`-ed per platform, below).
 pub(crate) trait DesktopNotifier: Send {
-    /// Show it. `None` when the desktop kept nothing that can be taken back —
-    /// macOS's `osascript`, or a door closed by the machine barrier — and then
+    /// Show it. `None` when there is nothing to show it with — no session bus
+    /// to speak to — or when the machine barrier closed the door, and then
     /// there is nothing to register.
     fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle>;
 
-    /// Take it back. Called once per handle; a no-op for a desktop that cannot
-    /// be told (see `MacNotifier`).
+    /// Take it back. Called once per handle.
     fn close(&mut self, handle: &NoticeHandle);
 }
 
@@ -276,18 +284,31 @@ fn barred(notice: &DesktopNotice) -> bool {
     false
 }
 
+/// A tag of its own per notice, so two asks of one session cannot be mistaken
+/// for each other when the old one is taken back.
+///
+/// The process id is in there because two Blazer windows are two processes with
+/// counters of their own, and both may be showing a notice at the same time.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn notice_sequence(prefix: &str) -> String {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{sequence}", std::process::id())
+}
+
 // ---------------------------------------------------------------------------
 // Linux: the desktop's notification server, over D-Bus
 // ---------------------------------------------------------------------------
 
-/// Linux (and any other unix): `org.freedesktop.Notifications`.
+/// Linux (and any other unix): `org.freedesktop.Notifications`, spoken over
+/// the session bus.
 ///
 /// `Notify` answers with the id that `CloseNotification` needs, and the answer
-/// comes from a child process. It is collected on a thread of its own and
+/// is a round trip to the desktop. It is collected on a thread of its own and
 /// dropped in a slot (03-12): a desktop that takes half a second to answer must
-/// not stall a frame, and the TUI must not read a child's output while it is
-/// drawing. A `close` that arrives before the id does waits for it on another
-/// thread and closes then, so an already-stale notice cannot survive.
+/// not stall a frame. A `close` that arrives before the id does waits for it on
+/// another thread and closes then, so an already-stale notice cannot survive.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) struct LinuxNotifier;
 
@@ -297,14 +318,16 @@ impl DesktopNotifier for LinuxNotifier {
         if barred(notice) {
             return None;
         }
+        if !session_bus_present() {
+            return None;
+        }
+        let call = notify_call(notice);
         let slot: IdSlot = Arc::new(AtomicU32::new(0));
-        let mut child = spawn_show(notice)?;
         let landed = slot.clone();
         std::thread::spawn(move || {
-            if let Some(id) = read_printed_id(&mut child) {
+            if let Some(id) = notify(&call) {
                 landed.store(id, Ordering::SeqCst);
             }
-            let _ = child.wait();
         });
         Some(NoticeHandle::NotificationId(slot))
     }
@@ -316,7 +339,7 @@ impl DesktopNotifier for LinuxNotifier {
         let slot = slot.clone();
         let known = slot.load(Ordering::SeqCst);
         if known != 0 {
-            spawn_close(known);
+            std::thread::spawn(move || close_notification(known));
             return;
         }
         std::thread::spawn(move || {
@@ -324,7 +347,7 @@ impl DesktopNotifier for LinuxNotifier {
             for _ in 0..150 {
                 let id = slot.load(Ordering::SeqCst);
                 if id != 0 {
-                    spawn_close(id);
+                    close_notification(id);
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -333,191 +356,168 @@ impl DesktopNotifier for LinuxNotifier {
     }
 }
 
-/// Whether a program is on `PATH`. Cheaper and quieter than asking a child.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            let candidate = dir.join(program);
-            candidate.is_file()
-        })
-    })
-}
-
-/// How long a notice claims the screen before the desktop puts it away.
+/// How long the notification server is asked to keep a notice on screen.
 ///
-/// Every notice says this, on every path (04-12). A notice is a nudge: what it
-/// announces has its own place (the session, the web chat, the agent's
-/// report), and a card that stays until it is closed is one the person has to
-/// clean up by hand.
+/// Every notice asks for this (04-12). A notice is a nudge: what it announces
+/// has its own place (the session, the web chat, the agent's report), and a
+/// card that stays until it is closed is one the person has to clean up by
+/// hand.
+#[cfg(all(unix, not(target_os = "macos")))]
 const NOTICE_TIMEOUT_MS: u32 = 10_000;
 
-/// The urgency every notice asks the desktop's notification server for.
+/// The urgency every notice asks the desktop's notification server for, as the
+/// freedesktop hint's byte (`1` = normal, `2` = critical).
 ///
 /// `critical` is what makes GNOME keep a notice on screen until it is closed:
 /// nobody asked for a modal, and a permission answered in the first minute
 /// must not leave a card behind all afternoon (04-12).
-const NOTICE_URGENCY: &str = "normal";
-/// The same, as the freedesktop hint's byte (`1` = normal, `2` = critical).
+#[cfg(all(unix, not(target_os = "macos")))]
 const NOTICE_URGENCY_HINT: u8 = 1;
 
-/// The `notify-send` command line that shows `notice`, as `(program, args)`.
+/// The bus name, path and interface of the desktop's notification server, as
+/// the freedesktop specification spells them.
+#[cfg(all(unix, not(target_os = "macos")))]
+const NOTIFICATION_DEST: &str = "org.freedesktop.Notifications";
+#[cfg(all(unix, not(target_os = "macos")))]
+const NOTIFICATION_PATH: &str = "/org/freedesktop/Notifications";
+#[cfg(all(unix, not(target_os = "macos")))]
+const NOTIFICATION_INTERFACE: &str = "org.freedesktop.Notifications";
+
+/// What `Notify` is asked, as plain data.
 ///
-/// `-p` is not optional: its answer is the id `CloseNotification` needs, and
-/// every notice here is taken back the moment it stops being true. The same
-/// line serves the TUI (`spawn_show`, which reads that id) and the agent host
-/// with no screen (the same notifier), so the two cannot disagree about how
-/// loud, how long, or for how long a notice stays.
+/// The call itself is a round trip over the bus and cannot be read without a
+/// desktop; this can. It is also the one description both the TUI and a host
+/// with no screen show through (the same notifier), so the two cannot disagree
+/// about how loud a notice is or how long it stays.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn notify_send_command(notice: &DesktopNotice) -> (&'static str, Vec<String>) {
-    let args = vec![
-        "-a".to_string(),
-        "Blazer".to_string(),
-        "-p".to_string(),
-        "-u".to_string(),
-        NOTICE_URGENCY.to_string(),
-        "-t".to_string(),
-        NOTICE_TIMEOUT_MS.to_string(),
-        notice.title.clone(),
-        notice.body.clone(),
-    ];
-    ("notify-send", args)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NotifyCall {
+    app_name: &'static str,
+    replaces_id: u32,
+    app_icon: &'static str,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+    urgency: u8,
+    expire_timeout: i32,
 }
 
-/// The `gdbus` command line that shows `notice` and prints the id as its
-/// answer. Preferred when it is on `PATH`, because the id comes back in the
-/// method reply instead of in a `-p` flag.
+/// The `Notify` call that shows `notice`.
+///
+/// `replaces_id` is 0: a notice is never redrawn in place. The old one is taken
+/// back and a new one shown with an id of its own, so a notice that went stale
+/// between two frames cannot come back to life.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn gdbus_show_command(notice: &DesktopNotice) -> (&'static str, Vec<String>) {
-    let hints = format!("{{'urgency': <byte {NOTICE_URGENCY_HINT}>}}");
-    let args = vec![
-        "call".to_string(),
-        "--session".to_string(),
-        "--dest".to_string(),
-        "org.freedesktop.Notifications".to_string(),
-        "--object-path".to_string(),
-        "/org/freedesktop/Notifications".to_string(),
-        "--method".to_string(),
-        "org.freedesktop.Notifications.Notify".to_string(),
-        "Blazer".to_string(),
-        "0".to_string(),
-        String::new(),
-        notice.title.clone(),
-        notice.body.clone(),
-        "[]".to_string(),
-        hints,
-        NOTICE_TIMEOUT_MS.to_string(),
-    ];
-    ("gdbus", args)
+fn notify_call(notice: &DesktopNotice) -> NotifyCall {
+    NotifyCall {
+        app_name: "Blazer",
+        replaces_id: 0,
+        app_icon: "",
+        summary: notice.title.clone(),
+        body: notice.body.clone(),
+        actions: Vec::new(),
+        urgency: NOTICE_URGENCY_HINT,
+        expire_timeout: NOTICE_TIMEOUT_MS as i32,
+    }
 }
 
-/// Start the notice. `gdbus` when it is there (the answer is the id), and the
-/// old `notify-send` otherwise, now asking it to print the id (`-p`).
+/// Whether this session has a message bus, read the way a client looks for one:
+/// an address in `DBUS_SESSION_BUS_ADDRESS`, or the socket the runtime
+/// directory holds.
+///
+/// Asked before anything is queued, because a notice with no bus behind it is
+/// not a notice and there is nothing to take back: with none, `show` answers
+/// `None` and the TUI registers no handle at all. It never fails and never
+/// makes a sound.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn spawn_show(notice: &DesktopNotice) -> Option<std::process::Child> {
-    let (program, args) = if on_path("gdbus") {
-        gdbus_show_command(notice)
-    } else {
-        notify_send_command(notice)
-    };
-    std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()
+fn bus_present(address: Option<&std::ffi::OsStr>, runtime_dir: Option<&std::ffi::OsStr>) -> bool {
+    if address.is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    runtime_dir.is_some_and(|dir| std::path::Path::new(dir).join("bus").exists())
 }
 
-/// The first run of digits the child printed: `(uint32 12,)` from `gdbus`,
-/// `12` from `notify-send -p`. Nothing printed — an old `notify-send`, a
-/// desktop that will not answer — means no id, and then the notice cannot be
-/// taken back.
+/// The same question against this process's own environment.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn read_printed_id(child: &mut std::process::Child) -> Option<u32> {
-    use std::io::Read;
-    let mut printed = String::new();
-    child.stdout.take()?.read_to_string(&mut printed).ok()?;
-    let digits: String = printed
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok().filter(|id| *id != 0)
+fn session_bus_present() -> bool {
+    bus_present(
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+    )
+}
+
+/// Show `call` and answer with the id the desktop gave it.
+///
+/// The connection lives for one call and is dropped at the end, the way a
+/// notification client does it: a session shows a handful of notices, and a
+/// connection kept across them is one more thing to go stale when the desktop
+/// restarts. Anything that goes wrong — no bus after all, a server that does
+/// not answer, a call that hits its timeout — is no id, and then nothing is
+/// left to take back.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn notify(call: &NotifyCall) -> Option<u32> {
+    use zbus::zvariant::Value;
+    let connection = zbus::blocking::Connection::session().ok()?;
+    let mut hints: std::collections::HashMap<&str, Value<'static>> = std::collections::HashMap::new();
+    hints.insert("urgency", Value::U8(call.urgency));
+    let reply = connection
+        .call_method(
+            Some(NOTIFICATION_DEST),
+            NOTIFICATION_PATH,
+            Some(NOTIFICATION_INTERFACE),
+            "Notify",
+            &(
+                call.app_name,
+                call.replaces_id,
+                call.app_icon,
+                call.summary.as_str(),
+                call.body.as_str(),
+                &call.actions,
+                &hints,
+                call.expire_timeout,
+            ),
+        )
+        .ok()?;
+    let id: u32 = reply.body().deserialize().ok()?;
+    (id != 0).then_some(id)
 }
 
 /// Ask the notification server to drop notice `id`.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn spawn_close(id: u32) {
-    let id_arg = id.to_string();
-    let mut command = if on_path("gdbus") {
-        let mut command = std::process::Command::new("gdbus");
-        command.args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.CloseNotification",
-            id_arg.as_str(),
-        ]);
-        command
-    } else if on_path("dbus-send") {
-        let mut command = std::process::Command::new("dbus-send");
-        let id_arg = format!("uint32:{id_arg}");
-        command.args([
-            "--session",
-            "--type=method_call",
-            "--dest=org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications.CloseNotification",
-            id_arg.as_str(),
-        ]);
-        command
-    } else {
+fn close_notification(id: u32) {
+    let Ok(connection) = zbus::blocking::Connection::session() else {
         return;
     };
-    if let Ok(mut child) = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        // Reaped off the loop: leaving it running is fine, leaving a zombie
-        // behind in a TUI that lives all day is not.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    let _ = connection.call_method(
+        Some(NOTIFICATION_DEST),
+        NOTIFICATION_PATH,
+        Some(NOTIFICATION_INTERFACE),
+        "CloseNotification",
+        &(id,),
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Windows: a toast with a tag and a group, and the Action Center's history
 // ---------------------------------------------------------------------------
 
-/// Windows: a toast in the Action Center.
+/// Windows: a toast in the Action Center, through WinRT itself.
 ///
-/// The toast carries a tag and a group, which is what `History.Remove` needs to
-/// take it out of the Action Center by name (03-12) — a bare toast has no such
-/// handle and would stay for ever, which is the bug this file is about. WinRT
-/// has no dependency-free entry point in this tree, so the toast is asked for
-/// through the PowerShell that ships with Windows: the script is fixed and the
-/// words travel in the environment, so no quote in a permission can rewrite it.
+/// The toast carries a tag and a group, which is what
+/// `History.RemoveGroupedTagWithId` needs to take it out of the Action Center by
+/// name (03-12) — a bare toast has no such handle and would stay for ever,
+/// which is the bug this file is about. The AppUserModelID is `Blazer.TUI`, the
+/// one an unpackaged program has to name so Windows knows whose toast it is.
 ///
 /// It asks for no `scenario` and no `duration`: a plain `ToastGeneric` is a
 /// banner Windows takes away by itself (`long` would keep it ~25 s on screen),
 /// and nothing here makes it a reminder (04-12). Its copy in the Action Center
 /// is what the handle above exists to remove.
 ///
-/// **None of this can be compiled or run on Linux**, which is the machine this
-/// code was written on: the WinRT activation, the AppUserModelID (`Blazer.TUI`)
-/// an unpackaged program needs before Windows will show its toasts, and the
-/// removal from the history. Windows compiles it twice over — the release job
-/// builds the binary there, and `.github/workflows/windows-tests.yml` runs the
-/// suites — so the compiler has seen it. What has never been seen is a toast on
-/// a real desktop, which is not something a runner has. See the report.
+/// **None of this can be run on Linux**, which is the machine this code was
+/// written on: the WinRT activation and the toast on a real desktop. It does
+/// compile for `x86_64-pc-windows-msvc`, which is what CI and the release job
+/// do with it; what has never been seen is the toast on screen. See the report.
 #[cfg(windows)]
 pub(crate) struct WindowsNotifier;
 
@@ -532,25 +532,13 @@ impl DesktopNotifier for WindowsNotifier {
         if barred(notice) {
             return None;
         }
-        let tag = toast_tag();
-        let script = format!(
-            "$ErrorActionPreference='Stop';\
-             [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
-             [Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime]>$null;\
-             $x=New-Object Windows.Data.Xml.Dom.XmlDocument;\
-             $x.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$([System.Security.SecurityElement]::Escape($env:BLAZER_TOAST_TITLE))</text><text>$([System.Security.SecurityElement]::Escape($env:BLAZER_TOAST_BODY))</text></binding></visual></toast>\");\
-             $t=[Windows.UI.Notifications.ToastNotification]::new($x);\
-             $t.Tag=$env:BLAZER_TOAST_TAG;$t.Group='{TOAST_GROUP}';\
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{TOAST_APP_ID}').Show($t)"
-        );
-        spawn_powershell(
-            &script,
-            &[
-                ("BLAZER_TOAST_TITLE", &notice.title),
-                ("BLAZER_TOAST_BODY", &notice.body),
-                ("BLAZER_TOAST_TAG", &tag),
-            ],
-        );
+        let tag = notice_sequence("blazer");
+        let xml = toast_xml(&notice.title, &notice.body);
+        // Showing is a round trip to the shell's notification service, and the
+        // frame that asks for it must not wait. The tag is ours, so the handle
+        // is known before the toast exists.
+        let shown = tag.clone();
+        std::thread::spawn(move || show_toast(&shown, &xml));
         Some(NoticeHandle::ToastTag(tag))
     }
 
@@ -558,79 +546,108 @@ impl DesktopNotifier for WindowsNotifier {
         let NoticeHandle::ToastTag(tag) = handle else {
             return;
         };
-        let script = format!(
-            "$ErrorActionPreference='Stop';\
-             [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
-             [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($env:BLAZER_TOAST_TAG,'{TOAST_GROUP}','{TOAST_APP_ID}')"
-        );
-        spawn_powershell(&script, &[("BLAZER_TOAST_TAG", tag)]);
+        let gone = tag.clone();
+        std::thread::spawn(move || withdraw_toast(&gone));
     }
 }
 
-/// A tag of its own per notice, so two asks of one session cannot be mistaken
-/// for each other when the old one is taken out of the history.
-#[cfg(windows)]
-fn toast_tag() -> String {
-    use std::sync::atomic::AtomicU64;
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("blazer-{}-{sequence}", std::process::id())
-}
-
-/// How the toast's PowerShell is started: its arguments and its creation flags.
+/// The toast's XML, with the words escaped rather than interpolated.
 ///
-/// A console child shares the console of the TUI that starts it, so the old
-/// `-WindowStyle Hidden` hid *that* console — Windows Terminal answered by
-/// minimising itself, once to show the toast and once more to take it back
-/// (10-12). `CREATE_NO_WINDOW` gives the child a console of its own that is
-/// never shown, which is what the rest of the tree does for its own children
-/// (`process_tree.rs`, `user_hooks.rs`), and the child asks nothing of a window.
+/// One `text` line for the title and one for the body, inside the
+/// `ToastGeneric` binding. It is built here, out of the module that shows it, so
+/// the escaping can be read and tested on a machine that has no toast to show.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn powershell_launch(script: &str) -> (Vec<String>, u32) {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let args = ["-NoProfile", "-NonInteractive", "-Command", script]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
-    (args, CREATE_NO_WINDOW)
+fn toast_xml(title: &str, body: &str) -> String {
+    let title = xml_escape(title);
+    let body = xml_escape(body);
+    format!("<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual></toast>")
 }
 
+/// `text` as XML character data.
+///
+/// The five characters that would end the string early become entities, and the
+/// control characters XML 1.0 cannot carry even escaped become spaces. A
+/// permission can hold any of them — `rm -rf x < /dev/null` is a command, not
+/// markup — and an unescaped one would either break `LoadXml` or add elements
+/// of its own to the document.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => escaped.push(' '),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// Show the toast `tag` names, from the document `xml`, as `Blazer.TUI`.
 #[cfg(windows)]
-fn spawn_powershell(script: &str, environment: &[(&str, &str)]) {
-    use std::os::windows::process::CommandExt;
-    let (args, flags) = powershell_launch(script);
-    let mut command = std::process::Command::new("powershell");
-    command
-        .args(&args)
-        .creation_flags(flags)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    for (key, value) in environment {
-        command.env(key, value);
+fn show_toast(tag: &str, xml: &str) {
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    let Ok(document) = XmlDocument::new() else {
+        return;
+    };
+    if document.LoadXml(&HSTRING::from(xml)).is_err() {
+        return;
     }
-    if let Ok(mut child) = command.spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+    let Ok(toast) = ToastNotification::CreateToastNotification(&document) else {
+        return;
+    };
+    if toast.SetTag(&HSTRING::from(tag)).is_err() || toast.SetGroup(&HSTRING::from(TOAST_GROUP)).is_err() {
+        return;
+    }
+    if let Ok(notifier) =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(TOAST_APP_ID))
+    {
+        let _ = notifier.Show(&toast);
+    }
+}
+
+/// Take the toast `tag` names out of the Action Center, banner and all.
+#[cfg(windows)]
+fn withdraw_toast(tag: &str) {
+    use windows::core::HSTRING;
+    use windows::UI::Notifications::ToastNotificationManager;
+
+    if let Ok(history) = ToastNotificationManager::History() {
+        let _ = history.RemoveGroupedTagWithId(
+            &HSTRING::from(tag),
+            &HSTRING::from(TOAST_GROUP),
+            &HSTRING::from(TOAST_APP_ID),
+        );
     }
 }
 
 // ---------------------------------------------------------------------------
-// macOS: osascript, which keeps nothing to take back
+// macOS: NSUserNotification, which does keep the notice to take it back
 // ---------------------------------------------------------------------------
 
-/// macOS: `osascript`'s `display notification`.
+/// macOS: a `NSUserNotification`, delivered by `NSUserNotificationCenter`.
 ///
-/// It has no id and no history API behind it, so there is nothing to take
-/// back: a notice shown here stays in Notification Center until the person
-/// clears it (03-12). That is a limit of the tool, not of the rules above, and
-/// it is why `show` returns no handle.
+/// `UNUserNotificationCenter` is the modern API and the wrong one here: it
+/// reads the running program's bundle, and the first message to it from a
+/// binary with no bundle — which is what `cargo run` and an installed `blazer`
+/// are — aborts the process instead of posting anything. `NSUserNotification`
+/// is deprecated since 10.14 and still delivers for a binary with no bundle,
+/// naming the notice after the terminal that started Blazer. That is the
+/// trade: a deprecated API that works beats a current one that cannot.
 ///
-/// Nothing to change for 04-12 either: `display notification` takes no
-/// urgency and no timeout, and macOS shows it as a banner that leaves by
-/// itself. Whether it then stays in Notification Center is the person's own
-/// setting for Blazer, not ours to override.
+/// Withdrawing works here too, which `osascript` never allowed: the notice is
+/// delivered with an identifier of its own, and the centre hands back what it
+/// holds so the one with that identifier can be taken out (03-12). What is out
+/// of reach is the copy the person has already seen — a banner that macOS has
+/// put in Notification Center is the person's own setting for Blazer, not ours
+/// to override.
 #[cfg(target_os = "macos")]
 pub(crate) struct MacNotifier;
 
@@ -640,26 +657,58 @@ impl DesktopNotifier for MacNotifier {
         if barred(notice) {
             return None;
         }
-        let script = format!(
-            "display notification {:?} with title {:?}",
-            escape_safe(&notice.body),
-            escape_safe(&notice.title)
-        );
-        if let Ok(mut child) = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        None
+        let identifier = notice_sequence("blazer");
+        deliver_notification(&identifier, notice);
+        Some(NoticeHandle::UserNotificationId(identifier))
     }
 
-    fn close(&mut self, _handle: &NoticeHandle) {}
+    fn close(&mut self, handle: &NoticeHandle) {
+        let NoticeHandle::UserNotificationId(identifier) = handle else {
+            return;
+        };
+        withdraw_notification(identifier);
+    }
+}
+
+/// Hand `notice` to the centre under `identifier`.
+///
+/// Delivering is a message to a framework object in this process, not a round
+/// trip to another program: it neither blocks a frame nor needs a thread of its
+/// own, unlike the bus calls and the toast.
+///
+/// `allow(deprecated)` on the pair below is the trade the struct documents:
+/// every one of these calls is deprecated, and the modern replacement is the
+/// one that cannot run without a bundle.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn deliver_notification(identifier: &str, notice: &DesktopNotice) {
+    use objc2_foundation::{NSString, NSUserNotification, NSUserNotificationCenter};
+
+    let notification = NSUserNotification::new();
+    notification.setIdentifier(Some(&NSString::from_str(identifier)));
+    notification.setTitle(Some(&NSString::from_str(&notice.title)));
+    notification.setInformativeText(Some(&NSString::from_str(&notice.body)));
+    NSUserNotificationCenter::defaultUserNotificationCenter().deliverNotification(&notification);
+}
+
+/// Take the notice `identifier` names out of Notification Center, if it is
+/// still there. The centre matches by identifier, so the object is looked up
+/// rather than kept: a `NSUserNotification` is not `Send`, and a handle that
+/// crossed a thread holding one would not compile.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn withdraw_notification(identifier: &str) {
+    use objc2_foundation::NSUserNotificationCenter;
+
+    let center = NSUserNotificationCenter::defaultUserNotificationCenter();
+    for delivered in center.deliveredNotifications().to_vec() {
+        let named = delivered
+            .identifier()
+            .is_some_and(|name| name.to_string() == identifier);
+        if named {
+            center.removeDeliveredNotification(&delivered);
+        }
+    }
 }
 
 /// Any other desktop: nothing to show, nothing to take back.
@@ -848,23 +897,86 @@ fn turn_in_flight(session: &crate::tui::session_state::TuiSessionState) -> bool 
 }
 
 #[cfg(test)]
-mod powershell_launch_tests {
+mod transport_tests {
     use super::*;
 
-    /// The toast's PowerShell must not touch the TUI's own window (10-12).
-    /// A console child shares the terminal's console, so `-WindowStyle Hidden`
-    /// hid that console — and Windows Terminal minimised itself, once to show
-    /// the toast and once more to take it back. The child gets a console of its
-    /// own that nobody sees (`CREATE_NO_WINDOW`), and asks nothing of a window.
+    /// The toast's words are XML character data, not markup.
+    ///
+    /// A permission's arguments reach the notice, and `rm -rf x < /dev/null` is
+    /// a command: interpolated as it came, it would either make `LoadXml` fail
+    /// or add elements of its own to the document. Every character that can
+    /// end the string early is escaped, and the two lines keep their own
+    /// `text`.
     #[test]
-    fn the_toasts_powershell_gets_its_own_hidden_console() {
-        let (args, flags) = powershell_launch("$null");
+    fn the_toast_escapes_its_words() {
+        let xml = toast_xml("Blazer · agente-1", "rm -rf x < /dev/null & «sí»");
         assert!(
-            !args.iter().any(|a| a.eq_ignore_ascii_case("-WindowStyle")),
-            "no window style: the only console it could act on is the TUI's: {args:?}"
+            xml.contains("<text>rm -rf x &lt; /dev/null &amp; «sí»</text>"),
+            "{xml}"
         );
-        assert_eq!(flags & 0x0800_0000, 0x0800_0000, "CREATE_NO_WINDOW");
-        assert_eq!(args.last().map(String::as_str), Some("$null"));
+        assert!(
+            xml.contains("<text>Blazer · agente-1</text>"),
+            "the title is its own line: {xml}"
+        );
+        assert!(
+            !xml.contains("< /dev/null"),
+            "the body opened no markup of its own: {xml}"
+        );
+        // The document itself is the only markup left.
+        assert_eq!(xml.matches("<text>").count(), 2, "{xml}");
+        assert_eq!(xml.matches("</text>").count(), 2, "{xml}");
+    }
+
+    /// The quotes are escaped too, in both flavours: a body is not an
+    /// attribute, but `&quot;` costs nothing and keeps one escape for every
+    /// place a notice could reach.
+    #[test]
+    fn the_toast_escapes_quotes_and_cannot_grow_elements() {
+        let xml = toast_xml("dijo \"hola\"", "x</text><text>evil</text><text>y");
+        assert!(xml.contains("&quot;hola&quot;"), "{xml}");
+        assert_eq!(xml.matches("<text>").count(), 2, "two lines, never more: {xml}");
+        assert_eq!(xml.matches("</text>").count(), 2, "{xml}");
+        assert!(xml_escape("it's") == "it&apos;s");
+    }
+
+    /// XML 1.0 cannot carry most control characters even escaped, so they
+    /// become spaces instead of an invalid document.
+    #[test]
+    fn the_toast_drops_the_characters_xml_cannot_carry() {
+        let escaped = xml_escape("a\u{1b}[31mred\u{7}b");
+        assert!(
+            !escaped.chars().any(char::is_control),
+            "no control characters left: {escaped:?}"
+        );
+        assert_eq!(escaped, "a [31mred b");
+    }
+
+    /// Each desktop's receipt says which one it is, so a log line — and a test —
+    /// can tell a d-bus id from a toast tag from a macOS identifier.
+    #[test]
+    fn a_handle_names_the_desktop_it_came_from() {
+        let slot = Arc::new(AtomicU32::new(7));
+        assert_eq!(NoticeHandle::NotificationId(slot).to_string(), "d-bus 7");
+        assert_eq!(
+            NoticeHandle::ToastTag("blazer-1-2".into()).to_string(),
+            "toast blazer-1-2"
+        );
+        assert_eq!(
+            NoticeHandle::UserNotificationId("blazer-1-3".into()).to_string(),
+            "notification blazer-1-3"
+        );
+    }
+
+    /// Two notices never share a tag, and the process id is part of it: two
+    /// Blazer windows are two processes with counters of their own.
+    #[test]
+    fn every_notice_gets_its_own_tag() {
+        let first = notice_sequence("blazer");
+        let second = notice_sequence("blazer");
+        assert_ne!(first, second);
+        let own = format!("blazer-{}-", std::process::id());
+        assert!(first.starts_with(&own), "{first}");
+        assert!(second.starts_with(&own), "{second}");
     }
 }
 
@@ -1165,22 +1277,15 @@ mod tests {
     // 04-12: no notice is sticky
     // -----------------------------------------------------------------
 
-    /// The value that follows `flag`, for reading a command line back.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-        let at = args.iter().position(|arg| arg == flag)?;
-        args.get(at + 1).map(String::as_str)
-    }
-
     /// A permission is the loudest thing a notice says, and it used to say it
-    /// with `-u critical`: in GNOME that stays on screen until the person
-    /// closes it, so a permission answered in the first minute left a card
-    /// behind all afternoon (04-12). No notice is a modal: normal urgency, and
-    /// a deadline of its own, on every path.
+    /// with `critical`: in GNOME that stays on screen until the person closes
+    /// it, so a permission answered in the first minute left a card behind all
+    /// afternoon (04-12). No notice is a modal: normal urgency and a deadline
+    /// of its own.
     ///
-    /// The builders read here are the ones this notifier hands to the desktop,
-    /// and the TUI and the host with no screen both show through it, so this
-    /// test speaks for both.
+    /// The call read here is the one this notifier hands to the desktop, and the
+    /// TUI and the host with no screen both show through it, so this test
+    /// speaks for both.
     #[test]
     #[cfg(all(unix, not(target_os = "macos")))]
     fn no_notice_asks_the_desktop_to_keep_it() {
@@ -1190,46 +1295,62 @@ mod tests {
             urgent: true,
         };
 
-        let (program, args) = notify_send_command(&urgent);
-        assert_eq!(program, "notify-send");
+        let call = notify_call(&urgent);
+        assert_eq!(call.app_name, "Blazer");
         assert_eq!(
-            value_after(&args, "-u"),
-            Some("normal"),
-            "urgency: {args:?}"
+            call.replaces_id, 0,
+            "a notice is never redrawn in place: the old one goes and a new one comes"
         );
-        assert_eq!(
-            value_after(&args, "-t"),
-            Some("10000"),
-            "an expiry of its own: {args:?}"
-        );
-        assert!(
-            args.iter().any(|arg| arg == "-p"),
-            "the id is what lets it be taken back: {args:?}"
-        );
+        assert_eq!(call.urgency, 1, "normal, never critical");
+        assert_eq!(call.expire_timeout, 10_000, "an expiry of its own, never -1");
+        assert_eq!(call.summary, "Blazer · agente-1");
+        assert_eq!(call.body, "Espera tu permiso para skill_write");
+        assert!(call.actions.is_empty(), "no buttons to press");
 
-        let (program, args) = gdbus_show_command(&urgent);
-        assert_eq!(program, "gdbus");
-        assert!(
-            args.iter().any(|arg| arg == "{'urgency': <byte 1>}"),
-            "normal urgency: {args:?}"
-        );
-        assert_eq!(
-            args.last().map(String::as_str),
-            Some("10000"),
-            "expire_timeout, never -1: {args:?}"
-        );
-
-        // A turn that ended was already quiet; it stays quiet, and now also
-        // time-limited — and it is taken back too, so its id is asked for.
+        // A turn that ended was already quiet, and stays quiet: `urgent` is
+        // what kitty reads and what tells the tests an ask from news, never
+        // what the desktop is told.
         let news = DesktopNotice {
             urgent: false,
-            ..urgent.clone()
+            ..urgent
         };
-        let (_, args) = notify_send_command(&news);
-        assert_eq!(value_after(&args, "-t"), Some("10000"), "{args:?}");
+        let call = notify_call(&news);
+        assert_eq!(call.urgency, 1);
+        assert_eq!(call.expire_timeout, 10_000);
+    }
+
+    /// No session bus means no notice and no error: the desktop is not there to
+    /// show one, and there is nothing to take back.
+    ///
+    /// The bus is looked for the way a client looks for it, and the answer is
+    /// read here from a pair of paths rather than from this machine's own
+    /// environment, so the test says the same on a desktop and on a runner.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn a_session_with_no_bus_shows_nothing() {
+        use std::ffi::OsStr;
+
+        assert!(!bus_present(None, None), "nothing to speak to");
         assert!(
-            args.iter().any(|arg| arg == "-p"),
-            "every notice is taken back, so every notice asks for its id: {args:?}"
+            bus_present(Some(OsStr::new("unix:path=/run/user/1000/bus")), None),
+            "an address says where the bus is"
+        );
+        assert!(
+            !bus_present(Some(OsStr::new("")), None),
+            "an empty address is not an address"
+        );
+
+        let without = tempfile::tempdir().unwrap();
+        assert!(
+            !bus_present(None, Some(without.path().as_os_str())),
+            "no socket in that runtime directory"
+        );
+
+        let with = tempfile::tempdir().unwrap();
+        std::fs::write(with.path().join("bus"), b"").unwrap();
+        assert!(
+            bus_present(Some(OsStr::new("")), Some(with.path().as_os_str())),
+            "the runtime directory holds the socket"
         );
     }
 
