@@ -214,6 +214,12 @@ pub(crate) enum StopReason {
     Silence,
     /// The ten minute limit.
     TooLong,
+    /// Another session came to the front, or the frame is no longer the one the
+    /// microphone was opened for (lote 185).
+    SessionChanged,
+    /// The terminal lost the focus: a microphone nobody is typing near is a
+    /// microphone left open (lote 185).
+    Unfocused,
     /// The source ran out of audio: a WAV in the tests, or a device that closed
     /// cleanly.
     SourceEnded,

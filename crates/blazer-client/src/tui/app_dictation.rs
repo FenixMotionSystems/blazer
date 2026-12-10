@@ -112,6 +112,9 @@ pub(crate) struct Dictation {
     /// Whether what is in flight is a `/dictation retry` and not a live
     /// microphone: the closing line says so, and the retry is cleared.
     retrying: bool,
+    /// The session whose box this dictation is filling: the id in front when it
+    /// started. Another one in front stops the microphone (lote 185).
+    owner: Option<String>,
 }
 
 impl Default for Dictation {
@@ -136,6 +139,7 @@ impl Default for Dictation {
             recorder: Recorder::with_default_limit(),
             retry: None,
             retrying: false,
+            owner: None,
         }
     }
 }
@@ -428,6 +432,7 @@ impl App {
             recorder: Recorder::with_default_limit(),
             retry: self.dictation.retry.clone(),
             retrying: false,
+            owner: self.active_session_id.clone(),
         };
 
         let limits = Limits {
@@ -450,14 +455,56 @@ impl App {
 
     /// Stops it and keeps what was said, with the reason `Stopped`.
     pub(super) fn stop_dictation(&mut self) {
+        self.stop_dictation_for(StopReason::Stopped);
+    }
+
+    /// Stops it and keeps what was said, with a reason that is not the person's
+    /// doing: another session came to the front, or the focus left.
+    fn stop_dictation_for(&mut self, reason: StopReason) {
         if let Some(session) = self.dictation.session.take() {
             session.stop();
         }
         if self.dictation.is_on() {
             self.dictation.phase = Phase::Done;
-            self.dictation.reason = Some(StopReason::Stopped);
+            self.dictation.reason = Some(reason);
             self.dictation.notice_until = Some(Instant::now() + NOTICE);
+            self.dictation.partial = None;
         }
+    }
+
+    /// The microphone belongs to the session that opened it (lote 185): what it
+    /// hears is put in the box in front, so another box in front stops it before
+    /// a phrase lands where nobody is reading.
+    pub(super) fn stop_dictation_if_the_session_changed(&mut self) -> bool {
+        if !self.dictation.is_on() || self.dictation.owner == self.active_session_id {
+            return false;
+        }
+        self.stop_dictation_for(StopReason::SessionChanged);
+        true
+    }
+
+    /// The terminal lost the focus (lote 185): the microphone is not something to
+    /// leave open in a window nobody is typing in.
+    pub(super) fn stop_dictation_on_focus_lost(&mut self) -> bool {
+        if !self.dictation.is_on() {
+            return false;
+        }
+        self.stop_dictation_for(StopReason::Unfocused);
+        true
+    }
+
+    /// What the composer paints in grey while a streaming ear is still talking:
+    /// the phrase so far, with the space it will get when it lands. `None` while
+    /// there is nothing to preview, which is every state but transcribing.
+    pub(super) fn dictation_partial_preview(&self) -> Option<String> {
+        if self.dictation.phase != Phase::Transcribing {
+            return None;
+        }
+        let text = self.dictation.partial()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        Some(format!("{}{text}", self.dictation_space(text)))
     }
 
     /// One event of the dictation thread.
@@ -550,6 +597,17 @@ impl App {
         if text.is_empty() {
             return;
         }
+        let to_insert = format!("{}{text}", self.dictation_space(text));
+        self.insert_text_at_cursor(&to_insert);
+        self.dictation.inserted.push_str(&to_insert);
+        self.dictation.words += text.split_whitespace().count();
+    }
+
+    /// The space a dictated phrase needs in front of it: none at the start of the
+    /// box, none before a comma or a closing sign, one after any other word —
+    /// what a person would type. Shared with the grey preview the box paints,
+    /// so a phrase never jumps a column when it stops being a preview.
+    fn dictation_space(&self, text: &str) -> &'static str {
         let needs_space = match self.active_session() {
             Some(session) => {
                 let before = session
@@ -568,14 +626,11 @@ impl App {
             }
             None => false,
         };
-        let to_insert = if needs_space {
-            format!(" {text}")
+        if needs_space {
+            " "
         } else {
-            text.to_string()
-        };
-        self.insert_text_at_cursor(&to_insert);
-        self.dictation.inserted.push_str(&to_insert);
-        self.dictation.words += text.split_whitespace().count();
+            ""
+        }
     }
 
     /// `Esc`: takes out what the dictation put in, and nothing else.
@@ -670,15 +725,10 @@ impl App {
                 Some((text, Tone::Busy))
             }
             Phase::Transcribing => {
-                let text = match self.dictation.partial() {
-                    Some(partial) if !partial.trim().is_empty() => crate::tr!(
-                        self,
-                        "dictation-transcribing-with",
-                        text = partial.trim()
-                    ),
-                    _ => crate::tr!(self, "dictation-transcribing"),
-                }
-                .to_string();
+                // The words are painted in the box, in grey, while they are still
+                // being heard (lote 185): here only the state, which holds still
+                // enough to be read.
+                let text = crate::tr!(self, "dictation-transcribing").to_string();
                 Some((text, Tone::Busy))
             }
             Phase::Done => {
@@ -836,6 +886,9 @@ impl App {
         self.dictation.reason = None;
         self.dictation.partial = None;
         self.dictation.started = Some(Instant::now());
+        // The retry fills the box in front too, so it belongs to the same
+        // session the microphone would have (lote 185).
+        self.dictation.owner = self.active_session_id.clone();
         self.dictation.retrying = true;
         let events = self.dictation_events_tx.clone();
         std::thread::Builder::new()
@@ -1020,6 +1073,8 @@ pub(crate) fn reason_text(lang: &LanguageIdentifier, reason: &StopReason) -> Str
         StopReason::NoMicrophone => t("dictation-no-microphone"),
         StopReason::Silence => t("dictation-stopped-silence"),
         StopReason::TooLong => t("dictation-stopped-long"),
+        StopReason::SessionChanged => t("dictation-stopped-session"),
+        StopReason::Unfocused => t("dictation-stopped-unfocused"),
         StopReason::SourceEnded => t("dictation-source-ended"),
         StopReason::Ear(error) => match error {
             EarError::MissingBinary { path } => {
@@ -1242,6 +1297,76 @@ mod tests {
         }
     }
 
+    /// Lote 185: the words being heard are the composer's, painted there in
+    /// grey. The footer says the state and stops there: it used to paint the
+    /// sentence under a `busy` tone, which is a line nobody can read while it
+    /// rewrites itself.
+    #[test]
+    fn the_footer_does_not_paint_the_partial() {
+        let mut app = app_with_draft("mira");
+        app.dictation.phase = Phase::Transcribing;
+        app.dictation.partial = Some("lo que va sonando".to_string());
+
+        let (text, _tone) = app.dictation_footer().expect("the state keeps its line");
+        assert!(
+            !text.contains("lo que va sonando"),
+            "the words belong to the box, not to the footer: {text}"
+        );
+        assert_eq!(
+            app.dictation_partial_preview().as_deref(),
+            Some(" lo que va sonando"),
+            "the same space a person's phrase gets when it lands"
+        );
+    }
+
+    /// Lote 185: the microphone belongs to the session that opened it. Another
+    /// session in front stops it, so nothing heard lands in a box the person is
+    /// no longer looking at.
+    #[test]
+    fn another_session_in_front_stops_the_microphone() {
+        let mut app = app_with_draft("");
+        let mine = app.active_session_id.clone().expect("a session in front");
+        app.dictation.phase = Phase::Listening;
+        app.dictation.owner = Some(mine);
+        app.dictation.partial = Some("a medias".to_string());
+
+        assert!(
+            !app.stop_dictation_if_the_session_changed(),
+            "the same session: nothing to stop"
+        );
+        assert!(app.dictation.is_on());
+
+        app.active_session_id = Some("otra".to_string());
+        assert!(
+            app.stop_dictation_if_the_session_changed(),
+            "the session changed, so the microphone stops"
+        );
+        assert!(!app.dictation.is_on());
+        assert_eq!(app.dictation.reason(), Some(&StopReason::SessionChanged));
+        assert!(
+            app.dictation.partial().is_none(),
+            "no grey words left in the box"
+        );
+    }
+
+    /// Lote 185: the terminal losing the focus stops it too. A microphone that
+    /// keeps recording into a window nobody is looking at is a microphone left
+    /// open.
+    #[test]
+    fn losing_the_terminal_focus_stops_the_microphone() {
+        let mut app = app_with_draft("");
+        app.dictation.phase = Phase::Listening;
+        app.dictation.owner = app.active_session_id.clone();
+
+        assert!(app.stop_dictation_on_focus_lost(), "it was listening");
+        assert!(!app.dictation.is_on());
+        assert_eq!(app.dictation.reason(), Some(&StopReason::Unfocused));
+        assert!(
+            !app.stop_dictation_on_focus_lost(),
+            "nothing left to stop: no second closing line"
+        );
+    }
+
     /// After the notice window the footer says nothing: no stale line.
     #[test]
     fn the_closing_line_goes_away_on_its_own() {
@@ -1288,6 +1413,8 @@ mod tests {
             "dictation-no-microphone-why",
             "dictation-stopped-silence",
             "dictation-stopped-long",
+            "dictation-stopped-session",
+            "dictation-stopped-unfocused",
             "dictation-source-ended",
             "dictation-missing-binary",
             "dictation-missing-model",

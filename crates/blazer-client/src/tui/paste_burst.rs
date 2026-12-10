@@ -22,9 +22,10 @@
 //! Enter inside a burst is the line break it is in a paste — never "send".
 //!
 //! Nothing here is Windows-only: a terminal on Linux or macOS that does not do
-//! bracketed paste sends its pastes exactly the same way. Only the pause that
-//! says "the burst is over" is longer on Windows, where the console API has
-//! been seen delivering one paste's keys tens of milliseconds apart.
+//! bracketed paste sends its pastes exactly the same way. The pause that says
+//! "the burst is over" is the same on every platform, and long enough for the
+//! dumps one Windows paste arrives in: a dump landing on its own would be a
+//! second chip for a paste that is still going.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -48,13 +49,14 @@ const MIN_FAST_CHARS: u16 = 3;
 pub(super) const ENTER_WINDOW: Duration = Duration::from_millis(120);
 /// How long a burst waits for one more key before it lands.
 ///
-/// Windows pays for the console API here: the keys of a single paste have been
-/// seen arriving tens of milliseconds apart, and landing half a paste because
-/// its sender paused would be worse than the wait.
-#[cfg(not(windows))]
-const IDLE_TIMEOUT: Duration = Duration::from_millis(8);
-#[cfg(windows)]
-const IDLE_TIMEOUT: Duration = Duration::from_millis(60);
+/// Longer than any gap inside one paste, on purpose. Windows pays for the
+/// console API here: a single paste arrives in dumps whose gaps have been seen
+/// reaching tens of milliseconds, and landing the first dump because its sender
+/// paused gives a person two chips for one paste — or, when each dump is short,
+/// twenty lines of text nobody offered to fold. The wait is the same on every
+/// platform: a terminal that does not do bracketed paste delivers its pastes
+/// exactly this way.
+const IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What the burst decided about one key.
 pub(super) enum BurstKey {
@@ -114,8 +116,10 @@ impl PasteBurst {
     /// every interval here is about the person and the paste, not the machine.
     pub(super) fn on_key(&mut self, key: KeyEvent, now: Instant, app: &mut App) -> BurstKey {
         // A line break or a tab inside a burst is a character of the paste: a
-        // paste of twenty lines must not send twenty messages.
-        if self.holding() && is_paste_control(&key) {
+        // paste of twenty lines must not send twenty messages. Held true only
+        // inside the Enter window, which every character of the paste keeps
+        // open: past it, an Enter is the person's own and it sends.
+        if self.holding() && is_paste_control(&key) && self.in_window(now) {
             let as_text = if key.code == KeyCode::Enter { '\n' } else { '\t' };
             self.buffer.push(as_text);
             self.last_char_at = Some(now);
@@ -517,6 +521,56 @@ mod paste_burst_tests {
         assert_eq!(session.collapsed_pastes.len(), 1);
         assert_eq!(session.collapsed_pastes[0].text, text);
         assert_eq!(typing.sent, 0, "twenty lines are one paste, not twenty messages");
+    }
+
+    #[test]
+    fn the_two_dumps_of_one_paste_are_one_chip() {
+        // Windows delivers one paste as dumps tens of milliseconds apart. The
+        // loop's idle tick used to land the first dump as a paste of its own,
+        // so one paste came out as two chips (or, when each dump was short, as
+        // twenty lines of text nobody could fold).
+        let lines = (1..=30)
+            .map(|n| format!("línea {n}"))
+            .collect::<Vec<_>>();
+        // One paste, delivered as two dumps: the first fifteen lines, then the
+        // line break that joins them and the other fifteen.
+        let first = lines[..15].join("\n");
+        let second = format!("\n{}", lines[15..].join("\n"));
+        let whole = format!("{first}{second}");
+        let mut typing = Typing::new();
+
+        typing.text(&first, PASTE);
+        assert!(
+            !typing.idle(Duration::from_millis(80)),
+            "the paste may still be coming: the first dump must not land yet"
+        );
+        typing.text(&second, PASTE);
+        assert!(typing.idle(IDLE), "the paste ended, so it lands");
+
+        let expected =
+            crate::tui::i18n::t(&typing.app.lang, "paste-chip-lines", &[("lines", &30isize)])
+                .to_string();
+        let session = typing.app.active_session().unwrap();
+        assert_eq!(session.input, expected, "one chip for the whole paste");
+        assert_eq!(session.collapsed_pastes.len(), 1, "one paste, one chip");
+        assert_eq!(session.collapsed_pastes[0].text, whole);
+        assert_eq!(typing.sent, 0);
+    }
+
+    #[test]
+    fn enter_long_after_a_paste_still_sends_while_its_text_waits() {
+        // The wait for a paste's next dump must not eat an Enter the person
+        // pressed later to send: past the enter window, the burst lands and the
+        // Enter is the one it always was.
+        let mut typing = Typing::new();
+
+        typing.text("hola", PASTE);
+        let key = typing.key(enter(), Duration::from_millis(200));
+
+        assert_eq!(key, Some(enter()), "the Enter reaches the dispatcher");
+        assert_eq!(typing.sent, 1, "and it sends");
+        assert_eq!(typing.input(), "hola", "the text it interrupted landed first");
+        assert_eq!(typing.pastes(), 1);
     }
 
     #[test]

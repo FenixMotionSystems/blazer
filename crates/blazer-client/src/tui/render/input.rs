@@ -15,6 +15,16 @@ use ratatui::{
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
+/// The cells one painted character takes in the composer: a hard newline is
+/// painted as a blank, so it takes one, and a character the terminal cannot draw
+/// takes none.
+fn char_cells(ch: char) -> u16 {
+    if ch == '\n' {
+        return 1;
+    }
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16
+}
+
 pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     // A connector that answered 401 is waiting for the person, and this is the
     // row that says so: above the box, always visible, and what the bare Enter
@@ -298,6 +308,10 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     };
 
     let mut styled_chars: Vec<(char, Style)> = Vec::new();
+    // Where each painted character stands in the box's own text: the click that
+    // puts the caret (lote 185) reads it, and the words the ear is still
+    // hearing are painted but are not text, so they map to the caret.
+    let mut char_bytes: Vec<usize> = Vec::new();
     let mut byte_index = 0usize;
     for ch in before.chars() {
         let style = if selection_range
@@ -308,6 +322,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             text_style
         };
         styled_chars.push((ch, style));
+        char_bytes.push(byte_index);
         byte_index += ch.len_utf8();
     }
     let cursor_in_selection =
@@ -320,7 +335,19 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             cursor_style
         },
     ));
+    char_bytes.push(session_cursor);
     byte_index = session_cursor + cursor_char.len_utf8();
+    // What the ear is still hearing (lote 185): painted here, in grey, right
+    // after the caret — the place the words will land when the phrase closes.
+    // The footer keeps the state; a sentence that rewrites itself has to be
+    // where it is read.
+    if let Some(preview) = app.dictation_partial_preview() {
+        let ghost_style = Style::default().fg(theme.fg_dim);
+        for ch in preview.chars() {
+            styled_chars.push((ch, ghost_style));
+            char_bytes.push(byte_index);
+        }
+    }
     for ch in after.chars() {
         let style = if selection_range
             .is_some_and(|(start, end)| byte_index >= start && byte_index < end)
@@ -330,6 +357,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             text_style
         };
         styled_chars.push((ch, style));
+        char_bytes.push(byte_index);
         byte_index += ch.len_utf8();
     }
 
@@ -339,7 +367,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let (ranges, cursor_line) =
         wrap_char_ranges_with_cursor(&display_chars, available, cursor_char_index);
     let mut first = true;
-    for (start, end) in ranges {
+    for &(line_start, line_end) in &ranges {
         let mut spans = vec![Span::styled(
             if first { prefix_first } else { prefix_next },
             Style::default().fg(theme.primary),
@@ -347,7 +375,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         let mut current_style: Option<Style> = None;
         let mut current_text = String::new();
 
-        for (ch, style) in &styled_chars[start..end] {
+        for (ch, style) in &styled_chars[line_start..line_end] {
             // Render \n as a space so the cursor block shows at end of line
             let display_ch = if *ch == '\n' { ' ' } else { *ch };
             match current_style {
@@ -390,6 +418,33 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .take(visible_count)
         .collect::<Vec<_>>();
     f.render_widget(Paragraph::new(visible), input_area);
+
+    // Where the words went, for the click that puts the caret in front of the
+    // character it landed on (lote 185). Only this frame knows the wrap, the two
+    // cells the prompt takes and how far the caret scrolled the text, so the
+    // geometry is recorded here, line by line, as it was painted.
+    let mut hit_lines: Vec<Vec<(u16, usize)>> = Vec::new();
+    for &(line_start, line_end) in ranges.iter().skip(start).take(visible_count) {
+        let mut cells = Vec::with_capacity(line_end - line_start + 1);
+        let mut cell = 0u16;
+        for index in line_start..=line_end {
+            cells.push((
+                cell,
+                char_bytes
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| session_input.len()),
+            ));
+            if index < line_end {
+                cell = cell.saturating_add(char_cells(display_chars[index]));
+            }
+        }
+        hit_lines.push(cells);
+    }
+    app.input_hit = Some(crate::tui::models::InputHit {
+        rect: input_area,
+        lines: hit_lines,
+    });
 
     // The composer's `[Image 1]` names the first picture waiting to be sent
     // (lote 152): these rows are where the marker is looked for, and the paths
@@ -1335,5 +1390,85 @@ mod input_render_tests {
         assert!(text.contains("cd"), "{text}");
         assert!(!text.contains("ef"), "the viewport scrolled away: {text}");
         assert!(!text.contains("gh"), "the viewport scrolled away: {text}");
+    }
+
+    /// Lote 185: the words the ear is hearing are painted in the box, in the
+    /// theme's grey, right where they will land. They used to live in the
+    /// footer, under a «busy» tone, rewriting themselves out of sight.
+    #[test]
+    fn the_ear_in_flight_paints_its_words_in_the_box_in_grey() {
+        let mut app = App::default();
+        app.cursor_blink_on = true;
+        app.terminal_focused = true;
+        app.dictation_event(crate::dictation::DictationEvent::Transcribing);
+        app.dictation_event(crate::dictation::DictationEvent::Text {
+            text: "el parcial".to_string(),
+            partial: true,
+        });
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 5);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+
+        // Inner row 0, two cells in for the prompt, then the caret's own cell
+        // (an empty box has nothing else), then the grey words.
+        let row = area.y + 1;
+        let start = area.x + 1 + 3;
+        let painted: String = (start..start + 10)
+            .map(|x| buf.cell((x, row)).unwrap().symbol().to_string())
+            .collect();
+        assert_eq!(painted, "el parcial", "the words are in the box");
+        assert_eq!(
+            buf.cell((start, row)).unwrap().fg,
+            theme.fg_dim,
+            "in the grey the theme gives what is not text yet"
+        );
+
+        // And the box's own text is still the person's: nothing was inserted.
+        assert_eq!(app.active_session().unwrap().input, "");
+    }
+
+    /// Lote 185: a click on the composer's words puts the caret where it landed,
+    /// the way every other text box on every other surface does. Until now the
+    /// pointer had nothing to say to the box at all.
+    #[test]
+    fn a_click_on_the_words_puts_the_caret_there() {
+        let mut app = App::default();
+        app.cursor_blink_on = true;
+        app.terminal_focused = true;
+        {
+            let session = app.active_session_mut().expect("default session");
+            session.input = "hola mundo".to_string();
+            session.input_cursor = 0;
+        }
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 5);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+
+        // The fifth cell of the text is the space before «mundo»: the caret
+        // lands in front of it, in the middle of the line.
+        app.handle_click(area.x + 1 + 2 + 5, area.y + 1);
+        assert_eq!(
+            app.active_session().unwrap().input_cursor,
+            5,
+            "the caret is where the click landed"
+        );
+
+        // Past the last word the caret is at the end, and a click before it puts
+        // it back at the start.
+        app.handle_click(area.x + 1 + 2 + 30, area.y + 1);
+        assert_eq!(app.active_session().unwrap().input_cursor, 10);
+        app.handle_click(area.x + 1, area.y + 1);
+        assert_eq!(app.active_session().unwrap().input_cursor, 0);
     }
 }

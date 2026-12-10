@@ -202,6 +202,15 @@ impl App {
             return;
         }
 
+        // A click on the composer's words puts the caret in front of the
+        // character it landed on (lote 185), the way every other text box on
+        // every other surface answers a click. The box is below the transcript,
+        // so the checks that follow — the scrollbar, the chat's regions — have
+        // nothing to say about it.
+        if self.place_input_caret_at(x, y) {
+            return;
+        }
+
         // Check scrollbar clicks first, against the panel the pointer is on:
         // a grid frame paints one bar per panel, so the app-global geometry
         // alone would answer for whichever panel happened to be drawn last.
