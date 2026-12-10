@@ -457,6 +457,27 @@ pub(super) fn text_protocol_view(
     out
 }
 
+/// Drop what a turn left half-written at the end of the history.
+///
+/// A `/rewind` can land in the middle of a turn: the person aims at the
+/// sentence they answered, and a turn is several steps. What is left then ends
+/// with a call whose result never came, or with a result whose call is gone —
+/// a request a provider refuses outright, which is the very failure the cut
+/// was meant to fix. The last complete message is where such a history ends.
+pub(super) fn trim_unfinished_tail(messages: &mut Vec<blazer_common::llm::ChatMessage>) {
+    loop {
+        match messages.last() {
+            Some(last) if last.role == "tool" => {
+                messages.pop();
+            }
+            Some(last) if last.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) => {
+                messages.pop();
+            }
+            _ => break,
+        }
+    }
+}
+
 /// Keep native call/result pairs whole. Trimming a long history can drop an
 /// assistant message with calls but keep its results, or the reverse, and a
 /// provider refuses a `tool` message with no call before it. Any pair that is
@@ -1172,6 +1193,36 @@ mod tests {
         assert_eq!(view[0].content.matches("<tool_call>").count(), 2);
         assert_eq!(view[1].role, "user");
         assert!(view[1].content.contains("uno") && view[1].content.contains("dos"));
+    }
+
+    /// Lote 175 — a `/rewind` can land in the middle of a turn (a mid-turn
+    /// annotation is a message the picker offers). What is left must be a
+    /// history a provider accepts: no call without its result, no result
+    /// without its call.
+    #[test]
+    fn a_cut_in_the_middle_of_a_turn_leaves_no_call_without_an_answer() {
+        use blazer_common::llm::ChatMessage;
+        let mut history = vec![
+            ChatMessage::text("user", "hola"),
+            ChatMessage::assistant_tool_calls("", vec![native_call("c1")]),
+            ChatMessage::tool_result("c1", "[Tool: read_file]\nuno\n\n"),
+            ChatMessage::text("assistant", "ya está"),
+            ChatMessage::assistant_tool_calls("leo otro", vec![native_call("c2")]),
+        ];
+        trim_unfinished_tail(&mut history);
+        assert_eq!(history.len(), 4, "the half-written step is gone");
+        assert_eq!(history.last().map(|m| m.content.as_str()), Some("ya está"));
+        assert!(history
+            .last()
+            .is_some_and(|m| m.tool_calls.is_none()), "and it carries no call");
+
+        // A result whose call never made it in goes too.
+        let mut orphan = vec![
+            ChatMessage::text("user", "hola"),
+            ChatMessage::tool_result("perdida", "[Tool: read_file]\nx\n\n"),
+        ];
+        trim_unfinished_tail(&mut orphan);
+        assert_eq!(orphan.len(), 1);
     }
 
     #[test]
