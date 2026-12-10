@@ -3936,6 +3936,42 @@ mod pending_build_tests {
             other => panic!("a failed build must be reported, got {other:?}"),
         }
     }
+
+    /// A build still on the worker is a turn that has not started: the queue
+    /// must not stage the next message over it. `start_pending_turn` holds one
+    /// build, so the second would drop the first and its turn would never run —
+    /// the clash Esc makes the ordinary case now that it hands the whole queue
+    /// over at once (lote 177).
+    #[tokio::test]
+    async fn a_build_in_flight_holds_the_queue() {
+        let mut app = App::default();
+        // What the loop has while a build is on the worker: `handle_submit`
+        // staged the turn, so the status is Generating and no agent is running
+        // yet.
+        app.status = AppStatus::Generating;
+        app.pending_build = Some(pending(Err("no hay proveedor")));
+        app.command_queue().push(
+            super::QueuedCommand::UserTurn {
+                text: "el segundo".into(),
+                images: Vec::new(),
+                citations: Vec::new(),
+            },
+            super::CommandPriority::Normal,
+        );
+
+        app.process_next_queued_command().await;
+
+        assert_eq!(
+            app.command_queue().len(),
+            1,
+            "the message waits for the build that is still in flight"
+        );
+        assert!(
+            app.pending_turns.is_empty(),
+            "no second turn was staged over it"
+        );
+        assert!(app.has_pending_build(), "the build is still the one there");
+    }
 }
 
 #[cfg(test)]
