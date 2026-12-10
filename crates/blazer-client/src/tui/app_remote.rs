@@ -1387,6 +1387,41 @@ impl App {
         messages[from..].to_vec()
     }
 
+    /// One message from an agent, through the only door there is: what the web
+    /// is owed goes out first — the whole reply when the turn ends, a step
+    /// otherwise — and this screen keeps its own conversation after.
+    ///
+    /// The channel is read in two places (everything already queued before a
+    /// frame, and the one message that arrives while the loop waits), so the
+    /// publishing cannot live in either of them alone: a step drained by the
+    /// other door would never leave this computer, and the web would see the
+    /// turn only in the burst at its end.
+    pub(super) fn note_session_agent_message(&mut self, session_id: &str, msg: AgentMessage) {
+        if matches!(msg, AgentMessage::ResponseComplete { .. }) {
+            self.remote_note_turn_complete(session_id, &msg);
+        } else {
+            self.remote_note_step(session_id, &msg);
+        }
+        self.handle_session_agent_message(session_id, msg);
+    }
+
+    /// Everything already queued, for every session, in the order it arrived.
+    /// Returns whether there was anything — that is what asks for a redraw.
+    pub(super) fn drain_session_agent_messages(
+        &mut self,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, AgentMessage)>,
+    ) -> bool {
+        let mut tagged: Vec<(String, AgentMessage)> = Vec::new();
+        while let Ok(pair) = rx.try_recv() {
+            tagged.push(pair);
+        }
+        let arrived = !tagged.is_empty();
+        for (session_id, msg) in tagged {
+            self.note_session_agent_message(&session_id, msg);
+        }
+        arrived
+    }
+
     /// A finished step for a session that is on offer.
     ///
     /// Chunks are not steps: the letter-by-letter drip stays on this screen,
@@ -1518,6 +1553,86 @@ impl App {
         let messages = Self::remote_snapshot_of(&session.messages);
         if let Some(link) = self.remote.link.as_ref() {
             link.snapshot(announced_id, title, messages);
+        }
+        // What the session is waiting on rides behind the photo, in the same
+        // vocabulary a live step uses: a question asked before the page was
+        // opened is still a card with the id an answer is matched against.
+        self.remote_note_waiting(&key, announced_id);
+    }
+
+    /// The card a browser has to see when it arrives mid-question: the
+    /// permission the session is holding, and the question it was asked.
+    ///
+    /// Neither is in the conversation yet — both live in the turn that is
+    /// still running — so the snapshot cannot carry them, and without them a
+    /// watcher that joined late shows a session waiting for an answer with
+    /// nothing to answer.
+    fn remote_note_waiting(&mut self, key: &str, announced_id: &str) {
+        let Some(session) = self.sessions.get(key) else {
+            return;
+        };
+        let approval = session.pending_approvals.first().map(|approval| {
+            (
+                approval.id.clone(),
+                approval.tool_name.clone(),
+                approval.args.clone(),
+                approval.risk_warning.clone(),
+                approval.preview.clone(),
+                approval.review_note.clone(),
+            )
+        });
+        let question = session.pending_user_question.as_ref().map(|question| {
+            (
+                question.question.clone(),
+                question.options.clone(),
+                question.allow_freeform,
+            )
+        });
+        let mut steps = Vec::new();
+        if let Some((id, tool_name, args, risk_warning, preview, review_note)) = approval {
+            steps.extend(blazer_core::wire::translate_agent_message(
+                &blazer_core::wire::WireContext {
+                    session_id: announced_id,
+                    client_runs_tools: false,
+                    ask_id: None,
+                    ask_options: None,
+                },
+                AgentMessage::ToolRequest {
+                    tool_id: id,
+                    tool_name,
+                    args,
+                    requires_approval: true,
+                    risk_warning,
+                    preview,
+                    review_note,
+                },
+            ));
+        }
+        if let Some((question, options, allow_freeform)) = question {
+            // The same id the live step used, so an answer arriving after the
+            // reload closes the question it belongs to.
+            let ask_id = self
+                .remote
+                .last_ask
+                .entry(key.to_string())
+                .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                .clone();
+            steps.extend(blazer_core::wire::translate_agent_message(
+                &blazer_core::wire::WireContext {
+                    session_id: announced_id,
+                    client_runs_tools: false,
+                    ask_id: Some(&ask_id),
+                    ask_options: None,
+                },
+                AgentMessage::AskUserQuestion {
+                    question,
+                    options,
+                    allow_freeform,
+                },
+            ));
+        }
+        if let Some(link) = self.remote.link.as_ref() {
+            link.step(announced_id, steps);
         }
     }
 
@@ -2492,6 +2607,238 @@ mod tests {
             1,
             "and was not mixed with the new session"
         );
+    }
+
+    /// A stand-in for the server's owner socket: it takes the link and hands
+    /// back every frame the client sends, as the JSON text it sent.
+    async fn fake_owner_socket() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use futures::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a test port");
+        let port = listener.local_addr().expect("address").port();
+        let (sent_tx, sent) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("the link connects");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("the upgrade");
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                socket.next().await
+            {
+                let _ = sent_tx.send(text.to_string());
+            }
+        });
+        (port, sent)
+    }
+
+    /// One frame from the fake server, or a sentence saying which one never
+    /// came.
+    async fn next_frame(
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        which: &str,
+    ) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(15), seen.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{which} never arrived"))
+            .expect("the fake server is running")
+    }
+
+    /// The run loop reads the agent channel through two doors: everything
+    /// already queued before a frame, and the one message that lands while it
+    /// waits. Both have to publish, or a step the web is owed now is a step it
+    /// only hears about with the burst at the end of the turn.
+    #[tokio::test]
+    async fn a_step_drained_before_a_frame_reaches_the_web_at_once() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let (port, mut seen) = fake_owner_socket().await;
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.remote.link = Some(RemoteLink::connect(
+            &format!("http://127.0.0.1:{port}"),
+            "token",
+        ));
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: false,
+            },
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send((
+            key.clone(),
+            AgentMessage::ToolRequest {
+                tool_id: "t1".into(),
+                tool_name: "ReadFile".into(),
+                args: serde_json::json!({ "path": "a" }),
+                requires_approval: false,
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            },
+        ))
+        .expect("queued");
+        tx.send((
+            key.clone(),
+            AgentMessage::ToolCompleted {
+                tool_id: "t1".into(),
+                result: blazer_core::protocol::ToolResult::ok("listo"),
+            },
+        ))
+        .expect("queued");
+        assert!(
+            app.drain_session_agent_messages(&mut rx),
+            "both were drained"
+        );
+
+        let first = next_frame(&mut seen, "the call").await;
+        assert!(
+            first.contains("\"tool_request\""),
+            "the call is the first step: {first}"
+        );
+        let second = next_frame(&mut seen, "the result").await;
+        assert!(
+            second.contains("\"tool_result\""),
+            "the result follows the call: {second}"
+        );
+    }
+
+    /// Somebody opens the page while the session is waiting on an answer. The
+    /// question is not in the photo — it belongs to the turn that is still
+    /// running — so it rides behind it as the very card the live step sends,
+    /// with the id an answer coming back is matched against. Without it the web
+    /// shows a session waiting for its person with nothing to answer.
+    #[tokio::test]
+    async fn a_question_asked_before_the_page_opened_is_a_card_that_can_be_answered() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let (port, mut seen) = fake_owner_socket().await;
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.remote.link = Some(RemoteLink::connect(
+            &format!("http://127.0.0.1:{port}"),
+            "token",
+        ));
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: false,
+            },
+        );
+        let (answers_tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.sessions.get_mut(&key).expect("the session");
+        session.agent_host_tx = Some(answers_tx);
+        session.pending_user_question = Some(PendingUserQuestion {
+            question: "¿Sigo con el refactor?".into(),
+            options: vec!["Sí".into(), "No".into()],
+            allow_freeform: true,
+            selected_option: None,
+            freeform_active: false,
+            freeform_answer: String::new(),
+            freeform_answer_cursor: 0,
+            freeform_answer_images: Vec::new(),
+            parked_input: None,
+            parked_input_cursor: 0,
+            parked_images: Vec::new(),
+        });
+
+        app.remote_answer_snapshot_request(&key);
+
+        let photo = next_frame(&mut seen, "the photo").await;
+        assert!(
+            photo.contains("\"snapshot\""),
+            "the conversation goes first: {photo}"
+        );
+        let card = next_frame(&mut seen, "the question").await;
+        assert!(
+            card.contains("\"ask_user_question\""),
+            "the waiting question follows the photo: {card}"
+        );
+        let frame: serde_json::Value = serde_json::from_str(&card).expect("a frame");
+        let asked = frame["messages"]
+            .as_array()
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .find(|message| message["type"] == "ask_user_question")
+            })
+            .expect("the question is in the step");
+        assert_eq!(asked["question"], "¿Sigo con el refactor?");
+        assert_eq!(asked["options"][1], "No");
+        let id = asked["id"].as_str().expect("an id the answer can name");
+
+        // And it is answerable: the order the web sends closes this question
+        // and reaches the agent that is waiting.
+        app.remote_apply_order(
+            &key,
+            blazer_common::protocol::ClientMessage::AnswerUserQuestion {
+                session_id: key.clone(),
+                id: id.to_string(),
+                answer: "Sí, adelante".into(),
+            },
+        )
+        .await;
+        assert!(
+            app.sessions[&key].pending_user_question.is_none(),
+            "the answer closed the question"
+        );
+        match answers.try_recv().expect("the agent heard the answer") {
+            HostMessage::UserInputResponse(answer) => assert_eq!(answer, "Sí, adelante"),
+            other => panic!("expected the answer, got {other:?}"),
+        }
+    }
+
+    /// The same for a permission: a card the person answers from the phone,
+    /// whether it was asked before the page opened or after.
+    #[tokio::test]
+    async fn a_permission_the_session_is_holding_is_there_when_the_page_arrives() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let (port, mut seen) = fake_owner_socket().await;
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.remote.link = Some(RemoteLink::connect(
+            &format!("http://127.0.0.1:{port}"),
+            "token",
+        ));
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: false,
+            },
+        );
+        app.sessions
+            .get_mut(&key)
+            .expect("the session")
+            .pending_approvals
+            .push(PendingApproval {
+                id: "t-bash".into(),
+                tool_name: "Bash".into(),
+                args: serde_json::json!({ "command": "cargo test" }),
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            });
+
+        app.remote_answer_snapshot_request(&key);
+
+        let _photo = next_frame(&mut seen, "the photo").await;
+        let card = next_frame(&mut seen, "the permission").await;
+        let frame: serde_json::Value = serde_json::from_str(&card).expect("a frame");
+        let asked = frame["messages"]
+            .as_array()
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .find(|message| message["type"] == "tool_request")
+            })
+            .expect("the permission is in the step");
+        assert_eq!(asked["id"], "t-bash");
+        assert_eq!(asked["name"], "Bash");
+        assert_eq!(asked["requires_approval"], true);
     }
 
     /// A release goes up in the order the server needs: the copy first, under

@@ -72,6 +72,7 @@ impl App {
                     machine: None,
                     connected: None,
                     state: None,
+                    model: None,
                 };
                 let away_summary =
                     build_away_summary(&temp_session, &s.messages, chrono::Utc::now());

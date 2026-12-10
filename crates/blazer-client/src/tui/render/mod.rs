@@ -1397,13 +1397,6 @@ mod ask_user_screen_tests {
         let text = screen_of(messages);
         assert!(text.contains("MARCADOR-FINAL-VISIBLE"), "{text}");
     }
-
-    #[test]
-    fn the_question_call_is_not_summarised_as_tool_activity() {
-        let lang = App::default().lang.clone();
-        let tool = ask_user_tool(answered_output("Vía rápida", Some(1)), true);
-        assert_eq!(App::summarize_tool_activity(&lang, &[tool]), "");
-    }
 }
 
 /// The mode line: the session's mode and the key that changes it, right under

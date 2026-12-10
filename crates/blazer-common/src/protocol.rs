@@ -833,6 +833,12 @@ pub struct Session {
     /// `waiting_answer`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// The model the session is on, for one that runs elsewhere: the phone
+    /// shows it small in the header, and only the owner knows which model it
+    /// picked. `None` for the server's own sessions, which the header of a chat
+    /// already names from the provider state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -933,6 +939,7 @@ impl Session {
             machine: None,
             connected: None,
             state: None,
+            model: None,
         }
     }
 }

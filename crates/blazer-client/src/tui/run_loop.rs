@@ -1376,15 +1376,8 @@ where
 
         // Drain unified session events channel (all running agents)
         {
-            let mut tagged: Vec<(String, AgentMessage)> = Vec::new();
-            while let Ok(pair) = session_events_rx.try_recv() {
-                tagged.push(pair);
-            }
-            if !tagged.is_empty() {
+            if app.drain_session_agent_messages(&mut session_events_rx) {
                 needs_redraw = true;
-            }
-            for (session_id, msg) in tagged {
-                app.handle_session_agent_message(&session_id, msg);
             }
             // Here, between frames, and never inside a draw: in kitty a
             // notice is an escape sequence written to this same terminal.
@@ -1920,12 +1913,7 @@ where
                         if let Some((session_id, msg)) = res {
                             // The remote side gets each finished step, and the
                             // whole reply when the turn ends — never the drip.
-                            if matches!(msg, AgentMessage::ResponseComplete { .. }) {
-                                app.remote_note_turn_complete(&session_id, &msg);
-                            } else {
-                                app.remote_note_step(&session_id, &msg);
-                            }
-                            app.handle_session_agent_message(&session_id, msg);
+                            app.note_session_agent_message(&session_id, msg);
                             needs_redraw = true;
                         }
                     }

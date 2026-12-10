@@ -1152,11 +1152,11 @@ impl App {
                         .sessions
                         .get_mut(session_id)
                         .and_then(|s| s.streaming_response.take());
-                    if let Some(mut stream) = stream {
-                        if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
-                            stream.content =
-                                Self::summarize_tool_activity(&self.lang, &stream.tool_results);
-                        }
+                    if let Some(stream) = stream {
+                        // A turn that only ran tools wrote no prose, and none
+                        // is invented for it here: the tool rows say what
+                        // happened, in this window and in every surface
+                        // reading the wire.
                         let has_visible_payload = !stream.content.trim().is_empty()
                             || stream.thinking.chars().any(|ch| !ch.is_whitespace())
                             || !stream.tool_results.is_empty();

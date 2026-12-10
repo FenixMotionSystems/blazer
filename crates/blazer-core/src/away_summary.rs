@@ -295,6 +295,7 @@ mod tests {
             machine: None,
             connected: None,
             state: None,
+            model: None,
         }
     }
 

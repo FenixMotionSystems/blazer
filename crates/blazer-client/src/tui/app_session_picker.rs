@@ -599,6 +599,7 @@ impl App {
                     machine: None,
                     connected: None,
                     state: None,
+                    model: None,
                 },
                 history_messages,
             )
