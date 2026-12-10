@@ -40,7 +40,7 @@ is here:
 | `chat` | `default` | reading passes; anything that changes something asks | asks |
 | `ask` | `ask` | everything asks, reading included — the mode for a conversation you want to watch call by call | asks |
 | `edit` | `accept_edits` | reading, edits, moves and its own notes pass; the rest asks | asks |
-| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer, a `Critical` one still asks, and on Linux the commands run inside a jail. With no reviewer, `High` asks you as in `edit` | asks — not to the reviewer: it is your decision, not a risk it can judge |
+| `auto` | `bypass_permissions` | almost everything passes; a `High` action goes to the reviewer (a block there asks you, in a turn with somebody in front), a `Critical` one still asks, and on Linux the commands run inside a jail. With no reviewer, `High` asks you as in `edit` | asks — not to the reviewer: it is your decision, not a risk it can judge |
 | `plan` | `plan` | read-only: reading and the plan file pass, everything else is refused instead of asked | refused: read-only is this mode's guarantee |
 | `swarm` | `swarm` | nobody is there to answer: critical actions are refused, the rest passes | refused: there is nobody to ask |
 | `yolo` | `yolo` | asks nothing and contains nothing: only the hard refusals and the always-ask tools stop a call. User-chosen only: the model cannot switch into it | asks: it is on the always-ask list |
@@ -102,6 +102,20 @@ its answers above a threshold blocks the call.
   reviewer: no · high-risk actions ask you, as in edit · session blocks: N» —
   so an `auto` session is never quietly approving what nobody judged. Configure a
   reviewer if you want `auto` to go on without you.
+- **A block is your question, when you are there to answer it.** In the TUI's own
+  turn, a reviewer that would stop a `High` action does not silently refuse it:
+  the ordinary permission card appears, and it says why — «el revisor lo pararía:
+  va más allá de lo pedido (probabilidad 0.73)». «Permitir» runs the call;
+  «Denegar» drops it, and the model reads the reviewer's reason, exactly as the
+  block would have told it. The reviewer's count of blocks is not moved by these:
+  you are answering, so nothing is escalating.
+- **With nobody in front, it stays a block.** A sub-agent, a coder job, the web
+  chat and a headless or MCP run have no card to paint and no one to answer, so a
+  block there is a refusal with the reason as the tool's result, and the counters
+  (three in a row, twenty in a session) are what eventually send the next action
+  to a person, where there is one. The signal is `Agent::can_ask_the_person`
+  (`crates/blazer-core/src/agent/mod.rs`): the surface sets it, and it is off
+  unless it does.
 - A reviewer that fails or times out asks you instead of guessing.
 - A sub-agent never asks you: an action of its own that is off its list goes to
   the same reviewer, and no reviewer there is a refusal. See

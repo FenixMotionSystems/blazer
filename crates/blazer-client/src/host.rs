@@ -4055,6 +4055,12 @@ impl Host {
                 // whole call is refused before this point (`is_subagent`), so
                 // there is nothing to paint here (lote 135c).
                 preview: _,
+                // Lote 168 — the reviewer's sentence rides with a card, and a
+                // headless agent has no card: a permission stop carries the
+                // tool, its arguments and its risk warning. Only a caller that
+                // waits for replies has somebody behind it, and that caller
+                // reads the stop, not a sentence.
+                review_note: _,
             } => {
                 self.trace(name, "tool_requested", Some(tool_name.clone()), summarize_args(&tool_name, &args));
                 {

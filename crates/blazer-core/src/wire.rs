@@ -116,6 +116,11 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             requires_approval,
             risk_warning,
             preview,
+            // Lote 168 — the reviewer's sentence is for the card of a person
+            // who is in front. A client on the other end of this wire never is:
+            // the request it gets is a permission to run the tool, and nothing
+            // there paints a question.
+            review_note: _,
         } => ServerMessage::ToolRequest {
             id: tool_id,
             name: tool_name,
@@ -295,6 +300,7 @@ mod tests {
                 requires_approval: true,
                 risk_warning: Some("ojo".into()),
                 preview: None,
+                review_note: None,
             },
             AgentMessage::ToolCompleted {
                 tool_id: "t1".into(),
