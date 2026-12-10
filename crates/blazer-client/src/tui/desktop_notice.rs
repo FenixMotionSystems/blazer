@@ -94,8 +94,8 @@ impl NoticeKind {
     }
 }
 
-/// Where a notification server's answer lands once the child that asked for
-/// it has printed the id. `0` means «not yet»: ids start at 1.
+/// Where a notification server's answer lands once the thread that asked for
+/// it has the id. `0` means «not yet»: ids start at 1.
 pub(crate) type IdSlot = Arc<AtomicU32>;
 
 /// The desktop's receipt for a notice, and the way to hand it back.
