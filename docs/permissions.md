@@ -105,10 +105,26 @@ its answers above a threshold blocks the call.
 - **A block is your question, when you are there to answer it.** In the TUI's own
   turn, a reviewer that would stop a `High` action does not silently refuse it:
   the ordinary permission card appears, and it says why — «el revisor lo pararía:
-  va más allá de lo pedido (probabilidad 0.73)». «Permitir» runs the call;
-  «Denegar» drops it, and the model reads the reviewer's reason, exactly as the
-  block would have told it. The reviewer's count of blocks is not moved by these:
-  you are answering, so nothing is escalating.
+  va más allá de lo pedido (probabilidad 0.73) sobre `E:\Larp\bin\larp.exe`» —
+  naming the question that fired, its probability and the place or the order the
+  verdict was about, so the answer is never a bare «busca otro camino». «Permitir»
+  runs the call; «Denegar» drops it, and the model reads the reviewer's reason,
+  exactly as the block would have told it. The reviewer's count of blocks is not
+  moved by these: you are answering, so nothing is escalating.
+- **Every tool, not just the shell.** Whatever the agent held back for a person is
+  a card here: in `auto` that is the reviewer's block, an escalation after too many
+  blocks, a `Critical` line or a loop, and in `edit` a write that leaves the folder.
+  A `copy_file`, a `move_file`, a `write_file` and an `edit_file` to the same place
+  ask the same question a `Copy-Item` does — before this, `auto` answered «nothing
+  to ask» for everything but `bash`, and the host approved the native tool silently
+  (the card of 168 never reached the person that way).
+- **What it reads of you.** Your own messages, and your answers to `ask_user` —
+  the question and what you picked — because a yes to «¿lo despliego?» is what the
+  next call is doing. Nothing a tool returned reaches it: a file or a page must not
+  be able to steer the verdict. The call is spelled the same way for every tool:
+  the places it names appear plainly (`E:\Larp\bin\larp.exe`, never the JSON's
+  `E:\\Larp\\…`), so the same destination is judged as the same destination by
+  either channel.
 - **With nobody in front, it stays a block.** A sub-agent, a coder job, the web
   chat and a headless or MCP run have no card to paint and no one to answer, so a
   block there is a refusal with the reason as the tool's result, and the counters
