@@ -1,11 +1,11 @@
 //! Ctrl+S parks the message, and the parked message comes back on its own.
 //!
 //! The key is Claude Code's `chat:stash` (decided by the maintainer, 07-12): with text
-//! in the box, the text goes aside whole — cursor, pasted pictures, cited files
-//! and the chips of the long pastes — and the box is empty for the next
-//! thought. You write something else and send it; the moment it leaves, what
-//! was parked returns, exactly where the cursor was. Ctrl+S on an empty box
-//! brings it back early, for somebody who changed their mind.
+//! in the box, the text goes aside whole — cursor, pasted pictures and cited
+//! files — and the box is empty for the next thought. You write something else
+//! and send it; the moment it leaves, what was parked returns, exactly where
+//! the cursor was. Ctrl+S on an empty box brings it back early, for somebody who
+//! changed their mind.
 //!
 //! **One slot, per session.** A stack would be one more thing to read on screen
 //! for a key that is used to interrupt yourself once at a time; a second Ctrl+S
@@ -65,7 +65,6 @@ impl App {
             input_cursor: session.input_cursor,
             pending_images: std::mem::take(&mut session.pending_images),
             pending_citations: std::mem::take(&mut session.pending_citations),
-            collapsed_pastes: std::mem::take(&mut session.collapsed_pastes),
         };
         session.input_cursor = 0;
         session.input_draft.clear();
@@ -104,7 +103,6 @@ impl App {
         session.input_cursor = parked.input_cursor.min(session.input.len());
         session.pending_images.extend(parked.pending_images);
         session.pending_citations.extend(parked.pending_citations);
-        session.collapsed_pastes.extend(parked.collapsed_pastes);
         self.clear_input_selection();
         self.refresh_command_menu();
         true
@@ -115,7 +113,6 @@ impl App {
 mod tests {
     use super::*;
     use crate::tui::i18n::{lang_en, lang_es};
-    use crate::tui::session_state::CollapsedPaste;
     use blazer_common::llm::ImageAttachment;
 
     fn app_with_a_half_written_message() -> App {
@@ -126,10 +123,9 @@ mod tests {
         session
             .pending_images
             .push(ImageAttachment::from_path("/tmp/captura.png"));
-        session.collapsed_pastes.push(CollapsedPaste {
-            label: "[Pegado 120 líneas]".into(),
-            text: "línea\n".repeat(120),
-        });
+        session
+            .pending_citations
+            .push(blazer_core::citations::Citation::new("informe.md"));
         app
     }
 
@@ -170,14 +166,14 @@ mod tests {
             "the picture went with it"
         );
         assert!(
-            session.collapsed_pastes.is_empty(),
-            "the chip went with the text it stands for"
+            session.pending_citations.is_empty(),
+            "the cited file went with it too"
         );
         let parked = session.stashed_draft.as_ref().expect("nothing was parked");
         assert_eq!(parked.input, "revisa el lote 133 y dime");
         assert_eq!(parked.input_cursor, 10, "the cursor is kept where it was");
         assert_eq!(parked.pending_images.len(), 1);
-        assert_eq!(parked.collapsed_pastes.len(), 1);
+        assert_eq!(parked.pending_citations.len(), 1);
     }
 
     #[test]
@@ -192,9 +188,9 @@ mod tests {
         assert_eq!(session.input_cursor, 10, "the cursor came back home");
         assert_eq!(session.pending_images.len(), 1, "the picture came back");
         assert_eq!(
-            session.collapsed_pastes.len(),
+            session.pending_citations.len(),
             1,
-            "the chip is a chip again, with its text"
+            "and the file it cited is cited again"
         );
         assert!(
             session.stashed_draft.is_none(),

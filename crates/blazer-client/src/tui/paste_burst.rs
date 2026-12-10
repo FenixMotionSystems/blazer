@@ -13,8 +13,8 @@
 //! pause after the last key lands everything through
 //! [`InputAction::PasteText`] — the same door as `Event::Paste` — so a burst
 //! inherits everything a paste already does: an image or video path becomes an
-//! attachment, a long paste folds into a chip, a modal gets what it is owed,
-//! and the permission-notice guard sees it.
+//! attachment, a long paste lands whole as one piece of text, a modal gets what
+//! it is owed, and the permission-notice guard sees it.
 //!
 //! A hand does not type under 8 ms apart, so ordinary typing is never held
 //! back. A shortcut (Ctrl or Alt, an arrow, Backspace) cuts the burst and is
@@ -25,7 +25,7 @@
 //! bracketed paste sends its pastes exactly the same way. The pause that says
 //! "the burst is over" is the same on every platform, and long enough for the
 //! dumps one Windows paste arrives in: a dump landing on its own would be a
-//! second chip for a paste that is still going.
+//! second paste for a paste that is still going.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -52,10 +52,10 @@ pub(super) const ENTER_WINDOW: Duration = Duration::from_millis(120);
 /// Longer than any gap inside one paste, on purpose. Windows pays for the
 /// console API here: a single paste arrives in dumps whose gaps have been seen
 /// reaching tens of milliseconds, and landing the first dump because its sender
-/// paused gives a person two chips for one paste — or, when each dump is short,
-/// twenty lines of text nobody offered to fold. The wait is the same on every
-/// platform: a terminal that does not do bracketed paste delivers its pastes
-/// exactly this way.
+/// paused gives a person two pastes for one — or, when each dump is short,
+/// twenty lines of text in twenty pieces, each one a paste of its own. The wait
+/// is the same on every platform: a terminal that does not do bracketed paste
+/// delivers its pastes exactly this way.
 const IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What the burst decided about one key.
@@ -317,8 +317,8 @@ impl App {
     /// Give a burst the door a paste gets.
     ///
     /// One call, so everything a paste does happens once for the whole burst:
-    /// paths become attachments, a long paste a chip, a modal gets its text, and
-    /// nothing is typed character by character.
+    /// paths become attachments, the text lands whole, a modal gets its text,
+    /// and nothing is typed character by character.
     fn land_burst(&mut self, text: &str) {
         if text.is_empty() {
             return;
@@ -499,9 +499,10 @@ mod paste_burst_tests {
     }
 
     #[test]
-    fn a_long_burst_folds_into_one_chip() {
-        // Only the paste door folds a long paste into a chip: this is the proof
-        // that a burst is one `PasteText`, not twenty typed lines.
+    fn a_long_burst_lands_whole_as_one_paste() {
+        // Only the paste door decides how a paste lands: this is the proof
+        // that a burst is one `PasteText`, not twenty typed lines — and that
+        // one paste of twenty lines is text in the box, whole (lote 191).
         let text = (1..=20)
             .map(|n| format!("línea {n}"))
             .collect::<Vec<_>>()
@@ -513,22 +514,22 @@ mod paste_burst_tests {
         }
         typing.idle(IDLE);
 
-        let expected =
-            crate::tui::i18n::t(&typing.app.lang, "paste-chip-lines", &[("lines", &20isize)])
-                .to_string();
         let session = typing.app.active_session().unwrap();
-        assert_eq!(session.input, expected);
-        assert_eq!(session.collapsed_pastes.len(), 1);
-        assert_eq!(session.collapsed_pastes[0].text, text);
+        assert_eq!(session.input, text);
+        assert_eq!(
+            session.input_cursor,
+            text.len(),
+            "the paste ends where its last line does"
+        );
         assert_eq!(typing.sent, 0, "twenty lines are one paste, not twenty messages");
     }
 
     #[test]
-    fn the_two_dumps_of_one_paste_are_one_chip() {
+    fn the_two_dumps_of_one_paste_arrive_as_one_paste() {
         // Windows delivers one paste as dumps tens of milliseconds apart. The
         // loop's idle tick used to land the first dump as a paste of its own,
-        // so one paste came out as two chips (or, when each dump was short, as
-        // twenty lines of text nobody could fold).
+        // so one paste came out as two (or, when each dump was short, as twenty
+        // lines of text in twenty pieces).
         let lines = (1..=30)
             .map(|n| format!("línea {n}"))
             .collect::<Vec<_>>();
@@ -547,13 +548,8 @@ mod paste_burst_tests {
         typing.text(&second, PASTE);
         assert!(typing.idle(IDLE), "the paste ended, so it lands");
 
-        let expected =
-            crate::tui::i18n::t(&typing.app.lang, "paste-chip-lines", &[("lines", &30isize)])
-                .to_string();
         let session = typing.app.active_session().unwrap();
-        assert_eq!(session.input, expected, "one chip for the whole paste");
-        assert_eq!(session.collapsed_pastes.len(), 1, "one paste, one chip");
-        assert_eq!(session.collapsed_pastes[0].text, whole);
+        assert_eq!(session.input, whole, "one paste, whole and in one piece");
         assert_eq!(typing.sent, 0);
     }
 

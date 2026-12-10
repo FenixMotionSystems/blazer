@@ -71,7 +71,7 @@ multiplexer that drops the sequence — sends what was pasted as a burst of very
 and a file dropped on the window arrives the same way, as its quoted path. Those keys are held
 back and released as one `PasteText`, the same door a bracketed paste takes, so the paste appears
 at once instead of letter by letter, a dropped image or video becomes an attachment, a long paste
-becomes one chip, and an Enter inside the burst is a line break and never a send. Typing is not
+arrives whole, and an Enter inside the burst is a line break and never a send. Typing is not
 affected: a hand does not type under 8 ms apart, and a burst whose characters never reached the
 composer — a modal owns the keyboard, an approval is on screen — is typed out key by key.
 

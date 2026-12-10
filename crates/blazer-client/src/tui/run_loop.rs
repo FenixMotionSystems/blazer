@@ -2433,9 +2433,7 @@ where
                                         && app.modal.is_none()
                                         && app.startup_complete =>
                                 {
-                                    // The reminder is text of its own, so any
-                                    // chip in the box becomes the paste first.
-                                    app.expand_collapsed_pastes();
+                                    // The reminder is text of its own.
                                     let text = app
                                         .active_session()
                                         .map(|session| session.input.trim().to_string())
@@ -2475,9 +2473,7 @@ where
                                         && app.modal.is_none()
                                         && app.startup_complete =>
                                 {
-                                    // Same as the reminder above: the steer
-                                    // carries the paste, never its chip.
-                                    app.expand_collapsed_pastes();
+                                    // The steer carries what the box holds.
                                     let text = app
                                         .active_session()
                                         .map(|s| s.input.trim().to_string())

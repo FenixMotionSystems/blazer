@@ -2239,9 +2239,6 @@ impl App {
     }
 
     async fn handle_submit_kind(&mut self, kind: SubmitKind) {
-        // A chip in the box stands for a paste too long to show: what leaves
-        // here is always the text itself, whichever path below takes it.
-        self.expand_collapsed_pastes();
         // Anything but a typed message carries no input of its own.
         let internal_mailbox_turn = kind != SubmitKind::Typed;
         // A message typed into a sub-agent / swarm-member panel is a note to that
