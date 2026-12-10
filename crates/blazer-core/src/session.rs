@@ -695,8 +695,13 @@ impl SessionStore {
         };
         // The whole file, cuts included: this rewrites history and keys the
         // injected events by their position in it, so a span a `/rewind`
-        // hides must not make an injection look unmigrated.
-        let lines = read_session_lines(&self.path)?;
+        // hides must not make an injection look unmigrated. A session whose
+        // file does not exist yet has nothing to migrate.
+        let lines = if self.path.exists() {
+            read_session_lines(&self.path)?
+        } else {
+            Vec::new()
+        };
         let cut = rewound_spans(&lines);
         let entries: Vec<SessionEntry> = lines.into_iter().map(|line| line.entry).collect();
         if entries.iter().any(|entry| {
