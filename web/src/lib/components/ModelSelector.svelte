@@ -6,6 +6,7 @@
   import { app } from '$lib/stores/app.svelte';
   import { conn, directBaseUrl, isServerMode as isServerConnectionMode, probeServer, refreshBackendModels, refreshDirectModels, effectiveServerUrl, fetchValidEfforts } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, modelUi } from '$lib/stores/modelSelection.svelte';
+  import { selectedPair } from '$lib/stores/sessionModel.svelte';
   import { modelPrefs, toggleFavoriteModel } from '$lib/stores/modelFavorites.svelte';
   import { isFavorite } from '$lib/modelFavorites';
   import { activeModelMissing, CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
@@ -49,10 +50,14 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
   const copy = $derived(copyFor(app.locale));
+  // The pair of the open chat, else the server's default. This is what the
+  // modal highlights and the pill shows; the default lives in the server and
+  // only Settings writes it (design 2026-11-14, step 7).
+  const chatPair = $derived(selectedPair(app.activeChatId));
 
   const activeProvider = $derived(
     isServerMode
-      ? (conn.backend?.providers.find((provider) => provider.id === (localProviderId || conn.backend?.activeProviderId)) ?? null)
+      ? (conn.backend?.providers.find((provider) => provider.id === (localProviderId || chatPair?.providerId || conn.backend?.activeProviderId)) ?? null)
       : null
   );
   // `selectableProviders` is the shared rule (lote 163): a provider that is
@@ -109,7 +114,7 @@
   function refreshTarget(): RefreshTarget {
     const server = isServerMode;
     return {
-      providerId: localProviderId || conn.backend?.activeProviderId || null,
+      providerId: localProviderId || chatPair?.providerId || conn.backend?.activeProviderId || null,
       providerLabel: server ? providerLabel : directProviderName(),
       mode: server ? 'server' : 'direct',
     };
@@ -139,7 +144,7 @@
 
   const currentModel = $derived.by(() => {
     if (isServerMode) {
-      return conn.backend?.activeModel
+      return chatPair?.model
         ?? conn.caps.agentModel
         ?? copy.selectModel;
     }
@@ -254,7 +259,7 @@
       hint: isServerMode ? (conn.backend?.providers.find((x) => x.id === p.id)?.baseUrl ?? '') : endpointLabel,
     }))
   );
-  const currentTabId = $derived(isServerMode ? (localProviderId || conn.backend?.activeProviderId || '') : DIRECT_PROVIDER_REF);
+  const currentTabId = $derived(isServerMode ? (localProviderId || chatPair?.providerId || conn.backend?.activeProviderId || '') : DIRECT_PROVIDER_REF);
   const favRows = $derived(favoriteRows(refsForMode(isServerMode, modelPrefs.favorites), providerData));
   const baseRows = $derived.by(() => {
     if (showFavs) return favRows;
@@ -318,7 +323,7 @@
   function seedDrafts() {
     // From the model in force, never from the pill's text: with no model that
     // text is the «Elige un modelo» label, and it used to be saved as an id.
-    manualModel = seedManualModel(isServerMode ? conn.backend?.activeModel : conn.config.model);
+    manualModel = seedManualModel(isServerMode ? chatPair?.model : conn.config.model);
     filter = '';
     effortMenuOpen = false;
     picker.reset();
@@ -357,7 +362,7 @@
 
   function openPanel() {
     open = true;
-    localProviderId = conn.backend?.activeProviderId ?? null;
+    localProviderId = chatPair?.providerId ?? conn.backend?.activeProviderId ?? null;
     seedDrafts();
     // The order that opened it says where to land: `/provider` on the provider
     // column, `/effort` on the reasoning-effort menu (decided 02-12). The chip
@@ -378,7 +383,7 @@
   }
 
   async function applyReasoningEffort(value: string) {
-    const providerId = localProviderId || conn.backend?.activeProviderId;
+    const providerId = localProviderId || chatPair?.providerId || conn.backend?.activeProviderId;
     const model = reasoningEffortModel;
     if (!providerId || !model || effortBusy) return;
 
@@ -546,7 +551,7 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div
                     class="trow model-row"
-                    class:is-active={row.id === currentModel && row.providerId === (conn.backend?.activeProviderId ?? row.providerId)}
+                    class:is-active={row.id === currentModel && row.providerId === (chatPair?.providerId ?? row.providerId)}
                     class:is-disabled={pickerState.applying}
                     data-model-row={row.id}
                     onclick={() => void applyModel(row.id, row.providerId)}

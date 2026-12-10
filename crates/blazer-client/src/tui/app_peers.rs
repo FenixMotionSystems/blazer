@@ -222,7 +222,7 @@ impl App {
     /// It is painted from the registry every time, never from the arrival's
     /// copy: a message answered, refused or gone changes the card for the same
     /// reason, and no state has to be kept in step by hand.
-    fn paint_held_peer_notice(&mut self) {
+    pub(super) fn paint_held_peer_notice(&mut self) {
         let held = self.session_peers.held();
         let Some(oldest) = held.first() else {
             if let Some(id) = self.peer_held_notice.take() {

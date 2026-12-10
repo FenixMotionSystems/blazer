@@ -4,6 +4,7 @@
   import { app } from '$lib/stores/app.svelte';
   import { conn, isServerMode as isServerConnectionMode, fetchValidEfforts } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
+  import { selectedPair } from '$lib/stores/sessionModel.svelte';
   import { modelPrefs } from '$lib/stores/modelFavorites.svelte';
   import { menuModels, sameModel } from '$lib/modelFavorites';
   import { formatModelLabel } from '$lib/modelLabel';
@@ -25,16 +26,23 @@
   let chipBtn: HTMLButtonElement | undefined = $state();
   let effortBtn: HTMLButtonElement | undefined = $state();
 
+  const chipPair = $derived(selectedPair(app.activeChatId));
   const activeProvider = $derived(
-    isServerMode ? (conn.backend?.providers.find((p) => p.id === conn.backend?.activeProviderId) ?? null) : null,
+    isServerMode
+      ? (conn.backend?.providers.find(
+          (p) => p.id === (chipPair?.providerId ?? conn.backend?.activeProviderId),
+        ) ?? null)
+      : null,
   );
   const activeModel = $derived(
     isServerMode
-      ? (conn.backend?.activeModel ?? conn.caps.agentModel ?? '')
+      ? (chipPair?.model ?? conn.caps.agentModel ?? '')
       : (conn.config.model?.trim() ?? ''),
   );
   // Igual que ModelSelector: el esfuerzo solo existe en modo server y es por modelo.
-  const effortModel = $derived(isServerMode ? (activeProvider?.activeModel || activeModel) : '');
+  const effortModel = $derived(
+    isServerMode ? (activeModel || activeProvider?.activeModel || '') : '',
+  );
   const effortValue = $derived(storedEffort(activeProvider?.modelReasoningEfforts, effortModel));
   const activeRef = $derived(modelRefFor(isServerMode, activeProvider?.id, activeModel));
   /** The saved pair the endpoint says it does not serve (06-12). The chip is

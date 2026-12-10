@@ -1,11 +1,17 @@
-import { conn, isServerMode, persistConfig, probeServer, selectBackend, updateModelReasoningEffort } from '$lib/stores/connection.svelte';
+import { conn, isServerMode, persistConfig, probeServer, updateModelReasoningEffort } from '$lib/stores/connection.svelte';
 import { noteModelUsed } from '$lib/stores/modelFavorites.svelte';
 import { modelRefFor } from '$lib/modelSelection';
 import { pickSessionModelToApply } from '$lib/sessionModel';
 import { agentModelToApply } from '$lib/agentModel';
 import { isProviderEnabled, selectableProviders } from '$lib/providerEnabled';
 import { app } from '$lib/stores/app.svelte';
-import { rememberSessionModelFor, rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
+import {
+  clearSelectedPair,
+  rememberSessionPairFor,
+  rememberedSessionModel,
+  selectPairForTurn,
+  selectedPair,
+} from '$lib/stores/sessionModel.svelte';
 
 /** Estado compartido: el chip del cuadro abre desde fuera el modal de ModelSelector.
  *
@@ -23,9 +29,10 @@ export function openModelModal(focus: 'model' | 'provider' | 'effort' = 'model')
 }
 
 /**
- * Aplica proveedor+modelo (server: selectBackend; directo: guarda config y sondea).
- * Devuelve el proveedor usado (null en directo). Lanza si falla. No toca recientes
- * ni la memoria por sesión: eso lo deciden quien elige y quien restaura.
+ * Makes provider+model the pair of the chat being looked at (server mode) or of
+ * this tab's connection (direct mode), and returns the provider used. Throws if
+ * there is no provider to apply it to. Does not touch recents or the per-session
+ * memory: the callers decide that.
  */
 async function applyModelOnly(model: string, providerId?: string | null): Promise<string | null> {
   const server = isServerMode(conn.config);
@@ -35,7 +42,11 @@ async function applyModelOnly(model: string, providerId?: string | null): Promis
     if (!providerId && !conn.backend?.activeProviderId) await probeServer();
     usedProvider = providerId || conn.backend?.activeProviderId;
     if (!usedProvider) throw new Error('No active backend provider');
-    await selectBackend(usedProvider, model);
+    // The picker chooses the pair of THIS chat, and the pair travels in every
+    // message. The server's default (`routes.json`) belongs to Settings: moving
+    // it here is what made one chat's model everyone's (design 2026-11-14,
+    // step 7).
+    selectPairForTurn({ providerId: usedProvider, model }, app.activeChatId);
   } else {
     conn.config.model = model;
     persistConfig();
@@ -53,7 +64,13 @@ export async function applyModelSelection(model: string, providerId?: string | n
   if (!trimmed) return;
   const server = isServerMode(conn.config);
   const usedProvider = await applyModelOnly(trimmed, providerId);
-  rememberSessionModelFor(app.activeChatId);
+  // The pair just applied, not the one read back: the session may have had
+  // another model remembered, and reading it back would put the old one over
+  // the pick the person just made.
+  rememberSessionPairFor(
+    app.activeChatId,
+    usedProvider ? { providerId: usedProvider, model: trimmed } : { model: trimmed },
+  );
 
   const ref = modelRefFor(server, usedProvider, trimmed);
   if (ref) noteModelUsed(ref);
@@ -64,13 +81,14 @@ export async function applyModelSelection(model: string, providerId?: string | n
  * seleccionado. Sin recuerdo propio, el agente de esa conversación trae el suyo:
  * abrir un chat con un agente pone la píldora en su modelo, y en cuanto la
  * cambias ese cambio es el que manda para esa conversación (respuesta 1 del §5).
- * Nunca lanza: un fallo aquí no debe romper la apertura del chat.
+ *
+ * Es una elección de la pestaña, no del servidor: abrir un chat no escribe
+ * `routes.json` (diseño 2026-11-14, paso 7). Sin nada que restaurar, la sesión
+ * se queda con el defecto que publica el servidor.
  */
 export async function restoreSessionModel(sessionId: string): Promise<void> {
   const server = isServerMode(conn.config);
-  const current = server
-    ? { providerId: conn.backend?.activeProviderId, model: conn.backend?.activeModel }
-    : { model: conn.config.model };
+  const current = selectedPair(sessionId) ?? {};
   // A provider that is switched off is not somewhere the pill can go back to
   // (lote 163): the shared rule decides which ids count as available.
   const availableProviderIds =
@@ -81,12 +99,13 @@ export async function restoreSessionModel(sessionId: string): Promise<void> {
   const target =
     pickSessionModelToApply(remembered, current, server, availableProviderIds) ??
     agentModelFor(sessionId, current);
-  if (!target) return;
-  try {
-    await applyModelOnly(target.model, target.providerId);
-  } catch (error) {
-    console.warn('No se pudo restaurar el modelo de la sesión', sessionId, error);
+  if (!target) {
+    // The chat has no model of its own: the pill goes back to the server's
+    // default instead of keeping whatever the last chat had.
+    clearSelectedPair();
+    return;
   }
+  selectPairForTurn(target, sessionId);
 }
 
 /**
@@ -139,10 +158,7 @@ function agentModelFor(
  * exista sesión: es el mismo camino que al abrir una vieja (DA3, tarea 3).
  */
 export async function applyAgentModelForNewChat(agentSlug: string | null | undefined): Promise<void> {
-  const server = isServerMode(conn.config);
-  const current = server
-    ? { providerId: conn.backend?.activeProviderId, model: conn.backend?.activeModel }
-    : { model: conn.config.model };
+  const current = selectedPair(null) ?? {};
   const project = app.projects.find((entry) => entry.slug === app.activeProjectSlug);
   const target = agentTarget({
     agentSlug,
@@ -151,11 +167,26 @@ export async function applyAgentModelForNewChat(agentSlug: string | null | undef
     current,
   });
   if (!target) return;
-  try {
-    await applyModelOnly(target.model, target.providerId);
-  } catch (error) {
-    console.warn('No se pudo aplicar el modelo del agente', agentSlug, error);
-  }
+  selectPairForTurn(target, null);
+}
+
+/**
+ * `/provider X`: serves this chat from another provider. The model stays when
+ * that provider serves it; otherwise the provider's own model takes over. The
+ * server's default pair is not touched (design 2026-11-14, step 7).
+ */
+export async function applyProviderSelection(providerId: string): Promise<void> {
+  if (!isServerMode(conn.config)) throw new Error('Direct mode has no server provider to switch');
+  const provider = conn.backend?.providers.find((entry) => entry.id === providerId);
+  if (!provider) throw new Error(`provider '${providerId}' is not configured`);
+  const current = selectedPair(app.activeChatId)?.model?.trim() ?? '';
+  const model =
+    (current && provider.models?.includes(current) ? current : '') ||
+    provider.activeModel?.trim() ||
+    provider.models?.[0]?.trim() ||
+    '';
+  if (!model) throw new Error(`provider '${providerId}' has no model to chat with`);
+  await applyModelSelection(model, providerId);
 }
 
 /** Guarda el esfuerzo de razonamiento de un modelo ('' = auto). */

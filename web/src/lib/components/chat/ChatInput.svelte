@@ -9,11 +9,11 @@
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { requestCompact, sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata, setChatMode } from '$lib/stores/app.svelte';
-  import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
-  import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
+  import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer } from '$lib/stores/connection.svelte';
+  import { applyModelSelection, applyEffortSelection, applyProviderSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
   import { fetchSessionStatus, type SessionPair } from '$lib/chat/statusCard';
-  import { rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
+  import { selectedPair } from '$lib/stores/sessionModel.svelte';
   import { sessionCost } from '$lib/stores/sessionCost.svelte';
   import { fetchSessionCost } from '$lib/sessionCost';
   import { fetchRecap } from '$lib/chat/recap';
@@ -601,10 +601,10 @@
   function slashDeps(): SlashDeps {
     return {
       isServerMode: () => isServerConnectionMode(conn.config),
-      activeProviderId: () => conn.backend?.activeProviderId ?? null,
-      activeModel: () => conn.backend?.activeModel ?? conn.config.model ?? null,
-      setServerModel: (m) => applyModelSelection(m, conn.backend?.activeProviderId ?? null),
-      setServerProvider: (p) => selectBackend(p),
+      activeProviderId: () => turnPair()?.providerId ?? null,
+      activeModel: () => turnPair()?.model ?? conn.config.model ?? null,
+      setServerModel: (m) => applyModelSelection(m, turnPair()?.providerId ?? null),
+      setServerProvider: (p) => applyProviderSelection(p),
       setDirectModel: (m) => {
         conn.config.model = m;
         persistConfig();
@@ -612,8 +612,8 @@
       },
       setEffort: (v) =>
         applyEffortSelection(
-          conn.backend?.activeProviderId ?? '',
-          conn.backend?.activeModel ?? conn.config.model ?? '',
+          turnPair()?.providerId ?? '',
+          turnPair()?.model ?? conn.config.model ?? '',
           v,
         ),
       setConnectionMode: (m) => {
@@ -684,18 +684,16 @@
     };
   }
 
-  /** The provider and model this chat's next turn is sent with: what the tab
-   *  remembers for the session, else what the composer is set to. */
+  /** The provider and model this chat's next turn is sent with: the pair of the
+   *  open chat, else the server's default. Choosing a model for a chat never
+   *  moves that default (design 2026-11-14-modelo-por-sesion, step 7). */
+  function turnPair() {
+    return selectedPair(app.activeChatId);
+  }
+
   function currentPair(): SessionPair {
-    const remembered = app.activeChatId ? rememberedSessionModel(app.activeChatId) : undefined;
-    return {
-      providerId:
-        remembered?.providerId ??
-        conn.config.serverProviderId ??
-        conn.backend?.activeProviderId ??
-        null,
-      model: remembered?.model ?? conn.config.serverModel ?? conn.backend?.activeModel ?? null,
-    };
+    const pair = turnPair();
+    return { providerId: pair?.providerId ?? null, model: pair?.model ?? null };
   }
 
   /** The card a command drew (`/status`, `/cost`): a picture, not prose. */

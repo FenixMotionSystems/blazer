@@ -44,8 +44,6 @@ export interface ConnectionConfig {
   mode:          ConnectionMode;
   serverUrl:     string;
   apiToken?:     string;
-  serverProviderId?: string;
-  serverModel?:  string;
   providerKind?: string;
   directBaseUrl?: string;
   apiKey?:       string;

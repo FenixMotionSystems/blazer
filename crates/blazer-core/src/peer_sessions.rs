@@ -22,6 +22,7 @@
 //! without changing what a message is.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,10 @@ pub fn peer_message_body(content: &str) -> &str {
 /// How many messages may wait for a session that is not reading them. A peer
 /// that keeps writing past this is not talking, it is flooding.
 pub const MAX_QUEUED: usize = 50;
+
+/// The file, inside the folder the surface gives the registry, where the
+/// messages waiting for a yes are kept between runs.
+pub const HELD_FILE: &str = "held-peers.json";
 
 /// Two identical messages from one sender inside this window are one message
 /// repeated: two agents answering each other would otherwise never stop.
@@ -422,6 +427,9 @@ pub struct PeerSessions {
     /// Where a message for another machine leaves: the surface that holds the
     /// server connection installs it, and nothing else needs it.
     relay: Mutex<Option<UnboundedSender<OutgoingPeer>>>,
+    /// The file the messages waiting for a yes are kept in between runs, when
+    /// the surface has given the registry a folder of its own.
+    held_path: Mutex<Option<PathBuf>>,
 }
 
 impl Default for PeerSessions {
@@ -430,6 +438,7 @@ impl Default for PeerSessions {
             inner: Mutex::new(Inner::default()),
             remote: Mutex::new(RemoteInbound::Ask),
             relay: Mutex::new(None),
+            held_path: Mutex::new(None),
         }
     }
 }
@@ -449,7 +458,57 @@ impl PeerSessions {
             inner: Mutex::new(Inner::default()),
             remote: Mutex::new(policy),
             relay: Mutex::new(None),
+            held_path: Mutex::new(None),
         })
+    }
+
+    /// Keeps the messages waiting for the person's yes in `dir`, and reads back
+    /// what a previous run left there.
+    ///
+    /// A message held for a yes used to live only in memory, and a restart lost
+    /// it: the person could answer «yes» to something that no longer existed
+    /// (recap, decision 13). It goes in one JSON file — the shape the session
+    /// copies use — written whole or not at all. A folder the surface has not
+    /// given is no folder: the registry then keeps them in memory, as before.
+    pub fn set_held_store(&self, dir: &Path) {
+        let path = dir.join(HELD_FILE);
+        let restored = read_held(&path);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for message in restored {
+                if inner.held.len() >= MAX_QUEUED {
+                    break;
+                }
+                // The file can hold a repeat of one that is already waiting.
+                if !inner.held.iter().any(|waiting| waiting.id == message.id) {
+                    inner.held.push(message);
+                }
+            }
+        }
+        *self.held_path.lock().unwrap() = Some(path);
+        // Repeats and anything over the ceiling are cut on the way out, so the
+        // file never grows past what a reader is willing to show.
+        self.persist_held();
+    }
+
+    /// Writes the held queue to its file, when the surface gave it one. Called
+    /// after every change to `held`: an answer that is not saved is an answer
+    /// that comes back as a question after the next restart.
+    fn persist_held(&self) {
+        let path = self.held_path.lock().unwrap().clone();
+        let Some(path) = path else {
+            return;
+        };
+        let held = self.inner.lock().unwrap().held.clone();
+        // A folder nobody has used is not a folder to create: the file appears
+        // the first time something waits, and stays (as `[]`) once it is read.
+        if held.is_empty() && !path.exists() {
+            return;
+        }
+        let Ok(text) = serde_json::to_string_pretty(&held) else {
+            return;
+        };
+        let _ = blazer_common::atomic_write::write_atomically(&path, &text);
     }
 
     /// The surface's way out: the process that runs the sessions is also the
@@ -738,6 +797,7 @@ impl PeerSessions {
                 RemoteInbound::Ask => {
                     let id = message.id.clone();
                     self.inner.lock().unwrap().held.push(message);
+                    self.persist_held();
                     return PeerSend::Held { id };
                 }
                 RemoteInbound::Allow => {}
@@ -816,6 +876,8 @@ impl PeerSessions {
             }
             let id = message.id.clone();
             inner.held.push(message);
+            drop(inner);
+            self.persist_held();
             return PeerSend::Held { id };
         }
         deliver(&mut inner, &to.id, message)
@@ -869,12 +931,17 @@ impl PeerSessions {
             .position(|message| message.id == message_id)?;
         let message = inner.held.remove(index);
         let to_id = message.to_id.clone();
-        if !inner.peers.contains_key(&to_id) {
-            return Some(PeerSend::Refused {
+        let outcome = if inner.peers.contains_key(&to_id) {
+            deliver(&mut inner, &to_id, message)
+        } else {
+            PeerSend::Refused {
                 reason: "the session it was for is gone".to_string(),
-            });
-        }
-        Some(deliver(&mut inner, &to_id, message))
+            }
+        };
+        drop(inner);
+        // Answered is answered: the message must not wait again after a restart.
+        self.persist_held();
+        Some(outcome)
     }
 
     /// The person said no: the message is dropped and nobody is told.
@@ -884,7 +951,22 @@ impl PeerSessions {
             .unwrap()
             .held
             .retain(|message| message.id != message_id);
+        self.persist_held();
     }
+}
+
+/// What a previous run left in the held file. A missing or broken file is an
+/// empty queue, never a reason not to start: held messages are information, and
+/// losing them is what the file exists to avoid, not a thing to crash over.
+fn read_held(path: &Path) -> Vec<PeerMessage> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(mut held) = serde_json::from_str::<Vec<PeerMessage>>(&raw) else {
+        return Vec::new();
+    };
+    held.truncate(MAX_QUEUED);
+    held
 }
 
 /// One message per sender and text inside the window; a pair of agents that
@@ -1315,6 +1397,43 @@ mod tests {
             wake: true,
             ts: "2026-12-06T00:00:00Z".into(),
         }
+    }
+
+    /// A message waiting for the person's yes used to live only in memory: a
+    /// restart lost it, and the person could answer «yes» to something that no
+    /// longer existed. A second registry over the same folder is the restart.
+    #[test]
+    fn a_held_message_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let first = PeerSessions::with_remote(RemoteInbound::Ask);
+        first.set_held_store(dir.path());
+        local(&first, "a", "workstation");
+        let outcome = first.receive_remote("a", relayed("b", "casa/fix-build", "traigo un parche"));
+        assert!(matches!(outcome, PeerSend::Held { .. }), "{outcome:?}");
+        assert_eq!(first.held().len(), 1);
+        drop(first);
+
+        let second = PeerSessions::with_remote(RemoteInbound::Ask);
+        second.set_held_store(dir.path());
+        local(&second, "a", "workstation");
+        let held = second.held();
+        assert_eq!(held.len(), 1, "the held message came back");
+        assert_eq!(held[0].text, "traigo un parche");
+        assert_eq!(held[0].from, "casa/fix-build");
+        assert_eq!(held[0].to_id, "a");
+
+        let accepted = second.accept_held(&held[0].id).expect("accepted");
+        assert!(
+            matches!(accepted, PeerSend::Queued { .. } | PeerSend::Woken { .. }),
+            "{accepted:?}"
+        );
+        assert!(second.held().is_empty());
+
+        // Answering one is not answering it twice: a third run finds nothing.
+        let third = PeerSessions::with_remote(RemoteInbound::Ask);
+        third.set_held_store(dir.path());
+        assert!(third.held().is_empty(), "an accepted message does not come back");
     }
 
     /// A message that crossed machines is what the receiver's own

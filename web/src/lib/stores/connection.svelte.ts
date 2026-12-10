@@ -8,7 +8,6 @@ import { streamLimitsFor, type StreamLimits } from '$lib/streamGuard';
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
 const STORAGE_KEY = 'blazer_conn_config';
-let _restoringServerSelection = false;
 
 export interface DirectProviderPreset {
   id: string;
@@ -86,8 +85,6 @@ const DEFAULT_CONFIG: ConnectionConfig = {
   // is normally served by the blazer server, so that's the right default; a
   // baked-in localhost broke every non-localhost access. See `$lib/serverUrl`.
   serverUrl: '',
-  serverProviderId: undefined,
-  serverModel: undefined,
   providerKind: 'openrouter',
   directBaseUrl: 'https://openrouter.ai/api/v1',
 };
@@ -125,46 +122,6 @@ export const conn = $state({
   statusMsg: '',
   get providers() { return DIRECT_PROVIDER_PRESETS; }
 });
-
-function persistServerSelectionFromBackend(data: BackendState | null): void {
-  if (!data) return;
-  conn.config.serverProviderId = data.activeProviderId?.trim() || undefined;
-  conn.config.serverModel = data.activeModel?.trim() || undefined;
-  persistConfig();
-}
-
-async function maybeRestorePreferredServerBackend(
-  snapshot: BackendState | null,
-): Promise<void> {
-  if (_restoringServerSelection) return;
-  if (!snapshot) return;
-
-  const preferredProviderId = conn.config.serverProviderId?.trim();
-  const preferredModel = conn.config.serverModel?.trim();
-  if (!preferredProviderId) {
-    persistServerSelectionFromBackend(snapshot);
-    return;
-  }
-
-  const providerExists = snapshot.providers.some((provider) => provider.id === preferredProviderId);
-  const providerDiffers = snapshot.activeProviderId !== preferredProviderId;
-  const modelDiffers = Boolean(
-    preferredModel
-      && snapshot.activeModel?.trim() !== preferredModel,
-  );
-
-  if (!providerExists || (!providerDiffers && !modelDiffers)) {
-    persistServerSelectionFromBackend(snapshot);
-    return;
-  }
-
-  _restoringServerSelection = true;
-  try {
-    await selectBackend(preferredProviderId, preferredModel);
-  } finally {
-    _restoringServerSelection = false;
-  }
-}
 
 /** Call after any config change to persist to localStorage. */
 export function persistConfig(): void {
@@ -416,33 +373,9 @@ export async function fetchBackendState(): Promise<void> {
     const data = await res.json() as BackendState & { error?: string };
     if (data.error) throw new Error(data.error);
     conn.backend = data;
-    persistServerSelectionFromBackend(data);
-    await maybeRestorePreferredServerBackend(data);
   } catch {
     conn.backend = null;
   }
-}
-
-export async function selectBackend(providerId: string, modelName?: string): Promise<void> {
-  const baseUrl = serverBaseUrl();
-  if (!baseUrl) return;
-
-  const res = await serverFetch(`${baseUrl}/api/backend/select`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      providerId,
-      modelName: modelName?.trim() ? modelName.trim() : undefined,
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-
-  if (!res.ok) throw new Error(await errorFromResponse(res));
-  const data = await res.json() as BackendState & { error?: string };
-  if (data.error) throw new Error(data.error);
-  conn.backend = data;
-  persistServerSelectionFromBackend(data);
-  await probeServer();
 }
 
 export async function refreshBackendModels(providerId: string): Promise<void> {
@@ -698,7 +631,6 @@ export async function addBackendProvider(input: {
     return;
   }
   conn.backend = snapshot;
-  persistServerSelectionFromBackend(snapshot);
   // No `probeServer()` here: saving is not checking. It used to chain
   // `/api/capabilities` + `/api/provider-catalog` + `/api/backend` (up to 15 s
   // more) behind a save that had already succeeded, and the form sat on
@@ -757,7 +689,6 @@ export async function checkProviderModels(providerId: string, signal?: AbortSign
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
-  persistServerSelectionFromBackend(data);
 }
 
 export async function removeProvider(id: string): Promise<void> {
@@ -775,7 +706,6 @@ export async function removeProvider(id: string): Promise<void> {
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
-  persistServerSelectionFromBackend(data);
   // Same as the add path: no `await probeServer()`. The snapshot is already
   // what the list renders, and the probe only made the row take seconds to
   // disappear. Removing a provider can drop roles (coder, fim, vision), so the
@@ -811,7 +741,6 @@ export async function setProviderEnabled(providerId: string, enabled: boolean): 
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
-  persistServerSelectionFromBackend(data);
   // Switching a provider off moves the routes that pointed at it (vision, fim,
   // title…), so the capability flags are stale: refreshed behind the list, the
   // same way add and remove do it, never in front of the switch.
@@ -833,7 +762,6 @@ export async function removeBackendModel(providerId: string, model: string): Pro
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
-  persistServerSelectionFromBackend(data);
 }
 
 export async function updateBackendRoutes(patch: {
