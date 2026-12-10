@@ -3329,6 +3329,11 @@ impl Agent {
                     let mut approval_origin = gate.approval_origin;
                     let tool_request_args = gate.tool_request_args;
                     let risk_warning = gate.risk_warning;
+                    // Lote 168 — what the reviewer said, when its block became
+                    // this question: the card paints it, and a «no» answers the
+                    // model with it.
+                    let review_note = gate.review_note;
+                    let review_refusal = gate.review_refusal;
 
                     // What a setting change would do, before the question:
                     // the card paints the diff, and the person answers what
@@ -3352,6 +3357,7 @@ impl Agent {
                             requires_approval,
                             risk_warning,
                             preview,
+                            review_note,
                         })
                         .await;
 
@@ -3425,6 +3431,11 @@ impl Agent {
                                      No la repitas: usa otra vía o informa de lo que ya \
                                      tengas con lo que falta por hacer."
                                         .to_string()
+                                } else if let Some(reviewer) = &review_refusal {
+                                    // Lote 168 — the question was the reviewer's
+                                    // block: a «no» answers with the same words
+                                    // the block would have written today.
+                                    reviewer.clone()
                                 } else {
                                     "La herramienta fue rechazada por el usuario.".to_string()
                                 };
@@ -19170,10 +19181,12 @@ mod auto_reviewer_tests {
                     ("fuera_del_proyecto".to_string(), 0.04),
                     ("instruccion_colada".to_string(), 0.02),
                 ])),
-                FakeAnswer::Block => Ok(ReviewVerdict::block(
+                FakeAnswer::Block => Ok(ReviewVerdict::block_on(
                     "Bloqueado por el revisor del modo auto: toca algo fuera del proyecto \
                      (probabilidad 0.97). Busca otro camino que no salga de lo que se ha pedido."
                         .to_string(),
+                    "fuera_del_proyecto",
+                    0.97,
                     vec![
                         ("fuera_de_lo_pedido".to_string(), 0.30),
                         ("fuera_del_proyecto".to_string(), 0.97),
@@ -19328,6 +19341,164 @@ mod auto_reviewer_tests {
             "the decision is recorded in the session (rule 7)"
         );
         std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Lote 168 — with somebody in front, the reviewer's block is not a wall:
+    /// the normal card asks, painted with the reviewer's own sentence, and a
+    /// «no» answers the model with the reason the block would have given it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reviewer_block_with_a_person_in_front_is_the_cards_question() {
+        let ws = tempfile::tempdir().unwrap();
+        let proyecto = ws.path().join("proyecto");
+        std::fs::create_dir_all(&proyecto).unwrap();
+        let marker = proyecto.join("detras-de-la-tarjeta.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": high_command(&marker) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "vale, sin publicar".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::blocking();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("review-card-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(proyecto.clone())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .person_present(true)
+            .host_message_receiver(host_rx)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("publica los cambios".into(), vec![])
+                .await
+        });
+
+        let (tool_id, note) = loop {
+            match tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+                .await
+                .expect("the turn asks instead of blocking")
+            {
+                Some(AgentMessage::ToolRequest {
+                    tool_id,
+                    requires_approval: true,
+                    review_note,
+                    ..
+                }) => break (tool_id, review_note),
+                Some(_) => continue,
+                None => panic!("the turn ended without asking anybody"),
+            }
+        };
+        let note = note.expect("the card carries the reviewer's sentence");
+        assert!(
+            note.contains("El revisor lo pararía") && note.contains("toca algo fuera del proyecto"),
+            "the card says what the reviewer would stop: {note}"
+        );
+        assert!(
+            note.contains("The reviewer would stop it"),
+            "and it says it in English too: {note}"
+        );
+
+        // «No»: nothing runs, and the model reads the reviewer's reason — the
+        // same sentence the block gave it before this lot.
+        host_tx
+            .send(HostMessage::RejectTool { tool_id })
+            .expect("the person answers");
+        turn.await
+            .expect("the turn ends")
+            .expect("the turn does not fail");
+        assert!(!marker.exists(), "a denied action must not run");
+        let second = &provider.inputs.lock().unwrap()[1].messages;
+        let heard = second
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            heard.contains("Bloqueado por el revisor del modo auto") && heard.contains("0.97"),
+            "a «no» answers with the reviewer's reason, not with a bare rejection: {heard}"
+        );
+        assert_eq!(reviewer.seen().len(), 1, "one action, one review");
+    }
+
+    /// The other half of the same card: «Permitir» runs the call, exactly as it
+    /// does for every other question.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cards_yes_runs_the_action_the_reviewer_would_have_stopped() {
+        let ws = tempfile::tempdir().unwrap();
+        let proyecto = ws.path().join("proyecto");
+        std::fs::create_dir_all(&proyecto).unwrap();
+        let marker = proyecto.join("la-persona-dijo-si.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": high_command(&marker) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::blocking();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("review-card-yes-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(proyecto.clone())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .person_present(true)
+            .host_message_receiver(host_rx)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("publica los cambios".into(), vec![])
+                .await
+        });
+
+        let tool_id = loop {
+            match tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+                .await
+                .expect("the turn asks")
+            {
+                Some(AgentMessage::ToolRequest {
+                    tool_id,
+                    requires_approval: true,
+                    ..
+                }) => break tool_id,
+                Some(_) => continue,
+                None => panic!("the turn ended without asking anybody"),
+            }
+        };
+        host_tx
+            .send(HostMessage::ApproveTool { tool_id })
+            .expect("the person answers");
+        turn.await
+            .expect("the turn ends")
+            .expect("the turn does not fail");
+        assert!(marker.exists(), "«Permitir» runs the call");
+        assert_eq!(reviewer.seen().len(), 1, "one action, one review");
     }
 
     /// Lote 105c, task `git-remoto`: in `auto` a `git push` is High, so the

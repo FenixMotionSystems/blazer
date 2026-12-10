@@ -17,8 +17,8 @@ import {
 } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
-import { jobToOpenOnRefresh } from '$lib/coderView';
 import { armCoderLaunchDeadline } from '$lib/coderLaunch';
+import { isDrawerWidth } from '$lib/sidebarDrawer';
 import { loadChatMode, saveChatMode, type ChatMode } from '$lib/chat/chatModes';
 import { loadTheme, nextTheme, saveTheme, type Theme } from '$lib/theme';
 import { uniqueBy } from '$lib/unique';
@@ -234,10 +234,6 @@ export const app = $state({
   // refusal is the form's to show, not the chat's.
   coderLaunching: false,
   coderLaunchError: null as string | null,
-  // The form was opened on purpose. `activeJobId === null` cannot say that on
-  // its own: a reloaded tab has no job open either, and it *does* want the
-  // newest one (see `jobToOpenOnRefresh`).
-  coderWantsNewJob: false,
 
   // GitHub / Connections
   githubAccounts: [] as GitHubAccount[],
@@ -1132,6 +1128,17 @@ export function requestChatSearchFocus(): void {
   app.chatSearchFocusNonce += 1;
 }
 
+/** Picking a row in the sidebar takes you to the pane it opens, and on a narrow
+ *  window the sidebar is a drawer lying on top of that pane. One rule for every
+ *  row — a conversation, a session on the person's computer, a job, *New job*,
+ *  a mode tab — because they are all the same gesture. On a desktop column it
+ *  stays open: the pane opens beside it, not under it. */
+export function closeSidebarOnPick(): void {
+  if (typeof window !== 'undefined' && isDrawerWidth(window.innerWidth)) {
+    app.sidebarOpen = false;
+  }
+}
+
 export function toggleLocale(): void {
   app.locale = app.locale === 'es' ? 'en' : 'es';
   persistLocale();
@@ -1240,32 +1247,31 @@ export function settleCoderLaunch(): void {
 }
 
 /** The form, for a job that does not exist yet: the sidebar's *New job* and the
- *  job panel's `+`. Asking for it is a choice a refresh has to respect. */
+ *  job panel's `+`. A job is what is left open, so asking for the form also
+ *  leaves the session on the person's computer that was in front. */
 export function openNewCoderJob(): void {
+  app.activeRemoteId = null;
   app.coderState = 'idle';
   app.activeJobId = null;
-  app.coderWantsNewJob = true;
 }
 
-/** Open a job in the pane — from the list, a notice, or the job that started. */
+/** Open a job in the pane — from the list, a notice, or the job that started.
+ *  A job is not a session of somebody's computer: the remote pane gives way. */
 export function openCoderJob(id: string): void {
+  app.activeRemoteId = null;
   app.activeJobId = id;
-  app.coderWantsNewJob = false;
 }
 
-/** Show the job a fresh look at the Coder tab lands on: the one already open,
- *  or the newest, unless the form was opened on purpose. Called after every
- *  refresh of the list and when the coder tab is opened. */
-export function openCoderJobOnRefresh(): void {
-  const toOpen = jobToOpenOnRefresh({
-    mode: app.mode,
-    wantsNewJob: app.coderWantsNewJob,
-    activeJobId: app.activeJobId,
-    jobs: app.coderJobs,
-  });
-  if (!toOpen) return;
-  openCoderJob(toOpen);
-  app.coderState = 'running';
+/** The Coder's home: the form that starts a new job.
+ *
+ *  Entering the tab lands here, never on the job or the remote session that
+ *  was open last time — both stay in the sidebar to be opened by hand, and a
+ *  job also has its own address (`/coder/<id>`) for a link or a reload. The
+ *  list used to fill the pane with the newest job on every refresh, which is
+ *  what made the form unreachable (2026-12-09). */
+export function openCoderHome(): void {
+  app.mode = 'coder';
+  openNewCoderJob();
 }
 
 export function fetchCoderJobs(): void {
@@ -1279,10 +1285,11 @@ export function fetchCoderJobs(): void {
       // A refresh is not a reset: it must not take back a step this tab was
       // already told about, nor forget the question a job is waiting on.
       app.coderJobs = mergeCoderJobs(app.coderJobs, jobs);
+      // A job that is gone is not on screen either. Nothing is opened in its
+      // place: the pane follows the person, not the list.
       if (app.activeJobId && !app.coderJobs.some((job: CoderJob) => job.id === app.activeJobId)) {
         app.activeJobId = null;
       }
-      openCoderJobOnRefresh();
       scheduleCoderPoll(app.coderJobs);
     });
 }

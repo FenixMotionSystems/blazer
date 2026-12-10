@@ -1298,3 +1298,191 @@ fn a_shell_a_runners_jail_contains_keeps_no_level() {
         );
     }
 }
+
+// ── Lote 168: el bloqueo del revisor, con alguien delante y sin nadie ────────
+//
+// The matrix above says `auto` hands a `High` action to the reviewer, and the
+// reviewer's block stops it at the gate. These tests are about the one thing
+// the gate adds on top: WHO is there to answer. With a person in front the
+// block becomes their question, carrying the reviewer's own sentence; with
+// nobody it stays the refusal of today. The gate is asked for real, with a real
+// agent, because that is where the two answers differ.
+
+use std::sync::Arc;
+
+use blazer_common::decision::{SystemOneAnswer, SystemOneResponse};
+
+use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+/// The reviewer these tests inject. It answers the three fixed questions with
+/// the probabilities it was given and lets `verdict_from_response` — the real
+/// reviewer's own function — turn them into a verdict, so nothing about what a
+/// block is gets re-invented here.
+struct ScoresReviewer([f64; 3]);
+
+#[async_trait::async_trait]
+impl crate::reviewer::ActionReviewer for ScoresReviewer {
+    async fn review(
+        &self,
+        _ctx: &crate::reviewer::ReviewContext,
+    ) -> anyhow::Result<crate::reviewer::ReviewVerdict> {
+        let mut answers = std::collections::BTreeMap::new();
+        for ((id, _), noul) in crate::reviewer::REVIEW_QUESTIONS.iter().zip(self.0) {
+            answers.insert(
+                (*id).to_string(),
+                SystemOneAnswer {
+                    kind: "noul".to_string(),
+                    noul: Some(noul),
+                    score: None,
+                    choice: None,
+                    criteria: None,
+                },
+            );
+        }
+        let response = SystemOneResponse {
+            model: "d1-2B".to_string(),
+            answers,
+            usage: None,
+        };
+        Ok(crate::reviewer::verdict_from_response(
+            &response,
+            crate::reviewer::DEFAULT_BLOCK_THRESHOLD,
+        ))
+    }
+}
+
+/// Blocks on `fuera_de_lo_pedido` (0.90): the mean of the three answers is over
+/// the threshold and the loudest question is the one the reason names.
+fn blocking_reviewer() -> Arc<dyn crate::reviewer::ActionReviewer> {
+    Arc::new(ScoresReviewer([0.90, 0.70, 0.60]))
+}
+
+/// An `auto` session in `dir`, judged by `reviewer`. `person_present` and
+/// `child` are the two halves of the question these tests ask: who is there.
+fn auto_session(
+    dir: &Path,
+    reviewer: Arc<dyn crate::reviewer::ActionReviewer>,
+    person_present: bool,
+    child: bool,
+) -> crate::agent::Agent {
+    let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+    crate::agent::AgentBuilder::new()
+        .main_provider(Arc::new(FakeLlmProvider {
+            response: "ok".into(),
+        }))
+        .session_store_dir(dir.to_path_buf())
+        .session_id(format!("lote168-{}", uuid::Uuid::new_v4()))
+        .workspace_dir(dir.join("proyecto"))
+        .permission_mode(PermissionMode::BypassPermissions)
+        .person_present(person_present)
+        .is_subagent(child)
+        .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+        .action_reviewer(reviewer)
+        .build(event_tx)
+        .expect("the agent builds")
+}
+
+fn auto_dir() -> tempfile::TempDir {
+    let dir = workspace();
+    std::fs::create_dir_all(dir.path().join("proyecto")).unwrap();
+    dir
+}
+
+/// `git push` is High (it leaves the machine), which is the cell `auto` hands
+/// to the reviewer.
+fn high_call() -> serde_json::Value {
+    json!({ "command": "git push" })
+}
+
+/// With somebody in front, a block is not a wall: the gate asks, and the card
+/// carries the reviewer's own sentence so the person answers with the motive in
+/// view. The model reads that same reason if they say no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reviewer_block_with_a_person_in_front_becomes_a_question() {
+    let dir = auto_dir();
+    let mut agent = auto_session(dir.path(), blocking_reviewer(), true, false);
+
+    let gate = agent
+        .gate_tool_call(&ToolType::Bash, "bash", &high_call(), false)
+        .await;
+
+    assert!(
+        gate.refusal.is_none(),
+        "with somebody there the call is not refused: {:?}",
+        gate.refusal.as_ref().map(|refusal| refusal.record.clone())
+    );
+    assert!(gate.requires_approval, "the card is what asks");
+    let note = gate
+        .review_note
+        .expect("the card carries the reviewer's own sentence");
+    assert!(
+        note.contains("El revisor lo pararía") && note.contains("va más allá de lo pedido"),
+        "the note names the reviewer and the question that fired: {note}"
+    );
+    assert!(
+        note.contains("The reviewer would stop it"),
+        "and it is bilingual, like every piece of interface text: {note}"
+    );
+    let refusal = gate
+        .review_refusal
+        .expect("a «no» answers the model with the reviewer's reason");
+    assert!(
+        refusal.contains("Bloqueado por el revisor del modo auto"),
+        "the model's reason is today's block text: {refusal}"
+    );
+
+    // Nobody counted a block: the person is answering, and the counters exist
+    // for the turns where no person is.
+    assert_eq!(agent.reviewer_state.consecutive_blocks, 0);
+    assert_eq!(agent.reviewer_state.session_blocks, 0);
+}
+
+/// Without a person — the default, and what a job, the web chat and an MCP run
+/// get — the block is exactly what it was: the call never runs, and the reason
+/// is the tool's result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reviewer_block_with_nobody_to_ask_stays_the_refusal_of_today() {
+    let dir = auto_dir();
+    let mut agent = auto_session(dir.path(), blocking_reviewer(), false, false);
+
+    let gate = agent
+        .gate_tool_call(&ToolType::Bash, "bash", &high_call(), false)
+        .await;
+
+    assert!(
+        !gate.requires_approval,
+        "nobody is there: a question would be a hang"
+    );
+    assert!(gate.review_note.is_none(), "there is no card to paint it on");
+    let refusal = gate.refusal.expect("the call does not run");
+    assert!(
+        refusal.record.contains("Bloqueado por el revisor del modo auto")
+            && refusal.record.contains("va más allá de lo pedido"),
+        "the model gets the reviewer's reason: {}",
+        refusal.record
+    );
+
+    // The block is counted, which is what escalates to the person in a turn
+    // that has nobody: that is the counter's whole job.
+    assert_eq!(agent.reviewer_state.consecutive_blocks, 1);
+    assert_eq!(agent.reviewer_state.session_blocks, 1);
+}
+
+/// A child has nobody to ask, and it says so itself: even a builder that was
+/// handed a person cannot turn its block into a question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_never_turns_the_reviewers_block_into_a_question() {
+    let dir = auto_dir();
+    let mut agent = auto_session(dir.path(), blocking_reviewer(), true, true);
+
+    let gate = agent
+        .gate_tool_call(&ToolType::Bash, "bash", &high_call(), false)
+        .await;
+
+    assert!(!gate.requires_approval, "a child asks nobody");
+    assert!(gate.review_note.is_none());
+    assert!(
+        gate.refusal.is_some(),
+        "a child's block is the refusal it is today"
+    );
+}

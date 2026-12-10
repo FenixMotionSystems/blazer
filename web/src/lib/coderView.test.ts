@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { coderPaneFor, jobToOpenOnRefresh } from './coderView';
+import { coderPaneFor } from './coderView';
 import type { CoderJobStatus } from '$lib/types';
 
 /** The three things a job can be when it stops being "running". */
@@ -39,36 +39,5 @@ describe('the Coder pane follows the job you are looking at', () => {
     expect(
       coderPaneFor({ coderAvailable: false, activeJob: { status: { type: 'done' } } }),
     ).toBe('job');
-  });
-});
-
-describe('a refresh leaves a form opened on purpose where it is', () => {
-  // 2026-12-01: pressing *New job* while another one runs cleared the open job,
-  // and the poll that catches the tab up three seconds later put the running
-  // job back on screen — the form, half written, gone.
-  const running = [{ id: 'job-1', status: 'running' as const }];
-
-  test('the form keeps the screen when New job was pressed', () => {
-    expect(
-      jobToOpenOnRefresh({ mode: 'coder', wantsNewJob: true, activeJobId: null, jobs: running }),
-    ).toBeNull();
-  });
-
-  test('a reloaded tab still lands on the job it was watching', () => {
-    expect(
-      jobToOpenOnRefresh({ mode: 'coder', wantsNewJob: false, activeJobId: null, jobs: running }),
-    ).toBe('job-1');
-  });
-
-  test('a job already open is not opened again', () => {
-    expect(
-      jobToOpenOnRefresh({ mode: 'coder', wantsNewJob: false, activeJobId: 'job-1', jobs: running }),
-    ).toBeNull();
-  });
-
-  test('the chat has no job to open', () => {
-    expect(
-      jobToOpenOnRefresh({ mode: 'chat', wantsNewJob: false, activeJobId: null, jobs: running }),
-    ).toBeNull();
   });
 });

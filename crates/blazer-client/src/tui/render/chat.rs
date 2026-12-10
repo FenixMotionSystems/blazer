@@ -1695,6 +1695,25 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             lines.push(line);
         }
 
+        // Lote 168 — when the question is the `auto` reviewer's block, the card
+        // carries the reviewer's own sentence («el revisor lo pararía: va más
+        // allá de lo pedido»). It is painted above the options, and the options
+        // are still placed from `current_y`, so a wrapped note moves them and
+        // their click regions together.
+        let review_note = session
+            .and_then(|s| s.pending_approvals.first())
+            .and_then(|a| a.review_note.clone());
+        if let Some(note) = review_note {
+            let line = Line::from(vec![Span::styled(
+                format!("  {note}"),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            )]);
+            current_y += tail_line_rows(&line, inner.width);
+            lines.push(line);
+        }
+
         // Lote 135c: what a `set_config` would change, as a text editor shows
         // it — the file it lands in, and the lines that differ. The markers are
         // the diff's own, so a `-` is red and a `+` is green and the person
@@ -4165,6 +4184,7 @@ mod prompt_option_geometry_tests {
                 args: serde_json::json!({ "command": command }),
                 risk_warning: risk.map(str::to_string),
                 preview: None,
+                review_note: None,
             });
         app
     }
@@ -4291,6 +4311,42 @@ mod prompt_option_geometry_tests {
         );
         let terminal = render(&mut app, 44, 26);
         let painted = rows(&terminal);
+        for (index, label) in APPROVAL_LABELS.iter().enumerate() {
+            let row = row_with(&painted, label);
+            assert_eq!(
+                approval_region(&app, index),
+                (row, 1),
+                "option {} («{label}») is painted on row {row}\n{}",
+                index + 1,
+                painted.join("\n")
+            );
+        }
+    }
+
+    /// Lote 168 — when the question is the `auto` reviewer's block, the card
+    /// paints the reviewer's own sentence above the options, and the options
+    /// keep their paint (that is what makes them clickable).
+    #[test]
+    fn a_reviewers_block_is_painted_on_the_card() {
+        let note = "El revisor lo pararía: va más allá de lo pedido (probabilidad 0.73). \
+                    The reviewer would stop it: goes beyond what was asked (probability 0.73).";
+        let mut app = approval_app("git push origin main", None);
+        app.active_session_mut().unwrap().pending_approvals[0].review_note =
+            Some(note.to_string());
+        // Wide enough for the whole sentence on one row: the point here is that
+        // it is painted at all, and in both languages.
+        let terminal = render(&mut app, 170, 26);
+        let painted = rows(&terminal);
+        let all = painted.join("\n");
+
+        assert!(
+            all.contains("El revisor lo pararía: va más allá de lo pedido"),
+            "the card must say what the reviewer would stop:\n{all}"
+        );
+        assert!(
+            all.contains("The reviewer would stop it: goes beyond what was asked"),
+            "and it must say it in the other language too:\n{all}"
+        );
         for (index, label) in APPROVAL_LABELS.iter().enumerate() {
             let row = row_with(&painted, label);
             assert_eq!(

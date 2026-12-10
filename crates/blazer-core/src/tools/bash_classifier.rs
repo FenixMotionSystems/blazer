@@ -1499,7 +1499,10 @@ fn place_key(path: &str) -> String {
 }
 
 /// Whether `path` is `root` or lies below it.
-fn text_is_under(path: &str, root: &str) -> bool {
+///
+/// The same comparison the write guard uses (`guardrails::writes_outside_workspace`),
+/// so a Windows folder is one place in both halves of a call (lote 168).
+pub(crate) fn text_is_under(path: &str, root: &str) -> bool {
     let path = place_key(path.trim_end_matches('/'));
     let root = place_key(root.trim_end_matches('/'));
     if root.is_empty() {
@@ -1626,7 +1629,7 @@ fn looks_temporary(raw: &str) -> bool {
         || p.contains("/appdata/local/temp")
 }
 
-fn normalize_text(p: &str) -> String {
+pub(crate) fn normalize_text(p: &str) -> String {
     let p = p.replace('\\', "/");
     // `canonicalize` answers a verbatim path on Windows (`\\?\C:\x`, and
     // `\\?\UNC\server\share` for a share); it names the same place as the
@@ -1667,7 +1670,11 @@ fn normalize_text(p: &str) -> String {
     }
 }
 
-fn is_absolute_text(path: &str) -> bool {
+/// Whether the text says the path is absolute: `/x`, `//server/share`, or a
+/// drive letter (`E:\x`, `E:/x`). A Windows folder is a Windows folder whatever
+/// host the question is asked on, which is why the write guard asks this too
+/// (`guardrails::resolve`, lote 168) instead of `Path::is_absolute`.
+pub(crate) fn is_absolute_text(path: &str) -> bool {
     path.starts_with('/')
         || path.starts_with("//")
         || (path.len() >= 2 && path.as_bytes()[1] == b':')

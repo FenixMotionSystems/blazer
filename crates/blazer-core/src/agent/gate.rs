@@ -32,6 +32,15 @@ pub(crate) struct ToolGate {
     /// Set when the call does not run at all. The two sentences are what the
     /// screen is told and what the model reads as the tool's result.
     pub refusal: Option<GateRefusal>,
+    /// The `auto` reviewer's own sentence for the card, when its block became
+    /// a person's question instead of a refusal (lote 168): «el revisor lo
+    /// pararía: va más allá de lo pedido (0.73)». `None` for every call the
+    /// reviewer did not stop.
+    pub review_note: Option<String>,
+    /// What the model reads if the person says no to a call the reviewer had
+    /// stopped: today's block text, so a «no» answers with the reviewer's
+    /// reason and not with a bare rejection.
+    pub review_refusal: Option<String>,
 }
 
 /// Why a call never ran, in the two words its two readers need.
@@ -58,6 +67,8 @@ impl ToolGate {
                 record: format!("Error: {reason}"),
                 as_not_run: false,
             }),
+            review_note: None,
+            review_refusal: None,
         }
     }
 
@@ -73,6 +84,8 @@ impl ToolGate {
                 record: detail,
                 as_not_run: true,
             }),
+            review_note: None,
+            review_refusal: None,
         }
     }
 
@@ -294,6 +307,11 @@ impl Agent {
         // brief, one question, and a reviewer that cannot answer fails closed on
         // the child.
         let mut judged_by_the_reviewer = false;
+        // Lote 168 — filled only when the `auto` reviewer blocked and a person
+        // is there to answer: the card's sentence and the reason a «no» gives
+        // the model.
+        let mut review_note: Option<String> = None;
+        let mut review_refusal: Option<String> = None;
         if self.is_subagent {
             // The person's own `allow` rules vouch for a child too (lote 87,
             // tarea 3): a connector is not on the child's list, so a rule that
@@ -326,7 +344,7 @@ impl Agent {
                             approval_origin = origin;
                             judged_by_the_reviewer = true;
                         }
-                        crate::reviewer::ReviewOutcome::Block { reason } => {
+                        crate::reviewer::ReviewOutcome::Block { reason, .. } => {
                             // Not run, and said so: the child gets the
                             // reviewer's words as the tool's result, so it can
                             // find a way that stays inside its brief.
@@ -396,10 +414,22 @@ impl Agent {
                         approval_origin = origin;
                         Some(crate::tools::Decision::Pass)
                     }
-                    crate::reviewer::ReviewOutcome::Block { reason } => {
-                        // Not run, and said so: the screen gets the row, the
-                        // model gets the reason to find another path.
-                        return ToolGate::refused_with_detail(format!("Error: {reason}"));
+                    crate::reviewer::ReviewOutcome::Block { reason, note } => {
+                        // Lote 168 — with somebody in front, the reviewer's
+                        // block is not a wall: the normal card asks, carrying
+                        // the reviewer's own sentence, and a «no» answers the
+                        // model with the reason the block would have given it.
+                        // Everywhere else (a child, a job, a headless run) the
+                        // block stays what it was: the call never runs and the
+                        // reason is the tool's result.
+                        if self.can_ask_the_person() {
+                            approval_origin = "pending_user_approval".to_string();
+                            review_note = Some(note);
+                            review_refusal = Some(format!("Error: {reason}"));
+                            Some(crate::tools::Decision::Ask)
+                        } else {
+                            return ToolGate::refused_with_detail(format!("Error: {reason}"));
+                        }
                     }
                     crate::reviewer::ReviewOutcome::AskPerson => {
                         // A child has nobody to escalate to: a reviewer that does
@@ -470,6 +500,8 @@ impl Agent {
             approval_origin,
             risk_warning,
             refusal: None,
+            review_note,
+            review_refusal,
         }
     }
 }
