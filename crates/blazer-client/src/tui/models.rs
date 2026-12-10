@@ -984,6 +984,23 @@ pub struct ClickableRegion {
     pub action: ClickAction,
 }
 
+/// Where the composer's words were painted, so a click on one of them can put
+/// the caret in front of the character it landed on (lote 185).
+///
+/// Only the frame knows how the text wrapped: a click arrives with a row and a
+/// column and nothing else, and the wrap depends on the width, the borders, the
+/// queue above the text and the scroll the caret forced. The renderer records
+/// it as it paints; the click reads it.
+#[derive(Clone, Debug, Default)]
+pub struct InputHit {
+    /// The rows and columns the text occupies, prompt included.
+    pub rect: ratatui::layout::Rect,
+    /// For each painted line, the cell each caret boundary sits on, with the
+    /// byte offset in the composer's text that boundary means. Two boundaries
+    /// share a cell when a character is two cells wide; the last one wins.
+    pub lines: Vec<Vec<(u16, usize)>>,
+}
+
 /// P10a — one endpoint of a text selection, in content-space (the
 /// chat's wrapped-line coordinate system). `content_line` is the
 /// VISUAL line index, not the source message index — every wrap

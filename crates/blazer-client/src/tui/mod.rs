@@ -1000,6 +1000,10 @@ pub struct App {
     mode_menu_selected: Option<usize>,
     // Last known available width of the input text area (set each render frame)
     last_input_available_width: usize,
+    /// Where the composer's words went, as the last frame painted them: a click
+    /// reads it to put the caret in front of the character it landed on (lote
+    /// 185).
+    input_hit: Option<models::InputHit>,
 
     // Tool executor for client-side tool execution in server mode
     tool_executor: Arc<blazer_core::ToolExecutor>,
@@ -1393,6 +1397,7 @@ impl Default for App {
             selection_autoscroll_last: None,
             input_selection_anchor: None,
             last_input_available_width: 0,
+            input_hit: None,
             tool_executor: Arc::new(blazer_core::ToolExecutor::new()),
             sessions,
             active_session_id: Some(initial_id),

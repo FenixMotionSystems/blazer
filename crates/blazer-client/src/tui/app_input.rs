@@ -56,6 +56,44 @@ impl App {
             .map(str::to_string)
     }
 
+    /// A click on the composer's words puts the caret in front of the character
+    /// it landed on (lote 185). `false` when the click was not on the box, so
+    /// the rest of the click handling still has its turn.
+    ///
+    /// The geometry comes from the last frame: the wrap, the two cells the
+    /// prompt takes and the row the text starts on are the frame's to know.
+    pub(super) fn place_input_caret_at(&mut self, x: u16, y: u16) -> bool {
+        let Some(hit) = self.input_hit.as_ref() else {
+            return false;
+        };
+        let rect = hit.rect;
+        if rect.width == 0
+            || x < rect.x
+            || x >= rect.x + rect.width
+            || y < rect.y
+            || y >= rect.y + rect.height
+        {
+            return false;
+        }
+        let row = (y - rect.y) as usize;
+        // A row under the last painted line is still the box: the click means
+        // "the end", which is what the last boundary of the last line is.
+        let Some(cells) = hit.lines.get(row).or_else(|| hit.lines.last()) else {
+            return false;
+        };
+        // The prompt takes two cells on every line: '> ' on the first, '  ' on
+        // the rest.
+        let column = x.saturating_sub(rect.x + 2);
+        let caret = cells
+            .iter()
+            .rev()
+            .find(|(cell, _)| *cell <= column)
+            .map(|(_, byte)| *byte)
+            .unwrap_or(0);
+        self.set_input_cursor(caret, false);
+        true
+    }
+
     pub(super) fn set_input_cursor(&mut self, new_cursor: usize, extend_selection: bool) {
         let input_len = self.active_session().map_or(0, |s| s.input.len());
         let old_cursor = self.active_session().map_or(0, |s| s.input_cursor);
