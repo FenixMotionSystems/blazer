@@ -1490,9 +1490,14 @@ fn workspace_text(ctx: &RiskContext) -> Option<String> {
 /// (as the path texts do) left the rest of the capitalised folder unmatched,
 /// so a delete inside it read as outside and came out CRITICAL (17-11).
 /// A Unix path keeps its case.
+///
+/// The folding is the whole word's, accents included (lote 170): Windows
+/// compares `PANDERÓN` and `panderón` as one folder, and folding only the
+/// ASCII letters made a folder whose name has an accent a different place
+/// whenever it was written in capitals.
 fn place_key(path: &str) -> String {
     if path.len() >= 2 && path.as_bytes()[1] == b':' {
-        path.to_ascii_lowercase()
+        path.to_lowercase()
     } else {
         path.to_string()
     }
@@ -2435,6 +2440,34 @@ mod tests {
                 Some(cwd)
             ),
             RiskLevel::Critical
+        );
+    }
+
+    /// Lote 170 — the same case folding the write guard uses (`place_key`):
+    /// Windows compares without case, accents included, so a folder named
+    /// `panderón` in capitals is the same folder. Folding only the ASCII
+    /// letters made `E:\PROYECTOS\PANDERÓN` another place, and a delete inside
+    /// it came out CRITICAL.
+    #[test]
+    fn a_windows_folder_with_an_accent_matches_whatever_its_capitals() {
+        let cwd = std::path::Path::new(r"E:\proyectos\panderón\larp");
+        for piece in [
+            r"Remove-Item -Recurse -Force E:\PROYECTOS\PANDERÓN\LARP\dist",
+            r"Remove-Item -Recurse -Force e:\Proyectos\Panderón\Larp\dist",
+            r"Remove-Item -Recurse -Force E:\proyectos\panderón\larp\dist",
+        ] {
+            let level = classify_bash_command_in(piece, Some(cwd), Some(cwd));
+            assert!(level < RiskLevel::Critical, "{piece} -> {level:?}");
+        }
+        // The accent is part of the name: dropping it names another folder.
+        assert_eq!(
+            classify_bash_command_in(
+                r"Remove-Item -Recurse -Force E:\proyectos\panderon\larp\dist",
+                Some(cwd),
+                Some(cwd)
+            ),
+            RiskLevel::Critical,
+            "panderon is not panderón"
         );
     }
 

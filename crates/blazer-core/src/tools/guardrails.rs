@@ -1710,4 +1710,59 @@ mod tests {
             "a write inside the Windows folder keeps no level"
         );
     }
+
+    /// Lote 170 — Windows compares without case, and that includes the letters
+    /// with accents: `E:\PROYECTOS\PANDERÓN` is `E:\proyectos\panderón`. Only
+    /// the ASCII letters were folded, so a folder named `panderón` written in
+    /// capitals was a different folder — a write inside it came out `High` and
+    /// went to the `auto` reviewer as «toca algo fuera del proyecto».
+    #[test]
+    fn a_windows_folder_with_an_accent_is_the_same_place_whatever_its_capitals() {
+        let windows = GuardContext {
+            home: Some(PathBuf::from(r"C:\Users\ana")),
+            workspace_root: Some(PathBuf::from(r"E:\proyectos\panderón\larp")),
+            repo_root: None,
+        };
+        let outside = |path: &str| {
+            writes_outside_workspace(&ToolType::WriteFile, &json!({ "path": path }), &windows)
+        };
+        for inside in [
+            r"E:\PROYECTOS\PANDERÓN\LARP\bin\larp.exe",
+            r"E:\proyectos\panderón\larp\bin\larp.exe",
+            "e:/Proyectos/PANDERÓN/larp/bin/larp.exe",
+        ] {
+            assert!(
+                !outside(inside),
+                "{inside} is inside E:\\proyectos\\panderón\\larp"
+            );
+        }
+        // Accents fold by their case, not by being dropped: the folder without
+        // its accent is another folder.
+        for away in [
+            r"E:\proyectos\panderon\larp\bin\larp.exe",
+            r"E:\proyectos\panderón\otro\larp.exe",
+        ] {
+            assert!(outside(away), "{away} is not the folder");
+        }
+
+        // And the level follows the place, as it does for the plain spelling.
+        assert_eq!(
+            file_write_risk(
+                &ToolType::WriteFile,
+                &json!({ "path": r"E:\PROYECTOS\PANDERÓN\LARP\bin\larp.exe" }),
+                &windows
+            ),
+            Some(crate::tools::bash_classifier::RiskLevel::Low),
+            "a write inside the accented Windows folder keeps no level"
+        );
+        assert_eq!(
+            file_write_risk(
+                &ToolType::WriteFile,
+                &json!({ "path": r"E:\Larp\bin\larp.exe" }),
+                &windows
+            ),
+            Some(crate::tools::bash_classifier::RiskLevel::High),
+            "and one that leaves it is High, which `auto` hands to the reviewer"
+        );
+    }
 }
