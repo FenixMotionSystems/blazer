@@ -360,7 +360,11 @@ impl AudioEar {
             spawn,
             warm,
             // A phrase gets its own timeout on the wire; the pool is shared.
-            http: reqwest::Client::new(),
+            // Named like every other provider client: this one is handed to the
+            // provider ear, so what it sends is provider traffic too.
+            http: blazer_common::llm::provider_client_builder()
+                .build()
+                .unwrap_or_default(),
             providers: None,
         }
     }
@@ -1158,9 +1162,18 @@ mod tests {
         );
     }
 
-    /// A provider that answers a phrase and keeps the `Authorization` of every
-    /// call, so a test can see whose key went out.
-    async fn fake_transcriber(seen: Arc<StdMutex<Vec<String>>>) -> std::net::SocketAddr {
+    /// What the provider saw on a phrase: whose key went out, and how the
+    /// client introduced itself.
+    #[derive(Default)]
+    struct Heard {
+        keys: Vec<String>,
+        agents: Vec<String>,
+    }
+
+    /// A provider that answers a phrase and keeps the `Authorization` and the
+    /// `User-Agent` of every call, so a test can see whose key went out and
+    /// whether the client named itself.
+    async fn fake_transcriber(seen: Arc<StdMutex<Heard>>) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
@@ -1173,7 +1186,16 @@ mod tests {
                         .and_then(|value| value.to_str().ok())
                         .unwrap_or("")
                         .to_string();
-                    seen.lock().unwrap().push(key);
+                    let agent = headers
+                        .get(axum::http::header::USER_AGENT)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    {
+                        let mut heard = seen.lock().unwrap();
+                        heard.keys.push(key);
+                        heard.agents.push(agent);
+                    }
                     axum::Json(serde_json::json!({ "text": "por el proveedor" }))
                 }
             }),
@@ -1220,7 +1242,7 @@ mod tests {
         // The provider's minutes go to the active ledger, which is one per
         // process: this holds it while a phrase is billed.
         let _guard = blazer_common::ledger::activation_lock().lock().await;
-        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::new(StdMutex::new(Heard::default()));
         let addr = fake_transcriber(Arc::clone(&seen)).await;
         let provider = MistralProvider {
             id: "mistral-1".to_string(),
@@ -1241,9 +1263,14 @@ mod tests {
         assert_eq!(hearing.text, "por el proveedor");
         assert_eq!(hearing.ear, Engine::Api);
         assert_eq!(
-            seen.lock().unwrap().as_slice(),
+            seen.lock().unwrap().keys.as_slice(),
             ["Bearer the-providers-key".to_string()],
             "the provider's own key went out"
+        );
+        assert_eq!(
+            seen.lock().unwrap().agents.as_slice(),
+            [blazer_common::llm::LLM_USER_AGENT.to_string()],
+            "and the client named itself, like every other provider client"
         );
         assert_eq!(
             ear.route().await.provider.as_deref(),
@@ -1258,7 +1285,7 @@ mod tests {
     async fn the_variable_still_wins_over_the_provider() {
         // One more billed phrase: the ledger is the process's own.
         let _guard = blazer_common::ledger::activation_lock().lock().await;
-        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::new(StdMutex::new(Heard::default()));
         let addr = fake_transcriber(Arc::clone(&seen)).await;
         let mut settings = settings(EarChoice::Api);
         settings.api_key = Some("the-environments-key".to_string());
@@ -1278,7 +1305,7 @@ mod tests {
             .expect("the phrase goes out");
         assert_eq!(hearing.text, "por el proveedor");
         assert_eq!(
-            seen.lock().unwrap().as_slice(),
+            seen.lock().unwrap().keys.as_slice(),
             ["Bearer the-environments-key".to_string()],
             "the variable won"
         );
@@ -1295,7 +1322,7 @@ mod tests {
     async fn a_key_edited_while_the_server_runs_reaches_the_next_phrase() {
         // Two phrases, two lines in the active ledger: same reason as above.
         let _guard = blazer_common::ledger::activation_lock().lock().await;
-        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::new(StdMutex::new(Heard::default()));
         let addr = fake_transcriber(Arc::clone(&seen)).await;
         let providers = Arc::new(LiveProviders {
             key: StdMutex::new("before-the-edit".to_string()),
@@ -1313,7 +1340,7 @@ mod tests {
             .expect("the second phrase");
 
         assert_eq!(
-            seen.lock().unwrap().as_slice(),
+            seen.lock().unwrap().keys.as_slice(),
             [
                 "Bearer before-the-edit".to_string(),
                 "Bearer after-the-edit".to_string()
