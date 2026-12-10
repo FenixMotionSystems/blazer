@@ -79,14 +79,14 @@
 
   <div class="coder-topbar">
     {#if !app.sidebarOpen}
-      <button class="icon-btn sidebar-toggle" aria-label="Toggle Sidebar" title="Toggle Sidebar" onclick={() => app.sidebarOpen = true}>
+      <button class="icon-btn sidebar-toggle" aria-label={copy.toggleSidebar} title={copy.toggleSidebar} onclick={() => app.sidebarOpen = true}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
         </svg>
       </button>
     {/if}
     {#if app.coderState === 'running' && activeJob && !pipelineOpen}
-      <button class="icon-btn pipeline-toggle" aria-label="Show job panel" title="Show job panel" onclick={() => pipelineOpen = true}>
+      <button class="icon-btn pipeline-toggle" aria-label={copy.showJobPanel} title={copy.showJobPanel} onclick={() => pipelineOpen = true}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
         </svg>

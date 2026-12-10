@@ -2746,7 +2746,9 @@ impl Agent {
                     // point of the complaint). One note, once per run: the model
                     // gets a turn to close them or to say why they stay open, and
                     // a model that answers with the same open list twice closes
-                    // the turn instead of looping.
+                    // the turn instead of looping. Across turns the reminder
+                    // itself keeps quiet until the open set changes, so the
+                    // person does not read the same closing twice (10-12).
                     // Only for a run that did work, and never in plan mode,
                     // where "finish them now" would mean acting before the
                     // plan is approved.
@@ -2754,7 +2756,7 @@ impl Agent {
                         && self.todo_reminder.worked_this_run()
                         && self.permission_mode != PermissionMode::Plan
                     {
-                        if let Some(note) = TodoReminder::closing_note(&self.todo_list) {
+                        if let Some(note) = self.todo_reminder.closing_note(&self.todo_list) {
                             todo_close_note_sent = true;
                             tracing::info!(
                                 target: "blazer::reminders",
@@ -6846,6 +6848,320 @@ pub(crate) mod native_loop_tests {
                 .iter()
                 .any(|message| message.content.contains("todo list has not moved")),
             "a list that is touched needs no note"
+        );
+    }
+
+    /// The person saw the turn close twice with the same answer: the note went
+    /// out again on the next turn while #2 and #4 were still open on purpose
+    /// (Windows TUI, Muse Ember, 10-12 03:12–03:19). The note says a set of
+    /// items is open; once it has been said, saying it again only earns a
+    /// second closing paragraph, so the same set is announced once.
+    #[tokio::test]
+    async fn the_closing_note_is_announced_once_for_the_same_open_set() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = dir.path().join("turn-one.txt");
+        let second = dir.path().join("turn-two.txt");
+        std::fs::write(&first, "body").unwrap();
+        std::fs::write(&second, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // One: two items open and one read — work, so the note is due.
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "create".into(),
+                        name: "todo_create".into(),
+                        arguments: serde_json::json!({"items": [{"title": "uno"}, {"title": "dos"}]}),
+                    },
+                    NativeToolCall {
+                        id: "read-one".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": first.display().to_string()}),
+                    },
+                ]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "quedan abiertas a propósito".into(),
+                },
+                done(),
+            ],
+            // Two: the same two items, still open, and more work goes by.
+            vec![StreamEvent::Token {
+                content: "siguen abiertas".into(),
+            }, done()],
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "read-two".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": second.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "sigo esperando la prueba".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "nada más".into(),
+            }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("todo-close-once".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("first turn completes");
+        agent
+            .run_with_images("sigue".into(), vec![])
+            .await
+            .expect("second turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let last = inputs.last().expect("the turn made at least one call");
+        let notes = last
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("todo item(s) still open"))
+            .count();
+        assert_eq!(
+            notes, 1,
+            "the same open set is announced once, not once per turn: {notes}"
+        );
+    }
+
+    /// The other half of the rule: a set the person has not been told about
+    /// yet is worth one note. Marking one item changes the set, so the note
+    /// comes back — once.
+    #[tokio::test]
+    async fn a_changed_open_set_earns_the_closing_note_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = dir.path().join("turn-one.txt");
+        let second = dir.path().join("turn-two.txt");
+        std::fs::write(&first, "body").unwrap();
+        std::fs::write(&second, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "create".into(),
+                        name: "todo_create".into(),
+                        arguments: serde_json::json!({"items": [{"title": "uno"}, {"title": "dos"}]}),
+                    },
+                    NativeToolCall {
+                        id: "read-one".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": first.display().to_string()}),
+                    },
+                ]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "quedan dos".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "sigo".into(),
+            }, done()],
+            // Two: #2 is finished, so what is left is a different set.
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "complete".into(),
+                        name: "todo_complete".into(),
+                        arguments: serde_json::json!({"item_ids": [2]}),
+                    },
+                    NativeToolCall {
+                        id: "read-two".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": second.display().to_string()}),
+                    },
+                ]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "queda uno".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "nada más".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "fin".into(),
+            }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("todo-close-changed".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("first turn completes");
+        agent
+            .run_with_images("sigue".into(), vec![])
+            .await
+            .expect("second turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let last = inputs.last().expect("the turn made at least one call");
+        let notes = last
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("todo item(s) still open"))
+            .count();
+        assert_eq!(
+            notes, 2,
+            "a different open set is announced again, once: {notes}"
+        );
+    }
+
+    /// The TUI builds a fresh `Agent` for every message, so a note that only
+    /// lived in the agent would come back with the next one — the double
+    /// close the person saw. The session's state dir is what remembers.
+    #[tokio::test]
+    async fn a_rebuilt_agent_does_not_repeat_the_closing_note() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = dir.path().join("turn-one.txt");
+        let second = dir.path().join("turn-two.txt");
+        std::fs::write(&first, "body").unwrap();
+        std::fs::write(&second, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "create".into(),
+                        name: "todo_create".into(),
+                        arguments: serde_json::json!({"items": [{"title": "uno"}, {"title": "dos"}]}),
+                    },
+                    NativeToolCall {
+                        id: "read-one".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": first.display().to_string()}),
+                    },
+                ]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "quedan abiertas a propósito".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "sigo".into(),
+            }, done()],
+            // The next message, on a brand-new agent over the same session.
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "read-two".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": second.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "sigo esperando la prueba".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "fin".into(),
+            }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let build = |dir: &tempfile::TempDir, event_tx: mpsc::Sender<crate::AgentMessage>| {
+            AgentBuilder::new()
+                .main_provider(provider.clone())
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("todo-close-rebuilt".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .tool_mode(blazer_common::llm::ToolMode::Native)
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let mut first_turn = build(&dir, event_tx.clone());
+        first_turn
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("first turn completes");
+        let calls_after_first = provider.inputs.lock().unwrap().len();
+        drop(first_turn);
+
+        let mut second_turn = build(&dir, event_tx);
+        second_turn
+            .run_with_images("sigue".into(), vec![])
+            .await
+            .expect("second turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len() - calls_after_first,
+            2,
+            "a fresh agent on the same session must not buy the extra closing call"
+        );
+    }
+
+    /// Plan mode reads and plans; it must not be told to finish anything, so
+    /// the closing note stays out of it, as it always was.
+    #[tokio::test]
+    async fn plan_mode_gets_no_closing_todo_note() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "create".into(),
+                        name: "todo_create".into(),
+                        arguments: serde_json::json!({"items": [{"title": "uno"}, {"title": "dos"}]}),
+                    },
+                    NativeToolCall {
+                        id: "read".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": target.display().to_string()}),
+                    },
+                ]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "este es el plan".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "fin".into(),
+            }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("todo-close-plan".into())
+            .permission_mode(PermissionMode::Plan)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("planea".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let last = inputs.last().expect("the turn made at least one call");
+        assert!(
+            !last
+                .messages
+                .iter()
+                .any(|message| message.content.contains("todo item(s) still open")),
+            "plan mode is not asked to finish the open items"
         );
     }
 

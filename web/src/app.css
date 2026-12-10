@@ -655,3 +655,39 @@ html, body {
   :root.fenix .fenix-edge { animation: none; opacity: 1; }
   :root.fenix .fenix-halo { animation: none; opacity: 0.32; }
 }
+
+/* ─── Say there is more: a row that scrolls sideways ────────────────────
+   The provider row of the models modal and the section bar of Settings scroll
+   sideways on a phone. With no signal, the last tab ends up clipped and it
+   looks like nothing follows (lote 172, 360 px).
+
+   The gradient is a mask over the box that scrolls, not an ::after inside: an
+   absolutely positioned pseudo-element travels with the content and ends up in
+   the middle of the row. `edgeFade` (lib/actions/edgeFade.ts) is what lights up
+   each edge, and only the one that has more behind it. 18 px: enough for the
+   next tab to read half-visible —the proof that there is more— without erasing
+   it. */
+[data-fade-end='1'] {
+  mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent);
+}
+[data-fade-start='1'] {
+  mask-image: linear-gradient(to left, #000 calc(100% - 18px), transparent);
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 18px), transparent);
+}
+[data-fade-start='1'][data-fade-end='1'] {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 18px,
+    #000 calc(100% - 18px),
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 18px,
+    #000 calc(100% - 18px),
+    transparent 100%
+  );
+}

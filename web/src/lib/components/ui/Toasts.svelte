@@ -25,7 +25,11 @@
     position: fixed;
     top: 16px;
     right: 16px;
-    z-index: 1000;
+    /* Below the veil of an open modal (`.overlay`, z-index 200 in
+       Modal.svelte). A toast is a message that goes by; the form being filled
+       in is not. It used to sit above everything and on a phone it covered the
+       header of the modal (lot 172). */
+    z-index: 150;
     display: flex;
     flex-direction: column;
     gap: 8px;
