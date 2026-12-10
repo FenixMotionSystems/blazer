@@ -47,14 +47,28 @@ pub(super) enum SelectorOutcome {
         provider_id: String,
     },
     /// `/models` against a direct endpoint: open the picker with its models,
-    /// and write down the context sizes the endpoint declared on the way.
+    /// and write down the context sizes and per-model facts the endpoint
+    /// declared on the way.
     DirectModelPicker {
         title: String,
         subtitle: String,
         models: Vec<String>,
         current: Option<String>,
-        contexts: std::collections::BTreeMap<String, u32>,
+        /// The endpoint that answered, to check the person is still on it.
+        endpoint: String,
+        listing: blazer_common::llm::ModelListing,
     },
+    /// A provider's own answer, with no modal to open: the background refresh
+    /// that runs when the TUI lands on a provider. It writes the windows and
+    /// the per-model facts down and says nothing (lote 190).
+    DirectDeclaredModels {
+        endpoint: String,
+        listing: blazer_common::llm::ModelListing,
+    },
+    /// A background round trip with nothing to report: no sentence, no modal,
+    /// no state. It exists so a fire-and-forget task stays on this channel
+    /// without inventing a message nobody asked for.
+    Nothing,
 }
 
 impl App {
@@ -225,12 +239,17 @@ impl App {
                 subtitle,
                 models,
                 current,
-                contexts,
+                endpoint,
+                listing,
             } => {
-                self.record_declared_contexts(&contexts);
+                self.record_declared_listing(&endpoint, &listing);
                 let message = self.open_model_picker_modal(title, subtitle, models, current);
                 self.push_system_message(message);
             }
+            SelectorOutcome::DirectDeclaredModels { endpoint, listing } => {
+                self.record_declared_listing(&endpoint, &listing);
+            }
+            SelectorOutcome::Nothing => {}
         }
     }
 }

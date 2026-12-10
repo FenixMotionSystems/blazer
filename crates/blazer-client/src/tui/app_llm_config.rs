@@ -199,29 +199,60 @@ impl App {
         config
     }
 
-    /// What the catalogue says the model accepts as input. `direct_provider_config`
-    /// builds from `ProviderConfig::default()`, whose vision is "yes": every model
-    /// was sent images (a generated picture, a screenshot) until the provider
-    /// refused. Where the catalogue declares it, believe it; where it does not,
-    /// keep the default and let the first refusal switch images off.
+    /// What the model accepts as input. `direct_provider_config` builds from
+    /// `ProviderConfig::default()`, whose vision is "yes": every model was sent
+    /// images (a generated picture, a screenshot) until the provider refused.
+    /// Where the catalogue declares it, believe it; where it does not, keep the
+    /// default and let the first refusal switch images off.
+    ///
+    /// Audio and video have no such default — they were hard `false`, so a
+    /// model the catalogue does not describe could never receive either. What
+    /// the endpoint said about itself on its last refresh (`[connection]`
+    /// `model_input_modalities`, written by `refresh_declared_models`) is the
+    /// layer that fixes it: a `.mp4` read with `read_file` travels as
+    /// `video_url` instead of becoming a note that drops the file (lote 190).
     fn apply_declared_media(
         connection: &BlazerClientTomlConnection,
         model: &str,
         config: &mut ProviderConfig,
     ) {
-        let Some(id) = Self::current_client_direct_provider_id_for(connection) else {
-            return;
+        let entry = Self::current_client_direct_provider_id_for(connection).and_then(|id| {
+            let cwd = std::env::current_dir().ok();
+            let wanted = blazer_common::models_dev::normalize_provider_id(&id);
+            blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+                .into_iter()
+                .find(|entry| entry.id == wanted)
+        });
+        // The catalogue first, then what the provider declared, then the
+        // provider-wide list — one order for every surface, in
+        // `blazer_common::llm::declared_input_modalities`.
+        let declared = connection.declared_model_facts();
+        let inputs = blazer_common::llm::declared_input_modalities(
+            entry.as_ref(),
+            Some(&declared.model_input_modalities),
+            Some(model),
+        );
+        let accepts = |modality: &str| {
+            inputs.is_some_and(|inputs| {
+                inputs
+                    .iter()
+                    .any(|input| input.eq_ignore_ascii_case(modality))
+            })
         };
-        let cwd = std::env::current_dir().ok();
-        let wanted = blazer_common::models_dev::normalize_provider_id(&id);
-        let Some(entry) = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
-            .find(|entry| entry.id == wanted)
-        else {
-            return;
-        };
-        if let Some(vision) = blazer_common::llm::declared_vision(&entry, Some(model)) {
-            config.vision_supported = vision;
+        config.audio_supported = accepts("audio");
+        config.video_supported = accepts("video");
+        match entry
+            .as_ref()
+            .and_then(|entry| blazer_common::llm::declared_vision(entry, Some(model)))
+        {
+            Some(vision) => config.vision_supported = vision,
+            // Nothing in the catalogue: only a declaration can speak, and a
+            // model nobody describes keeps the permissive default.
+            None => {
+                if let Some(inputs) = inputs {
+                    config.vision_supported = accepts("image");
+                }
+            }
         }
     }
 

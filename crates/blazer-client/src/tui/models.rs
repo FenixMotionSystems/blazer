@@ -488,6 +488,23 @@ pub struct BlazerClientTomlConnection {
     /// next request. Absent = on.
     #[serde(default)]
     pub preserve_reasoning: Option<bool>,
+    /// What this provider's own `/models` declared each model takes as input
+    /// (`text`, `image`, `audio`, `video`), for the models the baked catalogue
+    /// does not describe — lote 190. The refresh writes it here, beside the
+    /// context windows, so the next start does not have to ask again.
+    ///
+    /// This is the layer BETWEEN the catalogue and the provider-wide list: the
+    /// catalogue's own per-model entry wins over it (a `providers.json` written
+    /// by hand is a decision), and it wins over a provider-wide declaration.
+    /// See `blazer_common::llm::declared_input_modalities`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_input_modalities: BTreeMap<String, Vec<String>>,
+    /// Per-model native tool calling, from the endpoint's `supported_parameters`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_tool_call: BTreeMap<String, bool>,
+    /// Per-model reasoning support, from `supported_parameters`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_reasoning_support: BTreeMap<String, bool>,
 }
 
 impl BlazerClientTomlConnection {
@@ -500,6 +517,36 @@ impl BlazerClientTomlConnection {
             .map(|path| path.trim())
             .filter(|path| !path.is_empty())
             .map(std::path::PathBuf::from)
+    }
+
+    /// What the provider's own `/models` declared, in the shape the whole
+    /// crate reads it (`DeclaredModelFacts`): the pickers and the turn resolve
+    /// capabilities from this, not from three maps each doing its own lookup.
+    ///
+    /// `model_vision_support` is left empty on purpose: vision is a reading of
+    /// `model_input_modalities` here, and two stores for one fact drift.
+    pub fn declared_model_facts(&self) -> blazer_common::llm::DeclaredModelFacts {
+        blazer_common::llm::DeclaredModelFacts {
+            model_vision_support: BTreeMap::new(),
+            model_input_modalities: self.model_input_modalities.clone(),
+            model_output_modalities: BTreeMap::new(),
+            model_tool_call: self.model_tool_call.clone(),
+            model_reasoning_support: self.model_reasoning_support.clone(),
+        }
+    }
+
+    /// Take what a refresh just learned about this provider's models.
+    ///
+    /// Every map is extended, never replaced, exactly as the server's
+    /// `apply_declared_models` does: an endpoint that answers without its
+    /// `architecture` block (most of them do) must not erase what the same
+    /// endpoint declared before.
+    pub fn absorb_declared_models(&mut self, facts: &blazer_common::llm::DeclaredModelFacts) {
+        self.model_input_modalities
+            .extend(facts.model_input_modalities.clone());
+        self.model_tool_call.extend(facts.model_tool_call.clone());
+        self.model_reasoning_support
+            .extend(facts.model_reasoning_support.clone());
     }
 }
 

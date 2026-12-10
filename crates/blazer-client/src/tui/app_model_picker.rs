@@ -2,7 +2,17 @@ use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 use super::app_selector_inbox::SelectorOutcome;
 
-use blazer_common::llm::{fetch_openai_compat_models_with_context, load_direct_provider_catalog};
+use blazer_common::llm::{fetch_openai_compat_model_listing, load_direct_provider_catalog};
+
+/// Whether the catalogue entry has anything to say about `model`: it lists it,
+/// or it carries a per-model fact for it.
+fn entry_knows_model(entry: &blazer_common::llm::DirectProviderCatalogEntry, model: &str) -> bool {
+    entry.models.iter().any(|known| known == model)
+        || entry.model_input_modalities.contains_key(model)
+        || entry.model_vision_support.contains_key(model)
+        || entry.model_tool_call.contains_key(model)
+        || entry.model_reasoning_support.contains_key(model)
+}
 
 impl App {
     /// Human labels for a served model list, in the same order.
@@ -117,57 +127,154 @@ impl App {
         ))
     }
 
-    /// Write down the context sizes an endpoint declared, filling gaps only.
+    /// Write down what a provider's own `/models` said, into the store this
+    /// process reads its direct provider from: the context windows, and — for
+    /// the models nobody else describes — what each one takes and can do.
     ///
-    /// A value the user set with `/context` is their decision and outranks
-    /// this; only models we know nothing about get one.
-    pub(super) fn record_declared_contexts(
-        &self,
-        contexts: &std::collections::BTreeMap<String, u32>,
-    ) {
-        if contexts.is_empty() {
-            return;
+    /// One writer for the three places that ask: landing on a provider
+    /// (`refresh_declared_models`), opening `/model`
+    /// (`SelectorOutcome::DirectModelPicker`) and `/provider models`. A task
+    /// with no `&mut App` uses this and keeps its own snapshot; a path that has
+    /// one adopts the `[connection]` that was just written, so the very next
+    /// turn already runs on what the endpoint declared.
+    ///
+    /// `endpoint` is the one that answered: a refresh that lands after the
+    /// person moved to another provider must not write one provider's facts
+    /// into another's connection.
+    pub(super) fn store_declared_listing(
+        endpoint: &str,
+        listing: &blazer_common::llm::ModelListing,
+        known_contexts: &std::collections::BTreeMap<String, u32>,
+    ) -> Option<BlazerClientTomlConnection> {
+        let path = Self::client_config_path_for_write().ok()?;
+        let (_, mut config) = Self::load_client_toml_at(&path).ok()?;
+        let connection = config.connection.as_mut()?;
+        if !super::app_slots::same_endpoint(
+            connection.base_url.as_deref().unwrap_or_default(),
+            endpoint,
+        ) {
+            return None;
         }
-        // Snapshot-backed: "already declared for THIS process's model" — a
-        // sibling TUI's writes to the same map must not be read as if they
-        // were this process's own.
-        let known = &self.connection_snapshot.model_context_sizes;
-        for (model, window) in contexts {
-            if known.contains_key(model) {
+        let facts = blazer_common::llm::DeclaredModelFacts::from_declared(&listing.declared);
+        if listing.contexts.is_empty() && facts.is_empty() {
+            return None;
+        }
+        // Filling gaps only: a window the person set with `/context` is their
+        // decision, and the snapshot says which ones this process already had.
+        for (model, window) in &listing.contexts {
+            if known_contexts.contains_key(model) {
                 continue;
             }
-            let _ = Self::set_direct_model_context(model, Some(*window));
+            connection
+                .model_context_sizes
+                .insert(model.clone(), *window);
+        }
+        connection.absorb_declared_models(&facts);
+        Self::save_client_toml(&path, &config).ok()?;
+        config.connection
+    }
+
+    /// `store_declared_listing`, on the process that asked: the connection that
+    /// was just written replaces this process's own, so a video read right
+    /// after a refresh travels as a video instead of waiting for a restart.
+    pub(super) fn record_declared_listing(
+        &mut self,
+        endpoint: &str,
+        listing: &blazer_common::llm::ModelListing,
+    ) {
+        let known = self.connection_snapshot.model_context_sizes.clone();
+        if let Some(connection) = Self::store_declared_listing(endpoint, listing, &known) {
+            self.connection_snapshot = connection;
         }
     }
 
-    /// Ask the active provider what contexts its models have, and write them
-    /// down.
+    /// Ask the active provider what its models are and what they take, and
+    /// write both down.
     ///
     /// Called when switching TO a provider, not only when browsing its models:
-    /// otherwise the context stays unknown until the user happens to open the
-    /// picker, and "abre `/model` una vez" is not something anybody should
-    /// have to know. Best-effort — a provider that cannot be reached, or one
-    /// that declares nothing, simply leaves the gap it already had.
-    pub(super) fn refresh_declared_contexts(&mut self) {
+    /// otherwise the context stays unknown, and so does a model newer than the
+    /// baked catalogue, until the person happens to open the picker — and
+    /// "abre `/model` una vez" is not something anybody should have to know.
+    /// Best-effort: a provider that cannot be reached, or one that declares
+    /// nothing, leaves the gaps it already had.
+    pub(super) fn refresh_declared_models(&mut self) {
         let Ok(config) = self.active_provider_config_snapshot() else {
             return;
         };
-        // Fire and forget on the runtime: `/provider <id>` in direct mode waits
-        // for this today, and the answer only fills gaps in a map.
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let known = self.connection_snapshot.model_context_sizes.clone();
-        handle.spawn(async move {
-            if let Ok((_, contexts)) = fetch_openai_compat_models_with_context(&config).await {
-                for (model, window) in contexts {
-                    if known.contains_key(&model) {
-                        continue;
-                    }
-                    let _ = App::set_direct_model_context(&model, Some(window));
-                }
+        let endpoint = config.base_url.clone();
+        // Fire and forget on the runtime: the answer only fills maps, and the
+        // person is not waiting for it.
+        self.spawn_selector(async move {
+            match fetch_openai_compat_model_listing(&config).await {
+                Ok(listing) => SelectorOutcome::DirectDeclaredModels { endpoint, listing },
+                // A gap fill nobody asked for: a provider that cannot be
+                // reached leaves the session exactly as it was, with no
+                // sentence about it.
+                Err(_) => SelectorOutcome::Nothing,
             }
         });
+    }
+
+    /// What each entry of a served list is known to take and do, in the same
+    /// order: `vision`, `audio`, `video`, `tools`, `reasoning`. Empty for a
+    /// model nobody describes, so the row says nothing rather than claiming
+    /// «no».
+    ///
+    /// Two sources, the same two the turn reads: the catalogue, and — when this
+    /// process runs direct, whose list this is — what the provider declared on
+    /// its own `/models` and the refresh wrote down. Anything the catalogue says
+    /// wins, because it already carries the person's own `providers.json`.
+    ///
+    /// A server list names another machine's providers, so the local
+    /// `[connection]` facts are left out of it: the same id there is a different
+    /// endpoint.
+    pub(super) fn catalog_model_capabilities(&self, models: &[String]) -> Vec<Vec<String>> {
+        let cwd = std::env::current_dir().ok();
+        let catalog = load_direct_provider_catalog(cwd.as_deref());
+        let direct = Self::resolved_connection_mode_for(&self.session_connection_snapshot())
+            == "direct";
+        let facts = direct.then(|| self.connection_snapshot.declared_model_facts());
+        let facts = facts.filter(|facts| !facts.is_empty());
+        let own_entry = direct.then(|| {
+            Self::current_client_direct_provider_id_for(&self.session_connection_snapshot())
+                .map(|id| blazer_common::models_dev::normalize_provider_id(&id).to_string())
+                .and_then(|id| catalog.iter().find(|entry| entry.id == id))
+        });
+        models
+            .iter()
+            .map(|model| {
+                // Direct mode asks the provider this connection names, and only
+                // that one: a model served by two providers is described by the
+                // endpoint the turn will actually reach. Anywhere else the ids
+                // arrive with no provider attached, so every entry that knows
+                // the model gets a word and they are put together.
+                let own = own_entry.as_ref().and_then(|entry| entry.as_ref());
+                let (entries, declared): (
+                    Vec<&blazer_common::llm::DirectProviderCatalogEntry>,
+                    Option<&blazer_common::llm::DeclaredModelFacts>,
+                ) = match own {
+                    Some(entry) => (vec![entry], facts.as_ref()),
+                    None => (
+                        catalog
+                            .iter()
+                            .filter(|entry| entry_knows_model(entry, model))
+                            .collect(),
+                        None,
+                    ),
+                };
+                let mut capabilities: Vec<String> = Vec::new();
+                for entry in entries {
+                    for capability in
+                        blazer_common::llm::model_capabilities(Some(entry), declared, model)
+                    {
+                        if !capabilities.contains(&capability) {
+                            capabilities.push(capability);
+                        }
+                    }
+                }
+                capabilities
+            })
+            .collect()
     }
 
     pub(super) fn open_model_picker_modal(
@@ -192,6 +299,7 @@ impl App {
             subtitle: subtitle.into(),
             all_models: models.clone(),
             model_labels,
+            model_capabilities: self.catalog_model_capabilities(&models),
             filtered_indices: (0..models.len()).collect(),
             filter: String::new(),
             regex_error: None,
@@ -422,21 +530,22 @@ impl App {
                         let lang = self.lang.clone();
                         let announced = base_url.clone();
                         self.spawn_selector(async move {
-                            match fetch_openai_compat_models_with_context(&provider_config).await {
-                                Ok((models, contexts)) => {
+                            match fetch_openai_compat_model_listing(&provider_config).await {
+                                Ok(listing) => {
                                     let models = Self::models_with_declared_variants(
                                         &base_url,
-                                        models,
+                                        listing.models.clone(),
                                         &load_direct_provider_catalog(
                                             std::env::current_dir().ok().as_deref(),
                                         ),
                                     );
                                     SelectorOutcome::DirectModelPicker {
                                         title,
-                                        subtitle: base_url,
+                                        subtitle: base_url.clone(),
                                         models,
                                         current,
-                                        contexts,
+                                        endpoint: base_url,
+                                        listing,
                                     }
                                 }
                                 Err(error) => SelectorOutcome::Settled {
@@ -1049,5 +1158,498 @@ mod tests {
             std::slice::from_ref(&entry),
         );
         assert_eq!(untouched, vec!["m".to_string()]);
+    }
+
+    // ------------------------------------------------------------------
+    // What the provider declares about its own models (lote 190)
+    // ------------------------------------------------------------------
+
+    /// The model this lot is about: served by OpenRouter, described by
+    /// OpenRouter's own `/models`, and unknown to the baked catalogue.
+    const EMBER: &str = "meta/muse-ember-1.1:free";
+
+    /// OpenRouter's answer, shortened: what the endpoint says it takes and what
+    /// its models can do, next to a model with nothing declared at all.
+    const OPENROUTER_MODELS: &str = r#"{
+        "data": [
+            {
+                "id": "meta/muse-ember-1.1:free",
+                "context_length": 262144,
+                "architecture": {
+                    "input_modalities": ["text", "image", "audio", "video"],
+                    "output_modalities": ["text"]
+                },
+                "supported_parameters": ["tools", "reasoning", "reasoning_effort"]
+            },
+            { "id": "texto/plano-1", "context_length": 4096 }
+        ]
+    }"#;
+
+    /// One stand-in provider on a local port: `/v1/models` answers with
+    /// `models`, `/v1/chat/completions` records the body it was sent and
+    /// answers one token. No real service is dialed — the assignment forbids
+    /// it, and nothing here needs one.
+    struct FakeProvider {
+        url: String,
+        bodies: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl FakeProvider {
+        fn start(models: &'static str) -> Self {
+            use std::io::Write;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let bodies: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&bodies);
+            std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let Some((path, body)) = read_request(&mut stream) else {
+                        continue;
+                    };
+                    let (content_type, answer) = if path.ends_with("/models") {
+                        ("application/json", models.to_string())
+                    } else if path.ends_with("/chat/completions") {
+                        if let Ok(body) = serde_json::from_str::<serde_json::Value>(&body) {
+                            recorded.lock().unwrap().push(body);
+                        }
+                        (
+                            "text/event-stream",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"vale\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                                .to_string(),
+                        )
+                    } else {
+                        ("application/json", "{}".to_string())
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            Self { url, bodies }
+        }
+
+        /// Every completion body it was sent, in order.
+        fn completion_bodies(&self) -> Vec<serde_json::Value> {
+            self.bodies.lock().unwrap().clone()
+        }
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        use std::io::Read;
+
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let mut lines = head.lines();
+        let path = lines
+            .next()?
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = buffer[header_end..].to_vec();
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        Some((path, String::from_utf8_lossy(&body).to_string()))
+    }
+
+    /// A `client.toml` of this test's own, so the refresh writes into a temp file
+    /// and a `[connection]` can be read back the way a restart would read it.
+    struct ConfigFile {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        _guard: crate::tui::config_paths::test_override::Guard,
+    }
+
+    impl ConfigFile {
+        fn with_ember_connection(endpoint: &str) -> Self {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("blazer-client.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[connection]\nmode = \"direct\"\nprovider = \"openrouter\"\nbase_url = \"{endpoint}/v1\"\nmodel = \"{EMBER}\"\napi_key = \"clave-de-prueba\"\n"
+                ),
+            )
+            .expect("write client.toml");
+            let guard = crate::tui::config_paths::test_override::override_client_config_path(
+                path.clone(),
+            );
+            Self {
+                _dir: dir,
+                path,
+                _guard: guard,
+            }
+        }
+
+        fn connection(&self) -> BlazerClientTomlConnection {
+            App::connection_snapshot_at(&self.path)
+        }
+
+        /// What the file says the model takes, read as the file says it: the
+        /// store the next start reads, without going through the struct that
+        /// this lot adds the field to.
+        fn stored_input_modalities(&self, model: &str) -> Option<Vec<String>> {
+            let text = std::fs::read_to_string(&self.path).ok()?;
+            let parsed: toml::Value = toml::from_str(&text).ok()?;
+            parsed
+                .get("connection")?
+                .get("model_input_modalities")?
+                .get(model)?
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect()
+                })
+        }
+    }
+
+    /// The catalogue really knows nothing about `EMBER`: without this the test
+    /// would pass on the baked values and prove nothing.
+    fn catalogue_describes(model: &str) -> bool {
+        blazer_common::llm::load_direct_provider_catalog(None)
+            .iter()
+            .any(|entry| {
+                entry.models.iter().any(|known| known == model)
+                    || entry.model_input_modalities.contains_key(model)
+                    || entry.model_tool_call.contains_key(model)
+            })
+    }
+
+    /// The rows a frame painted, one string per terminal row: the buffer is a
+    /// flat list of cells, and a substring of it is not a row.
+    fn painted_rows(
+        terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+        width: usize,
+    ) -> Vec<String> {
+        let cells: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol().to_string())
+            .collect();
+        cells.chunks(width).map(|row| row.concat()).collect()
+    }
+
+    /// The selector is where a person decides what to put a model through, so it
+    /// has to say what the model can do: an endpoint that declares audio, video
+    /// and tools used to look exactly like one that declares nothing, and the
+    /// row said only the id (lote 190).
+    ///
+    /// Painted from the same two sources the turn reads — the catalogue and what
+    /// the provider declared — so the row cannot promise a video the request
+    /// will drop.
+    #[test]
+    fn the_selector_paints_what_the_model_takes_and_can_do() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.startup_complete = true;
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("openrouter".into());
+        app.connection_snapshot.base_url = Some("http://127.0.0.1:9/v1".into());
+        app.connection_snapshot.model = Some(EMBER.into());
+        // What the refresh wrote down: the endpoint's own words.
+        app.connection_snapshot.model_input_modalities.insert(
+            EMBER.into(),
+            ["text", "image", "audio", "video"].map(String::from).to_vec(),
+        );
+        app.connection_snapshot
+            .model_tool_call
+            .insert(EMBER.into(), true);
+        app.connection_snapshot
+            .model_reasoning_support
+            .insert(EMBER.into(), true);
+
+        app.open_model_picker_modal(
+            "Modelos",
+            "http://127.0.0.1:9/v1",
+            vec![EMBER.to_string(), "texto/plano-1".to_string()],
+            Some(EMBER.to_string()),
+        );
+
+        let backend = ratatui::backend::TestBackend::new(200, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a terminal");
+        terminal
+            .draw(|frame| crate::tui::render::ui(frame, &mut app))
+            .expect("a frame");
+        let rows = painted_rows(&terminal, 200);
+        let screen = rows.join("\n");
+
+        // The picker splits the id at its namespace, so the row is found by the
+        // model's own name beside the namespace — the top bar names the model
+        // too, without one.
+        let row = rows
+            .iter()
+            .find(|line| line.contains("muse-ember-1.1:free") && line.contains("meta"))
+            .unwrap_or_else(|| panic!("the model is not on screen:\n{screen}"));
+        for word in ["Visión", "Audio", "Vídeo", "Herramientas", "Razonamiento"] {
+            assert!(
+                row.contains(word),
+                "the row does not say «{word}»: {row:?}\n{screen}"
+            );
+        }
+        // And a model nobody describes says nothing rather than «nothing». The
+        // id is split at its namespace here too (`plano-1  texto`).
+        let plain = rows
+            .iter()
+            .find(|line| line.contains("plano-1"))
+            .unwrap_or_else(|| panic!("the second model is not on screen:\n{screen}"));
+        assert!(
+            !plain.contains("Vídeo") && !plain.contains("Herramientas"),
+            "a model with no declaration promises nothing: {plain:?}"
+        );
+    }
+
+    /// A terminal is not always 200 columns wide. At 120 the row still names the
+    /// two things this lot is about — a video and a recording are what a model
+    /// either takes or drops — and the reader of a clipped row is a rendering
+    /// limit, not a missing fact.
+    #[test]
+    fn the_selector_says_audio_and_video_at_a_usual_width() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.startup_complete = true;
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("openrouter".into());
+        app.connection_snapshot.base_url = Some("http://127.0.0.1:9/v1".into());
+        app.connection_snapshot.model = Some(EMBER.into());
+        app.connection_snapshot.model_input_modalities.insert(
+            EMBER.into(),
+            ["text", "image", "audio", "video"].map(String::from).to_vec(),
+        );
+        app.open_model_picker_modal(
+            "Modelos",
+            "http://127.0.0.1:9/v1",
+            vec![EMBER.to_string()],
+            Some(EMBER.to_string()),
+        );
+
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a terminal");
+        terminal
+            .draw(|frame| crate::tui::render::ui(frame, &mut app))
+            .expect("a frame");
+        let rows = painted_rows(&terminal, 120);
+        let row = rows
+            .iter()
+            .find(|line| line.contains("muse-ember-1.1:free") && line.contains("meta"))
+            .unwrap_or_else(|| panic!("the model is not on screen:\n{}", rows.join("\n")));
+        for word in ["Audio", "Vídeo"] {
+            assert!(row.contains(word), "the row does not say «{word}»: {row:?}");
+        }
+    }
+
+    /// What the refresh does to a provider's answer, without the process-wide
+    /// `CODEX_LLM_*` ladder other tests move: the endpoint asked, the answer
+    /// fetched, the outcome settled on the App (which writes it down).
+    ///
+    /// The one thing this skips is `active_provider_config_snapshot`, the
+    /// resolution `refresh_declared_models` uses to find the endpoint — it
+    /// reads those variables first, so it is not reproducible under a suite
+    /// that writes them from other tests.
+    async fn refresh_ember(app: &mut App, endpoint: &str) -> blazer_common::llm::ModelListing {
+        let connection = app.connection_snapshot.clone();
+        let fetch_config = blazer_common::llm::ProviderConfig {
+            base_url: connection.base_url.clone().expect("the endpoint"),
+            api_key: connection.api_key.clone(),
+            ..Default::default()
+        };
+        let listing = blazer_common::llm::fetch_openai_compat_model_listing(&fetch_config)
+            .await
+            .expect("the stand-in answers /models");
+        app.settle_selector_outcome(SelectorOutcome::DirectDeclaredModels {
+            endpoint: endpoint.to_string(),
+            listing: listing.clone(),
+        });
+        listing
+    }
+
+    /// The provider config this connection builds for the model, resolved
+    /// without going through the environment (`resolved_direct_provider_config_for`
+    /// is pure over its two arguments).
+    fn config_for(
+        connection: &BlazerClientTomlConnection,
+    ) -> blazer_common::llm::ProviderConfig {
+        let llm = ResolvedLlmConfig {
+            endpoint: connection.base_url.clone().unwrap_or_default(),
+            model: connection.model.clone().unwrap_or_default(),
+            api_key: connection.api_key.clone(),
+            reasoning_effort: None,
+            preserve_reasoning: None,
+        };
+        App::resolved_direct_provider_config_for(connection, &llm)
+    }
+
+    /// Ember's case, 08-12: OpenRouter's `/models` says the model takes video,
+    /// audio and images, and carries tools and reasoning — and the baked
+    /// catalogue has never heard of it. The server has read that answer since
+    /// `7efd91bd`; the direct TUI kept describing the model with the catalogue
+    /// alone, so `video_supported` stayed `false` and a `.mp4` read with
+    /// `read_file` reached the model as «the current model does not accept
+    /// video» — a note instead of the file.
+    ///
+    /// This drives the refresh the TUI runs when it lands on a provider, then
+    /// rebuilds the connection from the file the refresh wrote: what the next
+    /// start (or the very next turn, for the connection this process adopts)
+    /// sees.
+    #[tokio::test]
+    async fn the_direct_refresh_writes_down_what_the_provider_declares() {
+        assert!(
+            !catalogue_describes(EMBER),
+            "the catalogue describes {EMBER}: this test would prove nothing"
+        );
+        let provider = FakeProvider::start(OPENROUTER_MODELS);
+        let config_file = ConfigFile::with_ember_connection(&provider.url);
+
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot = config_file.connection();
+        let endpoint = app.connection_snapshot.base_url.clone().expect("the endpoint");
+        refresh_ember(&mut app, &endpoint).await;
+
+        // The round trip wrote the windows down; then the facts it carried.
+        let connection = config_file.connection();
+        assert!(
+            connection.model_context_sizes.contains_key(EMBER),
+            "the refresh must still write the windows the endpoint declared"
+        );
+        assert_eq!(
+            config_file.stored_input_modalities(EMBER),
+            Some(["text", "image", "audio", "video"].map(String::from).to_vec()),
+            "and what it declares the model takes"
+        );
+        assert!(
+            app.connection_snapshot
+                .model_input_modalities
+                .contains_key(EMBER),
+            "and this process already runs on it, without a restart"
+        );
+
+        let config = config_for(&connection);
+        assert!(
+            config.video_supported,
+            "the endpoint says video: the video must travel, not become a note"
+        );
+        assert!(config.audio_supported, "and audio");
+        assert!(config.vision_supported, "and images");
+    }
+
+    /// The same answer, all the way to the wire: a `.mp4` read with `read_file`
+    /// goes out as a `video_url` part. Before the refresh — or for a model
+    /// nothing describes — the request carries the note instead, which is what
+    /// the person saw. Both halves are here so the pair cannot drift.
+    #[tokio::test]
+    async fn a_video_read_with_read_file_travels_as_video_url() {
+        let provider = FakeProvider::start(OPENROUTER_MODELS);
+        let config_file = ConfigFile::with_ember_connection(&provider.url);
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot = config_file.connection();
+        let endpoint = app.connection_snapshot.base_url.clone().expect("the endpoint");
+
+        // The tool's own answer, lifted into an attachment exactly as the agent
+        // loop does it.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, b"ftyp").expect("write the clip");
+        let read = blazer_core::tools::file::read_file(&serde_json::json!({
+            "path": clip.display().to_string()
+        }))
+        .await
+        .expect("read_file reads the clip");
+        let (_, attachments) = blazer_core::agent::extract_tool_result_images(&read);
+        assert_eq!(attachments.len(), 1, "read_file hands over the clip: {read}");
+
+        let send = |config: blazer_common::llm::ProviderConfig| {
+            let client = blazer_common::llm::create_provider(config);
+            client.stream_completion(
+                blazer_common::llm::ChatInput {
+                    messages: vec![blazer_common::llm::ChatMessage::with_images(
+                        "user",
+                        "mira este vídeo",
+                        attachments.clone(),
+                    )],
+                    ..Default::default()
+                },
+                tokio_util::sync::CancellationToken::new(),
+            )
+        };
+        let next_body = |after: usize| {
+            let provider = &provider;
+            async move {
+                let mut bodies = provider.completion_bodies();
+                for _ in 0..300 {
+                    if bodies.len() > after {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    bodies = provider.completion_bodies();
+                }
+                bodies
+                    .get(after)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("request {} never reached the endpoint", after + 1))
+            }
+        };
+
+        // Nothing has been refreshed yet: the catalogue does not know the model
+        // either, so the file cannot travel and the turn says why.
+        let before = config_for(&config_file.connection());
+        let _stream = send(before);
+        let body = next_body(0).await;
+        assert!(
+            body.to_string().contains("does not accept video"),
+            "with nobody describing the model the file is dropped, and said: {body}"
+        );
+
+        // Now the refresh the TUI runs on landing on a provider, out of the
+        // connection this process adopts.
+        refresh_ember(&mut app, &endpoint).await;
+        let connection = app.connection_snapshot.clone();
+        let after = config_for(&connection);
+        let _stream = send(after);
+        let body = next_body(1).await;
+        let parts = body["messages"][0]["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the turn carries media parts: {body}"));
+        assert!(
+            parts.iter().any(|part| part["type"] == "video_url"),
+            "the clip travels as video_url: {body}"
+        );
+        assert!(
+            !body.to_string().contains("does not accept video"),
+            "and never as the note that drops the file: {body}"
+        );
     }
 }

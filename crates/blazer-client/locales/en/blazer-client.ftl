@@ -2660,3 +2660,11 @@ dictation-retry-none = there is no saved audio to retry
 dictation-retry-unreadable = the saved audio could not be read: { $why }
 dictation-retry-done = retried: { $words } words in the box
 dictation-usage = dictation: on, off, local, api, server, retry, key or doctor; I do not know «{ $word }»
+
+# What a model takes and can do, in the model picker's row. Capitalised because
+# it heads the row's list.
+model-capability-vision = Vision
+model-capability-audio = Audio
+model-capability-video = Video
+model-capability-tools = Tools
+model-capability-reasoning = Reasoning

@@ -100,6 +100,7 @@ async fn new_with_the_model_picker_open_is_never_sent_as_text() {
         subtitle: String::new(),
         all_models: Vec::new(),
         model_labels: Vec::new(),
+        model_capabilities: Vec::new(),
         filtered_indices: Vec::new(),
         filter: String::new(),
         regex_error: None,

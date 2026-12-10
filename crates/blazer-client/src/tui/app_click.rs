@@ -997,6 +997,7 @@ mod list_pointer_tests {
             title: "Models".into(),
             subtitle: "pick one".into(),
             model_labels: vec![None; models.len()],
+            model_capabilities: vec![Vec::new(); models.len()],
             filtered_indices: (0..models.len()).collect(),
             all_models: models,
             filter: String::new(),

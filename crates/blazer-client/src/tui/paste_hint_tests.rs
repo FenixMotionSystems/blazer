@@ -43,6 +43,7 @@ fn model_picker() -> AppModal {
         subtitle: String::new(),
         all_models: vec!["gpt-5.1".into()],
         model_labels: vec![None],
+        model_capabilities: vec![Vec::new()],
         filtered_indices: vec![0],
         filter: String::new(),
         regex_error: None,
