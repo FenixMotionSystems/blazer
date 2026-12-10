@@ -2622,6 +2622,12 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'session_deleted': {
       if (typeof msg.id === 'string') {
+        // The session that was being written is gone. Left set, its id went on
+        // deciding what counts as the open conversation's traffic
+        // (`isForegroundSession` reads it while no chat is open) and what the
+        // coder/builder streams compare against — for a chat that no longer
+        // exists. `removeChatSession` clears the rest of its turn.
+        if (_generatingSessionId === msg.id) _generatingSessionId = null;
         removeChatSession(msg.id);
         refreshProjectsForSessionHierarchy();
       }

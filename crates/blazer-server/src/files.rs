@@ -139,9 +139,15 @@ pub fn project_assets_dir(base_dir: &Path, project: Option<&str>) -> PathBuf {
     match project.map(str::trim).filter(|slug| !slug.is_empty()) {
         // Same parent as `projects/<slug>/memory` (agentes::projects_root), so a
         // project keeps everything it owns under one root.
-        Some(slug) => base_dir.join("projects").join(slug).join("assets"),
+        Some(slug) => project_root_dir(base_dir, slug).join("assets"),
         None => workspace_root_dir(base_dir).join("assets"),
     }
+}
+
+/// One project's folder, caller-validated slug. The layout lives here only:
+/// everything that needs a project path comes through this.
+pub fn project_root_dir(base_dir: &Path, slug: &str) -> PathBuf {
+    base_dir.join("projects").join(slug)
 }
 
 pub fn workspace_sessions_dir(base_dir: &Path) -> PathBuf {
@@ -1154,6 +1160,91 @@ pub async fn load_session_file(
         .await
         .with_context(|| format!("Attachment metadata not found: {}", path.display()))?;
     Ok(serde_json::from_str(&content)?)
+}
+
+/// The media a turn can produce and the web can show, by extension.
+///
+/// This is an allow-list on purpose: the route below hands bytes to a browser,
+/// so a new extension has to be a decision taken here, never a pass-through.
+pub fn generated_media_mime(path: &Path) -> Option<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "m4v" => "video/x-m4v",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        _ => return None,
+    })
+}
+
+/// Turn the path a generation tool reported (`path: assets/fenix.png`) into the
+/// file on disk, or refuse.
+///
+/// The tool writes relative to the folder its turn runs in, which is the
+/// session's own folder for a web chat and the project's (or its worktree) for
+/// a session bound to one. All three are tried, and nothing else: the name
+/// comes from the client, so it may not point at an absolute path, may not
+/// climb out with `..`, and must survive `canonicalize` inside the root it was
+/// resolved against — a symlink pointing outside is the same escape as `..`.
+pub fn resolve_session_media(
+    base_dir: &Path,
+    session_id: &str,
+    project: Option<&str>,
+    relative: &str,
+) -> Result<PathBuf> {
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
+    let trimmed = relative.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("a media file is needed");
+    }
+    let requested = Path::new(trimmed);
+    if requested.is_absolute() {
+        anyhow::bail!("a media path must be relative to the session: {trimmed}");
+    }
+    // Normal components only: no `..`, no root, no Windows prefix.
+    if !requested
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        anyhow::bail!("a media path may not leave the session: {trimmed}");
+    }
+    if generated_media_mime(requested).is_none() {
+        anyhow::bail!("not a picture, a video or a sound: {trimmed}");
+    }
+
+    let mut roots = vec![session_workspace_dir(base_dir, session_id)];
+    if let Some(slug) = project.map(str::trim).filter(|slug| !slug.is_empty()) {
+        roots.push(project_root_dir(base_dir, slug));
+    }
+    roots.push(repo_worktree_dir(base_dir, session_id));
+
+    for root in roots {
+        let Ok(real_root) = std::fs::canonicalize(&root) else {
+            continue;
+        };
+        let Ok(real) = std::fs::canonicalize(root.join(requested)) else {
+            continue;
+        };
+        if real.starts_with(&real_root) && real.is_file() {
+            return Ok(real);
+        }
+    }
+    anyhow::bail!("no such generated file: {trimmed}")
 }
 
 pub async fn list_session_files(
@@ -4302,5 +4393,118 @@ mod library_tests {
             error.to_string().to_lowercase().contains("artifact"),
             "{error}"
         );
+    }
+}
+
+/// The bytes a turn generated, as the web's media card asks for them (lote
+/// 165): the name in the URL is client input, so what matters here is every
+/// way it could point at something that is not that turn's own picture.
+#[cfg(test)]
+mod generated_media_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// A generated picture is written into the folder the turn runs in, and its
+    /// `path:` line is relative to it: that is the name the media card asks for.
+    #[test]
+    fn a_generated_picture_is_found_where_the_turn_wrote_it() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let assets = session_workspace_dir(base, "chat-1").join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("fenix.png"), b"png").unwrap();
+
+        let found = resolve_session_media(base, "chat-1", None, "assets/fenix.png")
+            .expect("the picture the turn just wrote");
+        assert!(found.is_absolute());
+        assert_eq!(found.file_name().unwrap(), "fenix.png");
+        assert_eq!(found.parent().unwrap(), std::fs::canonicalize(&assets).unwrap());
+    }
+
+    /// A session inside a project writes there, not in the chat's own folder.
+    #[test]
+    fn a_project_media_file_resolves_under_the_projects_folder() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let assets = project_root_dir(base, "viajes").join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("muelle.mp4"), b"mp4").unwrap();
+
+        let found = resolve_session_media(base, "chat-2", Some("viajes"), "assets/muelle.mp4")
+            .expect("the video in the project");
+        assert_eq!(found.file_name().unwrap(), "muelle.mp4");
+    }
+
+    /// The name comes from the client: it may not climb out, and asking for an
+    /// absolute path is the same escape with fewer steps.
+    #[test]
+    fn a_name_that_leaves_the_session_is_refused() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let root = session_workspace_dir(base, "chat-3");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        // A real picture outside every root: if resolution ever follows `..`
+        // this is the file it would hand to a browser.
+        std::fs::write(base.join("secreto.png"), b"png").unwrap();
+
+        for attempt in [
+            "../secreto.png",
+            "assets/../../secreto.png",
+            "./secreto.png",
+            "/etc/passwd",
+            base.join("secreto.png").to_str().unwrap(),
+        ] {
+            assert!(
+                resolve_session_media(base, "chat-3", None, attempt).is_err(),
+                "«{attempt}» should not resolve"
+            );
+        }
+    }
+
+    /// A symlink inside the session that points outside is the same escape as
+    /// `..`, and `canonicalize` is what catches it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_pointing_outside_is_refused() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let assets = session_workspace_dir(base, "chat-4").join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let outside = base.join("secreto.png");
+        std::fs::write(&outside, b"png").unwrap();
+        std::os::unix::fs::symlink(&outside, assets.join("atajo.png")).unwrap();
+
+        let error = resolve_session_media(base, "chat-4", None, "assets/atajo.png")
+            .expect_err("a symlink out of the session");
+        assert!(error.to_string().contains("no such generated file"), "{error}");
+    }
+
+    /// Only what a card can paint: a text file next to the picture is a 404,
+    /// not a download of whatever the tool happened to write.
+    #[test]
+    fn only_media_types_are_served() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let assets = session_workspace_dir(base, "chat-5").join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("notas.txt"), b"hola").unwrap();
+        std::fs::write(assets.join("fenix.png"), b"png").unwrap();
+
+        let error = resolve_session_media(base, "chat-5", None, "assets/notas.txt")
+            .expect_err("a text file is not a picture");
+        assert!(
+            error.to_string().contains("not a picture, a video or a sound"),
+            "{error}"
+        );
+        assert!(resolve_session_media(base, "chat-5", None, "assets/fenix.png").is_ok());
+    }
+
+    /// The session id travels in the URL too.
+    #[test]
+    fn an_unsafe_session_id_is_refused() {
+        let dir = tempdir().unwrap();
+        let error = resolve_session_media(dir.path(), "../otra", None, "assets/fenix.png")
+            .expect_err("a session id that climbs");
+        assert!(error.to_string().contains("invalid session id"), "{error}");
     }
 }

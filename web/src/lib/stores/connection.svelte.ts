@@ -614,27 +614,31 @@ export async function updateModelReasoningEffort(
 
 /**
  * The reasoning-effort levels the given provider/model combination actually
- * accepts (e.g. MiniMax only documents "none"; DeepSeek collapses low/medium
- * into "high" and only meaningfully distinguishes none/high/max) — lets the
- * UI hide options that would otherwise produce a confusing or rejected
- * request. Falls back to the full vocabulary on any error so the dropdown
- * never ends up empty.
+ * accepts (e.g. MiniMax documents none at all, so it answers an empty list;
+ * DeepSeek collapses low/medium into "high" and only meaningfully distinguishes
+ * none/high/max).
+ *
+ * An empty answer is an ANSWER: nobody describes levels for this model, and the
+ * picker then offers «Auto» only. It used to be replaced by a hand-written
+ * `none/low/medium/high`, so a model no catalogue and no endpoint describes
+ * showed invented levels and picking one could send a rung it rejects (08-12).
+ * `null` is the other case — the question could not be asked or not answered —
+ * and the caller keeps its own idea of the ladder.
  */
-export async function fetchValidEfforts(providerId: string, model: string): Promise<string[]> {
-  const fallback = ['none', 'low', 'medium', 'high'];
+export async function fetchValidEfforts(providerId: string, model: string): Promise<string[] | null> {
   const baseUrl = serverBaseUrl();
-  if (!baseUrl || !providerId || !model) return fallback;
+  if (!baseUrl || !providerId || !model) return null;
 
   try {
     const res = await serverFetch(
       `${baseUrl}/api/backend/valid-efforts?providerId=${encodeURIComponent(providerId)}&model=${encodeURIComponent(model)}`,
       { signal: AbortSignal.timeout(5000) },
     );
-    if (!res.ok) return fallback;
+    if (!res.ok) return null;
     const data = await res.json() as { valid?: string[] };
-    return Array.isArray(data.valid) && data.valid.length > 0 ? data.valid : fallback;
+    return Array.isArray(data.valid) ? data.valid : null;
   } catch {
-    return fallback;
+    return null;
   }
 }
 

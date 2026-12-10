@@ -225,14 +225,39 @@ pub(crate) fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
     })
 }
 
+/// The folder a runner-backed shell starts in when the model names none: the
+/// job's repo.
+///
+/// The TUI's `bash` starts in the project the person opened; this is that rule
+/// on the server, where the workspace root holds `repo/`, `scratch/`,
+/// `artifacts/` and `logs/` and a bare `cargo test` at the root would only work
+/// by accident. `None` leaves the runner's own default in place (scratch): a
+/// runtime with no repo has nothing better to offer.
+pub(crate) fn default_shell_cwd(manifest: Option<&str>) -> Option<String> {
+    let value: Value = serde_json::from_str(manifest?).ok()?;
+    value
+        .get("workspace")?
+        .get("repoDir")?
+        .as_str()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_string)
+}
+
 /// Execute `command` in the runner's jail over HTTP and shape the result like the
 /// local `workspace_exec` record so the agent sees a consistent payload.
+///
+/// `tool` is the tool that asked (`workspace_exec`, `bash`, `git`): it names the
+/// caller in every error, and it decides whether the record carries the web
+/// chat's instructions — pull the upload, reach for `workspace_exec` — which a
+/// coder job's shell must not read, because it has none of those tools.
 ///
 /// `timeout_ms` goes in the request body: the runner enforces it instead of its
 /// own 300 s default, and the HTTP client below waits that long plus 30 s of
 /// grace.
 pub(crate) async fn execute_via_runner(
     runner: &RunnerRef,
+    tool: &str,
     profile: &str,
     command: &str,
     requested_cwd: Option<&str>,
@@ -275,7 +300,7 @@ pub(crate) async fn execute_via_runner(
             .get("error")
             .and_then(|e| e.as_str())
             .unwrap_or("unknown runner error");
-        bail!("workspace_exec (runner) failed: {err}");
+        bail!("{tool} (runner) failed: {err}");
     }
 
     let stdout = payload.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
@@ -289,7 +314,7 @@ pub(crate) async fn execute_via_runner(
     if runner_timed_out {
         bail!(
             "{}",
-            blazer_common::tools::timeout_error_message("workspace_exec", timeout_ms)
+            blazer_common::tools::timeout_error_message(tool, timeout_ms)
         );
     }
     // The runner's OOM watchdog killed the command because the machine was
@@ -302,7 +327,7 @@ pub(crate) async fn execute_via_runner(
     {
         bail!(
             "{}",
-            blazer_common::tools::oom_watchdog_error_message("workspace_exec")
+            blazer_common::tools::oom_watchdog_error_message(tool)
         );
     }
     // The runner puts every command in a capped cgroup; when one of those caps
@@ -312,7 +337,7 @@ pub(crate) async fn execute_via_runner(
         Some("memory") => bail!(
             "{}",
             blazer_common::tools::memory_cap_error_message(
-                "workspace_exec",
+                tool,
                 payload
                     .get("memory_cap_bytes")
                     .and_then(|v| v.as_u64())
@@ -322,7 +347,7 @@ pub(crate) async fn execute_via_runner(
         Some("processes") => bail!(
             "{}",
             blazer_common::tools::process_cap_error_message(
-                "workspace_exec",
+                tool,
                 payload
                     .get("process_cap")
                     .and_then(|v| v.as_u64())
@@ -355,26 +380,33 @@ pub(crate) async fn execute_via_runner(
 
     let mut notes = vec![
         "Ran inside the blazer-runner sidecar's bubblewrap jail — isolated to this workspace, with network.".to_string(),
-        "Write final user-facing files into artifacts/; use scratch/ for intermediate work; clone repos into repo/.".to_string(),
-        "read_file/list_dir/grep/glob see this workspace's repo/, attachments/, artifacts/, scratch/ and logs/ (read_file takes offset and limit, in lines); reach for workspace_exec to run things.".to_string(),
     ];
-    // Where the person's files are, in the first answer of a session: the
-    // command starts in `scratch/` and the attachments are NOT inside it, so
-    // the first three commands of 06-12 failed on paths (lote 148).
-    let attachments_dir = payload
-        .get("attachments_dir")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if !attachments_dir.is_empty() {
-        let relative = attachments_dir
-            .rsplit_once('/')
-            .map(|(_, last)| last)
-            .unwrap_or("attachments");
-        notes.push(format!(
-            "Uploaded attachments are not in `scratch/`: they are in `{relative}/` at the workspace root \
-             (absolute: `{attachments_dir}`). From the starting folder that is `../{relative}/`, so \
-             `unzip ../{relative}/file.zip` or first `cd ..`."
-        ));
+    // The rest of the record is the web chat's job, and only its own tool reads
+    // it: pulling an upload, publishing an artifact, reaching for
+    // `workspace_exec`. A coder job's `bash` and `git` run in the same jail and
+    // have none of those tools, so those notes would name what it does not have
+    // (lote 166).
+    if tool == "workspace_exec" {
+        notes.push("Write final user-facing files into artifacts/; use scratch/ for intermediate work; clone repos into repo/.".to_string());
+        notes.push("read_file/list_dir/grep/glob see this workspace's repo/, attachments/, artifacts/, scratch/ and logs/ (read_file takes offset and limit, in lines); reach for workspace_exec to run things.".to_string());
+        // Where the person's files are, in the first answer of a session: the
+        // command starts in `scratch/` and the attachments are NOT inside it, so
+        // the first three commands of 06-12 failed on paths (lote 148).
+        let attachments_dir = payload
+            .get("attachments_dir")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !attachments_dir.is_empty() {
+            let relative = attachments_dir
+                .rsplit_once('/')
+                .map(|(_, last)| last)
+                .unwrap_or("attachments");
+            notes.push(format!(
+                "Uploaded attachments are not in `scratch/`: they are in `{relative}/` at the workspace root \
+                 (absolute: `{attachments_dir}`). From the starting folder that is `../{relative}/`, so \
+                 `unzip ../{relative}/file.zip` or first `cd ..`."
+            ));
+        }
     }
     notes.extend(placement_notes(&cwd_display, nested_scratch));
 
@@ -1120,7 +1152,15 @@ async fn run_workspace_exec(
     // Runner-backed path: when a runner workspace is wired in (web surface), run
     // the command in the sidecar's jail over HTTP instead of local bwrap.
     if let Some(runner) = parse_runner(manifest) {
-        return execute_via_runner(&runner, &profile, command, requested_cwd, timeout_ms).await;
+        return execute_via_runner(
+            &runner,
+            "workspace_exec",
+            &profile,
+            command,
+            requested_cwd,
+            timeout_ms,
+        )
+        .await;
     }
 
     let manifest = parse_workspace_manifest(manifest)?;

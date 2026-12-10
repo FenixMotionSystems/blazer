@@ -1271,3 +1271,30 @@ fn the_web_chat_in_auto_asks_for_nothing_that_runs_in_its_jail() {
         Decision::Ask
     );
 }
+
+/// Lote 166: a coder job is offered `bash` — the TUI's own shell, under the
+/// name a coding model knows — with the job's runner underneath it. The jail is
+/// the containment, exactly as it is for the web chat's `workspace_exec`, so a
+/// contained shell keeps no level: no matrix row, no reviewer, and no question
+/// to a person who is not watching the job. The guardrails are asked before any
+/// of this and still refuse the line that would lose work (see
+/// `guardrails::loses_work_in_shell`, which the coder pipeline's test drives).
+#[test]
+fn a_shell_a_runners_jail_contains_keeps_no_level() {
+    let dir = workspace();
+    let command = json!({ "command": "git push" });
+    for tool in [ToolType::Bash, ToolType::WorkspaceExec] {
+        assert_eq!(
+            super::gate::shell_risk_level(&tool, &command, Some(dir.path()), true),
+            None,
+            "{tool:?} runs inside the runner's jail here, and the jail is the containment"
+        );
+        // Without the jail the same call is the person's own machine, and it is
+        // graded by what it does: `git push` is High.
+        assert_eq!(
+            super::gate::shell_risk_level(&tool, &command, Some(dir.path()), false),
+            Some(RiskLevel::High),
+            "{tool:?} outside the jail must be graded"
+        );
+    }
+}

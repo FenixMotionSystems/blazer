@@ -120,6 +120,13 @@ export interface BackendProvider {
    *  default. Note that `chat` is also what a model nobody describes resolves
    *  to, so the model picker only trusts a non-chat value here. */
   modelTypes?: Record<string, string>;
+  /** The context window the provider serves, for its active model. */
+  contextSize?: number;
+  /** True when `contextSize` is the generic fallback (nothing describes this
+   *  model), not a ceiling somebody configured. The picker says so: with a
+   *  window nobody knows, a conversation is compacted far earlier than it looks
+   *  like it should be, and silently (Ember, 08-12). */
+  contextIsDefault?: boolean;
   /** llama-server slots reserved for conversations, as configured on the
    *  server. Empty means "nothing reserved" (the historical behaviour). */
   agentSlots?: number[];

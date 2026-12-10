@@ -233,6 +233,10 @@
           modelCapabilities: provider.modelCapabilities,
           modelPricing: provider.modelPricing,
           modelTypes: provider.modelTypes,
+          // What window this provider serves and whether that number is only the
+          // generic default: the context column has to say when nobody knows.
+          contextSize: provider.contextSize,
+          contextIsDefault: provider.contextIsDefault,
           // What the endpoint says it serves: the only way to tell a model the
           // catalogue still lists from one that is still there (06-12).
           servedModels: provider.servedModels,
@@ -267,6 +271,22 @@
   const ghostActive = $derived.by(() => {
     const data = providerData.find((provider) => provider.id === currentTabId);
     return data ? activeModelMissing(data) : null;
+  });
+
+  /** The model this modal would apply, when nobody knows its context window.
+   *
+   *  The window in force then is the provider's generic default, and the
+   *  conversation is compacted far earlier than the list's «—» suggests. The
+   *  server is the only one that can tell a real provider-wide ceiling (a local
+   *  llama.cpp configured at 350k) from that default, which it does with
+   *  `contextIsDefault`. */
+  const unknownWindow = $derived.by(() => {
+    const data = providerData.find((provider) => provider.id === currentTabId);
+    const model = reasoningEffortModel;
+    if (!data || !model) return null;
+    const row = buildRow(data, model);
+    if (!row.contextUnknown) return null;
+    return { model, tokens: data.contextSize ?? 0 };
   });
 
   const statusTone = $derived.by(() => {
@@ -496,6 +516,17 @@
               </div>
             {/if}
 
+            {#if unknownWindow}
+              <div class="ghost-notice" role="status">
+                <span class="ghost-icon" aria-hidden="true">!</span>
+                <span>
+                  {copy.contextUnknownNotice
+                    .replace('{model}', unknownWindow.model)
+                    .replace('{tokens}', unknownWindow.tokens.toLocaleString(app.locale))}
+                </span>
+              </div>
+            {/if}
+
             <div class="selector-list" role="list" aria-label="Modelos">
               <div class="trow thead">
                 <span>Modelo</span>
@@ -540,7 +571,12 @@
                         <span class="cap-none" title="Sin datos de capacidades">—</span>
                       {/each}
                     </div>
-                    <div class="cell-ctx" data-label="Contexto">{formatContext(row.context)}</div>
+                    <div
+                      class="cell-ctx"
+                      class:is-unknown-window={row.contextUnknown}
+                      data-label="Contexto"
+                      title={row.contextUnknown ? copy.contextUnknownTitle : ''}
+                    >{formatContext(row.context)}</div>
                     <div class="cell-price" class:is-unknown={!row.price} data-label="Precio" title={row.price ? 'Entrada / salida por millón de tokens' : 'Precio desconocido'}>{row.price ? formatPrice(row.price) : '—'}</div>
                     <div class="cell-star">
                       {#if favRef}
@@ -1147,6 +1183,8 @@
 }
 .cap-icon svg { width: 14px; height: 14px; }
 .cell-ctx, .cell-price { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+/* A window nobody knows: the «—» is a warning, not a missing cell. */
+.cell-ctx.is-unknown-window { color: var(--yellow); text-decoration: underline dotted; text-underline-offset: 2px; cursor: help; }
 .cell-price.is-unknown { color: var(--text-3); }
 .cap-none { font-size: 12px; color: var(--text-3); }
 .cell-star { display: flex; justify-content: center; }

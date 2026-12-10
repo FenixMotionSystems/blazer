@@ -40,6 +40,33 @@ describe('buildRow', () => {
     expect(buildRow(provider, 'vis-1').capabilities).toEqual(['vision']);
     expect(buildRow(provider, 'big-1').capabilities).not.toContain('vision');
   });
+
+  // 08-12: Ember compactaba la conversación tras un «hola». La ventana que se
+  // usa entonces es la del proveedor por defecto (16 384), y el selector tiene
+  // que decirlo en vez de enseñar «—» como si no hubiera nada que contar.
+  test('una ventana desconocida se marca, y una del proveedor no', () => {
+    const withoutWindow: ProviderModelData = {
+      id: 'openrouter',
+      contextSize: 16384,
+      contextIsDefault: true,
+      modelContextSizes: { 'con-ventana': 1048576 },
+    };
+    expect(buildRow(withoutWindow, 'sin-ventana').contextUnknown).toBe(true);
+    expect(buildRow(withoutWindow, 'con-ventana').contextUnknown).toBe(false);
+
+    // Un proveedor que dice SU ventana (un llama.cpp configurado a 350k) no
+    // está «desconocido»: la sabe, y es la de todos sus modelos.
+    const known: ProviderModelData = {
+      id: 'local',
+      contextSize: 350_000,
+      contextIsDefault: false,
+      modelContextSizes: {},
+    };
+    expect(buildRow(known, 'modelo').contextUnknown).toBe(false);
+
+    // Y sin que el servidor lo diga, nadie afirma que falte: se calla.
+    expect(buildRow({ id: 'x' }, 'modelo').contextUnknown).toBe(false);
+  });
 });
 
 describe('filterRows', () => {

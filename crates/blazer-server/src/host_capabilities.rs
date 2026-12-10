@@ -77,6 +77,34 @@ fn is_local_client(surface: ClientSurface) -> bool {
     )
 }
 
+/// The tool a runtime hands its model to run a command.
+///
+/// The web chat drives the runner through `workspace_exec`: a JSON call whose
+/// arguments are the command, a cwd and a profile, answered with a record. A
+/// coder job is the TUI's coding agent moved to the server (lote 166), so it
+/// gets `bash` and `git` — the names and schemas a coding model is trained on —
+/// with the same runner jail underneath. Deciding it here, from the pair that
+/// already decides the tool list and the workspace, is what keeps "if this is
+/// the coder" out of the rest of the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellTool {
+    /// `bash` and `git`, both jailed by the job's runner.
+    Shell,
+    /// The `workspace_exec` wrapper over the same jail.
+    Wrapper,
+}
+
+fn shell_tool(surface: ClientSurface, workload: PromptWorkload) -> ShellTool {
+    // An autonomous turn is the coder: the job that clones a repo, works on it
+    // and pushes a branch. Everything else that reaches a runner keeps the web
+    // chat's wrapper, which is what it has always had.
+    if matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Autonomous {
+        ShellTool::Shell
+    } else {
+        ShellTool::Wrapper
+    }
+}
+
 /// `name=<8 hex of sha256>/<bytes>` for each prompt part, space-separated.
 /// Logged once per web turn so a prompt-cache miss can be traced to the part
 /// that changed between two turns of the same session.
@@ -402,6 +430,27 @@ fn available_host_tools_json(
                 ToolType::SuperShellListExecutions,
                 ToolType::SuperShellKill,
             ]);
+        }
+        // A coder job's shell is `bash` (and `git`) in the runner's jail, so the
+        // wrapper that drives that same jail for the web chat is not offered:
+        // two doors to one room, and the model was walking through the wrong one
+        // and losing a turn (lote 166). The artifact family goes with it — it is
+        // the chat's panel and download button, and a job has neither: its
+        // deliverable is a branch and a pull request.
+        if shell_tool(surface, workload) == ShellTool::Shell {
+            tools.retain(|tool| {
+                !matches!(
+                    tool,
+                    ToolType::WorkspaceExec
+                        | ToolType::WorkspacePersist
+                        | ToolType::WorkspacePutAttachment
+                        | ToolType::WorkspaceManage
+                        | ToolType::WorkspaceGuide
+                        | ToolType::ArtifactList
+                        | ToolType::ArtifactRead
+                        | ToolType::ArtifactPublish
+                )
+            });
         }
         tools
     };
@@ -1057,18 +1106,73 @@ pub fn build_host_capabilities_manifest(
                 workspace.insert("available_attachments".into(), catalog);
             }
 
-            workspace.insert("runner".into(), json!({
-                "baseUrl": base_url,
-                "workspaceId": workspace_id,
-                "ownerScope": session_project_scope.clone(),
-                "isolation": "Each command runs in a bubblewrap jail that sees ONLY this workspace's dirs (repo/scratch/artifacts/logs) — never the host. Network IS available (clone, pip, npm, cargo).",
-                "layout": {
-                    "repo": "git clones go here (read-write)",
-                    "scratch": "your working dir and $HOME (read-write)",
-                    "artifacts": "write FINAL user-facing files here (PDFs, binaries, reports)",
-                    "logs": "command logs"
-                },
-                "howToUse": [
+            workspace.insert(
+                "runner".into(),
+                runner_block(
+                    shell_tool(surface, workload),
+                    base_url,
+                    workspace_id,
+                    session_project_scope.clone(),
+                    runner_doc,
+                    runner_consolidation,
+                ),
+            );
+        }
+    }
+
+    manifest
+}
+
+/// The `runner` block of the manifest: how this runtime drives the jail.
+///
+/// Two shapes, one jail. The web chat's is `workspace_exec` — a wrapper with a
+/// profile, a cwd and a record for a result, and the upload/publish loop of a
+/// chat. A coder job's is `bash` and `git` in that same jail, working on the
+/// clone it was given. Every string that names a tool is written here, from the
+/// pair that decides the tool list, so no runtime is told about a shell it does
+/// not have (lote 166: the coder read "run everything with workspace_exec" and
+/// had been given `bash`).
+fn runner_block(
+    shell: ShellTool,
+    base_url: &str,
+    workspace_id: &str,
+    owner_scope: Option<String>,
+    runner_doc: Option<&str>,
+    runner_consolidation: Option<&str>,
+) -> Value {
+    let mut block = json!({
+        "baseUrl": base_url,
+        "workspaceId": workspace_id,
+        "ownerScope": owner_scope,
+        "isolation": "Each command runs in a bubblewrap jail that sees ONLY this workspace's dirs (repo/scratch/artifacts/logs) — never the host. Network IS available (clone, pip, npm, cargo).",
+        "layout": {
+            "repo": "git clones go here (read-write)",
+            "scratch": "your working dir and $HOME (read-write)",
+            "artifacts": "write FINAL user-facing files here (PDFs, binaries, reports)",
+            "logs": "command logs"
+        },
+        "profiles": runner_profiles_json(),
+        "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
+        "consolidationHint": runner_consolidation,
+    });
+    let Some(fields) = block.as_object_mut() else {
+        return block;
+    };
+    // Which tool drives the jail. Written down so every reader — the prompt
+    // hint below and any place that words instructions — reads the same answer
+    // instead of re-deriving it from the surface and the workload.
+    fields.insert(
+        "shell".into(),
+        json!(match shell {
+            ShellTool::Shell => "bash",
+            ShellTool::Wrapper => "workspace_exec",
+        }),
+    );
+    match shell {
+        ShellTool::Wrapper => {
+            fields.insert(
+                "howToUse".into(),
+                json!([
                     "Run everything with the workspace_exec tool. Paths are relative to the workspace root.",
                     "Clone a repo:   workspace_exec command=\"git clone --depth 1 <url> .\" cwd=\"repo\" profile=\"git_lab\"",
                     "Read a file:    workspace_exec command=\"cat repo/<name>/README.md\"",
@@ -1076,23 +1180,50 @@ pub fn build_host_capabilities_manifest(
                     "List/tree:      workspace_exec command=\"ls repo\"  or  \"tree -L 2 repo/<name>\"",
                     "Make a PDF:     workspace_exec command=\"md2pdf in.md ../artifacts/out.pdf\" cwd=\"scratch\" profile=\"docs_lab\"",
                     "Show a result:  render visual/binary output to a PNG in artifacts/ (vis_pdf, matplotlib savefig) so vision can see it."
-                ],
-                "profiles": runner_profiles_json(),
-                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's guide) up to date with workspace_guide so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
-                "switching": "This is the session's BASIC workspace, for simple stuff. For something more involved, switch with workspace_manage: action='list' shows the cooked templates and any promoted workspaces (with status: idle / in_use / executing); action='attach' template=<id> spins up a fresh cooked workspace and switches to it; action='attach' workspace_id=<id> joins an existing promoted one; action='reset' returns here. A switch takes effect immediately: your very next tool call already runs in the new workspace, and the switch result hands you that workspace's guide (WORKSPACE.md) and toolchain. Promote a workspace with workspace_persist so other sessions can see and attach it.",
-                "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
-                "fileTools": "read_file/write_file/edit_file/list_dir/grep/glob operate DIRECTLY on this workspace (it is volume-shared with the host at the same path) and are confined to its dirs. PREFER them over bash heredocs in workspace_exec for creating, patching and searching files — use workspace_exec for running programs (compilers, interpreters, converters). Uploaded attachments are read-only.",
-                // The workspace's own guide. `current` stays for host_capabilities
-                // readers, but the model does not depend on calling that tool: the
-                // first workspace_exec result carries the guide (see
-                // blazer-core `tools::workspace_guide`).
-                "skill": runner_skill_json(runner_doc),
-                "consolidationHint": runner_consolidation,
-            }));
+                ]),
+            );
+            fields.insert(
+                "lifecycle".into(),
+                json!("This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's guide) up to date with workspace_guide so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps."),
+            );
+            fields.insert(
+                "switching".into(),
+                json!("This is the session's BASIC workspace, for simple stuff. For something more involved, switch with workspace_manage: action='list' shows the cooked templates and any promoted workspaces (with status: idle / in_use / executing); action='attach' template=<id> spins up a fresh cooked workspace and switches to it; action='attach' workspace_id=<id> joins an existing promoted one; action='reset' returns here. A switch takes effect immediately: your very next tool call already runs in the new workspace, and the switch result hands you that workspace's guide (WORKSPACE.md) and toolchain. Promote a workspace with workspace_persist so other sessions can see and attach it."),
+            );
+            fields.insert(
+                "fileTools".into(),
+                json!("read_file/write_file/edit_file/list_dir/grep/glob operate DIRECTLY on this workspace (it is volume-shared with the host at the same path) and are confined to its dirs. PREFER them over bash heredocs in workspace_exec for creating, patching and searching files — use workspace_exec for running programs (compilers, interpreters, converters). Uploaded attachments are read-only."),
+            );
+            // The workspace's own guide. `current` stays for host_capabilities
+            // readers, but the model does not depend on calling that tool: the
+            // first workspace_exec result carries the guide (see
+            // blazer-core `tools::workspace_guide`).
+            fields.insert("skill".into(), runner_skill_json(runner_doc));
+        }
+        ShellTool::Shell => {
+            fields.insert(
+                "howToUse".into(),
+                json!([
+                    "Run everything with the `bash` tool: `command` runs inside this workspace's bubblewrap jail (network available), and it starts in the repo this job cloned.",
+                    "Look around:     bash command=\"git status\"   ·   bash command=\"ls\"   ·   bash command=\"git log --oneline -10\"",
+                    "Search code:     bash command=\"rg -n <pattern>\"",
+                    "Build and test:  bash command=\"cargo test\" (or npm test, go test, pytest …)",
+                    "Commit and push: the `git` tool — subcommand=\"add\"/\"commit\"/\"push\" — which signs the commit for you.",
+                    "Open the pull request: bash command=\"gh pr create --title … --body …\" (gh is authenticated inside the jail).",
+                    "Show a result:   render visual/binary output to a PNG in artifacts/ (vis_pdf, matplotlib savefig) so vision can see it."
+                ]),
+            );
+            fields.insert(
+                "lifecycle".into(),
+                json!("This workspace belongs to THIS job and is thrown away with it. There is nothing to persist: what survives is the branch pushed and the pull request opened."),
+            );
+            fields.insert(
+                "fileTools".into(),
+                json!("read_file/write_file/edit_file/list_dir/grep/glob operate DIRECTLY on the repo (it is volume-shared with the host at the same path) and are confined to this workspace's dirs. They are what you read and edit with; `bash` is for running things (builds, tests, git), not for cat or sed."),
+            );
         }
     }
-
-    manifest
+    block
 }
 
 /// The workspace templates the runner can cook, as the model sees them. `tools`
@@ -1263,6 +1394,15 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     };
 
     let has_runner = workspace.get("runner").is_some();
+    // The shell this workspace is driven with, as the manifest itself wrote it:
+    // `workspace_exec` (the web chat's wrapper) or `bash` (a coder job's own
+    // shell, lote 166). Reading it beats re-deriving it from surface+workload,
+    // which is the one place that decision lives.
+    let drives_a_bash_shell = workspace
+        .get("runner")
+        .and_then(|runner| runner.get("shell"))
+        .and_then(|shell| shell.as_str())
+        == Some("bash");
     let workspace_hint = if is_web_chat && has_runner {
         // Runner-backed: one tool (workspace_exec) drives an isolated, network-enabled
         // jail. Keep it concrete and step-by-step so even a small model follows it.
@@ -1285,6 +1425,21 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         // /opt/blazer/data/... paths here was the source of the "phantom path"
         // failures (the model tried to cd into paths that don't exist in the jail).
         "\nWorkspace layout (paths are relative to the workspace root):\n  attachments/ (inputs you pulled with workspace_put_attachment)\n  scratch/ (working area; cwd persists between workspace_exec calls)\n  artifacts/ (final outputs for user download)\n  logs/ (execution traces)\nTo work on an uploaded file: first workspace_put_attachment(attachment_id), then read it from attachments/<name>. Use workspace_exec for shell commands. NEVER use absolute host paths like /opt/blazer/...; they do not exist inside the workspace.".to_string()
+    } else if has_runner && drives_a_bash_shell {
+        // The coder: a shell with no wrapper around it. The tool block teaches
+        // the command; this line says which shell it is, where it starts and
+        // that the jail — not a prompt — is what contains it. The last sentence
+        // is there because the web surface's own text is the chat's: it talks
+        // about publishing files to a panel a job does not have.
+        let deliverable = " A job's deliverable is the branch and the pull request, not a file to publish: there is no artifact panel here.";
+        match repo_dir {
+            Some(repo_dir) => format!(
+                "\nYour shell is `bash`, and `git` runs in the same place: every command executes INSIDE this workspace's bubblewrap jail (network available) and starts in the repo at {repo_dir}. The file tools read and edit that repo directly — they are what you edit with; `bash` is for running builds, tests and git. There is no wrapper tool to call: the command IS the call.{deliverable}"
+            ),
+            None => format!(
+                "\nYour shell is `bash`, and `git` runs in the same place: every command executes INSIDE this workspace's bubblewrap jail (network available). The file tools read and edit this workspace directly — they are what you edit with; `bash` is for running builds, tests and git. There is no wrapper tool to call: the command IS the call.{deliverable}"
+            ),
+        }
     } else {
         String::new()
     };
@@ -1649,6 +1804,46 @@ mod tests {
             tui.iter().any(|id| id == ToolType::OracleCall.name()),
             "and its oracle when one is configured"
         );
+    }
+
+    /// Lote 166: a coder job is the TUI's coding agent moved to the server, so
+    /// it is offered the same tools under the same names — `bash`, `git`, the
+    /// file tools a coding model is trained on — and not the web chat's
+    /// `workspace_exec` wrapper, which is a different shape for the same runner
+    /// jail. Behind `bash` the executor routes into that jail
+    /// (`core::tools::shell_should_use_runner`), never to a shell on the host.
+    #[test]
+    fn a_coder_job_gets_the_tuis_shell_and_not_the_web_chats_wrapper() {
+        let coder = tool_ids(ClientSurface::Web, PromptWorkload::Autonomous, true, true);
+        for expected in [
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::EditFile,
+            ToolType::ListDir,
+            ToolType::Grep,
+            ToolType::Glob,
+            ToolType::AskUser,
+        ] {
+            assert!(
+                coder.iter().any(|id| id == expected.name()),
+                "a coder job works like the TUI and lost `{}`: {coder:?}",
+                expected.name()
+            );
+        }
+        assert!(
+            !coder.iter().any(|id| id == ToolType::WorkspaceExec.name()),
+            "the wrapper is the web chat's; offering it is the turn the coder lost: {coder:?}"
+        );
+
+        // The web chat keeps its own: this is a coder decision, not a removal.
+        let web = tool_ids(ClientSurface::Web, PromptWorkload::Chat, true, true);
+        assert!(
+            web.iter().any(|id| id == ToolType::WorkspaceExec.name()),
+            "the web chat still drives the jail through workspace_exec"
+        );
+        assert!(!web.iter().any(|id| id == ToolType::Bash.name()));
     }
 
     /// Deep Research turns admit the plan tools (spec §B3) — the research

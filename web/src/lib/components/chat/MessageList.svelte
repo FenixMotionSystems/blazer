@@ -13,7 +13,7 @@
   import { carriedAttachments, retryPlan } from '$lib/chat/retrySend';
   import { attachmentIcon, attachmentKind, attachmentTint } from '$lib/attachments';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
-  import { formatToolArgsSummary } from '$lib/toolArgs';
+  import { formatToolArgsSummary, shellCommandText } from '$lib/toolArgs';
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
   import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
@@ -21,6 +21,7 @@
   import { runningToolCall, formatToolProgress, secondsSince } from '$lib/toolProgress';
   import Citations from './Citations.svelte';
   import GenerationCard from './GenerationCard.svelte';
+  import GeneratedMedia from './GeneratedMedia.svelte';
   import { isGenerationTool } from '$lib/generationCard';
   import ResearchCard from '$lib/components/research/ResearchCard.svelte';
   import 'katex/dist/katex.min.css';
@@ -663,6 +664,7 @@
               {@const toolKey = tc.id ?? `${tc.name}:${tc.args}`}
               {@const toolOpen = openTools.has(toolKey)}
               {@const awaitingApproval = tc.requires_approval && tc.status === 'running'}
+              {@const shellLine = shellCommandText(tc.name, tc.args)}
               <div class="tool-row" class:awaiting={awaitingApproval} class:open={toolOpen}>
                 <button
                   class="tool-summary"
@@ -670,8 +672,14 @@
                   onclick={() => toggleTool(toolKey)}
                 >
                   <span class="tool-chevron" aria-hidden="true">{toolOpen ? '▾' : '▸'}</span>
-                  <span class="tool-name">{tc.name}</span>
-                  <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                  {#if shellLine}
+                    <!-- A shell call is the order, not a tool: the wrapper's
+                         name and its cwd/profile/timeout are not what ran. -->
+                    <span class="tool-shell-command" title={tc.name}>{shellLine}</span>
+                  {:else}
+                    <span class="tool-name">{tc.name}</span>
+                    <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                  {/if}
                   {#if !awaitingApproval}
                     <span class="tool-ok" class:tool-failed={tc.status === 'error'}>
                       {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
@@ -737,6 +745,24 @@
                   </div>
                 {/if}
               </div>
+              {#if isGenerationTool(tc.name) && !awaitingApproval}
+                <!-- What the call produces is not the call (lote 165). The row
+                     stays one line you can open — the prompt, the parameters,
+                     the result — and the picture gets its own card under it:
+                     the nebula while it is being painted, then the picture
+                     itself. Inside the row it was a block at the width of the
+                     text, which read as a broken tool. `{#key}` gives every
+                     call its own card, so a second image starts again instead
+                     of inheriting the first one's state. -->
+                {#key tc.id ?? `${tc.name}:${tc.args}`}
+                  <GeneratedMedia
+                    tool={tc.name}
+                    args={tc.args}
+                    output={tc.output ?? ''}
+                    status={tc.status}
+                  />
+                {/key}
+              {/if}
             {/if}
           {/each}
         {/if}
@@ -1463,6 +1489,12 @@
 }
 
 .tool-name { color: var(--accent-light); font-weight: 600; }
+/* A shell call is the order alone, in the middle's own face: it is what ran,
+   not a tool that was called. The `$` comes with the text (toolArgs.ts). */
+.tool-shell-command {
+  color: var(--text-1); font-family: var(--font-mono); flex: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
 .tool-ok.tool-failed { color: var(--red); }

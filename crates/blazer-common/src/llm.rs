@@ -5668,12 +5668,12 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     if mid.contains("kimi") || mid.contains("moonshot") {
         return (&["low", "medium", "high"], "Kimi");
     }
-    // OpenRouter passes reasoning.effort to upstream providers. For a known
-    // GPT-5 route, let the model-specific capability block below expose its
-    // fuller ladder (including GPT-5.6 `max`) instead of clamping it here.
-    if pid == "openrouter" && !crate::reasoning::is_openai_reasoning_family(&mid) {
-        return (&["low", "medium", "high"], "OpenRouter");
-    }
+    // OpenRouter used to answer `low|medium|high` for every model of it that no
+    // row above named, "because OpenRouter passes reasoning.effort upstream".
+    // True of the relay, false of the model: Ember, an id the catalogue does
+    // not know, showed Bajo/Medio/Alto it never published (08-12). A model of
+    // OpenRouter whose own family or catalogue entry says nothing falls through
+    // to the empty answer at the bottom, like any other.
     // MiniMax exposes no reasoning knob at all: the m2 line is thinking-only, so
     // it cannot be turned off and has no tiers to pick between. Offering "none"
     // here was backwards — it advertised the one setting the model can't honour.
@@ -5716,14 +5716,52 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
             None => (&["minimal", "low", "medium", "high"], "OpenAI GPT-5"),
         };
     }
-    // Generic OpenAI-compatible (OpenCode Go relay and others). `max` stays as
-    // the abstract "as far as this model goes" and is resolved on the wire.
-    (&["low", "medium", "high", "max"], "OpenAI-compatible")
+    // Nobody describes this model: no levels are invented for it. This row used
+    // to answer `low|medium|high|max` for everything it did not recognise, so a
+    // model with no catalogue entry, no endpoint ladder and no hand-written one
+    // still offered «Bajo/Medio/Alto» in the picker (web, 08-12) — levels that
+    // change nothing or are rejected by the provider's own 400. An empty ladder
+    // leaves «Auto», which is the truth: send nothing, use the provider's
+    // default. A hand-written `effortValues`, a catalogue entry or llama.cpp's
+    // `/props` all answer before this point and keep their rungs.
+    (&[], "OpenAI-compatible")
 }
 
 #[cfg(test)]
 mod openai_compat_tests {
     use super::*;
+
+    /// 2026-12-09: a model nobody describes offered `low|medium|high|max`,
+    /// invented by the generic OpenAI-compatible row. The picker painted
+    /// «Bajo/Medio/Alto» for a model no catalogue entry, no `/props` and no
+    /// hand-written ladder said anything about, and choosing one sent a rung
+    /// the model may reject. With nothing said, «Auto» — send nothing, use the
+    /// provider's own default — is the only honest answer.
+    ///
+    /// The hand-written ladder, the catalogue and the endpoint still answer
+    /// above this point, which is why this is about the LAST branch only.
+    #[test]
+    fn a_model_nobody_describes_gets_no_invented_tiers() {
+        // The family rows below are name-based statements about the model, so
+        // they stay; a provider-wide default is not about the model at all.
+        for (provider, model) in [
+            ("opencode-go", "glm-5.2"),
+            // OpenRouter hosts everything under one id, so its catch-all row
+            // was the widest guess of all: Ember, described only as
+            // `supported_parameters: [..., reasoning_effort]`, showed
+            // Bajo/Medio/Alto (08-12).
+            ("openrouter", "meta/muse-ember-1.1:free"),
+        ] {
+            let (levels, family) = valid_efforts_for_provider(provider, model);
+            assert!(
+                levels.is_empty(),
+                "{provider}/{model}: nobody describes its rungs, so none are invented: {levels:?}"
+            );
+            // The family is still named: it is what the surface says instead of
+            // a ladder, not a reason to make one up.
+            assert!(!family.is_empty());
+        }
+    }
 
     /// 2026-12-03: the ChatGPT subscription's `gpt-6.2-sol` was offered
     /// `low|medium|high|max` — the generic OpenAI-compatible ladder — because
@@ -5863,10 +5901,15 @@ mod openai_compat_tests {
     fn endpoint_caps_beat_the_static_table() {
         use crate::reasoning::ReasoningCaps;
 
-        // A local model nobody wrote into the table used to fall through to the
-        // generic five-tier ladder — settings a thinking on/off model ignores.
+        // A local model nobody wrote into the table: the table itself says
+        // nothing (no invented tiers), so the endpoint's answer is the only one
+        // there is — not a generic five-tier ladder a thinking on/off model
+        // would ignore.
         let (table_only, _) = valid_efforts_for_provider("local", "ornith-1.0-35b");
-        assert!(table_only.contains(&"medium"), "baseline: generic ladder");
+        assert!(
+            table_only.is_empty(),
+            "baseline: the table knows nothing about this model"
+        );
 
         let toggle = ReasoningCaps {
             is_llamacpp: true,

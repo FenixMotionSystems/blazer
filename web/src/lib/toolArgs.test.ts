@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { formatToolArgsSummary } from './toolArgs';
+import { formatToolArgsSummary, shellCommandText } from './toolArgs';
 
 test('command with description shows description and command', () => {
   const args = JSON.stringify({
@@ -39,4 +39,39 @@ test('description alone (no detail field) shows just the description', () => {
 test('no description, falls back to a detail field', () => {
   const args = JSON.stringify({ query: 'rust ownership', max_results: 5 });
   expect(formatToolArgsSummary(args)).toBe('rust ownership');
+});
+
+// Lote 166: a shell call is painted as the command alone — `$ cargo test …` —
+// like the TUI paints it, not as `<tool>{cwd, profile, timeout_ms…}`. Both the
+// web chat's `workspace_exec` and the coder's `bash` are that shell.
+test('a workspace_exec call paints as the command, with the prompt', () => {
+  const args = JSON.stringify({
+    command: 'cargo test -p blazer-core',
+    cwd: 'repo/blazer',
+    profile: 'compile',
+    timeout_ms: 600000,
+  });
+  expect(shellCommandText('workspace_exec', args)).toBe('$ cargo test -p blazer-core');
+});
+
+test('a bash call paints the same way', () => {
+  expect(shellCommandText('bash', JSON.stringify({ command: 'cargo check' }))).toBe(
+    '$ cargo check'
+  );
+});
+
+test('the description does not replace the order: the command is what runs', () => {
+  const args = JSON.stringify({ command: 'bun test', description: 'Pasando las pruebas web' });
+  expect(shellCommandText('workspace_exec', args)).toBe('$ bun test');
+});
+
+test('a tool that is not a shell keeps the generic row', () => {
+  expect(shellCommandText('read_file', JSON.stringify({ path: 'src/main.rs' }))).toBeNull();
+  expect(shellCommandText('grep', JSON.stringify({ query: 'fn main' }))).toBeNull();
+});
+
+test('a shell call with no readable command keeps the generic row', () => {
+  expect(shellCommandText('workspace_exec', '{}')).toBeNull();
+  expect(shellCommandText('workspace_exec', 'not json')).toBeNull();
+  expect(shellCommandText('bash', JSON.stringify({ command: '   ' }))).toBeNull();
 });

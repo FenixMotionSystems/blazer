@@ -35,7 +35,12 @@ fn asset_query_token(req: &Request) -> Option<String> {
         return None;
     }
     let path = req.uri().path();
-    if !path.starts_with("/api/files/download/") && !path.starts_with("/api/artifacts/download/") {
+    if !path.starts_with("/api/files/download/")
+        && !path.starts_with("/api/artifacts/download/")
+        // The media card paints an <img>/<video> source, so it is in the same
+        // position as an attachment preview (lote 165).
+        && !path.starts_with("/api/media/")
+    {
         return None;
     }
     req.uri().query().and_then(|query| {

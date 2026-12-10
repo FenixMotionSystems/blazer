@@ -1079,7 +1079,30 @@ fn sanitize_args_for_host_policy(
                 sanitized["to"] = serde_json::Value::String(resolved.display().to_string());
             }
         }
+        ToolType::MoveFile if shell_should_use_runner(manifest) => {
+            // `move_file` runs on the server's own disk, not in the jail, so
+            // the runner is not what contains it: both ends go through the
+            // write roots, like copy_file's destination and write_file's path.
+            // It was refused outright while its neighbours were not, so a
+            // coder job offering it could only ever fail (lote 166).
+            for key in ["from", "to"] {
+                let path = sanitized
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing '{key}' argument"))?;
+                let resolved = ensure_policy_path(path, &write_roots, &policy)?;
+                sanitized[key] = serde_json::Value::String(resolved.display().to_string());
+            }
+        }
         ToolType::MoveFile | ToolType::Bash | ToolType::Git => {
+            // A runtime with a runner contains its own shell: `bash` and `git`
+            // route into that jail below (`execute_via_runner`), which is what
+            // makes them safe to offer — the coder's whole toolset is built on
+            // it (lote 166). Without one, a web runtime still has no raw shell:
+            // there is nowhere for the command to run but the server's host.
+            if shell_should_use_runner(manifest) {
+                return Ok(sanitized);
+            }
             return Err(anyhow::anyhow!(
                 "This web/server runtime does not expose raw filesystem mutation or bash/git directly. Use workspace_exec inside the session workspace."
             ));
@@ -2155,14 +2178,28 @@ impl ToolExecutor {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let cwd = args.get("cwd").and_then(|v| v.as_str());
+                    // No `cwd`: the job's repo, like the TUI's shell starts in the
+                    // project the person opened. The runner's own default is
+                    // `scratch/`, the wrong folder for a coding agent.
+                    let cwd = args
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| workspace::default_shell_cwd(effective.as_deref()));
                     // The model's timeout_ms, resolved with the shared rules
                     // (default 120 s, cap 600 s); the runner enforces it.
                     let timeout_ms = blazer_common::tools::resolve_timeout_ms(
                         args.get("timeout_ms").and_then(|v| v.as_u64()),
                     );
-                    workspace::execute_via_runner(&runner, "git_lab", &command, cwd, timeout_ms)
-                        .await
+                    workspace::execute_via_runner(
+                        &runner,
+                        "bash",
+                        "git_lab",
+                        &command,
+                        cwd.as_deref(),
+                        timeout_ms,
+                    )
+                    .await
                 } else {
                     let mut bash_args: bash::BashArgs = serde_json::from_value(args.clone())
                         .unwrap_or_else(|_| bash::BashArgs {
@@ -2230,14 +2267,25 @@ impl ToolExecutor {
                             git_command.push_str(&shell_quote(a));
                         }
                     }
-                    let cwd = args.get("cwd").and_then(|v| v.as_str());
+                    let cwd = args
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| workspace::default_shell_cwd(effective.as_deref()));
                     // The model's timeout_ms, resolved with the shared rules
                     // (default 120 s, cap 600 s); the runner enforces it.
                     let timeout_ms = blazer_common::tools::resolve_timeout_ms(
                         args.get("timeout_ms").and_then(|v| v.as_u64()),
                     );
-                    workspace::execute_via_runner(&runner, "git_lab", &git_command, cwd, timeout_ms)
-                        .await
+                    workspace::execute_via_runner(
+                        &runner,
+                        "git",
+                        "git_lab",
+                        &git_command,
+                        cwd.as_deref(),
+                        timeout_ms,
+                    )
+                    .await
                 } else {
                     let mut git_args = args.clone();
                     let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
@@ -3890,6 +3938,234 @@ mod shell_runner_routing_tests {
     }
 }
 
+/// Lote 166: a coder job's model gets the tools the TUI gives it — `bash`,
+/// `read_file`, `git`, under those names — and `bash` runs in the job's runner,
+/// like the web chat's `workspace_exec` does. The dispatch was already there
+/// (`ToolExecutor::execute_unprotected`); what refused it before was the
+/// sanitizer, which said a web runtime has no raw shell without asking whether
+/// this one has a jail to put it in.
+#[cfg(test)]
+mod coder_shell_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The runtime `run_coder_job_pipeline` builds: the web surface, the
+    /// autonomous workload, the job's runner workspace and the repo cloned
+    /// inside it.
+    fn coder_manifest(base: &str, root: &std::path::Path) -> String {
+        serde_json::json!({
+            "runtime": { "surface": "web", "workload": "autonomous" },
+            "tools": { "available": [{"id": "bash"}, {"id": "git"}, {"id": "read_file"}, {"id": "move_file"}] },
+            "workspace": {
+                "root": root,
+                "repoDir": root.join("repo").join("blazer"),
+                "sessionId": "coder-shell",
+                "runner": { "baseUrl": base, "workspaceId": "ws-coder" }
+            }
+        })
+        .to_string()
+    }
+
+    /// An in-process stand-in for the runner's `/exec`: answers one record and
+    /// keeps the body of every request, which is what the jail was asked to run.
+    async fn mock_runner(payload: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            while buf.len() < pos + 4 + len {
+                                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                            }
+                            break pos + 4;
+                        }
+                    };
+                    log.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[head_end..]).to_string());
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn the_coders_bash_runs_in_the_jobs_jail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws-coder");
+        std::fs::create_dir_all(root.join("repo").join("blazer")).unwrap();
+        let (base, seen) =
+            mock_runner(r#"{"stdout":"ok. 3 passed; 0 failed\n","stderr":"","exit_code":0}"#)
+                .await;
+        let executor =
+            ToolExecutor::new_with_host_capabilities(Some(coder_manifest(&base, &root)), None);
+
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({ "command": "cargo test -p blazer-core" }),
+            )
+            .await
+            .expect("the coder's bash runs: its shell is the runner's jail");
+
+        assert!(result.success, "{}", result.output);
+        assert!(
+            result.output.contains("ok. 3 passed; 0 failed"),
+            "the jail's answer reaches the model: {}",
+            result.output
+        );
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "one command, one jail run: {bodies:?}");
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(body["command"], "cargo test -p blazer-core");
+        assert_eq!(body["workspace_id"], "ws-coder");
+        // A command with no `cwd` starts in the job's repo, the way the TUI's
+        // bash starts in the project the person opened.
+        assert_eq!(
+            body["cwd"],
+            root.join("repo").join("blazer").display().to_string(),
+            "the shell starts in the repo the job cloned"
+        );
+        // And the answer does not send the model to a tool this runtime does
+        // not have: `workspace_exec` is the web chat's, not the coder's.
+        assert!(
+            !result.output.contains("workspace_exec"),
+            "the coder reads about a tool it was never offered: {}",
+            result.output
+        );
+    }
+
+    /// The door stays shut where there is no jail to put the shell in: a web
+    /// runtime with no runner still has no raw `bash`, and no file move either.
+    #[tokio::test]
+    async fn a_web_runtime_with_no_runner_still_has_no_raw_shell() {
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": [{"id": "bash"}, {"id": "move_file"}] },
+            "workspace": { "root": "/tmp/ws-no-runner", "sessionId": "s" }
+        })
+        .to_string();
+        let executor = ToolExecutor::new_with_host_capabilities(Some(manifest), None);
+
+        let error = executor
+            .execute(ToolType::Bash, serde_json::json!({ "command": "ls" }))
+            .await
+            .expect_err("with no runner there is no shell");
+        assert!(
+            error.to_string().contains("workspace_exec"),
+            "the refusal still names the way to run a command there: {error}"
+        );
+        let moved = executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({ "from": "/tmp/ws-no-runner/a", "to": "/tmp/ws-no-runner/b" }),
+            )
+            .await
+            .expect_err("and no raw move");
+        assert!(moved.to_string().contains("workspace_exec"), "{moved}");
+    }
+
+    /// The file tools move and copy the way the TUI's do on the job's repo:
+    /// `move_file` was the one of the pair the sanitizer refused, so a coder
+    /// job was offered a tool that could only ever answer with a refusal.
+    #[tokio::test]
+    async fn the_coders_move_file_works_on_the_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws-move");
+        let repo = root.join("repo").join("blazer");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("antes.txt"), "hola\n").unwrap();
+        let (base, _seen) = mock_runner(r#"{"stdout":"","stderr":"","exit_code":0}"#).await;
+        let executor =
+            ToolExecutor::new_with_host_capabilities(Some(coder_manifest(&base, &root)), None);
+
+        executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({
+                    "from": repo.join("antes.txt").display().to_string(),
+                    "to": repo.join("despues.txt").display().to_string(),
+                }),
+            )
+            .await
+            .expect("a coder job renames a file like the TUI does");
+        assert!(repo.join("despues.txt").exists());
+        assert!(!repo.join("antes.txt").exists());
+    }
+
+    /// `move_file` runs on the server's own disk, not in the jail: a runner
+    /// does not make it safe, the workspace's write roots do. A path outside
+    /// the job's workspace is refused and the file stays where it was.
+    #[tokio::test]
+    async fn the_coders_move_file_stays_inside_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws-move-out");
+        let repo = root.join("repo").join("blazer");
+        std::fs::create_dir_all(&repo).unwrap();
+        let outside = tmp.path().join("server-file.txt");
+        std::fs::write(&outside, "del servidor\n").unwrap();
+        let (base, _seen) = mock_runner(r#"{"stdout":"","stderr":"","exit_code":0}"#).await;
+        let executor =
+            ToolExecutor::new_with_host_capabilities(Some(coder_manifest(&base, &root)), None);
+
+        executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({
+                    "from": outside.display().to_string(),
+                    "to": repo.join("robado.txt").display().to_string(),
+                }),
+            )
+            .await
+            .expect_err("a file outside the workspace is not the job's to move");
+        assert!(outside.exists(), "the server's file is still where it was");
+        assert!(!repo.join("robado.txt").exists());
+
+        executor
+            .execute(
+                ToolType::MoveFile,
+                serde_json::json!({
+                    "from": repo.join("x.txt").display().to_string(),
+                    "to": tmp.path().join("fuera.txt").display().to_string(),
+                }),
+            )
+            .await
+            .expect_err("nor is a destination outside it");
+    }
+}
+
 #[cfg(test)]
 mod tool_timeout_tests {
     use super::*;
@@ -4185,6 +4461,7 @@ mod workspace_guide_flow_tests {
 
         let out = workspace::execute_via_runner(
             &runner,
+            "workspace_exec",
             "general",
             "mkdir -p scratch && echo a,b > scratch/frutas.csv",
             None,
@@ -4241,9 +4518,16 @@ mod workspace_guide_flow_tests {
         let manifest = runner_manifest(&base, tmp.path(), "ws-long");
         let runner = workspace::parse_runner(Some(&manifest)).expect("a runner block");
 
-        let out = workspace::execute_via_runner(&runner, "general", "python3 dump.py", None, 5_000)
-            .await
-            .expect("the runner answers");
+        let out = workspace::execute_via_runner(
+            &runner,
+            "workspace_exec",
+            "general",
+            "python3 dump.py",
+            None,
+            5_000,
+        )
+        .await
+        .expect("the runner answers");
         let record: serde_json::Value = serde_json::from_str(&out).unwrap();
 
         let preview = record["stdoutPreview"].as_str().unwrap();
@@ -4301,9 +4585,16 @@ mod workspace_guide_flow_tests {
         let manifest = runner_manifest(&base, tmp.path(), "ws-watchdog");
         let runner = workspace::parse_runner(Some(&manifest)).expect("a runner block");
 
-        let err = workspace::execute_via_runner(&runner, "general", "cargo build", None, 5_000)
-            .await
-            .expect_err("a watchdog kill is an error the model has to read");
+        let err = workspace::execute_via_runner(
+            &runner,
+            "workspace_exec",
+            "general",
+            "cargo build",
+            None,
+            5_000,
+        )
+        .await
+        .expect_err("a watchdog kill is an error the model has to read");
         let msg = err.to_string();
         assert!(msg.contains("watchdog"), "{msg}");
         assert!(msg.contains("kept running"), "says what survived: {msg}");

@@ -151,6 +151,87 @@ pub(crate) async fn download_file_handler(
     }
 }
 
+/// What was asked for: the path the tool reported, relative to the turn's own
+/// folder (`assets/fenix.png`).
+#[derive(serde::Deserialize)]
+pub(crate) struct GeneratedMediaQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// The picture, video or sound a turn produced (lote 165).
+///
+/// Until now the web had no way to read it: the tool wrote the file and its
+/// output carried `path:` lines that only the TUI, running on the same
+/// machine, could open. The media card needs bytes, so this serves them — and
+/// only them: the name is resolved inside the session's own folders by
+/// `resolve_session_media`, which is where the traversal and type checks live.
+pub(crate) async fn generated_media_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    Query(query): Query<GeneratedMediaQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    // The session's project is resolved server-side, never taken from the
+    // client: it is one of the folders the name is allowed to point into.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
+    let Some(relative) = query.path.as_deref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "path is needed" })),
+        )
+            .into_response();
+    };
+    let path = match crate::files::resolve_session_media(
+        &worktrees_dir,
+        session_id.trim(),
+        project.as_deref(),
+        relative,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    let Some(mime) = crate::files::generated_media_mime(&path) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "not a media file" })),
+        )
+            .into_response();
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let disposition = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| download_content_disposition("inline", None, name))
+                .unwrap_or_else(|| "inline".to_string());
+            (
+                StatusCode::OK,
+                [
+                    ("content-type", mime),
+                    ("content-disposition", disposition.as_str()),
+                    // A prompt or a seed can be re-run into a different file
+                    // under the same name; a stale picture would be a lie.
+                    ("cache-control", "no-store"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(error) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub(crate) async fn list_artifacts_handler(
     axum::extract::Path(session_id): axum::extract::Path<String>,
     State(state): State<Arc<AppState>>,
@@ -818,5 +899,45 @@ mod tests {
             download_content_disposition("inline", None, "informe-2026.pdf"),
             "inline; filename=\"informe-2026.pdf\"",
         );
+    }
+
+    /// The media card asks with the `path:` the tool printed and gets the bytes
+    /// back with the type a browser can paint; a name that is not there is a
+    /// 404 with a reason, never an empty 200.
+    #[tokio::test]
+    async fn the_generated_media_route_answers_with_the_file_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            dir.path(),
+        ));
+        let assets = crate::files::session_workspace_dir(dir.path(), "chat-9").join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("fenix.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let found = generated_media_handler(
+            axum::extract::Path("chat-9".to_string()),
+            Query(GeneratedMediaQuery {
+                path: Some("assets/fenix.png".into()),
+            }),
+            State(state.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(found.status(), StatusCode::OK);
+        assert_eq!(found.headers().get("content-type").unwrap(), "image/png");
+        assert_eq!(found.headers().get("cache-control").unwrap(), "no-store");
+        let body = axum::body::to_bytes(found.into_body(), 4096).await.unwrap();
+        assert!(body.starts_with(b"\x89PNG"));
+
+        let missing = generated_media_handler(
+            axum::extract::Path("chat-9".to_string()),
+            Query(GeneratedMediaQuery {
+                path: Some("assets/otra.png".into()),
+            }),
+            State(state),
+        )
+        .await
+        .into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -237,11 +237,11 @@
 
 {#if isServerMode}
   <section class="card">
-    <div class="card-label">Rutas especializadas</div>
+    <div class="card-label">{copy.capabilitiesRoutes}</div>
     {#if workloadsError}
-      <p class="hint-box" style="margin:0">No se pudo leer el diagnóstico: {workloadsError}</p>
+      <p class="hint-box" style="margin:0">{copy.capabilitiesDiagnosticsError.replace('{error}', String(workloadsError))}</p>
     {:else if workloads.length === 0}
-      <p class="hint-box" style="margin:0">Sin datos de diagnóstico.</p>
+      <p class="hint-box" style="margin:0">{copy.capabilitiesNoDiagnostics}</p>
     {:else}
       <p class="hint-box" style="margin:0">{summariseWorkloads(workloads)}</p>
       <ul class="wl-list">

@@ -195,7 +195,7 @@
           data-bwignore="true"
           data-protonpass-ignore="true"
           bind:value={newLabel}
-          placeholder={copy.labelOptional == "Label (optional)" ? "e.g. linux-laptop" : "p.ej. portátil-linux"}
+          placeholder={copy.apiKeyLabelExample}
         />
         <button class="test-btn" type="button" onclick={create} disabled={creating}>
           {creating ? "…" : copy.createKey}
