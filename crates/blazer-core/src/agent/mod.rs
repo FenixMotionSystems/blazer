@@ -2241,8 +2241,12 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
-        let ctx =
-            crate::reviewer::ReviewContext::for_action(tool_name, arguments.clone(), &person_messages);
+        let ctx = crate::reviewer::ReviewContext::for_action(
+            tool_name,
+            arguments.clone(),
+            &person_messages,
+        )
+        .with_workspace(self.workspace_dir.as_deref());
         let verdict = match crate::reviewer::review_with_timeout(reviewer.as_ref(), &ctx).await {
             Ok(verdict) => verdict,
             Err(error) => {
@@ -2321,7 +2325,8 @@ impl Agent {
             self.reviewer_store.save(&self.reviewer_state);
             return ReviewOutcome::AskPerson;
         }
-        let ctx = crate::reviewer::ReviewContext::for_child(tool_name, arguments.clone(), &brief);
+        let ctx = crate::reviewer::ReviewContext::for_child(tool_name, arguments.clone(), &brief)
+            .with_workspace(self.workspace_dir.as_deref());
         let verdict = match crate::reviewer::review_with_timeout(reviewer.as_ref(), &ctx).await {
             Ok(verdict) => verdict,
             Err(error) => {

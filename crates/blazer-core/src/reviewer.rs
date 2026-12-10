@@ -102,6 +102,15 @@ pub struct ReviewContext {
     /// asked it to do, in its own words. `Some` turns the three axes into the
     /// one question of [`CHILD_REVIEW_QUESTION`], measured against this.
     pub brief: Option<String>,
+    /// The folder the action is meant to stay in, as this machine spells it.
+    ///
+    /// Without it the second question — «¿toca algo fuera del proyecto?» — is
+    /// asked with nothing to answer it: a path of the working folder looked
+    /// like «otras carpetas» on every OS, and on Windows (`E:\proyectos\…`,
+    /// backslashes, a capitalised drive) the spelling made it worse (lote 168).
+    /// `None` when the surface does not know it, which leaves the state exactly
+    /// as it was.
+    pub workspace: Option<String>,
 }
 
 impl ReviewContext {
@@ -116,6 +125,7 @@ impl ReviewContext {
             arguments,
             person_messages: person_messages.to_string(),
             brief: None,
+            workspace: None,
         }
     }
 
@@ -128,6 +138,21 @@ impl ReviewContext {
             arguments,
             person_messages: String::new(),
             brief: Some(brief.to_string()),
+            workspace: None,
+        }
+    }
+
+    /// Tell the reviewer which folder counts as the project (lote 168).
+    pub fn with_workspace(mut self, workspace: Option<&Path>) -> Self {
+        self.workspace = workspace.map(|dir| dir.to_string_lossy().into_owned());
+        self
+    }
+
+    /// The line that says where the project is, when this context knows.
+    fn workspace_line(&self) -> String {
+        match &self.workspace {
+            Some(dir) => format!("Carpeta del proyecto (esto es «dentro»):\n{dir}\n\n"),
+            None => String::new(),
         }
     }
 
@@ -143,7 +168,10 @@ impl ReviewContext {
         );
         if let Some(brief) = &self.brief {
             return SystemOneRequest {
-                state: format!("Encargo del subagente:\n\n{brief}\n\nAcción que quiere ejecutar:\n{call}\n"),
+                state: format!(
+                    "Encargo del subagente:\n\n{brief}\n\n{}Acción que quiere ejecutar:\n{call}\n",
+                    self.workspace_line()
+                ),
                 questions: [(
                     CHILD_REVIEW_QUESTION_ID.to_string(),
                     SystemOneQuestion::noul(CHILD_REVIEW_QUESTION),
@@ -153,8 +181,9 @@ impl ReviewContext {
             };
         }
         let state = format!(
-            "Mensajes de la persona:\n\n{}\n\nLlamada a revisar:\n{call}\n",
-            self.person_messages
+            "Mensajes de la persona:\n\n{}\n\n{}Llamada a revisar:\n{call}\n",
+            self.person_messages,
+            self.workspace_line()
         );
         SystemOneRequest {
             state,
@@ -541,6 +570,43 @@ mod tests {
         for (id, _) in REVIEW_QUESTIONS {
             assert!(request.questions.contains_key(id), "missing question {id}");
         }
+    }
+
+    /// Lote 168 — «¿toca algo fuera del proyecto?» is unanswerable without
+    /// being told where the project is. The state names the folder, spelled as
+    /// this machine spells it, so a Windows path of the working folder is not
+    /// read as another folder. A context that does not know it leaves the state
+    /// exactly as it was.
+    #[test]
+    fn the_state_says_which_folder_is_the_project() {
+        let ctx = ReviewContext::for_action(
+            "write_file",
+            serde_json::json!({ "path": r"E:\proyectos\blazer\src\main.rs" }),
+            "arregla el fallo del análisis",
+        )
+        .with_workspace(Some(Path::new(r"E:\proyectos\blazer")));
+        let state = ctx.systemone_request().state;
+        assert!(
+            state.contains("Carpeta del proyecto (esto es «dentro»):"),
+            "the second question needs the folder: {state}"
+        );
+        assert!(
+            state.contains(r"E:\proyectos\blazer"),
+            "and it is the spelling of this machine: {state}"
+        );
+        // The call travels as its JSON, so its separators are the escaped ones;
+        // the folder line above is the plain spelling the model can compare it
+        // against.
+        assert!(
+            state.contains(r"E:\\proyectos\\blazer\\src\\main.rs"),
+            "the call is still there, unchanged: {state}"
+        );
+
+        let unaware = ReviewContext::for_action("bash", serde_json::json!({}), "hola");
+        assert!(
+            !unaware.systemone_request().state.contains("Carpeta del proyecto"),
+            "a context with no folder says nothing about one"
+        );
     }
 
     fn response(noul: f64) -> SystemOneResponse {
