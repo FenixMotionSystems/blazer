@@ -1408,6 +1408,27 @@ pub fn fill_model_metadata_from_origins(
     }
 }
 
+/// The cache file this process is reading, with the `stat` that says whether it
+/// is still the same file: its path (a different `HOME` is a different
+/// catalogue) and, when it exists, its length and mtime.
+///
+/// What [`entries_shared`] decides freshness by, published so the price memo
+/// can notice the same rewrite: a price looked up in a catalogue that has been
+/// replaced is a price for a catalogue nobody reads any more.
+pub fn cache_stamp() -> Option<(PathBuf, Option<(u64, std::time::SystemTime)>)> {
+    let path = cache_path()?;
+    let stat = std::fs::metadata(&path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| {
+            (
+                meta.len(),
+                meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+            )
+        });
+    Some((path, stat))
+}
+
 /// The two layers the catalogue is read from — the refreshed cache first, the
 /// baked snapshot second — parsed once and shared until the cache file changes.
 ///
@@ -1427,18 +1448,7 @@ pub fn entries_shared() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
     static MEMO: std::sync::Mutex<Vec<Slot>> = std::sync::Mutex::new(Vec::new());
     const SLOTS: usize = 8;
 
-    let seen: Seen = cache_path().map(|path| {
-        let stat = std::fs::metadata(&path)
-            .ok()
-            .filter(|meta| meta.is_file())
-            .map(|meta| {
-                (
-                    meta.len(),
-                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-                )
-            });
-        (path, stat)
-    });
+    let seen: Seen = cache_stamp();
     {
         let memo = MEMO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, entries)) = memo.iter().find(|(built, _)| *built == seen) {

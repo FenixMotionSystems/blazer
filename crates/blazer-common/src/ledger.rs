@@ -157,11 +157,46 @@ type PriceKey = (String, String, String);
 type PriceMemo = std::collections::HashMap<PriceKey, Option<ModelCost>>;
 static PRICES: std::sync::OnceLock<std::sync::Mutex<PriceMemo>> = std::sync::OnceLock::new();
 
+/// Which models.dev catalogue those prices were looked up in.
+static PRICE_STAMP: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>>,
+> = std::sync::OnceLock::new();
+
+/// The remembered prices, forgotten whole when the catalogue they came from
+/// changes.
+///
+/// models.dev's cache is rewritten under a running process — the model picker's
+/// own refresh writes it, and so does another surface sharing the same home.
+/// A price remembered from the catalogue before that rewrite is an answer about
+/// a file nobody reads any more: the picker went on showing «—» for a model the
+/// book priced every new call against, because the book asks under the folder it
+/// bills and got a fresh lookup while the picker's key kept the old answer
+/// (10-12). One `stat` per lookup, the same one `entries_shared` already pays.
+fn prices() -> Option<std::sync::MutexGuard<'static, PriceMemo>> {
+    let stamp = crate::models_dev::cache_stamp();
+    let mut seen = PRICE_STAMP
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let memo = PRICES.get_or_init(Default::default);
+    let mut memo = memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *seen != stamp {
+        memo.clear();
+        *seen = stamp;
+    }
+    Some(memo)
+}
+
 /// Forget remembered prices (after the price book changes).
 pub fn forget_prices() {
     if let Some(memo) = PRICES.get() {
         if let Ok(mut memo) = memo.lock() {
             memo.clear();
+        }
+    }
+    if let Some(seen) = PRICE_STAMP.get() {
+        if let Ok(mut seen) = seen.lock() {
+            *seen = crate::models_dev::cache_stamp();
         }
     }
 }
@@ -273,15 +308,13 @@ pub fn model_costs(
         wanted.push(model.clone());
     }
 
-    let memo = PRICES.get_or_init(Default::default);
     let missing: Vec<String> = {
-        let m = memo.lock().ok();
+        let Some(memo) = prices() else {
+            return out;
+        };
         wanted
             .iter()
-            .filter(|model| {
-                m.as_ref()
-                    .is_none_or(|m| !m.contains_key(&price_key(None, provider, model)))
-            })
+            .filter(|model| !memo.contains_key(&price_key(None, provider, model)))
             .cloned()
             .collect()
     };
@@ -289,30 +322,32 @@ pub fn model_costs(
         // No folder: this lists a provider's models for a screen, not the
         // price of one project's call.
         let found = crate::cost::costs_for_models(None, provider, &missing);
-        if let Ok(mut m) = memo.lock() {
+        if let Some(mut memo) = prices() {
             for model in missing {
                 let cost = found.get(&model).copied();
-                m.insert(price_key(None, provider, &model), cost);
+                memo.insert(price_key(None, provider, &model), cost);
             }
         }
     }
-    let m = memo.lock().ok();
-    for model in wanted {
-        let cost = m
-            .as_ref()
-            .and_then(|m| m.get(&price_key(None, provider, &model)).copied().flatten());
-        if let Some(cost) = cost {
-            out.insert(model, cost);
+    if let Some(memo) = prices() {
+        for model in wanted {
+            let cost = memo
+                .get(&price_key(None, provider, &model))
+                .copied()
+                .flatten();
+            if let Some(cost) = cost {
+                out.insert(model, cost);
+            }
         }
     }
     out
 }
 
-/// The price `(provider, model)` is charged at, looked up once per pair for
-/// the life of the process (the lookup parses a large catalogue). The model
-/// picker shows this same figure, so what it lists is what the ledger bills.
-/// A hand-written price or `plan: true` wins over both the price book and the
-/// catalogue.
+/// The price `(provider, model)` is charged at, looked up once per pair for as
+/// long as the catalogue it came from stays the same (the lookup parses a large
+/// catalogue). The model picker shows this same figure, so what it lists is what
+/// the ledger bills. A hand-written price or `plan: true` wins over both the
+/// price book and the catalogue.
 pub fn model_cost(provider: &str, model: &str) -> Option<ModelCost> {
     model_cost_in(None, provider, model)
 }
@@ -328,15 +363,14 @@ pub fn model_cost_in(anchor: Option<&Path>, provider: &str, model: &str) -> Opti
             None => {}
         }
     }
-    let memo = PRICES.get_or_init(Default::default);
     let key = price_key(anchor, provider, model);
-    let cached = memo.lock().ok().and_then(|m| m.get(&key).copied());
+    let cached = prices().and_then(|memo| memo.get(&key).copied());
     let cost = match cached {
         Some(cost) => cost,
         None => {
             let cost = crate::cost::cost_for_model(anchor, provider, model);
-            if let Ok(mut m) = memo.lock() {
-                m.insert(key, cost);
+            if let Some(mut memo) = prices() {
+                memo.insert(key, cost);
             }
             cost
         }
