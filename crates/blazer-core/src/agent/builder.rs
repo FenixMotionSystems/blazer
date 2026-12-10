@@ -122,6 +122,9 @@ pub struct AgentBuilder {
     /// `deck`…). The host knows the surface that launched the agent; the TUI
     /// leaves it unset and the executor answers from its manifest, else `tui`.
     ledger_surface: Option<String>,
+    /// Where this agent's calls are billed. `None` is the process-wide book;
+    /// a test brings its own so what it reads back is only its own calls.
+    ledger: Option<blazer_common::ledger::Ledger>,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
@@ -207,6 +210,7 @@ impl AgentBuilder {
             billed_by_relay: false,
             account: None,
             ledger_surface: None,
+            ledger: None,
             native_vision_supported: None,
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
@@ -259,6 +263,17 @@ impl AgentBuilder {
     /// every host agent's calls were filed as the TUI's.
     pub fn ledger_surface(mut self, surface: Option<String>) -> Self {
         self.ledger_surface = surface;
+        self
+    }
+
+    /// Bill this agent's calls into this book instead of the process-wide one.
+    ///
+    /// The book is one per process, so a test that turns it on reads whatever
+    /// every other agent in the run writes meanwhile (lote 180, punto 3). A
+    /// test that brings its own book reads only its own calls, and no test has
+    /// to switch the global one off to do it.
+    pub fn ledger(mut self, ledger: Option<blazer_common::ledger::Ledger>) -> Self {
+        self.ledger = ledger;
         self
     }
 
@@ -846,6 +861,7 @@ impl AgentBuilder {
             billed_by_relay,
             account,
             ledger_surface,
+            ledger,
             native_vision_supported,
             user_generation,
             search_keys,
@@ -1796,6 +1812,7 @@ impl AgentBuilder {
             model_name,
             provider_id,
             billed_by_relay,
+            ledger,
             native_vision_supported,
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),

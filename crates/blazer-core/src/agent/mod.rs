@@ -403,6 +403,11 @@ pub struct Agent {
     /// The provider is a `blazer-server` relay, which books every call it
     /// makes: this agent must not book it again (see `record_call`).
     billed_by_relay: bool,
+    /// The book this agent's calls go to. `None` — every production build —
+    /// means the process-wide one, as always. A surface that wants its own
+    /// book (a test, so another agent's line cannot land in what it reads)
+    /// hands one in and this agent bills there instead.
+    ledger: Option<blazer_common::ledger::Ledger>,
     /// What the loop remembers between calls to explain a lost cache.
     cache_trace: ledger_hook::CacheTrace,
     native_vision_supported: Option<bool>,
@@ -6150,6 +6155,8 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // ...and into the same book, when the parent was given one.
+            .ledger(self.ledger.clone())
             // Lote 110 — the browser and computer-use doors travel with the
             // child: what this session has is what it hands over, and nothing
             // else opens them.
@@ -6791,6 +6798,8 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // ...and into the same book, when the parent was given one.
+            .ledger(self.ledger.clone())
             // Lote 110 — a resumed member is rebuilt, and the session it is
             // rebuilt into is the one that has the parent's doors now.
             .session_tools(self.inherited_session_tools())
@@ -7961,6 +7970,8 @@ impl Agent {
             // The child's spend is the parent's: the book must bill it to
             // the same account, or a sub-agent's calls land on the server.
             .account(self.tool_executor.ledger_user())
+            // ...and into the same book, when the parent was given one.
+            .ledger(self.ledger.clone())
             // Lote 110 — the browser and computer-use doors travel with the
             // child: what this session has is what it hands over, and nothing
             // else opens them.

@@ -147,7 +147,13 @@ impl Agent {
         // book. Writing it here too is the double count this whole design
         // exists to avoid: one call, one line, and the line lives where the
         // call was made.
-        if ledger::active().is_some() && !self.billed_by_relay {
+        // The book this call goes to: the one this agent was given — a test
+        // brings its own, so no other agent's line can land in what it reads —
+        // or else the process-wide one. With neither there is nobody keeping a
+        // book and nothing is written.
+        let own_book = self.ledger.clone();
+        let keeping_a_book = own_book.is_some() || ledger::active().is_some();
+        if keeping_a_book && !self.billed_by_relay {
             let provider = self.provider_id.clone().unwrap_or_else(|| "unknown".into());
             let model = self.model_name.clone().unwrap_or_else(|| "unknown".into());
             let usage = TokenUsage {
@@ -158,7 +164,7 @@ impl Agent {
             };
             let (cost_usd, cost_source) =
                 ledger::price_call_in(self.workspace_dir.as_deref(), &provider, &model, &usage);
-            ledger::record(&LedgerEntry {
+            let entry = LedgerEntry {
                 // Whose money it was. The server's own work (and a direct-mode
                 // TUI with no accounts) leaves it empty, which the book reads
                 // as the administrator's.
@@ -195,7 +201,15 @@ impl Agent {
                 // The provider's own account of the same call, when it gave
                 // one: `cache` is our side of the wire, this is theirs.
                 cache_diagnostics: diagnostics,
-            });
+            };
+            match &own_book {
+                Some(book) => {
+                    if let Err(error) = book.append(&entry) {
+                        tracing::warn!(target: "blazer::ledger", %error, "could not write a ledger entry");
+                    }
+                }
+                None => ledger::record(&entry),
+            }
         }
 
         remember_last_call(
@@ -696,6 +710,66 @@ mod tests {
         assert!(
             entries.is_empty(),
             "the relay's line is the only one: {entries:?}"
+        );
+    }
+
+    /// A book of its own, so the process-wide one cannot decide what a test
+    /// reads.
+    ///
+    /// The book is one per process: while a test has its own activated, every
+    /// other test whose agent finishes a call writes its line there (lote 180,
+    /// punto 3 — `left: 2 right: 1`). An agent that is given a book bills into
+    /// that one and leaves the process-wide one alone, which is what lets a
+    /// test keep its own book without switching the global off.
+    #[tokio::test]
+    async fn an_agent_with_its_own_book_leaves_the_process_wide_one_clean() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let own_dir = tempfile::TempDir::new().unwrap();
+        let global_dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 10,
+                tokens_evaluated: 1000,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("own-book".into())
+            .ledger(Some(Ledger::new(own_dir.path())))
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = ledger::activation_lock().lock().await;
+        ledger::activate(global_dir.path());
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let own = Ledger::new(own_dir.path()).read_all();
+        assert_eq!(own.len(), 1, "the agent's own book takes its call: {own:?}");
+        assert_eq!(own[0].session_id, "own-book");
+
+        let global: Vec<_> = Ledger::new(global_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|entry| entry.session_id == "own-book")
+            .collect();
+        assert!(
+            global.is_empty(),
+            "the process-wide book must not take a call that was given its own: {global:?}"
         );
     }
 }
