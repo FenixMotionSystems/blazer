@@ -417,6 +417,8 @@ pub struct Agent {
     /// that sits there, so the end of the turn can check nothing (a
     /// compaction) moved it before replacing the turn with its wire copy.
     wire_turn_anchor: Option<(usize, ChatMessage)>,
+    /// The name this turn has in the session file (`SessionEntry::TurnStart`).
+    wire_turn_id: Option<String>,
     /// How many of `native_turn_tail`'s messages are already in the turn's
     /// wire copy on disk. Reset per turn (see `persist_wire_turn_step`).
     wire_turn_written: usize,
@@ -3249,7 +3251,7 @@ impl Agent {
             });
         }
 
-        let _ = self.append_session_entry(&SessionEntry::TurnStart { ts: ts.clone() });
+        self.begin_wire_turn(ts.clone());
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
             ts,
@@ -3274,6 +3276,17 @@ impl Agent {
         let result = self.run_loop_from_history(display.as_str()).await;
         self.finish_wire_turn();
         result
+    }
+
+    /// Mark where a turn begins in the session file, under a name its wire
+    /// copies will carry too.
+    fn begin_wire_turn(&mut self, ts: String) {
+        let turn = uuid::Uuid::new_v4().to_string();
+        self.wire_turn_id = Some(turn.clone());
+        let _ = self.append_session_entry(&SessionEntry::TurnStart {
+            ts,
+            turn: Some(turn),
+        });
     }
 
     /// Replace the turn just finished with exactly what the model received,
@@ -3310,6 +3323,7 @@ impl Agent {
             messages: wire,
             ts: now_ts(),
             appended: false,
+            turn: self.wire_turn_id.clone(),
         });
     }
 
@@ -3362,6 +3376,7 @@ impl Agent {
             messages,
             ts: now_ts(),
             appended: true,
+            turn: self.wire_turn_id.clone(),
         });
     }
 
@@ -3556,7 +3571,7 @@ impl Agent {
         // the agent from disk every turn. Without the `WireTurn` a native
         // model got its earlier calls back as `<tool_call>` text and copied
         // that shape (MiMo on the server, 2026-11-02).
-        let _ = self.append_session_entry(&SessionEntry::TurnStart { ts: ts.clone() });
+        self.begin_wire_turn(ts.clone());
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
             ts,
@@ -14344,7 +14359,10 @@ mod session_write_failure_tests {
     }
 
     fn entry() -> SessionEntry {
-        SessionEntry::TurnStart { ts: now_ts() }
+        SessionEntry::TurnStart {
+            ts: now_ts(),
+            turn: None,
+        }
     }
 
     fn notices(rx: &mut mpsc::Receiver<AgentMessage>) -> Vec<String> {

@@ -1027,6 +1027,11 @@ impl AgentBuilder {
         // up to the last closed step is what the model was given, and the next
         // `TurnStart` is what ends the turn here.
         let mut wire_turn_started = false;
+        // The name of the turn being rebuilt, and the opening messages of the
+        // ones the next `TurnStart` found without their end: what tells a late
+        // end apart from this turn's own (see `ends_another_turn`).
+        let mut open_turn: Option<String> = None;
+        let mut left_open: Vec<ChatMessage> = Vec::new();
         // Native turns travel as native pairs; a turn this build recorded, with
         // no wire copy of its own, is put back together as one from its entries
         // (see `push_native_tool_result`). The marker is what tells them apart:
@@ -1039,16 +1044,32 @@ impl AgentBuilder {
             match entry {
                 SessionEntry::SkillLoaded { .. } | SessionEntry::SkillUnloaded { .. } => {}
                 SessionEntry::Coauthor { .. } => {}
-                SessionEntry::TurnStart { .. } => {
+                SessionEntry::TurnStart { turn, .. } => {
+                    if wire_turn_started {
+                        left_open.extend(wire_turn_mark.and_then(|m| history.get(m)).cloned());
+                    }
+                    open_turn = turn.clone();
                     wire_turn_mark = Some(history.len());
                     wire_turn_started = false;
                 }
                 SessionEntry::WireTurn {
-                    messages, appended, ..
+                    messages,
+                    appended,
+                    turn,
+                    ..
                 } => {
                     let Some(mark) = wire_turn_mark.filter(|m| *m <= history.len()) else {
                         continue;
                     };
+                    let another = match (turn, &open_turn) {
+                        (Some(turn), Some(open)) => turn != open,
+                        _ => !*appended && ends_another_turn(messages, &left_open, &history[..mark]),
+                    };
+                    if another {
+                        // That turn's closed steps are already in place; this one
+                        // goes on as if the line were not there.
+                        continue;
+                    }
                     // The whole turn replaces whatever the display entries
                     // rebuilt; a step of a turn in flight replaces the display
                     // form of that step and then extends what is already there.
@@ -1763,6 +1784,7 @@ impl AgentBuilder {
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),
             wire_turn_anchor: None,
+            wire_turn_id: None,
             wire_turn_written: 0,
             generation,
             // Lote 75 — the child's policy reads the mode its parent runs in.
@@ -1811,6 +1833,38 @@ impl Default for AgentBuilder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a whole `WireTurn` with no name on it is the end of a turn that was
+/// left open, written after the next one began.
+///
+/// A turn told to stop can still be inside a tool, and files older than the
+/// turn's name hold such ends (10-12). It opens with that turn's first message
+/// and repeats calls its steps already put before this turn. Both, because one
+/// alone is not proof: a person says «sigue» twice, and some models call every
+/// first call `call_0`.
+fn ends_another_turn(
+    messages: &[ChatMessage],
+    left_open: &[ChatMessage],
+    before: &[ChatMessage],
+) -> bool {
+    let Some(first) = messages.first() else {
+        return false;
+    };
+    if !left_open
+        .iter()
+        .any(|open| open.role == first.role && open.content == first.content)
+    {
+        return false;
+    }
+    let calls = |messages: &[ChatMessage]| -> std::collections::HashSet<String> {
+        messages
+            .iter()
+            .flat_map(|message| message.tool_calls.iter().flatten())
+            .map(|call| call.id.clone())
+            .collect()
+    };
+    !calls(messages).is_disjoint(&calls(before))
 }
 
 /// Tool names the runtime writes as notices of its own, never as a call the

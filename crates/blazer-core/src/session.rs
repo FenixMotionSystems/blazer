@@ -294,7 +294,15 @@ pub enum SessionEntry {
         ts: String,
     },
     /// Where a turn's messages begin, for [`SessionEntry::WireTurn`].
-    TurnStart { ts: String },
+    ///
+    /// `turn` names it, and so does each `WireTurn` of it: a turn that was told
+    /// to stop can write its end after the next one has begun, and the order of
+    /// the lines alone would give that end to the wrong turn.
+    TurnStart {
+        ts: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+    },
     /// The turn exactly as the model received it, from its first message to
     /// its answer — native tool calls and results included. A reload replaces
     /// the turn rebuilt from the entries above with this, so the next request
@@ -317,6 +325,9 @@ pub enum SessionEntry {
         ts: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         appended: bool,
+        /// The `TurnStart` it belongs to. Absent in older files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
     },
     Attachment {
         file_id: String,

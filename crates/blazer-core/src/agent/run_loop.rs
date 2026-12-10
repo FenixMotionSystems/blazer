@@ -8566,6 +8566,7 @@ pub(crate) mod native_loop_tests {
         store
             .append(&SessionEntry::TurnStart {
                 ts: "2026-12-03T23:32:00Z".into(),
+                turn: None,
             })
             .unwrap();
         store
@@ -8664,6 +8665,112 @@ pub(crate) mod native_loop_tests {
                 .any(|m| m.role == "user" && m.content.starts_with("[Tool: ")),
             "a result is not a message from the person: {messages:?}"
         );
+    }
+
+    /// A turn that was told to stop can still be inside a tool, and its end lands
+    /// in the file after the next turn has begun. Read as that turn's end, it
+    /// brought the old turn back a second time and threw away the new one: the
+    /// provider refused the repeated results and the session was dead (10-12).
+    ///
+    /// With the turn named in its entries, and without: the sessions already
+    /// written have no name to go by.
+    #[tokio::test]
+    async fn the_late_end_of_an_old_turn_is_not_the_end_of_the_new_one() {
+        let pair = |id: &str, said: &str| {
+            vec![
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![NativeToolCall {
+                        id: id.into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({ "path": id }),
+                    }],
+                ),
+                ChatMessage::tool_result(id, said),
+            ]
+        };
+        for named in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut store = crate::session::SessionStore::new_in_dir(dir.path(), "late").unwrap();
+            let ts = || "2026-12-10T12:00:00Z".to_string();
+            let name = |turn: &str| named.then(|| turn.to_string());
+            let start = |turn: &str, said: &str| {
+                vec![
+                    SessionEntry::TurnStart {
+                        ts: ts(),
+                        turn: name(turn),
+                    },
+                    SessionEntry::User {
+                        content: said.into(),
+                        ts: ts(),
+                        kind: None,
+                    },
+                ]
+            };
+            let wire = |turn: &str, messages: Vec<ChatMessage>, appended: bool| {
+                SessionEntry::WireTurn {
+                    messages,
+                    ts: ts(),
+                    appended,
+                    turn: name(turn),
+                }
+            };
+            let old = [vec![ChatMessage::text("user", "compila")], pair("a1", "uno")].concat();
+            let new = [vec![ChatMessage::text("user", "¿cómo va?")], pair("b1", "dos")].concat();
+            let mut entries = start("a", "compila");
+            entries.push(wire("a", old.clone(), true));
+            entries.extend(start("b", "¿cómo va?"));
+            entries.push(wire("b", new.clone(), true));
+            // The wait of the old turn gives up now, ten minutes late.
+            entries.push(wire("a", [old, pair("a2", "se cansó de esperar")].concat(), false));
+            entries.push(wire("b", pair("b2", "tres"), true));
+            entries.push(wire(
+                "b",
+                [
+                    new,
+                    pair("b2", "tres"),
+                    vec![ChatMessage::text("assistant", "Va bien.")],
+                ]
+                .concat(),
+                false,
+            ));
+            for entry in &entries {
+                store.append(entry).unwrap();
+            }
+            drop(store);
+
+            let provider = Arc::new(ScriptedProvider::new(vec![vec![
+                StreamEvent::Token {
+                    content: "Sigo.".into(),
+                },
+                done(),
+            ]]));
+            let (event_tx, _event_rx) = mpsc::channel(64);
+            let mut agent = AgentBuilder::new()
+                .main_provider(provider.clone())
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("late".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .tool_mode(blazer_common::llm::ToolMode::Native)
+                .build(event_tx)
+                .expect("agent builds");
+            agent
+                .run_with_images("sigue".into(), vec![])
+                .await
+                .expect("turn completes");
+
+            let inputs = provider.inputs.lock().unwrap();
+            let messages = &inputs[0].messages;
+            let results: Vec<&str> = messages
+                .iter()
+                .filter_map(|message| message.tool_call_id.as_deref())
+                .collect();
+            assert_eq!(results, ["a1", "b1", "b2"], "named: {named}");
+            let said = |text: &str| messages.iter().filter(|m| m.content == text).count();
+            assert_eq!(said("compila"), 1, "the old turn is there once; named: {named}");
+            assert_eq!(said("¿cómo va?"), 1, "named: {named}");
+            assert_eq!(said("Va bien."), 1, "the new turn kept its answer; named: {named}");
+        }
     }
 
     /// Codex writes every item into the rollout as it happens, so a turn can

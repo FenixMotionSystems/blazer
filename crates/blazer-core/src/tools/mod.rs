@@ -2879,7 +2879,19 @@ impl ToolExecutor {
                         let status_str = serde_json::to_string(&task.status).unwrap_or_default();
                         break Ok(format!("Task completed. Status: {}", status_str));
                     }
-                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                    let pause = tokio::time::sleep(tokio::time::Duration::from_millis(500));
+                    let Some(cancel) = &cancel else {
+                        pause.await;
+                        continue;
+                    };
+                    tokio::select! {
+                        _ = pause => {}
+                        _ = cancel.cancelled() => {
+                            break Ok(format!(
+                                "Stopped waiting: the turn was interrupted. Task {task_id} is still running."
+                            ));
+                        }
+                    }
                 }
             }
             ToolType::KillTask => {
@@ -4221,6 +4233,55 @@ mod tool_timeout_tests {
             "the wait reports completion: {}",
             result.output
         );
+    }
+
+    /// A stop ends the wait, not the task. The wait used to run to its limit —
+    /// up to ten minutes — in a turn the person had already left, next to the
+    /// one they had started since.
+    #[tokio::test]
+    async fn wait_task_stops_when_the_turn_does() {
+        let result = bash::execute_bash_with_log(&bash::BashArgs {
+            command: "sleep 20".to_string(),
+            read_after: None,
+            background: true,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        })
+        .await
+        .unwrap();
+        let task_id = result
+            .lines()
+            .find_map(|line| line.strip_prefix("task_id: "))
+            .expect("the background result carries a task_id")
+            .to_string();
+        let executor = ToolExecutor::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            executor.execute_with_cancel(
+                ToolType::WaitTask,
+                serde_json::json!({"task_id": task_id, "timeout_ms": 15000}),
+                Some(cancel),
+            ),
+        )
+        .await
+        .expect("the stop must end the wait")
+        .expect("an interrupted wait is not a failure");
+        assert!(
+            waited.output.contains("still running"),
+            "the model is told the task goes on: {}",
+            waited.output
+        );
+        executor
+            .execute(ToolType::KillTask, serde_json::json!({"task_id": task_id}))
+            .await
+            .expect("the task was still there to kill");
     }
 }
 

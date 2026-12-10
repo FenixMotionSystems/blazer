@@ -2231,6 +2231,7 @@ mod rebuilt_transcript_tests {
         let entries = vec![
             SessionEntry::TurnStart {
                 ts: "2026-11-18T09:00:00Z".into(),
+                turn: None,
             },
             SessionEntry::User {
                 content: "mira el esquema [Image 1]".into(),
@@ -2241,6 +2242,7 @@ mod rebuilt_transcript_tests {
                 messages: vec![model_copy],
                 ts: "2026-11-18T09:05:00Z".into(),
                 appended: false,
+                turn: None,
             },
         ];
 
