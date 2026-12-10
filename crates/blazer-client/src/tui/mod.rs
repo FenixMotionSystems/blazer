@@ -3247,7 +3247,7 @@ impl App {
                 let images = pending_images.clone();
                 let peers_for_end = self.session_peers.clone();
                 let peer_session_for_end = peer_session_id.clone();
-                tokio::spawn(async move {
+                let turn = tokio::spawn(async move {
                     match kind {
                         SubmitKind::InternalMailbox | SubmitKind::RuntimeNote => {
                             let _ = agent.run_internal_mailbox_turn().await;
@@ -3266,14 +3266,21 @@ impl App {
                                 .await;
                         }
                     }
-                    // The turn is over: what arrives now waits in the queue
-                    // until the next one, instead of landing nowhere.
-                    peers_for_end.release_live(&peer_session_for_end);
-                    peers_for_end.set_state(
-                        &peer_session_for_end,
-                        blazer_core::peer_sessions::PeerState::Idle,
-                    );
                 });
+                // The handle is watched, not dropped: a panic in the turn's own
+                // task — a tool's are caught where they run — used to vanish
+                // with the handle, leaving the session on «Generando…» for ever
+                // and the peer slot it held taken. The watcher takes the end of
+                // the turn either way (see `watch_turn`).
+                let session_id_for_end = self.active_session_id.clone().unwrap_or_default();
+                let events_for_end = self.session_events_tx.clone();
+                tokio::spawn(watch_turn(
+                    turn,
+                    events_for_end,
+                    session_id_for_end,
+                    peers_for_end,
+                    peer_session_for_end,
+                ));
                 if kind == SubmitKind::Compact {
                     // Same trigger the dedicated compaction agent used: the run
                     // waits for it on the host channel.
@@ -3342,6 +3349,56 @@ impl App {
                 .filter(|m| !m.is_empty()),
         }
     }
+}
+
+/// The end of a turn's task, taken from its handle instead of dropped.
+///
+/// The task that runs the turn is spawned, and until this its `JoinHandle` was
+/// thrown away: a panic inside it — a tool's panic is caught where the tool
+/// runs — unwound the task with nobody looking, the session stayed on
+/// «Generando…» with nothing said, and the peer slot the turn held was never
+/// released. Both ends land here: the slot is released either way, and a task
+/// that panicked is reported to its session through the same channel a failed
+/// turn uses.
+async fn watch_turn(
+    turn: tokio::task::JoinHandle<()>,
+    events_tx: tokio::sync::mpsc::UnboundedSender<(String, blazer_core::protocol::AgentMessage)>,
+    session_id: String,
+    peers: std::sync::Arc<blazer_core::peer_sessions::PeerSessions>,
+    peer_session_id: String,
+) {
+    let outcome = turn.await;
+    // The turn is over: what arrives now waits in the queue until the next one,
+    // instead of landing nowhere.
+    peers.release_live(&peer_session_id);
+    peers.set_state(
+        &peer_session_id,
+        blazer_core::peer_sessions::PeerState::Idle,
+    );
+    if let Some(message) = turn_panic_message(outcome) {
+        tracing::error!(session = %session_id, "{message}");
+        let _ = events_tx.send((
+            session_id,
+            blazer_core::protocol::AgentMessage::Error { message },
+        ));
+    }
+}
+
+/// What the person reads when the turn's own task panicked.
+///
+/// `None` for every other end, a cancel while the app is going away included:
+/// that is not a failure and says nothing.
+fn turn_panic_message(outcome: Result<(), tokio::task::JoinError>) -> Option<String> {
+    let error = outcome.err()?;
+    if !error.is_panic() {
+        return None;
+    }
+    let detail = blazer_core::tools::panic_text(&error.into_panic());
+    Some(format!(
+        "El turno se interrumpió por un fallo interno: {detail}. / The turn was cut short by \
+         an internal failure: {detail}. La sesión sigue viva: vuelve a enviar el mensaje. / \
+         The session is still alive: send the message again."
+    ))
 }
 
 /// Delete the word to the left of the cursor. Handles modal filters and deny input.
@@ -3971,6 +4028,88 @@ mod pending_build_tests {
             "no second turn was staged over it"
         );
         assert!(app.has_pending_build(), "the build is still the one there");
+    }
+}
+
+#[cfg(test)]
+mod turn_panic_tests {
+    use super::{turn_panic_message, watch_turn};
+
+    /// A turn whose task panicked is a turn the session has to hear about
+    /// (lote 186).
+    ///
+    /// The handle used to be dropped, so a panic in the task that runs the turn
+    /// left the session on «Generando…» with nothing said and the peer slot it
+    /// held taken. The watcher takes the end of the task, reports the panic to
+    /// the session as the error a failed turn is, and releases the slot.
+    #[tokio::test]
+    async fn a_panicked_turn_is_told_to_its_session() {
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peers = std::sync::Arc::new(blazer_core::peer_sessions::PeerSessions::default());
+        let turn = tokio::spawn(async {
+            panic!("el turno se rompió (test hook)");
+        });
+
+        watch_turn(
+            turn,
+            events_tx,
+            "sesion-1".into(),
+            peers.clone(),
+            "sesion-1".into(),
+        )
+        .await;
+
+        let (session_id, message) = events_rx.try_recv().expect("the session is told");
+        assert_eq!(session_id, "sesion-1", "told to its own session");
+        match message {
+            blazer_core::protocol::AgentMessage::Error { message } => {
+                assert!(
+                    message.contains("el turno se rompió"),
+                    "the error carries what the panic said: {message}"
+                );
+                assert!(
+                    message.contains("fallo interno") && message.contains("internal failure"),
+                    "and it says so in both languages: {message}"
+                );
+            }
+            other => panic!("a panicked turn is an error, got {other:?}"),
+        }
+    }
+
+    /// A turn that ends the way it should says nothing: the session already
+    /// knows, because the agent said so through its own events.
+    #[tokio::test]
+    async fn a_turn_that_ends_well_says_nothing() {
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peers = std::sync::Arc::new(blazer_core::peer_sessions::PeerSessions::default());
+        let turn = tokio::spawn(async {});
+
+        watch_turn(turn, events_tx, "sesion-2".into(), peers, "sesion-2".into()).await;
+
+        assert!(
+            events_rx.try_recv().is_err(),
+            "an ordinary turn end must not invent an error"
+        );
+    }
+
+    /// A cancel is not a failure: the task was aborted, nothing panicked, and
+    /// the session is told nothing.
+    #[tokio::test]
+    async fn a_cancelled_turn_is_not_an_error() {
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let peers = std::sync::Arc::new(blazer_core::peer_sessions::PeerSessions::default());
+        let turn = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        turn.abort();
+
+        watch_turn(turn, events_tx, "sesion-3".into(), peers, "sesion-3".into()).await;
+
+        assert!(
+            events_rx.try_recv().is_err(),
+            "a cancelled task is not a failure"
+        );
+        assert!(turn_panic_message(Ok(())).is_none());
     }
 }
 

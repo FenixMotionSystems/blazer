@@ -525,6 +525,47 @@ fn approved_call(
     (edited, note, refusal)
 }
 
+/// Run one orchestrator-owned tool's dispatch with a panic caught.
+///
+/// The tools the orchestrator answers itself — `subagent` and its siblings,
+/// `mcp_call`, `run_script` and the swarm's — never reach
+/// [`ToolExecutor::execute_with_cancel`], the one place where a panic in a tool
+/// becomes a failed result: they are not the executor's to run. Without this a
+/// panic in any of them unwound the turn's task, no `ToolCompleted` ever came,
+/// and the card stayed on «mcp_call (running)» with the session on
+/// «Generando…» for ever. A tool's failure is the model's business, not the
+/// process's, so the panic goes back as the same failed result the executor
+/// gives and the turn goes on.
+///
+/// Boxed, and the tool's own future built inside the box (that is what `make`
+/// is for): the same reason `execute_with_cancel` is boxed, and the same test
+/// that overflowed then — `host::tests::only_the_agent_that_was_asked_signs_as_co_author`
+/// — overflows if these state machines live on the turn's frame.
+fn catching_panics<'a, F, M>(
+    name: &'a str,
+    make: M,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>>
+where
+    M: FnOnce() -> F + Send + 'a,
+    F: std::future::Future<Output = String> + Send + 'a,
+{
+    Box::pin(async move {
+        let work = std::panic::AssertUnwindSafe(make());
+        match futures::FutureExt::catch_unwind(work).await {
+            Ok(answer) => answer,
+            Err(payload) => {
+                let error = crate::tools::failed_after_panic(&payload);
+                tracing::error!(
+                    tool = %name,
+                    error = %error,
+                    "the orchestrator's tool panicked; it goes back to the model as a failed result"
+                );
+                format!("Error: {error}")
+            }
+        }
+    })
+}
+
 impl Agent {
     /// Write down what a cut turn managed to say, plus the mark that says why
     /// it stopped there.
@@ -3707,61 +3748,91 @@ impl Agent {
                             Err(error) => format!("Error: {}", error),
                         }
                     } else if tool_type == ToolType::McpCall {
-                        if let Some(mcp) = &self.mcp_executor {
-                            match self.resolve_mcp_call(&call.arguments) {
-                                Ok(resolved) => {
-                                    // The call's own token, not the turn's: Esc
-                                    // cancels this one, and a server that never
-                                    // answers must not keep the turn alive after
-                                    // the person has left it (lote 179).
-                                    crate::tools::mcp_job::run_mcp_call(
-                                        mcp.clone(),
-                                        resolved.server_name,
-                                        resolved.tool_name,
-                                        resolved.arguments,
-                                        &tool_cancel,
-                                        Some(&self.tool_injection_tx),
-                                    )
-                                    .await
+                        catching_panics(&call.name, || async {
+                            // The tool a test asked to blow up, if any: this
+                            // dispatch is not the executor's, so its own hook
+                            // fires here (see `catching_panics`).
+                            #[cfg(test)]
+                            crate::tools::panic_on_purpose_named(&call.name);
+                            if let Some(mcp) = &self.mcp_executor {
+                                match self.resolve_mcp_call(&call.arguments) {
+                                    Ok(resolved) => {
+                                        // The call's own token, not the turn's:
+                                        // Esc cancels this one, and a server
+                                        // that never answers must not keep the
+                                        // turn alive after the person has left
+                                        // it (lote 179).
+                                        crate::tools::mcp_job::run_mcp_call(
+                                            mcp.clone(),
+                                            resolved.server_name,
+                                            resolved.tool_name,
+                                            resolved.arguments,
+                                            &tool_cancel,
+                                            Some(&self.tool_injection_tx),
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => format!("Error: {}", error),
                                 }
-                                Err(error) => format!("Error: {}", error),
+                            } else {
+                                "Error: MCP is not configured for this agent run.".to_string()
                             }
-                        } else {
-                            "Error: MCP is not configured for this agent run.".to_string()
-                        }
+                        })
+                        .await
                     } else if tool_type == ToolType::RunScript {
                         // Code mode: the script engine, with every call a
                         // script makes answered through the same gate above.
-                        self.run_script_tool(&tool_id, &call.arguments).await
+                        catching_panics(&call.name, || {
+                            self.run_script_tool(&tool_id, &call.arguments)
+                        })
+                        .await
                     } else if tool_type == ToolType::SubAgent {
-                        self.handle_subagent_call(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_subagent_call(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SubAgentInject {
-                        self.handle_subagent_inject(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_subagent_inject(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SubAgentResume {
-                        self.handle_sub_agent_resume(&call.arguments).await
+                        catching_panics(&call.name, || {
+                            self.handle_sub_agent_resume(&call.arguments)
+                        })
+                        .await
                     } else if tool_type == ToolType::SwarmSpawn {
                         // The gate: a coordinator meets the contract before it
                         // has a team, not after its first mistake with one.
                         // The call is held as a draft, not refused.
-                        self.swarm_gate(ToolType::SwarmSpawn, &call.arguments).await
+                        catching_panics(&call.name, || {
+                            self.swarm_gate(ToolType::SwarmSpawn, &call.arguments)
+                        })
+                        .await
                     } else if tool_type == ToolType::SwarmAdd {
-                        self.handle_swarm_add(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_add(&call.arguments)).await
                     } else if tool_type == ToolType::SwarmMessage {
-                        self.handle_swarm_message(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_message(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SwarmClose {
-                        self.handle_swarm_close(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_close(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SwarmList {
-                        self.handle_swarm_list(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_list(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SwarmAskCoordinator {
-                        self.handle_swarm_ask_coordinator(&call.arguments).await
+                        catching_panics(&call.name, || {
+                            self.handle_swarm_ask_coordinator(&call.arguments)
+                        })
+                        .await
                     } else if tool_type == ToolType::SwarmReply {
-                        self.handle_swarm_reply(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_reply(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SwarmPause {
-                        self.handle_swarm_pause(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_pause(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SwarmMove {
-                        self.handle_swarm_move(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_move(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::SwarmMerge {
-                        self.handle_swarm_merge(&call.arguments).await
+                        catching_panics(&call.name, || self.handle_swarm_merge(&call.arguments))
+                            .await
                     } else if tool_type == ToolType::ListSessions {
                         self.handle_list_sessions(&call.arguments).await
                     } else if tool_type == ToolType::SendMessage {
@@ -21218,6 +21289,111 @@ mod stopped_turn_tests {
             provider.inputs.lock().unwrap().len(),
             1,
             "a stopped turn must not go back to the model"
+        );
+    }
+
+    /// Una herramienta del orquestador que hace panic deja la sesión viva (lote
+    /// 186).
+    ///
+    /// `mcp_call` no pasa por el ejecutor de herramientas, que es el único sitio
+    /// donde un panic se convierte en un resultado fallido: el pánico
+    /// desenrollaba la tarea del turno, no salía ningún `ToolCompleted`, la
+    /// tarjeta se quedaba en «mcp_call (running)» y el turno no terminaba nunca.
+    /// Ahora el despacho del orquestador lo recoge y el modelo lee el fallo y
+    /// sigue.
+    ///
+    /// El pánico lo arma el gancho de las pruebas del ejecutor
+    /// (`tools::panic_on_the_next_call_to`), disparado desde este despacho.
+    #[tokio::test]
+    async fn a_tool_of_the_orchestrator_that_panics_is_a_tool_error_and_the_turn_goes_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "m1".into(),
+                    name: "mcp_call".into(),
+                    arguments: serde_json::json!({
+                        "server_name": "kicad",
+                        "tool_name": "open_board",
+                        "arguments": {},
+                    }),
+                }]),
+                done(),
+            ],
+            // They asked the model again, which is the whole point: the turn
+            // did not die with the tool.
+            vec![
+                StreamEvent::Token {
+                    content: "La herramienta se rompió; lo hago de otra forma.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("orchestrator-panic".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .mcp_executor(Arc::new(NeverAnswers))
+            // The tool the model is offered comes from the hint: without it the
+            // batch is a nameless call and nothing runs.
+            .mcp_summary_hint("kicad: open_board".to_string())
+            .build(event_tx)
+            .expect("agent builds");
+
+        crate::tools::panic_on_the_next_call_to("mcp_call");
+        agent
+            .run_with_images("abre el tablero".into(), vec![])
+            .await
+            .expect("the turn survives a panic in the orchestrator's dispatch");
+
+        // What the model was told, on the wire it reads.
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            2,
+            "the model had to be asked again after the failed tool"
+        );
+        let result = inputs[1]
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("the tool answered");
+        assert!(
+            result.content.contains("falló internamente"),
+            "the panic is a tool error, in the transcript: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("blew up on purpose"),
+            "and it carries the detail: {}",
+            result.content
+        );
+        drop(inputs);
+
+        // And the surface was told too: a failed ToolCompleted, not a call that
+        // is running for ever.
+        let mut events = Vec::new();
+        while let Ok(message) = event_rx.try_recv() {
+            events.push(message);
+        }
+        let completed = events
+            .iter()
+            .find_map(|message| match message {
+                AgentMessage::ToolCompleted { result, .. }
+                    if result.output.contains("falló internamente") =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .expect("the call has to end with a result, not stay running");
+        assert!(
+            !completed.success,
+            "a tool that panicked did not succeed: {completed:?}"
         );
     }
 }
