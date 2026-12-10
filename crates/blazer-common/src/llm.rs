@@ -28,7 +28,7 @@ use async_openai::types::chat::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, ClientBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
@@ -3793,6 +3793,19 @@ fn build_llm_http_client() -> Client {
 /// for its own user agent instead of the HTTP library's, and other providers
 /// use it to tell traffic apart too.
 pub const LLM_USER_AGENT: &str = concat!("blazer/", env!("CARGO_PKG_VERSION"));
+
+/// The builder every provider client starts from, whatever it is for.
+///
+/// [`shared_http_client`] already carries the name, but the clients that are
+/// not a completion need their own timeout or their own pool: the probe, the
+/// balance query, the tokenizer count, the ear, the slot actions, generation.
+/// Each of them built a bare `reqwest::Client` and so sent no user agent at
+/// all, which is the one thing OpenCode Go asks for and other providers use to
+/// tell traffic apart: the same process introduced itself two ways, and half
+/// its calls arrived as an anonymous HTTP library.
+pub fn provider_client_builder() -> ClientBuilder {
+    Client::builder().user_agent(LLM_USER_AGENT)
+}
 
 impl OpenAiCompatClient {
     pub fn new(config: ProviderConfig) -> Self {

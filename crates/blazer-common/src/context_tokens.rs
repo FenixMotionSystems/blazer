@@ -88,7 +88,7 @@ pub async fn count_prompt_tokens(base_url: &str, system_prompt: &str) -> Result<
     if system_prompt.trim().is_empty() {
         return Err("empty prompt".to_string());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::llm::provider_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|error| format!("client: {error}"))?;

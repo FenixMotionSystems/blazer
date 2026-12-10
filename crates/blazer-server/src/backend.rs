@@ -628,7 +628,7 @@ fn effective_effort_ladders(
 /// the catalogue and the table already gave.
 async fn probe_props_caps(base_url: &str) -> blazer_common::reasoning::ReasoningCaps {
     let url = blazer_common::reasoning::props_url_for_base(base_url);
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = blazer_common::llm::provider_client_builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
     else {
@@ -10094,5 +10094,53 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
         let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// `probe_props_caps` asks a provider a question (`GET /props`), so it is
+    /// provider traffic like any other. It used to go out as an anonymous HTTP
+    /// library while the completion next to it introduced itself as
+    /// `blazer/<version>`: the same server, two names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_props_probe_names_blazer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let recorder = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                let agent = asked.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("user-agent")
+                        .then(|| value.trim().to_string())
+                });
+                *recorder.lock().unwrap() = agent;
+                let body = r#"{"chat_template":"{{ .Prompt }}","total_slots":2}"#;
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let caps = probe_props_caps(&format!("http://{addr}/v1")).await;
+        assert!(caps.is_llamacpp, "the probe reached the fake: {caps:?}");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some(blazer_common::llm::LLM_USER_AGENT),
+            "the probe must name Blazer"
+        );
     }
 }
