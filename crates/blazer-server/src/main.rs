@@ -2061,6 +2061,10 @@ async fn main() -> Result<()> {
     // both hand it the moments worth a notice.
     let push = push::PushService::open(&config);
 
+    // The ear asks the backend it already has for a Mistral key when no
+    // variable names one (`audio::ProviderKeys`), read per phrase.
+    let audio_providers: Arc<dyn audio::ProviderKeys> = backend.clone();
+
     let state = AppState {
         config: config.clone(),
         backend,
@@ -2091,12 +2095,22 @@ async fn main() -> Result<()> {
         push,
         login_limit: Arc::new(login_limit::LoginLimiter::default()),
         audio: {
-            let ear = audio::AudioEar::new(audio::AudioSettings::from_env());
-            match ear.engine() {
-                Ok(engine) => info!("Server ear: {}", engine.word()),
+            let ear = audio::AudioEar::new(audio::AudioSettings::from_env())
+                .with_providers(audio_providers);
+            match ear.engine().await {
+                Ok(engine) => {
+                    // Which provider's key it hears with, never the key: the one
+                    // thing a deployment with two Mistral providers has to be
+                    // able to read back.
+                    let key = match ear.route().await.provider {
+                        Some(id) => format!(", with the key of provider `{id}`"),
+                        None => String::new(),
+                    };
+                    info!("Server ear: {}{key}", engine.word());
+                }
                 Err(error) => info!(
                     "Server ear: nothing yet ({error}). Dictation by the server answers 503 until \
-                     BLAZER_AUDIO_SPEECH/model or {} are here",
+                     BLAZER_AUDIO_SPEECH/model or {} are here, or a Mistral provider is configured",
                     blazer_common::voice::mistral::KEY_ENV
                 ),
             }

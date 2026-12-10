@@ -24,6 +24,11 @@
 //! `BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` and `MISTRAL_API_KEY`. Paths
 //! default under `$BLAZER_HOME/dictation/`, the same folder the TUI's local ear
 //! uses.
+//!
+//! The key is the one value a deployment does not have to repeat. With none in
+//! the environment, the ear hears with the key of a Mistral provider the server
+//! already has configured ([`mistral_provider`]), read again for every phrase so
+//! a key edited on the web lands without a restart.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use blazer_common::voice::{self, mistral, parakeet, wire, VoiceError};
 
+use crate::config::LlmConfig;
 use crate::AppState;
 
 /// What the ledger calls this surface.
@@ -85,6 +91,117 @@ impl Engine {
     }
 }
 
+/// A Mistral provider the server already has configured: where it is and the key
+/// it is dialed with.
+///
+/// The key never leaves this struct through `Debug`, so a log line that names
+/// the provider cannot print the credential.
+#[derive(Clone, PartialEq)]
+pub struct MistralProvider {
+    pub id: String,
+    pub base_url: String,
+    pub key: String,
+}
+
+impl std::fmt::Debug for MistralProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MistralProvider")
+            .field("id", &self.id)
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where the ear asks for that provider: the server's own configured providers,
+/// which the web can edit while the server runs.
+#[async_trait::async_trait]
+pub trait ProviderKeys: Send + Sync {
+    /// The first Mistral provider, read now: an edited key is the ear's on the
+    /// next phrase, not on the next start.
+    async fn mistral(&self) -> Option<MistralProvider>;
+}
+
+/// The first Mistral provider, in the order the server keeps them, that carries
+/// a key.
+///
+/// Mistral is judged the way the rest of the configuration judges a provider
+/// (`blazer_common::balance::kind_for` does the same for balances): the dialect
+/// id, the id a person gave it, the variable its key was read from, or the
+/// address it points at. Nothing here names one installation's providers.
+pub fn mistral_provider<'a>(
+    providers: impl IntoIterator<Item = (&'a str, &'a LlmConfig)>,
+) -> Option<MistralProvider> {
+    providers
+        .into_iter()
+        .filter(|(_, config)| config.is_enabled())
+        .find_map(|(id, config)| {
+            if !is_mistral(id, config) {
+                return None;
+            }
+            Some(MistralProvider {
+                id: id.to_string(),
+                base_url: config.base_url.clone(),
+                // A provider whose key is nowhere is not one the ear can use;
+                // the next one may be.
+                key: config.resolved_api_key()?,
+            })
+        })
+}
+
+/// Whether a configured provider is Mistral's, by its own name or its address.
+fn is_mistral(id: &str, config: &LlmConfig) -> bool {
+    let says_mistral = |text: &str| text.to_ascii_lowercase().contains("mistral");
+    says_mistral(id)
+        || says_mistral(&config.provider)
+        || config
+            .api_key_env
+            .as_deref()
+            .is_some_and(|name| name == mistral::KEY_ENV)
+        || config
+            .base_url
+            .to_ascii_lowercase()
+            .contains("api.mistral.ai")
+}
+
+/// A deployment's ear asks the backend it is already built with, so a key the
+/// web edits is the key of the next phrase.
+///
+/// The snapshot is taken only when the environment names no key, and it is the
+/// server's own map: one clone per dictated phrase, against the seconds that
+/// phrase spends on the wire.
+#[async_trait::async_trait]
+impl ProviderKeys for blazer_server::backend::BackendManager {
+    async fn mistral(&self) -> Option<MistralProvider> {
+        let providers = self.providers_snapshot().await;
+        mistral_provider(providers.iter().map(|(id, config)| (id.as_str(), config)))
+    }
+}
+
+/// Where one phrase goes: the key, the address it is dialed at, and whose key it
+/// is.
+///
+/// Resolved per phrase and not kept in [`AudioSettings`]: a key the person edits
+/// on the web is the ear's on the next phrase. `Debug` says whether there is a
+/// key and never what it is.
+#[derive(Clone, PartialEq)]
+pub struct Route {
+    pub key: Option<String>,
+    pub base: String,
+    /// The configured provider the key came from; `None` when it came from the
+    /// environment.
+    pub provider: Option<String>,
+}
+
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Route")
+            .field("keyed", &self.key.is_some())
+            .field("base", &self.base)
+            .field("provider", &self.provider)
+            .finish()
+    }
+}
+
 /// Everything the ear needs, read once at startup from the environment.
 #[derive(Clone, Debug)]
 pub struct AudioSettings {
@@ -96,6 +213,9 @@ pub struct AudioSettings {
     pub device: String,
     pub api_model: String,
     pub api_base: String,
+    /// The key the environment names, if any. `None` is not "no ear": the ear
+    /// then hears with the key of a configured Mistral provider
+    /// ([`AudioEar::route`]), and only when there is neither is there no ear.
     pub api_key: Option<String>,
     pub language: Option<String>,
     pub phrase_timeout: Duration,
@@ -144,18 +264,6 @@ impl AudioSettings {
         let bundled = parakeet::dictation_dir().join("speech");
         bundled.is_file().then_some(bundled)
     }
-
-    /// The provider client these settings describe.
-    pub fn mistral(&self) -> Result<mistral::MistralEar, VoiceError> {
-        let key = self.api_key.clone().ok_or_else(|| VoiceError::NoKey {
-            name: mistral::KEY_ENV.to_string(),
-        })?;
-        Ok(mistral::MistralEar::new(key)
-            .with_base_url(self.api_base.clone())
-            .with_model(self.api_model.clone())
-            .with_language(self.language.clone())
-            .with_timeout(self.phrase_timeout))
-    }
 }
 
 /// How one phrase was heard.
@@ -192,6 +300,9 @@ pub struct AudioEar {
     /// Set when a test handed a worker in: the files are not on this disk.
     warm: bool,
     http: reqwest::Client,
+    /// Where a key comes from when the environment has none: the providers the
+    /// server already has. `None` in a test, which never reads a real config.
+    providers: Option<Arc<dyn ProviderKeys>>,
 }
 
 impl AudioEar {
@@ -250,11 +361,67 @@ impl AudioEar {
             warm,
             // A phrase gets its own timeout on the wire; the pool is shared.
             http: reqwest::Client::new(),
+            providers: None,
         }
+    }
+
+    /// The same ear, asking `providers` for a key when the environment has
+    /// none. A deployment hands in the backend it already has; a test hands in
+    /// its own, and never reads a real configuration.
+    pub fn with_providers(mut self, providers: Arc<dyn ProviderKeys>) -> Self {
+        self.providers = Some(providers);
+        self
     }
 
     pub fn settings(&self) -> &AudioSettings {
         &self.settings
+    }
+
+    /// Where the next phrase goes: the key and the address it is dialed at.
+    ///
+    /// The environment first, so an operator keeps the last word. With no key
+    /// there, the first Mistral provider the server already has configured —
+    /// the key and the address travel together, and the provider's id comes
+    /// back so the log can name it. Resolved per phrase on purpose: a key the
+    /// person edits on the web is this ear's key on the next one, with no
+    /// restart.
+    pub async fn route(&self) -> Route {
+        if let Some(key) = self.settings.api_key.clone() {
+            return Route {
+                key: Some(key),
+                base: self.settings.api_base.clone(),
+                provider: None,
+            };
+        }
+        let provider = match &self.providers {
+            Some(source) => source.mistral().await,
+            // A test's ear has no configuration to read.
+            None => None,
+        };
+        match provider {
+            Some(provider) => Route {
+                key: Some(provider.key),
+                base: provider.base_url,
+                provider: Some(provider.id),
+            },
+            None => Route {
+                key: None,
+                base: self.settings.api_base.clone(),
+                provider: None,
+            },
+        }
+    }
+
+    /// The provider client a route describes.
+    fn api_ear(&self, route: &Route) -> Result<mistral::MistralEar, VoiceError> {
+        let key = route.key.clone().ok_or_else(|| VoiceError::NoKey {
+            name: mistral::KEY_ENV.to_string(),
+        })?;
+        Ok(mistral::MistralEar::new(key)
+            .with_base_url(route.base.clone())
+            .with_model(self.settings.api_model.clone())
+            .with_language(self.settings.language.clone())
+            .with_timeout(self.settings.phrase_timeout))
     }
 
     /// Whether Parakeet is installed here (or was handed in by a test).
@@ -269,7 +436,13 @@ impl AudioEar {
     }
 
     /// Which ear this server would use right now.
-    pub fn engine(&self) -> Result<Engine, VoiceError> {
+    pub async fn engine(&self) -> Result<Engine, VoiceError> {
+        let route = self.route().await;
+        self.engine_on(&route)
+    }
+
+    /// The same, on a route already resolved: one provider read per phrase.
+    fn engine_on(&self, route: &Route) -> Result<Engine, VoiceError> {
         match self.settings.ear {
             EarChoice::Parakeet => {
                 if self.parakeet_ready() {
@@ -279,7 +452,7 @@ impl AudioEar {
                 }
             }
             EarChoice::Api => {
-                if self.settings.api_key.is_some() {
+                if route.key.is_some() {
                     Ok(Engine::Api)
                 } else {
                     Err(VoiceError::NoKey {
@@ -290,7 +463,7 @@ impl AudioEar {
             EarChoice::Auto => {
                 if self.parakeet_ready() {
                     Ok(Engine::Parakeet)
-                } else if self.settings.api_key.is_some() {
+                } else if route.key.is_some() {
                     Ok(Engine::Api)
                 } else {
                     Err(VoiceError::Unavailable {
@@ -335,14 +508,15 @@ impl AudioEar {
         if pcm.is_empty() {
             return Ok(Hearing {
                 text: String::new(),
-                ear: self.engine().unwrap_or(Engine::Parakeet),
+                ear: self.engine().await.unwrap_or(Engine::Parakeet),
                 ms: 0,
                 seconds: 0.0,
             });
         }
         let started = Instant::now();
         let seconds = pcm.len() as f64 / f64::from(voice::SAMPLE_RATE);
-        let engine = self.engine()?;
+        let route = self.route().await;
+        let engine = self.engine_on(&route)?;
         let text = match engine {
             Engine::Parakeet => {
                 let slot = Arc::clone(&self.worker);
@@ -366,8 +540,7 @@ impl AudioEar {
             }
             Engine::Api => {
                 let ear = self
-                    .settings
-                    .mistral()
+                    .api_ear(&route)
                     .map(|ear| ear.with_http(self.http.clone()))?;
                 let text = if partials {
                     ear.transcribe_pcm(pcm, partial).await?
@@ -397,17 +570,17 @@ impl AudioEar {
 
     /// Whether this server can hear a phrase **while** it is said. The
     /// provider's realtime model can; Parakeet needs the whole phrase.
-    pub fn hears_live(&self) -> bool {
-        matches!(self.engine(), Ok(Engine::Api))
+    pub async fn hears_live(&self) -> bool {
+        matches!(self.engine().await, Ok(Engine::Api))
             && self.settings.api_model.contains("realtime")
     }
 
     /// Opens the provider's live session for one phrase. `session` is where the
     /// minutes will be filed.
     pub async fn listen(&self, session: &str) -> Result<Live, VoiceError> {
+        let route = self.route().await;
         let ear = self
-            .settings
-            .mistral()
+            .api_ear(&route)
             .map(|ear| ear.with_http(self.http.clone()))?;
         Ok(Live {
             session: session.to_string(),
@@ -688,7 +861,7 @@ async fn handle_socket(mut socket: WebSocket, ear: Arc<AudioEar>) {
                 live = None;
                 // Ask the provider to listen now, if there is one to ask: the
                 // person starts talking in milliseconds.
-                if partials && ear.hears_live() {
+                if partials && ear.hears_live().await {
                     match ear.listen(&session).await {
                         Ok(open) => live = Some(open),
                         // No provider, no key, no network: fall back to the
@@ -960,7 +1133,7 @@ mod tests {
     async fn with_no_ear_at_all_the_answer_names_what_is_missing() {
         let ear = Arc::new(AudioEar::new(settings(EarChoice::Auto)));
         assert!(matches!(
-            ear.engine(),
+            ear.engine().await,
             Err(VoiceError::Unavailable { .. })
         ));
         let body = serde_json::json!({"audio": voice::pcm_to_base64(&phrase())});
@@ -982,6 +1155,253 @@ mod tests {
         assert!(
             message.contains("nope.gguf"),
             "and the model it looked for: {message}"
+        );
+    }
+
+    /// A provider that answers a phrase and keeps the `Authorization` of every
+    /// call, so a test can see whose key went out.
+    async fn fake_transcriber(seen: Arc<StdMutex<Vec<String>>>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |headers: axum::http::HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let key = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push(key);
+                    axum::Json(serde_json::json!({ "text": "por el proveedor" }))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    /// A server whose providers never change.
+    struct FixedProviders(Option<MistralProvider>);
+
+    #[async_trait::async_trait]
+    impl ProviderKeys for FixedProviders {
+        async fn mistral(&self) -> Option<MistralProvider> {
+            self.0.clone()
+        }
+    }
+
+    /// A server whose provider carries the key it has right now: the web edits
+    /// that key while the server runs.
+    struct LiveProviders {
+        key: StdMutex<String>,
+        base: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderKeys for LiveProviders {
+        async fn mistral(&self) -> Option<MistralProvider> {
+            Some(MistralProvider {
+                id: "mistral-1".to_string(),
+                base_url: self.base.clone(),
+                key: self.key.lock().unwrap().clone(),
+            })
+        }
+    }
+
+    /// No variable anywhere and a Mistral provider already configured: the
+    /// phrase goes out with THAT key, to THAT address. Repeating in a variable
+    /// what the person already typed is what kept the ear off.
+    #[tokio::test]
+    async fn a_configured_mistral_provider_is_the_key_the_ear_hears_with() {
+        // The provider's minutes go to the active ledger, which is one per
+        // process: this holds it while a phrase is billed.
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let addr = fake_transcriber(Arc::clone(&seen)).await;
+        let provider = MistralProvider {
+            id: "mistral-1".to_string(),
+            base_url: format!("http://{addr}/v1"),
+            key: "the-providers-key".to_string(),
+        };
+        let ear = AudioEar::new(settings(EarChoice::Auto))
+            .with_providers(Arc::new(FixedProviders(Some(provider))));
+
+        assert_eq!(
+            ear.engine().await.expect("the provider's key is a key"),
+            Engine::Api
+        );
+        let hearing = ear
+            .transcribe(&phrase(), "s1", false, &mut |_| {})
+            .await
+            .expect("the phrase goes out");
+        assert_eq!(hearing.text, "por el proveedor");
+        assert_eq!(hearing.ear, Engine::Api);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["Bearer the-providers-key".to_string()],
+            "the provider's own key went out"
+        );
+        assert_eq!(
+            ear.route().await.provider.as_deref(),
+            Some("mistral-1"),
+            "and the provider it used can be named in the log"
+        );
+    }
+
+    /// The variable, when it is there, is still the key, and the address it
+    /// names travels with it.
+    #[tokio::test]
+    async fn the_variable_still_wins_over_the_provider() {
+        // One more billed phrase: the ledger is the process's own.
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let addr = fake_transcriber(Arc::clone(&seen)).await;
+        let mut settings = settings(EarChoice::Api);
+        settings.api_key = Some("the-environments-key".to_string());
+        settings.api_base = format!("http://{addr}/v1");
+        let provider = MistralProvider {
+            id: "mistral-2".to_string(),
+            // Nothing listens here: a key or an address from the provider would
+            // send the phrase nowhere.
+            base_url: "http://127.0.0.1:1/v1".to_string(),
+            key: "the-providers-key".to_string(),
+        };
+        let ear = AudioEar::new(settings).with_providers(Arc::new(FixedProviders(Some(provider))));
+
+        let hearing = ear
+            .transcribe(&phrase(), "s1", false, &mut |_| {})
+            .await
+            .expect("the phrase goes out");
+        assert_eq!(hearing.text, "por el proveedor");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["Bearer the-environments-key".to_string()],
+            "the variable won"
+        );
+        assert_eq!(
+            ear.route().await.provider,
+            None,
+            "the log does not name a provider it did not use"
+        );
+    }
+
+    /// A key edited on the web is the ear's on the next phrase: the environment
+    /// is read once, the provider every time.
+    #[tokio::test]
+    async fn a_key_edited_while_the_server_runs_reaches_the_next_phrase() {
+        // Two phrases, two lines in the active ledger: same reason as above.
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let addr = fake_transcriber(Arc::clone(&seen)).await;
+        let providers = Arc::new(LiveProviders {
+            key: StdMutex::new("before-the-edit".to_string()),
+            base: format!("http://{addr}/v1"),
+        });
+        let ear = AudioEar::new(settings(EarChoice::Api))
+            .with_providers(Arc::clone(&providers) as Arc<dyn ProviderKeys>);
+
+        ear.transcribe(&phrase(), "s1", false, &mut |_| {})
+            .await
+            .expect("the first phrase");
+        *providers.key.lock().unwrap() = "after-the-edit".to_string();
+        ear.transcribe(&phrase(), "s2", false, &mut |_| {})
+            .await
+            .expect("the second phrase");
+
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                "Bearer before-the-edit".to_string(),
+                "Bearer after-the-edit".to_string()
+            ],
+            "no restart between the two"
+        );
+    }
+
+    /// Which configured provider is Mistral's, and which one wins when there are
+    /// several: the first of the server's own order, and only the ones that can
+    /// be dialed.
+    #[test]
+    fn the_first_mistral_provider_with_a_key_is_the_one() {
+        let at = |base_url: &str, key: Option<&str>| LlmConfig {
+            base_url: base_url.to_string(),
+            api_key: key.map(str::to_string),
+            ..LlmConfig::default()
+        };
+        let mut providers = std::collections::BTreeMap::new();
+        // Someone's local llama.cpp: nothing to do with Mistral's audio.
+        providers.insert(
+            "local".to_string(),
+            at("http://localhost:8081", Some("nope")),
+        );
+        // Named after the vendor, pointed at its address.
+        providers.insert(
+            "mistral-1".to_string(),
+            at("https://api.mistral.ai/v1", Some("the-first-key")),
+        );
+        providers.insert(
+            "mistral-2".to_string(),
+            at("https://api.mistral.ai/v1", Some("the-second-key")),
+        );
+
+        let chosen = mistral_provider(providers.iter().map(|(id, config)| (id.as_str(), config)));
+        assert_eq!(
+            chosen,
+            Some(MistralProvider {
+                id: "mistral-1".to_string(),
+                base_url: "https://api.mistral.ai/v1".to_string(),
+                key: "the-first-key".to_string(),
+            }),
+            "the first in the server's order, not the second and never the local one"
+        );
+
+        // A provider named after nothing but pointing at Mistral's address is
+        // Mistral's: the address is what says so.
+        let mut anywhere = std::collections::BTreeMap::new();
+        anywhere.insert(
+            "voxtral-proxy".to_string(),
+            at("https://api.mistral.ai/v1", Some("proxy-key")),
+        );
+        let chosen = mistral_provider(anywhere.iter().map(|(id, config)| (id.as_str(), config)));
+        assert_eq!(
+            chosen.map(|provider| provider.id),
+            Some("voxtral-proxy".to_string())
+        );
+
+        // One that says Mistral and has no key is not one the ear can use, and
+        // does not hide the next one.
+        let mut keyless = std::collections::BTreeMap::new();
+        keyless.insert(
+            "mistral-a".to_string(),
+            at("https://api.mistral.ai/v1", None),
+        );
+
+        keyless.insert(
+            "mistral-b".to_string(),
+            at("https://api.mistral.ai/v1", Some("the-b-key")),
+        );
+        let chosen = mistral_provider(keyless.iter().map(|(id, config)| (id.as_str(), config)));
+        assert_eq!(
+            chosen.map(|provider| provider.id),
+            Some("mistral-b".to_string())
+        );
+
+        // Switched off is not chosen: the key stays and nothing dials it.
+        let mut off = std::collections::BTreeMap::new();
+        off.insert(
+            "mistral-1".to_string(),
+            LlmConfig {
+                enabled: Some(false),
+                ..at("https://api.mistral.ai/v1", Some("the-key"))
+            },
+        );
+        assert_eq!(
+            mistral_provider(off.iter().map(|(id, config)| (id.as_str(), config))),
+            None
         );
     }
 
