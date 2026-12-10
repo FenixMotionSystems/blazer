@@ -39,6 +39,9 @@ pub(crate) struct ApiEar {
     session: String,
     /// The surface the minutes are billed to: `tui` here.
     surface: String,
+    /// Where the minutes go. `None` is the process-wide book the TUI switches
+    /// on at startup; a test brings its own with `billing_into`.
+    ledger: Option<blazer_common::ledger::Ledger>,
     ear: Mutex<Option<mistral::MistralEar>>,
     runtime: tokio::runtime::Runtime,
 }
@@ -64,6 +67,7 @@ impl ApiEar {
             key,
             session: session.into(),
             surface: "tui".to_string(),
+            ledger: None,
             ear: Mutex::new(None),
             // The dictation runs in its own thread: a current-thread runtime per
             // ear keeps the sockets of this ear's phrases together, and costs
@@ -91,6 +95,15 @@ impl ApiEar {
         self
     }
 
+    /// Bill into this book instead of the process-wide one. A test brings its
+    /// own, so a line another test's agent writes at that moment — the book is
+    /// one per process — cannot land in the minutes this ear says it spent.
+    #[cfg(test)]
+    pub(crate) fn billing_into(mut self, ledger: blazer_common::ledger::Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
     /// The provider client, made once and reused.
     fn ear(&self) -> Result<std::sync::MutexGuard<'_, Option<mistral::MistralEar>>, EarError> {
         let key = self.key.clone().ok_or_else(|| EarError::NoKey {
@@ -111,15 +124,21 @@ impl ApiEar {
 
     /// What these seconds cost, in the ledger, when they were actually heard.
     fn bill(&self, seconds: f64) {
-        blazer_common::voice::Transcription {
+        let transcription = blazer_common::voice::Transcription {
             surface: &self.surface,
             session_id: &self.session,
             provider: mistral::PROVIDER,
             model: &self.model,
             seconds,
             user: None,
+        };
+        let Some(ledger) = &self.ledger else {
+            transcription.record();
+            return;
+        };
+        if let Err(error) = ledger.append(&transcription.entry()) {
+            tracing::warn!(target: "blazer::ledger", %error, "could not write a ledger entry");
         }
-        .record();
     }
 }
 
@@ -242,10 +261,8 @@ mod tests {
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).expect("tokio");
                 let (mut socket, _) = listener.accept().await.expect("one request");
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buffer = vec![0u8; 128 * 1024];
-                let read = socket.read(&mut buffer).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                use tokio::io::AsyncWriteExt;
+                let request = read_request(&mut socket).await;
                 if !request.starts_with(&format!("POST {path} ")) {
                     let _ = socket
                         .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
@@ -263,18 +280,54 @@ mod tests {
         (handle, format!("http://{addr}"), seen)
     }
 
+    /// The whole request: the headers and the body their `content-length`
+    /// announces.
+    ///
+    /// One `read` is not enough. The body is a 32 kB WAV, so the first read can
+    /// bring the headers alone; answering there closes the socket while the
+    /// client is still writing its body, and the client reports `error sending
+    /// request` instead of the answer (seen 10-12 under load: one run in 120).
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buffer[..read]);
+            let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&raw[..end + 4]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if raw.len() >= end + 4 + length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&raw).to_string()
+    }
+
     /// The file mode, whole: the WAV that leaves is a WAV, the text comes back,
     /// and the minute is billed in the book with the surface that paid it.
+    ///
+    /// The book is the ear's own, not the process-wide one: the book is one per
+    /// process, so a line from an agent test that finishes a call at that
+    /// moment lands here too — the cross-talk the host's test has on record
+    /// (02-12, a `cli` line nobody there made).
     #[test]
     fn the_file_mode_sends_a_wav_and_bills_the_minutes() {
-        let _guard = blazer_common::ledger::activation_lock();
-        let guard = futures::executor::block_on(_guard.lock());
         let dir = tempfile::tempdir().expect("temp");
-        blazer_common::ledger::activate(dir.path());
         let (provider, url, seen) = provider(r#"{"text":"por la api"}"#, 200, "/v1/audio/transcriptions");
         let mut settings = settings(mistral::FILE_MODEL);
         settings.api_base = format!("{url}/v1");
-        let ear = ApiEar::with_key(&settings, "sess-7", Some("k".into()));
+        let ear = ApiEar::with_key(&settings, "sess-7", Some("k".into()))
+            .billing_into(blazer_common::ledger::Ledger::new(dir.path()));
         let text = ear
             .transcribe(&vec![0i16; 16_000], &mut |_| {})
             .expect("the provider answers");
@@ -291,8 +344,6 @@ mod tests {
         );
 
         let entries = blazer_common::ledger::Ledger::new(dir.path()).read_all();
-        blazer_common::ledger::deactivate();
-        drop(guard);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].surface, "tui");
         assert_eq!(entries[0].session_id, "sess-7");
