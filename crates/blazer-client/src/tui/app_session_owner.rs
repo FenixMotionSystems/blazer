@@ -224,7 +224,7 @@ impl App {
 mod owner_tests {
     use super::*;
     use crate::tui::test_other_window::OtherWindow;
-    use blazer_core::SessionOwnerLock;
+    use blazer_core::session_owner::OWNER_LOCK_FILE;
 
     #[test]
     fn a_claim_in_another_process_marks_the_session_read_only() {
@@ -266,18 +266,6 @@ mod owner_tests {
         store.ensure_open().unwrap();
         drop(store);
         OtherWindow::holding(&session_dir(sessions_dir, id))
-    }
-
-    /// A transcript on disk for `id`, and the directory's owner lock held by
-    /// `other`, which stands in for a second TUI process.
-    fn held_transcript(sessions_dir: &Path, id: &str) -> SessionOwnerLock {
-        let mut store = blazer_core::SessionStore::new_in_dir(sessions_dir, id).unwrap();
-        store.ensure_open().unwrap();
-        drop(store);
-        match claim_session_owner(&session_dir(sessions_dir, id)).unwrap() {
-            SessionOwnerClaim::Owned(lock) => lock,
-            other => panic!("setup must own the session, got {other:?}"),
-        }
     }
 
     fn picker_entry(id: &str) -> SessionIndexEntry {
@@ -347,13 +335,27 @@ mod owner_tests {
         assert!(session.owner_lock.is_some());
     }
 
+    /// The picker marks the session another process holds, and only that one.
+    ///
+    /// The holder is a process of its own (`OtherWindow`): the lock is
+    /// reentrant inside one process, so a claim taken here would be shared
+    /// instead of refused — and, worse, a `fork` from a test running alongside
+    /// duplicated this process's locked descriptor into the child it started,
+    /// so a release-and-reclaim of our own read as `HeldElsewhere` with our own
+    /// pid (seen 10-12: about one run in ten). The free session is never
+    /// claimed here either: its owner file is the one a window that died left
+    /// behind, with no process behind the lock.
     #[test]
     fn the_picker_marks_only_the_sessions_another_process_holds() {
         let sessions_dir = tempfile::tempdir().unwrap();
-        let _held = held_transcript(sessions_dir.path(), "busy-elsewhere");
-        let mut free = blazer_core::SessionStore::new_in_dir(sessions_dir.path(), "free").unwrap();
-        free.ensure_open().unwrap();
-        drop(free);
+        let _held = OtherWindow::holding(&session_dir(sessions_dir.path(), "busy-elsewhere"));
+        let free = session_dir(sessions_dir.path(), "free");
+        std::fs::create_dir_all(&free).unwrap();
+        std::fs::write(
+            free.join(OWNER_LOCK_FILE),
+            "pid=1\nstarted_at=2026-11-09T10:00:00+00:00\n",
+        )
+        .unwrap();
 
         let app = App::default();
         let entries = vec![picker_entry("busy-elsewhere"), picker_entry("free")];
