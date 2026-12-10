@@ -970,6 +970,7 @@ mod prompt_answer_tests {
                 args: serde_json::json!({ "command": "cargo test" }),
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
         ];
         {

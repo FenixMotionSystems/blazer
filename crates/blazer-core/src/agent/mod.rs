@@ -238,6 +238,11 @@ pub struct Agent {
     /// (tool approval, AskUser) must stay the no-ops they were when members
     /// had no host at all — nobody answers on a member's host channel.
     is_subagent: bool,
+    /// Somebody is in front of this session and can answer a question (lote
+    /// 168). The surface says so — the TUI's own turn, a headless agent whose
+    /// caller waits for replies — and everything else leaves it `false`, which
+    /// is what [`Agent::can_ask_the_person`] reads.
+    person_present: bool,
     /// Whether this child's one answer is the whole deliverable: a `sub_agent`
     /// (and a resumed one) hands one result back and ends. A swarm member is
     /// addressed again and again, so nobody has to be told to read first — the
@@ -2185,6 +2190,20 @@ impl Agent {
         (self.permission_mode == PermissionMode::Plan).then_some(self.plans_dir.as_path())
     }
 
+    /// Is there somebody who can answer a question about this turn?
+    ///
+    /// The one signal for it (lote 168): the surface's [`person_present`], and
+    /// never a child. Two surfaces have a person — the TUI's own turn, and a
+    /// headless agent whose caller waits for replies — and they set the flag;
+    /// a child says it is a child, whatever the builder was handed, because
+    /// nobody answers on a member's host channel. Everything that would ask
+    /// asks this first, so a question can never be sent where it would hang.
+    ///
+    /// [`person_present`]: crate::agent::AgentBuilder::person_present
+    pub(crate) fn can_ask_the_person(&self) -> bool {
+        self.person_present && !self.is_subagent
+    }
+
     /// P4 — the `auto`-mode reviewer judges one High action before it runs.
     ///
     /// It sees the person's own messages from this session (trimmed) and the
@@ -2250,13 +2269,28 @@ impl Agent {
                 origin: "approved_by_reviewer".to_string(),
             }
         } else {
-            self.reviewer_state.record_block();
+            // Lote 168 — with somebody in front, a block is their question and
+            // not a block: counting it would escalate `auto` to «stop asking
+            // the reviewer» for a person who is answering every one of them.
+            // Asking breaks the consecutive run, the same as an escalation.
+            if self.can_ask_the_person() {
+                self.reviewer_state.record_escalation();
+            } else {
+                self.reviewer_state.record_block();
+            }
             self.reviewer_store.save(&self.reviewer_state);
+            // The card's sentence is read before the reason moves out: the two
+            // are written for different readers.
+            let note = verdict.card_note().unwrap_or_else(|| {
+                "El revisor del modo auto lo pararía. / The auto-mode reviewer would stop it."
+                    .to_string()
+            });
             ReviewOutcome::Block {
                 reason: verdict.reason.unwrap_or_else(|| {
                     "Bloqueado por el revisor del modo auto. / Blocked by the auto-mode reviewer."
                         .to_string()
                 }),
+                note,
             }
         }
     }
@@ -2321,6 +2355,9 @@ impl Agent {
                     "Bloqueado por el revisor: la acción no encaja en el encargo. / Blocked by the reviewer: the action does not fit the brief."
                         .to_string()
                 }),
+                // A child has nobody to ask, so its block never becomes a
+                // question and there is no card to write this for (lote 168).
+                note: String::new(),
             }
         }
     }
@@ -11497,6 +11534,7 @@ mod subagent_result_tests {
                 requires_approval: false,
                 risk_warning: None,
                 preview: None,
+                review_note: None,
             },
             AgentMessage::ResponseChunk("Found 2 files: a.txt, b.txt.".into()),
         ];

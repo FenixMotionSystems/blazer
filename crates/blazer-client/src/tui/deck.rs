@@ -1031,6 +1031,7 @@ mod tests {
             args: serde_json::json!({"command": "ls"}),
             risk_warning: None,
             preview: None,
+            review_note: None,
         });
         let mut child = TuiSessionState::new("child".into());
         child.agent_host_tx = Some(child_tx);

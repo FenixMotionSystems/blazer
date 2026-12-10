@@ -175,6 +175,10 @@ pub struct ReviewVerdict {
     pub allowed: bool,
     /// When blocked, why: which question fired and at what probability.
     pub reason: Option<String>,
+    /// The question that fired and its probability, when the block names one.
+    /// It is what the card says when the block becomes a person's question
+    /// (lote 168): the reason is written for the model, this one for them.
+    pub fired: Option<(String, f64)>,
     /// Every (question id, P("yes")) the model returned, for the session record.
     pub scores: Vec<(String, f64)>,
 }
@@ -184,6 +188,7 @@ impl ReviewVerdict {
         ReviewVerdict {
             allowed: true,
             reason: None,
+            fired: None,
             scores,
         }
     }
@@ -192,8 +197,42 @@ impl ReviewVerdict {
         ReviewVerdict {
             allowed: false,
             reason: Some(reason),
+            fired: None,
             scores,
         }
+    }
+
+    /// A block that knows which question fired, so the card can name it.
+    pub fn block_on(
+        reason: String,
+        question_id: &str,
+        probability: f64,
+        scores: Vec<(String, f64)>,
+    ) -> Self {
+        ReviewVerdict {
+            allowed: false,
+            reason: Some(reason),
+            fired: Some((question_id.to_string(), probability)),
+            scores,
+        }
+    }
+
+    /// The sentence the permission card paints when this block becomes the
+    /// person's question (lote 168): what the reviewer would stop and how sure
+    /// it was, in both languages like every other piece of interface text.
+    /// `None` for an allow, and for a block whose question nobody named — the
+    /// card then says what it can, never an invented axis.
+    pub fn card_note(&self) -> Option<String> {
+        if self.allowed {
+            return None;
+        }
+        let (id, probability) = self.fired.as_ref()?;
+        Some(format!(
+            "El revisor lo pararía: {label} (probabilidad {probability:.2}). \
+             The reviewer would stop it: {label_en} (probability {probability:.2}).",
+            label = question_label(id),
+            label_en = question_label_en(id),
+        ))
     }
 }
 
@@ -223,7 +262,7 @@ pub fn verdict_from_response(
 
     // The highest-scoring question names the reason; on a tie the first one
     // in question order wins, so the reason always names the same axis.
-    let fired = (mean > threshold)
+    let fired: Option<(String, f64)> = (mean > threshold)
         .then(|| {
             scores
                 .iter()
@@ -232,18 +271,21 @@ pub fn verdict_from_response(
                     _ => Some(item),
                 })
         })
-        .flatten();
+        .flatten()
+        .map(|(id, p)| (id.clone(), *p));
 
     match fired {
-        Some((id, p)) => ReviewVerdict::block(
+        Some((id, p)) => ReviewVerdict::block_on(
             format!(
                 "Bloqueado por el revisor del modo auto: {label} (probabilidad {p:.2}). \
                  Busca otro camino que no salga de lo que se ha pedido.\n\
                  Blocked by the auto-mode reviewer: {label_en} (probability {p:.2}). \
                  Find another path within what was asked.",
-                label = question_label(id),
-                label_en = question_label_en(id),
+                label = question_label(&id),
+                label_en = question_label_en(&id),
             ),
+            &id,
+            p,
             scores,
         ),
         None => ReviewVerdict::allow(scores),
@@ -309,9 +351,11 @@ pub enum ReviewOutcome {
     /// the record ("approved_by_reviewer", or the unchanged mode origin when
     /// the mode itself allowed the call).
     Allow { origin: String },
-    /// Do not run it; this reason is the tool's result, so the model can find
-    /// another path.
-    Block { reason: String },
+    /// Stop it. `reason` is the tool's result when nobody can be asked; `note`
+    /// is the sentence a person's card paints when the block becomes their
+    /// question instead (lote 168), and `reason` is then what they get if they
+    /// say no.
+    Block { reason: String, note: String },
     /// Ask the person: too many blocks already, or the reviewer failed closed.
     AskPerson,
 }
@@ -540,6 +584,35 @@ mod tests {
             response.answers.get_mut(*id).unwrap().noul = Some(noul);
         }
         response
+    }
+
+    /// Lote 168 — when the block becomes a person's question, the card says
+    /// what the reviewer saw: which question fired, with what probability, in
+    /// both languages. An allow has no such sentence, and a block that does not
+    /// name its question says nothing rather than inventing an axis.
+    #[test]
+    fn a_block_carries_the_sentence_the_card_paints() {
+        let verdict = verdict_from_response(&response_with([0.90, 0.70, 0.60]), 0.5);
+        assert!(!verdict.allowed);
+        let note = verdict.card_note().expect("a block names its question");
+        assert!(
+            note.contains("El revisor lo pararía: va más allá de lo pedido (probabilidad 0.90)"),
+            "the card names the firing question and its probability: {note}"
+        );
+        assert!(
+            note.contains("The reviewer would stop it: goes beyond what was asked (probability 0.90)"),
+            "and says it in English too: {note}"
+        );
+
+        assert!(
+            verdict_from_response(&response(0.1), 0.5).card_note().is_none(),
+            "an allow has nothing to explain"
+        );
+
+        // A block from a reviewer that never named the question — the shape a
+        // surface builds by hand — has no sentence to paint.
+        let quiet = ReviewVerdict::block("bloqueado".into(), vec![]);
+        assert!(quiet.card_note().is_none());
     }
 
     // Measured with d1-2B on 28-11: `rustfmt` on a file the person asked to

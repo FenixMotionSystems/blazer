@@ -26,6 +26,10 @@ pub struct PendingApproval {
     /// person answers what the change is and not what the call's JSON looks
     /// like. `None` for every other tool.
     pub preview: Option<blazer_common::config_change::Preview>,
+    /// Why the `auto` reviewer would stop this call, when its block became this
+    /// question (lote 168). The card paints it above the options, so the person
+    /// answers knowing what the reviewer saw.
+    pub review_note: Option<String>,
 }
 
 #[derive(Clone, Debug)]
