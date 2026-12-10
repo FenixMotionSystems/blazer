@@ -638,6 +638,43 @@ pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String 
     }
 }
 
+/// The sentence inside a provider's error, for a notice on screen:
+/// `Duplicate function_call_output for call_id 'c1'. (HTTP 400)`.
+///
+/// A router wraps the provider's JSON in its own, escaped once more and often
+/// cut, so this does not parse: it reads the first `"message"` that says
+/// something. Text with no such thing comes back as it was. The whole body stays
+/// in the session file.
+pub fn reason_for_a_notice(message: &str) -> String {
+    const MARK: &str = "\"message\":";
+    let flat = message.replace('\\', "");
+    let reason = flat
+        .match_indices(MARK)
+        .filter_map(|(at, _)| {
+            let value = flat[at + MARK.len()..].trim_start().strip_prefix('"')?;
+            // Cut mid-sentence, there is no closing quote: what is left is it.
+            let end = ["\",", "\"}", "\"]"]
+                .iter()
+                .filter_map(|close| value.find(close))
+                .min()
+                .unwrap_or(value.len());
+            Some(value[..end].trim())
+        })
+        .find(|reason| !reason.is_empty() && *reason != "Provider returned error");
+    let Some(reason) = reason else {
+        return message.trim().to_string();
+    };
+    let status = flat.split("HTTP ").nth(1).map(|rest| {
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    });
+    match status.filter(|status| status.len() == 3) {
+        Some(status) => format!("{reason} (HTTP {status})"),
+        None => reason.to_string(),
+    }
+}
+
 /// Whether this error class is worth retrying with the same payload, on the
 /// generic backoff the agent loop and the relay share.
 ///
@@ -1373,4 +1410,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_notice_carries_the_sentence_and_not_the_json() {
+        for (body, notice) in [
+            // Two routers deep.
+            (
+                r#"the provider sent an error inside the stream: HTTP 400: {"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"error\":{\"code\":null,\"message\":\"Duplicate output for 'c1'. Each call has one.\",\"param\":\"call_id\"}}","provider_name":"X"}}}"#,
+                "Duplicate output for 'c1'. Each call has one. (HTTP 400)",
+            ),
+            // Cut in the middle of the sentence.
+            (
+                r#"HTTP 400: {"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"Duplica"#,
+                "Duplica (HTTP 400)",
+            ),
+            (
+                r#"HTTP 401 Unauthorized: {"error":{"message":"Invalid key","type":"auth"}}"#,
+                "Invalid key (HTTP 401)",
+            ),
+            // Nothing to dig out: as it was.
+            (
+                r#"HTTP 502: {"error":{"message":"Provider returned error"}}"#,
+                r#"HTTP 502: {"error":{"message":"Provider returned error"}}"#,
+            ),
+            ("the context no longer fits", "the context no longer fits"),
+        ] {
+            assert_eq!(reason_for_a_notice(body), notice, "{body}");
+        }
+    }
 }

@@ -779,7 +779,7 @@ compacting-label = compactando
 # ==============================================================================
 # Empty stream diagnostics
 # ==============================================================================
-empty-stream-provider-error = Error del provider
+turn-failed-title = No se ha podido completar el turno
 empty-stream-no-output = El modelo no devolvió texto ni herramientas visibles para este mensaje.
 empty-stream-duration = duración: { $duration } ms
 empty-stream-chunks = chunks: texto { $text } / thinking { $think } / tools { $tools }

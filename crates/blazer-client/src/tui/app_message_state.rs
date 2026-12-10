@@ -294,14 +294,12 @@ impl App {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let mut lines = if let Some(error) = error {
-            vec![
-                i18n::t_simple(lang, "empty-stream-provider-error").to_string(),
-                error.to_string(),
-            ]
-        } else {
-            vec![i18n::t_simple(lang, "empty-stream-no-output").to_string()]
-        };
+        // With a reason there is nothing to diagnose: the counters are for the
+        // turn that ended empty without saying why.
+        if let Some(error) = error {
+            return Self::turn_failed_notice(lang, error);
+        }
+        let mut lines = vec![i18n::t_simple(lang, "empty-stream-no-output").to_string()];
         if let Some(reason) = stream
             .finish_reason
             .as_deref()
