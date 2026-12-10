@@ -91,10 +91,14 @@ impl ToolGate {
 
     /// Tell the screen a call never ran. The two shapes are the design's: a
     /// guardrail's row is a completed failure, a policy's row says "not run".
+    ///
+    /// `parent_tool_id` names the `run_script` call a script's call came from;
+    /// a call the model made itself has none.
     pub(crate) async fn announce_refusal(
         &self,
         event_tx: &tokio::sync::mpsc::Sender<crate::protocol::AgentMessage>,
         tool_id: &str,
+        parent_tool_id: Option<&str>,
         tool_name: &str,
         args: &serde_json::Value,
     ) {
@@ -120,6 +124,7 @@ impl ToolGate {
                     output: String::new(),
                     error: Some(refusal.announce.clone()),
                 },
+                parent_tool_id: parent_tool_id.map(str::to_string),
             })
             .await;
     }

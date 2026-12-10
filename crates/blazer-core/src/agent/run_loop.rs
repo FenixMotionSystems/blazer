@@ -3309,8 +3309,14 @@ impl Agent {
                         .gate_tool_call(&tool_type, &call.name, &call.arguments, doom_loop_detected)
                         .await;
                     if gate.refusal.is_some() {
-                        gate.announce_refusal(&self.event_tx, &tool_id, &call.name, &call.arguments)
-                            .await;
+                        gate.announce_refusal(
+                            &self.event_tx,
+                            &tool_id,
+                            None,
+                            &call.name,
+                            &call.arguments,
+                        )
+                        .await;
                         let record = gate
                             .refusal
                             .as_ref()
@@ -3448,6 +3454,7 @@ impl Agent {
                                             output: String::new(),
                                             error: Some(reason.clone()),
                                         },
+                                        parent_tool_id: None,
                                     })
                                     .await;
                                 self.record_tool_outcome(
@@ -3515,6 +3522,7 @@ impl Agent {
                                         output: String::new(),
                                         error: Some(reason.clone()),
                                     },
+                                    parent_tool_id: None,
                                 })
                                 .await;
                             self.record_tool_outcome(
@@ -3844,6 +3852,7 @@ impl Agent {
                                                         output: String::new(),
                                                         error: Some(message.clone()),
                                                     },
+                                                    parent_tool_id: None,
                                                 })
                                                 .await;
                                             self.record_tool_outcome(
@@ -3894,6 +3903,7 @@ impl Agent {
                                                     output: read_result.output,
                                                     error: None,
                                                 },
+                                                parent_tool_id: None,
                                             })
                                             .await;
                                     }
@@ -4025,6 +4035,7 @@ impl Agent {
                                 output: result_str.clone(),
                                 error: failed.then(|| result_str.clone()),
                             },
+                            parent_tool_id: None,
                         })
                         .await;
 

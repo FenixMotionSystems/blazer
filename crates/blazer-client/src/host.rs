@@ -4355,11 +4355,23 @@ impl Host {
                     self.trace(name, "tool_progress", None, short_text(&message));
                 }
             }
-            AgentMessage::ToolCompleted { tool_id, result } => {
+            AgentMessage::ToolCompleted {
+                tool_id,
+                result,
+                parent_tool_id,
+            } => {
                 {
                     let mut state = self.lock();
                     if let Some(slot) = state.agents.get_mut(name) {
-                        slot.steps += 1;
+                        // A call a script made inside is the script's work, not
+                        // a step of the turn: the person's `max_steps` is how
+                        // many rounds of thinking the turn gets, and a loop over
+                        // twenty files already has the engine's own ceiling
+                        // (`MAX_CALLS`). Counted one by one, a script reached a
+                        // turn's cap on its own (10-12).
+                        if parent_tool_id.is_none() {
+                            slot.steps += 1;
+                        }
                         slot.tool_args.remove(&tool_id);
                         slot.summary.current = None;
                         slot.summary.updated_at = blazer_core::now_ts();
@@ -11047,6 +11059,67 @@ mod tests {
         assert!(
             !dir.path().join("tres.txt").exists(),
             "the agent kept working past its step cap"
+        );
+    }
+
+    /// A script is one step. The calls it makes inside are its own: they
+    /// already have a ceiling of their own (`MAX_CALLS` in
+    /// `blazer_core::tools::script`), and a person's `max_steps` is about how
+    /// many rounds of thinking a turn gets, not how many files a loop may
+    /// touch. Counted one by one, a loop over twenty files reached a
+    /// twelve-step cap on its own before the model could answer (10-12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_script_with_many_calls_inside_is_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..5 {
+            std::fs::create_dir(dir.path().join(format!("f{n}"))).unwrap();
+        }
+        let code = "let seen = 0;\n\
+                    for (let n = 0; n < 5; n++) {\n\
+                      await list_dir({ path: \"f\" + n });\n\
+                      seen++;\n\
+                    }\n\
+                    return \"leidos \" + seen;";
+        let script = tool_call("run_script", serde_json::json!({ "code": code }));
+        let plain = tool_call(
+            "list_dir",
+            serde_json::json!({ "path": dir.path().display().to_string() }),
+        );
+        let provider = ScriptedProvider::new(vec![text(&script), text(&plain), text("fin")]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "un guion");
+        // Code mode is off unless the agent was launched with it.
+        launch.tools = vec!["script".into()];
+        // The turn needs two steps: the script, then the plain call. The five
+        // calls inside the script are not steps, and counting them reached
+        // this cap before the script had even finished.
+        launch.max_steps = Some(3);
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop");
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "the cap counted the calls inside the script: {:?}",
+            stop.body
+        );
+        let (steps, finished_rows) = {
+            let state = host.lock();
+            let slot = state.agents.get(&name).expect("the agent");
+            let finished = slot
+                .trace
+                .iter()
+                .filter(|line| line.kind == "tool_finished")
+                .count();
+            (slot.steps, finished)
+        };
+        assert_eq!(steps, 2, "the script is one step, the plain call another");
+        assert_eq!(
+            finished_rows, 7,
+            "the calls inside the script ran: five, the script and the plain call"
         );
     }
 

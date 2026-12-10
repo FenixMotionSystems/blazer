@@ -2686,6 +2686,7 @@ mod tests {
             AgentMessage::ToolCompleted {
                 tool_id: "t1".into(),
                 result: blazer_core::protocol::ToolResult::ok("listo"),
+                parent_tool_id: None,
             },
         ))
         .expect("queued");
@@ -3140,6 +3141,7 @@ mod tests {
         assert!(App::remote_message_is_a_step(&AgentMessage::ToolCompleted {
             tool_id: "t1".into(),
             result: blazer_core::protocol::ToolResult::ok("ok"),
+            parent_tool_id: None,
         }));
     }
 

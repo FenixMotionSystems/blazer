@@ -3267,6 +3267,7 @@ mod session_switch_tests {
             AgentMessage::ToolCompleted {
                 tool_id: "tool-1".into(),
                 result: blazer_core::protocol::ToolResult::ok("contenido"),
+                parent_tool_id: None,
             },
         );
         app.handle_session_agent_message(

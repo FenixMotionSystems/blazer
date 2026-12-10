@@ -87,6 +87,7 @@ impl MockAgent {
                             output: exec_result.output,
                             error: exec_result.error,
                         },
+                        parent_tool_id: None,
                     })
                     .await;
             }

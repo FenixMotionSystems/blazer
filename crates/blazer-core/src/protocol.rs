@@ -258,7 +258,18 @@ pub enum AgentMessage {
     },
 
     /// Tool execution completed
-    ToolCompleted { tool_id: String, result: ToolResult },
+    ToolCompleted {
+        tool_id: String,
+        result: ToolResult,
+        /// The `run_script` call this one was made inside, when it was: a
+        /// script's calls go through the same gate and leave the same rows as
+        /// the model's. Absent for a call the model made itself. It is what
+        /// tells a surface that a row is a script's own work and not a step of
+        /// the turn — a cap meant for turns must not count it (10-12) — so it
+        /// travels as a field and never as a guess about the id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_id: Option<String>,
+    },
 
     /// A background sub-agent completed and delivered its final answer.
     SubAgentResult {

@@ -614,7 +614,7 @@ impl App {
                     }
                 }
             }
-            AgentMessage::ToolCompleted { tool_id, result } => {
+            AgentMessage::ToolCompleted { tool_id, result, .. } => {
                 if tool_id.starts_with("auto-read-") {
                     return;
                 }
@@ -2859,6 +2859,7 @@ mod swarm_panel_lifecycle_tests {
                     output: "closed".into(),
                     error: None,
                 },
+                parent_tool_id: None,
             },
         );
 
@@ -3499,6 +3500,7 @@ mod generation_split_tests {
             AgentMessage::ToolCompleted {
                 tool_id: "t1".into(),
                 result: blazer_core::protocol::ToolResult::ok("a.txt"),
+                parent_tool_id: None,
             },
         );
         app.handle_session_agent_message(

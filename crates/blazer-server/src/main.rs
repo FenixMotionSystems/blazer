@@ -6034,7 +6034,7 @@ async fn handle_client_message(
                             } => {
                                 research_events = tracker.on_tool_request(tool_id, tool_name, args)
                             }
-                            AgentMessage::ToolCompleted { tool_id, result } => {
+                            AgentMessage::ToolCompleted { tool_id, result, .. } => {
                                 research_events = tracker.on_tool_completed(tool_id, &result.output)
                             }
                             AgentMessage::ResponseChunk(content) => tracker.on_chunk(content),

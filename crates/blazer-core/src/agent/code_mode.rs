@@ -65,7 +65,7 @@ impl Agent {
                 Some(call) = calls.recv() => {
                     answered += 1;
                     let answer = self
-                        .answer_script_call(&format!("{tool_id}-{answered}"), &call)
+                        .answer_script_call(tool_id, &format!("{tool_id}-{answered}"), &call)
                         .await;
                     call.answer(answer);
                 }
@@ -78,8 +78,13 @@ impl Agent {
     }
 
     /// One call from a script, through the gate, the question and the executor.
+    ///
+    /// `script_tool_id` is the `run_script` call this one belongs to, and it
+    /// rides along in every row and every completion: those rows are the
+    /// script's work, not steps of the model's turn.
     async fn answer_script_call(
         &mut self,
+        script_tool_id: &str,
         tool_id: &str,
         call: &ScriptRequest,
     ) -> Result<String, String> {
@@ -105,8 +110,14 @@ impl Agent {
             // The same row the model's refused call leaves: a guardrail as a
             // finished failure, a policy as "not run". A script's refusal that
             // nobody saw would be a call that vanished.
-            gate.announce_refusal(&self.event_tx, tool_id, &call.name, &call.arguments)
-                .await;
+            gate.announce_refusal(
+                &self.event_tx,
+                tool_id,
+                Some(script_tool_id),
+                &call.name,
+                &call.arguments,
+            )
+            .await;
             return Err(refusal
                 .record
                 .strip_prefix("Error: ")
@@ -132,6 +143,7 @@ impl Agent {
                                 output: String::new(),
                                 error: Some(reason.clone()),
                             },
+                            parent_tool_id: Some(script_tool_id.to_string()),
                         })
                         .await;
                     return Err(format!("Blocked by hook: {reason}"));
@@ -162,7 +174,8 @@ impl Agent {
                     result, is_error, ..
                 }) => {
                     let outcome = if is_error { Err(result) } else { Ok(result) };
-                    self.announce_script_call(tool_id, &call.name, &outcome).await;
+                    self.announce_script_call(script_tool_id, tool_id, &call.name, &outcome)
+                        .await;
                     return outcome;
                 }
                 Ok(ToolApprovalDecision::Rejected) => {
@@ -172,7 +185,7 @@ impl Agent {
                         .review_refusal
                         .clone()
                         .unwrap_or_else(|| "the person rejected this call".to_string());
-                    self.announce_script_call(tool_id, &call.name, &Err(reason.clone()))
+                    self.announce_script_call(script_tool_id, tool_id, &call.name, &Err(reason.clone()))
                         .await;
                     return Err(reason);
                 }
@@ -200,7 +213,8 @@ impl Agent {
             Ok(text) => Ok(crate::tools::result_cap::cap_for_history(&text).await),
             Err(text) => Err(text),
         };
-        self.announce_script_call(tool_id, &call.name, &answer).await;
+        self.announce_script_call(script_tool_id, tool_id, &call.name, &answer)
+            .await;
         answer
     }
 
@@ -208,6 +222,7 @@ impl Agent {
     /// what came of it, exactly as for any other call.
     async fn announce_script_call(
         &self,
+        script_tool_id: &str,
         tool_id: &str,
         name: &str,
         outcome: &Result<String, String>,
@@ -225,6 +240,7 @@ impl Agent {
                     output,
                     error,
                 },
+                parent_tool_id: Some(script_tool_id.to_string()),
             })
             .await;
         for hook in &self.hooks {
@@ -348,8 +364,16 @@ mod code_mode_tests {
                         asked_inner = true;
                     }
                 }
-                AgentMessage::ToolCompleted { tool_id, result } => {
-                    if is_an_inner_row(script_row.as_deref(), &tool_id) {
+                AgentMessage::ToolCompleted {
+                    tool_id,
+                    result,
+                    parent_tool_id,
+                } => {
+                    // The completed row names the script it belongs to: the
+                    // field, not the shape of the id, is what a surface reads.
+                    if parent_tool_id.is_some()
+                        && parent_tool_id.as_deref() == script_row.as_deref()
+                    {
                         inner_rows.push((tool_id, result.success));
                     }
                 }

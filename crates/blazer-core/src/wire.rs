@@ -172,7 +172,11 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             text,
             session_id: sid,
         },
-        AgentMessage::ToolCompleted { tool_id, result } => ServerMessage::ToolResult {
+        AgentMessage::ToolCompleted {
+            tool_id,
+            result,
+            parent_tool_id: _,
+        } => ServerMessage::ToolResult {
             id: tool_id,
             output: result.output,
             session_id: sid,
@@ -309,6 +313,10 @@ mod tests {
                     output: "ok".into(),
                     error: None,
                 },
+                // A call the model made itself: the golden frame below is the
+                // one a server from before this field wrote, and the two have
+                // to stay equal.
+                parent_tool_id: None,
             },
             // No name on purpose: the golden frame below is the one a server
             // from before this field wrote, and the two have to stay equal.
