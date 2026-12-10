@@ -698,10 +698,15 @@ mod tests {
 
     // Ctrl+Shift+T now recalls the queue instead of emptying it; the notice
     // must say what happened in both languages, with the count filled in.
+    // Esc no longer returns the queue (lote 177) and says so in its own line.
     #[test]
     fn queue_recovery_notices_resolve_in_both_languages() {
         for lang in [lang_es(), lang_en()] {
-            for key in ["queue-recovered-all", "queue-nothing-recoverable"] {
+            for key in [
+                "queue-recovered-all",
+                "queue-nothing-recoverable",
+                "queue-goes-out",
+            ] {
                 let msg = if key == "queue-recovered-all" {
                     t(&lang, key, &[("count", &2u32)])
                 } else {

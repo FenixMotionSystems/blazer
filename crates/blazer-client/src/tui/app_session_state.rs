@@ -1586,7 +1586,15 @@ impl App {
         let active_idle = self
             .active_session()
             .map(|s| !s.is_agent_running && s.agent_host_tx.is_none())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            // A turn staged here, or still building its agent, is a turn that
+            // has not started. Popping the next message now would stage a
+            // second one over the build in flight: `start_pending_turn` holds
+            // one build, the first would be dropped, and its turn would never
+            // run. It used to take two fast keystrokes; Esc hands the whole
+            // queue over at once, so it became the ordinary case (lote 177).
+            && !self.has_pending_turn()
+            && !self.has_pending_build();
         let blocked_by_status = !matches!(self.status, AppStatus::Ready)
             && !(matches!(self.status, AppStatus::Generating) && active_idle);
         // TRACE(swarm-wake): a wake (or any command) sat in the queue and was

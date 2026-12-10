@@ -321,6 +321,7 @@ server-back = El servidor ha vuelto tras { $secs } s.
 create-config-hint = Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml
 compact-failed = No se pudo compactar automáticamente: { $error }
 generation-cancelled = Generación cancelada por el usuario.
+queue-goes-out = Esc cortó el turno: lo que había en cola sale ahora, en su orden.
 queue-recovered-all = Mensajes devueltos al cuadro de entrada: { $count }.
 queue-nothing-recoverable = No había ningún mensaje tuyo que recuperar: en la cola solo quedan comandos.
 queue-recovered = Primer elemento de la cola recuperado en el input para editarlo.
@@ -1893,7 +1894,10 @@ help-key-esc-detail =
     Dependiendo del contexto: cierra modales abiertos, cancela aprobaciones de
     tools, cierra un aviso o un menú abierto, cancela el aviso de salida de
     Ctrl+C, o en el modal de ayuda vuelve de la ficha a la lista antes de
-    cerrar. Con el agente trabajando, cancela la generación en curso.
+    cerrar. Con el agente trabajando, cancela la generación en curso y lo que
+    tenías en cola sale ahora, en su orden, como si el turno hubiera acabado
+    solo; nada vuelve al cuadro de entrada (para eso están Ctrl+T y
+    Ctrl+Shift+T).
     Esc nunca borra lo que llevas escrito. Dos Esc seguidos limpian el mensaje,
     y Ctrl+Z lo devuelve: la limpieza va al deshacer como cualquier borrado.
 

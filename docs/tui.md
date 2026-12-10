@@ -119,7 +119,7 @@ the ear that is chosen and `blazer doctor` says what is missing, by name.
 
 | Key | What it does |
 |---|---|
-| `Esc` | Stops the turn in progress: the agent is cancelled and what you had queued comes back to the box |
+| `Esc` | Stops the turn in progress: the agent is cancelled and what you had queued goes out now, in its order, as if the turn had ended by itself. The first message leaves at once and the rest keep their place in the queue; nothing comes back to the box — `Ctrl+T` and `Ctrl+Shift+T` are still there for the message you want to edit first |
 | `Alt+↑` | Moves the topmost queued message between "at the end of the turn" and "now" |
 | `Ctrl+T` | Brings the next queued message back into the box to edit it |
 | `Ctrl+Shift+T` | Brings every queued message of yours back into the box, in the order they would have left |

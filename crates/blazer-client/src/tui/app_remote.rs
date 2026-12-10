@@ -3386,6 +3386,46 @@ mod tests {
         assert_eq!(app.sessions[&key].mode, "plan");
     }
 
+    /// The web's stop reaches the same state Esc does: the queue is left alone
+    /// and the loop hands its first message over, instead of the message being
+    /// shelved for another Enter (lote 177). Nothing here recovers a queue, so
+    /// the two surfaces cannot drift.
+    #[tokio::test]
+    async fn a_remote_stop_lets_what_was_queued_go_out() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let (mut app, key, _host) = offered_app("t1");
+        // A message written from the phone while the turn ran waits in this
+        // session's queue.
+        app.command_queue().push(
+            blazer_core::command_queue::QueuedCommand::UserTurn {
+                text: "revisa el informe".into(),
+                images: Vec::new(),
+                citations: Vec::new(),
+            },
+            blazer_core::command_queue::CommandPriority::Normal,
+        );
+
+        app.remote_apply_order(
+            &key,
+            ClientMessage::StopGeneration {
+                session_id: Some(key.clone()),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            app.command_queue().len(),
+            1,
+            "the stop does not move the queue"
+        );
+        app.process_next_queued_command().await;
+        assert!(app.command_queue().is_empty(), "and it goes out");
+        assert!(app.sessions[&key]
+            .messages
+            .iter()
+            .any(|m| m.content == "revisa el informe"));
+    }
+
     /// A stop that names no conversation cuts nothing: it used to be the
     /// order's only shape, so it was read as "stop whatever is running".
     #[tokio::test]

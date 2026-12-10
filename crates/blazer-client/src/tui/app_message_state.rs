@@ -131,20 +131,25 @@ impl App {
     }
 
     /// Esc while the agent works: the turn stops and what the person had
-    /// queued for after it comes back to the composer, instead of leaving on
-    /// its own as a new turn. Codex gives it back with Shift+←; here the same
-    /// key that says «stop» also says «you keep what you wrote».
+    /// queued for after it leaves as it would have when the turn ended by
+    /// itself — the queue stays a queue, and the loop hands the first message
+    /// over on its next pass. Nothing goes back to the box: whoever wrote a
+    /// message and then cut the turn almost always wanted it sent, and a
+    /// follow-up shelved in the composer does not leave until they press
+    /// Enter again. `Ctrl+T` and `Ctrl+Shift+T` are still there for the times
+    /// the message is meant to be edited first.
     ///
-    /// Only their own messages come back: orders and the app's own wakes keep
-    /// waiting, as Ctrl+Shift+T already decides. Returns how many did.
-    pub(super) fn cancel_the_turn_and_take_the_queue_back(&mut self) -> usize {
+    /// Returns whether what is queued goes out now. A turn still being built
+    /// is a turn that has not started: the queue waits for its end instead of
+    /// being staged over it (see `process_next_queued_command`).
+    pub(super) fn stop_the_turn_for_esc(&mut self) -> bool {
         self.abandon_active_turn();
         // If «Otra respuesta» had borrowed the composer, the parked draft comes
         // back with the cancelled turn.
         self.cancel_pending_user_question();
         self.deny_input = None;
         self.active_goal_objective = None;
-        self.recover_queued_user_messages()
+        !self.command_queue().is_empty() && !self.has_pending_turn() && !self.has_pending_build()
     }
 
     /// Alt+↑: the topmost message the person wrote changes kind. «At the end»
@@ -1014,78 +1019,269 @@ mod a_turn_of_tools_only_tests {
 }
 
 #[cfg(test)]
-mod cancelled_turn_gives_the_queue_back_tests {
+mod esc_sends_what_was_queued_tests {
     use super::*;
 
-    /// Design of 2026-12-03: Esc cancels the turn and what was waiting in the
-    /// queue comes back to the composer, so a follow-up written for later does
-    /// not leave on its own the moment the turn dies.
-    #[test]
-    fn esc_puts_the_queue_back_in_the_box() {
+    /// Esc as the key arm finds it: a turn running on the session in front, so
+    /// the agent has a host channel to be cancelled on and the flag is up.
+    fn with_a_turn_running() -> App {
         let mut app = App::default();
         app.status = AppStatus::Generating;
-        app.active_session_mut().unwrap().is_agent_running = true;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        // Held for the life of the test: a channel nobody reads is still open,
+        // which is what says the agent is there.
+        Box::leak(Box::new(rx));
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session.is_agent_running = true;
+        app
+    }
+
+    fn queue_a_message(app: &mut App, text: &str) {
         app.command_queue().push(
             QueuedCommand::UserTurn {
-                text: "y sube la versión".into(),
+                text: text.to_string(),
                 images: vec![],
                 citations: vec![],
             },
             CommandPriority::Normal,
         );
-        app.command_queue().push(
-            QueuedCommand::SlashCommand("/cost".into()),
-            CommandPriority::Normal,
-        );
-        {
-            let session = app.active_session_mut().unwrap();
-            session.input = "borrador".into();
-            session.input_cursor = session.input.len();
-        }
+    }
 
-        assert_eq!(app.cancel_the_turn_and_take_the_queue_back(), 1);
+    fn write_a_draft(app: &mut App, text: &str) {
+        let session = app.active_session_mut().unwrap();
+        session.input = text.to_string();
+        session.input_cursor = session.input.len();
+        session.pending_images = vec![ImageAttachment::from_path("borrador.png")];
+    }
 
+    /// Lote 177: a message queued behind a turn is what the person wants sent,
+    /// not shelved. Esc stops the turn and the message leaves as the next turn,
+    /// as it would have if the turn had ended by itself.
+    #[tokio::test]
+    async fn esc_sends_the_queued_message_instead_of_returning_it() {
+        let mut app = with_a_turn_running();
+        queue_a_message(&mut app, "y sube la versión");
+        write_a_draft(&mut app, "borrador");
+
+        let going_out = app.stop_the_turn_for_esc();
+
+        assert!(going_out, "what was queued is on its way out");
         let session = app.active_session().unwrap();
-        assert_eq!(
-            session.input, "y sube la versión\n\nborrador",
-            "the queued message comes first, the draft after it"
-        );
-        assert_eq!(session.input_cursor, session.input.len());
+        assert_eq!(session.input, "borrador", "the draft is not touched");
+        assert_eq!(session.pending_images.len(), 1, "nor its pictures");
         assert_eq!(
             app.command_queue().len(),
             1,
-            "an order is not the person's text: it keeps waiting"
+            "the message leaves through the queue, not the box"
         );
-        assert!(
-            matches!(app.status, AppStatus::Ready),
-            "the turn is cancelled: {:?}",
-            app.status
-        );
+        assert!(matches!(app.status, AppStatus::Ready), "the turn is cut");
         assert!(!session.is_agent_running);
+
+        // The loop's next pass hands it over.
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue().is_empty(), "the message left");
+        let session = app.active_session().unwrap();
+        assert!(
+            session.messages.iter().any(|m| m.content == "y sube la versión"),
+            "the queued message went out as the next turn"
+        );
+        assert_eq!(session.input, "borrador", "the draft comes back");
+        assert_eq!(app.pending_turns.len(), 1, "one turn is staged");
+        assert_eq!(app.pending_turns[0].user_input, "y sube la versión");
     }
 
-    /// A queued «ya» the model had not read either: it comes back too, and
-    /// leaves the box it was waiting in so the next turn cannot deliver it a
-    /// second time.
-    #[test]
-    fn a_queued_now_comes_back_too_and_leaves_the_box() {
-        let mut app = App::default();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        {
-            let session = app.active_session_mut().unwrap();
-            session.agent_host_tx = Some(tx);
-            session.is_agent_running = true;
-        }
-        app.status = AppStatus::Generating;
-        assert!(app.send_active_reminder("mira el log".into()));
+    /// Several messages: the first leaves now and the rest keep their place in
+    /// the queue, one turn each. The second must not stage a turn over the one
+    /// still being built — that used to drop the first agent on the floor.
+    #[tokio::test]
+    async fn only_the_first_leaves_now_and_the_rest_wait_their_turn() {
+        let mut app = with_a_turn_running();
+        queue_a_message(&mut app, "primero");
+        queue_a_message(&mut app, "segundo");
 
-        assert_eq!(app.cancel_the_turn_and_take_the_queue_back(), 1);
+        assert!(app.stop_the_turn_for_esc());
+        app.process_next_queued_command().await;
 
-        assert_eq!(app.active_session().unwrap().input, "mira el log");
+        assert_eq!(app.pending_turns.len(), 1);
+        assert_eq!(app.pending_turns[0].user_input, "primero");
+        assert_eq!(app.command_queue().len(), 1, "the second keeps waiting");
+
+        // The next pass of the loop, with the first turn not started yet.
+        app.process_next_queued_command().await;
+        assert_eq!(
+            app.command_queue().len(),
+            1,
+            "a turn being built is not a turn that ended"
+        );
+        assert_eq!(app.pending_turns.len(), 1, "no second turn was staged");
+
+        // The first turn runs and ends; then the second goes out.
+        app.pending_turns.clear();
+        app.status = AppStatus::Ready;
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue().is_empty());
+        assert!(app
+            .active_session()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content == "segundo"));
+    }
+
+    /// The pictures and the documents of a queued turn travel with their
+    /// words: the transcript chip and the model's attachments are both there,
+    /// and what was cited with `@` reaches the model as its note.
+    #[tokio::test]
+    async fn the_pictures_travel_with_the_queued_message() {
+        let mut app = with_a_turn_running();
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: "mira esto".into(),
+                images: vec![ImageAttachment::from_path("foto.png")],
+                citations: vec![blazer_core::citations::Citation::new("informe.md")],
+            },
+            CommandPriority::Normal,
+        );
+
+        assert!(app.stop_the_turn_for_esc());
+        app.process_next_queued_command().await;
+
+        assert_eq!(app.pending_turns.len(), 1);
+        assert_eq!(app.pending_turns[0].pending_images.len(), 1);
+        assert_eq!(app.pending_turns[0].pending_images[0].path, "foto.png");
+        assert_eq!(
+            app.pending_turns[0]
+                .pending_citations
+                .iter()
+                .map(|citation| citation.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["informe.md"],
+            "the citation goes with the message that named it"
+        );
+        let sent = app
+            .active_session()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.content == "mira esto")
+            .expect("the message is in the transcript");
         assert!(
-            app.active_session().unwrap().injection_box.is_empty(),
-            "recalled is not delivered"
+            sent.attachments.iter().any(|a| a.name == "foto.png"),
+            "the chip is there: {:?}",
+            sent.attachments
+        );
+    }
+
+    /// An order in the queue is not the person's text and is not returned to
+    /// the box: it runs where the turn ended, as it always did.
+    #[tokio::test]
+    async fn a_queued_order_runs_in_its_place() {
+        let mut app = with_a_turn_running();
+        app.lang = i18n::lang_es();
+        app.command_queue().push(
+            QueuedCommand::SlashCommand("/lang en".into()),
+            CommandPriority::Normal,
+        );
+
+        assert!(app.stop_the_turn_for_esc());
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue().is_empty(), "the order went out");
+        assert_eq!(app.lang, i18n::lang_en(), "and it ran");
+    }
+
+    /// With nothing queued Esc is the plain stop it has always been: the box
+    /// and its draft are the person's and stay as they are.
+    #[test]
+    fn esc_with_nothing_queued_only_cuts() {
+        let mut app = with_a_turn_running();
+        write_a_draft(&mut app, "borrador");
+
+        let going_out = app.stop_the_turn_for_esc();
+
+        assert!(!going_out, "there is nothing to send");
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "borrador");
+        assert_eq!(session.pending_images.len(), 1);
+        assert!(app.command_queue().is_empty());
+        assert!(matches!(app.status, AppStatus::Ready));
+        assert!(!session.is_agent_running);
+        assert!(session.agent_host_tx.is_none());
+    }
+
+    /// Esc with a modal in front is the modal's, and only the modal's: the turn
+    /// keeps running and the queue does not move. (What the key arm does first,
+    /// before it ever looks at the turn.)
+    #[test]
+    fn esc_on_a_modal_leaves_the_turn_and_the_queue_alone() {
+        let mut app = with_a_turn_running();
+        queue_a_message(&mut app, "mira el log");
+        app.modal = Some(crate::tui::modals::AppModal::ImagePreview(
+            "/tmp/captura.png".into(),
+        ));
+
+        app.close_modal_from_the_key();
+
+        assert!(app.modal.is_none(), "the modal took the key and closed");
+        assert!(
+            app.active_session().unwrap().is_agent_running,
+            "the turn is still the one running"
+        );
+        assert_eq!(app.command_queue().len(), 1, "and the queue has not moved");
+    }
+
+    /// The message goes out as ONE new turn and one only: not left in the queue
+    /// as well, not copied into the box as well.
+    #[tokio::test]
+    async fn the_message_reaches_the_model_once() {
+        let mut app = with_a_turn_running();
+        queue_a_message(&mut app, "revisa el informe");
+
+        assert!(app.stop_the_turn_for_esc());
+        // The loop's pass that hands it over, and the ones after it.
+        for _ in 0..3 {
+            app.process_next_queued_command().await;
+        }
+
+        let session = app.active_session().unwrap();
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|m| m.content == "revisa el informe")
+                .count(),
+            1,
+            "one message in the transcript"
+        );
+        assert_eq!(app.pending_turns.len(), 1, "one turn to build, not three");
+        assert!(
+            !session.input.contains("revisa el informe"),
+            "and not waiting in the box as well: {:?}",
+            session.input
         );
         assert!(app.command_queue().is_empty());
+    }
+
+    /// A queued «ya» the model never read is a message like any other: it goes
+    /// out, and leaves the injection box first so the next turn cannot deliver
+    /// it a second time.
+    #[tokio::test]
+    async fn a_queued_now_goes_out_and_leaves_its_box() {
+        let mut app = with_a_turn_running();
+        assert!(app.send_active_reminder("mira el log".into()));
+
+        assert!(app.stop_the_turn_for_esc());
+        app.process_next_queued_command().await;
+
+        assert!(
+            app.active_session().unwrap().injection_box.is_empty(),
+            "recalled from the box is not delivered twice"
+        );
+        assert!(app.command_queue().is_empty());
+        assert_eq!(app.pending_turns.len(), 1);
+        assert_eq!(app.pending_turns[0].user_input, "mira el log");
     }
 }

@@ -2353,21 +2353,21 @@ where
                                         // still idle at 20:59).
                                         //
                                         // And what the person had queued for
-                                        // after the turn comes back to the box
-                                        // with it, instead of leaving on its own
-                                        // the moment the turn dies (03-12): a
-                                        // follow-up written for later is not a
-                                        // message to send half a second after a
-                                        // stop.
-                                        let returned =
-                                            app.cancel_the_turn_and_take_the_queue_back();
+                                        // after the turn leaves on its own, in
+                                        // its order, as if the turn had ended
+                                        // by itself (lote 177): the message is
+                                        // what they wanted sent, and shelving
+                                        // it in the box asked for a second
+                                        // Enter nobody expects. The queue is
+                                        // left exactly as it was — the loop's
+                                        // next pass hands the first one over —
+                                        // and the draft in the box is not part
+                                        // of it.
+                                        let going_out =
+                                            app.stop_the_turn_for_esc();
                                         app.push_system_message(tr!(app, "generation-cancelled"));
-                                        if returned > 0 {
-                                            app.push_system_message(i18n::t(
-                                                &app.lang,
-                                                "queue-recovered-all",
-                                                &[("count", &returned.to_string())],
-                                            ));
+                                        if going_out {
+                                            app.push_system_message(tr!(app, "queue-goes-out"));
                                         }
                                     } else {
                                         // A toast on screen takes Esc before the
