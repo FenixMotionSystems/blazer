@@ -177,12 +177,25 @@ because speech.cpp answers one at a time — so the second phrase of the second
 client does not pay a model load. With no Parakeet on the server and no key, the
 answer is a **503 that names what is missing**, never a silent CPU decode.
 
+**The key does not have to be typed again.** With no key in the environment, the
+ear hears with the key of the first **Mistral provider** the server already has
+configured — the ones it uses for chat and for `/v1/audio/speech` — and dials
+that provider's `base_url`. A configured provider counts as Mistral's when it
+says so: its id, the dialect it declares, the variable its key is read from, or
+an address of `api.mistral.ai`. With more than one, the first in the server's
+own order wins, and the startup log names it (`Server ear: api, with the key of
+provider \`mistral-1\``) and never prints the key. The provider is read again for
+every phrase, so a key edited on the web is the ear's on the next phrase, with no
+restart. `BLAZER_AUDIO_API_KEY` or `MISTRAL_API_KEY`, when they are there, still
+decide, and `BLAZER_AUDIO_API_BASE` travels with them.
+
 Configuration is the environment: `BLAZER_AUDIO_EAR` (`auto` by default,
 `parakeet` or `api`), `BLAZER_AUDIO_SPEECH`, `BLAZER_AUDIO_MODEL` (default
 `$BLAZER_HOME/dictation/parakeet.gguf`), `BLAZER_AUDIO_DEVICE`,
 `BLAZER_AUDIO_API_MODEL` (`voxtral-mini-transcribe-realtime-3` by default),
 `BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` and `MISTRAL_API_KEY`,
-`BLAZER_AUDIO_LANGUAGE` (`es` by default). What the server pays for lands in its
+`BLAZER_AUDIO_LANGUAGE` (`es` by default). `auto` is Parakeet when the files are
+here and the provider when they are not. What the server pays for lands in its
 own ledger in minutes, with surface `server`.
 
 ## What it does not do yet

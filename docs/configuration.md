@@ -264,10 +264,12 @@ server mode, and it transcribes it there with its own Parakeet or its own key �
 the privacy notice says so the first time. What a phrase costs lands in the
 ledger in **minutes**, with the `audio` modality.
 
-The server's side of that path is its own environment (`BLAZER_AUDIO_EAR`,
+El lado del servidor de ese camino es su propio entorno (`BLAZER_AUDIO_EAR`,
 `BLAZER_AUDIO_SPEECH`, `BLAZER_AUDIO_MODEL`, `BLAZER_AUDIO_DEVICE`,
-`BLAZER_AUDIO_API_MODEL`, `BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` and
-`MISTRAL_API_KEY`); see [`web.md`](web.md#dictation-by-the-server).
+`BLAZER_AUDIO_API_MODEL`, `BLAZER_AUDIO_API_BASE`, `BLAZER_AUDIO_API_KEY` y
+`MISTRAL_API_KEY`). Con ninguna clave ahí, el oído usa la del primer proveedor
+Mistral configurado, con su `base_url`, y la vuelve a leer en cada frase; ver
+[`web.md`](web.md#dictation-by-the-server).
 
 `key` takes `ctrl+space` (the default) or `alt+m`, and `/dictation key alt+m`
 writes it here for you. On Linux, IBus often keeps `Ctrl+Space` for changing
