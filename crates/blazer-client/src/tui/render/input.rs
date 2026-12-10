@@ -337,6 +337,17 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     ));
     char_bytes.push(session_cursor);
     byte_index = session_cursor + cursor_char.len_utf8();
+    // What the ear is still hearing (lote 185): painted here, in grey, right
+    // after the caret — the place the words will land when the phrase closes.
+    // The footer keeps the state; a sentence that rewrites itself has to be
+    // where it is read.
+    if let Some(preview) = app.dictation_partial_preview() {
+        let ghost_style = Style::default().fg(theme.fg_dim);
+        for ch in preview.chars() {
+            styled_chars.push((ch, ghost_style));
+            char_bytes.push(byte_index);
+        }
+    }
     for ch in after.chars() {
         let style = if selection_range
             .is_some_and(|(start, end)| byte_index >= start && byte_index < end)
@@ -1379,6 +1390,47 @@ mod input_render_tests {
         assert!(text.contains("cd"), "{text}");
         assert!(!text.contains("ef"), "the viewport scrolled away: {text}");
         assert!(!text.contains("gh"), "the viewport scrolled away: {text}");
+    }
+
+    /// Lote 185: the words the ear is hearing are painted in the box, in the
+    /// theme's grey, right where they will land. They used to live in the
+    /// footer, under a «busy» tone, rewriting themselves out of sight.
+    #[test]
+    fn the_ear_in_flight_paints_its_words_in_the_box_in_grey() {
+        let mut app = App::default();
+        app.cursor_blink_on = true;
+        app.terminal_focused = true;
+        app.dictation_event(crate::dictation::DictationEvent::Transcribing);
+        app.dictation_event(crate::dictation::DictationEvent::Text {
+            text: "el parcial".to_string(),
+            partial: true,
+        });
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 5);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+
+        // Inner row 0, two cells in for the prompt, then the caret's own cell
+        // (an empty box has nothing else), then the grey words.
+        let row = area.y + 1;
+        let start = area.x + 1 + 3;
+        let painted: String = (start..start + 10)
+            .map(|x| buf.cell((x, row)).unwrap().symbol().to_string())
+            .collect();
+        assert_eq!(painted, "el parcial", "the words are in the box");
+        assert_eq!(
+            buf.cell((start, row)).unwrap().fg,
+            theme.fg_dim,
+            "in the grey the theme gives what is not text yet"
+        );
+
+        // And the box's own text is still the person's: nothing was inserted.
+        assert_eq!(app.active_session().unwrap().input, "");
     }
 
     /// Lote 185: a click on the composer's words puts the caret where it landed,

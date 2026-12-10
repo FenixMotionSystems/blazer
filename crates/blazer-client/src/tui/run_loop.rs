@@ -1222,6 +1222,12 @@ where
         if !reader.has_queued() && app.flush_burst_if_due(&mut paste_burst, Instant::now()) {
             needs_redraw = true;
         }
+        // The dictation belongs to the session that opened it (lote 185): with
+        // another one in front the microphone stops, before the next phrase
+        // lands in a box the person is not reading.
+        if app.stop_dictation_if_the_session_changed() {
+            needs_redraw = true;
+        }
         if paste_desk.in_flight() {
             let now = Instant::now();
             // Past 300 ms silence reads as a key that did nothing.
@@ -3875,6 +3881,12 @@ where
                         }
                         Event::FocusLost => {
                             app.terminal_focused = false;
+                            // The microphone is not something to leave open in a
+                            // window nobody is typing in (lote 185): the keys
+                            // leave with the focus, so the ear goes too.
+                            if app.stop_dictation_on_focus_lost() {
+                                needs_redraw = true;
+                            }
                         }
                         Event::Resize(_, _) => {
                             // Terminal::draw() calls autoresize() internally (re-reads the
