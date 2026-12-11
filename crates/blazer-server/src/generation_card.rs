@@ -138,6 +138,10 @@ pub(crate) fn card_view(
             "tier_label": resolved.tier_label,
             "default_effort": resolved.default_effort,
         },
+        // Whether stopping the turn would stop this generation. The card says
+        // so before the money is spent: a provider that cannot cancel keeps
+        // working and bills in full.
+        "can_cancel": resolved.provider.can_cancel(),
         "warnings": proposal.warnings(resolved),
         // What the tool runs if the person says yes. The card echoes this back
         // untouched: it is not a suggestion, it is the call.
@@ -549,5 +553,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("gpt-image"));
+    }
+
+    /// The web card warns before the money is spent when a stop would not stop
+    /// the generation: fal's queue takes a cancellation, OpenRouter's
+    /// generation endpoints do not.
+    #[test]
+    fn the_card_says_whether_a_stop_would_really_stop_this_generation() {
+        let (proposal, resolved) = prepare_call("generate_image", &image_call());
+        let view = card_view(
+            "generate_image",
+            &proposal,
+            &resolved,
+            &GenerationTiersConfig::default(),
+            &catalog(),
+        );
+        assert_eq!(view["can_cancel"], json!(true), "fal takes a cancellation");
+
+        let call = json!({
+            "prompt": "a boat at dusk",
+            "output_path": "scratch/boat.mp4",
+            "model": "openrouter:google/veo-3.1"
+        });
+        let (proposal, resolved) = prepare_call("generate_video", &call);
+        let view = card_view(
+            "generate_video",
+            &proposal,
+            &resolved,
+            &GenerationTiersConfig::default(),
+            &catalog(),
+        );
+        assert_eq!(view["resolved"]["provider"], json!("openrouter"));
+        assert_eq!(
+            view["can_cancel"],
+            json!(false),
+            "OpenRouter bills a generation it cannot cancel"
+        );
     }
 }

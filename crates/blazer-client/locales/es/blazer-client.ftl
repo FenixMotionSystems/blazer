@@ -2195,6 +2195,7 @@ genapp-cost-price-page = { $count } imágenes en calidad { $quality }, { $width 
 genapp-cost-price-page-unknown = no lo sé: la página de precios de fal no publica la calidad { $quality } para { $width }×{ $height }
 genapp-cannot = No se puede ejecutar: { $reason }
 genapp-always-asks = Generar cuesta dinero, así que siempre pregunta, en cualquier modo.
+genapp-cannot-stop = Una vez enviada, esta generación ya no se puede parar; se cobra igual.
 genapp-key-generate = generar
 genapp-key-cancel = cancelar
 genapp-key-next = siguiente campo

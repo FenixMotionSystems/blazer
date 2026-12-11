@@ -137,6 +137,12 @@ export interface CardView {
   warnings: string[];
   /** The call the tool runs if the person says yes. Echoed back untouched. */
   payload: Record<string, unknown>;
+  /**
+   * Whether the turn's stop would really stop this generation. A provider that
+   * cannot cancel keeps working after Stop and bills in full, and the card says
+   * so before the money is spent.
+   */
+  can_cancel: boolean;
   price?: CardPrice;
 }
 

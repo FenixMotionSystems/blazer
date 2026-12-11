@@ -799,10 +799,12 @@ enum ToolStop {
     /// sandbox. Dropping them halfway would leave the command running with
     /// nobody left to stop it.
     InItsOwnHands,
-    /// It cannot be stopped: the request is already out — a paid generation, a
-    /// video that will land on disk whatever happens here. Its answer is kept
-    /// out of the session instead (see the stop door in the agent's run loop),
-    /// so a call the person cancelled never writes into the next turn.
+    /// The request is already out and paid for — a generation — so it is never
+    /// cut from the outside: the tool watches the turn's stop itself and takes
+    /// the job out at the provider where that provider allows it, letting it
+    /// finish where it does not (see `generate::cancellable_token`). Its answer
+    /// is kept out of the session instead (see the stop door in the agent's run
+    /// loop), so a call the person cancelled never writes into the next turn.
     AlreadyOut,
 }
 
@@ -2749,6 +2751,7 @@ impl ToolExecutor {
                     blazer_common::generation::GenerationKind::Image,
                     &args,
                     workspace_dir.as_deref(),
+                    cancel.clone(),
                 )
                 .await?;
                 self.record_generation(&receipt);
@@ -2759,6 +2762,7 @@ impl ToolExecutor {
                     blazer_common::generation::GenerationKind::Video,
                     &args,
                     workspace_dir.as_deref(),
+                    cancel.clone(),
                 )
                 .await?;
                 self.record_generation(&receipt);

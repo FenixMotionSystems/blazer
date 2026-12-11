@@ -58,6 +58,7 @@
       noPrompt: 'el prompt está vacío',
       noFile: 'falta el nombre del fichero',
       failed: 'no se pudo consultar la tarjeta',
+      cannotStop: 'Una vez enviada, esta generación ya no se puede parar; se cobra igual.',
     },
     en: {
       image: 'Generate image',
@@ -81,6 +82,7 @@
       noPrompt: 'the prompt is empty',
       noFile: 'the file name is missing',
       failed: 'could not read the card',
+      cannotStop: 'Once it is sent, this generation can no longer be stopped; you are charged either way.',
     },
   } as const;
 
@@ -305,6 +307,11 @@
   {#each view?.warnings ?? [] as warning}
     <div class="gen-warning">⚠ {warning}</div>
   {/each}
+  {#if view?.can_cancel === false}
+    <!-- A provider that cannot take a cancellation keeps working after Stop and
+         bills in full: that is said here, before the money is spent. -->
+    <div class="gen-warning">⚠ {t.cannotStop}</div>
+  {/if}
   {#if error}
     <div class="gen-error">{t.cannot}: {error}</div>
   {:else if !ready.ok}

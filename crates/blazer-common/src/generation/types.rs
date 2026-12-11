@@ -276,10 +276,50 @@ impl GenerationProvider {
     pub fn is_local(&self) -> bool {
         matches!(self, Self::Local)
     }
+
+    /// Whether this provider takes a cancellation for a generation that is
+    /// still running, so a stopped turn really stops it.
+    ///
+    /// fal's queue hands a `cancel_url` with every job, and a job still in the
+    /// queue is "removed immediately and never processed" (its docs); one
+    /// already running gets a cancellation signal, which may or may not stop
+    /// the app. OpenRouter only cancels streaming chat requests, and only with
+    /// some providers: "for non-streaming requests … the model will continue
+    /// processing and you will be billed for the complete response", which is
+    /// what its image and video endpoints are. Everything else has no client at
+    /// all, so nothing there can be cancelled either.
+    pub fn can_cancel(&self) -> bool {
+        matches!(self, Self::Fal)
+    }
 }
 
 impl std::fmt::Display for GenerationProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether stopping the turn really stops the generation, per provider,
+    /// and as its own documentation says:
+    ///
+    /// - fal's queue answers a `cancel_url` on submit; a job still in the queue
+    ///   is "removed immediately and never processed" (docs, "Cancel a
+    ///   Request").
+    /// - OpenRouter cancels only streaming chat requests, and only with some
+    ///   providers: "for non-streaming requests … the model will continue
+    ///   processing and you will be billed for the complete response". Its
+    ///   generation endpoints are not streaming.
+    ///
+    /// What cannot be stopped is said in the approval card, never pretended.
+    #[test]
+    fn a_stopped_generation_only_stops_where_the_provider_takes_a_cancellation() {
+        assert!(GenerationProvider::Fal.can_cancel());
+        assert!(!GenerationProvider::OpenRouter.can_cancel());
+        assert!(!GenerationProvider::Local.can_cancel());
+        assert!(!GenerationProvider::Custom("acme".into()).can_cancel());
     }
 }
