@@ -1196,9 +1196,15 @@ pub fn generated_media_mime(path: &Path) -> Option<&'static str> {
 /// The tool writes relative to the folder its turn runs in, which is the
 /// session's own folder for a web chat and the project's (or its worktree) for
 /// a session bound to one. All three are tried, and nothing else: the name
-/// comes from the client, so it may not point at an absolute path, may not
-/// climb out with `..`, and must survive `canonicalize` inside the root it was
-/// resolved against — a symlink pointing outside is the same escape as `..`.
+/// comes from the client, so it may not climb out with `..` and must survive
+/// `canonicalize` inside the root it was resolved against — a symlink pointing
+/// outside is the same escape as `..`.
+///
+/// An absolute path is accepted only when it lands inside one of those same
+/// roots (lote 204): a generation tool reports what it wrote as an absolute
+/// path, because the folder of its turn is not something the interface can
+/// know, and the web asks for that same line. The containment check below is
+/// what keeps it honest, so it is not a way out of the session.
 pub fn resolve_session_media(
     base_dir: &Path,
     session_id: &str,
@@ -1213,13 +1219,12 @@ pub fn resolve_session_media(
         anyhow::bail!("a media file is needed");
     }
     let requested = Path::new(trimmed);
-    if requested.is_absolute() {
-        anyhow::bail!("a media path must be relative to the session: {trimmed}");
-    }
-    // Normal components only: no `..`, no root, no Windows prefix.
-    if !requested
-        .components()
-        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    // Normal components only: no `..`, no root, no Windows prefix. An absolute
+    // path is checked against the roots instead, below.
+    if !requested.is_absolute()
+        && !requested
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
     {
         anyhow::bail!("a media path may not leave the session: {trimmed}");
     }
@@ -1237,7 +1242,12 @@ pub fn resolve_session_media(
         let Ok(real_root) = std::fs::canonicalize(&root) else {
             continue;
         };
-        let Ok(real) = std::fs::canonicalize(root.join(requested)) else {
+        let candidate = if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            root.join(requested)
+        };
+        let Ok(real) = std::fs::canonicalize(candidate) else {
             continue;
         };
         if real.starts_with(&real_root) && real.is_file() {
@@ -4433,6 +4443,24 @@ mod generated_media_tests {
         let found = resolve_session_media(base, "chat-2", Some("viajes"), "assets/muelle.mp4")
             .expect("the video in the project");
         assert_eq!(found.file_name().unwrap(), "muelle.mp4");
+    }
+
+    /// Lote 204: a generation tool reports the file it wrote as an absolute
+    /// path — the folder its turn ran in is not something the interface can
+    /// know — and the web asks for exactly that line. Inside the same roots it
+    /// is the turn's own picture, not a way out.
+    #[test]
+    fn an_absolute_path_inside_the_session_is_the_same_file() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let assets = session_workspace_dir(base, "chat-6").join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let picture = assets.join("fenix.png");
+        std::fs::write(&picture, b"png").unwrap();
+
+        let found = resolve_session_media(base, "chat-6", None, picture.to_str().unwrap())
+            .expect("the absolute path the generation tool reported");
+        assert_eq!(found, std::fs::canonicalize(&picture).unwrap());
     }
 
     /// The name comes from the client: it may not climb out, and asking for an
