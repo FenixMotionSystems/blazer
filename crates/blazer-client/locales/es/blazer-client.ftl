@@ -238,14 +238,15 @@ chatgpt-browser-opened = Navegador abierto.
 chatgpt-browser-failed = No se pudo abrir el navegador.
 chatgpt-error-unknown = error desconocido
 chatgpt-response-unrecognized = respuesta del servidor no reconocida
-# /chatgpt en modo directo (app_chatgpt_direct.rs): navegador y callback local.
+# La vinculación de ChatGPT en modo directo (app_chatgpt_direct.rs): navegador y
+# callback local. Se entra por /provider, la fila de la cuenta de ChatGPT.
 chatgpt-direct-callback-title = Cuenta vinculada
 chatgpt-direct-callback-body = Ya puedes volver a la terminal.
 chatgpt-direct-callback-timeout = se agotó la espera del navegador
 chatgpt-direct-callback-no-code = el navegador no devolvió ningún código
 chatgpt-direct-bind-failed = No se pudo escuchar en localhost:{ $port }: { $error }. Si ya hay un inicio de sesión a medias, ciérralo y reinténtalo.
-chatgpt-direct-open-failed-copied = No se pudo abrir el navegador. La URL se copió al portapapeles, pero este intento ya se cerró para no dejar el puerto { $port } ocupado. Ejecuta /chatgpt otra vez; si no se abre, pega enseguida la URL copiada.
-chatgpt-direct-open-failed = No se pudo abrir ni copiar la URL. Ejecuta /chatgpt otra vez y abre esta dirección mientras el intento siga activo:
+chatgpt-direct-open-failed-copied = No se pudo abrir el navegador. La URL se copió al portapapeles, pero este intento ya se cerró para no dejar el puerto { $port } ocupado. Vuelve a intentarlo desde /provider (la fila de la cuenta de ChatGPT); si no se abre, pega enseguida la URL copiada.
+chatgpt-direct-open-failed = No se pudo abrir ni copiar la URL. Vuelve a intentarlo desde /provider y abre esta dirección mientras el intento siga activo:
 chatgpt-direct-cancelled = Vinculación cancelada: { $error }
 chatgpt-direct-callback-invalid = Respuesta del navegador no válida: { $error }
 chatgpt-direct-state-mismatch = La respuesta no corresponde a esta petición; no se ha guardado nada.
@@ -255,7 +256,7 @@ chatgpt-direct-token-unreadable = Respuesta de token ilegible: { $error }
 chatgpt-direct-store-open-failed = Vinculada, pero no se pudo abrir el almacén: { $error }
 chatgpt-direct-linked = Cuenta de ChatGPT vinculada en esta máquina.
 chatgpt-direct-save-failed = Vinculada, pero no se pudo guardar: { $error }
-chatgpt-official-bind-failed = No se pudo abrir un puerto libre en 127.0.0.1: { $error }. Ejecuta /chatgpt otra vez.
+chatgpt-official-bind-failed = No se pudo abrir un puerto libre en 127.0.0.1: { $error }. Vuelve a intentarlo desde /provider.
 chatgpt-official-linked = Cuenta de ChatGPT vinculada en esta máquina con tu plan (inicio de sesión oficial).
 
 # ==============================================================================
@@ -1840,16 +1841,16 @@ help-mode-ask-summary = Pide confirmación UI para cada uso de tool.
 help-mode-ask-detail = Cada invocación de tool requiere aprobación explícita del usuario a través de la UI. El modo más seguro para exploración.
 
 help-mode-edit-title = /mode edit
-help-mode-edit-summary = Lecturas y ediciones automáticas; bash/git con revisión UI.
-help-mode-edit-detail = Las lecturas y ediciones de archivos ocurren automáticamente. Los comandos bash y git aún requieren revisión UI antes de ejecutarse.
+help-mode-edit-summary = Lecturas y ediciones automáticas; los comandos de riesgo bajo también.
+help-mode-edit-detail = Las lecturas y las ediciones de archivos ocurren automáticamente. Los comandos bash y git de riesgo bajo (mirar, `git status`, `ls`) pasan sin pregunta; los de riesgo medio o superior requieren revisión UI antes de ejecutarse.
 
 help-mode-auto-title = /mode auto
-help-mode-auto-summary = Bypass de permisos.
-help-mode-auto-detail = Todas las tools se ejecutan sin aprobación. Úsalo con precaución — el agente puede modificar archivos y ejecutar comandos libremente.
+help-mode-auto-summary = Bypass de permisos: casi todo pasa sin aprobación.
+help-mode-auto-detail = Casi todas las tools se ejecutan sin aprobación. Sí acaban en tarjeta: un comando de riesgo crítico, las tools que siempre preguntan (las que gastan dinero, escriben skills o actúan fuera de Blazer) y una acción de riesgo alto que el revisor bloquee. Úsalo con precaución — el agente puede modificar archivos y ejecutar comandos.
 
 help-mode-plan-title = /mode plan
 help-mode-plan-summary = Modo de solo lectura y planificación.
-help-mode-plan-detail = El agente solo puede leer archivos y planificar. No se permiten modificaciones. Útil para análisis y discusiones de arquitectura.
+help-mode-plan-detail = El agente lee, planifica y escribe su plan y sus listas; cualquier otro cambio se rechaza en vez de preguntarse. Útil para análisis y discusiones de arquitectura.
 
 help-mode-yolo-title = /mode yolo
 help-mode-yolo-summary = No pregunta nada: solo frenan las barreras duras y las tools que siempre preguntan.
@@ -2634,7 +2635,7 @@ panic-notice-no-message = Fallo interno en { $location }. Los detalles, con la t
 cmddesc-dictation = Dictado por voz en la caja, sin enviarse
 help-cmd-dictation-title = /dictation, /dic, /dictado
 help-cmd-dictation-summary = Habla y el texto cae en la caja, sin enviarse.
-help-cmd-dictation-detail = Enciende y apaga el dictado. El oído por defecto es el local (Parakeet por speech.cpp); /dictation api lo manda a Voxtral con tu clave y /dictation server al servidor, en modo servidor. La primera vez que la voz sale de casa se avisa. El texto entra por frases (o palabra a palabra con el oído de la API) y nunca se envía solo: lo editas y lo mandas con Enter. Esc durante el dictado lo cancela y devuelve la caja a como estaba; después de terminar, Esc quita solo lo dictado. Si una frase falla, los últimos diez minutos de audio quedan guardados y /dictation retry la reintenta con el mismo audio. La tecla es Ctrl+Space, o Alt+M para los terminales e IBus que se quedan con la primera. /dictation doctor dice qué falta.
+help-cmd-dictation-detail = Enciende y apaga el dictado. El oído por defecto es el local (Parakeet por speech.cpp); /dictation api lo manda a Voxtral con tu clave y /dictation server al servidor, en modo servidor. La primera vez que la voz sale de casa se avisa. El texto entra por frases —con el oído de la API la frase se ve en gris en la caja mientras se transcribe, y aterriza al cerrarse— y nunca se envía solo: lo editas y lo mandas con Enter. Esc durante el dictado lo cancela y devuelve la caja a como estaba; después de terminar, Esc quita solo lo dictado. Si una frase falla, los últimos diez minutos de audio quedan guardados y /dictation retry la reintenta con el mismo audio. La tecla es Ctrl+Space, o Alt+M para los terminales e IBus que se quedan con la primera. /dictation doctor dice qué falta.
 dictation-preparing = preparando el oído { $ear }…
 dictation-listening = ● grabando { $time } { $bars } · { $key } para parar
 dictation-transcribing = · transcribiendo…
@@ -2668,7 +2669,7 @@ dictation-doctor-mic-ok = listo
 dictation-key-stop = { $key } para parar
 dictation-ear-now = dictado por el oído { $ear }
 dictation-ear-not-saved = dictado por { $ear }, pero no pude guardarlo: { $why }
-dictation-api-notice = tu voz va a { $provider } ({ $model }) para transcribirla; el texto se queda aquí y el audio no se guarda
+dictation-api-notice = tu voz va a { $provider } ({ $model }) para transcribirla; el texto se queda aquí y, si la transcripción falla, el audio se guarda diez minutos por si reintentas
 dictation-server-notice = tu voz va a tu servidor ({ $url }) y la transcribe él
 dictation-no-key = falta la clave de transcripción: pon { $name } en el entorno, o api_key en [dictation]
 dictation-key-rejected = la clave de transcripción no vale
