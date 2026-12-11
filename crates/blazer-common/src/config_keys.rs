@@ -427,25 +427,6 @@ pub const KEYS: &[ConfigKey] = &[
         note: None,
         doc: "The model of one `[agents.<name>]` profile, beside its provider.",
     },
-    // ---- permissions: what tightens, never what loosens ----------------------
-    ConfigKey {
-        key: "permissions.deny",
-        kind: Kind::Rule,
-        home: Home::Permissions,
-        applies: Applies::Now,
-        gate: Gate::Asks,
-        note: None,
-        doc: "Append one rule to the user's `deny` list (a tool, or `bash(git push*)`).",
-    },
-    ConfigKey {
-        key: "permissions.ask",
-        kind: Kind::Rule,
-        home: Home::Permissions,
-        applies: Applies::Now,
-        gate: Gate::Asks,
-        note: None,
-        doc: "Append one rule to the user's `ask` list, so it asks in every mode.",
-    },
     // ---- the server's own files ----------------------------------------------
     ConfigKey {
         key: "providers.{id}.model_context_sizes.{model}",
@@ -626,6 +607,31 @@ pub const KEYS: &[ConfigKey] = &[
         note: None,
         doc: "Rules that let a call pass with no question. Never: loosening security is the \
               person's decision, and `deny` beats `ask` beats `allow`.",
+    },
+    // The two that tighten are `Never` as well, and that is the owner's call of
+    // 10-12 rather than a security argument: he wanted no permission rule
+    // written by the agent in the first version, so the agent asks the person to
+    // edit `permissions.json` by hand (lote 204, point 3).
+    ConfigKey {
+        key: "permissions.deny",
+        kind: Kind::Rule,
+        home: Home::Permissions,
+        applies: Applies::Now,
+        gate: Gate::Never,
+        note: None,
+        doc: "One rule of the user's `deny` list (a tool, or `bash(git push*)`). Never: the \
+              first version has the agent ask for the permission rules, not write them, \
+              and it is the person who edits `permissions.json`.",
+    },
+    ConfigKey {
+        key: "permissions.ask",
+        kind: Kind::Rule,
+        home: Home::Permissions,
+        applies: Applies::Now,
+        gate: Gate::Never,
+        note: None,
+        doc: "One rule of the user's `ask` list, so the call asks in every mode. Never, for \
+              the same reason as `deny`: the permission rules are edited by the person.",
     },
     ConfigKey {
         key: "agent.auto_approve_read_only",
@@ -913,6 +919,37 @@ mod tests {
                     row.key
                 );
             }
+        }
+    }
+
+    /// Lote 204, punto 3: the owner's decision of 10-12 — the configuring agent
+    /// does not write the permission rules in the first version, neither the
+    /// ones that loosen nor the ones that tighten. `deny` and `ask` used to be
+    /// `Asks`; both stay in the table as `Never` rows so the refusal can say
+    /// why, and the person keeps editing `permissions.json` by hand.
+    #[test]
+    fn the_permission_rules_are_the_persons_and_not_the_agents() {
+        for key in ["permissions.deny", "permissions.ask", "permissions.allow"] {
+            let (row, _holes) =
+                lookup(key).unwrap_or_else(|| panic!("{key} is a setting with no row"));
+            assert_eq!(row.home, Home::Permissions, "{key} lives in another file");
+            assert_eq!(
+                row.gate,
+                Gate::Never,
+                "{key} is writable by the agent, and the decision is that it is not"
+            );
+            assert!(
+                row.doc.to_lowercase().contains("never"),
+                "{key} is Never and its line does not say why: {}",
+                row.doc
+            );
+        }
+        let listed: Vec<&str> = listed().map(|row| row.key).collect();
+        for key in ["permissions.deny", "permissions.ask"] {
+            assert!(
+                !listed.contains(&key),
+                "{key} is refused and read_config still prints it"
+            );
         }
     }
 

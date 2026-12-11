@@ -346,6 +346,10 @@ fn check_value(
             serde_json::Value::String(text) if !text.trim().is_empty() => Ok(value.clone()),
             _ => bad("a theme name, as the catalogue spells it"),
         },
+        // A permission rule. Since lote 204 every rule row is `Never`, so this
+        // arm is the kind's spelling rather than a path a call takes today; it
+        // is the one place a rule is checked before a file holds it, and it
+        // stays for the day a surface opens one of those rows.
         Kind::Rule => match value {
             serde_json::Value::String(text) => {
                 let rule = text.trim();
@@ -652,7 +656,11 @@ mod tests {
             .expect("the files this surface did not read");
         let named: Vec<&str> = not_read.iter().filter_map(|item| item.as_str()).collect();
         assert!(named.contains(&"providers.json"), "{named:?}");
-        assert!(named.contains(&"permissions.json"), "{named:?}");
+        assert!(
+            !named.contains(&"permissions.json"),
+            "every rule row is `Never` since lote 204, so no key of that file is in \
+             `read_config` at all and there is nothing the model could write over: {named:?}"
+        );
         assert!(
             !named.contains(&"client.toml"),
             "the client file WAS read: {named:?}"
@@ -772,14 +780,20 @@ mod tests {
     }
 
     /// A `Gate::Never` row is in the table so the refusal can say *why*: a
-    /// credential, a rule that loosens permissions, the mode. The reason is the
-    /// row's own line, and the file is the one to edit by hand.
+    /// credential, a permission rule, the mode. The reason is the row's own
+    /// line, and the file is the one to edit by hand.
+    ///
+    /// The three permission rules are here since lote 204, point 3: the owner
+    /// decided the agent writes none of them in the first version, neither the
+    /// one that loosens nor the two that tighten.
     #[tokio::test]
     async fn a_never_row_is_refused_with_its_reason() {
         let desk = Arc::new(Writer::default());
         for (key, needle) in [
             ("connection.api_key", "credential"),
             ("permissions.allow", "loosening"),
+            ("permissions.deny", "permission rules"),
+            ("permissions.ask", "permission rules"),
             ("remote.all", "remote control"),
         ] {
             let error = set(Some(desk.clone()), &json!({ "key": key, "value": null }))
@@ -819,7 +833,9 @@ mod tests {
             ("person.tone.warmth", json!("warmer"), "`less`"),
             ("person.instructions", json!("   "), "a name"),
             ("recap.model", json!(""), "a name"),
-            ("permissions.deny", json!("not a tool(("), "rule"),
+            // A block is an object: a bare string would only be refused by the
+            // file's own reader, after the write.
+            ("mcp.servers.mine", json!("stdio"), "a JSON object"),
         ] {
             let error = set(Some(desk.clone()), &json!({ "key": key, "value": value }))
                 .await

@@ -62,7 +62,10 @@ else.
 What the tool may write does not include the provider or the model of the
 conversation it is in. Those move with `/model` and `/provider`, yours alone;
 the agent can change numbers, task models and the profiles of its subagents,
-never the pair it is answering through.
+never the pair it is answering through. Nor the permission rules themselves:
+`deny`, `ask` and `allow` are all `Never` rows, so the agent asks you to edit
+`permissions.json` by hand instead of writing a rule that forbids or makes a call
+ask.
 
 **The web chat starts in `auto`.** Its tools run inside the runner's jail, one
 sandbox per session, so approving a write in there one by one contained nothing
