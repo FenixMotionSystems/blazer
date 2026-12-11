@@ -138,8 +138,10 @@ pub struct AgentLaunchSpec {
     pub output_reserve_tokens: usize,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// The step ceiling this agent was launched under. Absent or zero (a record
+    /// from before the decision of 10-12) means none.
     #[serde(default)]
-    pub max_iterations: usize,
+    pub max_iterations: Option<usize>,
     #[serde(default)]
     pub tools_blocked: Vec<String>,
     #[serde(default)]
@@ -174,7 +176,7 @@ impl Default for AgentLaunchSpec {
             context_window_tokens: 0,
             output_reserve_tokens: 0,
             permission_mode: PermissionMode::default(),
-            max_iterations: 0,
+            max_iterations: None,
             tools_blocked: Vec::new(),
             provenance: AgentRuntimeProvenance::default(),
             workspace_path: PathBuf::new(),
@@ -204,7 +206,10 @@ impl AgentLaunchSpec {
                 reasoning_effort: self.generation.reasoning_effort.clone(),
             },
             system_prompt: self.system_prompt.clone(),
-            max_iterations: self.max_iterations,
+            // A record written before the field became optional carries `0` for
+            // "nobody set one"; zero steps is not a ceiling, it is a form left
+            // half-filled.
+            max_iterations: self.max_iterations.filter(|steps| *steps > 0),
             permission_mode: self.permission_mode.clone(),
             tools_blocked: self.tools_blocked.clone(),
             tool_mode: self.tool_mode,
@@ -1052,7 +1057,7 @@ impl SwarmStore {
                     context_window_tokens: 0,
                     output_reserve_tokens: 0,
                     permission_mode: PermissionMode::default(),
-                    max_iterations: 0,
+                    max_iterations: None,
                     tools_blocked: Vec::new(),
                     provenance: AgentRuntimeProvenance::default(),
                     workspace_path,
@@ -2744,7 +2749,7 @@ mod tests {
             context_window_tokens: 128_000,
             output_reserve_tokens: 16_000,
             permission_mode: PermissionMode::Swarm,
-            max_iterations: 400,
+            max_iterations: Some(400),
             tools_blocked: vec!["dangerous_tool".into()],
             provenance: AgentRuntimeProvenance::default(),
             workspace_path: PathBuf::from("/workspace/project"),

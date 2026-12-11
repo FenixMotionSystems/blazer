@@ -155,7 +155,7 @@ impl SwarmContext {
                     context_window_tokens: 0,
                     output_reserve_tokens: 0,
                     permission_mode: crate::PermissionMode::Swarm,
-                    max_iterations: 0,
+                    max_iterations: None,
                     tools_blocked: Vec::new(),
                     provenance: crate::AgentRuntimeProvenance::default(),
                     workspace_path: member.workspace.clone(),

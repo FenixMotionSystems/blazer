@@ -471,11 +471,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Hard cap on the model/tool loop for one turn. The headless host exposes
-    /// it as `--max-steps`; the TUI leaves it at the profile default.
+    /// A step ceiling for the model/tool loop, when somebody asks for one:
+    /// `--max-steps`, an agent's file, a profile. Nobody asking means no cap
+    /// (see `AgentConfig::max_iterations`).
     pub fn max_iterations(mut self, max: usize) -> Self {
         if max > 0 {
-            self.config.max_iterations = max;
+            self.config.max_iterations = Some(max);
             if let Some(definition) = self.agent_definition.as_mut() {
                 definition.max_iterations = Some(max);
             }
@@ -581,9 +582,10 @@ impl AgentBuilder {
 
     pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
         self.config.permission_mode = definition.permission_mode.clone();
-        if let Some(max_iterations) = definition.max_iterations {
-            self.config.max_iterations = max_iterations;
-        }
+        // `None` here is a statement too: this agent type declares no ceiling
+        // of its own, so it must not inherit one from a definition merged
+        // earlier.
+        self.config.max_iterations = definition.max_iterations;
         self.agent_definition = Some(definition);
         self
     }
@@ -610,7 +612,7 @@ impl AgentBuilder {
             if let Some(definition) = self.agent_definition.as_mut() {
                 definition.max_iterations = Some(max);
             }
-            self.config.max_iterations = max;
+            self.config.max_iterations = Some(max);
         }
         self
     }
@@ -787,7 +789,7 @@ impl AgentBuilder {
     pub fn resolved_runtime(mut self, runtime: &crate::ResolvedAgentRuntime) -> Self {
         if let Some(definition) = self.agent_definition.as_mut() {
             definition.system_prompt = runtime.system_prompt.clone();
-            definition.max_iterations = Some(runtime.max_iterations);
+            definition.max_iterations = runtime.max_iterations;
             definition.permission_mode = runtime.permission_mode.clone();
             definition.tools_blocked = runtime.tools_blocked.clone();
             definition.generation = runtime.generation.clone();
@@ -2046,6 +2048,45 @@ pub(crate) fn session_prompt_date(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent nobody capped carries no step ceiling (decision of 10-12): the
+    /// turn ends when the context says so, or when one of the loop's guards
+    /// fires — never because a number shipped with the build.
+    #[test]
+    fn an_agent_nobody_capped_has_no_step_ceiling() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("no-step-ceiling".into())
+            .build(event_tx)
+            .expect("agent builds");
+        assert_eq!(
+            agent.config.max_iterations, None,
+            "a chat turn with no agent file and no profile has no step ceiling"
+        );
+    }
+
+    /// ...and an agent that asks for one still gets it: `max_steps` is the
+    /// person's promise, not something the default takes away.
+    #[test]
+    fn an_agent_that_asks_for_a_ceiling_gets_it() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("step-ceiling".into())
+            .max_iterations(3)
+            .build(event_tx)
+            .expect("agent builds");
+        assert_eq!(agent.config.max_iterations, Some(3));
+    }
 
     // Memory saved mid-session moved the head of the cached prefix, so the
     // next call re-read the whole conversation (same as skills, 2026-10-26).

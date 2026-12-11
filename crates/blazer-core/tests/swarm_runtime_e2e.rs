@@ -193,7 +193,7 @@ fn launch(provider: &str, model: &str, effort: &str, role: &str) -> AgentLaunchS
         context_window_tokens: 400_000,
         output_reserve_tokens: 128_000,
         permission_mode: PermissionMode::BypassPermissions,
-        max_iterations: 500,
+        max_iterations: Some(500),
         provenance: AgentRuntimeProvenance {
             provider_id: RuntimeValueSource::NamedProfile,
             model: RuntimeValueSource::NamedProfile,

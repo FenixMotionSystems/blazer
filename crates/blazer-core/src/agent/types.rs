@@ -115,15 +115,23 @@ pub enum AgentState {
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
-    pub max_iterations: usize,
-    /// Hard number of model calls one turn may make. `None` = the turn is
-    /// governed by the batch cap and the context budget.
+    /// How many model calls one batch of the turn may make. `None` = no cap,
+    /// which is the default (decision of 10-12): a turn is not stopped by a
+    /// number of steps unless somebody asked for one.
     ///
-    /// `max_iterations` is a *per-batch* cap: when a batch ends, the outer loop
-    /// starts another one as long as the context has room, so a model that
-    /// keeps calling tools runs past it. An agent's own «Máx. pasos» is a
-    /// promise to the person who typed it, so it lands here instead: three
-    /// steps mean three calls and the turn closes saying why.
+    /// The governor is the context budget (`should_auto_continue_after_cap`)
+    /// and the loop's own guards — the repetition brake, the empty-tool-call
+    /// streak, the degenerate-reply limit — which stay whatever this says.
+    /// When a batch ends the outer loop starts another as long as the context
+    /// has room, so this is a batch size, not a promise; the promise is
+    /// `max_turn_calls`.
+    pub max_iterations: Option<usize>,
+    /// Hard number of model calls one turn may make. `None` = the turn is
+    /// governed by the context budget and the loop's guards.
+    ///
+    /// An agent's own «Máx. pasos» — or `--max-steps` — is a promise to the
+    /// person who typed it, so it lands here: three steps mean three calls and
+    /// the turn closes saying why.
     pub max_turn_calls: Option<usize>,
     pub tool_timeout_seconds: u64,
     pub auto_approve_read_only: bool,
@@ -146,11 +154,11 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            // Per-batch iteration cap. The real governor is the context budget
-            // (see should_auto_continue_after_cap), so this is a high safety net,
-            // not a tight leash — capable models iterate over hundreds of tool
-            // calls without losing the thread.
-            max_iterations: 1000,
+            // No step ceiling of its own. The context budget is what ends a
+            // long turn, and the loop's guards catch a model going in circles;
+            // a number nobody typed used to cut work that was still going
+            // (decision of 10-12, it was 1 000 per batch).
+            max_iterations: None,
             max_turn_calls: None,
             tool_timeout_seconds: 30,
             auto_approve_read_only: true,

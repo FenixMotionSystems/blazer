@@ -712,9 +712,9 @@ impl Agent {
 
     async fn run_loop_inner(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
-        let max_iter = self.config.max_iterations;
+        let max_iter = self.config.max_iterations.unwrap_or(usize::MAX);
         // The agent's own ceiling, in model calls for the whole turn. `None`
-        // leaves the turn to the batch cap above and the context budget.
+        // leaves the turn to the context budget and the loop's own guards.
         let turn_ceiling = self.config.max_turn_calls;
 
         // A fresh per-turn control token: a pause cancels THIS turn only, and
@@ -12297,7 +12297,7 @@ pub(crate) mod native_loop_tests {
                 context_window_tokens: 77_000,
                 output_reserve_tokens: 7_000,
                 permission_mode: PermissionMode::Plan,
-                max_iterations: 17,
+                max_iterations: Some(17),
                 provenance: crate::AgentRuntimeProvenance {
                     model: crate::RuntimeValueSource::NamedProfile,
                     ..Default::default()
@@ -18619,7 +18619,11 @@ mod swarm_scope_tests {
             "the profile's prompt is what the worker runs on: {}",
             record.launch.system_prompt
         );
-        assert_eq!(record.launch.max_iterations, 3, "the profile's limit");
+        assert_eq!(
+            record.launch.max_iterations,
+            Some(3),
+            "the profile's limit"
+        );
         assert_eq!(
             record.launch.permission_mode,
             PermissionMode::Plan,
@@ -22757,6 +22761,67 @@ mod step_ceiling_tests {
         assert_eq!(
             calls, 6,
             "five tool calls and the sentence that closes them"
+        );
+    }
+
+    /// A built-in agent runs to the end of its work, not to a number its
+    /// profile used to carry. `plan` said twenty model calls, and whenever the
+    /// outer loop could not refill the batch — a window the person declared as
+    /// nearly full, or one nobody declared at all — those twenty were what
+    /// ended the turn. That is a stop by number of steps nobody asked for
+    /// (decision of 10-12): only `max_steps` and an agent's own «Máx. pasos»
+    /// cap a turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_builtin_agent_that_names_no_ceiling_runs_past_its_old_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = 25;
+        let provider = Arc::new(ScriptedProvider::new(
+            (0..scripts)
+                .map(|i| {
+                    let path = dir.path().join(format!("f{i}.txt"));
+                    std::fs::write(&path, "x").unwrap();
+                    let mut call = one_call(
+                        &format!("call-{i}"),
+                        "read_file",
+                        serde_json::json!({ "path": path.display().to_string() }),
+                    );
+                    // A window the person declared as almost full: the outer
+                    // loop may not start another batch, so the per-batch number
+                    // is the one that would end the turn.
+                    call.pop();
+                    call.push(StreamEvent::Done {
+                        tokens_predicted: 1,
+                        tokens_evaluated: 950,
+                        duration_ms: 1,
+                        finish_reason: None,
+                    });
+                    call
+                })
+                .collect(),
+        ));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("builtin-no-ceiling".into())
+            .context_window_tokens(1_000)
+            .use_builtin_agent("plan")
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        let drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        agent
+            .run_with_images("lee los ficheros".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+        let _ = drain.await;
+
+        let calls = provider.inputs.lock().unwrap().len();
+        assert_eq!(
+            calls,
+            scripts + 1,
+            "the whole script and the call that closes it, not the profile's number"
         );
     }
 }

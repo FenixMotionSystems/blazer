@@ -252,7 +252,10 @@ pub struct ResolvedAgentRuntime {
     pub model: String,
     pub generation: GenerationConfig,
     pub system_prompt: String,
-    pub max_iterations: usize,
+    /// The step ceiling this agent runs under. `None` = no ceiling (decision of
+    /// 10-12): nobody asked for one, neither the profile, the agent type nor
+    /// the spawn call that created it.
+    pub max_iterations: Option<usize>,
     pub permission_mode: PermissionMode,
     pub tools_blocked: Vec<String>,
     pub tool_mode: blazer_common::llm::ToolMode,
@@ -450,14 +453,18 @@ pub fn resolve_agent_runtime(
         system_prompt_source = RuntimeValueSource::Builtin;
     }
 
-    let mut max_iterations = parent.max_iterations.unwrap_or_default();
+    // A child starts where its parent is: no ceiling unless the parent turn
+    // has one, and then only the profile, the agent type or the spawn call can
+    // lower or raise it (decision of 10-12: nobody typing a number means no
+    // number).
+    let mut max_iterations = parent.max_iterations;
     let mut max_iterations_source = if parent.max_iterations.is_some() {
         RuntimeValueSource::ParentTurn
     } else {
         RuntimeValueSource::ProviderDefault
     };
     if let Some(value) = builtin.max_iterations {
-        max_iterations = value;
+        max_iterations = Some(value);
         max_iterations_source = RuntimeValueSource::Builtin;
     }
 
@@ -473,7 +480,7 @@ pub fn resolve_agent_runtime(
             system_prompt_source = RuntimeValueSource::NamedProfile;
         }
         if let Some(value) = profile.max_iterations.filter(|value| *value > 0) {
-            max_iterations = value;
+            max_iterations = Some(value);
             max_iterations_source = RuntimeValueSource::NamedProfile;
         }
         if let Some(value) = profile.permission_mode.as_ref() {
@@ -497,7 +504,7 @@ pub fn resolve_agent_runtime(
             system_prompt_source = RuntimeValueSource::SpawnOverride;
         }
         if let Some(value) = overrides.max_iterations.filter(|value| *value > 0) {
-            max_iterations = value;
+            max_iterations = Some(value);
             max_iterations_source = RuntimeValueSource::SpawnOverride;
         }
         if let Some(value) = overrides.permission_mode.as_ref() {
@@ -611,6 +618,11 @@ pub struct AgentDefinition {
 pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
     let mut defs = BTreeMap::new();
 
+    // No built-in type carries a step ceiling (decision of 10-12). The numbers
+    // that used to live here — plan 20, explore 15, review 25, execute 50,
+    // build 500 — ended a turn whenever the outer loop could not refill the
+    // batch, which is a stop by count nobody typed. A ceiling belongs to the
+    // person (`max_steps`, «Máx. pasos» in the agent's file).
     defs.insert(
         "plan".into(),
         AgentDefinition {
@@ -635,7 +647,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::Plan,
-            max_iterations: Some(20),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
@@ -667,7 +679,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::Plan,
-            max_iterations: Some(15),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
@@ -697,7 +709,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::Plan,
-            max_iterations: Some(25),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
@@ -730,7 +742,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
-            max_iterations: Some(500),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
@@ -767,7 +779,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
-            max_iterations: Some(50),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
@@ -796,7 +808,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::Plan,
-            max_iterations: Some(15),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
@@ -819,7 +831,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             description: "Deep Research methodology: plans, searches, reads and writes a cited report — plan first, user approves, evidence-grounded loop.".into(),
             system_prompt: include_str!("../../../prompts/modes/deep_research.md").into(),
             permission_mode: PermissionMode::Plan,
-            max_iterations: Some(60),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
@@ -851,7 +863,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::Default,
-            max_iterations: Some(60),
+            max_iterations: None,
             generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
@@ -880,6 +892,32 @@ mod tests {
         assert!(builtin_agent_definition("research").is_some());
     }
 
+    /// No built-in agent carries a step ceiling any more (decision of 10-12).
+    ///
+    /// The profiles shipped with numbers of their own — plan 20, explore 15,
+    /// review 25, execute 50, build 500 — and those numbers ended a turn
+    /// whenever the outer loop could not refill the batch. A ceiling is the
+    /// person's (`max_steps`, «Máx. pasos» in the agent's file) or nobody's.
+    #[test]
+    fn no_builtin_agent_declares_a_step_ceiling() {
+        for name in [
+            "plan",
+            "explore",
+            "review",
+            "build",
+            "execute",
+            "investigate",
+            "research",
+            "swarm",
+        ] {
+            let def = builtin_agent_definition(name).expect("the builtin exists");
+            assert_eq!(
+                def.max_iterations, None,
+                "`{name}` must not cap steps by default"
+            );
+        }
+    }
+
     /// The Deep Research agent (spec §B4): read-only plan mode, long budget,
     /// deterministic temperature, thinking on — and the plan tools OPEN, since
     /// plan_write/plan_edit ARE the research plan. The approval gate is a tool
@@ -888,7 +926,9 @@ mod tests {
     fn research_definition_has_sane_budgets_and_plan_tools_unblocked() {
         let def = builtin_agent_definition("research").expect("research definition exists");
         assert_eq!(def.permission_mode, PermissionMode::Plan);
-        assert_eq!(def.max_iterations, Some(60));
+        // No step ceiling of its own: the budget that used to be sixty calls
+        // was a stop by count nobody asked for (decision of 10-12).
+        assert_eq!(def.max_iterations, None);
         assert!(
             !def.tools_blocked.iter().any(|t| t == "plan_write"),
             "`research` must NOT block plan_write"
@@ -1417,7 +1457,7 @@ provider = "local"
         assert_eq!(resolved.generation.min_p, Some(0.06));
         assert_eq!(resolved.generation.presence_penalty, Some(0.07));
         assert_eq!(resolved.system_prompt, "spawn prompt");
-        assert_eq!(resolved.max_iterations, 7);
+        assert_eq!(resolved.max_iterations, Some(7));
         assert_eq!(
             resolved.provenance.provider_id,
             RuntimeValueSource::ParentTurn
