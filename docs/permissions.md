@@ -77,8 +77,8 @@ coordinator of a team, and leaves it with the team.
 **`auto` and `yolo` are not two spellings of the same thing.** `auto` keeps a
 net behind the word "approved": the reviewer reads every `High` action, and on
 Linux a jail contains what the reviewer lets through. `yolo` has no reviewer and
-no jail — everything approved means exactly that, as in Codex, Claude Code, Vibe,
-Qwen and Gemini, and the hard refusals below are its only boundary. Choose
+no jail — everything approved means exactly that, as in the other harnesses, and
+the hard refusals below are its only boundary. Choose
 `yolo` when you mean it; choose `auto` when you want the work to go on without
 you but not past a decision nobody made.
 

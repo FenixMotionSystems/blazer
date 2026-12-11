@@ -357,7 +357,7 @@ mod tests {
     fn filled() -> Personalization {
         Personalization {
             instructions: Some("Always answer in Spanish.\nUse metric units.".to_string()),
-            nickname: Some("Javi".to_string()),
+            nickname: Some("Alex".to_string()),
             occupation: Some("builds guitar pedals".to_string()),
             about: Some("prefers short answers".to_string()),
             tone: Tone {
@@ -395,7 +395,7 @@ mod tests {
     fn the_block_carries_who_they_are_their_words_and_the_tone() {
         let block = filled().instructions_block().expect("a block");
         assert!(block.starts_with(HEADING), "{block}");
-        assert!(block.contains("- They go by Javi"), "{block}");
+        assert!(block.contains("- They go by Alex"), "{block}");
         assert!(
             block.contains("- What they do: builds guitar pedals"),
             "{block}"
@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn the_store_spells_every_field_the_way_the_toml_table_does() {
         let json_text = serde_json::json!({
-            "nickname": "Javi",
+            "nickname": "Alex",
             "occupation": "builds pedals",
             "about": "short answers please",
             "instructions": "Always answer in Spanish.",
@@ -505,7 +505,7 @@ mod tests {
         })
         .to_string();
         let read: Personalization = serde_json::from_str(&json_text).unwrap();
-        assert_eq!(read.nickname_text(), Some("Javi"));
+        assert_eq!(read.nickname_text(), Some("Alex"));
         assert_eq!(read.occupation_text(), Some("builds pedals"));
         assert_eq!(read.about_text(), Some("short answers please"));
         assert_eq!(read.instructions_text(), Some("Always answer in Spanish."));

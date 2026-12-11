@@ -78,8 +78,8 @@ Put the file where Blazer can read it and name it once, per model id:
 
 ```toml
 [connection.model_tokenizers]
-"qwen4-35b" = "/models/qwen4/tokenizer.json"
-"glm-5.3-flash" = "/models/glm-5.3-flash/tokenizer.json"
+"model-name" = "/models/model-name/tokenizer.json"
+"another-model" = "/models/another-model/tokenizer.json"
 ```
 
 - The key is **the model id**, exactly as the model is named in the provider or
@@ -88,8 +88,8 @@ Put the file where Blazer can read it and name it once, per model id:
   expanded here. It is read in this process, once, the first time it is needed,
   and cached with its error: a typo is not re-read on every `/status`.
 - `tokenizer.json` is the file Hugging Face publishes beside a model's weights
-  (Files → `tokenizer.json`). A Qwen-class vocabulary is about 7 MB and takes
-  roughly a second to parse; GLM's is nearer 20 MB.
+  (Files → `tokenizer.json`). A 100k-token vocabulary is about 7 MB and takes
+  roughly a second to parse; a 150k-token one is nearer 20 MB.
 - **A GGUF is not read on purpose.** Its vocabulary is a binary blob whose
   splitting rules are named, not described, and counting with it means
   re-implementing llama.cpp's table and being quietly wrong when it drifts. A

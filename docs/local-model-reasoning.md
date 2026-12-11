@@ -25,9 +25,8 @@ not at all.
 
 The card lives in `crates/blazer-common/src/reasoning.rs`
 (`ReasoningCard`, `reasoning_card_for`). It is a table of families, matched on
-the model id the way the GPT-5/GPT-6 generation already is — `qwen4-35b-a3b`,
-`Qwen/Qwen4-27B` and `qwen4` are the same family, `qwen40` and `qwen3.8` are
-not.
+the model id: `family-7b`, `org/family-7B` and `family` are the same family,
+`family7` and `family-6.5` are not.
 
 ## Which answer wins
 
@@ -75,16 +74,15 @@ none, and this is the rule the four facts exist for:
   every turn; the budgets without `preserve_thinking` are numbers nothing reads.
 
 That is also true in the other direction: a family whose card says nothing
-keeps exactly the behaviour it had. Inkling is the reference — one toggle, its
-own catalogue rungs, no replay, the provider's temperature — and nothing in
-this machinery touches it.
+keeps exactly the behaviour it had — one toggle, its own catalogue rungs, no
+replay, the provider's temperature — and nothing in this machinery touches it.
 
-## The worked example: Qwen4
+## The worked example
 
-Qwen4's card is the shape to copy:
+A card is the shape to copy:
 
 ```rust
-const QWEN4_CARD: ReasoningCard = ReasoningCard {
+const FAMILY_CARD: ReasoningCard = ReasoningCard {
     // `off` is a rung of the ladder, not the absence of one.
     tiers: &["low", "high", "xhigh"],
     off_tier: Some("off"),
@@ -112,7 +110,7 @@ What that produces on the wire, for a turn at `high`:
 
 ```json
 {
-  "model": "qwen4-35b-a3b",
+  "model": "model-name",
   "reasoning_budget_tokens": 262144,
   "max_tokens": 131072,
   "temperature": 1.0,

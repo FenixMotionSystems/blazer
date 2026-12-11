@@ -23,7 +23,7 @@ describe('when the @ menu opens', () => {
 
   test('an email address or a path does not open it', () => {
     expect(mentionQuery('escribe a user@example.com', 26)).toBeNull();
-    expect(mentionQuery('/home/javi@host', 15)).toBeNull();
+    expect(mentionQuery('/home/user@host', 15)).toBeNull();
   });
 
   test('a space after the @ closes it: the person moved on', () => {

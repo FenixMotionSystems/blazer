@@ -18,8 +18,8 @@ active_provider = "local"
 provider = "llamacpp"
 source = "lan"
 base_url = "http://model-box:8081"
-model_name = "qwen-coder-32b"
-models = ["qwen-coder-32b", "qwen-coder-14b"]
+model_name = "model-name"
+models = ["model-name", "model-name-small"]
 context_size = 32768
 ```
 
@@ -74,12 +74,12 @@ choosing the provider failed with the service's own 403, which says nothing
 about what to do next.
 
 ```toml
-[providers.kimi]
+[providers.cloud]
 provider = "openai_compat"
 source = "cloud"
-base_url = "https://api.moonshot.test/v1"
-model_name = "k2"
-models = ["k2"]
+base_url = "https://api.example.com/v1"
+model_name = "model-name"
+models = ["model-name"]
 enabled = false          # off; the key and the models stay
 ```
 
@@ -299,10 +299,10 @@ a local endpoint is fully configurable without touching the code.
   "id": "local",
   "baseUrl": "http://model-box:8081",
   "provider": "llamacpp",
-  "defaultModel": "qwen4-35b-a3b",
+  "defaultModel": "model-name",
   "contextSize": 262144,
   "modelSampling": {
-    "qwen4-35b-a3b": {
+    "model-name": {
       // While the model thinks.
       "thinking": { "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05 },
       // When it answers without thinking.
@@ -314,7 +314,7 @@ a local endpoint is fully configurable without touching the code.
 
 ```toml
 # the same block in blazer-server.toml, where keys are snake_case
-[providers.local.model_sampling."qwen4-35b-a3b"]
+[providers.local.model_sampling."model-name"]
 temperature = 0.9
 top_p = 0.95
 top_k = 20
@@ -349,7 +349,7 @@ First that answers:
 2. **`modelSampling`** for this model and this mode, with
    `modelTemperatures`/`modelTopP` included;
 3. **the family card** — the built-in recommendation for a family whose numbers
-   Blazer knows (`reasoning.rs`; Qwen4 is the one that ships today);
+   Blazer knows (`reasoning.rs`; a few families ship today);
 4. **the provider-wide value** — `temperature`, `top_p` on the entry;
 5. **the family table** — `family_sampling_defaults`, the OpenAI-compatible
    defaults per family;
@@ -366,7 +366,7 @@ model's own API documents the split:
 |---|---|---|
 | a local or LAN address (llama.cpp, vLLM, SGLang, LM Studio, Ollama) | all seven | — |
 | Anthropic's Messages API | `temperature`, `top_p`, `top_k` | `min_p`, both penalties, `repeat_penalty`; and nothing at all while the turn thinks (extended thinking pins temperature to 1) |
-| OpenAI Chat Completions (`api.openai.com`, Azure) | `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | `top_k`, `min_p`, `repeat_penalty`; and nothing at all for a reasoning model (`gpt-5` and on) |
+| OpenAI Chat Completions (`api.openai.com`, Azure) | `temperature`, `top_p`, `presence_penalty`, `frequency_penalty` | `top_k`, `min_p`, `repeat_penalty`; and nothing at all for a reasoning model |
 | OpenAI Responses (`/v1/responses`) | `temperature`, `top_p`, for a model that does not reason | everything else, and nothing at all on the ChatGPT plan |
 | DeepSeek, Mistral | `temperature`, `top_p`, both penalties | `top_k`, `min_p`, `repeat_penalty` |
 | OpenRouter | `top_k`, `min_p` and the rest, forwarded upstream | `repeat_penalty` (their name for it is `repetition_penalty`) |
@@ -398,14 +398,14 @@ have meant two endpoints; a variant is one entry with two models in it.
   "id": "local",
   "baseUrl": "http://model-box:8081",
   "provider": "llamacpp",
-  "defaultModel": "qwen4-35b-a3b",
-  "models": ["qwen4-35b-a3b"],
+  "defaultModel": "model-name",
+  "models": ["model-name"],
   "agentSlots": [0, 1],
   "auxSlot": 2,
   "modelVariants": {
-    "qwen4-35b-a3b+lora": {
-      "model": "qwen4-35b-a3b",          // the id that reaches the endpoint
-      "label": "Qwen4 + LoRA Blazer",    // what the selectors show
+    "model-name+lora": {
+      "model": "model-name",             // the id that reaches the endpoint
+      "label": "Model + LoRA",           // what the selectors show
       "body": { "lora": [{ "id": 0, "scale": 1.0 }] },
       // Optional: only the knobs this weight answers differently.
       "modelSampling": { "plain": { "temperature": 0.6 } }
@@ -417,11 +417,11 @@ have meant two endpoints; a variant is one entry with two models in it.
 ```toml
 # the same block in blazer-server.toml, where keys are snake_case — and the
 # variant's own name has to be quoted, because `+` is not a bare-key character
-[providers.local.model_variants."qwen4-35b-a3b+lora"]
-model = "qwen4-35b-a3b"
-label = "Qwen4 + LoRA Blazer"
+[providers.local.model_variants."model-name+lora"]
+model = "model-name"
+label = "Model + LoRA"
 
-[providers.local.model_variants."qwen4-35b-a3b+lora".body]
+[providers.local.model_variants."model-name+lora".body]
 lora = [{ id = 0, scale = 1.0 }]
 ```
 
@@ -429,7 +429,7 @@ What a variant is and is not:
 
 - **It is a model of the provider.** It appears in `/model`, in the web's model
   picker, in `/models` and in `list_models` beside the model it points at, and
-  `blazer run --model qwen4-35b-a3b+lora` runs it. A llama-server serves one id,
+  `blazer run --model model-name+lora` runs it. A llama-server serves one id,
   so in direct mode the picker adds what the endpoint's entry declares to the
   live list.
 - **It inherits everything else** from the model it names: the context window,
@@ -437,7 +437,7 @@ What a variant is and is not:
   what the block itself says wins — the `label`, and the `modelSampling` knobs it
   names (the ones it leaves out keep coming from the model).
 - **The request carries the real id.** `model` in the body is
-  `qwen4-35b-a3b`; what the selector offered never reaches the endpoint. The
+  `model-name`; what the selector offered never reaches the endpoint. The
   `body` is merged into the request, and it loses to anything Blazer writes
   itself.
 - **`body` may not name a key Blazer manages** — `reasoning`,
@@ -466,8 +466,8 @@ asks for a slot of its own, in this order:
 4. what a conversation does anyway: the least recently used main slot,
    `auxSlot`, or the queue.
 
-With two main slots and one conversation, `qwen4-35b-a3b` and
-`qwen4-35b-a3b+lora` therefore keep two caches: comparing the two weights back
+With two main slots and one conversation, `model-name` and
+`model-name+lora` therefore keep two caches: comparing the two weights back
 and forth costs nothing. With one main slot the variant shares the
 conversation's and each switch re-reads the context — declaring `agentSlots =
 [0, 1]` is what buys the comparison. The saved cache on disk

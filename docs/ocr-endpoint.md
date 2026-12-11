@@ -31,8 +31,8 @@ continue through the configured llama.cpp OCR provider.
 {
   "text": "all pages joined with blank lines",
   "pages": [{ "text": "page 1" }, { "text": "page 2" }],
-  "provider_id": "glm-ocr",
-  "model": "glm-ocr"
+  "provider_id": "ocr",
+  "model": "ocr-model"
 }
 ```
 
@@ -44,14 +44,14 @@ vision/OCR model exposing an OpenAI-compatible API:
 
 ```toml
 [backend]
-ocr_provider = "glm-ocr"
+ocr_provider = "ocr"
 
-[providers.glm-ocr]
+[providers.ocr]
 provider   = "openai_compat"
 source     = "lan"
-base_url   = "http://glm-ocr:8080/v1"
-model_name = "glm-ocr"
-models     = ["glm-ocr"]
+base_url   = "http://ocr:8080/v1"
+model_name = "ocr-model"
+models     = ["ocr-model"]
 context_size = 16384
 temperature  = 0.1
 max_tokens   = 8192
@@ -74,16 +74,17 @@ is ignored until the file parses again.
 `vision_supported = true` is what tells blazer to actually forward the image to
 the model.
 
-The endpoint is **engine-agnostic**: swapping GLM-OCR for another OCR model
-(Surya, etc.) is just a `base_url` change — clients never notice.
+The endpoint is **engine-agnostic**: swapping one OCR model for another is just
+a `base_url` change — clients never notice.
 
 ### A reference deployment
 
-GLM-OCR runs as the `glm-ocr` Docker container on a GPU box
-(`ggml-org/llama.cpp:server-cuda`, `GLM-OCR-Q8_0.gguf` + mmproj,
+An OCR model runs as an `ocr` container on a GPU box
+(`ggml-org/llama.cpp:server-cuda`, a quantised GGUF + mmproj,
 `-ngl 99 --ctx-size 8192 -np 1 --flash-attn on --temp 0.1`), on the server's
-Docker network so blazer reaches it at `http://glm-ocr:8080/v1`. Uses ~2.4GB VRAM.
+Docker network so blazer reaches it at `http://ocr:8080/v1`. A small OCR model
+like this one uses ~2.4GB VRAM.
 
 > **`--flash-attn on` matters:** with it *off* the attention buffer balloons VRAM
-> from ~2.4GB to ~6.7GB on this model, with no quality difference. (GLM-OCR's
-> upstream notes suggest disabling FA, but it works fine here.)
+> from ~2.4GB to ~6.7GB on this model, with no quality difference. (The upstream
+> notes suggest disabling FA, but it works fine here.)

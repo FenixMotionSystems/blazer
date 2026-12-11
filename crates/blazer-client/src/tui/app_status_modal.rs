@@ -1238,14 +1238,14 @@ mod tests {
 
         std::fs::write(
             &path,
-            "[ui]\ntheme = \"default\"\n\n[person]\nnickname = \"Javi\"\n\
+            "[ui]\ntheme = \"default\"\n\n[person]\nnickname = \"Alex\"\n\
              instructions = \"Always answer in Spanish.\"\n\n[person.tone]\n\
              warmth = \"more\"\nemoji = \"less\"\n",
         )
         .unwrap();
         app.open_status_modal();
         let (screen, _) = render_status(&mut app, 110, 45);
-        assert!(screen.contains("Javi"), "the nickname: {screen}");
+        assert!(screen.contains("Alex"), "the nickname: {screen}");
         assert!(
             screen.contains("instructions written (25 characters)"),
             "the instructions, counted: {screen}"

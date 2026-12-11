@@ -295,8 +295,8 @@ by default**, and the file says nothing about it until you ask for it:
 ```toml
 [recap]
 enabled = true
-model = "deepseek-v4-flash"
-provider = "opencode-go"
+model = "model-name"
+provider = "provider"
 ```
 
 Why it is off: a recap is a model call you did not ask for, and nothing on your
@@ -339,7 +339,7 @@ file:
 
 ```toml
 [connection.model_tokenizers]
-"qwen4-35b" = "/models/qwen4/tokenizer.json"
+"model-name" = "/models/model-name/tokenizer.json"
 ```
 
 - The key is the **model id**, as the model is named in the provider or the
@@ -393,7 +393,7 @@ program.
 ```toml
 [person]
 instructions = "Always answer in Spanish. Use metric units."
-nickname = "Javi"
+nickname = "Alex"
 occupation = "designs guitar pedals and their firmware"
 about = "I am technical: skip the basics."
 
@@ -436,7 +436,7 @@ copy is `personalization.json` in the server's Blazer directory (beside
 ```json
 {
   "instructions": "Always answer in Spanish. Use metric units.",
-  "nickname": "Javi",
+  "nickname": "Alex",
   "tone": { "warmth": "more", "emoji": "less" }
 }
 ```

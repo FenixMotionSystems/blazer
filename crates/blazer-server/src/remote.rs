@@ -2631,7 +2631,7 @@ mod tests {
             session_id: session_id.into(),
             title: title.into(),
             machine: machine.into(),
-            workspace: "/home/javi/proyectos/blazer".into(),
+            workspace: "/home/user/proyectos/blazer".into(),
             model: None,
             permission_mode: "ask".into(),
             install_id: install_id.into(),

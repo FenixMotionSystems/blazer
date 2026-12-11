@@ -15,7 +15,7 @@ web_dir = "web/build"
 # cors_allowed_origins = []
 
 [backend]
-active_provider = "${BLAZER_ACTIVE_PROVIDER:-p100-local}"
+active_provider = "${BLAZER_ACTIVE_PROVIDER:-local}"
 # Optional route overrides:
 # - FIM falls back to active_provider when unset.
 # - vision falls back to fim_provider, then active_provider.
@@ -24,17 +24,17 @@ active_provider = "${BLAZER_ACTIVE_PROVIDER:-p100-local}"
 # Web-search result filter (the `web_filter` workload): falls back to
 # active_provider when unset — a local-model user configures nothing.
 # web_filter_provider = "openrouter"
-# web_filter_model = "qwen3-4b"
+# web_filter_model = "model-name"
 allow_outbound_api = true
 auth_namespace = "server"
 
-[providers.p100-local]
+[providers.local]
 label = "llama.cpp LAN"
 provider = "llamacpp"
 source = "lan"
 base_url = "http://model-box:8081"
-model_name = "qwen-coder-32b"
-models = ["qwen-coder-32b", "qwen-coder-14b"]
+model_name = "model-name"
+models = ["model-name", "model-name-small"]
 temperature = 0.2
 max_tokens = 8192
 top_p = 0.95
@@ -51,13 +51,12 @@ base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
 # 2. api_key_env
 # 3. ~/.blazer/auth.json namespace `server`
 api_key_env = "OPENROUTER_API_KEY"
-model_name = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+model_name = "${OPENROUTER_MODEL:-provider/model-name}"
+# Whatever the endpoint serves: these are placeholders, not a recommendation.
 models = [
-  "google/gemma-4-26b-a4b-it:free",
-  "anthropic/claude-sonnet-4",
-  "arcee-ai/trinity-large-preview:free",
-  "openai/gpt-4o-mini",
-  "google/gemini-2.5-flash",
+  "provider/model-name",
+  "another-provider/another-model",
+  "a-third-provider/its-model",
 ]
 temperature = 0.2
 max_tokens = 8192
@@ -65,19 +64,17 @@ top_p = 0.95
 context_size = 32768
 stop_sequences = []
 
-[providers.minimax]
-label = "MiniMax"
-provider = "openai_compat"
-source = "cloud"
-base_url = "${MINIMAX_BASE_URL:-https://api.minimax.io/v1}"
-api_key_env = "MINIMAX_API_KEY"
-model_name = "${MINIMAX_MODEL:-MiniMax-M2.7}"
-models = ["MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M2.1", "MiniMax-M2.1-highspeed", "MiniMax-M2"]
-temperature = 0.2
-max_tokens = 8192
-top_p = 0.95
-context_size = 200000
-stop_sequences = []
+# A second cloud provider is the same shape with its own `base_url`, its own
+# key variable and the ids its endpoint serves.
+# [providers.cloud]
+# label = "Another cloud"
+# provider = "openai_compat"
+# source = "cloud"
+# base_url = "${CLOUD_BASE_URL:-https://api.example.com/v1}"
+# api_key_env = "CLOUD_API_KEY"
+# model_name = "${CLOUD_MODEL:-model-name}"
+# models = ["model-name"]
+# context_size = 200000
 
 [storage]
 sessions_dir = "./data/sessions"

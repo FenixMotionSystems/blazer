@@ -12,7 +12,7 @@ describe('parsePersonalization', () => {
     const parsed = parsePersonalization({
       personalization: {
         instructions: 'Always answer in Spanish.',
-        nickname: 'Javi',
+        nickname: 'Alex',
         occupation: 'builds pedals',
         about: 'short answers please',
         tone: { warmth: 'more', emoji: 'less', enthusiasm: 'default' },
@@ -20,7 +20,7 @@ describe('parsePersonalization', () => {
       file: '/home/x/.blazer/personalization.json',
     });
     expect(parsed.personalization.instructions).toBe('Always answer in Spanish.');
-    expect(parsed.personalization.nickname).toBe('Javi');
+    expect(parsed.personalization.nickname).toBe('Alex');
     expect(parsed.personalization.tone.warmth).toBe('more');
     expect(parsed.personalization.tone.emoji).toBe('less');
     expect(parsed.personalization.tone.enthusiasm).toBe('default');
@@ -66,7 +66,7 @@ describe('personalizationBody', () => {
   test('sends the whole block, trimmed', () => {
     const body = personalizationBody({
       instructions: '  Always answer in Spanish. ',
-      nickname: 'Javi ',
+      nickname: 'Alex ',
       occupation: '',
       about: '',
       tone: { warmth: 'more', enthusiasm: 'default', emoji: 'less', structure: 'default' },
@@ -74,7 +74,7 @@ describe('personalizationBody', () => {
     expect(body).toEqual({
       personalization: {
         instructions: 'Always answer in Spanish.',
-        nickname: 'Javi',
+        nickname: 'Alex',
         tone: { warmth: 'more', emoji: 'less' },
       },
     });

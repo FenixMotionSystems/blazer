@@ -549,7 +549,7 @@
         data-lpignore="true"
         data-bwignore="true"
         data-protonpass-ignore="true"
-        placeholder="qwen3.6-35b"
+        placeholder="model-name"
       />
       <p class="hint-box">{copy.initialModelOptional}</p>
     </div>
