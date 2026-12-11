@@ -16,6 +16,7 @@ import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serve
 import { requestDeleteSession } from '$lib/stores/ws.svelte';
 import { applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
 import { shouldFocusSessionSearch } from '$lib/sessionSearchFocus';
+import { pushToast } from '$lib/stores/toasts.svelte';
 import MarqueeText from './ui/MarqueeText.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
@@ -317,7 +318,21 @@ import MarqueeText from './ui/MarqueeText.svelte';
         typed,
         serverFetch,
       );
-      if (!outcome.ok) return;
+      if (!outcome.ok) {
+        // The row already stayed as it was (the title is only written when the
+        // server took it). Saying nothing there reads as a save that worked,
+        // and the person goes on believing the conversation has a name it does
+        // not have.
+        if (outcome.reason === 'server') {
+          pushToast({
+            kind: 'warning',
+            title: copy.renameChat,
+            body: copy.renameNotSaved,
+            sticky: false,
+          });
+        }
+        return;
+      }
       setChatSessionMetadata(id, { title: outcome.title });
       return;
     }

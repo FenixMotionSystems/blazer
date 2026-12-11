@@ -74,7 +74,9 @@ Keyboard, in full: **Enter** sends and **Shift+Enter** breaks the line (on a
 touch keyboard the button sends); the slash menu takes ↑↓, Enter and Escape;
 Escape closes a modal anywhere; and while nothing has focus, any printable key
 focuses the composer and keeps the character — typing anywhere is the normal way
-to answer.
+to answer. Two things it does not do: with a modal open the key belongs to the
+modal, and while the agent is working the keyboard is how the turn is stopped,
+so a letter does not pull focus into the box.
 
 A browser notification opens `/?session=<id>&origin=<chat|remote|coder>`, and
 the app strips the query from the address bar once it has read it.
@@ -92,7 +94,7 @@ are this browser's own say so below.
 | Personal | **Notifications** | Browser notifications when a session needs you or finishes a turn |
 | Personal | **Personalización** | Who you are and how you want to be answered — nickname, occupation, instructions, about you, and four tone axes (warmth, enthusiasm, emoji, structure). It goes into the prompt of every conversation, from its next turn |
 | Personal | **Diseño** | Accent colour, where the model is chosen, the shape of the answers, text size |
-| Personal | **Memoria** | The server's memory files by scope: read, edit, delete |
+| Personal | **Memoria** | The server's memory files by scope: read, create, edit, move between scopes, delete |
 | Personal | **Skills** | Whether the agent may use its skills at all, and the list it has |
 | Personal | **Archivos** | Everything stored on the server: uploads and what the agent published, by project and by conversation |
 | Integraciones | **Connectors** | Blazer's own connectors and the MCP servers, one switch each ([`built-in-connectors.md`](built-in-connectors.md)) |
@@ -120,6 +122,7 @@ What the settings write, and where:
 | Connector switches | `connectors.json` |
 | MCP servers | `mcp.json` |
 | Skills switch, commit signature, research, generation models | `skills-settings.json`, `coauthor-settings.json`, `research-settings.json`, `generation-models.json` |
+| The starred models of the chip | `model-favorites.json` |
 | Accounts and API keys | `accounts.json` |
 | Memory | the server's memory directories, by scope |
 
@@ -134,6 +137,13 @@ Since lote 192 the server stores them with the conversation
 (`GET`/`POST /api/sessions/<id>/prefs`), so the same chat opens in the same mode
 on the phone; the tab only keeps a cache of the last answer it saw, to paint
 something before the server replies.
+
+The **starred models** of the chip are the person's, not a browser's either:
+`GET`/`PUT /api/model-favorites` keeps them in `model-favorites.json`, so the
+same favourites come up on the phone and on a second computer. The browser's
+`localStorage` holds the last list it saw, to paint the menu before the server
+answers, and the first browser that finds the server with no list uploads the
+one it remembers — the list nobody had to star again.
 
 A conversation starts in **`auto`**, the mode the terminal calls by that name
 ([`permissions.md`](permissions.md)): the chat's tools run inside the runner's

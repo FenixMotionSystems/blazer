@@ -63,6 +63,16 @@ impl LiveCatchup {
 struct LiveSession {
     sinks: Vec<UnboundedSender<WsMessage>>,
     written: LiveCatchup,
+    /// The calls of this turn that are still waiting on the person's permission,
+    /// exactly as they were asked.
+    ///
+    /// A reload used to lose the card: the transcript on disk carries the calls
+    /// that already ran, and the request lives on the wire only. The chat then
+    /// sat still with no question on screen and no way to answer from that tab
+    /// (decision 21.1). Kept here so a connection that joins is told the card
+    /// again — the answer it gives is the same one, because the call is still
+    /// the call waiting.
+    pending_permissions: Vec<ServerMessage>,
 }
 
 impl LiveSession {
@@ -117,8 +127,12 @@ impl LiveSinks {
             .or_insert_with(|| LiveSession {
                 sinks: Vec::new(),
                 written: LiveCatchup::default(),
+                pending_permissions: Vec::new(),
             });
         entry.written = LiveCatchup::default();
+        // A new turn asks its own permissions; nothing of the previous one is
+        // still waiting on the person.
+        entry.pending_permissions.clear();
         entry.watch(&tx);
         entry.prune();
     }
@@ -134,6 +148,9 @@ impl LiveSinks {
         let mut map = self.0.write().await;
         if let Some(live) = map.get_mut(session_id) {
             live.written = LiveCatchup::default();
+            // The turn is over: whatever was waiting on a permission was
+            // answered, refused or cancelled on the way here.
+            live.pending_permissions.clear();
             // Nobody left listening: stop keeping the entry around for the life
             // of the process.
             if !live.prune() {
@@ -154,6 +171,12 @@ impl LiveSinks {
     /// `false` when the session has no run in flight: there is nothing to catch
     /// up on, and binding every session a user merely clicks through would grow
     /// the map for the life of the process.
+    ///
+    /// After the words, the cards of every call still waiting on the person's
+    /// permission. A tab that reloads lands here with a transcript that has no
+    /// card in it — the request never reached the disk — and the chat would wait
+    /// for a yes nobody can give (decision 21.1). The frames go out under the
+    /// same lock as the catch-up, so the card cannot arrive after the answer.
     pub async fn attach(
         &self,
         session_id: &str,
@@ -165,8 +188,14 @@ impl LiveSinks {
         };
         entry.watch(&tx);
         entry.prune();
+        let mut frames: Vec<String> = Vec::new();
         if !entry.written.is_empty() {
-            let frame = serde_json::to_string(&entry.written.frame(session_id))?;
+            frames.push(serde_json::to_string(&entry.written.frame(session_id))?);
+        }
+        for step in &entry.pending_permissions {
+            frames.push(serde_json::to_string(step)?);
+        }
+        for frame in frames {
             let _ = tx.send(WsMessage::Text(frame.into()));
         }
         Ok(true)
@@ -286,9 +315,49 @@ impl LiveSession {
         match step {
             ServerMessage::Chunk { content, .. } => self.written.text.push_str(content),
             ServerMessage::Thinking { content, .. } => self.written.thinking.push_str(content),
-            ServerMessage::NewGeneration { .. } => self.written = LiveCatchup::default(),
-            _ => {}
+            ServerMessage::NewGeneration { .. } => {
+                self.written = LiveCatchup::default();
+                // A generation that starts over has no call waiting on anybody:
+                // the turn could not go on while one was.
+                self.pending_permissions.clear();
+            }
+            // A call that needs the person is kept until it is answered: a tab
+            // that reloads is told the card again, with the same id, so its
+            // answer still reaches the call that is waiting.
+            ServerMessage::ToolRequest {
+                requires_approval: true,
+                id,
+                ..
+            } => {
+                if !self
+                    .pending_permissions
+                    .iter()
+                    .any(|pending| tool_id(pending) == Some(id.as_str()))
+                {
+                    self.pending_permissions.push(step.clone());
+                }
+            }
+            // Any frame that names the call is news of it: it ran, it is
+            // running, it was refused, or it never went out. Either way it is no
+            // longer waiting on a permission.
+            _ => {
+                if let Some(id) = tool_id(step) {
+                    self.pending_permissions
+                        .retain(|pending| tool_id(pending) != Some(id));
+                }
+            }
         }
+    }
+}
+
+/// The call a frame is about, when it is about one.
+fn tool_id(step: &ServerMessage) -> Option<&str> {
+    match step {
+        ServerMessage::ToolRequest { id, .. }
+        | ServerMessage::ToolNotRun { id, .. }
+        | ServerMessage::ToolResult { id, .. }
+        | ServerMessage::ToolProgress { id, .. } => Some(id.as_str()),
+        _ => None,
     }
 }
 
@@ -615,5 +684,173 @@ mod tests {
         assert_eq!(json["session_id"], "s1");
         assert_eq!(json["text"], "Hola");
         assert_eq!(json["thinking"], "pienso");
+    }
+
+    // ── 21.1: la tarjeta del permiso vuelve al recargar ────────────────────
+
+    fn permission(tool_id: &str) -> ServerMessage {
+        ServerMessage::ToolRequest {
+            id: tool_id.to_string(),
+            name: "WriteFile".to_string(),
+            args: serde_json::json!({ "path": "notas.md" }),
+            requires_approval: true,
+            risk_warning: None,
+            preview: None,
+            session_id: "s1".to_string(),
+        }
+    }
+
+    fn tool_request_without_question(tool_id: &str) -> ServerMessage {
+        ServerMessage::ToolRequest {
+            id: tool_id.to_string(),
+            name: "ReadFile".to_string(),
+            args: serde_json::json!({ "path": "notas.md" }),
+            requires_approval: false,
+            risk_warning: None,
+            preview: None,
+            session_id: "s1".to_string(),
+        }
+    }
+
+    fn tool_result(tool_id: &str) -> ServerMessage {
+        ServerMessage::ToolResult {
+            id: tool_id.to_string(),
+            output: "hecho".to_string(),
+            session_id: "s1".to_string(),
+            success: true,
+            error: None,
+        }
+    }
+
+    /// F5 con el agente esperando un permiso: la tarjeta vuelve. El turno no se
+    /// ha movido —sigue esperando lo mismo— y desde la pestaña nueva se puede
+    /// aprobar, porque la tarjeta lleva el mismo id que la llamada en espera.
+    #[tokio::test]
+    async fn a_tab_that_reloads_is_told_about_the_permission_that_is_waiting() {
+        let sinks = LiveSinks::default();
+        let (started, mut started_rx) = socket();
+        sinks.bind("s1", started.clone()).await;
+        sinks
+            .deliver("s1", &permission("tool-1"), &started)
+            .await
+            .unwrap();
+        // The old tab saw it; it reloads and a new connection claims the run.
+        assert_eq!(frame(&mut started_rx)["type"], "tool_request");
+
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("the turn is waiting"));
+
+        let card = frame(&mut next_rx);
+        assert_eq!(card["type"], "tool_request");
+        assert_eq!(card["id"], "tool-1");
+        assert_eq!(card["requires_approval"], true);
+        assert_eq!(card["name"], "WriteFile");
+        assert_eq!(card["session_id"], "s1");
+    }
+
+    /// Una llamada que no pregunta no se reenvía: no hay tarjeta que volver a
+    /// pintar, y el carrusel de llamadas no es una pregunta.
+    #[tokio::test]
+    async fn a_call_that_asked_nothing_is_not_replayed() {
+        let sinks = LiveSinks::default();
+        let (started, _started_rx) = socket();
+        sinks.bind("s1", started.clone()).await;
+        sinks
+            .deliver("s1", &tool_request_without_question("tool-1"), &started)
+            .await
+            .unwrap();
+
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("live"));
+        assert!(
+            next_rx.try_recv().is_err(),
+            "nothing to replay: no words and no card"
+        );
+    }
+
+    /// Aprobado (o rechazado) desde la otra pestaña, el permiso deja de estar
+    /// pendiente: una pestaña que llega después no ve una tarjeta que ya no
+    /// pregunta nada.
+    #[tokio::test]
+    async fn an_answered_permission_is_not_replayed() {
+        let sinks = LiveSinks::default();
+        let (started, _started_rx) = socket();
+        sinks.bind("s1", started.clone()).await;
+        sinks
+            .deliver("s1", &permission("tool-1"), &started)
+            .await
+            .unwrap();
+        sinks
+            .deliver("s1", &tool_result("tool-1"), &started)
+            .await
+            .unwrap();
+
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("live"));
+        assert!(next_rx.try_recv().is_err(), "the call already ran");
+    }
+
+    /// Dos permisos pendientes a la vez, y la respuesta a uno: la tarjeta que
+    /// sigue esperando vuelve, la otra no.
+    #[tokio::test]
+    async fn only_the_permissions_still_waiting_come_back() {
+        let sinks = LiveSinks::default();
+        let (started, _started_rx) = socket();
+        sinks.bind("s1", started.clone()).await;
+        sinks
+            .deliver("s1", &permission("tool-1"), &started)
+            .await
+            .unwrap();
+        sinks
+            .deliver("s1", &permission("tool-2"), &started)
+            .await
+            .unwrap();
+        sinks
+            .deliver("s1", &tool_result("tool-1"), &started)
+            .await
+            .unwrap();
+
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("live"));
+        assert_eq!(frame(&mut next_rx)["id"], "tool-2");
+        assert!(next_rx.try_recv().is_err(), "tool-1 was answered");
+    }
+
+    /// El fin del turno se lleva lo pendiente: la transcripción ya cuenta lo
+    /// que pasó, y una tarjeta de un turno que acabó no se puede aprobar.
+    #[tokio::test]
+    async fn the_end_of_the_turn_takes_the_pending_permission_with_it() {
+        let sinks = LiveSinks::default();
+        let (started, _started_rx) = socket();
+        sinks.bind("s1", started.clone()).await;
+        sinks
+            .deliver("s1", &permission("tool-1"), &started)
+            .await
+            .unwrap();
+        sinks.settle("s1").await;
+
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("watched"));
+        assert!(next_rx.try_recv().is_err(), "the turn is over");
+    }
+
+    /// El turno siguiente pregunta lo suyo: lo que esperaba el anterior no se
+    /// cuela en la pestaña que abra el chat después.
+    #[tokio::test]
+    async fn the_next_turn_starts_with_no_permission_waiting() {
+        let sinks = LiveSinks::default();
+        let (started, _started_rx) = socket();
+        sinks.bind("s1", started.clone()).await;
+        sinks
+            .deliver("s1", &permission("tool-1"), &started)
+            .await
+            .unwrap();
+        // A turn that starts over on this session (the person stopped it and
+        // sent the message again).
+        sinks.bind("s1", started.clone()).await;
+
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("live"));
+        assert!(next_rx.try_recv().is_err(), "the old card is gone");
     }
 }

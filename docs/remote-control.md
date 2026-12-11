@@ -69,6 +69,11 @@ Anything else a browser sends for a remote session is ignored. When two
 browsers answer the same permission or question, the first answer wins and the
 second one is told *"already answered by another watcher"*.
 
+A file attached from the browser rides inside the message, and only a message
+that starts a turn carries one. With the session mid-turn, sending a file does
+nothing and says why: the file stays in the box, and it leaves with the next
+turn. The words typed with it stay too, so nothing of the message is lost.
+
 ## Live and with a copy
 
 `/remote live` is a window onto a running process: the server keeps nothing, and

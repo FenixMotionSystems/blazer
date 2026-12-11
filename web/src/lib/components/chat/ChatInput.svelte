@@ -66,7 +66,7 @@
     /** A session that runs on somebody's computer: its TUI has no queue, so
      *  Enter is read at the next safe point and the hint must not promise one. */
     remoteSession?: boolean;
-    onsend?: (text: string, attachments: Attachment[], opts?: { delivery?: InjectionDelivery }) => void;
+    onsend?: (text: string, attachments: Attachment[], opts?: { delivery?: InjectionDelivery }) => boolean | void;
     onstop?: () => void;
     /** `/btw`: open the margin on this chat. The panel lives in the pane, so
      *  the composer only says that somebody asked for one. */
@@ -809,10 +809,18 @@
     text = '';
     pending = [];
     if (taEl) taEl.style.height = 'auto';
-    if (onsend) {
-      onsend(body, attachments, { delivery });
-    } else {
-      sendChatMessage(body, attachments, { delivery });
+    const took = onsend
+      ? onsend(body, attachments, { delivery })
+      : sendChatMessage(body, attachments, { delivery });
+    // A surface that did not take the message says so by answering `false`, and
+    // the box gets both halves back: a session on somebody's computer cannot
+    // carry a file mid-turn, and the file has to wait here for the next turn
+    // instead of being thrown away (decision 7.1). The words come back with it —
+    // nothing left, so nothing of the message may be lost.
+    if (took === false) {
+      text = body;
+      pending = attachments;
+      void tick().then(autoGrow);
     }
   }
 

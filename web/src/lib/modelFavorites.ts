@@ -24,6 +24,12 @@ export function parseModelList(raw: string | null | undefined): ModelRef[] {
   } catch {
     return [];
   }
+  return parseModelEntries(data);
+}
+
+/** The same validation over a value that is already parsed: what a server
+ *  answers goes through it too, so a list comes out the same either way. */
+export function parseModelEntries(data: unknown): ModelRef[] {
   if (!Array.isArray(data)) return [];
 
   const out: ModelRef[] = [];
@@ -36,6 +42,40 @@ export function parseModelList(raw: string | null | undefined): ModelRef[] {
     out.push(ref);
   }
   return out;
+}
+
+/** Lo que el servidor contesta sobre los modelos marcados con la estrella
+ *  (lote 206, decisión 5.3). */
+export interface FavoritesAnswer {
+  favorites: ModelRef[];
+  /** Si alguien ha marcado algo alguna vez allí. `false` es la invitación a
+   *  subir lo que este navegador recuerda: la migración. Sin esta mitad, «no hay
+   *  ninguno» y «nadie ha mirado todavía» serían la misma respuesta, y un
+   *  segundo aparato resucitaría una lista que el primero borró. */
+  stored: boolean;
+}
+
+/** Lee la respuesta del servidor. `null` cuando no se entiende: una respuesta
+ *  que no se entiende no puede pisar la caché. */
+export function parseFavoritesAnswer(data: unknown): FavoritesAnswer | null {
+  if (typeof data !== 'object' || data === null) return null;
+  const { favorites, stored } = data as Record<string, unknown>;
+  if (!Array.isArray(favorites) || typeof stored !== 'boolean') return null;
+  return { favorites: parseModelEntries(favorites), stored };
+}
+
+/** Qué hacer con las dos listas cuando el servidor contesta.
+ *
+ *  Con lista guardada, manda el servidor: es la misma en todos los aparatos, y
+ *  la del navegador es solo lo último que este vio. Sin nada guardado todavía,
+ *  el primer navegador que pregunta sube lo que tiene —una vez— y a partir de
+ *  ahí la lista es la del servidor. */
+export function favoritesPlan(
+  local: ModelRef[],
+  answer: FavoritesAnswer,
+): { favorites: ModelRef[]; upload: boolean } {
+  if (answer.stored) return { favorites: answer.favorites, upload: false };
+  return { favorites: local, upload: local.length > 0 };
 }
 
 /** Quita el modelo si ya está en la lista; si no está, lo añade al final. Devuelve lista nueva. */

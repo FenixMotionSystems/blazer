@@ -1971,6 +1971,20 @@ pub fn writable_coauthor_settings_path() -> Option<PathBuf> {
     writable_providers_path().map(|p| p.with_file_name("coauthor-settings.json"))
 }
 
+/// The path the web's starred models write to (`GET`/`PUT
+/// /api/model-favorites`). Sits beside `providers.json` and
+/// `coauthor-settings.json`, in the same writable directory, so the same
+/// favourites come up on the phone and on a second computer — the star used to
+/// live in one browser's `localStorage` and nowhere else (lote 206, decision
+/// 5.3). `BLAZER_MODEL_FAVORITES_FILE` env override takes priority; otherwise
+/// derives from the providers path.
+pub fn writable_model_favorites_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_MODEL_FAVORITES_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    writable_providers_path().map(|p| p.with_file_name("model-favorites.json"))
+}
+
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
     DIRECT_PROVIDER_PRESETS
         .iter()
@@ -12551,6 +12565,7 @@ mod config_path_barrier_tests {
             ("research settings", writable_research_settings_path()),
             ("skills settings", writable_skills_settings_path()),
             ("coauthor settings", writable_coauthor_settings_path()),
+            ("model favorites", writable_model_favorites_path()),
         ]
         .into_iter()
         .map(|(name, path)| (name, path.unwrap_or_else(|| panic!("{name}: no path"))))

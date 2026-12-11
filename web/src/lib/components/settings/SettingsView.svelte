@@ -2,7 +2,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
   import { edgeFade } from '$lib/actions/edgeFade';
-  import { memoryFileCount, memoryScopeLabel } from '$lib/memoryScopes';
+  import { memoryFileCount, memoryNoteName, memoryScopeLabel, memoryTargets } from '$lib/memoryScopes';
   import { buildMcpServerBody, mcpFormProblem } from '$lib/mcpForm';
   import { mcpNeedsLogin } from '$lib/mcpOAuth';
   import { toasts } from '$lib/stores/toasts.svelte';
@@ -41,6 +41,8 @@
     fetchMemoryFile,
     saveMemoryFile,
     deleteMemoryFile,
+    createMemoryFile,
+    moveMemoryFile,
     fetchSkills,
     fetchSkillsSettings,
     fetchGenerationModels,
@@ -74,6 +76,11 @@
   let memoryBusy = $state(false);
   let memoryMsg = $state<string | null>(null);
   let memoryConfirmDelete = $state(false);
+  /** La nota que se está creando (lote 206, decisión Memoria 7: «Nueva nota» y
+   *  «Mover a…»): dónde nace y con qué nombre. */
+  let memoryNewOpen = $state(false);
+  let memoryNewScope = $state('workspace');
+  let memoryNewName = $state('');
 
   /** Adding a server by hand: a command starts a process on the machine, a
    *  url points at one that is already running. */
@@ -183,6 +190,75 @@
     // over the first would destroy the file. Say which one this is.
     memoryLoadFailed = content === null;
     memoryDraft = content ?? '';
+  }
+
+  /** Dónde puede nacer o ir una nota: la general y una carpeta por proyecto. */
+  const memoryDestinations = $derived(memoryTargets(app.projects));
+  /** Los destinos de la nota abierta: todos menos el sitio donde ya está. */
+  const memoryMoveOptions = $derived(
+    memoryDestinations.filter((scope) => scope !== memoryOpen?.scope),
+  );
+
+  function openNewMemoryNote() {
+    memoryNewOpen = true;
+    memoryNewName = '';
+    // A note created while looking at a project is born in that project: that is
+    // the folder the person has in front.
+    memoryNewScope = memoryScope ?? 'workspace';
+    memoryMsg = null;
+  }
+
+  async function createMemoryNote() {
+    const checked = memoryNoteName(memoryNewName);
+    if ('problem' in checked) {
+      memoryMsg = checked.problem === 'empty' ? copy.memoryNameEmpty : copy.memoryNameInvalid;
+      return;
+    }
+    memoryBusy = true;
+    const outcome = await createMemoryFile(memoryNewScope, checked.name);
+    memoryBusy = false;
+    if (!outcome.ok) {
+      memoryMsg = outcome.reason === 'exists'
+        ? copy.memoryCreateExists
+        : copy.memoryCreateFailed.replace('{error}', outcome.detail ?? outcome.reason);
+      return;
+    }
+    const scope = memoryNewScope;
+    memoryNewOpen = false;
+    memoryNewName = '';
+    enterMemoryScope(scope);
+    await openMemoryFile(scope, checked.name);
+  }
+
+  /** Save the note in the destination, then delete it from the origin — see
+   *  `moveMemoryFile`, which owns the order and the half-failure answers. */
+  async function moveOpenMemoryFile(target: string) {
+    if (!memoryOpen || !target || memoryBusy) return;
+    const { scope, name } = memoryOpen;
+    memoryBusy = true;
+    const outcome = await moveMemoryFile(scope, name, target);
+    memoryBusy = false;
+    if (outcome.ok) {
+      enterMemoryScope(target);
+      await openMemoryFile(target, name);
+      memoryMsg = copy.memoryMoved;
+      return;
+    }
+    if (outcome.reason === 'exists') {
+      memoryMsg = copy.memoryMoveExists;
+      return;
+    }
+    if (outcome.reason === 'delete') {
+      // It is in both places. The list on screen has to show that, or the person
+      // will believe the move was complete and edit the wrong copy.
+      await fetchMemoryIndex();
+      memoryMsg = copy.memoryMovePartial.replace('{error}', outcome.detail ?? '');
+      return;
+    }
+    memoryMsg = copy.memoryMoveFailed.replace(
+      '{error}',
+      outcome.reason === 'read' ? copy.memoryReadFailed : (outcome.detail ?? outcome.reason),
+    );
   }
 
   function scopeLabel(scope: string): string {
@@ -501,6 +577,58 @@
         <p class="hint-box" style="margin:0">{copy.memoryIntro}</p>
         <div class="field">
           <label class="flabel">{copy.memoryGroups}</label>
+          <!-- «Nueva nota» (lote 206, decisión Memoria 7): una nota nace en la
+               general o en un proyecto, y nace vacía para que la escriba quien
+               la creó. El sitio se elige con botones, como el resto de la
+               pantalla, y el nombre se pregunta antes de escribir nada. -->
+          <div class="mem-new-row">
+            {#if !memoryNewOpen}
+              <button class="preset-btn" type="button" onclick={openNewMemoryNote} disabled={memoryBusy}>
+                {copy.memoryNewNote}
+              </button>
+            {:else}
+              <div class="preset-row" role="group" aria-label={copy.memoryGroups}>
+                {#each memoryDestinations as scope (scope)}
+                  <button
+                    class="preset-btn"
+                    class:active-pill={memoryNewScope === scope}
+                    type="button"
+                    onclick={() => (memoryNewScope = scope)}
+                    disabled={memoryBusy}
+                  >
+                    {scopeLabel(scope)}
+                  </button>
+                {/each}
+              </div>
+              <input
+                class="finput"
+                bind:value={memoryNewName}
+                placeholder={copy.memoryNoteNamePlaceholder}
+                aria-label={copy.memoryNoteName}
+                disabled={memoryBusy}
+                onkeydown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    void createMemoryNote();
+                  }
+                }}
+              />
+              <button class="preset-btn" type="button" onclick={createMemoryNote} disabled={memoryBusy}>
+                {copy.memoryCreate}
+              </button>
+              <button
+                class="preset-btn"
+                type="button"
+                onclick={() => { memoryNewOpen = false; memoryNewName = ''; }}
+                disabled={memoryBusy}
+              >
+                {copy.cancel}
+              </button>
+            {/if}
+          </div>
+          <!-- Lo que dijo la creación, o el nombre que no vale: la nota nueva
+               todavía no tiene editor donde contarlo. -->
+          {#if memoryMsg && !memoryOpen}<div class="conn-status">{memoryMsg}</div>{/if}
           {#if settingsData.memoryLoading}
             <div class="hint-box">{copy.loading}</div>
           {:else if settingsData.memoryError}
@@ -601,6 +729,24 @@
                 </button>
               {/if}
             </div>
+            <!-- «Mover a…»: General ↔ un proyecto. La nota se guarda en el
+                 destino y solo después se borra del origen; el destino se elige
+                 con un botón, y mover es una acción más. -->
+            {#if memoryMoveOptions.length > 0}
+              <div class="input-row mem-move-row" role="group" aria-label={copy.memoryMoveTo}>
+                <span class="mem-move-label">{copy.memoryMoveTo}</span>
+                {#each memoryMoveOptions as scope (scope)}
+                  <button
+                    class="preset-btn"
+                    type="button"
+                    onclick={() => moveOpenMemoryFile(scope)}
+                    disabled={memoryBusy}
+                  >
+                    {scopeLabel(scope)}
+                  </button>
+                {/each}
+              </div>
+            {/if}
             {#if memoryMsg}<div class="conn-status">{memoryMsg}</div>{/if}
           </div>
         {/if}
@@ -1338,8 +1484,7 @@
 .s-panel :global(.mem-crumbs) {
   display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 8px;
   flex-wrap: wrap;
-}
-.s-panel :global(.mem-crumbs) > :global(*) { min-width: 0; }
+}.s-panel :global(.mem-crumbs) > :global(*) { min-width: 0; }
 .s-panel :global(.mem-crumb) {
   background: none; border: none; padding: 2px 4px; cursor: pointer;
   color: var(--text-3); font-size: 12px; border-radius: 4px; font-family: inherit;
@@ -1348,6 +1493,17 @@
 .s-panel :global(.mem-crumb:hover) { color: var(--text-2); }
 .s-panel :global(.mem-crumb.active) { color: var(--text); cursor: default; }
 .s-panel :global(.mem-sep) { color: var(--text-3); }
+
+/* «Nueva nota» y «Mover a…»: una fila de campo más botón, la misma forma que
+   el resto de la pantalla. Envolvente, porque en el móvil no caben. */
+.s-panel :global(.mem-new-row),
+.s-panel :global(.mem-move-row) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-bottom: 10px;
+}
+.s-panel :global(.mem-move-row) { margin-top: 8px; margin-bottom: 0; }
+.s-panel :global(.mem-new-scope),
+.s-panel :global(.mem-move-target) { flex: 0 1 200px; min-width: 140px; }
 
 .s-panel :global(.mem-list) {
   list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px;
