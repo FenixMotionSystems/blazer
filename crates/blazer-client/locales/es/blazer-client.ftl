@@ -1760,8 +1760,8 @@ help-cmd-maxoutput-summary = Ver/declarar el máximo de tokens de salida.
 help-cmd-maxoutput-detail = Sin argumentos muestra el tope de salida declarado para el modelo activo. `/maxoutput <tokens>` lo fija: es cuánto puede escribir el modelo de una vez, no cuánto contexto cabe.
 
 help-cmd-models-title = /models, /mods
-help-cmd-models-summary = Elegir modelo por tarea (agente principal, subagentes, títulos…).
-help-cmd-models-detail = Abre el modal de modelos por tarea: qué modelo usa el agente principal, los subagentes, la generación de títulos, el filtro web, la visión y el revisor del modo auto. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
+help-cmd-models-summary = Elegir modelo por tarea (título, visión, revisión y las demás).
+help-cmd-models-detail = Abre el modal de modelos por tarea: una fila por tarea, en el mismo orden en que salen: Título, Filtro web, Visión, Recap, Revisión, Compactación, Revisor del modo auto y Por defecto. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
 
 # El nombre de cada fila del modal de /models.
 task-slot-title = Título

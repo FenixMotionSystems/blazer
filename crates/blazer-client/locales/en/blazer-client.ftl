@@ -1760,8 +1760,8 @@ help-cmd-maxoutput-summary = View/declare the model's max output.
 help-cmd-maxoutput-detail = With no arguments it shows the output cap declared for the active model. `/maxoutput <tokens>` sets it: how much the model can write at once, not how much context fits.
 
 help-cmd-models-title = /models, /mods
-help-cmd-models-summary = Pick a model per workload (main agent, subagents, titles…).
-help-cmd-models-detail = Opens the per-workload model modal: which model the main agent, subagents, title generation, web filter, vision and the auto-mode reviewer each use. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
+help-cmd-models-summary = Pick a model per workload (title, vision, review and the rest).
+help-cmd-models-detail = Opens the per-workload model modal: one row per workload, in the order they are drawn: Title, Web filter, Vision, Recap, Review, Compaction, auto-mode reviewer and Default. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
 
 # The name of each row in the /models modal.
 task-slot-title = Title

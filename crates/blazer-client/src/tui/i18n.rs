@@ -344,6 +344,41 @@ mod tests {
         }
     }
 
+    /// The help of `/models` names the eight rows of the modal, in the order
+    /// they are drawn there (decision of 11-12, 17.2).
+    ///
+    /// It used to promise a subagent row that the modal has never had, and to
+    /// call the default row «the main agent». Read from the locale files, so the
+    /// sentence and the rows cannot drift apart again.
+    #[test]
+    fn the_models_help_names_the_eight_rows_in_their_order() {
+        use crate::tui::modals::task_slot_key;
+        use crate::tui::task_models::TaskSlot;
+
+        for lang in [lang_es(), lang_en()] {
+            let help = t_simple(&lang, "help-cmd-models-detail").to_string();
+            let summary = t_simple(&lang, "help-cmd-models-summary").to_string();
+            assert!(!help.starts_with("{missing"), "{lang:?}: {help}");
+            let mut at = 0;
+            for slot in TaskSlot::ALL {
+                let name = t_simple(&lang, task_slot_key(slot)).to_string();
+                let found = help[at..].find(&name).unwrap_or_else(|| {
+                    panic!("{lang:?}: the help does not name the {name} row: {help}")
+                });
+                at += found + name.len();
+            }
+            for text in [&help, &summary] {
+                assert!(
+                    !text.contains("subagent")
+                        && !text.contains("subagente")
+                        && !text.contains("agente principal")
+                        && !text.contains("main agent"),
+                    "{lang:?}: the modal has neither a subagent nor a main-agent row: {text}"
+                );
+            }
+        }
+    }
+
     // The double-Esc hint sits in the status bar for half a second, in
     // whatever language the interface is in. The exit warning right above it
     // already speaks both; this line is the one that explains the key that
