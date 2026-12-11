@@ -23,13 +23,40 @@ await import(new URL('internal/init-operations.js', svelteSrc).href);
 
 const client: any = await import(new URL('index-client.js', svelteSrc).href);
 
+/**
+ * What is mounted right now, across every test file of the process. bun runs
+ * all the files in one process, so a screen a test never unmounted kept its
+ * effects alive in the NEXT file: when a later test changed `conn.config`, the
+ * leftover model picker woke up and fetched its effort ladder through that
+ * test's `fetch` (11-12, the logout test counted two calls). The preload
+ * (`svelte-preload.ts`) unmounts everything here after each test.
+ */
+const mounted: Set<any> = ((globalThis as any).__blazerMountedComponents ??= new Set());
+(globalThis as any).__blazerUnmountAll = () => {
+  for (const component of mounted) {
+    try {
+      client.unmount(component);
+    } catch {
+      // Already gone (the test unmounted it, or its target was replaced).
+    }
+  }
+  mounted.clear();
+};
+
 /** Mounts a component into `target`, like `svelte`'s own `mount`. */
 export const mount: (
   component: any,
   options: { target: Element; props?: Record<string, any> },
-) => any = client.mount;
+) => any = (component, options) => {
+  const instance = client.mount(component, options);
+  mounted.add(instance);
+  return instance;
+};
 
-export const unmount: (component: any) => void = client.unmount;
+export const unmount: (component: any) => void = (component) => {
+  mounted.delete(component);
+  client.unmount(component);
+};
 export const flushSync: () => void = client.flushSync;
 export const tick: () => Promise<void> = client.tick;
 

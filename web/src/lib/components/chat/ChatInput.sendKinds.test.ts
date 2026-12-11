@@ -8,6 +8,7 @@ import { flushSync, mount, stubFetch, target } from '$lib/testing/svelte-client'
 import ChatInput from './ChatInput.svelte';
 import { app } from '$lib/stores/app.svelte';
 import { I18N } from '$lib/i18n';
+import { composerDrafts } from '$lib/composerDrafts';
 import type { Attachment } from '$lib/types';
 
 type Sent = { text: string; opts?: { delivery?: string } };
@@ -44,6 +45,9 @@ function press(textarea: HTMLTextAreaElement, init: KeyboardEventInit): void {
 beforeEach(() => {
   stubFetch();
   localStorage.clear();
+  // Each test unmounts its box (the preload does), and an unmounted box keeps
+  // what it had as the chat's draft: the next box would start with it.
+  composerDrafts.clear();
   sent = [];
   app.locale = 'es';
   app.activeChatId = null;

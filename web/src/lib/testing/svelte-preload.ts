@@ -7,7 +7,15 @@
 // before.
 
 import { plugin } from 'bun';
+import { afterEach } from 'bun:test';
 import { join } from 'node:path';
+
+// A hook in the preload runs after every test of every file. A screen a test
+// mounted and never unmounted would otherwise keep its effects alive into the
+// next files and answer their `fetch` (see `svelte-client.ts`).
+afterEach(() => {
+  (globalThis as any).__blazerUnmountAll?.();
+});
 import { compile, compileModule } from 'svelte/compiler';
 
 /** Svelte's module compiler wants plain JS: the TS types come off first. */
