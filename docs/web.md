@@ -4,8 +4,11 @@
 memory and the same projects as the terminal, with a chat, a canvas, a code
 runner, the coder jobs and the settings that used to live only in config files.
 It is a SvelteKit app built as one page (`web/`, served from `web/build`, or
-whatever `[server] web_dir` names), so there is **one URL**: the state lives in
-the tab, not in the address.
+whatever `[server] web_dir` names), and every screen has an address of its own:
+`/chat/<id>`, `/coder/<job>`, `/coder/remote/<id>` and `/ajustes/<section>`
+(`web/src/lib/routes.ts`), so a reload comes back where you were and a screen
+can be linked to. The root, `/`, is the way in: it opens the conversation you
+had open and never stays in the address bar.
 
 This page is the map: how to get in, what is on the screen, what each Settings
 section does, and what the web chat can and cannot do.
@@ -76,7 +79,7 @@ the app strips the query from the address bar once it has read it.
 
 ## Settings
 
-One modal, eighteen sections in four groups. Most of them write to the
+One modal, nineteen sections in four groups. Most of them write to the
 **server**, so what you change here is what the other clients see; the few that
 are this browser's own say so below.
 
@@ -85,6 +88,7 @@ are this browser's own say so below.
 | Personal | **General** | Theme and language of this browser |
 | Personal | **Commit signature** | Whether commits Blazer makes carry Blazer as author with you as co-author, or only your name |
 | Personal | **Notifications** | Browser notifications when a session needs you or finishes a turn |
+| Personal | **Personalización** | Who you are and how you want to be answered — nickname, occupation, instructions, about you, and four tone axes (warmth, enthusiasm, emoji, structure). It goes into the prompt of every conversation, from its next turn |
 | Personal | **Diseño** | Accent colour, where the model is chosen, the shape of the answers, text size |
 | Personal | **Memoria** | The server's memory files by scope: read, edit, delete |
 | Personal | **Skills** | Whether the agent may use its skills at all, and the list it has |
@@ -120,9 +124,14 @@ What the settings write, and where:
 All of them live in `~/.blazer` on the server, or wherever `BLAZER_HOME` points;
 most have a `BLAZER_*_FILE` variable of their own. What the browser keeps for itself is
 the connection (server URL and token), the language, the design preferences, the
-draft and list of chats, the notifications switch, and the chat's permission mode
-(`blazer.chatMode`). The theme is the exception: it is not saved, and a reload
-brings dark back.
+draft and list of chats, the notifications switch, and the theme. The theme is
+saved like the rest of them: a reload brings back the one you chose.
+
+The chat's permission mode and its model-provider pair are not the browser's.
+Since lote 192 the server stores them with the conversation
+(`GET`/`POST /api/sessions/<id>/prefs`), so the same chat opens in the same mode
+on the phone; the tab only keeps a cache of the last answer it saw, to paint
+something before the server replies.
 
 A conversation starts in **`auto`**, the mode the terminal calls by that name
 ([`permissions.md`](permissions.md)): the chat's tools run inside the runner's
@@ -200,8 +209,6 @@ own ledger in minutes, with surface `server`.
 
 ## What it does not do yet
 
-- **No addressable screens.** A reload comes back to the last Settings section
-  and the last conversation; nothing can be linked to.
 - **A provider's key or endpoint cannot be changed after it is created.** The
   key field exists only in the form that adds a provider; the AI config designer
   is the other way in.
