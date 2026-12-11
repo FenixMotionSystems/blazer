@@ -3294,6 +3294,7 @@ impl ToolType {
                             "global",
                             "platform",
                             "project",
+                            "workspace",
                             "shared"
                         ],
                         "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. `project` is this project's memory: a server-managed session calls the same folder `workspace`, and both names keep working. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes. A fourth scope, 'shared', is the project's memory on the server and exists only when this folder is linked to a server project: it does not replace 'project', it extends it to the web and to every other linked machine, so a note that must be seen there goes to 'shared' and one that belongs to this machine stays in 'project'."
@@ -4808,7 +4809,7 @@ impl ToolType {
             Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
             Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str, image_path?: str",
-          Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, provider?: str, model?: str, reasoning_effort?: none|minimal|low|medium|high|xhigh|max, context?: str, name?: str",
+          Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, profile?: str, provider?: str, model?: str, reasoning_effort?: none|minimal|low|medium|high|xhigh|max, context?: str, name?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
@@ -5718,6 +5719,12 @@ mod tests {
         // DA6 (30-11) adds one more, last and apart: `shared` is the project's
         // memory on the server, and the design asks the linked TUI to write
         // there as well as read, so the schema has to let the model pick it.
+        //
+        // Lote 204: `workspace` joins them, right after `project`, because the
+        // description promises it. It is the server-managed session's spelling
+        // of the same folder (`resolve_scope_dir` answers both), so a model
+        // that reads «both names keep working» and sends `workspace` has to be
+        // allowed to, not refused by the list it just read.
         let values: Vec<&str> = schema["properties"]["scope"]["enum"]
             .as_array()
             .expect("the scope has an enum")
@@ -5726,9 +5733,10 @@ mod tests {
             .collect();
         assert_eq!(
             values,
-            vec!["global", "platform", "project", "shared"],
-            "the schema offers the three local levels and, after them, the \
-             project's memory on the server"
+            vec!["global", "platform", "project", "workspace", "shared"],
+            "the schema offers the three local levels, the spelling a \
+             server-managed session uses for one of them, and the project's \
+             memory on the server"
         );
 
         for needle in [
