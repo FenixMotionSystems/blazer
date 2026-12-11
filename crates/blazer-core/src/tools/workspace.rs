@@ -1165,6 +1165,21 @@ async fn run_workspace_exec(
 
     let manifest = parse_workspace_manifest(manifest)?;
 
+    // The runner's jail is the web chat's executor, and behind it there is no
+    // local path: the server has no shell of its own (AGENTS.md), and inside its
+    // container bwrap cannot build the jail either. A web surface whose
+    // manifest carries no runner is a chat whose executor is off or down, and
+    // the answer says that instead of running the command here and failing
+    // later for an unrelated reason (decision of 11-12, question 22.1).
+    if manifest.is_web_surface() {
+        return Err(anyhow::anyhow!(
+            "The sandboxed executor (blazer-runner) is down: the web chat has no shell of its own \
+             and runs nothing outside the runner's jail, so nothing was executed. Tell the person; \
+             if this server has a supervisor for it, the runner can be brought back from the \
+             server's pieces."
+        ));
+    }
+
     // Ensure infrastructure directories exist before sandbox mounts them
     fs::create_dir_all(&manifest.attachments_dir).await?;
     fs::create_dir_all(&manifest.artifacts_dir).await?;
@@ -1713,6 +1728,51 @@ mod tests {
         assert!(
             notes.contains("mv scratch/* ."),
             "the notes say how to put the files back, got: {notes}"
+        );
+    }
+
+    /// Decision of 11-12, question 22.1: on the web surface the runner's jail is
+    /// the executor, and there is no local path — the server has no shell of its
+    /// own (AGENTS.md), and inside its container bwrap cannot build the jail
+    /// anyway. With no runner in the manifest the answer is a refusal that says
+    /// so, instead of a command that fails later for an unrelated reason.
+    #[tokio::test]
+    async fn the_web_chat_refuses_to_run_without_its_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["repo", "scratch", "artifacts", "logs", "attachments"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "workspace": {
+                "root": dir.path(),
+                "repoDir": dir.path().join("repo"),
+                "attachmentsDir": dir.path().join("attachments"),
+                "artifactsDir": dir.path().join("artifacts"),
+                "scratchDir": dir.path().join("scratch"),
+                "logsDir": dir.path().join("logs"),
+            }
+        })
+        .to_string();
+
+        let error = execute(
+            &serde_json::json!({ "command": "echo hi" }),
+            Some(&manifest),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the web chat has no local executor to fall back to");
+        let message = error.to_string();
+        assert!(message.contains("blazer-runner"), "{message}");
+        assert!(
+            message.contains("down"),
+            "it says the executor is down: {message}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("logs")).unwrap().count(),
+            0,
+            "nothing ran and nothing was recorded"
         );
     }
 }

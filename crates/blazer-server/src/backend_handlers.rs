@@ -486,11 +486,17 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
 
     axum::Json(serde_json::json!({
         "chat":        true,
-        // The coder lane is the runner sidecar, not a constant (batch 125,
-        // item 6): without `BLAZER_RUNNER_URL` there is nowhere to clone, jail
-        // or run a job, and `launch_coder_job` refuses. Saying `true` here made
-        // the web offer a form that could only fail.
-        "coder":       crate::runner::runner_base_url().is_some(),
+        // The coder lane is the runner, and this old field is read from the
+        // runner's own row (decision of 11-12, question 22.1): a runner that is
+        // configured but does not answer is not a lane anybody can use, and
+        // saying `true` beside a row that says «caída» offered a form that could
+        // only fail. A build without a runner has no row on, so no lane.
+        "coder":       state
+            .pieces
+            .snapshot()
+            .iter()
+            .find(|piece| piece.id == "runner")
+            .is_some_and(|piece| piece.state == crate::pieces::PieceState::On),
         "fim":         true,
         "vision":      vision.config.vision_supported_for_active_model(),
         "webSearch":   state.backend.allow_outbound_api()
@@ -2403,12 +2409,22 @@ mod diagnostics_tests {
         let _ = std::fs::remove_file(&routes_path);
     }
 
-    /// Batch 125, item 6: `caps.coder` was a hard-coded `true`, so a server with
-    /// no runner advertised the lane and then failed at launch. The real
-    /// requirement is `BLAZER_RUNNER_URL` — the sidecar that clones, jails and
-    /// runs the job (coder.rs) — and the capability says so now.
+    /// Decision of 11-12, question 22.1: the old `coder` field is read from the
+    /// runner's row, so it cannot say «yes» while that row says «caída». A
+    /// runner that is configured and does not answer is not a lane anybody can
+    /// use, and a web chat that believes otherwise offers a form that can only
+    /// fail.
+    ///
+    /// It takes over from `the_coder_lane_follows_the_runner_and_is_not_a_constant`
+    /// (batch 125, item 6), which had already taken `coder` from a hard-coded
+    /// `true` to `BLAZER_RUNNER_URL`. That was the same requirement measured by
+    /// the wrong thing —an address that is set is not a runner that answers—,
+    /// so the three states it could not tell apart are here: no address, an
+    /// address that answers nothing, and one that answers.
     #[tokio::test]
-    async fn the_coder_lane_follows_the_runner_and_is_not_a_constant() {
+    async fn the_old_coder_field_follows_the_runner_row() {
+        use serde_json::json;
+
         let _guard = env_lock().lock().unwrap();
         let worktrees = unique_temp_path("capabilities-coder");
         std::fs::create_dir_all(&worktrees).unwrap();
@@ -2418,27 +2434,66 @@ mod diagnostics_tests {
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+        let _runner_env = EnvOverride::value("BLAZER_RUNNER_URL", None);
         let state = crate::project_root_tests::test_state_with_worktrees_dir(&worktrees);
 
-        {
-            let _runner = EnvOverride::value("BLAZER_RUNNER_URL", None);
-            let body = capabilities_body(&state).await;
-            assert_eq!(
-                body["coder"],
-                serde_json::json!(false),
-                "a server with no runner cannot run a coder job: {body}"
-            );
-        }
-        {
-            let _runner = EnvOverride::value("BLAZER_RUNNER_URL", Some("http://runner:5100"));
-            let body = capabilities_body(&state).await;
-            assert_eq!(
-                body["coder"],
-                serde_json::json!(true),
-                "a server with a runner runs coder jobs: {body}"
-            );
-        }
+        // No address: nothing to use, and nobody has been asked yet.
+        let body = capabilities_body(&state).await;
+        assert_eq!(body["coder"], json!(false), "{body}");
 
+        // An address that does not answer is a runner that is down. The row
+        // says so, and the old field says the same.
+        let _dead = EnvOverride::value("BLAZER_RUNNER_URL", Some("http://127.0.0.1:1"));
+        state
+            .pieces
+            .refresh(&reqwest::Client::new(), tokio::time::Instant::now())
+            .await;
+        let body = capabilities_body(&state).await;
+        let row = body["pieces"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == "runner"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no runner row: {body}"));
+        assert_eq!(row["state"], json!("broken"), "{body}");
+        assert_eq!(
+            body["coder"],
+            json!(false),
+            "the piece says caída and the old field says there is a coder lane: {body}"
+        );
+
+        // And a runner that answers is a lane in both places.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = r#"{"ok":true,"version":"9.9.9","api":1}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let _alive = EnvOverride::value("BLAZER_RUNNER_URL", Some(address.as_str()));
+        state
+            .pieces
+            .refresh(&reqwest::Client::new(), tokio::time::Instant::now())
+            .await;
+        let body = capabilities_body(&state).await;
+        let row = body["pieces"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == "runner"))
+            .cloned()
+            .unwrap();
+        assert_eq!(row["state"], json!("on"), "{body}");
+        assert_eq!(body["coder"], json!(true), "{body}");
+
+        drop(_alive);
+        drop(_dead);
         let _ = std::fs::remove_dir_all(&worktrees);
         let _ = std::fs::remove_file(&providers_path);
         let _ = std::fs::remove_file(&auth_path);
