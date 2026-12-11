@@ -110,6 +110,12 @@
   function modelContext(modelId: string): number | undefined {
     return candidateModels.find((m) => m.id === modelId)?.context;
   }
+
+  /** Nobody describes this model (lote 195): the server said so, and the
+   *  option carries the marker instead of presenting the guess as a fact. */
+  function isUntyped(modelId: string): boolean {
+    return (providerData.untypedModels ?? []).includes(modelId);
+  }
 </script>
 
 <div class="mp-wrap">
@@ -117,10 +123,13 @@
     <div class="select-wrap">
       <Dropdown
         options={[
-          ...displayModels.map(model => ({
-            value: model,
-            label: modelContext(model) ? `${model} (${(modelContext(model)! / 1000).toFixed(0)}k)` : model
-          })),
+          ...displayModels.map((model) => {
+            const context = modelContext(model);
+            const base = context ? `${model} (${(context / 1000).toFixed(0)}k)` : model;
+            // 195: a model nobody describes is offered here (it probably
+            // chats) and the option says the type is a guess.
+            return { value: model, label: isUntyped(model) ? `${base} · ${copy.untypedModelBadge}` : base };
+          }),
           { value: CUSTOM, label: copy.custom }
         ]}
         value={selectValue}

@@ -33,6 +33,7 @@ interface ProviderShape {
   contextIsDefault?: boolean;
   modelPricing?: Record<string, { input?: number; output?: number }>;
   modelTypes?: Record<string, string>;
+  untypedModels?: string[];
   modelMetadataSource?: Record<string, string>;
   modelReasoningEfforts?: Record<string, string>;
   activeModel?: string;
@@ -214,5 +215,32 @@ describe('lo que dicen los datos del modelo', () => {
     for (const cap of answers) {
       expect(html).toContain(`data-capability="${cap}"`);
     }
+  });
+});
+
+// 195: el servidor dice qué ids no describe nadie. Se quedan en la lista de
+// chat —esconder uno que probablemente charle es peor— y la fila lo dice en
+// vez de presentar la suposición como un hecho. El nombre no manda: un id que
+// suena a transcripción sigue estando ahí, porque lo que falta es justo la
+// palabra que el nombre finge tener.
+describe('el modelo que nadie describe', () => {
+  beforeEach(() => {
+    stubFetch();
+    modelUi.modalOpen = false;
+  });
+
+  test('sale en el chat marcado, aunque su nombre suene a otra cosa', () => {
+    const html = openWith([
+      homeBox({
+        models: ['qwen4-35b-a3b', 'acme/whisper-mini'],
+        // The endpoint serves it: a row it says it does not serve is another
+        // rule, not this one.
+        servedModels: ['qwen4-35b-a3b', 'acme/whisper-mini'],
+        modelTypes: { 'qwen4-35b-a3b': 'chat' },
+        untypedModels: ['acme/whisper-mini'],
+      }),
+    ]);
+    expect(html).toContain('data-model-row="acme/whisper-mini"');
+    expect(html).toContain('tipo desconocido');
   });
 });

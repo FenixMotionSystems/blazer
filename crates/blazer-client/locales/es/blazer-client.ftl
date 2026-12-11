@@ -602,6 +602,16 @@ model-picker-direct-title = Modelos directos
 model-picker-fetch-models-error = No se pudieron consultar modelos: { $error }
 model-picker-configure-provider-first = Configura primero el provider: { $error }
 model-picker-no-matching-models = No hay modelos que coincidan con el filtro actual.
+# Lote 195: cada selector ofrece los modelos de su tipo. Un modelo que nadie
+# describe sale en el de chat, marcado, en vez de esconderse.
+model-picker-kind-unknown = tipo desconocido
+model-picker-hidden-by-kind = { $count } de otro tipo · Ctrl+A los enseña
+model-kind-chat = chat
+model-kind-image = imagen
+model-kind-video = vídeo
+model-kind-speech = voz
+model-kind-embedding = embeddings
+model-kind-transcription = transcripción
 
 # ==============================================================================
 # Input area
@@ -2538,6 +2548,8 @@ picker-hint-another-model = otro modelo
 picker-hint-add-from-fal = añadir de fal
 picker-hint-as-default = por defecto
 picker-hint-space = Espacio
+# Lote 195: la tecla que destapa los modelos de otro tipo en el selector.
+picker-hint-all-kinds = todos
 task-models-title = Modelos por tarea
 # El título de la caja de filtro de los selectores y del registry de MCP.
 picker-filter = Filtrar

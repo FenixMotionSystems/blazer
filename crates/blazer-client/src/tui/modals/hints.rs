@@ -145,6 +145,9 @@ pub mod label {
     pub const ADD_FROM_FAL: &str = "picker-hint-add-from-fal";
     pub const AS_DEFAULT: &str = "picker-hint-as-default";
     pub const SPACE: &str = "picker-hint-space";
+    /// Lote 195: the key that offers the models of every kind, the way out
+    /// when the type a selector resolved is not the one the person wants.
+    pub const ALL_KINDS: &str = "picker-hint-all-kinds";
     /// `/help`'s own four: they were already in the catalogue (lote 59) and
     /// they say what the help answers, which is not quite what a picker does.
     pub const HELP_MOVE: &str = "help-hint-move";
@@ -186,6 +189,7 @@ pub mod label {
         ADD_FROM_FAL,
         AS_DEFAULT,
         SPACE,
+        ALL_KINDS,
         HELP_MOVE,
         HELP_DETAIL,
         HELP_RUN,

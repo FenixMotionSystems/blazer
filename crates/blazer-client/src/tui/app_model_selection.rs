@@ -5,9 +5,14 @@ impl App {
     pub(super) fn refilter_model_picker(modal: &mut ModelPickerModal) {
         let filter = modal.filter.trim();
         modal.regex_error = None;
+        // The kind comes first: a selector offers its own models and, in chat,
+        // the ones nobody describes (lote 195). The text filter then narrows
+        // what is offered; it can never bring back a kind this selector does
+        // not serve.
+        let offered = modal.offered_indices();
 
         if filter.is_empty() {
-            modal.filtered_indices = (0..modal.all_models.len()).collect();
+            modal.filtered_indices = offered;
         } else {
             let regexes = filter
                 .split_whitespace()
@@ -16,11 +21,9 @@ impl App {
 
             match regexes {
                 Ok(regexes) => {
-                    modal.filtered_indices = modal
-                        .all_models
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, model)| {
+                    modal.filtered_indices = offered
+                        .into_iter()
+                        .filter(|idx| {
                             // Either spelling finds it: people type `k2p7` as
                             // often as they type "Kimi".
                             let label = modal
@@ -29,11 +32,11 @@ impl App {
                                 .and_then(Option::as_ref)
                                 .map(String::as_str)
                                 .unwrap_or("");
+                            let model = &modal.all_models[*idx];
                             regexes
                                 .iter()
                                 .all(|regex| regex.is_match(model) || regex.is_match(label))
                         })
-                        .map(|(idx, _)| idx)
                         .collect();
                 }
                 Err(error) => {
@@ -50,6 +53,19 @@ impl App {
             modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
             modal.scroll = modal.scroll.min(modal.selected);
         }
+    }
+
+    /// Ctrl+A in the model picker: offer every kind, or go back to the ones
+    /// this selector serves. The way out when the resolved kind is wrong — a
+    /// provider that declares nothing, a model newer than every table.
+    pub(super) fn toggle_model_picker_kinds(&mut self) -> bool {
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.show_all = !modal.show_all;
+        Self::refilter_model_picker(modal);
+        show_first_match(&mut modal.selected, &mut modal.scroll);
+        true
     }
 
     pub(super) fn update_model_picker_filter(

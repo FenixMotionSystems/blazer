@@ -1036,6 +1036,22 @@ impl ModelKind {
         });
         only_audio.then_some(Self::Transcription)
     }
+
+    /// Whether a selector of this kind may offer a model whose kind is
+    /// `model` (lote 195).
+    ///
+    /// A selector offers its own kind and nothing else. The one exception is
+    /// deliberate: `None` is «nobody describes this model», and the chat
+    /// selector is where it is still offered — marked «unknown type» — because
+    /// a model newer than every table is exactly the one a person is looking
+    /// for, and hiding it from every list at once is worse than offering a
+    /// guess the row admits to.
+    pub fn offers(self, model: Option<Self>) -> bool {
+        match model {
+            Some(kind) => kind == self,
+            None => self == Self::Chat,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -12619,5 +12635,40 @@ mod config_path_barrier_tests {
         assert!(message.contains("Provider disabled"), "{message}");
         assert!(message.contains("Settings → Providers"), "{message}");
         assert!(message.contains("expired"), "{message}");
+    }
+}
+
+/// The reparto: which models a selector of one kind may offer (lote 195).
+#[cfg(test)]
+mod model_kind_offer_tests {
+    use super::ModelKind;
+
+    // A selector offers its own kind and nothing else. The one exception is
+    // deliberate: a model nobody describes has no kind to hide it behind, and
+    // the chat picker is where a person can still find it — marked «unknown
+    // type» — instead of vanishing from every list at once (encargo 195).
+    #[test]
+    fn a_selector_offers_its_own_kind_and_only_chat_keeps_the_unknown() {
+        assert!(ModelKind::Chat.offers(Some(ModelKind::Chat)));
+        assert!(
+            ModelKind::Chat.offers(None),
+            "an unknown model is offered by chat, marked"
+        );
+        assert!(
+            !ModelKind::Transcription.offers(None),
+            "unknown is not the ear's business"
+        );
+        assert!(!ModelKind::Transcription.offers(Some(ModelKind::Chat)));
+        assert!(ModelKind::Transcription.offers(Some(ModelKind::Transcription)));
+        assert!(ModelKind::Image.offers(Some(ModelKind::Image)));
+        assert!(
+            !ModelKind::Image.offers(Some(ModelKind::Video)),
+            "a painter is not a camera"
+        );
+        assert!(ModelKind::Embedding.offers(Some(ModelKind::Embedding)));
+        assert!(
+            !ModelKind::Speech.offers(Some(ModelKind::Transcription)),
+            "a voice does not listen"
+        );
     }
 }

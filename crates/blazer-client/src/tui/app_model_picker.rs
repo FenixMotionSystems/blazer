@@ -4,6 +4,28 @@ use super::app_selector_inbox::SelectorOutcome;
 
 use blazer_common::llm::{fetch_openai_compat_model_listing, load_direct_provider_catalog_shared};
 
+/// The kind of a model from what somebody declared about it (lote 195):
+/// `None` only when the declaration says nothing at all.
+///
+/// `ModelKind::from_declared_modalities` answers `None` for «text in, text
+/// out» on purpose — that is the normal chat case and needs no announcement —
+/// but it IS a declaration, and reading it as «nobody describes this model»
+/// would badge every model that chats. An empty list is still «nothing
+/// declared», as everywhere else.
+pub(super) fn kind_from_declared(
+    inputs: Option<&[String]>,
+    outputs: Option<&[String]>,
+) -> Option<blazer_common::llm::ModelKind> {
+    let said = |list: Option<&[String]>| list.is_some_and(|names| !names.is_empty());
+    if !said(inputs) && !said(outputs) {
+        return None;
+    }
+    Some(
+        blazer_common::llm::ModelKind::from_declared_modalities(inputs, outputs)
+            .unwrap_or(blazer_common::llm::ModelKind::Chat),
+    )
+}
+
 /// Whether the catalogue entry has anything to say about `model`: it lists it,
 /// or it carries a per-model fact for it.
 fn entry_knows_model(entry: &blazer_common::llm::DirectProviderCatalogEntry, model: &str) -> bool {
@@ -119,7 +141,9 @@ impl App {
             .0
             .or_else(|| provider.active_model.clone())
             .or_else(|| state.active_model.clone());
-        Some(self.open_model_picker_modal(
+        Some(self.open_model_picker_modal_of_kind(
+            blazer_common::llm::ModelKind::Chat,
+            Some(provider_id),
             title,
             subtitle,
             provider.models.clone(),
@@ -284,34 +308,143 @@ impl App {
         models: Vec<String>,
         current_model: Option<String>,
     ) -> String {
+        self.open_model_picker_modal_of_kind(
+            blazer_common::llm::ModelKind::Chat,
+            None,
+            title,
+            subtitle,
+            models,
+            current_model,
+        )
+    }
+
+    /// The same picker, for one kind of model (lote 195): `/model` and the
+    /// agents chat, the generation tiers paint and film, the ear listens.
+    /// `provider_id` is which provider the list came from, so the kinds are the
+    /// ones that provider resolved; `None` lets server mode answer for the
+    /// session's provider.
+    pub(super) fn open_model_picker_modal_of_kind(
+        &mut self,
+        kind: blazer_common::llm::ModelKind,
+        provider_id: Option<&str>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        models: Vec<String>,
+        current_model: Option<String>,
+    ) -> String {
         if models.is_empty() {
             return i18n::t_simple(&self.lang, "model-picker-no-models").into();
         }
 
-        let selected = current_model
-            .as_ref()
-            .and_then(|current| models.iter().position(|model| model == current))
-            .unwrap_or(0);
-
         let model_labels = Self::catalog_model_labels(&models);
-        self.modal = Some(AppModal::ModelPicker(ModelPickerModal {
+        let model_capabilities = self.catalog_model_capabilities(&models);
+        let model_kinds = self.model_kinds_for(provider_id, &models);
+        let mut modal = ModelPickerModal {
             title: title.into(),
             subtitle: subtitle.into(),
             all_models: models.clone(),
             model_labels,
-            model_capabilities: self.catalog_model_capabilities(&models),
-            filtered_indices: (0..models.len()).collect(),
+            model_capabilities,
+            kind,
+            model_kinds,
+            show_all: false,
+            filtered_indices: Vec::new(),
             filter: String::new(),
             regex_error: None,
-            selected,
+            selected: 0,
             scroll: 0,
             target: super::modals::PickerTarget::Active,
-        }));
+        };
+        // Only what this selector serves is offered, so the highlight starts
+        // where the current model is IN THAT LIST — the model in force may be
+        // one of a kind this picker hides, and then the first row is the
+        // honest start.
+        modal.filtered_indices = modal.offered_indices();
+        let selected = current_model
+            .as_deref()
+            .and_then(|current| {
+                modal
+                    .filtered_indices
+                    .iter()
+                    .position(|idx| modal.all_models.get(*idx).is_some_and(|m| m == current))
+            })
+            .unwrap_or(0);
+        modal.selected = selected;
+        self.modal = Some(AppModal::ModelPicker(modal));
         self.modal_scroll = 0;
         // Nothing for the chat: the picker's own border already says how to
         // use it, and «Selector de modelos abierto…» on every `/model` was
         // noise in the conversation (lote 70). The choice says its outcome.
         String::new()
+    }
+
+    /// The kind of each id of a list, as this surface can know it (lote 195).
+    ///
+    /// `None` means nobody describes the model: no hand-written kind, no
+    /// catalogue entry that states one, nothing the provider declared. Server
+    /// mode reads the table the server resolved (`modelTypes`, `untypedModels`)
+    /// — the same one the web reads, so the two surfaces cannot disagree.
+    /// Direct mode resolves it here, with the one rule (`ModelKind::
+    /// from_declared_modalities`) over this provider's catalogue entry and what
+    /// its own `/models` declared.
+    pub(super) fn model_kinds_for(
+        &self,
+        provider_id: Option<&str>,
+        models: &[String],
+    ) -> Vec<Option<blazer_common::llm::ModelKind>> {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let provider_id = provider_id
+                .map(str::to_string)
+                .or_else(|| self.session_model_pair().1);
+            let provider = provider_id.as_deref().and_then(|id| {
+                self.server_backend_state
+                    .as_ref()?
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == id)
+            });
+            return models
+                .iter()
+                .map(|model| {
+                    let provider = provider?;
+                    if provider.untyped_models.iter().any(|known| known == model) {
+                        return None;
+                    }
+                    provider.model_types.get(model).copied()
+                })
+                .collect();
+        }
+
+        // Direct mode: the catalogue entry of THIS endpoint (a hand-written
+        // `providers.json` is the person's word and it is the catalogue), then
+        // what the endpoint declared on its own `/models`.
+        let cwd = std::env::current_dir().ok();
+        let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
+        let connection = self.session_connection_snapshot();
+        let provider_id = Self::current_client_direct_provider_id_for(&connection)
+            .map(|id| blazer_common::models_dev::normalize_provider_id(&id).to_string());
+        let endpoint = connection.base_url.clone().unwrap_or_default();
+        let own_entry = provider_id
+            .as_deref()
+            .and_then(|id| catalog.iter().find(|entry| entry.id == id))
+            .or_else(|| {
+                catalog
+                    .iter()
+                    .find(|entry| super::app_slots::same_endpoint(&entry.base_url, &endpoint))
+            });
+        let declared = self.connection_snapshot.declared_model_facts();
+        models
+            .iter()
+            .map(|model| {
+                let inputs = own_entry
+                    .and_then(|entry| entry.model_input_modalities.get(model).cloned())
+                    .or_else(|| declared.model_input_modalities.get(model).cloned());
+                let outputs = own_entry
+                    .and_then(|entry| entry.model_output_modalities.get(model).cloned())
+                    .or_else(|| declared.model_output_modalities.get(model).cloned());
+                kind_from_declared(inputs.as_deref(), outputs.as_deref())
+            })
+            .collect()
     }
 
     /// The provider config `/model` asks for its list, in direct mode.
@@ -1651,5 +1784,170 @@ mod tests {
             !body.to_string().contains("does not accept video"),
             "and never as the note that drops the file: {body}"
         );
+    }
+}
+
+/// Lote 195: each selector offers the models of its own kind.
+#[cfg(test)]
+mod reparto_por_tipo_tests {
+    use super::*;
+
+    /// A model that talks, one that paints, one that listens and one nobody
+    /// describes. The chat picker offers the talker and the mystery model; the
+    /// second one is marked «unknown type» instead of being hidden, because a
+    /// model newer than every table probably chats.
+    #[test]
+    fn the_chat_picker_offers_chat_and_the_unknown_ones_and_says_the_count() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        let models = vec![
+            "talker".to_string(),
+            "painter".to_string(),
+            "whisper".to_string(),
+            "mystery".to_string(),
+        ];
+        app.open_model_picker_modal_of_kind(
+            blazer_common::llm::ModelKind::Chat,
+            None,
+            "Modelos",
+            "",
+            models.clone(),
+            None,
+        );
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_mut() else {
+            panic!("the picker did not open");
+        };
+        // The catalogue cannot describe these ids, so their kinds are stated
+        // here: the same table `model_kinds_for` fills.
+        modal.model_kinds = vec![
+            Some(blazer_common::llm::ModelKind::Chat),
+            Some(blazer_common::llm::ModelKind::Image),
+            Some(blazer_common::llm::ModelKind::Transcription),
+            None,
+        ];
+        App::refilter_model_picker(modal);
+
+        assert_eq!(
+            modal.filtered_indices,
+            vec![0, 3],
+            "chat and the unknown model, never the painter or the ear"
+        );
+        assert_eq!(modal.hidden_by_kind(), 2);
+    }
+
+    /// The painter is the image selector's business and nobody else's; the
+    /// model nobody describes is offered by no selector but chat's.
+    #[test]
+    fn an_image_picker_offers_only_image_models() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.open_model_picker_modal_of_kind(
+            blazer_common::llm::ModelKind::Image,
+            None,
+            "Pintar",
+            "",
+            vec!["talker".into(), "painter".into(), "mystery".into()],
+            None,
+        );
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_mut() else {
+            panic!("the picker did not open");
+        };
+        modal.model_kinds = vec![
+            Some(blazer_common::llm::ModelKind::Chat),
+            Some(blazer_common::llm::ModelKind::Image),
+            None,
+        ];
+        App::refilter_model_picker(modal);
+
+        assert_eq!(modal.filtered_indices, vec![1]);
+    }
+
+    /// Ctrl+A is the way out: the whole list, and the count goes away with it.
+    #[test]
+    fn ctrl_a_offers_every_kind_and_going_back_hides_them_again() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.open_model_picker_modal_of_kind(
+            blazer_common::llm::ModelKind::Chat,
+            None,
+            "Modelos",
+            "",
+            vec!["talker".into(), "painter".into(), "whisper".into()],
+            None,
+        );
+        if let Some(AppModal::ModelPicker(modal)) = app.modal.as_mut() {
+            modal.model_kinds = vec![
+                Some(blazer_common::llm::ModelKind::Chat),
+                Some(blazer_common::llm::ModelKind::Image),
+                Some(blazer_common::llm::ModelKind::Transcription),
+            ];
+            App::refilter_model_picker(modal);
+        }
+
+        assert!(app.toggle_model_picker_kinds());
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker closed");
+        };
+        assert_eq!(modal.filtered_indices, vec![0, 1, 2]);
+        assert_eq!(modal.hidden_by_kind(), 0, "nothing is hidden now");
+
+        assert!(app.toggle_model_picker_kinds());
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker closed");
+        };
+        assert_eq!(modal.filtered_indices, vec![0]);
+        assert_eq!(modal.hidden_by_kind(), 2);
+    }
+
+    /// The type a row shows, when `show_all` has to explain why it is there and
+    /// when nobody describes a model (both languages).
+    #[test]
+    fn the_unknown_type_and_every_kind_have_a_word_in_both_languages() {
+        for lang in [i18n::lang_es(), i18n::lang_en()] {
+            for key in [
+                "model-picker-kind-unknown",
+                "model-kind-chat",
+                "model-kind-image",
+                "model-kind-video",
+                "model-kind-speech",
+                "model-kind-embedding",
+                "model-kind-transcription",
+                "model-picker-hidden-by-kind",
+            ] {
+                let count = "2".to_string();
+                let said = i18n::t(&lang, key, &[("count", &count)]).to_string();
+                assert!(
+                    !said.starts_with("{missing") && !said.is_empty(),
+                    "{key} in {lang:?}: {said}"
+                );
+            }
+        }
+    }
+
+    /// The picker seed: the current model is highlighted only when the list
+    /// this selector offers holds it. A chat picker whose session model is an
+    /// image generator starts at the top instead of pointing at a hidden row.
+    #[test]
+    fn the_highlight_lands_on_the_current_model_only_when_it_is_offered() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.open_model_picker_modal_of_kind(
+            blazer_common::llm::ModelKind::Chat,
+            None,
+            "Modelos",
+            "",
+            vec!["talker".into(), "painter".into()],
+            Some("painter".into()),
+        );
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_mut() else {
+            panic!("the picker did not open");
+        };
+        modal.model_kinds = vec![
+            Some(blazer_common::llm::ModelKind::Chat),
+            Some(blazer_common::llm::ModelKind::Image),
+        ];
+        App::refilter_model_picker(modal);
+        assert_eq!(modal.filtered_indices, vec![0], "only the talker");
+        assert_eq!(modal.selected, 0, "a hidden model is not highlighted");
     }
 }

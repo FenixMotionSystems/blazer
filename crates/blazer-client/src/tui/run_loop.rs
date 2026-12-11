@@ -2695,6 +2695,19 @@ where
                                     needs_redraw = true;
                                     continue;
                                 }
+                                (KeyCode::Char('a' | 'A'), KeyModifiers::CONTROL) => {
+                                    // Ctrl+A in the model picker offers every
+                                    // kind of model, or goes back to the ones
+                                    // this selector serves (lote 195). A
+                                    // modifier, because a bare letter types
+                                    // into the filter box, and only while the
+                                    // picker is open: everywhere else the key
+                                    // keeps whatever it meant.
+                                    if app.toggle_model_picker_kinds() {
+                                        needs_redraw = true;
+                                        continue;
+                                    }
+                                }
                                 (KeyCode::Char('k' | 'K'), KeyModifiers::CONTROL) => {
                                     // Ctrl+K edits the API key of the selected provider.
                                     // Uses a modifier so bare letters stay free for the

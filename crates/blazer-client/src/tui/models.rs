@@ -499,6 +499,14 @@ pub struct BlazerClientTomlConnection {
     /// See `blazer_common::llm::declared_input_modalities`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_input_modalities: BTreeMap<String, Vec<String>>,
+    /// What the same `/models` declared each model produces (`text`, `image`,
+    /// `video`, `audio`), for the models the catalogue does not describe. The
+    /// server has kept this side since `7efd91bd`; the client dropped it, so a
+    /// direct connection could not tell an image generator from a chat model
+    /// after a restart and the reparto por tipo had nothing to go on (lote
+    /// 195).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_output_modalities: BTreeMap<String, Vec<String>>,
     /// Per-model native tool calling, from the endpoint's `supported_parameters`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_tool_call: BTreeMap<String, bool>,
@@ -529,7 +537,7 @@ impl BlazerClientTomlConnection {
         blazer_common::llm::DeclaredModelFacts {
             model_vision_support: BTreeMap::new(),
             model_input_modalities: self.model_input_modalities.clone(),
-            model_output_modalities: BTreeMap::new(),
+            model_output_modalities: self.model_output_modalities.clone(),
             model_tool_call: self.model_tool_call.clone(),
             model_reasoning_support: self.model_reasoning_support.clone(),
         }
@@ -544,6 +552,8 @@ impl BlazerClientTomlConnection {
     pub fn absorb_declared_models(&mut self, facts: &blazer_common::llm::DeclaredModelFacts) {
         self.model_input_modalities
             .extend(facts.model_input_modalities.clone());
+        self.model_output_modalities
+            .extend(facts.model_output_modalities.clone());
         self.model_tool_call.extend(facts.model_tool_call.clone());
         self.model_reasoning_support
             .extend(facts.model_reasoning_support.clone());
@@ -596,10 +606,21 @@ pub struct ServerBackendProviderView {
     /// catalogue keeps deciding then.
     #[serde(default)]
     pub model_effort_values: BTreeMap<String, Vec<String>>,
+    /// What the server resolved each model to be (`BackendProviderView.model_types`,
+    /// JSON key `modelTypes`): chat, image, video, speech, embedding,
+    /// transcription. The pickers offer a list of one kind, and the server has
+    /// already done the work of merging the person's word, the catalogue and
+    /// the provider's declaration — a second table here would drift (lote 195).
+    #[serde(default)]
+    pub model_types: BTreeMap<String, blazer_common::llm::ModelKind>,
+    /// The ids of `models` nobody describes (JSON key `untypedModels`). They
+    /// stay in the chat list and are marked «unknown type»; every other
+    /// selector leaves them out rather than guess (lote 195).
+    #[serde(default)]
+    pub untyped_models: Vec<String>,
     /// True when the provider's ACTIVE model supports vision.
     #[serde(default)]
-    pub vision_supported: bool,
-    /// True when ANY of the provider's models supports vision — used to filter the
+    pub vision_supported: bool,    /// True when ANY of the provider's models supports vision — used to filter the
     /// vision-route provider picker to vision-capable providers only.
     #[serde(default)]
     pub vision_capable: bool,
@@ -1538,5 +1559,50 @@ mod shipped_client_example {
                  (uncommenting the example's own suggestions fails to parse): {e}"
             ),
         }
+    }
+}
+
+/// Lote 195: el reparto por tipo necesita saber qué produce cada modelo, y en
+/// modo directo esa respuesta solo está en lo que el `/models` del endpoint
+/// declaró. Se guardaba la entrada y se tiraba la salida, así que tras un
+/// reinicio un generador de imagen volvía a parecer de chat.
+#[cfg(test)]
+mod declared_outputs_tests {
+    use super::*;
+
+    #[test]
+    fn what_the_endpoint_says_it_produces_survives_a_refresh_and_a_restart() {
+        let facts = blazer_common::llm::DeclaredModelFacts {
+            model_output_modalities: BTreeMap::from([(
+                "acme/painter-1".to_string(),
+                vec!["image".to_string(), "text".to_string()],
+            )]),
+            model_input_modalities: BTreeMap::from([(
+                "acme/painter-1".to_string(),
+                vec!["text".to_string()],
+            )]),
+            ..Default::default()
+        };
+
+        let mut connection = BlazerClientTomlConnection::default();
+        connection.absorb_declared_models(&facts);
+        assert_eq!(
+            connection.model_output_modalities.get("acme/painter-1"),
+            Some(&vec!["image".to_string(), "text".to_string()]),
+            "the output side is kept, so the kind can be resolved after a restart"
+        );
+
+        // Through the file, which is where a restart reads it from.
+        let toml = toml::to_string(&connection).expect("the connection writes");
+        assert!(
+            toml.contains("model_output_modalities"),
+            "the file carries it: {toml}"
+        );
+        let parsed: BlazerClientTomlConnection =
+            toml::from_str(&toml).expect("and reads back");
+        assert_eq!(
+            parsed.declared_model_facts().model_output_modalities,
+            facts.model_output_modalities
+        );
     }
 }

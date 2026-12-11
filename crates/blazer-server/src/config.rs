@@ -711,12 +711,40 @@ impl LlmConfig {
         self.model_kind_with_catalog(provider_id, model, &catalog)
     }
 
+    /// The kind somebody actually stated for `model`, or `None` when nobody
+    /// describes it (lote 195).
+    ///
+    /// `model_kind` answers `Chat` for those, and must keep doing it: a chat
+    /// list that dropped every model newer than the catalogue would hide the
+    /// one the person just added. But «chat because nothing said otherwise» and
+    /// «chat because somebody said so» are different answers, and the picker
+    /// has to tell them apart to mark the first one «unknown type» instead of
+    /// quietly presenting a guess as a fact.
+    pub fn known_model_kind(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> Option<blazer_common::llm::ModelKind> {
+        let catalog = blazer_common::cost::models_dev_catalog();
+        self.known_model_kind_with_catalog(provider_id, model, &catalog)
+    }
+
     fn model_kind_with_catalog(
         &self,
         provider_id: &str,
         model: &str,
         catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> blazer_common::llm::ModelKind {
+        self.known_model_kind_with_catalog(provider_id, model, catalog)
+            .unwrap_or(blazer_common::llm::ModelKind::Chat)
+    }
+
+    fn known_model_kind_with_catalog(
+        &self,
+        provider_id: &str,
+        model: &str,
+        catalog: &blazer_common::models_dev::IndexedCatalog,
+    ) -> Option<blazer_common::llm::ModelKind> {
         // `qwen4-35b-a3b+lora` is a chat model because `qwen4-35b-a3b` is: the
         // catalogue describes the weight, and a variant is that weight with
         // something switched on.
@@ -734,9 +762,7 @@ impl LlmConfig {
         // catalogue answer that only says «it's listed» has no opinion to
         // offer, and the provider's declaration below is better evidence.
         if resolved.source.kind != blazer_common::llm::ModelMetadataSourceKind::Default {
-            return resolved
-                .value
-                .unwrap_or(blazer_common::llm::ModelKind::Chat);
+            return resolved.value;
         }
         // The hole this fills: OpenRouter re-serves models models.dev has
         // never seen (nano-banana-3, 08-12), and every one of them used to
@@ -746,11 +772,23 @@ impl LlmConfig {
         // produces text, and «text out» alone offered it to talk.
         let inputs = self.model_value(&self.model_input_modalities, model);
         let outputs = self.model_value(&self.model_output_modalities, model);
-        blazer_common::llm::ModelKind::from_declared_modalities(
-            inputs.as_deref(),
-            outputs.as_deref(),
+        // `None` here is the honest answer for a model nobody describes, and
+        // the caller turns it into `Chat` when a list needs a kind. A model
+        // that declared anything at all is not undescribed: «text in, text out»
+        // is the normal chat case and `from_declared_modalities` rightly
+        // announces nothing for it — but it did say something, and saying
+        // «unknown» over it would badge every model that chats.
+        let declared = |list: &Option<Vec<String>>| list.as_ref().is_some_and(|names| !names.is_empty());
+        if !declared(&inputs) && !declared(&outputs) {
+            return None;
+        }
+        Some(
+            blazer_common::llm::ModelKind::from_declared_modalities(
+                inputs.as_deref(),
+                outputs.as_deref(),
+            )
+            .unwrap_or(blazer_common::llm::ModelKind::Chat),
         )
-        .unwrap_or(blazer_common::llm::ModelKind::Chat)
     }
 
     /// Every advertised model with its effective kind, for the model picker.
@@ -762,26 +800,56 @@ impl LlmConfig {
         self.model_types_with_catalog(provider_id, &catalog)
     }
 
-    /// `model_types` and `chat_models` for one provider, in a single pass.
+    /// `model_types`, `chat_models` and the ids nobody describes for one
+    /// provider, in a single pass.
     ///
-    /// Both walk the same advertised models and ask the same question of each,
-    /// so answering them separately resolved every model twice — with two
+    /// All three walk the same advertised models and ask the same question of
+    /// each, so answering them separately resolved every model twice — with two
     /// catalog lookups, on every `/api/backend`, for every provider.
+    ///
+    /// The untyped ones stay in `chat_models`: hiding a model that probably
+    /// chats is worse than offering a marked guess (encargo 195). They are the
+    /// ones the pickers badge instead of pretending to know.
     pub fn model_types_and_chat_models(
         &self,
         provider_id: &str,
-    ) -> (BTreeMap<String, blazer_common::llm::ModelKind>, Vec<String>) {
+    ) -> (
+        BTreeMap<String, blazer_common::llm::ModelKind>,
+        Vec<String>,
+        Vec<String>,
+    ) {
         let catalog = blazer_common::cost::models_dev_catalog();
+        self.model_types_and_chat_models_with_catalog(provider_id, &catalog)
+    }
+
+    fn model_types_and_chat_models_with_catalog(
+        &self,
+        provider_id: &str,
+        catalog: &blazer_common::models_dev::IndexedCatalog,
+    ) -> (
+        BTreeMap<String, blazer_common::llm::ModelKind>,
+        Vec<String>,
+        Vec<String>,
+    ) {
         let mut types = BTreeMap::new();
         let mut chat = Vec::new();
+        let mut untyped = Vec::new();
         for model in self.advertised_models() {
-            let kind = self.model_kind_with_catalog(provider_id, &model, &catalog);
-            if kind == blazer_common::llm::ModelKind::Chat {
-                chat.push(model.clone());
+            match self.known_model_kind_with_catalog(provider_id, &model, catalog) {
+                Some(kind) => {
+                    if kind == blazer_common::llm::ModelKind::Chat {
+                        chat.push(model.clone());
+                    }
+                    types.insert(model, kind);
+                }
+                None => {
+                    chat.push(model.clone());
+                    untyped.push(model.clone());
+                    types.insert(model, blazer_common::llm::ModelKind::Chat);
+                }
             }
-            types.insert(model, kind);
         }
-        (types, chat)
+        (types, chat, untyped)
     }
 
     fn model_types_with_catalog(
@@ -2460,6 +2528,69 @@ mod tests {
                 "meta/muse-ember-1.1:free".to_string()
             ],
             "the ear leaves the chat list and nothing else does"
+        );
+    }
+
+    // A model the provider serves and nobody describes — no hand-written kind,
+    // no catalogue entry that states one, no declaration — has no type to
+    // offer. It must not vanish from the chat list (it probably chats: it is
+    // new), and the surfaces need to know it is a guess so they can badge it
+    // (lote 195). `model_kind` keeps saying chat for it.
+    #[test]
+    fn a_model_nobody_describes_is_reported_as_untyped() {
+        let config = LlmConfig {
+            base_url: "https://openrouter.test/api/v1".into(),
+            model_name: Some("openai/gpt-5.4".into()),
+            models: vec![
+                "openai/gpt-5.4".into(),
+                "acme/mystery-1".into(),
+                "openai/whisper-large-v3".into(),
+            ],
+            model_input_modalities: BTreeMap::from([
+                ("openai/gpt-5.4".to_string(), vec!["text".to_string()]),
+                ("openai/whisper-large-v3".to_string(), vec!["audio".to_string()]),
+            ]),
+            model_output_modalities: BTreeMap::from([
+                ("openai/gpt-5.4".to_string(), vec!["text".to_string()]),
+                ("openai/whisper-large-v3".to_string(), vec!["text".to_string()]),
+            ]),
+            ..LlmConfig::default()
+        };
+        let indexed = blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(vec![]));
+
+        let (types, chat, untyped) =
+            config.model_types_and_chat_models_with_catalog("openrouter", &indexed);
+
+        assert_eq!(
+            untyped,
+            vec!["acme/mystery-1".to_string()],
+            "only the one nobody described"
+        );
+        assert!(
+            chat.contains(&"acme/mystery-1".to_string()),
+            "an unknown model is not hidden from chat: {chat:?}"
+        );
+        assert_eq!(
+            types.get("acme/mystery-1"),
+            Some(&blazer_common::llm::ModelKind::Chat),
+            "the kind a list shows is still chat"
+        );
+        assert!(
+            !chat.contains(&"openai/whisper-large-v3".to_string()),
+            "the one that listens leaves the chat list and is not «untyped»"
+        );
+        assert_eq!(
+            config.known_model_kind_with_catalog("openrouter", "acme/mystery-1", &indexed),
+            None
+        );
+        assert_eq!(
+            config.known_model_kind_with_catalog("openrouter", "openai/whisper-large-v3", &indexed),
+            Some(blazer_common::llm::ModelKind::Transcription)
+        );
+        assert_eq!(
+            config.model_kind_with_catalog("openrouter", "acme/mystery-1", &indexed),
+            blazer_common::llm::ModelKind::Chat,
+            "the old answer for a list stays"
         );
     }
 

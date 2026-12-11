@@ -504,6 +504,13 @@ pub struct BackendProviderView {
     /// group or badge them.
     #[serde(default)]
     pub model_types: BTreeMap<String, blazer_common::llm::ModelKind>,
+    /// The ids of `models` that nobody describes: no hand-written kind, no
+    /// catalogue entry that states one, nothing the provider declared (lote
+    /// 195). They stay in `chat_models` — a model likely to chat must not
+    /// vanish — and this is what lets a picker say «unknown type» instead of
+    /// presenting the guess as a fact.
+    #[serde(default)]
+    pub untyped_models: Vec<String>,
     pub context_size: u32,
     pub model_context_sizes: BTreeMap<String, u32>,
     /// Per-model max output tokens (user overrides + gap-filled models.dev
@@ -2517,7 +2524,8 @@ impl BackendManager {
         let views = providers
             .iter()
             .map(|(id, runtime)| {
-                let (model_types, chat_models) = runtime.config.model_types_and_chat_models(id);
+                let (model_types, chat_models, untyped_models) =
+                    runtime.config.model_types_and_chat_models(id);
                 BackendProviderView {
                     id: id.clone(),
                     label: runtime.config.display_name(id),
@@ -2529,6 +2537,7 @@ impl BackendManager {
                     served_models: served_models.get(id).cloned(),
                     chat_models,
                     model_types,
+                    untyped_models,
                     context_size: runtime.config.context_size_for_active_model(),
                     model_context_sizes: runtime.config.model_context_sizes.clone(),
                     model_output_tokens: runtime.config.model_output_tokens.clone(),
@@ -8742,6 +8751,7 @@ pub(crate) mod tests {
             served_models: None,
             chat_models: vec![],
             model_types: std::collections::BTreeMap::new(),
+            untyped_models: vec![],
             context_size: 2048,
             enabled: true,
             model_context_sizes: std::collections::BTreeMap::new(),
