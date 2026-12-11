@@ -76,6 +76,13 @@ pub struct Claims {
     pub sub: String, // username
     pub role: String,
     pub exp: i64,
+    /// Identity of this token, minted with it.
+    ///
+    /// Two sign-ins in the same second would otherwise be the same string —
+    /// same `sub`, `role` and `exp`, same signature — and revoking one (logging
+    /// out) would revoke the other. A token is its own thing.
+    #[serde(default)]
+    pub jti: String,
 }
 
 /// Outcome of resolving a bearer token / api key against the store.
@@ -220,6 +227,7 @@ pub fn issue_jwt(secret: &str, username: &str, role: &str) -> Result<(String, i6
         sub: username.to_string(),
         role: role.to_string(),
         exp,
+        jti: uuid::Uuid::new_v4().to_string(),
     };
     let token = encode(
         &Header::default(),
@@ -487,6 +495,7 @@ mod tests {
             sub: "x".into(),
             role: "admin".into(),
             exp: chrono::Utc::now().timestamp() - 3600,
+            jti: uuid::Uuid::new_v4().to_string(),
         };
         let t = encode(
             &Header::default(),
