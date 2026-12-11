@@ -37,6 +37,15 @@ pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la sa
 pub(crate) const STOPPED_BEFORE_START_MARK: &str =
     "_[Turno detenido antes de empezar: el modelo no llegó a responder. Vuelve a enviar el mensaje.]_";
 
+/// What a turn stopped while a call waited for the person's permission ends
+/// with, in the session.
+///
+/// The line the screen shows is typed (`AgentMessage::StoppedWhileAwaitingApproval`)
+/// so the TUI and the web say it in the language they are reading; the model
+/// reads this one, like the other stops it already knows.
+pub(crate) const STOPPED_WHILE_AWAITING_APPROVAL_MARK: &str =
+    "_[Turno detenido: lo paraste mientras esperaba tu permiso, así que la herramienta no se ejecutó.]_";
+
 /// What a call the stop took with it answers, in the turn's wire only.
 ///
 /// A native turn may not end in a call without a result: the next request would
@@ -633,6 +642,33 @@ impl Agent {
         let _ = self
             .event_tx
             .send(AgentMessage::TurnStopped { text: notice })
+            .await;
+    }
+
+    /// Say — in the session and on screen — that the turn was stopped while a
+    /// call waited for the person's permission.
+    ///
+    /// Nothing failed: the person stopped it. The event is typed so each surface
+    /// words it in its own language; the session keeps a mark for the model and
+    /// for the next reload.
+    async fn persist_stopped_while_awaiting_approval(&mut self, tool_name: &str) {
+        let mark = STOPPED_WHILE_AWAITING_APPROVAL_MARK.to_string();
+        let _ = self.append_session_entry(&SessionEntry::Assistant {
+            content: mark.clone(),
+            thinking: None,
+            ts: now_ts(),
+            input_tokens: None,
+            output_tokens: None,
+            model: self.model_name.clone(),
+            provider: self.provider_id.clone(),
+            kind: None,
+        });
+        self.push_turn_message(ChatMessage::text("assistant", mark));
+        let _ = self
+            .event_tx
+            .send(AgentMessage::StoppedWhileAwaitingApproval {
+                tool_name: tool_name.to_string(),
+            })
             .await;
     }
 
@@ -3519,6 +3555,40 @@ impl Agent {
                                 .await;
                                 self.set_state(AgentState::Processing).await?;
                                 continue;
+                            }
+                            Ok(ToolApprovalDecision::Stopped) => {
+                                // The card leaves with the turn, so its row has
+                                // to say the call never ran: a line left open
+                                // would wait for an answer that is not coming.
+                                announce_not_run(
+                                    &self.event_tx,
+                                    &tool_id,
+                                    &call.name,
+                                    &call.arguments,
+                                    "Not run: the turn was stopped while this call was waiting \
+                                     for permission.",
+                                )
+                                .await;
+                                // A steer that carries words is a change of
+                                // direction, not a stop: the top of this loop
+                                // injects it and the turn goes on, exactly as it
+                                // does when the reply was still streaming.
+                                if self
+                                    .steer_pending
+                                    .as_ref()
+                                    .is_some_and(|text| !text.trim().is_empty())
+                                {
+                                    self.set_state(AgentState::Processing).await?;
+                                    continue;
+                                }
+                                // A cancel, or the web's «send now»: the turn
+                                // ends, saying in the person's language that
+                                // they stopped it — not with the English error
+                                // a cancelled token used to produce (21.2).
+                                self.persist_stopped_while_awaiting_approval(&call.name)
+                                    .await;
+                                let _ = self.set_state(AgentState::Idle).await;
+                                return Ok(());
                             }
                             Err(error) => {
                                 let message = error.to_string();

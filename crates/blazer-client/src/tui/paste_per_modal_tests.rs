@@ -356,6 +356,7 @@ fn a_paste_with_the_sync_slug_field_open_lands_in_the_name() {
         memory_bind_targets: Vec::new(),
         memory_bind_cursor: 0,
         memory_bind_choice: None,
+        pending_pull: None,
     }));
 
     app.paste_text("blazer-58\n");

@@ -184,6 +184,14 @@ pub enum AgentMessage {
     /// closed before this text, so the text lands after the reply it explains.
     TurnStopped { text: String },
 
+    /// The person stopped the turn while a call was waiting for their
+    /// permission. Typed, not a notice string, so each surface words it in the
+    /// language it is reading: «lo paraste mientras esperaba permiso».
+    /// Nothing failed — before this, the turn ended on an English error that
+    /// read as a fault (21.2).
+    #[serde(rename = "stopped_while_awaiting_approval")]
+    StoppedWhileAwaitingApproval { tool_name: String },
+
     /// The provider accepted the request and never sent its first byte, so the
     /// turn is asking again after a short pause instead of stopping (18-11).
     /// Typed, not a notice string, so each surface words it in the language the

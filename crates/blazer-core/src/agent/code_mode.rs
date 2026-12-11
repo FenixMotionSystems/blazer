@@ -210,6 +210,22 @@ impl Agent {
                         .await;
                     return Err(reason);
                 }
+                // The person stopped the turn while this call waited for
+                // permission. The call did not run; the loop above closes the
+                // turn with the line that says who stopped it (21.2).
+                Ok(ToolApprovalDecision::Stopped) => {
+                    let reason = "Not run: the turn was stopped while this call was waiting \
+                                  for permission."
+                        .to_string();
+                    self.announce_script_call(
+                        script_tool_id,
+                        tool_id,
+                        &call.name,
+                        &Err(reason.clone()),
+                    )
+                    .await;
+                    return Err(reason);
+                }
                 Err(error) => return Err(format!("the call was not approved: {error}")),
             }
         }

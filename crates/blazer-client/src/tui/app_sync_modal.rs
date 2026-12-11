@@ -8,6 +8,10 @@ pub enum SyncScreen {
     Sessions,
     Confirm,
     BindMemo,
+    /// A pull found conversations that are already here and is waiting for the
+    /// answer: replace them, or keep them and save the pulled ones under
+    /// another name (21.4). Nothing is written while this screen is up.
+    Overwrite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +69,20 @@ pub struct SyncModal {
     /// Only meaningful when target_index != usize::MAX and category includes
     /// Memory.
     pub memory_bind_choice: Option<String>,
+    /// The pull waiting on the answer of the Overwrite screen: the bundle and
+    /// the conversations in it that are already here.
+    pub pending_pull: Option<PendingPull>,
+}
+
+/// A pull held back because it would run over what is already here.
+#[derive(Clone)]
+pub struct PendingPull {
+    pub bytes: Vec<u8>,
+    /// The ids that already exist in the local session store, in bundle order.
+    pub collisions: Vec<String>,
+    /// 0 = replace them, 1 = keep them and save the pulled ones with another
+    /// name.
+    pub choice: usize,
 }
 
 impl SyncModal {
@@ -194,6 +212,7 @@ impl super::App {
             memory_bind_targets: Vec::new(),
             memory_bind_cursor: 0,
             memory_bind_choice: None,
+            pending_pull: None,
         }));
     }
 
@@ -410,6 +429,102 @@ impl super::App {
         }
     }
 
+    /// A pulled bundle has arrived: write it, or ask first.
+    ///
+    /// Pulling is restoring. When a conversation of the same id is already
+    /// here, the bundle used to run over it without a word — and the copy is
+    /// what somebody keeps to protect a conversation, not what eats it (21.4).
+    /// Nothing is written until the person answers on the Overwrite screen.
+    pub(super) async fn sync_modal_receive_pull(&mut self, dir: &std::path::Path, bytes: Vec<u8>) {
+        let incoming = match crate::tui::session_sync::bundle_session_ids(&bytes) {
+            Ok(ids) => ids,
+            Err(error) => {
+                self.push_system_message(
+                    tr!(self, "sync-pull-unpack-error", error = error).to_string(),
+                );
+                return;
+            }
+        };
+        let collisions = crate::tui::session_sync::existing_sessions(dir, &incoming);
+        if collisions.is_empty() {
+            self.finish_pull(dir, &bytes, &[]);
+            return;
+        }
+        if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+            modal.pending_pull = Some(PendingPull {
+                bytes,
+                collisions,
+                choice: 0,
+            });
+            modal.screen = SyncScreen::Overwrite;
+        }
+    }
+
+    /// Write a pulled bundle, keeping what is here (`keep`) or replacing it.
+    ///
+    /// `keep` empty is a plain pull — the ids land as they come. With ids in
+    /// `keep`, each of those is saved under a name of its own and the one that
+    /// was here is left untouched.
+    fn finish_pull(&mut self, dir: &std::path::Path, bytes: &[u8], keep: &[String]) {
+        let pulled = if keep.is_empty() {
+            match crate::tui::session_sync::extract_bundle(dir, bytes) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    self.push_system_message(
+                        tr!(self, "sync-pull-unpack-error", error = error).to_string(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            match crate::tui::session_sync::extract_under_new_ids(dir, bytes, keep) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    self.push_system_message(
+                        tr!(self, "sync-pull-unpack-error", error = error).to_string(),
+                    );
+                    return;
+                }
+            }
+        };
+        for id in &pulled {
+            let _ = blazer_core::update_session_index_in_dir(dir, id, None, None, None, None);
+        }
+        if pulled.is_empty() {
+            self.push_system_message(tr!(self, "sync-pull-empty").to_string());
+        } else {
+            self.push_system_message(
+                tr!(
+                    self,
+                    "sync-pull-success",
+                    slug = "sync",
+                    count = pulled.len(),
+                    ids = pulled.join(", ")
+                )
+                .to_string(),
+            );
+        }
+    }
+
+    /// Enter on the Overwrite screen: replace, or keep and save a copy.
+    pub(super) async fn sync_modal_answer_overwrite(&mut self) {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+            return;
+        };
+        let Some(pending) = modal.pending_pull.clone() else {
+            return;
+        };
+        let dir = Self::local_sessions_dir();
+        // The answer decides: 0 is «pisar», anything else keeps what is here.
+        let keep = if pending.choice == 0 {
+            Vec::new()
+        } else {
+            pending.collisions.clone()
+        };
+        self.modal = None;
+        self.finish_pull(&dir, &pending.bytes, &keep);
+    }
+
     /// Called when user presses Enter on the BindMemo screen. cursor=0 means
     /// "Ninguno" (keep/push own), cursor>=1 means bind to that target.
     /// Handles two modes:
@@ -583,13 +698,7 @@ impl super::App {
                     Some(selected)
                 };
                 if let Ok(bytes) = Self::sync_pull(url, slug, ids_opt).await {
-                    if let Ok(ids) = crate::tui::session_sync::extract_bundle(&dir, &bytes) {
-                        for id in &ids {
-                            let _ = blazer_core::update_session_index_in_dir(
-                                &dir, id, None, None, None, None,
-                            );
-                        }
-                    }
+                    self.sync_modal_receive_pull(&dir, bytes).await;
                 }
             }
         }
@@ -621,6 +730,11 @@ impl super::App {
                 }
             },
             SyncScreen::Confirm => {}
+            SyncScreen::Overwrite => {
+                if let Some(pending) = modal.pending_pull.as_mut() {
+                    pending.choice = if delta > 0 { 1 } else { 0 };
+                }
+            }
             SyncScreen::BindMemo => {
                 if !modal.memory_bind_targets.is_empty() {
                     let n = modal.memory_bind_targets.len() as isize + 1; // +1 for "Ninguno"
@@ -714,6 +828,9 @@ impl super::App {
             }
             SyncScreen::Confirm => {
                 self.sync_modal_confirm().await;
+            }
+            SyncScreen::Overwrite => {
+                self.sync_modal_answer_overwrite().await;
             }
             SyncScreen::BindMemo => {
                 self.sync_modal_confirm_bind().await;
@@ -1044,6 +1161,7 @@ mod tests {
             memory_bind_targets: vec![],
             memory_bind_cursor: 0,
             memory_bind_choice: None,
+            pending_pull: None,
         };
 
         let result = modal.set_action(SyncAction::Pull);
@@ -1114,6 +1232,7 @@ mod tests {
             memory_bind_targets: vec![],
             memory_bind_cursor: 0,
             memory_bind_choice: None,
+            pending_pull: None,
         }
     }
 
@@ -1183,6 +1302,46 @@ mod tests {
         assert!(
             saw_graceful_message,
             "expected a graceful 'No hay slug seleccionado.' system message instead of a panic"
+        );
+    }
+
+    /// 21.4: a pull that would run over a conversation that is already here
+    /// stops on the Overwrite screen, and nothing is written until the answer.
+    #[tokio::test]
+    async fn a_pull_over_a_conversation_that_is_here_asks_first() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("sess-a")).unwrap();
+        std::fs::write(
+            source.path().join("sess-a/conversation.jsonl"),
+            b"la de fuera\n",
+        )
+        .unwrap();
+        let bundle =
+            crate::tui::session_sync::build_bundle(source.path(), &["sess-a".to_string()]).unwrap();
+
+        let here = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(here.path().join("sess-a")).unwrap();
+        std::fs::write(
+            here.path().join("sess-a/conversation.jsonl"),
+            b"la de antes\n",
+        )
+        .unwrap();
+
+        let mut app = super::super::App::default();
+        app.modal = Some(super::super::modals::AppModal::Sync(empty_slugs_modal(0)));
+        app.sync_modal_receive_pull(here.path(), bundle).await;
+
+        let Some(super::super::modals::AppModal::Sync(modal)) = app.modal.as_ref() else {
+            panic!("the sync modal closed instead of asking");
+        };
+        assert_eq!(modal.screen, SyncScreen::Overwrite);
+        let pending = modal.pending_pull.as_ref().expect("the pending pull");
+        assert_eq!(pending.collisions, vec!["sess-a".to_string()]);
+        assert_eq!(pending.choice, 0, "the first row is «pisar»");
+        assert_eq!(
+            std::fs::read_to_string(here.path().join("sess-a/conversation.jsonl")).unwrap(),
+            "la de antes\n",
+            "nothing was written while the question is on screen"
         );
     }
 

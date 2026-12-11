@@ -172,6 +172,14 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             text,
             session_id: sid,
         },
+        // Typed, not a notice string: the browser says this in the language the
+        // person is reading, and the TUI says it in its own (21.2).
+        AgentMessage::StoppedWhileAwaitingApproval { tool_name } => {
+            ServerMessage::StoppedWhileAwaitingApproval {
+                session_id: sid,
+                tool_name,
+            }
+        }
         AgentMessage::ToolCompleted {
             tool_id,
             result,

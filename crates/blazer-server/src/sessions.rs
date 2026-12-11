@@ -648,33 +648,81 @@ pub async fn export_session_handler(
 // POST /api/sessions/import  (push: archive → this server)
 // ---------------------------------------------------------------------------
 //
-// Accepts a .tar.zst archive (same format as /export) as multipart upload.
-// Extracts into sessions_dir and writes over whatever is already there: an
-// import is a restore, and the session id is the archive's own first path
-// segment. There is no `?overwrite` flag — a directory of the same session is
-// replaced entry by entry. An archive is refused whole when one of its entries
-// climbs out of sessions_dir (`is_safe_archive_entry`) or when it unpacks past
-// the size cap.
+// Accepts a .tar.zst archive (same format as /export) as multipart upload and
+// extracts it into sessions_dir. The session id is the archive's own first path
+// segment, so importing a conversation that is already here would write over
+// it — and a copy is what somebody keeps to protect a conversation, not what
+// eats it. A name that exists is therefore a conflict (409) unless the request
+// says `?overwrite=true`, which is the flag this endpoint promised and did not
+// have. Nothing is written before that is decided: a refused import leaves every
+// conversation exactly as it was.
+//
+// An archive is refused whole when one of its entries climbs out of sessions_dir
+// (`is_safe_archive_entry`) or when it unpacks past the size cap.
+
+/// `POST /api/sessions/import?overwrite=true`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ImportQuery {
+    /// Replace a conversation that is already here. Off by default: an import
+    /// that overwrites silently is how a restore destroys what it restores.
+    #[serde(default, deserialize_with = "query_flag")]
+    pub overwrite: bool,
+}
 
 pub async fn import_session_handler(
     State(state): State<Arc<crate::AppState>>,
+    Query(query): Query<ImportQuery>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
     let dir = sessions_dir(&state.config);
 
-    let mut imported = Vec::new();
+    let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
     let mut errors = Vec::new();
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
-        let data = match field.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                errors.push(format!("Failed to read field '{}': {}", name, e));
-                continue;
-            }
-        };
+        match field.bytes().await {
+            Ok(bytes) => uploads.push((name, bytes.to_vec())),
+            Err(e) => errors.push(format!("Failed to read field '{}': {}", name, e)),
+        }
+    }
 
+    // Names first, writing second. The ids come from the archive itself, so the
+    // answer to "does this exist?" is known before a single entry is unpacked.
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut named: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, data) in uploads {
+        match archive_session_ids(&data).await {
+            Ok(ids) => {
+                if !query.overwrite {
+                    for id in ids {
+                        if dir.join(&id).exists() && !conflicts.contains(&id) {
+                            conflicts.push(id);
+                        }
+                    }
+                }
+                named.push((name, data));
+            }
+            Err(e) => errors.push(format!("{}: {}", name, e)),
+        }
+    }
+
+    if !conflicts.is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "a conversation with that id is already here",
+                // The client says this in the reader's language, and offers the
+                // two ways out: replace it, or save it under another name.
+                "code": "session_exists",
+                "conflicts": conflicts,
+            })),
+        )
+            .into_response();
+    }
+
+    let mut imported = Vec::new();
+    for (name, data) in named {
         match extract_session_archive(&data, &dir).await {
             Ok(session_id) => imported.push(session_id),
             Err(e) => errors.push(format!("{}: {}", name, e)),
@@ -693,6 +741,36 @@ pub async fn import_session_handler(
         })),
     )
         .into_response()
+}
+
+/// The session ids an archive would write, read without writing anything.
+///
+/// The paths get the same guards the extraction applies — an entry that climbs
+/// out of the sessions folder is refused here too, so a conflict answer cannot
+/// be talked over by an archive that is unsafe anyway.
+async fn archive_session_ids(data: &[u8]) -> anyhow::Result<Vec<String>> {
+    use tar::Archive;
+    use zstd::stream::read::Decoder;
+
+    let decoder = Decoder::new(std::io::Cursor::new(data))?;
+    let mut archive = Archive::new(decoder);
+    let mut ids: Vec<String> = Vec::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let entry_path = entry.path()?.to_path_buf();
+        if !is_safe_archive_entry(&entry_path) {
+            anyhow::bail!("unsafe archive entry: {}", entry_path.display());
+        }
+        let id = entry_path
+            .components()
+            .next()
+            .map(|component| component.as_os_str().to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,6 +1329,162 @@ async fn extract_session_archive_capped(
     }
 
     session_id.ok_or_else(|| anyhow::anyhow!("Archive is empty or malformed"))
+}
+
+#[cfg(test)]
+mod import_tests {
+    //! Importing is restoring: bringing back a conversation that is already
+    //! here used to write over it without a word, so the copy ate the thing it
+    //! was meant to protect. The api answers 409 now, and only `?overwrite=true`
+    //! — what the code's own comment promised — replaces it.
+
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, Request},
+        routing::post,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    const BOUNDARY: &str = "blazer-test-boundary";
+
+    /// One `.tar.zst` holding `<id>/conversation.jsonl` — the shape `/export`
+    /// writes and `/import` reads.
+    fn archive(session_id: &str, body: &str) -> Vec<u8> {
+        use tar::{Builder, Header};
+        use zstd::stream::write::Encoder;
+        let buf = Vec::new();
+        let mut enc = Encoder::new(buf, 1).unwrap();
+        {
+            let mut tar = Builder::new(&mut enc);
+            let bytes = body.as_bytes();
+            let mut header = Header::new_gnu();
+            header
+                .set_path(format!("{session_id}/conversation.jsonl"))
+                .unwrap();
+            header.set_size(bytes.len() as u64);
+            header.set_cksum();
+            tar.append(&header, bytes).unwrap();
+            tar.finish().unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    fn multipart(data: &[u8]) -> (String, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"session.tar.zst\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={BOUNDARY}"), body)
+    }
+
+    fn app(state: Arc<crate::AppState>) -> Router {
+        Router::new()
+            .route("/api/sessions/import", post(import_session_handler))
+            .with_state(state)
+    }
+
+    async fn import(app: &Router, data: &[u8], uri: &str) -> (StatusCode, serde_json::Value) {
+        let (content_type, body) = multipart(data);
+        let request = Request::post(uri)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// A conversation that is already here is not replaced by an import that
+    /// did not say to.
+    #[tokio::test]
+    async fn an_existing_conversation_is_a_conflict() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            worktrees.path(),
+        ));
+        let dir = sessions_dir(&state.config);
+        let existing = dir.join("sess-viva");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("conversation.jsonl"), b"la de antes\n").unwrap();
+        let app = app(Arc::clone(&state));
+
+        let (status, answer) = import(
+            &app,
+            &archive("sess-viva", "la de fuera\n"),
+            "/api/sessions/import",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["code"], "session_exists");
+        assert_eq!(answer["conflicts"][0], "sess-viva");
+        assert_eq!(
+            std::fs::read_to_string(existing.join("conversation.jsonl")).unwrap(),
+            "la de antes\n",
+            "a refused import must not touch the conversation it found"
+        );
+    }
+
+    /// With `?overwrite=true` it is a restore, and it replaces.
+    #[tokio::test]
+    async fn overwriting_is_asked_for() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            worktrees.path(),
+        ));
+        let dir = sessions_dir(&state.config);
+        let existing = dir.join("sess-viva");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("conversation.jsonl"), b"la de antes\n").unwrap();
+        let app = app(Arc::clone(&state));
+
+        let (status, answer) = import(
+            &app,
+            &archive("sess-viva", "la de fuera\n"),
+            "/api/sessions/import?overwrite=true",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["imported"][0], "sess-viva");
+        assert_eq!(
+            std::fs::read_to_string(existing.join("conversation.jsonl")).unwrap(),
+            "la de fuera\n"
+        );
+    }
+
+    /// A name nobody here has is imported without asking anything.
+    #[tokio::test]
+    async fn a_new_conversation_imports_without_asking() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            worktrees.path(),
+        ));
+        let app = app(Arc::clone(&state));
+
+        let (status, answer) = import(
+            &app,
+            &archive("sess-nueva", "hola\n"),
+            "/api/sessions/import",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["imported"][0], "sess-nueva");
+        let written = sessions_dir(&state.config).join("sess-nueva/conversation.jsonl");
+        assert_eq!(std::fs::read_to_string(written).unwrap(), "hola\n");
+    }
 }
 
 #[cfg(test)]

@@ -349,6 +349,38 @@ pub fn name_the_pair(
     }
 }
 
+/// True when the body already names a provider or a model.
+fn names_a_pair(body: &serde_json::Value) -> bool {
+    let named = |key: &str| {
+        body.get(key)
+            .and_then(|value| value.as_str())
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    named("providerId") || named("model")
+}
+
+/// Name the pair a one-shot call runs on, falling back to the pair this
+/// connection runs on, and say whether a pair was named at all.
+///
+/// The server's `complete` door is now as strict as its chat door: a request
+/// that names neither a provider nor a model is refused, instead of being
+/// answered by whatever the server had active (22.3/22.4). The TUI therefore
+/// never sends one that names nothing. `false` means there was nothing to name
+/// — no session pair and no connection pair — and the call must not be made.
+pub fn name_the_pair_or(
+    body: &mut serde_json::Value,
+    provider: Option<&str>,
+    model: Option<&str>,
+    fallback_provider: Option<&str>,
+    fallback_model: Option<&str>,
+) -> bool {
+    name_the_pair(body, provider, model);
+    if !names_a_pair(body) {
+        name_the_pair(body, fallback_provider, fallback_model);
+    }
+    names_a_pair(body)
+}
+
 /// Whether `model` can see, model-level data winning over the provider-wide
 /// flag — the same precedence `llm.rs` already applies when building a config.
 fn model_sees(entry: &DirectProviderCatalogEntry, model: &str) -> bool {
@@ -1007,6 +1039,41 @@ mod tests {
         let mut empty = serde_json::json!({ "system": "s" });
         name_the_pair(&mut empty, None, Some("  "));
         assert_eq!(empty, serde_json::json!({ "system": "s" }));
+    }
+
+    /// A one-shot with no session pair names the connection's, and when there
+    /// is neither it says so instead of sending a request the server refuses.
+    #[test]
+    fn a_call_with_no_pair_of_its_own_names_the_connections_or_none_at_all() {
+        // The session has no pair; the connection does.
+        let mut body = serde_json::json!({ "prompt": "p" });
+        assert!(name_the_pair_or(
+            &mut body,
+            None,
+            None,
+            Some("chatgpt"),
+            Some("gpt-6.2-sol")
+        ));
+        assert_eq!(body["providerId"], "chatgpt");
+        assert_eq!(body["model"], "gpt-6.2-sol");
+
+        // The session's pair wins over the connection's.
+        let mut body = serde_json::json!({ "prompt": "p" });
+        assert!(name_the_pair_or(
+            &mut body,
+            Some("local"),
+            Some("qwen3.6-4b"),
+            Some("chatgpt"),
+            Some("gpt-6.2-sol")
+        ));
+        assert_eq!(body["providerId"], "local");
+        assert_eq!(body["model"], "qwen3.6-4b");
+
+        // Nothing anywhere: no pair to name, and the caller has to skip the
+        // call rather than let the server pick.
+        let mut body = serde_json::json!({ "prompt": "p" });
+        assert!(!name_the_pair_or(&mut body, None, Some("  "), None, None));
+        assert_eq!(body, serde_json::json!({ "prompt": "p" }));
     }
 
     fn server_fixture() -> Vec<(String, Vec<String>, Vec<String>)> {

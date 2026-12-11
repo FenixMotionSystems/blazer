@@ -73,6 +73,18 @@ of its own.
 |---|---|---|---|
 | `BLAZER_AGENT_PROVIDER_LIMITS` | unset (no ceiling) | per-provider ceilings for the host, as `local=1,mistral=2`. The environment wins over `[agent_limits]` in `client.toml`; a pair nobody can read is skipped rather than stopping the host. Read when the host starts, so a running one keeps the numbers it had | `blazer-client/src/host.rs` |
 
+The host closes its folder to everybody but this user (`0700`) and leaves a
+`token` in it, `0600`, before it starts listening; the file is removed when it
+stops. Every order has to carry that credential — the MCP server and the TUI read
+it from the same folder — and one that does not is refused with `unauthorized`
+instead of being run. A host that left no credential cannot be asked for
+anything: `blazer agents list` says so and stops, rather than starting agents
+with nobody's permission.
+
+On Windows there are no mode bits: the folder lives under the person's own
+profile, whose ACL already leaves other users out, and the credential (still
+created `600` through the same helper) is what decides who may give an order.
+
 ## Diagnostics
 
 Each of these writes a file or a log line and nothing else; all are off unless

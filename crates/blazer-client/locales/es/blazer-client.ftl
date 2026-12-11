@@ -878,6 +878,7 @@ subagent-failed = el sub-agente falló
 subagent-tool-failed = Subagente caído
 subagent-finished-without-tools = terminó sin usar herramientas
 provider-wait = esperando al proveedor: { $secs } s
+stopped-while-awaiting-approval = Lo paraste mientras esperaba tu permiso: «{ $tool}» no se ejecutó.
 provider-stall-retry = El proveedor no respondió en { $waited }; reintento { $attempt } de { $of }…
 provider-stall-retry-untimed = El proveedor no respondió; reintento { $attempt } de { $of }…
 agent-status-closing = Cerrando este agente…
@@ -984,6 +985,7 @@ sync-title-target = Sync — destino
 sync-title-sessions = Sync — sesiones
 sync-title-confirm = Sync — confirmar
 sync-title-bindmemo = Sync — vincular memoria
+sync-title-overwrite = Sync — esa ya está aquí
 sync-label-category = Categoría:
 sync-label-action = Acción:
 sync-label-target = Destino:
@@ -1019,6 +1021,10 @@ sync-confirm-footer = [Enter] Confirmar   [Esc] Cancelar
 sync-bindmemo-prompt = ¿Vincular memoria de un proyecto existente?
 sync-bindmemo-none-focused =  ▸ Ninguno (memoria propia)
 sync-bindmemo-none =    Ninguno (memoria propia)
+sync-overwrite-question = { $count } conversación(es) de esta copia ya están aquí:
+sync-overwrite-replace = Pisarlas con las de la copia
+sync-overwrite-rename = Dejarlas y guardar las de la copia con otro nombre
+sync-overwrite-footer = [↑/↓] elegir   [Enter] confirmar   [Esc] cancelar
 
 # ==============================================================================
 # /sync and /workspace command handlers (app_session_state.rs)
@@ -1036,6 +1042,7 @@ sync-list-error = No se pudo listar el sync: { $error }
 sync-pull-empty = No llegó ninguna sesión.
 sync-pull-success = Pull OK de '{ $slug }': { $count } sesión(es) traida(s) a local ({ $ids }). Ábrelas con /sessions.
 sync-pull-unpack-error = Pull falló al desempacar: { $error }
+sync-pull-collisions = No se pisó nada: { $count } conversación(es) de esta copia ya están aquí ({ $ids }). Abre /sync para elegir entre pisarlas o guardar las de la copia con otro nombre.
 sync-pull-error = Pull falló: { $error }
 sync-push-empty = No hay sesiones locales que enviar.
 sync-push-preview-item =   • { $id }  { $label }

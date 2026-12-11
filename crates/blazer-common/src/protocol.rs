@@ -406,6 +406,14 @@ pub enum ServerMessage {
         state: String,
         detail: String,
     },
+    // The person stopped the turn while a call waited for their permission —
+    // { "type": "stopped_while_awaiting_approval", "session_id": "...", "tool_name": "..." }.
+    // Typed so the browser says it in the language it is reading; the TUI has
+    // the same line in its own (21.2). The reply in flight is closed before it.
+    StoppedWhileAwaitingApproval {
+        session_id: String,
+        tool_name: String,
+    },
     // Out-of-band skill reflection notice — { "type": "skill_notice", "text": "...", "session_id": "..." }
     // Sent AFTER `done`; the client renders it as a separate system/info bubble.
     SkillNotice {

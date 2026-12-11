@@ -2524,6 +2524,37 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    case 'stopped_while_awaiting_approval': {
+      const sid = msgSessionId;
+      if (!sid) break;
+      // 21.2: the person stopped the turn while a permission card was up.
+      // Nothing failed, so this is the plain line — the same the TUI paints —
+      // and not an error card with a retry. Close whatever was streaming, the
+      // way the other stop notices do.
+      flushStreamNow();
+      const target = sid === app.activeChatId ? app.messages : (app.chatMessages[sid] ?? []);
+      const inFlight = target.at(-1);
+      if (inFlight?.role === 'assistant' && !inFlight.done) {
+        settleStreamingMessage(inFlight);
+        _noticeSettledReplyId = inFlight.id;
+      }
+      const tool = String(msg.tool_name ?? '');
+      const notice = {
+        id: crypto.randomUUID(),
+        role: 'system',
+        content: copyFor(app.locale).stoppedWhileAwaitingApproval.replace('{tool}', tool),
+        timestamp: now(),
+        done: true,
+        kind: 'skill_notice',
+      } as any;
+      if (sid === app.activeChatId) {
+        app.messages.push(notice);
+      } else {
+        app.chatMessages[sid] = [...(app.chatMessages[sid] ?? []), notice];
+      }
+      break;
+    }
+
     case 'research_card': {
       // Deep Research card event (spec §B5): plan gate / running / done.
       // Only the ACTIVE session's card drives the UI; others are dropped

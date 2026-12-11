@@ -25,18 +25,32 @@ section does, and what the web chat can and cannot do.
 
 The token is a JWT, stored in the browser's `localStorage` and sent as
 `Authorization: Bearer`, and as `?token=` on the two WebSockets. It lasts seven
-days (`JWT_TTL_SECONDS`) and is renewed when the page loads — the boot check
-calls `POST /api/auth/refresh`, which hands back a fresh one — not while you
-work: a tab left open keeps the token it started with, and any `401` sends you
-back to the sign-in screen.
+days (`JWT_TTL_SECONDS`), and it is renewed while you work: the boot check calls
+`POST /api/auth/refresh` and so does a tab that is being used, every half hour
+while there are clicks or keys. A tab in the background, or one nobody has
+touched for an hour, renews nothing — a forgotten tab is not somebody working.
+Any `401` sends you back to the sign-in screen.
 
-Logging out is **Settings → Account → Log out**, and it is local: the server
-has no logout endpoint, so a token you discard stays valid until it expires.
+Logging out is **Settings → Account → Log out**, and it reaches the server:
+`POST /api/auth/logout` puts that token on the store's list of revoked sessions,
+in `accounts.json`, and every request is checked against it. The list prunes
+itself as those tokens would have expired anyway. A copy of the token, taken
+from a phone that was left behind, stops working too — which is the point.
 Five wrong passwords from one address lock that address out for five minutes.
 
 Accounts and API keys live in `~/.blazer/accounts.json`
 (`BLAZER_ACCOUNTS_FILE`). Long-lived API keys — **Settings → Account → API
 keys** — are for scripts and other clients, not for the browser.
+
+**Settings → Account → Password** changes the account's password: the current
+one, the new one twice, eight characters at least — the same rule the setup
+screen asks. There is no recovery by mail, so a forgotten password leaves only
+the file: stop the server, delete the accounts file it reads
+(`~/.blazer/accounts.json`, or whatever `BLAZER_ACCOUNTS_FILE` names), and start
+it again. With no store the server comes up in setup mode, as on the first day,
+and the account is created again; the API keys that lived in that file go with
+it. Nothing else is touched — conversations, projects and memory live in their
+own folders.
 
 ## The screen
 
@@ -107,7 +121,7 @@ are this browser's own say so below.
 | Modelos | **Generation** | The paid image and video models, added by their fal id |
 | Cuenta | **Connection** | The server URL and the API token this browser uses |
 | Cuenta | **Costs** | The spending ledger: conversations, calls, tokens and cost, with a CSV download |
-| Cuenta | **Account** | Sign out, the API keys, and their revocation |
+| Cuenta | **Account** | The password, signing out, the API keys, and their revocation |
 
 The section names in *Diseño*, *Memoria*, *Skills*, *Archivos* and **MCP**, the
 four group headings, and several labels and hints inside **Routing** are still

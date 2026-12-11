@@ -1,5 +1,5 @@
 use super::app_session_meta::{title_model_choice, TitleModel};
-use super::task_models::{name_the_pair, title_request_body, TaskSlot};
+use super::task_models::{name_the_pair_or, title_request_body, TaskSlot};
 use super::*;
 
 /// Title-generation prompt for direct mode — the server-side route has its own
@@ -104,12 +104,23 @@ impl App {
                 // The pair this call belongs to. It used to be the model alone,
                 // and a model the server could not place ended on whichever
                 // provider was active there — the one a sibling session left
-                // behind. See `name_the_pair`.
-                name_the_pair(
+                // behind. The session's pair wins; with none, the pair this
+                // connection runs on. A request that names neither is not sent:
+                // the server refuses it now (22.3/22.4), and it is not this
+                // task's place to have a model chosen for it.
+                if !name_the_pair_or(
                     &mut body,
                     requested_provider.as_deref(),
                     requested_model.as_deref(),
-                );
+                    connection.server_provider.as_deref(),
+                    connection.server_model.as_deref(),
+                ) {
+                    return Err(
+                        "no hay proveedor y modelo que nombrar para esta llamada / no provider \
+                         and model to name for this call"
+                            .to_string(),
+                    );
+                }
                 // A one-shot never resumes, so it must not take a conversation's
                 // llama-server slot: it goes to the aux one, or nowhere.
                 body["blazerCallKind"] = serde_json::Value::String("aux".into());
@@ -208,12 +219,22 @@ impl App {
                 let mut body = title_request_body(&message, binding.as_ref());
                 // A Title slot names its own pair; with no slot the session's
                 // pair names it, because the server is a relay and a request
-                // that names neither is answered by whatever is active there.
-                name_the_pair(
+                // that names neither is refused there. With no session pair
+                // either, the pair this connection runs on names it; naming
+                // nothing at all is not an option, so the call is not made.
+                if !name_the_pair_or(
                     &mut body,
                     session_provider.as_deref(),
                     session_model.as_deref(),
-                );
+                    connection.server_provider.as_deref(),
+                    connection.server_model.as_deref(),
+                ) {
+                    return Err(
+                        "no hay proveedor y modelo que nombrar para el título / no provider and \
+                         model to name for the title"
+                            .to_string(),
+                    );
+                }
                 // Titles are the stray requests that flattened a 43k cache on
                 // 27-11: they are loose work and say so.
                 body["blazerCallKind"] = serde_json::Value::String("aux".into());
