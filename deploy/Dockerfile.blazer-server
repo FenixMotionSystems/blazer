@@ -174,7 +174,11 @@ RUN mkdir -p \
 COPY skills/ ./skills/
 COPY deploy/server/blazer-server.toml ./config/blazer-server.toml
 
-EXPOSE 3000
+# The port the server listens on (the `[server] port` of the TOML copied above,
+# and the compose publishes it as `8181:8080`). EXPOSE is documentation only, so
+# a `docker run -p 8080:8080` is what works; it used to say 3000, which nothing
+# listens on.
+EXPOSE 8080
 
 ENV RUST_LOG=blazer_server=info,blazer_core=info,tower_http=warn
 
