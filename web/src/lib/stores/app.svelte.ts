@@ -102,10 +102,48 @@ function loadPersistedChatSessions(): PersistedChatSession[] {
   }
 }
 
+/**
+ * El idioma con el que abre la web: el que se eligió, y si no hay ninguno, el
+ * del navegador — que es el del sistema —, igual que la TUI lee el locale del
+ * sistema (lote 203, decisión del 10-12). El español no desaparece: es uno de
+ * los dos, y elegirlo se guarda como cualquier otro.
+ *
+ * Se prueban los idiomas del navegador en su orden y gana el primero que Blazer
+ * habla, no el primero de la lista: un equipo en francés con el inglés detrás
+ * abre en inglés, como el mismo equipo abriría en inglés en la terminal. Si no
+ * habla ninguno de los dos, el español es el defecto, el mismo que la TUI.
+ *
+ * Pura a propósito (guardado y lista entran por parámetro): el store se importa
+ * una sola vez por proceso y esto hay que poder probarlo en sus cuatro casos.
+ */
+export function resolveLocale(
+  stored: string | null,
+  browserLanguages: readonly string[],
+): Locale {
+  if (stored === 'en' || stored === 'es') return stored;
+  for (const tag of browserLanguages) {
+    const language = String(tag ?? '')
+      .trim()
+      .toLowerCase()
+      .split(/[-_]/)[0];
+    if (language === 'en') return 'en';
+    if (language === 'es') return 'es';
+  }
+  return 'es';
+}
+
+/** Los idiomas que pide el navegador, el preferido primero. */
+function browserLanguages(): string[] {
+  if (typeof navigator === 'undefined') return [];
+  const listed = Array.isArray(navigator.languages) ? navigator.languages : [];
+  return [...listed, navigator.language].filter(
+    (tag): tag is string => typeof tag === 'string' && tag.trim() !== '',
+  );
+}
+
 function loadLocale(): Locale {
-  if (typeof localStorage === 'undefined') return 'es';
-  const value = localStorage.getItem(LOCALE_STORAGE_KEY);
-  return value === 'en' ? 'en' : 'es';
+  if (typeof localStorage === 'undefined') return resolveLocale(null, browserLanguages());
+  return resolveLocale(localStorage.getItem(LOCALE_STORAGE_KEY), browserLanguages());
 }
 
 /** El tema con el que abre la pestaña: el último elegido, o el de siempre. */
