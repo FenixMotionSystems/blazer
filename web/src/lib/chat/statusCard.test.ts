@@ -21,6 +21,7 @@ const STATUS = {
   maxContextTokens: 200_000,
   autoCompactAtTokens: 180_000,
   lastInputTokens: 12_345,
+  sandbox: { state: 'jailed', platform: 'linux' },
 };
 
 describe('fetchSessionStatus', () => {
@@ -45,10 +46,10 @@ describe('fetchSessionStatus', () => {
 });
 
 describe('statusCard', () => {
-  test('names the pair, the context and the mode, in Spanish', () => {
+  test('names the pair, the context, the mode and the containment, in Spanish', () => {
     const card = statusCard(STATUS, { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, 'es');
     const labels = card.rows.map((row) => row.label);
-    expect(labels).toEqual(['Proveedor', 'Modelo', 'Contexto', 'Mensajes', 'Modo']);
+    expect(labels).toEqual(['Proveedor', 'Modelo', 'Contexto', 'Mensajes', 'Modo', 'Jaula']);
     const context = card.rows.find((row) => row.label === 'Contexto')!.value;
     // Used, the window it is a share of, and that share.
     expect(context).toContain('12k');
@@ -56,6 +57,43 @@ describe('statusCard', () => {
     expect(context).toContain('6 %');
     // The provider counted it, so the card is not guessing.
     expect(card.note ?? '').not.toContain('estimado');
+    // And the mode reads as contained only because it is.
+    expect(card.rows.find((row) => row.label === 'Jaula')!.value).toContain('bubblewrap');
+  });
+
+  test('a platform with no jail is its own state, and it names both modes', () => {
+    const card = statusCard(
+      { ...STATUS, sandbox: { state: 'no-platform', platform: 'windows' } },
+      { providerId: 'primalabs', model: 'mimo-v2.6-pro' },
+      'es',
+    );
+    const jail = card.rows.find((row) => row.label === 'Jaula')!.value;
+    expect(jail).toContain('Windows');
+    expect(jail).toContain('auto');
+    expect(jail).toContain('yolo');
+    // Not the sentence a Linux box without bwrap gets: that one is fixable.
+    expect(jail).not.toContain('bwrap');
+
+    const english = statusCard(
+      { ...STATUS, sandbox: { state: 'no-platform', platform: 'windows' } },
+      { providerId: null, model: null },
+      'en',
+    );
+    const row = english.rows.find((row) => row.label === 'Sandbox')!;
+    expect(row.value).toContain('Windows');
+    expect(row.value).not.toBe(
+      statusCard(
+        { ...STATUS, sandbox: { state: 'unusable', platform: 'linux' } },
+        { providerId: null, model: null },
+        'en',
+      ).rows.find((row) => row.label === 'Sandbox')!.value,
+    );
+  });
+
+  test('a server that does not say how it contains anything gets no row', () => {
+    const { sandbox: _drop, ...without } = STATUS;
+    const card = statusCard(without, { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, 'es');
+    expect(card.rows.map((row) => row.label)).not.toContain('Jaula');
   });
 
   test('says when the figure is an estimate instead of a count', () => {
@@ -71,7 +109,7 @@ describe('statusCard', () => {
 
   test('the same card in English', () => {
     const card = statusCard(STATUS, { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, 'en');
-    expect(card.rows.map((row) => row.label)).toEqual(['Provider', 'Model', 'Context', 'Messages', 'Mode']);
+    expect(card.rows.map((row) => row.label)).toEqual(['Provider', 'Model', 'Context', 'Messages', 'Mode', 'Sandbox']);
     expect(card.rows[0].value).toBe('primalabs');
   });
 });

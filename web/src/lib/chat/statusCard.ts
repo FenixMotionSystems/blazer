@@ -30,6 +30,15 @@ export interface SessionStatus {
   maxContextTokens: number;
   autoCompactAtTokens: number;
   lastInputTokens: number | null;
+  /**
+   * How this server contains the commands of the conversation, when it says
+   * (`SandboxStatus` on the server). Absent from a server older than this.
+   *
+   * `state` is one of `jailed`, `off`, `unusable` or `no-platform`, and the last
+   * one is its own answer on purpose: a platform that never had a jail is not a
+   * machine missing a package (lot 197, decision 12).
+   */
+  sandbox?: { state: string; platform: string };
 }
 
 const T = {
@@ -39,6 +48,12 @@ const T = {
     context: 'Contexto',
     messages: 'Mensajes',
     mode: 'Modo',
+    sandbox: 'Jaula',
+    sandboxJailed: 'bubblewrap (la jaula del runner)',
+    sandboxOff: 'apagada a mano (BLAZER_AUTO_JAIL=off)',
+    sandboxUnusable: 'no — aquí no arranca bwrap: los comandos corren sin aislar',
+    sandboxNoPlatform: (platform: string) =>
+      `no — en ${platform} no hay jaula: ni auto ni yolo aíslan, los comandos corren con tus permisos`,
     calls: 'Llamadas',
     spend: 'Gasto',
     tokens: 'Tokens',
@@ -61,6 +76,12 @@ const T = {
     context: 'Context',
     messages: 'Messages',
     mode: 'Mode',
+    sandbox: 'Sandbox',
+    sandboxJailed: "bubblewrap (the runner's jail)",
+    sandboxOff: 'turned off by hand (BLAZER_AUTO_JAIL=off)',
+    sandboxUnusable: 'no — bwrap does not start here: commands run unsandboxed',
+    sandboxNoPlatform: (platform: string) =>
+      `no — no jail on ${platform}: neither auto nor yolo sandboxes commands, they run with your permissions`,
     calls: 'Calls',
     spend: 'Spend',
     tokens: 'Tokens',
@@ -77,6 +98,49 @@ const T = {
       `${formatTokenCount(input)} in (${formatTokenCount(cached)} cached) · ${formatTokenCount(output)} out`,
   },
 } as const;
+
+/**
+ * The sandbox row: how this server contains a command, and why it does not when
+ * it does not.
+ *
+ * The four states are the four things a person can do about it — nothing, turn
+ * it on, install `bwrap`, or nothing at all because the platform never had one —
+ * so `no-platform` gets its own sentence instead of the generic "no jail" that
+ * would send somebody looking for a package that cannot help. It is the same
+ * distinction the TUI's `/status` makes (`crates/blazer-client/src/tui/jail_notice.rs`).
+ */
+function sandboxValue(
+  sandbox: { state: string; platform: string },
+  locale: 'es' | 'en',
+): string {
+  const platform = platformName(sandbox.platform);
+  const t = T[locale] ?? T.es;
+  switch (sandbox.state) {
+    case 'jailed':
+      return t.sandboxJailed;
+    case 'off':
+      return t.sandboxOff;
+    case 'no-platform':
+      return t.sandboxNoPlatform(platform);
+    case 'unusable':
+    default:
+      return t.sandboxUnusable;
+  }
+}
+
+/** The name a person writes for the OS string the server sent. */
+function platformName(platform: string): string {
+  switch (platform.toLowerCase()) {
+    case 'linux':
+      return 'Linux';
+    case 'windows':
+      return 'Windows';
+    case 'macos':
+      return 'macOS';
+    default:
+      return platform || 'unknown';
+  }
+}
 
 function tokensRow(used: number, max: number): string {
   const pct = max > 0 ? Math.round((used / max) * 100) : 0;
@@ -102,6 +166,12 @@ export function statusCard(
     { label: t.messages, value: String(status.messages) },
     { label: t.mode, value: status.mode || t.none },
   );
+  // A mode is a permission answer, not a containment one: «auto» with no jail
+  // behind it is exactly the case this row exists for, so it is drawn from what
+  // the server says and left out when the server says nothing.
+  if (status.sandbox) {
+    rows.push({ label: t.sandbox, value: sandboxValue(status.sandbox, locale) });
+  }
   return { kind: 'status', rows, note: status.real ? t.real : t.estimated };
 }
 

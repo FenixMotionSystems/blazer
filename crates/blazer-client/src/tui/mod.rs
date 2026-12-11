@@ -578,7 +578,7 @@ pub struct App {
     /// The machine this process runs on, as far as a jail goes. A field and not
     /// a `cfg!` read at the call site, so the reason `auto` has no jail can be
     /// tested from Linux (`jail_notice`).
-    pub(crate) host: crate::tui::jail_notice::Host,
+    pub(crate) host: blazer_core::tools::jail::Platform,
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D (or Ctrl+R on a row that cannot be renamed) restates one
     /// message instead of stacking four.
@@ -1262,7 +1262,7 @@ impl Default for App {
             toasts: Default::default(),
             btw_home: None,
             providers_alias_said: false,
-            host: crate::tui::jail_notice::Host::here(),
+            host: blazer_core::tools::jail::Platform::here(),
             session_picker_toast: None,
             history_hint_toast: None,
             last_arrow_up: None,

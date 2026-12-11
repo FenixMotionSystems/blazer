@@ -16,7 +16,9 @@ use crate::files::{
 };
 use crate::mcp_config;
 
-fn bubblewrap_available() -> bool {
+/// Whether this server can bring a bubblewrap jail up. `pub(crate)` because the
+/// `/status` card asks the same question the manifest answers (lot 197).
+pub(crate) fn bubblewrap_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         return std::process::Command::new("bwrap")
@@ -662,6 +664,22 @@ pub fn build_host_capabilities_manifest(
     };
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
+    // How this server contains a command, as the sessions status card and the
+    // manifest both name it (lot 197, decision 12). `no_platform_jail` is its
+    // own value: `advisory_workspace` is a machine without `bwrap`, which
+    // somebody can install, and a Windows or macOS server is a different answer
+    // that nobody can fix that way.
+    let jail_state = crate::sessions::SandboxStatus::of(
+        blazer_core::tools::jail::Platform::here(),
+        bubblewrap_available,
+    );
+    let isolation_mode = if jail_state.state == "no-platform" {
+        "no_platform_jail"
+    } else if restrict_web_chat && bubblewrap_available {
+        "bubblewrap_artifact_workspace"
+    } else {
+        "advisory_workspace"
+    };
     // blazer-remote session repo worktree: only for server-managed autonomous runs,
     // never exposed to local surfaces (TUI/FenixPad) or plain web chat.
     let session_repo = if is_local || restrict_web_chat {
@@ -834,11 +852,8 @@ pub fn build_host_capabilities_manifest(
             "recommendedDeployment": "ubuntu_server",
             "wslSupported": true,
             "bubblewrapAvailable": bubblewrap_available,
-            "isolationMode": if restrict_web_chat && bubblewrap_available {
-                "bubblewrap_artifact_workspace"
-            } else {
-                "advisory_workspace"
-            },
+            "jailState": jail_state,
+            "isolationMode": isolation_mode,
         },
         "backend": {
             "providerId": backend.id,

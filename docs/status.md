@@ -16,7 +16,7 @@ number.
 | a line under `Provider` | the provider the session names is switched off, and this is how to bring it back | `providers.<id>.enabled`; see [`providers.md`](providers.md#switching-a-provider-off) |
 | `Route disabled` | one line per route the server fell back from: which provider is off and who answers instead | `disabledRoutes` in `/api/backend`, which the server fills when a route's provider is switched off |
 | `Mode` | the session's permission mode | the session (`chat`, `ask`, `edit`, `auto`, `yolo`, `plan`) |
-| `AUTO jail` | only in `auto`: whether commands are contained | the `bwrap` probe; see [`permissions.md`](permissions.md) |
+| a line under `Mode` about the jail | whether commands are contained, and the reason this machine has | the `bwrap` probe; `auto` always carries it, and a platform with no jail carries it in `yolo` too, because there neither mode contains anything; see [`permissions.md`](permissions.md) |
 | `Auto-mode reviewer` | whether a decision model judges `High` actions, which one, and how many blocks this session has | the Decision slot of `/models`, and the session's reviewer state |
 | `WS chat` | the server connection, with any token in the URL redacted | the connection settings |
 | `Config` | the `client.toml` in force | the config walk (project, then `~/.blazer`) |

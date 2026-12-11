@@ -40,13 +40,17 @@ status-offline = Modo offline activo
 # en Linux falta bwrap (o no arranca); en Windows y macOS no hay jaula en esa
 # plataforma, y la frase lo dice en vez de mandar a nadie a instalar nada. Las
 # dos primeras son las del encargo, palabra por palabra.
+#
+# `status-jail-no-platform` es el estado propio de una plataforma sin jaula
+# (lote 197, decisión 12): no es «falta bwrap» ni una jaula apagada, y habla de
+# los dos modos a la vez porque en esa máquina ninguno de los dos aísla.
 auto-jail-missing = No encuentro bwrap: en AUTO los comandos corren sin aislar.
 auto-jail-cannot-start = bwrap no arranca en esta máquina: en AUTO los comandos corren sin aislar.
 auto-jail-no-platform = En { $platform }, AUTO no aísla los comandos: corren con tus permisos; el revisor sigue mirando lo arriesgado.
 status-auto-jail = Jaula de AUTO: activa (bwrap) · la carpeta se escribe, el resto se lee, sin llaves y con red; git y gh que hablan con el remoto corren fuera
 status-auto-jail-missing = Jaula de AUTO: no — no encuentro bwrap: los comandos corren sin aislar
 status-auto-jail-cannot-start = Jaula de AUTO: no — bwrap no arranca aquí: los comandos corren sin aislar
-status-auto-jail-no-platform = Jaula de AUTO: no — en { $platform } no hay jaula: los comandos corren con tus permisos
+status-jail-no-platform = En { $platform } no hay jaula: ni auto ni yolo aíslan; los comandos corren con tus permisos
 status-auto-jail-off = Jaula de AUTO: apagada a mano (BLAZER_AUTO_JAIL=off)
 
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?

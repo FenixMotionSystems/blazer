@@ -205,8 +205,10 @@ whole process, not a per-session switch.
 (bwrap) · the folder is writable, the rest readable, no keys, network open; git
 and gh talking to a remote run outside».
 
-**`yolo` has no jail at all**, on any platform, and is told nothing about one:
-that is the decision, not a failure. `BLAZER_AUTO_JAIL` changes nothing there.
+**`yolo` has no jail at all**, on any platform, and on Linux it is told nothing
+about one: that is the decision, not a failure. `BLAZER_AUTO_JAIL` changes
+nothing there. On a platform that never had a jail, `/status` says so in `yolo`
+too, because there the line is about the machine and covers `auto` as well.
 
 ## What is not jailed
 
