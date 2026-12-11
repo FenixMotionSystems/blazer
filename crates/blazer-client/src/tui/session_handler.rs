@@ -1284,12 +1284,22 @@ impl App {
                 if is_active {
                     self.finalize_streaming_message();
                     if let Some(provider) = missing_credentials_provider {
-                        let hint = i18n::t(
-                            &self.lang,
-                            "provider-needs-api-key",
-                            &[("provider", &provider)],
-                        )
-                        .to_string();
+                        // A ChatGPT subscription whose bearer is dead is not a
+                        // missing key: the sentence the web shows says what to
+                        // do about it, and the key notice would send the person
+                        // looking for a key no subscription has (decision of
+                        // 11-12, 16.4). The sentence is the shared one, so both
+                        // surfaces say exactly the same thing.
+                        let hint = if provider == "chatgpt" && Self::chatgpt_session_expired() {
+                            blazer_common::chatgpt_oauth::SESSION_EXPIRED_NOTICE.to_string()
+                        } else {
+                            i18n::t(
+                                &self.lang,
+                                "provider-needs-api-key",
+                                &[("provider", &provider)],
+                            )
+                            .to_string()
+                        };
                         self.push_system_message(hint.clone());
                         self.toasts
                             .push(crate::tui::toast::ToastKind::Warning, provider, hint);
@@ -1842,6 +1852,100 @@ mod provider_auth_error_tests {
             Some(403)
         );
         assert_eq!(http_status_from_provider_error("connection refused"), None);
+    }
+}
+
+/// Lote 205 (decision 16.4): a ChatGPT session that expired and could not be
+/// renewed says what to do — the sentence the web shows — instead of the
+/// generic «this provider needs a key» notice, which sends the person looking
+/// for a key no subscription has.
+#[cfg(test)]
+mod chatgpt_expired_tests {
+    use super::*;
+    use blazer_common::auth::AuthStore;
+    use blazer_common::chatgpt_oauth::{SignInMethod, StoredTokens};
+
+    /// A `client.toml` whose direct connection is the ChatGPT account, and a
+    /// stored credential that expired `minutes_from_now` minutes from now.
+    fn a_linked_account(minutes_from_now: i64) -> crate::tui::test_env::HomeGuard {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let mut store = AuthStore::load().expect("a credential store");
+        store.set_oauth_token(
+            "tui",
+            "chatgpt",
+            StoredTokens {
+                access_token: "a-token".into(),
+                refresh_token: Some("a-refresh".into()),
+                expires_at: Some(chrono::Utc::now().timestamp() + minutes_from_now * 60),
+                account_id: None,
+                signin: Some(SignInMethod::Official),
+                client_id: None,
+                host_id: None,
+            }
+            .to_credential(),
+        );
+        store.save().expect("the store is written");
+        let (path, mut config) = App::load_client_toml_for_write().expect("a config path");
+        let mut connection = config.connection.take().unwrap_or_default();
+        connection.mode = Some("direct".into());
+        connection.provider = Some("chatgpt".into());
+        config.connection = Some(connection);
+        App::save_client_toml(&path, &config).expect("the config is written");
+        home
+    }
+
+    fn toasts(app: &App) -> Vec<String> {
+        app.toasts.iter().map(|toast| toast.body.clone()).collect()
+    }
+
+    #[test]
+    fn an_expired_session_says_how_to_link_it_again() {
+        let _home = a_linked_account(-2);
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("chatgpt".into());
+        let session = app.active_session_id.clone().expect("a default session");
+
+        app.handle_session_agent_message(
+            &session,
+            AgentMessage::Error {
+                message: "HTTP 401 (authentication failed): missing bearer".into(),
+            },
+        );
+
+        let said = toasts(&app);
+        assert!(
+            said.iter().any(|body| body.contains("vuelve a vincularla")),
+            "the web's own sentence, as a toast: {said:?}"
+        );
+        assert!(
+            !said.iter().any(|body| body.contains("API key")),
+            "and not the generic key notice: {said:?}"
+        );
+    }
+
+    /// The other side of the same coin: an account whose bearer is alive that
+    /// gets a 401 is a key problem, and the key notice is the useful answer.
+    #[test]
+    fn a_live_account_that_is_refused_keeps_the_key_notice() {
+        let _home = a_linked_account(60);
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("chatgpt".into());
+        let session = app.active_session_id.clone().expect("a default session");
+
+        app.handle_session_agent_message(
+            &session,
+            AgentMessage::Error {
+                message: "HTTP 401 (authentication failed): missing bearer".into(),
+            },
+        );
+
+        let said = toasts(&app);
+        assert!(
+            said.iter().any(|body| body.contains("API key")),
+            "the key notice still has its case: {said:?}"
+        );
     }
 }
 

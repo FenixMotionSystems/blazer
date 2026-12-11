@@ -170,6 +170,21 @@ impl App {
         Self::stored_chatgpt_credential(Self::chatgpt_sign_in()).is_some()
     }
 
+    /// Whether this machine's ChatGPT account is linked **and its bearer is
+    /// dead**: a token that is past its expiry, or close enough that it should
+    /// have been renewed and was not.
+    ///
+    /// This is the state a request goes out in when the renewal did not come
+    /// back (`apply_chatgpt_subscription_for` sends the stored token when it
+    /// cannot renew), so it is the state in which the provider's 401 means «la
+    /// sesión ha caducado» and not «falta la clave». Read from the store, not
+    /// cached, for the same reason as `chatgpt_account_linked`.
+    pub(super) fn chatgpt_session_expired() -> bool {
+        let now = chrono::Utc::now().timestamp();
+        Self::stored_chatgpt_credential(Self::chatgpt_sign_in())
+            .is_some_and(|stored| stored.needs_refresh(now))
+    }
+
     /// The ChatGPT link in direct mode: pick the path, then browser, loopback,
     /// done. It is reached from `/provider`, by picking the ChatGPT entry.
     pub(super) fn link_chatgpt_direct(&mut self) -> String {
