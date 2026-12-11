@@ -34,6 +34,15 @@ const OFFERED_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
 /// a server that is away must not keep a task (or the list) hanging.
 const OFFERED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often the answers waiting for this window's sessions are asked for.
+/// Shorter than the listing: somebody wrote to a person and is waiting on the
+/// answer, and a look with nothing waiting is one small GET.
+const PEER_INBOX_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long that look waits. The same reasoning as the listing: a server that
+/// is away fails, it does not hold the frame.
+const PEER_INBOX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the person can answer on a held message. The order here is the
 /// screen's order, and the one a stray Enter lands on is the one that lets
 /// nothing in.
@@ -701,6 +710,67 @@ impl App {
         }
     }
 
+    /// Ask the server what waits for this window's sessions.
+    ///
+    /// A message to another machine never required being on offer, so its
+    /// answer cannot require it either: the server keeps answers for sessions
+    /// that are not announcing anything, and this is how one is taken. The ids
+    /// asked for are the sessions this window holds — the only ones whose
+    /// `peers.remote` can be applied here — so a look never takes an answer
+    /// another window would drop.
+    fn ask_peer_inbox(&mut self) {
+        if self
+            .peer_taken_at
+            .is_some_and(|asked| asked.elapsed() < PEER_INBOX_REFRESH)
+        {
+            return;
+        }
+        let Some((url, token)) = self.remote_endpoint() else {
+            return;
+        };
+        if self.sessions.is_empty() {
+            return;
+        }
+        self.peer_taken_at = Some(std::time::Instant::now());
+        let sessions: Vec<String> = self.sessions.keys().cloned().collect();
+        let inbox = std::sync::Arc::clone(&self.peer_taken_inbox);
+        let client = crate::server_agent::http_client(Some(&token));
+        tokio::spawn(async move {
+            let relay = blazer_common::peer_relay::Relay::with_client(&url, &token, client);
+            let Ok(taken) = relay.inbox(&sessions, PEER_INBOX_TIMEOUT).await else {
+                return;
+            };
+            if let Ok(mut queue) = inbox.lock() {
+                queue.extend(taken);
+            }
+        });
+    }
+
+    /// Hand over what the last look at the inbox brought. Each answer enters by
+    /// the same door as one that arrives down the owner link, so this client's
+    /// `peers.remote` applies to it exactly as it does there. True when there
+    /// was something, so the loop redraws.
+    pub(super) fn poll_peer_taken_inbox(&mut self) -> bool {
+        let taken = self
+            .peer_taken_inbox
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        if taken.is_empty() {
+            return false;
+        }
+        for (session_id, message) in taken {
+            // A session this window closed between the look and the answer has
+            // nowhere to put it: the registry would refuse it as unknown, which
+            // is not a decision worth making here.
+            if !self.sessions.contains_key(&session_id) {
+                continue;
+            }
+            self.receive_remote_peer(&session_id, message);
+        }
+        true
+    }
+
     /// Start the turns other sessions asked for. A stopped session only runs
     /// because its sender set `wake`; the message itself is already in the
     /// registry's queue and goes down the turn's channel when it starts.
@@ -714,6 +784,8 @@ impl App {
         self.post_peer_relay();
         self.ask_offered_peers();
         self.poll_peer_offered_inbox();
+        self.ask_peer_inbox();
+        self.poll_peer_taken_inbox();
         let mut wakes: Vec<PeerMessage> = Vec::new();
         while let Ok(message) = self.peer_wake_rx.try_recv() {
             wakes.push(message);
@@ -1585,5 +1657,44 @@ mod tests {
         assert_eq!(relayed.text, "traigo un parche");
         assert_eq!(relayed.reply_to.as_deref(), Some("m-0"));
         assert!(relayed.wake);
+    }
+
+    /// 11-12-2026 (25.2): an answer the server was holding comes in by the same
+    /// door as one that arrived down the owner link — this client's
+    /// `peers.remote` applies to it — and a row for a session this window does
+    /// not hold is dropped rather than refused as a strange one.
+    #[test]
+    fn an_answer_taken_from_the_inbox_enters_like_a_relayed_one() {
+        let mut app = App::default();
+        app.session_peers =
+            blazer_core::peer_sessions::PeerSessions::with_remote(RemoteInbound::Ask);
+        app.sync_peer_sessions();
+        let id = app.active_session_id.clone().unwrap();
+        let answer = || RemotePeerMessage {
+            id: "m-2".into(),
+            from_id: "b".into(),
+            from: "casa/fix-build".into(),
+            text: "no, gracias".into(),
+            reply_to: Some("m-1".into()),
+            wake: false,
+            ts: "2026-12-11T00:00:00Z".into(),
+        };
+        {
+            let mut taken = app.peer_taken_inbox.lock().expect("the taken inbox");
+            taken.push(("otra".into(), answer()));
+            taken.push((id.clone(), answer()));
+        }
+
+        assert!(app.poll_peer_taken_inbox(), "there was something to take");
+
+        let held = app.session_peers.held();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].id, "m-2");
+        assert_eq!(held[0].reply_to.as_deref(), Some("m-1"));
+        assert_eq!(held[0].to_id, id);
+        assert!(
+            !app.poll_peer_taken_inbox(),
+            "a look that brings nothing has nothing to say"
+        );
     }
 }

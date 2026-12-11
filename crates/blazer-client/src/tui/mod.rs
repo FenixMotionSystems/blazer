@@ -1047,6 +1047,15 @@ pub struct App {
     peer_reply_out: Vec<app_peers::PeerReply>,
     peer_reply_inbox:
         std::sync::Arc<std::sync::Mutex<Vec<app_peers::PeerReplyOutcome>>>,
+    /// The answers the server was holding for this window's sessions, as the
+    /// last look at the inbox brought them: a reply to a message sent by a
+    /// session that is not on offer comes back this way (see `app_peers`).
+    peer_taken_inbox: std::sync::Arc<
+        std::sync::Mutex<Vec<(String, blazer_common::remote_session::RemotePeerMessage)>>,
+    >,
+    /// When the inbox was last asked for. Cheap and one hop away, but not on
+    /// every frame: a person is waiting on the answer, so seconds, not minutes.
+    peer_taken_at: Option<std::time::Instant>,
     /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
     /// The event loop drains this each frame instead of polling a single agent_rx.
     pub(crate) session_events_tx:
@@ -1460,6 +1469,8 @@ impl Default for App {
             peer_held_notice: None,
             peer_reply_out: Vec::new(),
             peer_reply_inbox: std::sync::Arc::default(),
+            peer_taken_inbox: std::sync::Arc::default(),
+            peer_taken_at: None,
         };
         app.sync_peer_sessions();
         app

@@ -20,12 +20,12 @@
 //! (they wait), and when two watchers answer the same permission the first one
 //! wins and the second is told so.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::response::IntoResponse;
 use axum::http::StatusCode;
 use axum::Json;
@@ -149,7 +149,21 @@ pub struct RemoteSessions {
     /// The browser notices to hand a state change to. `None` in tests and in a
     /// server built without a way to reach anybody.
     notifier: Option<crate::push::PushNotifier>,
+    /// Answers waiting for the sessions that sent the messages they answer.
+    /// A session that writes never had to be on offer, so its answer cannot
+    /// need it either: it is held here until that session asks, on the same
+    /// link it already uses (`GET /api/peers/inbox`).
+    peer_inbox: Arc<Mutex<HashMap<String, VecDeque<RemotePeerMessage>>>>,
 }
+
+/// How many answers are kept for one session before the oldest go. Held is
+/// never silent and never unbounded: an answer nobody came back for is the
+/// sender's session gone, and the cap keeps that from growing forever.
+const PEER_INBOX_PER_SESSION: usize = 64;
+
+/// How many sessions one look at the inbox may name: the window that asks has
+/// a handful open, and a request that names thousands is not one.
+const PEER_INBOX_MAX_QUERY: usize = 64;
 
 impl RemoteSessions {
     pub fn new() -> Self {
@@ -684,6 +698,49 @@ impl RemoteSessions {
         } else {
             PeerOutcome::NoOwner
         }
+    }
+
+    /// Hold an answer for a session that is not on offer here.
+    ///
+    /// A message to another machine never required being offered, so the answer
+    /// cannot either: the sender is a session of this installation that keeps
+    /// its link to the server and asks what waits for it. Nothing is judged
+    /// here — the session applies its own `peers.remote` when it takes it.
+    pub fn hold_peer_reply(&self, session_id: &str, message: RemotePeerMessage) {
+        let mut inbox = self.peer_inbox.lock().expect("peer inbox poisoned");
+        let queue = inbox.entry(session_id.to_string()).or_default();
+        queue.push_back(message);
+        while queue.len() > PEER_INBOX_PER_SESSION {
+            queue.pop_front();
+        }
+    }
+
+    /// What waits for these sessions, oldest first, taken: a message handed
+    /// over once is not handed over again. The order per session is the order
+    /// the answers arrived in, which is the order the messages were written.
+    pub fn take_peer_replies(&self, sessions: &[String]) -> Vec<(String, RemotePeerMessage)> {
+        let mut inbox = self.peer_inbox.lock().expect("peer inbox poisoned");
+        let mut out = Vec::new();
+        for id in sessions {
+            let Some(queue) = inbox.remove(id) else {
+                continue;
+            };
+            for message in queue {
+                out.push((id.clone(), message));
+            }
+        }
+        out
+    }
+
+    /// How many answers wait for one session. For the tests and for a server
+    /// that has to say whether anybody is waiting at all.
+    pub fn peer_replies_waiting(&self, session_id: &str) -> usize {
+        self.peer_inbox
+            .lock()
+            .expect("peer inbox poisoned")
+            .get(session_id)
+            .map(VecDeque::len)
+            .unwrap_or(0)
     }
 
     /// The sessions on offer, as the web's list shows them.
@@ -1325,7 +1382,30 @@ pub async fn send_peer_handler(
         wake: request.wake,
         ts: chrono::Utc::now().to_rfc3339(),
     };
-    match state.remote.deliver_peer(to, message) {
+    // An answer to a message this server relayed earlier is never lost because
+    // the session that wrote it is not on offer, or its link is down for the
+    // moment: it waits for that session in its inbox, which the session takes
+    // on the link it already keeps (`GET /api/peers/inbox`). A first message to
+    // an id nobody offers is still unknown — the inbox is for answers, not a
+    // hole anything can be posted into.
+    let answer = message.reply_to.is_some().then(|| message.clone());
+    let outcome = state.remote.deliver_peer(to, message);
+    if !matches!(outcome, PeerOutcome::Handed { .. }) {
+        if let Some(answer) = answer {
+            state.remote.hold_peer_reply(to, answer);
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "handed": true,
+                    "route": "inbox",
+                    "session_id": to,
+                    "decided_by": "the destination's peers.remote",
+                })),
+            )
+                .into_response();
+        }
+    }
+    match outcome {
         PeerOutcome::Handed { machine } => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -1353,6 +1433,66 @@ pub async fn send_peer_handler(
         )
             .into_response(),
     }
+}
+
+/// The session ids a look at the inbox names: `session=a&session=b`, each value
+/// read the way a URL writes it. Anything that is not an id this server would
+/// answer for is dropped — the query is a list of names, not a path — and the
+/// same id twice is one look.
+pub fn peer_inbox_ids(raw: &str) -> Vec<String> {
+    let mut wanted: Vec<String> = Vec::new();
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "session" {
+            continue;
+        }
+        let Ok(value) = urlencoding::decode(value) else {
+            continue;
+        };
+        let id = value.trim().to_string();
+        if id.is_empty() || !blazer_core::is_safe_session_id(&id) {
+            continue;
+        }
+        if wanted.len() >= PEER_INBOX_MAX_QUERY {
+            break;
+        }
+        if !wanted.contains(&id) {
+            wanted.push(id);
+        }
+    }
+    wanted
+}
+
+/// `GET /api/peers/inbox` — the answers waiting for sessions that are not on
+/// offer here.
+///
+/// Taking them is what empties the mailbox: an answer read twice is a message
+/// answered twice. What comes back is a peer message like the one the relay
+/// carries, so the session applies its own `peers.remote` to it exactly as it
+/// does to one that arrived down the owner link.
+pub async fn peer_inbox_handler(
+    State(state): State<Arc<crate::AppState>>,
+    RawQuery(query): RawQuery,
+) -> impl IntoResponse {
+    let wanted = peer_inbox_ids(query.as_deref().unwrap_or_default());
+    let messages: Vec<serde_json::Value> = state
+        .remote
+        .take_peer_replies(&wanted)
+        .into_iter()
+        .map(|(session_id, message)| {
+            serde_json::json!({
+                "session_id": session_id,
+                "message": message,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "messages": messages })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -2121,6 +2261,10 @@ mod tests {
                 axum::routing::post(send_peer_handler),
             )
             .route(
+                "/api/peers/inbox",
+                axum::routing::get(peer_inbox_handler),
+            )
+            .route(
                 "/api/sessions",
                 axum::routing::get(crate::sessions::list_sessions_handler),
             )
@@ -2517,6 +2661,90 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// 11-12-2026 (25.2): the answer to a peer message comes back even when the
+    /// session that sent it is not on offer — sending one never required being
+    /// offered, so the answer cannot require it either. The server holds it for
+    /// that session, and the session picks it up on the link it already has
+    /// (`GET /api/peers/inbox`).
+    #[tokio::test]
+    async fn an_answer_reaches_a_sender_that_is_not_on_offer() {
+        let (addr, _state, token, _dir) = live_server().await;
+        let client = reqwest::Client::new();
+
+        // The machine that was written to answers, addressing a session nobody
+        // offers here: that is the whole case.
+        let answer = client
+            .post(format!("http://{addr}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "to": "a-sin-oferta",
+                "from": "casa/fix-build",
+                "from_id": "b",
+                "text": "no, gracias",
+                "reply_to": "m-1",
+            }))
+            .send()
+            .await
+            .expect("the answer goes out");
+        assert_eq!(answer.status(), reqwest::StatusCode::OK);
+        let answer: serde_json::Value = answer.json().await.expect("an answer");
+        assert_eq!(answer["handed"], true);
+        assert_eq!(answer["route"], "inbox");
+
+        // The sender asks for what is waiting for its session.
+        let inbox = client
+            .get(format!("http://{addr}/api/peers/inbox?session=a-sin-oferta"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("the inbox");
+        assert_eq!(inbox.status(), reqwest::StatusCode::OK);
+        let inbox: serde_json::Value = inbox.json().await.expect("the messages");
+        assert_eq!(inbox["messages"][0]["session_id"], "a-sin-oferta");
+        assert_eq!(inbox["messages"][0]["message"]["text"], "no, gracias");
+        assert_eq!(inbox["messages"][0]["message"]["reply_to"], "m-1");
+
+        // And it is taken: a second look does not hand it over twice.
+        let again = client
+            .get(format!("http://{addr}/api/peers/inbox?session=a-sin-oferta"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("the second inbox");
+        let again: serde_json::Value = again.json().await.expect("the messages");
+        assert!(again["messages"]
+            .as_array()
+            .expect("a list")
+            .is_empty());
+
+        // A first message to an id nobody knows is still told as unknown: the
+        // inbox is for answers, not a hole where anything can be posted.
+        let unknown = client
+            .post(format!("http://{addr}/api/peers/send"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "to": "nadie",
+                "from": "casa/fix-build",
+                "from_id": "b",
+                "text": "hola",
+            }))
+            .send()
+            .await
+            .expect("the unknown request");
+        assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // And asking for another session's inbox says nothing: a session id
+        // this server does not hold for that caller is just empty.
+        let other = client
+            .get(format!("http://{addr}/api/peers/inbox?session=otra"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("another inbox");
+        let other: serde_json::Value = other.json().await.expect("the messages");
+        assert!(other["messages"].as_array().expect("a list").is_empty());
     }
 
     /// `/api/peers/send` over the real router: an authenticated caller hands
