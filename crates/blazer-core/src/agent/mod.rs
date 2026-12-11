@@ -4761,11 +4761,14 @@ impl Agent {
             image_request_limits: Some(self.effective_image_limits()),
             // Slot positions are the server's business: this call is relayed
             // or made directly, and whatever reserves slots decides there.
-            // What it is FOR, though, only this call knows: compaction reads
-            // the whole conversation once and is never resumed, so it must not
-            // take a conversation's slot (lote 140).
+            // What it is FOR, though, only this call knows: a compaction reads
+            // the whole conversation it is replacing, so it is that
+            // conversation's own traffic and asks for the kind its turns ask
+            // for — its own slot, never the small aux one, where a 450k
+            // conversation does not fit (lote 198, which reverses the lote 140
+            // choice of sending it to the aux slot).
             id_slot: None,
-            slot_call_kind: blazer_common::llm::CallKind::Aux,
+            slot_call_kind: self.slot_call_kind(),
             // A compaction run from a sub-agent belongs to the conversation
             // that launched it, and a relay books it with that parent.
             session_parent: self
@@ -4773,6 +4776,21 @@ impl Agent {
                 .then(|| self.coordinator_session_id.clone())
                 .flatten(),
             turn_state: Some(self.turn_state.clone()),
+        }
+    }
+
+    /// What this agent's calls are FOR, as far as a local model's slots go.
+    ///
+    /// A sub-agent's turn is work of the background — a conversation with its
+    /// own cache, but not the one a person is reading — and everything else the
+    /// agent sends belongs to the conversation it is running. Asked here and
+    /// nowhere else, so a turn and the compaction of that same conversation can
+    /// never disagree about which slot they want (lote 198).
+    fn slot_call_kind(&self) -> blazer_common::llm::CallKind {
+        if self.is_subagent {
+            blazer_common::llm::CallKind::Background
+        } else {
+            blazer_common::llm::CallKind::Session
         }
     }
 
@@ -15673,6 +15691,67 @@ mod subagent_relay_identity_tests {
             body.get("provider_id").and_then(|id| id.as_str()),
             Some("deepseek"),
             "the client still routes to its own provider"
+        );
+    }
+}
+
+/// What each request an agent makes is FOR, as far as a llama-server's slots go
+/// (lote 198, decision 21).
+///
+/// The main slots hold conversations and the aux slot is the small one — 100k
+/// beside 450k in the box this was written for — so a conversation's cache only
+/// survives in a slot of its own. A compaction reads the conversation it
+/// summarises and is that conversation's own traffic: it goes where its turns
+/// go, not to the aux slot, where it does not even fit.
+#[cfg(test)]
+mod slot_call_kind_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    fn build(is_subagent: bool) -> (Agent, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("slots-compaction".into())
+            .is_subagent(is_subagent)
+            .build(event_tx)
+            .expect("agent builds");
+        (agent, dir)
+    }
+
+    #[test]
+    fn the_compaction_of_a_conversation_asks_for_its_own_slot() {
+        let (agent, _dir) = build(false);
+        let request = agent.compaction_request_on_prefix("instructions", 4096, Some(4096));
+        assert_eq!(
+            request.slot_call_kind,
+            blazer_common::llm::CallKind::Session,
+            "a compaction is the conversation's own traffic, never the aux slot's"
+        );
+        assert_eq!(
+            request.session_id.as_deref(),
+            Some("slots-compaction"),
+            "and it names the conversation whose slot it wants"
+        );
+    }
+
+    #[test]
+    fn the_compaction_of_a_subagent_asks_for_the_kind_its_turns_ask_for() {
+        let (agent, _dir) = build(true);
+        let request = agent.compaction_request_on_prefix("instructions", 4096, Some(4096));
+        assert_eq!(
+            request.slot_call_kind,
+            blazer_common::llm::CallKind::Background,
+            "a sub-agent's compaction belongs to the sub-agent"
+        );
+        assert_eq!(
+            request.slot_call_kind,
+            agent.slot_call_kind(),
+            "the same slot its turns ask for"
         );
     }
 }

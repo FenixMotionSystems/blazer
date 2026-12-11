@@ -792,14 +792,21 @@ async fn a_one_shot_never_takes_an_agent_slot_when_there_is_no_aux_slot() {
 
 // =============================================================================
 // Lote 140 — a background slot, and a slot the server does not want
+//
+// Lote 198 — the main slots are Blazer's, the aux one is for loose work: what
+// lote 140 sent to the small slot (a third conversation, a sub-agent's turn)
+// waits for a main one instead, and a conversation is never pinned to the aux.
 // =============================================================================
 
-/// The measurement this lote exists for (06-12): two conversations in the
-/// two main slots, a third arriving. Waiting is what the scheduler did before,
-/// and on a TUI it means a person watching a spinner while a small slot sits
-/// empty. With a background slot declared, the third one runs there, now.
+/// A conversation that finds every main slot working waits; it never goes to
+/// the aux slot (lote 198, decision 21).
+///
+/// The aux slot is the small one — 100k beside 450k in the box this was written
+/// for — and a conversation does not fit in it. Lote 140 sent it there anyway
+/// to save the wait; that trade is reversed, and the queue says which
+/// conversation is waiting so the surface can say it too.
 #[tokio::test]
-async fn a_third_conversation_runs_in_the_background_slot_instead_of_waiting() {
+async fn a_third_conversation_waits_instead_of_taking_the_aux_slot() {
     let fake = FakeLlama::start().await;
     let provider = pinned(
         &fake,
@@ -818,50 +825,102 @@ async fn a_third_conversation_runs_in_the_background_slot_instead_of_waiting() {
     assert_eq!(a.0.as_ref().map(SlotLease::slot), Some(0));
     assert_eq!(b.0.as_ref().map(SlotLease::slot), Some(1));
 
-    let c = tokio::time::timeout(
-        Duration::from_millis(500),
-        scheduler.acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new()),
-    )
-    .await
-    .expect("the third conversation must not wait: a background slot is declared")
-    .expect("and it gets a slot");
-    assert_eq!(
-        c.0.as_ref().map(SlotLease::slot),
-        Some(2),
-        "the background slot"
-    );
-    assert_eq!(
-        scheduler.snapshot().1,
-        0,
-        "nobody is queued when there is somewhere to go"
-    );
-    // The spill is not an assignment: the background slot belongs to the loose
-    // work too, and no conversation claims it.
-    let (holders, _) = scheduler.snapshot();
+    let waiting = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move {
+            scheduler
+                .acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new())
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
-        holders.values().all(|held| held != "conv-c"),
-        "the spill is not sticky: {holders:?}"
+        !waiting.is_finished(),
+        "the third conversation waits: the aux slot is not a place for a conversation"
+    );
+    let view = scheduler.view();
+    assert_eq!(view.waiting_sessions, vec!["conv-c".to_string()], "{view:?}");
+    assert!(
+        !view.slots.iter().any(|slot| slot.slot == 2),
+        "the aux slot is not one of the views a conversation holds: {view:?}"
     );
 
-    drop(c.0);
+    // A main slot comes free: the waiter takes it, and it is a main one.
     drop(a.0);
-    // A main slot came free: the next turn of that conversation is a
-    // conversation again, and it migrates back without being told.
-    let again = scheduler
-        .acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new())
+    let taken = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiting conversation is served when a main slot frees up")
+        .unwrap()
+        .expect("a main slot was found");
+    assert_eq!(taken.0.as_ref().map(SlotLease::slot), Some(0));
+    assert_eq!(scheduler.snapshot().1, 0, "nobody is queued any more");
+}
+
+/// The policy for "one of them has to give its slot up" (lote 198): the
+/// conversation idle longest — never the aux slot — saved to disk first when
+/// the provider keeps caches there.
+///
+/// It is the same rule the scheduler already used to bring a conversation back
+/// to the slot it came from: the one that leaves keeps the slot as its anchor,
+/// so its next turn asks for that one first.
+#[tokio::test]
+async fn the_conversation_idle_longest_gives_its_slot_up_and_is_saved_first() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0, 1], Some(2)).with_disk_cache(true, Some(10)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    // conv-old worked in slot 0 and has been idle since.
+    let old = scheduler
+        .acquire(Some("conv-old"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(old.0.as_ref().map(SlotLease::slot), Some(0));
+    drop(old.0);
+    std::thread::sleep(Duration::from_millis(5));
+    // conv-new is working in slot 1, so that one is left alone.
+    let working = scheduler
+        .acquire(Some("conv-new"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(working.0.as_ref().map(SlotLease::slot), Some(1));
+
+    let arrival = scheduler
+        .acquire(
+            Some("conv-arrival"),
+            CallKind::Session,
+            &CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert_eq!(
-        again.0.as_ref().map(SlotLease::slot),
+        arrival.0.as_ref().map(SlotLease::slot),
         Some(0),
-        "a main slot, as soon as one is free"
+        "the idle one gives way; the one that is working is not interrupted"
     );
+    let save = arrival
+        .1
+        .save
+        .clone()
+        .expect("and its cache is written to disk before it goes");
+    assert_eq!(save.session, "conv-old");
+    assert_eq!(save.slot, 0);
+
+    provider
+        .hand_over(arrival.0.as_ref().expect("a slot was taken"), arrival.1.clone())
+        .await;
+    assert_eq!(fake.slot_actions(), vec!["0:save".to_string()]);
+    drop(arrival.0);
+    drop(working.0);
 }
 
-/// Background work — a swarm sub-agent's turn — takes the background slot, and
-/// shares it: it is not a place to keep one conversation's cache.
+/// A swarm sub-agent's turn is a conversation — it has its own history and will
+/// be resumed — so it keeps a main slot of its own instead of sharing the aux
+/// one, which is where its cache used to be thrown away (lote 198).
 #[tokio::test]
-async fn background_work_takes_the_background_slot_and_does_not_keep_it() {
+async fn a_subagents_turn_keeps_a_main_slot_of_its_own() {
     let fake = FakeLlama::start().await;
     let provider = pinned(&fake, SlotConfig::new(vec![0, 1], Some(2)));
     let scheduler = Arc::clone(provider.scheduler());
@@ -876,22 +935,108 @@ async fn background_work_takes_the_background_slot_and_does_not_keep_it() {
         .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(child.0.as_ref().map(SlotLease::slot), Some(2));
+    assert_eq!(
+        child.0.as_ref().map(SlotLease::slot),
+        Some(1),
+        "a main slot, never the aux one"
+    );
     drop(child.0);
     let child_again = scheduler
         .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(child_again.0.as_ref().map(SlotLease::slot), Some(2));
+    assert_eq!(
+        child_again.0.as_ref().map(SlotLease::slot),
+        Some(1),
+        "and it comes back to it, like any conversation"
+    );
     let (holders, _) = scheduler.snapshot();
     assert_eq!(
         holders.get(&0).map(String::as_str),
         Some("conv-a"),
         "the conversation is untouched: {holders:?}"
     );
-    assert!(
-        !holders.values().any(|held| held == "sub-1"),
-        "a background rider holds no assignment: {holders:?}"
+    assert_eq!(
+        holders.get(&1).map(String::as_str),
+        Some("sub-1"),
+        "the sub-agent holds its own slot: {holders:?}"
+    );
+}
+
+/// The only main slot is working and a sub-agent's turn arrives: it waits, and
+/// the queue names it. The aux slot is not where a conversation's cache goes.
+#[tokio::test]
+async fn a_subagents_turn_waits_rather_than_go_to_the_aux_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], Some(2)).with_wait(Duration::from_secs(30)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let main = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(main.0.as_ref().map(SlotLease::slot), Some(0));
+
+    let waiting = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move {
+            scheduler
+                .acquire(Some("sub-1"), CallKind::Background, &CancellationToken::new())
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!waiting.is_finished(), "it waits, it does not spill");
+    assert_eq!(
+        scheduler.view().waiting_sessions,
+        vec!["sub-1".to_string()],
+        "and the surface can say which sub-agent waits"
+    );
+
+    drop(main.0);
+    let taken = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the sub-agent is served when the main slot frees up")
+        .unwrap()
+        .expect("a main slot was found");
+    assert_eq!(taken.0.as_ref().map(SlotLease::slot), Some(0));
+}
+
+/// Loose work is what the aux slot is for, and it is the only thing that goes
+/// there (lote 198): a title, a recap, the web filter, an image analysis.
+#[tokio::test]
+async fn loose_work_is_all_that_lands_on_the_aux_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], Some(2)));
+
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(Some("sub-1"), CallKind::Background)).await;
+    turn(&provider, input(Some("conv-a"), CallKind::Aux)).await;
+    turn(&provider, input(None, CallKind::Aux)).await;
+
+    let chats = fake.chats();
+    assert_ne!(chats[0], "id_slot=2", "a conversation: {chats:?}");
+    assert_ne!(chats[1], "id_slot=2", "a sub-agent's turn: {chats:?}");
+    assert_eq!(chats[2], "id_slot=2", "loose work, with a session named");
+    assert_eq!(chats[3], "id_slot=2", "and loose work with none");
+}
+
+/// A provider that declares no main slot keeps exactly the behaviour it had:
+/// with only an aux slot there is nowhere else to go, so conversations and
+/// sub-agents land there as before (lote 198 leaves it alone).
+#[tokio::test]
+async fn an_aux_only_provider_keeps_the_behaviour_it_had() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(Vec::new(), Some(2)));
+
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(Some("sub-1"), CallKind::Background)).await;
+    assert_eq!(
+        fake.chats(),
+        vec!["id_slot=2".to_string(), "id_slot=2".to_string()]
     );
 }
 

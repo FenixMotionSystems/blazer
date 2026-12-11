@@ -16,9 +16,10 @@
 //! * a conversation takes the main slot nobody is using — the one idle longest
 //!   when they are all held — and keeps it while it lives, which is also what
 //!   keeps its prompt cache warm;
-//! * a third conversation goes to the background slot rather than waiting;
-//! * a one-shot (a title, a recap) and a swarm sub-agent's turn go to the
-//!   background slot.
+//! * a swarm sub-agent's turn is a conversation too, and keeps a main slot of
+//!   its own; when every main slot is working it waits, because the aux slot is
+//!   the small one and a conversation does not fit in it (lote 198);
+//! * a one-shot (a title, a recap) goes to the aux slot, and nothing else does.
 //!
 //! Nothing here runs unless the provider declares slots (`agentSlots`,
 //! `auxSlot` in this machine's `providers.json`): with none declared, every

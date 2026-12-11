@@ -9,12 +9,21 @@
 //!
 //! So a provider may declare which slots exist (`agentSlots`, `auxSlot` in
 //! providers.json) and this module does the bookkeeping: a conversation comes
-//! back to the slot it already has, a new one takes the main slot used least
-//! recently, and a conversation whose main slots are all busy goes to the
-//! BACKGROUND slot instead of waiting (lote 140) — there is a small slot for
-//! exactly that work. Only when the provider declares no background slot does
-//! a conversation wait, and then waiting is still better than evicting
-//! anybody: it costs a minute at worst, re-reading 100k costs five.
+//! back to the slot it already has, a new one takes the main slot nobody is
+//! using — or the one whose conversation has been idle longest, whose cache is
+//! written to disk first when the provider asked for that — and a conversation
+//! that finds every main slot working waits in the queue.
+//!
+//! The two kinds of slot are not interchangeable (lote 198, decision 21 of
+//! 10-12). The main slots are the big ones and they are Blazer's: a
+//! conversation and a swarm sub-agent's turn — a conversation with its own
+//! history, which will be resumed — always take one of those and never the aux
+//! slot, because a conversation does not fit in a slot sized for a title (100k
+//! against 450k in the box this was written for), and one of its two caches
+//! would be thrown away going in and again coming out. The aux slot is for the
+//! loose work that is made and thrown away: a title, a recap, the web filter,
+//! an image analysis, a goal check, a skill reflection, the mail. A provider
+//! that declares no main slot keeps exactly the behaviour it had.
 //!
 //! It lives in `blazer-common` and not in `blazer-server` because both
 //! surfaces own llama.cpp providers: the server relays for the TUI in server
@@ -291,8 +300,7 @@ impl SlotScheduler {
         &self.provider_id
     }
 
-    /// Take a slot for this request, going to the background one when the main
-    /// slots are all working.
+    /// Take a slot for this request.
     ///
     /// A conversation's own slot is an *affinity*, not a lock: two turns of the
     /// same conversation in flight both go to its slot, because moving either
@@ -320,7 +328,7 @@ impl SlotScheduler {
     ///      displaced, and the switch costs that slot its cache (the parameter
     ///      the docs call out);
     ///   4. everything a conversation does: the least recently used main slot,
-    ///      the background one, or the queue.
+    ///      or the queue.
     ///
     /// The model without the adapter is a slot apart too: `qwen4-35b-a3b` and
     /// `qwen4-35b-a3b+lora` in the same conversation keep two caches while two
@@ -362,11 +370,11 @@ impl SlotScheduler {
         }
 
         // Work of the background — a swarm sub-agent's turn — is a conversation
-        // that nobody is reading: it goes to the background slot and shares it.
-        // With no background slot declared it is a conversation like any other
-        // and follows every rule below, which is what keeps a two-slot server
-        // behaving exactly as it did.
-        if kind == CallKind::Background {
+        // with its own history, and it is resumed: it takes a main slot of its
+        // own and keeps it, exactly like the one a person is reading (lote
+        // 198). Only a provider that declares no main slot has nowhere else to
+        // go, and there it shares the background one as it always did.
+        if kind == CallKind::Background && self.config.agent_slots.is_empty() {
             if let Some(aux) = self.config.aux_slot {
                 return Ok((Some(self.ride(aux, None)), SlotHandover::default()));
             }
@@ -427,15 +435,22 @@ impl SlotScheduler {
                 handover,
             ));
         }
-        if let Some(aux) = self.config.aux_slot {
-            tracing::debug!(
-                provider = %self.provider_id,
-                slots = ?self.config.agent_slots,
-                slot = aux,
-                session = session.as_deref().unwrap_or(""),
-                "every main slot is working: this request runs in the background one"
-            );
-            return Ok((Some(self.ride(aux, None)), SlotHandover::default()));
+        // A provider that declares no main slot is the only one where a
+        // conversation may still land on the background one: there is nowhere
+        // else to go, and that is the behaviour it had before lote 198. With
+        // main slots declared it never does — the background slot is the small
+        // one, a conversation does not fit in it, and its cache would be lost
+        // on the way in and again on the way out — so it queues instead.
+        if self.config.agent_slots.is_empty() {
+            if let Some(aux) = self.config.aux_slot {
+                tracing::debug!(
+                    provider = %self.provider_id,
+                    slot = aux,
+                    session = session.as_deref().unwrap_or(""),
+                    "this provider declares no main slot: the request runs in the aux one"
+                );
+                return Ok((Some(self.ride(aux, None)), SlotHandover::default()));
+            }
         }
 
         self.join_queue(session.as_deref());

@@ -69,8 +69,8 @@ pub mod sampling;
 pub mod sandbox;
 pub mod session_sync;
 /// llama-server slot positions per provider: which conversation lives in which
-/// slot, and what goes to the background one. Shared by the server's relay and
-/// by the TUI's direct mode — see the module doc.
+/// slot, and which work is loose enough for the small one. Shared by the
+/// server's relay and by the TUI's direct mode — see the module doc.
 pub mod slots;
 pub mod stream_guard;
 pub mod text;

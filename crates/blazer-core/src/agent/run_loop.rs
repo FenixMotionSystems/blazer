@@ -1206,14 +1206,12 @@ impl Agent {
                     // from inside the agent loop. What the loop says is what
                     // the request is FOR: a sub-agent's turn is work of the
                     // background — it is a conversation with its own cache, but
-                    // it is not the one a person is reading — so it goes to the
-                    // background slot when the provider declares one (lote 140).
+                    // it is not the one a person is reading — and the slots it
+                    // may take are decided by the provider's own config (lote
+                    // 198: a sub-agent never lands on the small aux slot when
+                    // main ones are declared).
                     id_slot: None,
-                    slot_call_kind: if self.is_subagent {
-                        blazer_common::llm::CallKind::Background
-                    } else {
-                        blazer_common::llm::CallKind::Session
-                    },
+                    slot_call_kind: self.slot_call_kind(),
                     // A sub-agent's turn names the conversation it was launched
                     // from: a relay books the call and has none of this
                     // machine's session files. Sent only to a relay (see

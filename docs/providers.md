@@ -195,17 +195,24 @@ the request is for:
 | Request | Slot | Keeps it? |
 |---|---|---|
 | A turn of a conversation you are in | one of `agentSlots`, the one idle longest | yes, while the conversation lives |
-| A third conversation, both main slots working | `auxSlot` | no: it moves back to a main slot the moment one is free |
-| A swarm sub-agent's turn | `auxSlot` | no |
-| A title, a recap, a compaction, the web filter, an image analysis, a goal check, a skill reflection, an oracle call | `auxSlot` | no |
+| A swarm sub-agent's turn | one of `agentSlots`, like a conversation: it has a history of its own and is resumed | yes |
+| A compaction of a conversation | the slot that conversation holds | as long as the conversation |
+| A third conversation, every main slot working | the main slot idle longest — the conversation leaving it is saved to disk first when `slotCacheToDisk` is on — or none, and it waits | the one that leaves keeps that slot as its anchor, and comes back to it |
+| A title, a recap, the web filter, an image analysis, a goal check, a skill reflection, an oracle call | `auxSlot` | no |
 
-A request that takes a main slot saves the KV cache of the conversation it
-displaces only when `slotCacheToDisk` is on (the ceiling is `slotCacheMaxGb`,
-10 GB by default); otherwise that conversation re-reads on return. With no
-`auxSlot` declared there is nowhere else to go, so a third conversation waits
-for a main slot instead — in server mode the TUI's composer footer says that
-turn is *queued for the local model*, and the web's Settings → *llama-server
-slots* shows which sessions are waiting.
+**The main slots are Blazer's; the aux one is for loose work.** A conversation
+never runs in `auxSlot`, and neither does a sub-agent's turn: that slot is the
+small one (100k beside 450k in the box this was written for) and a conversation
+does not fit in it, so sending one there threw its cache away on the way in and
+again on the way out. Everything else follows from that: when every main slot is
+working the conversation waits — in server mode the TUI's composer footer says
+that turn is *queued for the local model*, and the web's Settings → *llama-server
+slots* shows which sessions are waiting — and when one is held but idle, the
+conversation that has been idle longest gives it up. Its KV cache is saved to
+disk first only when `slotCacheToDisk` is on (the ceiling is `slotCacheMaxGb`,
+10 GB by default, and the save costs ~3.5 s against ~61 s of re-reading);
+without it that conversation simply re-reads on return. A provider that declares
+no main slots keeps the behaviour it had: `auxSlot` is all there is.
 
 If the endpoint refuses the `id_slot` — a slot number the server does not have —
 Blazer retries that one request without it, warns in the log, and stops pinning
@@ -463,8 +470,8 @@ asks for a slot of its own, in this order:
    displaced for it;
 3. the slot the conversation itself holds, **sharing** it: nobody is displaced,
    and the switch costs that slot its cache, which is re-read on the next turn;
-4. what a conversation does anyway: the least recently used main slot,
-   `auxSlot`, or the queue.
+4. what a conversation does anyway: the least recently used main slot, or the
+   queue.
 
 With two main slots and one conversation, `qwen4-35b-a3b` and
 `qwen4-35b-a3b+lora` therefore keep two caches: comparing the two weights back

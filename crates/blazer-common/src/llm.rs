@@ -484,9 +484,11 @@ pub enum CallKind {
     #[default]
     Session,
     /// Work of the background: a swarm sub-agent's turn. It is a conversation
-    /// — it will be resumed — but it is not the one being read, so it goes to
-    /// the background slot when the provider declares one, and to a main slot
-    /// with the same sticky rules when it does not (lote 140).
+    /// — it will be resumed, and it has a cache worth keeping — so it takes a
+    /// main slot of its own and keeps it, exactly like the conversation a
+    /// person is reading. Only a provider that declares no main slot sends it
+    /// to the aux one, where there is nowhere else to go (lote 198; lote 140
+    /// used to give it the small aux slot).
     Background,
     /// A one-shot: a title, a recap, the web filter, anything never resumed.
     Aux,
