@@ -126,8 +126,18 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "bwrap": blazer_common::sandbox::bubblewrap_supported(),
+        // What the server's piece catalog asks a piece about itself, and what
+        // its row paints (lote 204). Without them the row had a version column
+        // nothing ever filled: `pieces::probe` reads `version` and `api` from
+        // this answer and this answer had neither.
+        "version": env!("CARGO_PKG_VERSION"),
+        "api": RUNNER_API,
     }))
 }
+
+/// The generation of this surface's own HTTP API, the number a consumer that
+/// speaks an older one refuses on. There has only ever been one.
+pub const RUNNER_API: u64 = 1;
 
 /// Builds the full router. Split out from `main` so route registration
 /// (which panics at build time on malformed path syntax) is unit-testable
@@ -222,6 +232,33 @@ mod auth_tests {
     async fn health_is_reachable_without_a_token() {
         let status = status_of(app_with(Some("s3cret")), "/health", None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Lote 204: the server's piece catalog reads `version` and `api` out of
+    /// `/health`, and this answer had neither, so the row's version column was
+    /// empty for the one piece that has a health endpoint.
+    #[tokio::test]
+    async fn health_says_which_version_and_api_it_is() {
+        let app = app_with(Some("s3cret"));
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+        assert_eq!(body["api"], serde_json::json!(RUNNER_API));
+        assert_eq!(
+            body["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION")),
+            "the version a piece row paints: {body}"
+        );
     }
 
     /// The guarded surface is the one that executes commands and moves files.

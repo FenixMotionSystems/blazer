@@ -146,7 +146,7 @@ it is. The machine id lives in `~/.blazer/chatgpt_host_id` (or
 | Symptom | Cause | What to do |
 |---|---|---|
 | `needs_push` in the web | Official path, no credential on the server | `blazer chatgpt push-login <server>` on the laptop |
-| «session expired» right after a link | The credential was linked on the other path | `/chatgpt` again on this machine, on this machine's path |
+| «session expired» right after a link | The credential was linked on the other path | Link again on this machine, on this machine's path: `/provider`, then the ChatGPT account row |
 | 429 with `subscription_sharing_usage_limit_exceeded` | The plan's window is spent | Wait for the reset, or review the cap in ChatGPT → Settings → Usage |
 | 403 with `subscription_sharing_user_not_eligible` | The account cannot use the plan here | Nothing to retry; a Go, Plus, Pro or Business plan is required |
 | 400 `Unsupported parameter` on the plan | A field the restricted endpoint refuses | A bug: the `chatgpt_plan` flag on the provider config was lost |

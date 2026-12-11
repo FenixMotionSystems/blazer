@@ -259,15 +259,15 @@ pub fn compute_context_window_metrics(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionLevel {
-    /// Auto (80%): real LLM summary. FIRST rung — the only layer that
-    /// compresses with understanding, so it must see the material whole.
+    /// Auto (90%, `AUTO_PCT`): real LLM summary. FIRST rung — the only layer
+    /// that compresses with understanding, so it must see the material whole.
     Auto,
-    /// Micro (85%): truncate verbose tool results in place. No LLM call.
-    /// SECOND rung — it only runs when a summary was not enough.
+    /// Micro (93%, `MICRO_PCT`): truncate verbose tool results in place. No LLM
+    /// call. SECOND rung — it only runs when a summary was not enough.
     Micro,
-    /// Emergency (95%): no LLM. Discard all but the last N messages. Always the
-    /// LAST rung: it is the only layer that cannot fail, so nothing may run
-    /// after it and nothing may make it unreachable.
+    /// Emergency (97%, `EMERGENCY_PCT`): no LLM. Discard all but the last N
+    /// messages. Always the LAST rung: it is the only layer that cannot fail,
+    /// so nothing may run after it and nothing may make it unreachable.
     Emergency,
 }
 

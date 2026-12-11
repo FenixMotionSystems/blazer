@@ -108,31 +108,7 @@ impl App {
         if conversation.calls == 0 {
             out.push_str(&format!("  {}\n", tr!(self, "usage-conversation-empty")));
         } else {
-            let floor = if conversation.unpriced > 0 { "+" } else { "" };
-            let mut parts = vec![
-                format!("{}{floor}", money(conversation.usd)),
-                calls_phrase(&self.lang, conversation.calls),
-            ];
-            if conversation.image_usd > 0.0 {
-                parts.push(
-                    i18n::t(
-                        &self.lang,
-                        "usage-images",
-                        &[("cost", &money(conversation.image_usd))],
-                    )
-                    .to_string(),
-                );
-            }
-            if conversation.video_usd > 0.0 {
-                parts.push(
-                    i18n::t(
-                        &self.lang,
-                        "usage-video",
-                        &[("cost", &money(conversation.video_usd))],
-                    )
-                    .to_string(),
-                );
-            }
+            let parts = conversation_spend_parts(&self.lang, &conversation);
             out.push_str(&format!("  {}\n", parts.join(" · ")));
             let owned: Vec<blazer_common::ledger::LedgerEntry> =
                 mine.iter().map(|e| (*e).clone()).collect();
@@ -248,6 +224,32 @@ impl App {
         }
         out
     }
+}
+
+/// The pieces of the conversation's line: the money — when at least one call
+/// has a price —, then how many calls, then the image and video shares.
+///
+/// The figure is `None` for a conversation nobody could price, and that is the
+/// help's promise: a local model or one without a tariff comes out with no
+/// money at all, not with a `$0.00` invented for it.
+fn conversation_spend_parts(
+    lang: &unic_langid::LanguageIdentifier,
+    spend: &super::app_session_spend::SessionSpend,
+) -> Vec<String> {
+    let money = super::app_spend::money;
+    let mut parts: Vec<String> = spend.money_text().into_iter().collect();
+    parts.push(calls_phrase(lang, spend.calls));
+    if spend.image_usd > 0.0 {
+        parts.push(
+            i18n::t(lang, "usage-images", &[("cost", &money(spend.image_usd))]).to_string(),
+        );
+    }
+    if spend.video_usd > 0.0 {
+        parts.push(
+            i18n::t(lang, "usage-video", &[("cost", &money(spend.video_usd))]).to_string(),
+        );
+    }
+    parts
 }
 
 /// "1 call" / "12 calls": Fluent here only sees strings, so the plural is chosen
@@ -407,5 +409,36 @@ mod tests {
             "desconocida",
             "better than claiming a length the provider never gave"
         );
+    }
+
+    /// Lote 204: the help of `/usage` promised «un modelo local o sin tarifa
+    /// sale sin cifra de dinero, no con un 0,00 $ inventado», and the line
+    /// printed `$0.00+` for a conversation where nothing had a price.
+    #[test]
+    fn a_conversation_nobody_could_price_is_a_count_and_no_money() {
+        let spend = crate::tui::app_session_spend::SessionSpend {
+            calls: 3,
+            unpriced: 3,
+            ..Default::default()
+        };
+        let parts = conversation_spend_parts(&lang_es(), &spend);
+        assert!(
+            parts.iter().all(|part| !part.contains('$')),
+            "a conversation nobody could price invented a figure: {parts:?}"
+        );
+        assert!(parts[0].contains('3'), "{parts:?}");
+    }
+
+    /// The other half: a conversation with a price keeps it, floor and all.
+    #[test]
+    fn a_priced_conversation_keeps_its_figure_and_the_floor() {
+        let spend = crate::tui::app_session_spend::SessionSpend {
+            calls: 2,
+            unpriced: 1,
+            usd: 0.02,
+            ..Default::default()
+        };
+        let parts = conversation_spend_parts(&lang_es(), &spend);
+        assert_eq!(parts[0], "$0.0200+", "{parts:?}");
     }
 }

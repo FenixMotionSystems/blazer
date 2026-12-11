@@ -39,7 +39,7 @@ read at all.
 | `BLAZER_CONNECTOR_CARDS_FILE` | `$BLAZER_HOME/connector-cards.json` | the connector cards Blazer reads | `blazer-mcp/src/asks.rs` |
 | `BLAZER_GENERATION_FILE` | `$BLAZER_HOME/generation.json` | the nicknames and tiers of the image and video models | `blazer-common/src/generation/tiers.rs` |
 | `BLAZER_GENERATION_MODELS_FILE` | `$BLAZER_HOME/generation-models.json` | the image and video models imported from a provider | `blazer-common/src/generation/catalog.rs` |
-| `BLAZER_AGENTS_DIR` | `$BLAZER_HOME/agents` | where the headless host keeps its agents and their socket (a named pipe on Windows) | `blazer-client/src/host.rs` |
+| `BLAZER_AGENTS_DIR` | `$BLAZER_HOME/agents` | where the headless host keeps its agents. Its socket is **not** here on Unix: it lives at `$XDG_RUNTIME_DIR/blazer/<hash>.sock` — short enough for the kernel's limit, hashed from the folder so every client of one host agrees — and under `$TMPDIR/blazer-<uid>/` when there is no session runtime dir. On Windows it is the pipe `\\.\pipe\blazer-agents-<user>-<hash>` | `blazer-client/src/host.rs` |
 | `BLAZER_BUNDLED_SKILLS_DIR` | `/opt/blazer` | skills shipped inside a deployment, the lowest precedence of every source | `blazer-core/src/tools/skills.rs` |
 | `BLAZER_CONTACTS_PATH` | `$BLAZER_HOME/contacts.json` | the contacts store | `blazer-extras/src/contacts/mod.rs` |
 | `BLAZER_MAIL_STORE_PATH` | `$BLAZER_HOME/mail_store.json` | the local mailbox a mail tool reads | `blazer-extras/src/mail/mod.rs` |

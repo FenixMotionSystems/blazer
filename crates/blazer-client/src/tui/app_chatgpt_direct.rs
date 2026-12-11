@@ -170,7 +170,8 @@ impl App {
         Self::stored_chatgpt_credential(Self::chatgpt_sign_in()).is_some()
     }
 
-    /// `/chatgpt` in direct mode: pick the path, then browser, loopback, done.
+    /// The ChatGPT link in direct mode: pick the path, then browser, loopback,
+    /// done. It is reached from `/provider`, by picking the ChatGPT entry.
     pub(super) fn link_chatgpt_direct(&mut self) -> String {
         match Self::chatgpt_sign_in() {
             SignInMethod::Official => self.link_chatgpt_official(),

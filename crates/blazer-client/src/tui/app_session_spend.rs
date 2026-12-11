@@ -50,14 +50,28 @@ impl SessionSpend {
         spend
     }
 
-    /// `$0.0526`, with a trailing `+` when some call could not be priced
-    /// (the figure is then a floor). Nothing before the first call.
-    pub fn header_text(&self) -> Option<String> {
+    /// The money this conversation has cost, with a trailing `+` when some call
+    /// could not be priced (the figure is then a floor). `None` before the first
+    /// call and when no call has a price at all: `money()` would say `$0.00`,
+    /// and a zero nobody computed is a claim.
+    pub fn money_text(&self) -> Option<String> {
         if self.calls == 0 {
+            return None;
+        }
+        // Every call unpriced: there is no figure, only the count. `$0.00+` is
+        // the floor of an empty sum, and /usage's help promises no money for a
+        // model without a tariff (lote 204).
+        if self.unpriced == self.calls {
             return None;
         }
         let floor = if self.unpriced > 0 { "+" } else { "" };
         Some(format!("{}{floor}", super::app_spend::money(self.usd)))
+    }
+
+    /// `$0.0526`, with a trailing `+` when some call could not be priced
+    /// (the figure is then a floor). Nothing before the first call.
+    pub fn header_text(&self) -> Option<String> {
+        self.money_text()
     }
 }
 
@@ -500,5 +514,25 @@ mod tests {
         let entries = vec![entry("mine", Modality::Llm, Some(0.0))];
         let spend = SessionSpend::from_entries(&entries, &["mine".into()]);
         assert_eq!(spend.header_text().as_deref(), Some("$0.00"));
+    }
+
+    /// Lote 204: the help of `/usage` promises that a model without a tariff
+    /// comes out with no money figure, not with an invented `0,00 $`. A
+    /// conversation where **no** call has a price is exactly that case: the
+    /// floor of an empty sum is not a figure.
+    #[test]
+    fn a_conversation_where_no_call_has_a_price_shows_no_figure() {
+        let entries = vec![
+            entry("mine", Modality::Llm, None),
+            entry("mine", Modality::Llm, None),
+        ];
+        let spend = SessionSpend::from_entries(&entries, &["mine".into()]);
+        assert_eq!((spend.calls, spend.unpriced), (2, 2));
+        assert_eq!(
+            spend.money_text(),
+            None,
+            "nothing was priced, so `$0.00+` is a number nobody computed"
+        );
+        assert_eq!(spend.header_text(), None);
     }
 }

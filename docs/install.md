@@ -38,8 +38,13 @@ sh install.sh
 The script:
 
 - reads the newest **published** release (or `BLAZER_VERSION`, if you set one);
-- downloads `blazer-linux-x86_64`, `blazer-linux-aarch64`, `blazer-darwin-x86_64`
-  or `blazer-darwin-aarch64`, whichever matches the machine;
+- downloads the asset that matches the machine: `blazer-linux-x86_64` or
+  `blazer-windows-x86_64.exe` today, and `blazer-darwin-x86_64` /
+  `blazer-darwin-aarch64` once the macOS job is switched on. A release that
+  does not carry your machine's file installs nothing and says so: there is no
+  Linux ARM64 binary yet — the release workflow builds the Linux one for
+  `x86_64` only — so an `aarch64` box builds from source with
+  `sh install.sh` in a clone;
 - checks it against the `SHA256SUMS` the release ships and **installs nothing**
   if the hash does not match or the file is missing;
 - puts it in `~/.local/bin/blazer`, executable, by writing beside it and

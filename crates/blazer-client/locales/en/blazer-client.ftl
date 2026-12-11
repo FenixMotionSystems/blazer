@@ -239,14 +239,15 @@ chatgpt-browser-opened = Browser opened.
 chatgpt-browser-failed = Could not open the browser.
 chatgpt-error-unknown = unknown error
 chatgpt-response-unrecognized = unrecognised server response
-# /chatgpt in direct mode (app_chatgpt_direct.rs): browser and loopback callback.
+# The ChatGPT link in direct mode (app_chatgpt_direct.rs): browser and loopback
+# callback. It is reached from /provider, the ChatGPT account row.
 chatgpt-direct-callback-title = Account linked
 chatgpt-direct-callback-body = You can go back to the terminal.
 chatgpt-direct-callback-timeout = the browser wait timed out
 chatgpt-direct-callback-no-code = the browser sent no code
 chatgpt-direct-bind-failed = Could not listen on localhost:{ $port }: { $error }. If a sign-in is already half done, close it and try again.
-chatgpt-direct-open-failed-copied = Could not open the browser. The URL was copied to the clipboard, but this attempt is already closed so it does not leave port { $port } busy. Run /chatgpt again; if it does not open, paste the copied URL right away.
-chatgpt-direct-open-failed = Could not open or copy the URL. Run /chatgpt again and open this address while the attempt is still live:
+chatgpt-direct-open-failed-copied = Could not open the browser. The URL was copied to the clipboard, but this attempt is already closed so it does not leave port { $port } busy. Try again from /provider (the ChatGPT account row); if it does not open, paste the copied URL right away.
+chatgpt-direct-open-failed = Could not open or copy the URL. Try again from /provider and open this address while the attempt is still live:
 chatgpt-direct-cancelled = Linking cancelled: { $error }
 chatgpt-direct-callback-invalid = Invalid browser response: { $error }
 chatgpt-direct-state-mismatch = The response does not belong to this request; nothing has been saved.
@@ -256,7 +257,7 @@ chatgpt-direct-token-unreadable = Unreadable token response: { $error }
 chatgpt-direct-store-open-failed = Linked, but the store could not be opened: { $error }
 chatgpt-direct-linked = ChatGPT account linked on this machine.
 chatgpt-direct-save-failed = Linked, but it could not be saved: { $error }
-chatgpt-official-bind-failed = Could not open a free port on 127.0.0.1: { $error }. Run /chatgpt again.
+chatgpt-official-bind-failed = Could not open a free port on 127.0.0.1: { $error }. Try again from /provider.
 chatgpt-official-linked = ChatGPT account linked on this machine with your plan (official sign-in).
 
 # ==============================================================================
@@ -1824,16 +1825,16 @@ help-mode-ask-summary = Asks for UI confirmation on every tool use.
 help-mode-ask-detail = Every tool invocation requires explicit user approval through the UI. safest mode for exploration.
 
 help-mode-edit-title = /mode edit
-help-mode-edit-summary = Auto reads and edits; bash/git with UI review.
-help-mode-edit-detail = File reads and edits happen automatically. Bash and git commands still require UI review before execution.
+help-mode-edit-summary = Auto reads and edits; low-risk commands pass too.
+help-mode-edit-detail = File reads and edits happen automatically. Bash and git commands of low risk (looking, `git status`, `ls`) pass without a question; medium risk and above require UI review before execution.
 
 help-mode-auto-title = /mode auto
-help-mode-auto-summary = Bypass all permissions.
-help-mode-auto-detail = All tools execute without any approval. Use with caution — the agent can modify files and run commands freely.
+help-mode-auto-summary = Bypass permissions: almost everything passes without approval.
+help-mode-auto-detail = Almost every tool executes without approval. What still ends in a card: a command of critical risk, the tools that always ask (the ones that spend money, write skills or act outside Blazer) and a high-risk action the reviewer blocks. Use with caution — the agent can modify files and run commands.
 
 help-mode-plan-title = /mode plan
 help-mode-plan-summary = Read-only and planning mode.
-help-mode-plan-detail = The agent can only read files and plan. No modifications are allowed. Useful for analysis and architecture discussions.
+help-mode-plan-detail = The agent reads, plans and writes its plan and its lists; any other change is refused instead of asked. Useful for analysis and architecture discussions.
 
 help-mode-yolo-title = /mode yolo
 help-mode-yolo-summary = Asks nothing: only the hard barriers and the always-ask tools still stop it.
@@ -2620,7 +2621,7 @@ panic-notice-no-message = Internal failure in { $location }. The details, with t
 cmddesc-dictation = Dictation into the box, unsent
 help-cmd-dictation-title = /dictation, /dic, /dictado
 help-cmd-dictation-summary = Speak and the text lands in the box, unsent.
-help-cmd-dictation-detail = Turns dictation on and off. The ear is the local one by default (Parakeet through speech.cpp); /dictation api sends it to Voxtral with your key and /dictation server to the server, in server mode. The first time the voice leaves the machine it says so. The text arrives by phrases (word by word with the API ear) and never sends itself: you edit it and send it with Enter. Esc while dictating cancels it and gives the box back as it was; after it ends, Esc removes only the dictated text. If a phrase fails, the last ten minutes of audio are kept and /dictation retry hears the same audio again. The key is Ctrl+Space, or Alt+M for the terminals and IBus that keep the first one. /dictation doctor says what is missing.
+help-cmd-dictation-detail = Turns dictation on and off. The ear is the local one by default (Parakeet through speech.cpp); /dictation api sends it to Voxtral with your key and /dictation server to the server, in server mode. The first time the voice leaves the machine it says so. The text arrives by phrases — with the API ear the phrase is painted in the box in grey while it is transcribed, and it lands when the phrase closes — and never sends itself: you edit it and send it with Enter. Esc while dictating cancels it and gives the box back as it was; after it ends, Esc removes only the dictated text. If a phrase fails, the last ten minutes of audio are kept and /dictation retry hears the same audio again. The key is Ctrl+Space, or Alt+M for the terminals and IBus that keep the first one. /dictation doctor says what is missing.
 dictation-preparing = preparing the { $ear } ear…
 dictation-listening = ● recording { $time } { $bars } · { $key } to stop
 dictation-transcribing = · transcribing…
@@ -2654,7 +2655,7 @@ dictation-doctor-mic-ok = ready
 dictation-key-stop = { $key } to stop
 dictation-ear-now = dictating with the { $ear } ear
 dictation-ear-not-saved = dictating with { $ear }, but I could not remember it: { $why }
-dictation-api-notice = your voice goes to { $provider } ({ $model }) to be transcribed; the text stays here and the audio is not kept
+dictation-api-notice = your voice goes to { $provider } ({ $model }) to be transcribed; the text stays here and, if the transcription fails, the audio is kept for ten minutes in case you retry
 dictation-server-notice = your voice goes to your server ({ $url }) and it transcribes it
 dictation-no-key = no transcription key: set { $name } in the environment, or api_key in [dictation]
 dictation-key-rejected = the transcription key is not accepted

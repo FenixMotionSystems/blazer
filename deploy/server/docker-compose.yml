@@ -22,8 +22,8 @@ services:
       # Host path comes from OCR_TMP_HOST_DIR in the stable dir's .env (not in git).
       - ${OCR_TMP_HOST_DIR:-/data/ocr/glmocr-models/blazer-ocr-tmp}:/ocr-tmp
       # Bind the whole host config dir (read-only). The REAL production
-      # blazer-server.toml (model qwen3.6-35b) lives at /opt/blazer/config on the
-      # host and is NOT in git, so deploys never overwrite it. The repo's
+      # blazer-server.toml lives at /opt/blazer/config on the host and is NOT in
+      # git, so deploys never overwrite it. The repo's
       # deploy/server/blazer-server.toml is only a placeholder example.
       - /opt/blazer/config:/opt/blazer/config:ro
     env_file:

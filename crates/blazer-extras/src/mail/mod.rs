@@ -1,9 +1,13 @@
 //! Native Mail Connector (`mail_read`, `mail_write`).
 //!
-//! Generic email connector supporting:
+//! Generic email connector with two drivers, chosen by each account's
+//! `driver`:
 //! 1. **`hub`** (`mail-hub` or any HTTP JSON mail bridge via `BLAZER_MAIL_HUB_URL` or `~/.blazer/mail.json`).
-//! 2. **`jmap`** (Standard RFC 8620 JMAP HTTP API — Fastmail, Stalwart, Cyrus, etc.).
-//! 3. **`local`** (`~/.blazer/mail_store.json` or `.eml` directory for local/offline queues, drafts, and testing).
+//! 2. **`local`** (`~/.blazer/mail_store.json` or `.eml` directory for local/offline queues, drafts, and testing).
+//!
+//! There is no JMAP driver: reading and sending for real live in
+//! `feat/blazer-mail`, unmerged, and the decision of 10-12 is that they come
+//! after the bot. A header here used to list JMAP as a third one.
 //!
 //! Security boundary:
 //! - External email bodies are untrusted input and are always wrapped in

@@ -62,7 +62,10 @@ else.
 What the tool may write does not include the provider or the model of the
 conversation it is in. Those move with `/model` and `/provider`, yours alone;
 the agent can change numbers, task models and the profiles of its subagents,
-never the pair it is answering through.
+never the pair it is answering through. Nor the permission rules themselves:
+`deny`, `ask` and `allow` are all `Never` rows, so the agent asks you to edit
+`permissions.json` by hand instead of writing a rule that forbids or makes a call
+ask.
 
 **The web chat starts in `auto`.** Its tools run inside the runner's jail, one
 sandbox per session, so approving a write in there one by one contained nothing
@@ -164,7 +167,7 @@ What the jail mounts, and why it is not the whole home:
 | `/tmp` | its own, a tmpfs of 512 MB by default | what a command writes there dies with it |
 | `/proc`, `/dev` | the jail's own | almost every program asks for them |
 | the network | **open** | `auto` installs dependencies |
-| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are *not* passed: a key agent or a window to type into has nothing to do inside a cage. Of the `BLAZER_*` variables, only the six the jail sets for the folders of the workspace and the profile it runs under: `BLAZER_WORKSPACE_ROOT`, `BLAZER_ATTACHMENTS_DIR`, `BLAZER_ARTIFACTS_DIR`, `BLAZER_SCRATCH_DIR`, `BLAZER_LOGS_DIR` and `BLAZER_WORKSPACE_EXEC_PROFILE`. Every other `BLAZER_*` — the caller's token included — is left behind (`crates/blazer-common/src/sandbox.rs`) |
+| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are *not* passed: a key agent or a window to type into has nothing to do inside a cage. **No `BLAZER_*` variable crosses the door at all** — not the caller's token, and not one naming the workspace folders either: a command finds its folder as its working directory. What the jail does set is `PATH`, `HOME` (the copy the jail owns), `TMPDIR`/`TMP`/`TEMP`, the locale and `TERM`/`USER`/`LOGNAME`/`SHELL`, plus `CARGO_HOME`, `RUSTUP_HOME` and `GOMODCACHE` when they point at something the jail mounts, and `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS`/`SSH_ASKPASS=/bin/false`, a `DBUS_SESSION_BUS_ADDRESS` that does not exist and `GH_PROMPT_DISABLED=1` so a remote order fails at once instead of waiting for a prompt nobody will answer (`crates/blazer-common/src/sandbox.rs`) |
 
 A `cwd` outside the working folder is writable too when a call asks to start
 there — a build in another checkout is a real thing — and nothing else is.

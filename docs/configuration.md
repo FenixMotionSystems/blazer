@@ -96,7 +96,7 @@ modal even though the server is what reads it.
 | `connection.model_input_modalities.<model>` | a list: `text`, `image`, `audio`, `video` | `client.toml` | `next turn` | What the provider's own `/models` declared the model takes, written by the direct refresh. A per-model entry in `providers.json` still wins. See [`providers.md`](providers.md#what-the-endpoint-says-its-models-take). |
 | `connection.model_tool_call.<model>` | bool | `client.toml` | `next turn` | Whether the model declared native tool calling (`supported_parameters`), from the same refresh. Painted in the model picker. |
 | `connection.model_reasoning_support.<model>` | bool | `client.toml` | `next turn` | Whether the model declared reasoning, from the same refresh. Painted in the model picker. |
-| `workloads.<mode>.<task>.provider` | a provider id | `client.toml` | `next turn` | The provider for one task: `mode` is `direct` or `server`, and `task` is `title`, `web_filter`, `vision`, `recap`, `review`, `compaction`, `decision`, `default` or `voice`. |
+| `workloads.<mode>.<task>.provider` | a provider id | `client.toml` | `next turn` | The provider for one task: `mode` is `direct` or `server`, and `task` is `title`, `web_filter`, `vision`, `recap`, `review`, `compaction`, `decision`, `default` or `voice`. The terminal is what reads these slots, in both modes: a conversation in the web chat compacts with its own model, so `compaction` is the terminal's, not the server's. |
 | `workloads.<mode>.<task>.model` | a model name | `client.toml` | `next turn` | The model for that task. |
 | `agents.<name>.provider` | a provider id | `blazer-server.toml`, `[agents.*]` | `restart` | The provider one profile runs on. The server builds its agents at start-up. |
 | `agents.<name>.model` | a model name | `blazer-server.toml`, `[agents.*]` | `restart` | The model of that profile. |
@@ -124,15 +124,13 @@ write them and says which file to edit instead. The three stores live beside
 
 ### In the registry, with no writer
 
-Three rows are `Asks` — the list says a person could be asked — but no surface's
-desk writes their files yet, so `set_config` refuses them with the file to edit
-by hand. They are not in `read_config` either; their file is one of the ones
-named under `not_read_here`.
+One row is `Asks` — the list says a person could be asked — but no surface's
+desk writes its file yet, so `set_config` refuses it with the file to edit by
+hand. It is not in `read_config` either; its file is one of the ones named under
+`not_read_here`.
 
 | Key | Value | File | Applies | Where it is changed |
 |---|---|---|---|---|
-| `permissions.deny` | a rule | `permissions.json` | `now` | By hand, with `/permisos`, or in Settings → Permissions. It appends to the user's list. |
-| `permissions.ask` | a rule | `permissions.json` | `now` | The same, appended to `ask`, so the call asks in every mode. |
 | `connectors.<id>.enabled` | bool | `connectors.json` | `now` | Settings → Connectors, which is the switch for whether a connector's tools are offered at all. |
 
 ### The keys it never changes
@@ -148,6 +146,8 @@ refusal says which of these it is and where the value is typed.
 | `providers.<id>.api_key` | `providers.json` | `now` | A provider's key on the server: the provider panel is where it is typed. |
 | `auth.<provider>` | `auth.json` | `restart` | The stored credential of one provider. Never read, never written here. |
 | `permissions.allow` | `permissions.json` | `now` | Rules that let a call pass with no question. Loosening security is your decision, and `deny` beats `ask` beats `allow`. |
+| `permissions.deny` | `permissions.json` | `now` | Rules that forbid a call. The first version has the agent ask you for the permission rules instead of writing them, so this one is edited by hand, with `/permisos` or in Settings → Permissions. |
+| `permissions.ask` | `permissions.json` | `now` | Rules that make a call ask in every mode. By hand as well, for the same reason: `deny` beats `ask` beats `allow`. |
 | `agent.auto_approve_read_only` | `blazer-server.toml` | `restart` | A security switch of the server: it decides who is asked. |
 | `backend.allow_outbound_api` | `blazer-server.toml` | `restart` | Whether the server may reach the network. A chat does not widen its own reach. |
 | `agent.system_prompt` | `blazer-server.toml` | `restart` | The server's own system prompt: changed from a chat it is a surprise, not a setting. |

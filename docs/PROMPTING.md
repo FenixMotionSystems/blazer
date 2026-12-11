@@ -5,22 +5,28 @@ Blazer builds system prompts from a small shared contract instead of a single fl
 The shape is:
 
 - `assistant_name`
-- `execution_mode`
-- `surface`
 - `workload`
-- environment/runtime note
+- `surface`
+- `execution_mode`
 - optional project memory index
+- optional `[person]` instructions from the person
 - optional host-specific `additional_instructions`
 
-In code, the effective order is:
+In code, the effective order is (`build_system_prompt_with_options` in
+`crates/blazer-common/src/prompting.rs`):
 
 1. base identity
-2. execution mode (`server` vs `direct`)
+2. workload (`chat`, `coding`, `autonomous`)
 3. surface (`web`, `tauri`, `tui`, `fenixpad`, `blazer_remote`)
-4. workload (`chat`, `coding`, `autonomous`, `fim`)
-5. execution-environment summary
-6. project/workspace memory index
+4. execution mode (`server` vs `direct`)
+5. project/workspace memory index
+6. the person's own `[person] instructions`
 7. host append-only instructions from config
+
+The environment (operating system, shell, date) is not a section of its own: the
+tool block carries it, and repeating it would be the same facts twice. `fim` is
+the exception to the stack: a completion is not a conversation, so that workload
+gets its own prompt and nothing else.
 
 That means yes: the prompts concatenate, but in a controlled stack instead of one giant handwritten blob.
 

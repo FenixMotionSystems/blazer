@@ -5,8 +5,8 @@
 //                                       is the ones put away (D6)
 //   DELETE /api/sessions/:id          — hard-delete a session dir + index entry
 //   POST   /api/sessions/:id/archive  — put a session away / take it back (D6)
-//   GET    /api/sessions/:id/export   — download session as .tar.gz (pull)
-//   POST   /api/sessions/import       — upload session tar.gz (push)
+//   GET    /api/sessions/:id/export   — download session as .tar.zst (pull)
+//   POST   /api/sessions/import       — upload session .tar.zst (push)
 //
 // A folder that is a copy of another computer's session (it has
 // `remote-copy.json`) may only be archived or deleted by that computer — a TUI
@@ -648,9 +648,13 @@ pub async fn export_session_handler(
 // POST /api/sessions/import  (push: archive → this server)
 // ---------------------------------------------------------------------------
 //
-// Accepts a .tar.zstd archive (same format as /export) as multipart upload.
-// Extracts into sessions_dir. Existing sessions are overwritten ONLY if the
-// request includes ?overwrite=true; otherwise they are skipped.
+// Accepts a .tar.zst archive (same format as /export) as multipart upload.
+// Extracts into sessions_dir and writes over whatever is already there: an
+// import is a restore, and the session id is the archive's own first path
+// segment. There is no `?overwrite` flag — a directory of the same session is
+// replaced entry by entry. An archive is refused whole when one of its entries
+// climbs out of sessions_dir (`is_safe_archive_entry`) or when it unpacks past
+// the size cap.
 
 pub async fn import_session_handler(
     State(state): State<Arc<crate::AppState>>,

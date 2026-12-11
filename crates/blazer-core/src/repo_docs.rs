@@ -483,10 +483,11 @@ mod tests {
     // ── The model a reader is offered ────────────────────────────────────────
     //
     // Decision 19 (10-12): what is published names no concrete model as an
-    // example. A page, an example file and a prompt are all copied by somebody
-    // who has no way of knowing why that id and not another, and a product's
-    // documentation is not the place to advertise one vendor's week. The
-    // organisation stays; a provider is not a model and stays with it.
+    // example. A page, an example file, a prompt and the files under `deploy/`
+    // are all copied by somebody who has no way of knowing why that id and not
+    // another, and a product's documentation is not the place to advertise one
+    // vendor's week. The organisation stays; a provider is not a model and
+    // stays with it.
 
     /// The families whose ids are models. The sweep looks for one next to a
     /// version, not for the word: `llama.cpp` and `llama-server` are programs,
@@ -549,8 +550,10 @@ mod tests {
     )];
 
     /// Everything this tree offers to be copied: the published pages, every
-    /// file under `examples/`, and the prompts the agent and the configurator
-    /// read.
+    /// file under `examples/`, the prompts the agent and the configurator read,
+    /// and `deploy/` — the compose file is installed on the server by the
+    /// deploy and the example TOML is baked into the image, so both are copied
+    /// by whoever deploys (lote 204, point 6).
     fn published_text_files(root: &Path) -> Vec<PathBuf> {
         let mut files = published_docs(root);
         let mut examples = Vec::new();
@@ -558,8 +561,11 @@ mod tests {
         let mut prompts = Vec::new();
         walk(&root.join("prompts"), &mut prompts);
         prompts.retain(|path| path.extension().is_some_and(|e| e == "md"));
+        let mut deploy = Vec::new();
+        walk(&root.join("deploy"), &mut deploy);
         files.extend(examples);
         files.extend(prompts);
+        files.extend(deploy);
         files.sort();
         files.dedup();
         files

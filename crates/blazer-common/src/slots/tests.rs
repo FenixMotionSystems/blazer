@@ -738,6 +738,54 @@ async fn the_conversation_leaving_is_saved_before_the_new_one_arrives() {
     );
 }
 
+/// Lote 204: `slotCacheMaxGb` never bounded anything, because the size of a
+/// saved cache was thrown away (`note_cache_saved(..., None)`) and the ceiling
+/// then fell back to counting entries. llama-server does report it, as
+/// `n_written`, in the save's answer.
+#[tokio::test]
+async fn the_size_of_a_saved_cache_is_read_back_from_the_save() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    // conv-a works in the only slot and leaves it; conv-b takes it and pushes
+    // conv-a's cache to disk on the way in.
+    let a = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .expect("the only slot is free");
+    assert_eq!(a.0.as_ref().map(SlotLease::slot), Some(0));
+    drop(a.0);
+    let b = scheduler
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .expect("conv-a left the slot");
+    let lease = b.0.expect("the slot conv-a left");
+    let handover = b.1.clone();
+    assert_eq!(
+        handover.save.as_ref().map(|save| save.session.as_str()),
+        Some("conv-a")
+    );
+    provider.hand_over(&lease, handover).await;
+
+    let disk: Vec<(String, Option<u64>)> = scheduler
+        .state
+        .lock()
+        .unwrap()
+        .disk
+        .iter()
+        .map(|entry| (entry.session.clone(), entry.bytes))
+        .collect();
+    assert_eq!(
+        disk,
+        vec![("conv-a".to_string(), Some(1024))],
+        "the save said `n_written` and the ceiling is by bytes once the sizes are known"
+    );
+}
+
 /// Two turns of one conversation at the same time share its slot: the second
 /// one must not free the slot the first is still using.
 #[tokio::test]

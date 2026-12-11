@@ -211,7 +211,9 @@ slots* shows which sessions are waiting — and when one is held but idle, the
 conversation that has been idle longest gives it up. Its KV cache is saved to
 disk first only when `slotCacheToDisk` is on (the ceiling is `slotCacheMaxGb`,
 10 GB by default, and the save costs ~3.5 s against ~61 s of re-reading);
-without it that conversation simply re-reads on return. A provider that declares
+without it that conversation simply re-reads on return. The ceiling is counted by
+bytes from the size llama-server reports when it saves, and by caches kept —
+three per main slot — for a save that reports none. A provider that declares
 no main slots keeps the behaviour it had: `auxSlot` is all there is.
 
 If the endpoint refuses the `id_slot` — a slot number the server does not have —

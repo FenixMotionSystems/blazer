@@ -188,10 +188,10 @@ async fn push_login(server: Option<String>, lang: Option<String>) -> Result<i32>
     let Some(credential) = credential else {
         match lang {
             Lang::Es => eprintln!(
-                "No hay ninguna cuenta de ChatGPT vinculada en este portátil. Ejecuta `/chatgpt` primero (vía oficial)."
+                "No hay ninguna cuenta de ChatGPT vinculada en este portátil. Vincúlala desde la TUI (`/provider`, la fila de la cuenta de ChatGPT) y reinténtalo."
             ),
             Lang::En => eprintln!(
-                "No ChatGPT account is linked on this laptop. Run `/chatgpt` first (official path)."
+                "No ChatGPT account is linked on this laptop. Link it from the TUI (`/provider`, the ChatGPT account row) and try again."
             ),
         }
         return Ok(1);

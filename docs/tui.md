@@ -78,7 +78,7 @@ What the footer says, and why it matters:
 |---|---|
 | Opening the ear | `preparing the local ear…` |
 | Listening | `● recording 0:03 ▁▂▅··· · Ctrl+Space to stop` — a level meter, the seconds and the key |
-| Waiting for the text | `· transcribing…`, and `· transcribing: ⟨what it is hearing⟩` when the ear streams |
+| Waiting for the text | `· transcribing…`, and the words heard so far painted in the box in grey when the ear streams |
 | It ended | `dictated: 9 words · Esc to undo`, or the reason: `stopped: 60 s without hearing you`, `no microphone found`, `local dictation is not ready: the model is missing (⟨path⟩)` |
 
 ### Which ear hears you
@@ -89,7 +89,7 @@ remembered: the choice survives the session.
 | Ear | What hears you | What leaves the machine | What it costs |
 |---|---|---|---|
 | `local` (the default) | **Parakeet TDT 0.6B v3** through speech.cpp, one `speech worker` process kept alive for the session and closed after five idle minutes | nothing | 0 € |
-| `api` | **Voxtral** with *your* key: realtime over a WebSocket (text word by word while you speak) or Mini Transcribe by file | the audio of each phrase, to Mistral | 0,008 $/min realtime, 0,0035 $/min by file |
+| `api` | **Voxtral** with *your* key: realtime over a WebSocket (the phrase is sent when it closes, and its words show up in the box in grey while it is transcribed) or Mini Transcribe by file | the audio of each phrase, to Mistral | 0,008 $/min realtime, 0,0035 $/min by file |
 | `server` | the `blazer-server` this TUI is connected to, which transcribes it with its own Parakeet or its own key (only in server mode) | the audio of each phrase, to your server | 0 €, or what the server pays |
 
 The first time the voice leaves the machine — `api` or `server` — a notice says
