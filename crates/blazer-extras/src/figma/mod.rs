@@ -30,16 +30,37 @@ fn figma_api_base() -> String {
 }
 
 pub fn resolve_figma_token() -> Option<String> {
+    token_with_source().map(|(token, _)| token)
+}
+
+/// The token and the place it came from, in one lookup, so the card that says
+/// what the connector found and the call that uses it keep the same order
+/// (decision of 11-12, question 26.4). Never the token itself.
+fn token_with_source() -> Option<(String, &'static str)> {
     for env_key in ["FIGMA_TOKEN", "FIGMA_API_KEY", "BLAZER_FIGMA_TOKEN"] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some((trimmed.to_string(), env_key));
             }
         }
     }
 
     blazer_common::auth::resolve_connector_secret(&["figma", "figma_token"])
+        .map(|token| (token, "~/.blazer/auth.json"))
+}
+
+/// What the connector found for its card: where the token came from, or every
+/// place that was looked at. There is no public mode here — without a token
+/// nothing can be read.
+pub fn presence() -> blazer_common::connectors::ConnectorFound {
+    use blazer_common::connectors::ConnectorFound;
+    match token_with_source() {
+        Some((_, source)) => ConnectorFound::Found(source.to_string()),
+        None => ConnectorFound::Missing(
+            "FIGMA_TOKEN, FIGMA_API_KEY, BLAZER_FIGMA_TOKEN, ~/.blazer/auth.json".to_string(),
+        ),
+    }
 }
 
 /// Normalize a Figma node ID (`"12-34"` or `"12%3A34"` -> `"12:34"`).

@@ -32,11 +32,19 @@ fn github_api_base() -> String {
 }
 
 pub fn resolve_github_token() -> Option<String> {
+    token_with_source().map(|(token, _)| token)
+}
+
+/// The token and where it was found, in one lookup: the card that says what the
+/// connector found and the call that uses it cannot disagree about the order
+/// (decision of 11-12, question 26.4). The second half is a variable name, a
+/// file or a command — never the token.
+fn token_with_source() -> Option<(String, &'static str)> {
     for env_key in ["GITHUB_TOKEN", "GH_TOKEN", "BLAZER_GITHUB_TOKEN"] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some((trimmed.to_string(), env_key));
             }
         }
     }
@@ -44,19 +52,33 @@ pub fn resolve_github_token() -> Option<String> {
     if let Some(token) =
         blazer_common::auth::resolve_connector_secret(&["github", "github_token", "gh"])
     {
-        return Some(token);
+        return Some((token, "~/.blazer/auth.json"));
     }
 
     if let Ok(out) = Command::new("gh").args(["auth", "token"]).output() {
         if out.status.success() {
             let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !tok.is_empty() {
-                return Some(tok);
+                return Some((tok, "gh auth token"));
             }
         }
     }
 
     None
+}
+
+/// What the connector found for its card: which place the token came from, or
+/// every place that was looked at and came back empty. Public tokens work, so a
+/// miss is not a broken connector — it reads public repositories only.
+pub fn presence() -> blazer_common::connectors::ConnectorFound {
+    use blazer_common::connectors::ConnectorFound;
+    match token_with_source() {
+        Some((_, source)) => ConnectorFound::Found(source.to_string()),
+        None => ConnectorFound::Missing(
+            "GITHUB_TOKEN, GH_TOKEN, BLAZER_GITHUB_TOKEN, ~/.blazer/auth.json, gh auth token"
+                .to_string(),
+        ),
+    }
 }
 
 /// Parse `"owner/repo"` or a full `"https://github.com/owner/repo/..."` URL

@@ -13,6 +13,9 @@ pub mod contacts;
 pub mod figma;
 pub mod github;
 pub mod mail;
+/// What each connector found where it runs: the key, the file or the helper
+/// binaries, for the card that says so (decisions of 11-12, 26.1 and 26.4).
+pub mod presence;
 pub mod storage;
 pub mod youtube;
 

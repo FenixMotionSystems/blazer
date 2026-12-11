@@ -192,8 +192,7 @@ fn load_accounts() -> Vec<MailAccountConfig> {
     }]
 }
 
-fn resolve_hub_token(account: &MailAccountConfig) -> Option<String> {
-    if let Some(env_name) = account.token_env.as_deref() {
+fn resolve_hub_token(account: &MailAccountConfig) -> Option<String> {    if let Some(env_name) = account.token_env.as_deref() {
         if let Ok(tok) = std::env::var(env_name) {
             let trimmed = tok.trim();
             if !trimmed.is_empty() {
@@ -210,6 +209,31 @@ fn resolve_hub_token(account: &MailAccountConfig) -> Option<String> {
         }
     }
     blazer_common::auth::resolve_connector_secret(&["mail_hub", "mail-hub", "mail"])
+}
+
+/// Where this connector's mailboxes come from, and what it is missing, for the
+/// card that says what it found (decision of 11-12, question 26.4). It reads
+/// the same two places a call does — the hub's address and the local store —
+/// and never changes either.
+pub fn presence() -> blazer_common::connectors::ConnectorFound {
+    use blazer_common::connectors::ConnectorFound;
+    let hub_address = std::env::var("BLAZER_MAIL_HUB_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty());
+    if hub_address.is_some() {
+        return match load_accounts().first() {
+            Some(account) if resolve_hub_token(account).is_some() => {
+                ConnectorFound::Found("BLAZER_MAIL_HUB_URL, BLAZER_MAIL_HUB_TOKEN".to_string())
+            }
+            _ => ConnectorFound::Missing(
+                "BLAZER_MAIL_HUB_TOKEN, CONTROL_API_KEY, ~/.blazer/auth.json".to_string(),
+            ),
+        };
+    }
+    match LocalMailStore::default_path() {
+        Ok(path) => ConnectorFound::Found(path.display().to_string()),
+        Err(_) => ConnectorFound::Missing("BLAZER_MAIL_STORE_PATH".to_string()),
+    }
 }
 
 fn build_hub_client(account: &MailAccountConfig) -> Result<reqwest::Client> {

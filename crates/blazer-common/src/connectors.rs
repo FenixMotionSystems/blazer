@@ -107,6 +107,23 @@ pub fn connector_by_id(id: &str) -> Option<&'static Connector> {
         .find(|c| c.id.eq_ignore_ascii_case(id) || c.name.eq_ignore_ascii_case(id))
 }
 
+/// What one of Blazer's own connectors found where it runs, or what it looked
+/// for and did not find.
+///
+/// Decisions of 11-12, questions 26.1 and 26.4: the card of a built-in
+/// connector says where it runs — this process, so the person's machine in
+/// direct mode and the server when the TUI is linked to one — and what it needs
+/// there, including which key it found. The detail is a variable, a file or a
+/// command: names that read the same in both languages, so the interface writes
+/// the sentence around them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectorFound {
+    /// Found, and this names the place: `GITHUB_TOKEN`, `yt-dlp`, a file.
+    Found(String),
+    /// Looked for and not found; this lists the places that were looked at.
+    Missing(String),
+}
+
 /// Which connectors are on. A connector missing from the file is off.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorsConfig {

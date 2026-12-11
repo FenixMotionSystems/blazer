@@ -259,6 +259,34 @@
                 {connector.tools.join(' · ')}
               {/if}
             </div>
+            {#if !isMcp(connector)}
+              <!-- Decisions of 11-12, questions 26.1 and 26.4: where this one
+                   runs, what it needs there, and what it found of that. The
+                   web is always the server's own surface, so "runs on the
+                   server" is the truth here and the TUI says the other half. -->
+              <div class="cx-tools">{copy.connectorsWhereServer}</div>
+              <div class="cx-desc">
+                {fill(copy.connectorsNeeds as string, {
+                  needs:
+                    (copy as Record<string, string>)[`connectorNeeds_${connector.id}`] ??
+                    connector.description,
+                })}
+              </div>
+              {#if connector.found}
+                <div class="cx-tools">
+                  {fill(copy.connectorsFound as string, { detail: connector.found })}
+                </div>
+              {:else if connector.missing}
+                <div class="cx-tools">
+                  {fill(copy.connectorsMissing as string, { detail: connector.missing })}
+                </div>
+              {/if}
+              {#if connector.id === 'figma'}
+                <!-- Question 27.3: Figma's own MCP does not connect today, so
+                     the card says it and offers the ways out. -->
+                <div class="cx-tools">{copy.connectorFigmaMcp}</div>
+              {/if}
+            {/if}
             {#if isMcp(connector)}
               {#each askLines(connector, copy as Record<string, string>) as line}
                 <div class="cx-tools">{line}</div>

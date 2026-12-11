@@ -37,6 +37,10 @@ export type NativeConnector = {
   origin: 'native';
   state: string;
   available?: boolean;
+  /** Where it found its key, its file or its helper binaries (26.4). */
+  found?: string | null;
+  /** What it looked at and did not find, when nothing turned up. */
+  missing?: string | null;
 };
 
 /** A connector with a card, as the server lists it. */

@@ -103,3 +103,62 @@ describe('la lista de Conectores', () => {
     }
   });
 });
+
+// Decisiones del 11-12, preguntas 26.1 y 26.4: la ficha de un conector propio
+// dice dónde corre (aquí, el servidor), qué necesita allí y qué encontró — la
+// clave, el fichero o las herramientas — o qué le falta.
+describe('la ficha de un conector propio', () => {
+  beforeEach(() => {
+    app.locale = 'es';
+  });
+
+  test('dice dónde corre, qué necesita, qué encontró y qué le falta', async () => {
+    serve({
+      connectors: [
+        { ...connectors[0], found: 'GITHUB_TOKEN' },
+        { ...connectors[2], missing: 'FIGMA_TOKEN, ~/.blazer/auth.json' },
+      ],
+    });
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mount(ConnectorsSection, { target: target(), props: {} });
+      await settle();
+      const html = document.body.innerHTML;
+      expect(html).toContain('Corre en el servidor');
+      expect(html).toContain('Necesita:');
+      expect(html).toContain('Encontró: GITHUB_TOKEN');
+      expect(html).toContain('Le falta: FIGMA_TOKEN');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  test('la de Figma dice que su MCP no conecta y las salidas (27.3)', async () => {
+    serve({
+      connectors: [
+        {
+          kind: 'native',
+          id: 'figma',
+          name: 'Figma',
+          description: 'Diseños.',
+          tools: ['figma_inspect'],
+          enabled: true,
+          origin: 'native',
+          state: 'on',
+          available: true,
+          missing: 'FIGMA_TOKEN',
+        },
+      ],
+    });
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mount(ConnectorsSection, { target: target(), props: {} });
+      await settle();
+      const html = document.body.innerHTML;
+      expect(html).toContain('Su MCP hoy no conecta');
+      expect(html).toContain('http://127.0.0.1:3845/mcp');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+});

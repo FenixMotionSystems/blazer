@@ -117,3 +117,21 @@ pub use user_hooks::UserConfigurableHook;
 /// feature). Without them the connectors show as unavailable and their tools
 /// are never offered.
 pub const EXTRAS_COMPILED: bool = cfg!(feature = "extras");
+
+/// What one of Blazer's own connectors found where it runs — the key, the file
+/// or the helper binaries — or the places that were looked at and came back
+/// empty (decisions of 11-12, questions 26.1 and 26.4).
+///
+/// `None` for a name that is not one of them, and for a build without extras:
+/// there is no connector to ask.
+#[cfg(feature = "extras")]
+pub fn connector_found(id: &str) -> Option<blazer_common::connectors::ConnectorFound> {
+    blazer_extras::presence::found(id)
+}
+
+/// What one of Blazer's own connectors found where it runs. A build without
+/// extras has none of them, so there is nothing to report.
+#[cfg(not(feature = "extras"))]
+pub fn connector_found(_id: &str) -> Option<blazer_common::connectors::ConnectorFound> {
+    None
+}
