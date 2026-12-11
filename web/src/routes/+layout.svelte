@@ -23,6 +23,7 @@
   import { themeAccent, themeClassName } from '$lib/theme';
   import { isStaleChunkError, reloadForStaleClient } from '$lib/staleClient';
   import { chatIdOutsideTheTab } from '$lib/temporaryChatResume';
+  import { syncModelFavorites } from '$lib/stores/modelFavorites.svelte';
 
   let { children } = $props();
 
@@ -53,6 +54,15 @@
   $effect(() => {
     void [app.mode, app.activeChatId, app.activeRemoteId, app.activeJobId, conn.status, conn.config.mode];
     syncPresence();
+  });
+
+  // The starred models belong to the person, not to this browser (lote 206,
+  // decision 5.3): once the server is up, this tab takes its list — or hands
+  // over the one it remembers, the first time. The store answers once per tab;
+  // a server that is not there leaves the cache in place.
+  $effect(() => {
+    if (conn.status !== 'connected') return;
+    void syncModelFavorites();
   });
 
   $effect(() => {

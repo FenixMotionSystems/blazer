@@ -122,6 +122,7 @@ What the settings write, and where:
 | Connector switches | `connectors.json` |
 | MCP servers | `mcp.json` |
 | Skills switch, commit signature, research, generation models | `skills-settings.json`, `coauthor-settings.json`, `research-settings.json`, `generation-models.json` |
+| The starred models of the chip | `model-favorites.json` |
 | Accounts and API keys | `accounts.json` |
 | Memory | the server's memory directories, by scope |
 
@@ -136,6 +137,13 @@ Since lote 192 the server stores them with the conversation
 (`GET`/`POST /api/sessions/<id>/prefs`), so the same chat opens in the same mode
 on the phone; the tab only keeps a cache of the last answer it saw, to paint
 something before the server replies.
+
+The **starred models** of the chip are the person's, not a browser's either:
+`GET`/`PUT /api/model-favorites` keeps them in `model-favorites.json`, so the
+same favourites come up on the phone and on a second computer. The browser's
+`localStorage` holds the last list it saw, to paint the menu before the server
+answers, and the first browser that finds the server with no list uploads the
+one it remembers — the list nobody had to star again.
 
 A conversation starts in **`auto`**, the mode the terminal calls by that name
 ([`permissions.md`](permissions.md)): the chat's tools run inside the runner's

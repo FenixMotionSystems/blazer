@@ -81,6 +81,7 @@ mod mcp_config;
 mod mcp_handlers;
 mod mcp_project;
 mod memory_api;
+mod model_favorites;
 mod ocr_handlers;
 mod permissions_handlers;
 mod personalization;
@@ -2571,6 +2572,14 @@ async fn main() -> Result<()> {
             "/api/settings/coauthor",
             get(coauthor_settings::settings_get_handler)
                 .post(coauthor_settings::settings_update_handler),
+        )
+        // The models starred in the chat's chip. They belong to the person, not
+        // to a browser: every device reads the same list here (lote 206,
+        // decision 5.3). The browser keeps a copy only to paint the chip before
+        // this answers.
+        .route(
+            "/api/model-favorites",
+            get(model_favorites::get_handler).put(model_favorites::put_handler),
         )
         // The person's own instructions and tone (lote 156): what the web's
         // Personalización page writes and every prompt the server builds

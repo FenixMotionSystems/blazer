@@ -1,8 +1,10 @@
 import { describe, test, expect } from 'bun:test';
 import {
   MAX_RECENTS,
+  favoritesPlan,
   isFavorite,
   menuModels,
+  parseFavoritesAnswer,
   parseModelList,
   pushRecent,
   sameModel,
@@ -109,5 +111,62 @@ describe('menuModels', () => {
 
   test('sin nada devuelve recientes vacíos', () => {
     expect(menuModels([], [])).toEqual({ kind: 'recents', items: [] });
+  });
+});
+
+// Lote 206, decisión 5.3: los favoritos pasan al servidor y el navegador se
+// queda como caché. Las dos mitades que deciden qué se hace con las dos listas
+// viven aquí, lejos del fetch, para poder probarlas sin servidor.
+describe('parseFavoritesAnswer', () => {
+  test('lee la lista y si hay algo guardado', () => {
+    expect(parseFavoritesAnswer({ favorites: [A, B], stored: true })).toEqual({
+      favorites: [A, B],
+      stored: true,
+    });
+  });
+
+  test('descarta entradas inválidas como el resto de listas', () => {
+    const answer = parseFavoritesAnswer({
+      favorites: [A, { provider: '', model: 'x' }, { model: 'y' }, B, { ...A }],
+      stored: true,
+    });
+    expect(answer?.favorites).toEqual([A, B]);
+  });
+
+  test('sin las dos mitades no se entiende: no puede pisar la caché', () => {
+    expect(parseFavoritesAnswer(null)).toBeNull();
+    expect(parseFavoritesAnswer({ favorites: [A] })).toBeNull();
+    expect(parseFavoritesAnswer({ stored: true })).toBeNull();
+    expect(parseFavoritesAnswer({ favorites: 'nada', stored: true })).toBeNull();
+  });
+});
+
+describe('favoritesPlan', () => {
+  test('con lista guardada, manda el servidor', () => {
+    expect(favoritesPlan([A], { favorites: [B], stored: true })).toEqual({
+      favorites: [B],
+      upload: false,
+    });
+  });
+
+  test('una lista vacía guardada a propósito borra la caché, no la resucita', () => {
+    expect(favoritesPlan([A], { favorites: [], stored: true })).toEqual({
+      favorites: [],
+      upload: false,
+    });
+  });
+
+  test('sin nada guardado, lo que el navegador recuerda se sube una vez', () => {
+    expect(favoritesPlan([A, B], { favorites: [], stored: false })).toEqual({
+      favorites: [A, B],
+      upload: true,
+    });
+  });
+
+  test('sin nada guardado y sin caché no hay nada que subir', () => {
+    expect(favoritesPlan([], { favorites: [], stored: false })).toEqual({
+      favorites: [],
+      upload: false,
+    });
   });
 });
