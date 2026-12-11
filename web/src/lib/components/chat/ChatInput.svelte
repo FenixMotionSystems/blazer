@@ -47,6 +47,7 @@
     showTools = true,
     slashCommands = false,
     draftKey: draftKeyOverride,
+    remoteSession = false,
     onsend,
     onstop,
     onaside
@@ -62,6 +63,9 @@
     /** The chat this composer writes for, when it is not `app.activeChatId`
      *  (a remote session). Left out, the window's open chat is the one. */
     draftKey?: string;
+    /** A session that runs on somebody's computer: its TUI has no queue, so
+     *  Enter is read at the next safe point and the hint must not promise one. */
+    remoteSession?: boolean;
     onsend?: (text: string, attachments: Attachment[], opts?: { delivery?: InjectionDelivery }) => void;
     onstop?: () => void;
     /** `/btw`: open the margin on this chat. The panel lives in the pane, so
@@ -1120,10 +1124,18 @@
         {#if !softKeyboard}
           <!-- The three kinds, in three words: the title spells all of them out,
                Shift+Enter included. It is the first thing to go when the row
-               runs out of room. -->
-          <span class="hint" title={copy.sendHint}>
-            <kbd>↵</kbd> {copy.sendHintQueue} · <kbd>Ctrl+↵</kbd> {copy.sendHintNow} · <kbd>Ctrl+⇧↵</kbd> {copy.sendHintSteer}
-          </span>
+               runs out of room. A session on a PC knows two: Enter is a «now»
+               there, so the row says so instead of promising a queue that the
+               TUI on the other side does not have. -->
+          {#if remoteSession}
+            <span class="hint" title={copy.sendHintRemote}>
+              <kbd>↵</kbd> {copy.sendHintNow} · <kbd>Ctrl+⇧↵</kbd> {copy.sendHintSteer}
+            </span>
+          {:else}
+            <span class="hint" title={copy.sendHint}>
+              <kbd>↵</kbd> {copy.sendHintQueue} · <kbd>Ctrl+↵</kbd> {copy.sendHintNow} · <kbd>Ctrl+⇧↵</kbd> {copy.sendHintSteer}
+            </span>
+          {/if}
         {/if}
         {#if showStop || app.isGenerating}
           <!-- Enter steers while the agent runs, but the only button was Stop, so

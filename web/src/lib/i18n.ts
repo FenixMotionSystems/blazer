@@ -339,6 +339,9 @@ export const I18N = {
     asideNoModel: 'No hay ningún modelo con el que responder al margen.',
     askAnything: 'Pregunta cualquier cosa…',
     sendHint: 'Enter: a la cola, al final del turno · Ctrl+Enter: ya, lo lee sin cortar · Ctrl+Shift+Enter: corta y redirige · Shift+Enter: nueva línea',
+    // La sesión de un PC no tiene cola: la lleva una TUI, que lee lo que llega
+    // con Enter en el siguiente punto seguro — lo mismo que un «ya».
+    sendHintRemote: 'Enter: ya, lo lee en el siguiente punto seguro · Ctrl+Shift+Enter: corta y redirige · Shift+Enter: nueva línea',
     // The short line beside the send button: the three kinds, in three words.
     sendHintQueue: 'cola',
     sendHintNow: 'ya',
@@ -1658,6 +1661,9 @@ export const I18N = {
     asideNoModel: 'There is no model to answer the aside with.',
     askAnything: 'Ask anything…',
     sendHint: 'Enter: queue it for the end of the turn · Ctrl+Enter: read now, without cutting · Ctrl+Shift+Enter: cut and redirect · Shift+Enter: new line',
+    // A PC session has no queue: its TUI reads what arrives with Enter at the
+    // next safe point, which is what a «now» says.
+    sendHintRemote: 'Enter: read now, at the next safe point · Ctrl+Shift+Enter: cut and redirect · Shift+Enter: new line',
     sendHintQueue: 'queue',
     sendHintNow: 'now',
     sendHintSteer: 'redirect',

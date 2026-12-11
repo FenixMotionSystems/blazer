@@ -123,6 +123,7 @@
       {controller}
       showAttachments
       showTools={false}
+      remoteSession
       draftKey={`remote:${id}`}
       onapprove={(toolId: string, payload?: Record<string, unknown>) =>
         approveRemoteTool(id, toolId, payload)}

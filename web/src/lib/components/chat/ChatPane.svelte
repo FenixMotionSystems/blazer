@@ -27,6 +27,7 @@
     centered,
     slashCommands = false,
     draftKey,
+    remoteSession = false,
     onaside
   }: {
     controller: ChatController;
@@ -51,6 +52,9 @@
      *  whose session is not `app.activeChatId` (a remote session) passes its own
      *  so the draft never lands in somebody else's composer. */
     draftKey?: string;
+    /** The session runs on somebody's computer: its TUI has no queue, so the
+     *  composer's hint must not promise one. */
+    remoteSession?: boolean;
     /** `/btw`: the chat has a margin. The panel is opened from the composer and
      *  lives in this pane, beside the transcript and never inside it. */
     onaside?: (question: string) => void;
@@ -184,6 +188,7 @@
     showTools={showTools}
     slashCommands={slashCommands}
     draftKey={draftKey}
+    {remoteSession}
     showStop={controller.status === 'running'}
     placeholder={controller.placeholder
       ?? (controller.pendingQuestion

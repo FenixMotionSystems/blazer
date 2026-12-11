@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import { flushSync, mount, stubFetch, target } from '$lib/testing/svelte-client';
 import ChatInput from './ChatInput.svelte';
 import { app } from '$lib/stores/app.svelte';
+import { I18N } from '$lib/i18n';
 import type { Attachment } from '$lib/types';
 
 type Sent = { text: string; opts?: { delivery?: string } };
@@ -82,5 +83,41 @@ describe('lo que manda cada Enter del cuadro', () => {
     const textarea = mountComposer();
     press(textarea, { ctrlKey: true });
     expect(sent).toEqual([]);
+  });
+});
+
+describe('el aviso de las teclas en una sesión del PC', () => {
+  // Una sesión del PC la lleva una TUI, y esa TUI no tiene cola (lote 192): lo
+  // que la web manda con Enter es un recordatorio que se lee en el siguiente
+  // punto seguro, que es exactamente lo que dice «ya». El aviso prometía «a la
+  // cola, al final del turno» también aquí, y no hay ninguna cola donde ponerlo.
+  test('no promete una cola que esa sesión no tiene', () => {
+    const host = target();
+    mount(ChatInput, {
+      target: host,
+      props: {
+        placeholder: 'escribe',
+        showAttachments: false,
+        showTools: false,
+        remoteSession: true,
+        onsend: () => {},
+      },
+    });
+    flushSync();
+    const hint = host.querySelector('.hint');
+    expect(hint).not.toBeNull();
+    expect(hint?.textContent).not.toContain('cola');
+    expect(hint?.getAttribute('title')).toBe(I18N.es.sendHintRemote);
+  });
+
+  test('en el chat de la web sigue estando la cola', () => {
+    const host = target();
+    mount(ChatInput, {
+      target: host,
+      props: { placeholder: 'escribe', showAttachments: false, showTools: false, onsend: () => {} },
+    });
+    flushSync();
+    const hint = host.querySelector('.hint');
+    expect(hint?.textContent).toContain('cola');
   });
 });
