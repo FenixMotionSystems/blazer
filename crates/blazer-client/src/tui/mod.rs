@@ -2993,6 +2993,10 @@ impl App {
             // and they travel to the prompt with the tool list they filter
             // (lote 110).
             .session_tools(self.session_tools_setting())
+            // The browser is the conversation's window, not the turn's: the
+            // same slot every message, so a tab opened in one is still there in
+            // the next (decision of 11-12, question 24.4).
+            .browser_session(self.session_browser_slot())
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

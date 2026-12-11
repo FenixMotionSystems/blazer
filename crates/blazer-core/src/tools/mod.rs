@@ -242,10 +242,15 @@ fn shell_quote(s: &str) -> String {
 // Tool Executor — Routes tool calls to implementations
 // =============================================================================
 
+/// The browser window one conversation drives, shared by every agent built for
+/// it: a browsing task usually outlives a single message, and a browser that
+/// died with the turn took its tabs and its logins with it (decision of 11-12,
+/// question 24.4). A surface holds one of these per conversation and hands the
+/// same one to each message's agent; the agent's own `Drop` never kills it.
 #[cfg(feature = "browser")]
-type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<browser::session::BrowserSlotState>>;
+pub type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<browser::session::BrowserSlotState>>;
 #[cfg(not(feature = "browser"))]
-type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
+pub type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 
 /// The window of a background task log that `read_task_output` returns.
 ///
@@ -1435,6 +1440,14 @@ impl ToolExecutor {
     /// `Arc` while the person flips the switch in the session they are in.
     pub fn set_browser_enabled(&self, on: bool) {
         self.session_tools.lock().unwrap().browser = on;
+    }
+
+    /// The browser window this executor drives. A surface that keeps one per
+    /// conversation hands the same slot to every agent it builds for it, which
+    /// is what makes the browser outlive the turn (decision of 11-12, question
+    /// 24.4); the default is a slot of this agent's own.
+    pub fn set_browser_session(&mut self, slot: BrowserSlot) {
+        self.browser_session = slot;
     }
 
     pub fn browser_enabled(&self) -> bool {

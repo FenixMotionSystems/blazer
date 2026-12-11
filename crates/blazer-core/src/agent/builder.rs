@@ -70,6 +70,13 @@ pub struct AgentBuilder {
     /// unless the session that builds it says otherwise; a child is handed
     /// what its parent had at the moment it was born.
     session_tools: crate::tools::SessionTools,
+    /// The browser window the conversation this agent is built for drives.
+    /// `None` gives the agent a slot of its own, which is what a surface that
+    /// builds one agent per turn used to get: the browser died with the turn
+    /// (decision of 11-12, question 24.4). The TUI keeps one per conversation
+    /// and passes it here, so a browsing task survives from one message to the
+    /// next and ends when the agent closes it or the conversation does.
+    browser_session: Option<crate::tools::BrowserSlot>,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn super::McpToolExecutor>>,
@@ -182,6 +189,7 @@ impl AgentBuilder {
             workspace_root: None,
             coauthor: None,
             session_tools: crate::tools::SessionTools::CLOSED,
+            browser_session: None,
             plans_scope: PlansScope::default(),
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
@@ -430,6 +438,15 @@ impl AgentBuilder {
     /// birth (lote 110).
     pub fn session_tools(mut self, switches: crate::tools::SessionTools) -> Self {
         self.session_tools = switches;
+        self
+    }
+
+    /// The browser window of the conversation this agent is built for. The
+    /// same slot across the messages of one conversation is what keeps the
+    /// browser open between them; unset, the agent gets one of its own and the
+    /// browser ends with the turn (decision of 11-12, question 24.4).
+    pub fn browser_session(mut self, slot: crate::tools::BrowserSlot) -> Self {
+        self.browser_session = Some(slot);
         self
     }
 
@@ -835,6 +852,7 @@ impl AgentBuilder {
             workspace_root,
             coauthor,
             session_tools,
+            browser_session,
             plans_scope,
             compaction_config,
             hooks,
@@ -1686,6 +1704,12 @@ impl AgentBuilder {
                 te.injection_tx = Some(tool_tx);
                 te.set_offered_tools(&offered_tools);
                 te.set_session_tools(session_tools);
+                // The conversation's browser, when its surface keeps one: the
+                // same window from one message to the next (decision of 11-12,
+                // question 24.4).
+                if let Some(slot) = browser_session {
+                    te.set_browser_session(slot);
+                }
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
                 te.set_ledger_user(account.clone());
@@ -2171,6 +2195,81 @@ mod tests {
         assert!(opened.prompt_tools.contains(&ToolType::DesktopUi));
         let prompt = opened.combined_system_prompt();
         assert!(prompt.contains("Acting on the person's behalf"), "{prompt}");
+    }
+
+    /// Decision of 11-12, question 24.4: the browser is the conversation's,
+    /// not the message's. A surface that keeps one slot per conversation hands
+    /// the same one to every agent it builds, so the second message finds the
+    /// window the first one opened — its tab, its logins — instead of a fresh
+    /// one. An agent nobody hands a slot to still gets its own, which is the
+    /// old behaviour and the safe default.
+    #[test]
+    fn the_browser_belongs_to_the_conversation_and_outlives_the_message() {
+        let store = tempfile::TempDir::new().unwrap();
+        let slot: crate::tools::BrowserSlot =
+            Arc::new(tokio::sync::Mutex::new(Default::default()));
+
+        let build = |slot: Option<crate::tools::BrowserSlot>, session: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let mut builder = AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id(session.into());
+            if let Some(slot) = slot {
+                builder = builder.browser_session(slot);
+            }
+            builder.build(event_tx).expect("agent builds")
+        };
+
+        let first = build(Some(Arc::clone(&slot)), "conversation");
+        assert!(
+            Arc::ptr_eq(&first.tool_executor.browser_session, &slot),
+            "the agent drives the conversation's browser"
+        );
+        // What the first message left in the slot is what the next one reads:
+        // this is the state a live browser keeps (its profile, its tab).
+        #[cfg(feature = "browser")]
+        {
+            first
+                .tool_executor
+                .browser_session
+                .try_lock()
+                .expect("nothing is driving the browser in a test")
+                .last_connect_url = Some("http://127.0.0.1:9222".to_string());
+        }
+        drop(first);
+
+        let second = build(Some(Arc::clone(&slot)), "conversation");
+        assert!(
+            Arc::ptr_eq(&second.tool_executor.browser_session, &slot),
+            "the second message of the conversation finds the same browser"
+        );
+        #[cfg(feature = "browser")]
+        assert_eq!(
+            second
+                .tool_executor
+                .browser_session
+                .try_lock()
+                .unwrap()
+                .last_connect_url
+                .as_deref(),
+            Some("http://127.0.0.1:9222"),
+            "and what the first one left there"
+        );
+
+        // Two conversations do not share a browser, and a surface that says
+        // nothing gets the old behaviour.
+        let other = build(None, "another-conversation");
+        assert!(!Arc::ptr_eq(
+            &other.tool_executor.browser_session,
+            &slot
+        ));
+        assert!(!Arc::ptr_eq(
+            &other.tool_executor.browser_session,
+            &second.tool_executor.browser_session
+        ));
     }
 
     /// A TUI in `server` mode must hand its ACCOUNT credential to the agent:

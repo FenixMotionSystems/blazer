@@ -180,6 +180,16 @@ impl App {
             .unwrap_or(blazer_core::tools::SessionTools::CLOSED)
     }
 
+    /// This conversation's browser window, handed to every agent built for it
+    /// so the browser outlives the message (decision of 11-12, question 24.4).
+    /// A slot of its own when no session is in front: the agent then owns it
+    /// and it dies with the turn, as before.
+    pub(super) fn session_browser_slot(&self) -> blazer_core::tools::BrowserSlot {
+        self.active_session()
+            .map(|session| std::sync::Arc::clone(&session.browser_session))
+            .unwrap_or_default()
+    }
+
     /// Flip one of this session's doors. Nothing is saved: the value dies with
     /// the panel (lote 110).
     fn set_session_tools_field(
@@ -267,6 +277,42 @@ mod tests {
             app.coauthor_setting(),
             Some(true),
             "a session that never said signs as Blazer"
+        );
+    }
+
+    /// Decision of 11-12, question 24.4: the browser window is the
+    /// conversation's. Every message of one conversation hands the builder the
+    /// same slot — that is what keeps the browser open between messages — and
+    /// another conversation gets another one. Closing the conversation drops
+    /// the slot, and with it whatever the agent left open.
+    #[test]
+    fn the_browser_window_is_the_conversations_not_the_messages() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_with_a_session("con-navegador");
+
+        let first = app.session_browser_slot();
+        let again = app.session_browser_slot();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &again),
+            "the next message of this conversation finds the same window"
+        );
+
+        // `/new` leaves another conversation, with a window of its own.
+        app.new_session();
+        let other = app.session_browser_slot();
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &other),
+            "two conversations do not share a browser"
+        );
+
+        // Closing the conversation takes the window with it: nothing else
+        // holds the slot, so the browser it was driving is dropped here.
+        let closed = app.active_session_id.clone().expect("a session in front");
+        app.sessions.remove(&closed);
+        assert_eq!(
+            std::sync::Arc::strong_count(&other),
+            1,
+            "the closed conversation's window has no other owner"
         );
     }
 
