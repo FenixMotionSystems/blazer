@@ -8,9 +8,18 @@ use blazer_core::{
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 
-/// Rendering floor used only while the active model's context is undeclared; the
-/// model-select gate forces the user to declare a real value. Not a silent default.
-const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize = 8192;
+/// Fallback window used while the active model's context is undeclared, so the
+/// header still renders and the agent can still plan: the same 32,768 the
+/// server and the web use (`DEFAULT_CONTEXT_WINDOW_TOKENS`).
+///
+/// The figure used to be 8,192, and the agent compacts at 90% of whatever this
+/// returns: a model newer than every table compacted after ~7k tokens while the
+/// header announced an 8.2k window for a model with 200k. The undeclared state
+/// is still reported as undeclared (`/context`, the notice after `/model`), and
+/// nothing blocks the switch — the person is told which window is in force and
+/// how to declare the real one.
+const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize =
+    blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS as usize;
 
 /// The declared context for an active model, in precedence order (excluding the
 /// env escape-hatch, which the caller applies first):
@@ -441,9 +450,11 @@ impl App {
         if let Some(v) = self.declared_context_for_active_model() {
             return v;
         }
-        // 3. Undeclared: a safe floor so the UI still renders while it prompts the
-        //    user. NOT a real default — `context_is_declared()` returns false here so
-        //    the model-select gate fires.
+        // 3. Undeclared: the 32k default the server and the web use, so the UI
+        //    still renders and the agent plans against a believable window.
+        //    `context_is_declared()` still answers false, which is what makes
+        //    the notice say the window is unknown rather than pretend 32k is
+        //    this model's real ceiling.
         DEFAULT_UNDECLARED_CONTEXT_FLOOR
     }
 
@@ -1447,5 +1458,56 @@ mod server_mode_truth_tests {
             "the remembered server model is the truth until the server answers: {message:?}"
         );
         assert!(!message.contains(DIRECT_MODEL), "{message:?}");
+    }
+}
+
+#[cfg(test)]
+mod undeclared_window_tests {
+    use super::App;
+    use blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS;
+
+    /// A model nobody declares (newer than the catalogue, on a provider that
+    /// reports no window) is not a model with 8,192 tokens. The server and the
+    /// web both run on `DEFAULT_CONTEXT_WINDOW_TOKENS`, and the TUI compacting
+    /// at 90% of 8,192 made a 200k model compact after ~7k tokens — while the
+    /// header said the window was 8.2k. One default for all three surfaces:
+    /// 32k, and the undeclared state still shows as undeclared everywhere it
+    /// is reported (`/context`, the model notice).
+    #[test]
+    fn an_undeclared_window_uses_the_same_32k_default_as_the_server() {
+        let app = App::default();
+        assert!(
+            !app.context_is_declared(),
+            "nothing declares this model's window"
+        );
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            DEFAULT_CONTEXT_WINDOW_TOKENS as usize
+        );
+    }
+
+    /// "32k by default and warn, do not block": the model the person picks is
+    /// the model the session runs on even when nothing declares its window.
+    /// The notice then says the window is unknown and how to declare it — a
+    /// notice, not a refusal.
+    #[test]
+    fn an_undeclared_model_is_selected_and_the_notice_only_warns() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let message = app.set_model_for_current_connection("modelo-sin-ventana");
+
+        assert_eq!(
+            app.session_model_pair().0.as_deref(),
+            Some("modelo-sin-ventana"),
+            "the switch must not be refused: {message:?}"
+        );
+        assert!(
+            message.contains("modelo-sin-ventana"),
+            "the notice names the model it is about: {message:?}"
+        );
+        assert!(
+            message.contains("/context"),
+            "and says how to declare the window: {message:?}"
+        );
     }
 }
