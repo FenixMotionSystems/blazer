@@ -19,7 +19,7 @@ In code, the effective order is (`build_system_prompt_with_options` in
 2. workload (`chat`, `coding`, `autonomous`)
 3. surface (`web`, `tauri`, `tui`, `fenixpad`, `blazer_remote`)
 4. execution mode (`server` vs `direct`)
-5. project/workspace memory index
+5. project memory index
 6. the person's own `[person] instructions`
 7. host append-only instructions from config
 

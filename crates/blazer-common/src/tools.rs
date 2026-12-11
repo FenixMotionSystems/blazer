@@ -3294,10 +3294,9 @@ impl ToolType {
                             "global",
                             "platform",
                             "project",
-                            "workspace",
                             "shared"
                         ],
-                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. `project` is this project's memory: a server-managed session calls the same folder `workspace`, and both names keep working. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes. A fourth scope, 'shared', is the project's memory on the server and exists only when this folder is linked to a server project: it does not replace 'project', it extends it to the web and to every other linked machine, so a note that must be seen there goes to 'shared' and one that belongs to this machine stays in 'project'."
+                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes. A fourth scope, 'shared', is the project's memory on the server and exists only when this folder is linked to a server project: it does not replace 'project', it extends it to the web and to every other linked machine, so a note that must be seen there goes to 'shared' and one that belongs to this machine stays in 'project'."
                     },
                     "path": {
                         "type": "string",
@@ -5720,11 +5719,11 @@ mod tests {
         // memory on the server, and the design asks the linked TUI to write
         // there as well as read, so the schema has to let the model pick it.
         //
-        // Lote 204: `workspace` joins them, right after `project`, because the
-        // description promises it. It is the server-managed session's spelling
-        // of the same folder (`resolve_scope_dir` answers both), so a model
-        // that reads «both names keep working» and sends `workspace` has to be
-        // allowed to, not refused by the list it just read.
+        // Lote 208 (decision 11-12): `workspace` goes back out of the list. It
+        // is the old spelling of `project` — the same folder, which
+        // `resolve_scope_dir` still answers — and it is accepted in silence for
+        // a model that learned it in an older conversation. What the model is
+        // offered is one name per level.
         let values: Vec<&str> = schema["properties"]["scope"]["enum"]
             .as_array()
             .expect("the scope has an enum")
@@ -5733,10 +5732,8 @@ mod tests {
             .collect();
         assert_eq!(
             values,
-            vec!["global", "platform", "project", "workspace", "shared"],
-            "the schema offers the three local levels, the spelling a \
-             server-managed session uses for one of them, and the project's \
-             memory on the server"
+            vec!["global", "platform", "project", "shared"],
+            "the schema offers the three local levels and the project's memory on the server"
         );
 
         for needle in [
@@ -5746,8 +5743,8 @@ mod tests {
             "project (~/.blazer/workspaces/",
             // Never inside the repo, and never the repo root.
             "never inside the repository",
-            // The same folder, under the name a server-managed session uses.
-            "both names keep working",
+            // Notes move with the tools, and the old spelling is not taught.
+            "memory_read",
             // And what it can do about notes that are in the wrong level.
             "memory_read",
             // `shared` is not a fourth local folder: it only exists linked.
@@ -5755,7 +5752,14 @@ mod tests {
         ] {
             assert!(scope.contains(needle), "scope text lacks {needle:?}: {scope}");
         }
-        for gone in ["user (~/.blazer/", "local (<project_root>"] {
+        for gone in [
+            "user (~/.blazer/",
+            "local (<project_root>",
+            // The old spelling of `project`: still answered, never offered
+            // (decided 11-12).
+            "`workspace`",
+            "both names keep working",
+        ] {
             assert!(
                 !scope.contains(gone),
                 "a level that is no longer taught is still offered: {gone:?} in {scope}"
