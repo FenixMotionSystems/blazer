@@ -1455,9 +1455,9 @@ cmddesc-help = Show available commands
 # /sk command (the master switch; /skill and /skills are the proposals)
 # ==============================================================================
 cmd-skills-status-on = Skills: ON. The agent sees its skills index and can read them.  Usage: /sk on | /sk off
-cmd-skills-status-off = Skills: OFF. The agent does not see the index — it does not even know skills exist.  Usage: /sk on | /sk off
-cmd-skills-on = Skills ON. From the next turn the agent sees its skills index again. Saved to { $path }
-cmd-skills-off = Skills OFF. From the next turn the agent stops seeing the index: it will not know skills exist, nor be able to invoke them. Saved to { $path }
+cmd-skills-status-off = Skills: OFF. No skill load is accepted.  Usage: /sk on | /sk off
+cmd-skills-on = Skills ON. In a conversation already under way the agent is told which skills there are and its prompt is not rewritten; in the next one the index is in the prompt. Saved to { $path }
+cmd-skills-off = Skills OFF. In a conversation already under way the agent is told you do not want them and every load is refused; in the next one the index is not in the prompt. Saved to { $path }
 cmd-skills-usage = Usage: /sk on | /sk off (no argument shows the current state)
 cmd-skills-save-failed = Could not save the skills setting: { $error }
 

@@ -1456,9 +1456,9 @@ cmddesc-help = Mostrar comandos disponibles
 # /sk command (the master switch; /skill and /skills are the proposals)
 # ==============================================================================
 cmd-skills-status-on = Skills: ACTIVADAS. El agente ve el índice de sus skills y puede leerlas.  Uso: /sk on | /sk off
-cmd-skills-status-off = Skills: DESACTIVADAS. El agente no ve el índice: no sabe siquiera que existen skills.  Uso: /sk on | /sk off
-cmd-skills-on = Skills ACTIVADAS. Desde el próximo turno el agente vuelve a ver el índice de sus skills. Guardado en { $path }
-cmd-skills-off = Skills DESACTIVADAS. Desde el próximo turno el agente deja de ver el índice: no sabrá que existen skills ni podrá invocarlas. Guardado en { $path }
+cmd-skills-status-off = Skills: DESACTIVADAS. Ninguna carga de skill se acepta.  Uso: /sk on | /sk off
+cmd-skills-on = Skills ACTIVADAS. En una conversación ya empezada, el agente recibe un aviso con las skills que hay y no se le reescribe el prompt; en la siguiente, el índice va en el prompt. Guardado en { $path }
+cmd-skills-off = Skills DESACTIVADAS. En una conversación ya empezada, el agente recibe un aviso de que no quieres usarlas y cualquier carga se rechaza; en la siguiente, el índice no va en el prompt. Guardado en { $path }
 cmd-skills-usage = Uso: /sk on | /sk off (sin argumento muestra el estado)
 cmd-skills-save-failed = No se pudo guardar el ajuste de skills: { $error }
 

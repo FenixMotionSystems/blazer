@@ -3003,6 +3003,11 @@ impl App {
             // so the index never reaches the system prompt and the agent does
             // not know skills exist. That is the intended semantics, not a bug.
             .skills_enabled(skills_enabled)
+            // The person's wish right now. The builder freezes what the
+            // conversation's prompt carries at its first build, so flipping the
+            // switch mid-conversation is this refusal plus a note, never a
+            // rewritten prefix (decided 11-12-2026).
+            .skills_allowed(skills_enabled)
             .claude_code_skills_enabled(claude_code_skills)
             // TUI-only built-in skill (config-schema anti-hallucination
             // vaccine); the server leaves it off. Always on here — no config

@@ -1117,6 +1117,7 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         // settings copy ("the agent does not know skills exist") untrue for
         // this one surface.
         .skills_enabled(*state.skills_enabled.read().await)
+        .skills_allowed(*state.skills_enabled.read().await)
         // A job starts in the factory mode of every conversation (decided
         // 11-12-2026): `auto`. Left unset it was `PermissionMode::Default`
         // (`chat`), which raises approval cards for its own edits — and a job

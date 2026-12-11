@@ -5805,6 +5805,14 @@ async fn handle_client_message(
             } else {
                 *state.skills_enabled.read().await
             });
+            // The same switch, live: the prompt an already-started conversation
+            // carries is frozen at its first build, and this is what decides
+            // whether a load is refused now (decided 11-12-2026).
+            builder = builder.skills_allowed(if builder_mode || config_designer_mode {
+                false
+            } else {
+                *state.skills_enabled.read().await
+            });
             // Independent of skills_enabled (and NOT forced off in builder
             // mode): this only gates the read-only Claude Code source.
             builder =

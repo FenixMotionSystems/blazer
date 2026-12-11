@@ -508,6 +508,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Whether the person wants skills used right now. The prompt keeps the
+    /// switch it was built with; this one decides whether a load is refused.
+    pub fn skills_allowed(mut self, allowed: bool) -> Self {
+        self.config.skills_allowed = allowed;
+        self
+    }
+
     pub fn claude_code_skills_enabled(mut self, enabled: bool) -> Self {
         self.config.claude_code_skills_enabled = enabled;
         self
@@ -1363,7 +1370,7 @@ impl AgentBuilder {
         };
 
         // Inject profile listing into coordinator system prompt (not for sub-agents)
-        let system_prompt = if !is_subagent {
+        let mut system_prompt = if !is_subagent {
             let with_profiles = match user_generation.as_ref() {
                 Some(ucfg) if !ucfg.profiles.is_empty() => {
                     format!("{}{}", system_prompt, build_profile_listing(&ucfg.profiles))
@@ -1409,7 +1416,19 @@ impl AgentBuilder {
             }
         }
 
-        if !config.skills_enabled {
+        // Whether skills are part of THIS conversation's prompt is decided once,
+        // at its first build, and never again (decided 11-12-2026): the index
+        // and the skill tools are part of the prefix the provider caches, so
+        // flipping them under a running conversation would throw that prefix
+        // away for a decision about the person's wish, not about the work. What
+        // they want now reaches the model as a note at the tail, and a load is
+        // refused while they have them off.
+        let skills_switch_file =
+            crate::session::session_state_dir(&base_dir, &sid).join("skills_switch");
+        let (skills_in_prompt, skills_switch_moved) =
+            session_skills_switch(&skills_switch_file, config.skills_enabled);
+
+        if !skills_in_prompt {
             prompt_tools.retain(|t| {
                 !matches!(
                     t,
@@ -1501,8 +1520,12 @@ impl AgentBuilder {
         }
 
         let mut skills_note = None;
-        let system_prompt = if config.skills_enabled {
-            if let Some(skills_prompt) = crate::tools::skills::build_skills_prompt_with_options(
+        let mut skills_switch_note = None;
+        // The index is read when the conversation carries skills, and also when
+        // the person has just switched them on: the note at the tail names what
+        // there is, even though this conversation's prompt has no room for it.
+        if skills_in_prompt || skills_switch_moved == Some(true) {
+            let skills_prompt = crate::tools::skills::build_skills_prompt_with_options(
                 host_capabilities_manifest.as_deref(),
                 &crate::tools::skills::SkillDiscoveryOptions {
                     claude_code_skills: config.claude_code_skills_enabled,
@@ -1515,19 +1538,32 @@ impl AgentBuilder {
                     // reading it is never gated.
                     swarm_tools: permission_mode == PermissionMode::Swarm,
                 },
-            ) {
-                let (skills_prompt, note) = session_skills_listing(
-                    &crate::session::session_state_dir(&base_dir, &sid).join("skills_prompt.md"),
-                    &skills_prompt,
-                );
-                skills_note = note;
-                format!("{}\n\n{}", system_prompt, skills_prompt)
-            } else {
-                system_prompt
+            );
+            if skills_in_prompt {
+                if let Some(skills_prompt) = skills_prompt.as_deref() {
+                    let (frozen, note) = session_skills_listing(
+                        &crate::session::session_state_dir(&base_dir, &sid)
+                            .join("skills_prompt.md"),
+                        skills_prompt,
+                    );
+                    skills_note = note;
+                    system_prompt = format!("{}\n\n{}", system_prompt, frozen);
+                }
             }
-        } else {
-            system_prompt
-        };
+            if skills_switch_moved == Some(true) {
+                skills_switch_note = Some(match skills_prompt {
+                    Some(listing) => format!(
+                        "{} The ones this machine has now:\n{}",
+                        SKILLS_SWITCHED_ON,
+                        listing
+                    ),
+                    None => SKILLS_SWITCHED_ON.to_string(),
+                });
+            }
+        }
+        if skills_switch_moved == Some(false) {
+            skills_switch_note = Some(SKILLS_SWITCHED_OFF.to_string());
+        }
 
         // The plans listing helps an agent avoid re-planning work a previous
         // session already planned. For an agent whose methodology opens with
@@ -1770,6 +1806,7 @@ impl AgentBuilder {
                 .chain(free_lists_note)
                 .chain(memory_note)
                 .chain(skills_note)
+                .chain(skills_switch_note)
                 .chain(skill_saved_note)
                 .chain(skill_proposal_note)
                 .collect(),
@@ -1982,6 +2019,74 @@ fn push_native_tool_result(
 /// 2026-10-26 (and a model at $4/M would have made it ~$1.50). The first
 /// build of a session stores the listing; later builds reuse it and say
 /// what changed in a note at the tail, which costs only its own tokens.
+/// What the model hears when the person switches skills off under a running
+/// conversation: it cannot use them, and it should not try.
+pub(crate) const SKILLS_SWITCHED_OFF: &str = "The person has switched skills off for this conversation: do not use a skill, do not load one, and do not propose or change one. Anything that tries is refused with this same reason. Carry on without them.";
+
+/// And when they switch them back on: what is there to use.
+pub(crate) const SKILLS_SWITCHED_ON: &str = "The person has switched skills back on for this conversation: use them when a task matches one. This conversation's prompt was built without the index, so it is not in there; a new conversation is where the tools that read them arrive.";
+
+/// Whether this conversation's prompt carries the skills index — frozen at its
+/// first build — and, when the switch has moved since the model was last told,
+/// which way it moved.
+///
+/// The index and the skill tools are part of the prefix the provider caches, so
+/// flipping them under a conversation would throw that prefix away to carry out
+/// a decision about the person's wish, not about the work. What they want now
+/// travels to the model as a note at the tail instead (decided 11-12-2026), and
+/// `Agent::skills_refusal` refuses a load while they have them off.
+///
+/// The file holds both answers — `prompt=` (what the conversation was built
+/// with) and `told=` (the last switch the model heard) — so a conversation
+/// reopened after a restart keeps its prefix and the note is said once, not on
+/// every turn.
+pub(crate) fn session_skills_switch(
+    stored: &std::path::Path,
+    live: bool,
+) -> (bool, Option<bool>) {
+    let read = |line: &str| -> Option<bool> {
+        match line.trim() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        }
+    };
+    let parsed = std::fs::read_to_string(stored).ok().and_then(|text| {
+        let mut prompt = None;
+        let mut told = None;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("prompt=") {
+                prompt = read(value);
+            } else if let Some(value) = line.strip_prefix("told=") {
+                told = read(value);
+            }
+        }
+        prompt.zip(told)
+    });
+    let Some((in_prompt, told)) = parsed else {
+        // A first build, or a file nobody can read back: the conversation is
+        // what the person has chosen, and the model is about to see it.
+        write_skills_switch(stored, live, live);
+        return (live, None);
+    };
+    if told == live {
+        return (in_prompt, None);
+    }
+    write_skills_switch(stored, in_prompt, live);
+    (in_prompt, Some(live))
+}
+
+fn write_skills_switch(stored: &std::path::Path, in_prompt: bool, told: bool) {
+    let name = |value: bool| if value { "on" } else { "off" };
+    if let Some(parent) = stored.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        stored,
+        format!("prompt={}\ntold={}\n", name(in_prompt), name(told)),
+    );
+}
+
 pub(crate) fn session_skills_listing(
     stored: &std::path::Path,
     current: &str,
@@ -2292,6 +2397,61 @@ mod tests {
         let note = note.expect("the new skill is announced at the tail");
         assert!(note.contains("- rollout — new language"));
         assert!(!note.contains("design"));
+    }
+
+    /// 11-12-2026 (13.4): the skills switch is decided once, at the
+    /// conversation's first build. Flipping it under a running conversation
+    /// must not rewrite the cached prefix; the model hears it at the tail, once
+    /// per change, and a load is refused while it is off.
+    #[test]
+    fn the_skills_switch_is_frozen_at_the_conversations_first_build() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stored = dir.path().join("state").join("skills_switch");
+
+        // The conversation begins with skills on.
+        assert_eq!(session_skills_switch(&stored, true), (true, None));
+
+        // Turned off mid-conversation: the prompt keeps the index and the
+        // tools it was built with, and the model is told once.
+        let (in_prompt, moved) = session_skills_switch(&stored, false);
+        assert!(in_prompt, "the prefix does not move");
+        assert_eq!(moved, Some(false), "turning them off is news");
+
+        // Still off on the next turn: nothing new to say.
+        assert_eq!(session_skills_switch(&stored, false), (true, None));
+
+        // Back on: news again, and the prompt is still the one it began with.
+        assert_eq!(session_skills_switch(&stored, true), (true, Some(true)));
+        assert_eq!(session_skills_switch(&stored, true), (true, None));
+    }
+
+    /// A conversation that began with skills off keeps them out of its prompt
+    /// even after the person turns them on: what it was built with is what it
+    /// sends, and the switch is a note.
+    #[test]
+    fn a_conversation_that_began_without_skills_keeps_them_out_of_its_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stored = dir.path().join("state").join("skills_switch");
+
+        assert_eq!(session_skills_switch(&stored, false), (false, None));
+        assert_eq!(
+            session_skills_switch(&stored, true),
+            (false, Some(true)),
+            "the index stays out and the model is told skills are on"
+        );
+    }
+
+    /// An unreadable or hand-damaged file is not a reason to break a
+    /// conversation: it reads as a first build.
+    #[test]
+    fn a_damaged_skills_switch_file_reads_as_the_first_build() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stored = dir.path().join("state").join("skills_switch");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "not a switch\nnor this\n").unwrap();
+
+        assert_eq!(session_skills_switch(&stored, true), (true, None));
+        assert_eq!(session_skills_switch(&stored, false), (true, Some(false)));
     }
 
     fn start_entry(ts: &str) -> SessionEntry {
