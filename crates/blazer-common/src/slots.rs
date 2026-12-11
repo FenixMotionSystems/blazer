@@ -665,12 +665,14 @@ impl SlotScheduler {
     /// ones until the ceiling is met again.
     ///
     /// llama-server can save, restore and erase a slot, but has no endpoint to
-    /// delete a saved file (checked against the server source, 27-11), and its
-    /// save response is not read here. So the ceiling governs what the
-    /// scheduler keeps and will restore: by bytes when the size is known, and
-    /// by a budget of entries — three per agent slot, because a 100k-token
-    /// cache is roughly 2.8 GB and the default ceiling is 10 — when it is not.
-    /// The newest is never forgotten: it is the one about to be restored.
+    /// delete a saved file (checked against the server source, 27-11). The
+    /// size comes from the save's own `n_written` (`slot_save`); when a save
+    /// does not say it, the ceiling falls back to counting entries. So the
+    /// ceiling governs what the scheduler keeps and will restore: by bytes when
+    /// every size is known, and by a budget of entries — three per agent slot,
+    /// because a 100k-token cache is roughly 2.8 GB and the default ceiling is
+    /// 10 — when one is not. The newest is never forgotten: it is the one about
+    /// to be restored.
     pub fn note_cache_saved(&self, session: &str, bytes: Option<u64>) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -881,21 +883,58 @@ impl SlotPinnedProvider {
         }
     }
 
+    /// `POST /slots/{id}?action=save`, and the size it reports.
+    ///
+    /// The save's answer carries `n_written`, and that is the only place the
+    /// size of a cache file is known: without it the ceiling can only count
+    /// entries, which is why `slotCacheMaxGb` used to bind nothing (lote 204).
+    /// `(saved, bytes)`: a save that worked but did not say still has to be
+    /// recorded, or the scheduler would not know the file is there to restore.
+    async fn slot_save(&self, slot: u32, file: &str) -> (bool, Option<u64>) {
+        let url = slots_url(&self.base_url, slot, "save");
+        let mut request = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({ "filename": file }));
+        if let Some(key) = self.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+            request = request.bearer_auth(key);
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                let bytes = response
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| body.get("n_written").and_then(serde_json::Value::as_u64));
+                (true, bytes)
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    slot,
+                    status = %response.status(),
+                    "llama-server refused to save a slot's cache; going on without it"
+                );
+                (false, None)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    slot,
+                    %error,
+                    "llama-server did not answer a slot save; going on without it"
+                );
+                (false, None)
+            }
+        }
+    }
+
     /// Save the conversation leaving the slot, then restore the one arriving.
     async fn hand_over(&self, lease: &SlotLease, handover: SlotHandover) {
         if let Some(save) = handover.save {
-            let saved = self
-                .slot_action(SlotAction {
-                    slot: save.slot,
-                    action: "save",
-                    file: save.file.clone(),
-                })
-                .await;
+            let (saved, bytes) = self.slot_save(save.slot, &save.file).await;
             if saved {
-                // The size is not read back (llama-server reports `n_written`
-                // in the save response; this call only cares that the file is
-                // there), so the ceiling bounds these by entry budget.
-                self.scheduler.note_cache_saved(&save.session, None);
+                // The ceiling is by bytes from here on, and by entry budget
+                // only when the server did not say how big the file is.
+                self.scheduler.note_cache_saved(&save.session, bytes);
             }
         }
         if let Some(file) = handover.restore {
