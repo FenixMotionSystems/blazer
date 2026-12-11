@@ -107,7 +107,7 @@ mod tests {
     fn written() -> Personalization {
         Personalization {
             instructions: Some("Always answer in Spanish.".to_string()),
-            nickname: Some("Javi".to_string()),
+            nickname: Some("Alex".to_string()),
             occupation: Some("builds pedals".to_string()),
             about: Some("prefers short answers".to_string()),
             tone: Tone {
@@ -195,7 +195,7 @@ mod tests {
         let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             answer["personalization"]["nickname"],
-            serde_json::json!("Javi"),
+            serde_json::json!("Alex"),
             "the read after the write lost the person: {answer}"
         );
         assert!(answer["file"].as_str().unwrap_or_default().ends_with("personalization.json"));

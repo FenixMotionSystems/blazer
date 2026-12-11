@@ -77,8 +77,8 @@ coordinator of a team, and leaves it with the team.
 **`auto` and `yolo` are not two spellings of the same thing.** `auto` keeps a
 net behind the word "approved": the reviewer reads every `High` action, and on
 Linux a jail contains what the reviewer lets through. `yolo` has no reviewer and
-no jail — everything approved means exactly that, as in Codex, Claude Code, Vibe,
-Qwen and Gemini, and the hard refusals below are its only boundary. Choose
+no jail — everything approved means exactly that, as in the other harnesses, and
+the hard refusals below are its only boundary. Choose
 `yolo` when you mean it; choose `auto` when you want the work to go on without
 you but not past a decision nobody made.
 
@@ -205,8 +205,10 @@ whole process, not a per-session switch.
 (bwrap) · the folder is writable, the rest readable, no keys, network open; git
 and gh talking to a remote run outside».
 
-**`yolo` has no jail at all**, on any platform, and is told nothing about one:
-that is the decision, not a failure. `BLAZER_AUTO_JAIL` changes nothing there.
+**`yolo` has no jail at all**, on any platform, and on Linux it is told nothing
+about one: that is the decision, not a failure. `BLAZER_AUTO_JAIL` changes
+nothing there. On a platform that never had a jail, `/status` says so in `yolo`
+too, because there the line is about the machine and covers `auto` as well.
 
 ## What is not jailed
 

@@ -295,8 +295,8 @@ by default**, and the file says nothing about it until you ask for it:
 ```toml
 [recap]
 enabled = true
-model = "deepseek-v4-flash"
-provider = "opencode-go"
+model = "model-name"
+provider = "provider"
 ```
 
 Why it is off: a recap is a model call you did not ask for, and nothing on your
@@ -339,7 +339,7 @@ file:
 
 ```toml
 [connection.model_tokenizers]
-"qwen4-35b" = "/models/qwen4/tokenizer.json"
+"model-name" = "/models/model-name/tokenizer.json"
 ```
 
 - The key is the **model id**, as the model is named in the provider or the
@@ -365,15 +365,16 @@ signin = "official"   # or "codex"
 
 Blazer can spend a ChatGPT plan by two sign-in paths. `official` is «Sign in
 with ChatGPT» with plan usage — dynamic registration, its own issued client id,
-`api.openai.com` — the one OpenAI's guide allows for open-source projects.
-`codex` is the flow Blazer has used until now and the one a working
-installation is spending today.
+`api.openai.com` — the one OpenAI's guide allows for open-source projects, and
+the default a fresh installation starts on. `codex` is the flow Blazer has used
+until now, selected by hand for the machines that already hold a Codex
+credential.
 
 Absent is not a third value. The resolution is: this table, then the credential
 already stored, then the built-in default
-(`chatgpt_oauth::DEFAULT_SIGN_IN`, today `codex`). That order is what lets the
+(`chatgpt_oauth::DEFAULT_SIGN_IN`, today `official`). That order is what lets the
 default change without asking anybody to sign in again: a stored Codex
-credential keeps resolving to the Codex path even the day the default becomes
+credential keeps resolving to the Codex path even though the default is
 `official`.
 
 `blazer-server` reads the same table from `server.toml`. Its credential is its
@@ -392,7 +393,7 @@ program.
 ```toml
 [person]
 instructions = "Always answer in Spanish. Use metric units."
-nickname = "Javi"
+nickname = "Alex"
 occupation = "designs guitar pedals and their firmware"
 about = "I am technical: skip the basics."
 
@@ -435,7 +436,7 @@ copy is `personalization.json` in the server's Blazer directory (beside
 ```json
 {
   "instructions": "Always answer in Spanish. Use metric units.",
-  "nickname": "Javi",
+  "nickname": "Alex",
   "tone": { "warmth": "more", "emoji": "less" }
 }
 ```

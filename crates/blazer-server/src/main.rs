@@ -8715,7 +8715,7 @@ mod the_person_is_in_every_prompt {
     fn written_store() -> Personalization {
         Personalization {
             instructions: Some(WORDS.to_string()),
-            nickname: Some("Javi".to_string()),
+            nickname: Some("Alex".to_string()),
             ..Personalization::default()
         }
     }

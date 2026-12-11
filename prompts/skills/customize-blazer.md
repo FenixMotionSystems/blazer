@@ -63,8 +63,8 @@ label = "My local GPU"          # optional UI label
 provider = "llamacpp"           # see dialect table below — REQUIRED to be valid
 source = "local"                # local | lan | cloud
 base_url = "http://localhost:8081"
-model_name = "qwen3-coder"
-models = ["qwen3-coder", "glm-4.6v"]   # advertised models (UI pickers)
+model_name = "model-name"
+models = ["model-name", "another-model"]   # advertised models (UI pickers)
 api_key_env = "OPENAI_API_KEY"  # or api_key = "sk-..." (env preferred)
 context_size = 32768            # REQUIRED (u32)
 temperature = 0.2               # REQUIRED (f32)
@@ -75,10 +75,10 @@ vision_supported = false
 tool_mode = "native"            # text (default) | native | auto
 
 # Per-model maps (keyed by model id; win over the flat provider values):
-model_context_sizes = { "qwen3-coder" = 131072 }
-model_output_tokens = { "qwen3-coder" = 16384 }
-model_reasoning_efforts = { "qwen3-coder" = "high" }   # none|low|medium|high|max|xhigh
-model_tool_modes = { "glm-4.6v" = "text" }
+model_context_sizes = { "model-name" = 131072 }
+model_output_tokens = { "model-name" = 16384 }
+model_reasoning_efforts = { "model-name" = "high" }   # none|low|medium|high|max|xhigh
+model_tool_modes = { "another-model" = "text" }
 
 # Raw passthrough options, lowered per provider dialect
 # (blazer_common::provider_options::ConfigProviderOptionsV1):
@@ -114,7 +114,7 @@ active_provider = "local"      # key of a [providers.<id>] block
 fim_provider = "local"         # optional dedicated routes:
 vision_provider = "local"      #   fim / vision / oracle / ocr / title
 oracle_provider = "openrouter" # oracle enables the oracle_call tool (costs money)
-fim_model = "qwen3-coder"      # optional per-route model overrides
+fim_model = "model-name"       # optional per-route model overrides
 auth_namespace = "server"      # ~/.blazer/auth.json namespace
 allow_outbound_api = false     # gates web_search / oracle escalation
 ```
@@ -158,7 +158,7 @@ Path from `blazer_common::llm::writable_providers_path()`. Shape
 ```json
 {
   "providers": [ { "id": "openrouter", "label": "OpenRouter", "baseUrl": "https://openrouter.ai/api/v1",
-                   "defaultModel": "anthropic/claude-sonnet-4", "models": [], "apiKeyEnv": "OPENROUTER_API_KEY",
+                   "defaultModel": "provider/model-name", "models": [], "apiKeyEnv": "OPENROUTER_API_KEY",
                    "provider": null, "source": "cloud", "contextSize": null, "temperature": null,
                    "maxTokens": null, "topP": null, "modelReasoningEfforts": {} } ],
   "disconnected": ["provider-id-tombstone"]
@@ -178,14 +178,14 @@ mode = "server"                  # direct (default) | server | offline
 provider = "openrouter"          # direct mode: direct-provider catalog id
 server_url = "http://localhost:8080"   # server mode
 server_provider = "local"        # server mode: provider id on the server
-server_model = "qwen3-coder"     # optional
+server_model = "model-name"      # optional
 base_url = "http://localhost:8081"     # direct mode endpoint
-model = "qwen3-coder"            # direct mode model
+model = "model-name"             # direct mode model
 api_key_env = "OPENROUTER_API_KEY"
 api_format = "openai"            # openai (default) | anthropic
 reasoning_effort = "high"        # flat override, direct mode
-model_context_sizes = { "qwen3-coder" = 131072 }
-model_output_tokens = { "qwen3-coder" = 16384 }
+model_context_sizes = { "model-name" = 131072 }
+model_output_tokens = { "model-name" = 16384 }
 
 [ui]
 lang = "es"
@@ -208,7 +208,7 @@ model = "..."     # optional; absent = the session's own
 
 [person]
 instructions = "Always answer in Spanish. Use metric units."
-nickname = "Javi"
+nickname = "Alex"
 occupation = "..."
 about = "..."
 
@@ -222,7 +222,7 @@ structure = "default"
 # recap, review, compaction, decision, default, voice.
 [workloads.server.title]
 provider = "local"
-model = "qwen3-4b"
+model = "model-name"
 ```
 
 The keys of the tables from `[ui]` down are rows of `read_config`

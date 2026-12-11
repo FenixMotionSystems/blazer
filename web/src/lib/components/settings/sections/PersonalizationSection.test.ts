@@ -16,12 +16,12 @@ import { emptyPersonalization, parsePersonalization } from '$lib/personalization
 const STORE = {
   personalization: {
     instructions: 'Responde siempre en español.',
-    nickname: 'Javi',
+    nickname: 'Alex',
     occupation: '',
     about: '',
     tone: { warmth: 'more', emoji: 'less', enthusiasm: 'default', structure: 'default' },
   },
-  file: '/home/javi/.blazer/personalization.json',
+  file: '/home/user/.blazer/personalization.json',
 };
 
 let bodies: string[] = [];
@@ -80,7 +80,7 @@ describe('la sección de Personalización', () => {
     expect(html).toContain('Emoji');
     expect(html).toContain('Encabezados y listas');
     // El fichero que lo guarda, porque también se puede editar a mano.
-    expect(html).toContain('/home/javi/.blazer/personalization.json');
+    expect(html).toContain('/home/user/.blazer/personalization.json');
     // Y lo que hay que saber al guardar: cuándo se aplica.
     expect(html).toContain('siguiente turno');
   });
@@ -99,7 +99,7 @@ describe('la sección de Personalización', () => {
     expect(bodies.length).toBe(1);
     const sent = JSON.parse(bodies[0]);
     expect(sent.personalization.instructions).toBe('Responde siempre en español.');
-    expect(sent.personalization.nickname).toBe('Javi');
+    expect(sent.personalization.nickname).toBe('Alex');
     // `default` es la ausencia de opinión: no viaja.
     expect(sent.personalization.tone).toEqual({ warmth: 'more', emoji: 'less' });
     expect(document.body.innerHTML).toContain('Guardado. Se aplica desde el siguiente turno.');

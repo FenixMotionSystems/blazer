@@ -70,12 +70,15 @@ permissions — the reviewer still judges the risky ones, and nothing else
 contains them.
 
 The session says it once, and `/status` keeps it visible for as long as the
-mode lasts: the `AUTO jail` row says there is no jail on this platform and that
+mode lasts: a line under `Mode` says there is no jail on this platform and that
 commands run with your permissions. It is not a warning you can fix by
-installing something.
+installing something, and it is not the Linux sentence about a missing package
+either: on Windows there is nothing to install.
 
-`yolo` has no jail on any platform, and is told nothing: that is what `yolo`
-means.
+`yolo` never contains a command, on any platform. On Linux it is told nothing
+about that — it is what the mode means, not a fault. On Windows the `/status`
+line is about the machine instead, so it appears in `yolo` too and says that
+neither `auto` nor `yolo` isolates anything there.
 
 ### The server and the runner
 

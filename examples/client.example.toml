@@ -27,7 +27,7 @@ provider = "openrouter"
 
 # Optional. Omitted, the provider catalog supplies base_url and the model.
 # base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
-# model = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+# model = "${OPENROUTER_MODEL:-provider/model-name}"
 
 # Wire format. "openai" (default) | "anthropic" | "responses"
 # api_format = "openai"
@@ -40,7 +40,7 @@ provider = "openrouter"
 # provider's level.
 # reasoning_effort = "medium"
 # reasoning_effort_provider = "openai"
-# reasoning_effort_model = "gpt-5.6"
+# reasoning_effort_model = "model-name"
 
 # Send prior-turn reasoning back on the next request. Absent = on.
 # preserve_reasoning = true
@@ -54,25 +54,25 @@ provider = "openrouter"
 # server_url = "http://localhost:8080"
 # Which of the SERVER's providers/models to ask for. Ids here name entries in
 # the server's catalog, not the direct one.
-# server_provider = "p100-local"
-# server_model = "qwen3-30b"
+# server_provider = "provider"
+# server_model = "model-name"
 
 # ─── per-model overrides (direct mode) ──────────────────────────────────────
 # Context window per model id. Wins over models.dev autodetect; absent means
 # autodetect. This is the only place a context window can be pinned by hand —
 # there is no global `max_context_tokens`.
 # [connection.model_context_sizes]
-# "google/gemma-4-26b-a4b-it:free" = 32768
+# "provider/model-name" = 32768
 
 # Max output tokens per model id. Wins over the catalog's limit.output and the
 # provider-level maxTokens. Absent falls back to those, then to 4096.
 # [connection.model_output_tokens]
-# "google/gemma-4-26b-a4b-it:free" = 8192
+# "provider/model-name" = 8192
 
 # How a model counts tokens, per model id: the path to the `tokenizer.json` that
-# Hugging Face publishes beside that model's weights (7 MB for a Qwen-class
-# vocabulary, ~20 MB for GLM's). Read once per run, lazily, and only for the
-# model written under.
+# Hugging Face publishes beside that model's weights (7 MB for a 100k-token
+# vocabulary, ~20 MB for a 150k-token one). Read once per run, lazily, and only
+# for the model written under.
 #
 # It is the third rung of the ladder, never the first: a provider's `usage` is
 # what was really spent and always wins, and a llama.cpp provider is asked
@@ -84,7 +84,7 @@ provider = "openrouter"
 # read: its vocabulary comes with splitting rules only llama.cpp knows, and a
 # GGUF model is served by llama.cpp, whose `/tokenize` is the rung above.
 # [connection.model_tokenizers]
-# "qwen4-35b" = "/models/qwen4/tokenizer.json"
+# "provider/model-name" = "/models/model-name/tokenizer.json"
 
 [ui]
 # Interface language: "es" | "en"
@@ -111,10 +111,10 @@ theme = "default"
 # time you switched modes.
 # [workloads.direct.title]
 # provider = "openrouter"
-# model = "google/gemma-4-26b-a4b-it:free"
+# model = "provider/model-name"
 # [workloads.server.vision]
-# provider = "p100-local"
-# model = "qwen3-vl-8b"
+# provider = "provider"
+# model = "model-name"
 
 # ─── the recap when you come back to a session ──────────────────────────────
 # OFF unless you say otherwise, and never written for you: a recap is a model
@@ -124,8 +124,8 @@ theme = "default"
 # writes the card. See `docs/configuration.md`.
 # [recap]
 # enabled = true
-# model = "deepseek-v4-flash"
-# provider = "opencode-go"
+# model = "provider/model-name"
+# provider = "provider"
 
 # ─── agents on this machine ─────────────────────────────────────────────────
 # How many agents of ONE provider may run at the same time; the rest wait in

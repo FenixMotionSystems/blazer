@@ -779,6 +779,66 @@ pub(crate) struct SessionStatus {
     pub max_context_tokens: usize,
     pub auto_compact_at_tokens: usize,
     pub last_input_tokens: Option<u64>,
+    /// How this server contains the commands of a web workspace, when that is
+    /// not what its bubblewrap jail does (lot 197, decision 12). The card shows
+    /// it as its own row so «modo auto» cannot read as «contained».
+    pub sandbox: SandboxStatus,
+}
+
+/// How the commands of a web workspace are contained, as the `/status` card
+/// says it.
+///
+/// The web chat's shell runs in `blazer-runner`'s bubblewrap jail, and a
+/// published product has to say when that is not true — a server without
+/// bubblewrap, or a platform that never had it. `state` is the state's own
+/// name, not a phrase: the card is what puts a sentence around it, in the two
+/// languages (`web/src/lib/chat/statusCard.ts`).
+///
+/// `no-platform` is its own value on purpose (lot 197, decision 12): on Windows
+/// and macOS there is no jail to install and none to turn on, and a card that
+/// said «no jail» for that and for a missing `bwrap` would send somebody looking
+/// for a package that cannot help.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SandboxStatus {
+    /// `jailed` | `off` | `unusable` | `no-platform`.
+    pub state: &'static str,
+    /// The OS this server runs on, as `serverPlatform` already names it.
+    pub platform: &'static str,
+}
+
+impl SandboxStatus {
+    /// From what the machine answered about itself. Pure: the platform and the
+    /// probe are arguments, so a test does not depend on the box it runs on.
+    pub(crate) fn of(
+        platform: blazer_core::tools::jail::Platform,
+        bubblewrap: bool,
+    ) -> Self {
+        use blazer_core::tools::jail::{state, JailState, JailStatus};
+        let probe = if bubblewrap {
+            JailStatus::Ready
+        } else {
+            JailStatus::Missing
+        };
+        let state = match state(&probe, platform) {
+            JailState::Active => "jailed",
+            JailState::Off => "off",
+            JailState::Unusable(_) => "unusable",
+            JailState::NoPlatform(_) => "no-platform",
+        };
+        Self {
+            state,
+            platform: platform.os(),
+        }
+    }
+
+    /// The same for this server: its platform and its own `bwrap` probe.
+    pub(crate) fn here() -> Self {
+        Self::of(
+            blazer_core::tools::jail::Platform::here(),
+            crate::host_capabilities::bubblewrap_available(),
+        )
+    }
 }
 
 /// [`SessionStatus`] from a transcript. Pure, and the only place the card's
@@ -788,6 +848,7 @@ pub(crate) struct SessionStatus {
 pub(crate) fn status_report_from_entries(
     entries: &[blazer_core::SessionEntry],
     max_context_tokens: usize,
+    sandbox: SandboxStatus,
 ) -> SessionStatus {
     use blazer_core::SessionEntry;
 
@@ -834,6 +895,7 @@ pub(crate) fn status_report_from_entries(
         max_context_tokens: metrics.max_context_tokens,
         auto_compact_at_tokens: metrics.auto_compact_threshold_tokens,
         last_input_tokens,
+        sandbox,
     }
 }
 
@@ -888,7 +950,11 @@ pub async fn session_status_handler(
     };
     (
         StatusCode::OK,
-        Json(status_report_from_entries(&entries, max_context_tokens)),
+        Json(status_report_from_entries(
+            &entries,
+            max_context_tokens,
+            SandboxStatus::here(),
+        )),
     )
         .into_response()
 }
@@ -1484,7 +1550,7 @@ mod status_tests {
             user("hola"),
             assistant("qué tal"),
         ];
-        let status = status_report_from_entries(&entries, 200_000);
+        let status = status_report_from_entries(&entries, 200_000, jailed());
         assert_eq!(status.mode.as_deref(), Some("chat"));
         assert_eq!(status.messages, 2);
         assert!(!status.real, "no provider has counted this session yet");
@@ -1504,7 +1570,7 @@ mod status_tests {
             assistant("qué tal"),
             usage(1_234),
         ];
-        let status = status_report_from_entries(&entries, 200_000);
+        let status = status_report_from_entries(&entries, 200_000, jailed());
         assert!(status.real, "the provider counted it");
         assert_eq!(status.used_tokens, 1_234);
         assert_eq!(status.last_input_tokens, Some(1_234));
@@ -1522,7 +1588,7 @@ mod status_tests {
             user("y luego"),
             assistant("vale"),
         ];
-        let status = status_report_from_entries(&entries, 200_000);
+        let status = status_report_from_entries(&entries, 200_000, jailed());
         assert_eq!(
             status.messages, 2,
             "only what follows the marker is still the conversation"
@@ -1537,6 +1603,44 @@ mod status_tests {
     #[test]
     fn a_session_that_never_named_a_mode_says_none() {
         let entries = vec![start("s1"), user("hola")];
-        assert_eq!(status_report_from_entries(&entries, 200_000).mode, None);
+        assert_eq!(status_report_from_entries(&entries, 200_000, jailed()).mode, None);
+    }
+
+    /// A server whose commands run in the runner's jail.
+    fn jailed() -> SandboxStatus {
+        SandboxStatus::of(blazer_core::tools::jail::Platform::Linux, true)
+    }
+
+    /// Lot 197, decision 12: the card says how the commands are contained, and
+    /// a platform that never had a jail is its own state — not «no jail», which
+    /// is what a Linux box without `bwrap` answers.
+    #[test]
+    fn the_sandbox_row_is_its_own_state_on_a_platform_that_has_none() {
+        use blazer_core::tools::jail::Platform;
+
+        assert_eq!(jailed().state, "jailed");
+        assert_eq!(jailed().platform, "linux");
+
+        let bare = SandboxStatus::of(Platform::Linux, false);
+        assert_eq!(bare.state, "unusable", "Linux has a package to install");
+
+        let windows = SandboxStatus::of(Platform::Windows, false);
+        assert_eq!(windows.state, "no-platform");
+        assert_eq!(windows.platform, "windows");
+        assert_eq!(
+            SandboxStatus::of(Platform::MacOs, true).state,
+            "no-platform",
+            "a probe cannot invent a jail the platform does not have"
+        );
+    }
+
+    /// The report carries the state, so the card can draw it: a card with the
+    /// numbers and no word about the containment would read as contained.
+    #[test]
+    fn the_status_carries_the_sandbox_it_was_given() {
+        let entries = vec![start("s1"), meta_mode("auto"), user("hola")];
+        let windows = SandboxStatus::of(blazer_core::tools::jail::Platform::Windows, false);
+        let status = status_report_from_entries(&entries, 200_000, windows.clone());
+        assert_eq!(status.sandbox, windows);
     }
 }

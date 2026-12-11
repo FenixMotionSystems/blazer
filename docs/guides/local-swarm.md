@@ -66,22 +66,22 @@ children may use different providers, models and reasoning settings in both
 TUI-direct and TUI-to-server relay modes. For example:
 
 ```toml
-[agents.luna-low]
+[agents.worker-low]
 base = "execute"
-provider = "openai"
-model = "gpt-5.6-luna"
+provider = "provider"
+model = "provider/model-name"
 reasoning_effort = "low"
 
-[agents.luna-max]
+[agents.worker-max]
 base = "execute"
-provider = "openai"
-model = "gpt-5.6-luna"
+provider = "provider"
+model = "provider/model-name"
 reasoning_effort = "max"
 
-[agents.deepseek-review]
+[agents.reviewer]
 base = "review"
-provider = "openrouter"
-model = "deepseek/deepseek-r1"
+provider = "provider"
+model = "provider/model-name"
 reasoning_effort = "high"
 ```
 
@@ -147,9 +147,9 @@ A coordinator does not need a profile to put one worker on another model. Every
 spawn accepts the pair directly:
 
 ```json
-{"members": [{"objective": "…", "provider": "opencode-go",
-              "model": "deepseek-v4.1-flash", "effort": "high",
-              "description": "on the flash model"}]}
+{"members": [{"objective": "…", "provider": "provider",
+              "model": "provider/model-name", "effort": "high",
+              "description": "on the second model"}]}
 ```
 
 - With no `provider`/`model` the member runs on the coordinator's model, as
@@ -163,7 +163,7 @@ spawn accepts the pair directly:
   call is an error — the same rule the server's relay follows.
 
 To find the pair in the first place the coordinator has `list_models`. It takes
-what the person said — `query: "deepseek v4.1 flash opencode go"` — and answers
+what the person said — `query: "model-name provider"` — and answers
 the few best matches, one line each, with the `provider` and `model` to name,
 the context window, whether a subscription plan covers it, and where it lives:
 

@@ -146,7 +146,7 @@ export const I18N = {
     personInstructionsPlaceholder: 'Responde siempre en español. Usa unidades métricas. Sé directo, sin rodeos.',
     personInstructionsHint: 'Texto libre, tal cual: así llega al agente. Sirve para el idioma, el registro, lo que no quieres volver a explicar.',
     personNicknameLabel: 'Cómo te llamas',
-    personNicknamePlaceholder: 'Javi',
+    personNicknamePlaceholder: 'Alex',
     personOccupationLabel: 'A qué te dedicas',
     personOccupationPlaceholder: 'Diseño pedales de guitarra y su firmware',
     personAboutLabel: 'Más sobre ti',
@@ -354,7 +354,7 @@ export const I18N = {
     launching: 'Lanzando…',
     coderLaunchNoAnswer: 'El servidor no contestó al lanzamiento. Comprueba la conexión y vuelve a intentarlo.',
     repoPlaceholder: 'owner/repo',
-    modelPlaceholder: 'p. ej. gpt-4o, qwen3:35b',
+    modelPlaceholder: 'p. ej. model-name, model-name:tag',
     promptPlaceholder: 'p. ej. Añade un limitador de peticiones a todas las rutas de la API. Usa tower-governor. Límite: 100 peticiones/min por IP. Excluye las rutas de WebSocket.',
     connectGithub: 'Conectar GitHub',
     githubAccount: 'Cuenta de GitHub',
@@ -474,7 +474,7 @@ export const I18N = {
     chatgptNeedsDeviceAuth:
         'Si la página dice que falta habilitarlo: Ajustes de ChatGPT → Seguridad → activa «autorización con código de dispositivo para Codex», y vuelve a empezar.',
     chatgptExperimentalNotice:
-        'Cuenta ChatGPT: experimental. OpenAI todavía no ha dado permiso para usar la suscripción desde otro cliente, así que úsala solo con tu propia cuenta.',
+        'Cuenta ChatGPT: se vincula por la vía oficial de OpenAI para clientes de terceros, y gasta el plan de la cuenta que la vincula. Es nueva y solo se ha probado con servidores falsos: úsala con tu propia cuenta y mira el primer turno.',
     chatgptExpired: 'El código caducó sin aprobarse.',
     chatgptNoServer: 'No hay servidor configurado.',
     chatgptUnreachable: 'No se pudo hablar con el servidor.',
@@ -1446,7 +1446,7 @@ export const I18N = {
     personInstructionsPlaceholder: 'Always answer in Spanish. Use metric units. Be direct, no wind-up.',
     personInstructionsHint: 'Free text, verbatim: that is how it reaches the agent. The place for a language, a register, or what you are tired of explaining twice.',
     personNicknameLabel: 'What you go by',
-    personNicknamePlaceholder: 'Javi',
+    personNicknamePlaceholder: 'Alex',
     personOccupationLabel: 'What you do',
     personOccupationPlaceholder: 'I design guitar pedals and their firmware',
     personAboutLabel: 'More about you',
@@ -1648,7 +1648,7 @@ export const I18N = {
     launching: 'Launching…',
     coderLaunchNoAnswer: 'The server did not answer the launch. Check the connection and try again.',
     repoPlaceholder: 'owner/repo',
-    modelPlaceholder: 'e.g. gpt-4o, qwen3:35b',
+    modelPlaceholder: 'e.g. model-name, model-name:tag',
     promptPlaceholder: 'e.g. Add rate limiting middleware to all API routes. Use tower-governor. Limit: 100 req/min per IP. Exclude WebSocket routes.',
     connectGithub: 'Connect GitHub',
     githubAccount: 'GitHub account',
@@ -1768,7 +1768,7 @@ export const I18N = {
     chatgptNeedsDeviceAuth:
         'If the page says it is not enabled: ChatGPT Settings → Security → turn on "device code authorization for Codex", then start again.',
     chatgptExperimentalNotice:
-        'ChatGPT account: experimental. OpenAI has not yet given permission to use the subscription from another client, so use it only with your own account.',
+        'ChatGPT account: it signs in through OpenAI\'s official path for third-party clients, and spends the plan of the account that signs it in. It is new and has only been tested against fake servers: use it with your own account and watch the first turn.',
     chatgptExpired: 'The code expired without being approved.',
     chatgptNoServer: 'No server configured.',
     chatgptUnreachable: 'Could not reach the server.',

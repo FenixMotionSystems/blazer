@@ -5,13 +5,13 @@ const ES = I18N.es as Record<string, string>;
 const EN = I18N.en as Record<string, string>;
 
 /**
- * The ChatGPT subscription works, but OpenAI has not approved reaching it from
- * a client that is not theirs,
- * and the owner decided on 2026-11-29 to keep the code and say so
- * (`intern/DECISIONES.md`, «Resueltas el 29-11», point 4). The
- * settings screen is where that shows, so the notice under the option has to
- * carry both halves of the truth in both languages: experimental, and still
- * waiting for OpenAI. This guards the wording, not the markup.
+ * The ChatGPT subscription is reached through OpenAI's official path for a
+ * client that is not theirs (lot 86), and since lot 197 that path is what a
+ * fresh installation starts on — so the notice under the option can no longer
+ * say OpenAI has not given permission. What is still true, and what the person
+ * has to know before spending a plan, is that it spends the plan of the account
+ * that signs in, and that it has only ever been tried against fake servers.
+ * This guards the wording, not the markup.
  */
 describe('the ChatGPT subscription notice', () => {
   const notices = [
@@ -25,21 +25,31 @@ describe('the ChatGPT subscription notice', () => {
     }
   });
 
-  test('both languages call it experimental', () => {
+  test('both languages name OpenAI and its official path', () => {
     for (const [locale, notice] of notices) {
-      expect({ locale, experimental: /experimental/i.test(notice ?? '') }).toEqual({
+      expect({ locale, openai: /openai/i.test(notice ?? '') }).toEqual({ locale, openai: true });
+      expect({ locale, official: /oficial|official/i.test(notice ?? '') }).toEqual({
         locale,
-        experimental: true,
+        official: true,
       });
     }
   });
 
-  test('both languages say the permission from OpenAI is still pending', () => {
+  test('both languages say the plan spent is the one of the account that signs in', () => {
     for (const [locale, notice] of notices) {
-      expect({ locale, openai: /openai/i.test(notice ?? '') }).toEqual({ locale, openai: true });
-      expect({ locale, pending: /permiso|permission/i.test(notice ?? '') }).toEqual({
+      expect({ locale, plan: /plan/i.test(notice ?? '') }).toEqual({ locale, plan: true });
+      expect({ locale, own: /tu propia cuenta|your own account/i.test(notice ?? '') }).toEqual({
         locale,
-        pending: true,
+        own: true,
+      });
+    }
+  });
+
+  test('neither language claims OpenAI has not given permission', () => {
+    for (const [locale, notice] of notices) {
+      expect({ locale, permission: /permiso|permission/i.test(notice ?? '') }).toEqual({
+        locale,
+        permission: false,
       });
     }
   });

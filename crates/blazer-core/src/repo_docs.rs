@@ -78,6 +78,9 @@ mod tests {
             path.extension().and_then(|e| e.to_str()).unwrap_or_default(),
             "md" | "rs" | "toml" | "json" | "ts" | "js" | "svelte" | "sh" | "yml" | "yaml" | "ftl"
                 | "txt" | "css" | "html"
+                // The config examples ship as `*.env.example` and the like: a
+                // reader copies them whole (lot 197).
+                | "example" | "env"
         )
     }
 
@@ -153,13 +156,16 @@ mod tests {
         );
     }
 
-    /// What the maintainer's machine is called, and the paths only it has. A
-    /// published page is read by people who have none of it, and a host name or
-    /// a home directory in a page is a small leak that survives every review.
+    /// What the maintainer's machine is called, the paths only it has, and the
+    /// two names a person goes by. A published page is read by people who have
+    /// none of it, and a host name, a home directory or a first name in a page
+    /// is a small leak that survives every review.
     ///
     /// The sweep reads the source too (lote 96): a fixture, a comment or a
     /// screen string says the name as plainly as a page does, and it is the
-    /// harder place to notice, because nobody reads a fixture.
+    /// harder place to notice, because nobody reads a fixture. The first name
+    /// joined the list on lot 197: it is the other half of the account name, and
+    /// a placeholder in a field is a name the reader sees.
     const FORBIDDEN_WORDS: &[&str] = &["aura"]; // blazer-lint: private-name: the list itself
 
     /// How a line that has to keep one of those names says so.
@@ -472,5 +478,186 @@ mod tests {
             "repo_docs carries an exception it no longer needs:\n{}",
             stale.join("\n")
         );
+    }
+
+    // ── The model a reader is offered ────────────────────────────────────────
+    //
+    // Decision 19 (10-12): what is published names no concrete model as an
+    // example. A page, an example file and a prompt are all copied by somebody
+    // who has no way of knowing why that id and not another, and a product's
+    // documentation is not the place to advertise one vendor's week. The
+    // organisation stays; a provider is not a model and stays with it.
+
+    /// The families whose ids are models. The sweep looks for one next to a
+    /// version, not for the word: `llama.cpp` and `llama-server` are programs,
+    /// `qwen4-35b` and `gpt-5.2` are models.
+    const MODEL_FAMILIES: &[&str] = &[
+        "gpt", "claude", "gemini", "qwen", "deepseek", "kimi", "glm", "llama", "mistral", "gemma",
+        "grok", "phi", "mimo", "minimax", "command-r",
+    ];
+
+    /// A model id carries a version, and a version carries a number. That is
+    /// what tells `qwen4-35b` (a model) from `llama-server` (a program) and
+    /// `chatgpt-subscription` (this tree's own page) without a list of every
+    /// model ever published.
+    fn names_a_model(token: &str) -> bool {
+        let lower = token.to_ascii_lowercase();
+        // `org/model` names one too, and the organisation is not the family.
+        for part in lower.split('/') {
+            for &family in MODEL_FAMILIES {
+                let Some(rest) = part.strip_prefix(family) else {
+                    continue;
+                };
+                let Some(first) = rest.chars().next() else {
+                    continue;
+                };
+                if !(first.is_ascii_digit() || first == '-') {
+                    continue;
+                }
+                if rest.chars().any(|c| c.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A line as the words a reader sees: a model id keeps its `-`, `.` and
+    /// `/`, and everything else separates.
+    fn tokens_in(line: &str) -> Vec<&str> {
+        line.split(|c: char| {
+            !(c.is_alphanumeric() || matches!(c, '-' | '.' | ':' | '/' | '_'))
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+    }
+
+    /// How a line that has to name a model says so. Same shape and same reach
+    /// as [`ALLOWED_MARKER`]: its own line and the one after it.
+    const MODEL_ALLOWED_MARKER: &str = "blazer-lint: model-name";
+
+    /// The pages where a model is the subject and not an example: what the
+    /// wire format accepts differs by generation, and «`xhigh` exists since
+    /// GPT-5.2» is a fact about OpenAI that no placeholder can carry. The list
+    /// is meant to stay this short, and an entry that stops naming a model
+    /// fails the sweep.
+    const MODEL_PAGES: &[(&str, &str)] = &[(
+        "docs/architecture/llm-wire-formats.md",
+        "the page is about what each provider's wire format takes, and there the model is the \
+         subject: a level that exists «since GPT-5.2» is a fact about OpenAI, and a placeholder \
+         would make the table say nothing (lot 197)",
+    )];
+
+    /// Everything this tree offers to be copied: the published pages, every
+    /// file under `examples/`, and the prompts the agent and the configurator
+    /// read.
+    fn published_text_files(root: &Path) -> Vec<PathBuf> {
+        let mut files = published_docs(root);
+        let mut examples = Vec::new();
+        walk(&root.join("examples"), &mut examples);
+        let mut prompts = Vec::new();
+        walk(&root.join("prompts"), &mut prompts);
+        prompts.retain(|path| path.extension().is_some_and(|e| e == "md"));
+        files.extend(examples);
+        files.extend(prompts);
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    #[test]
+    fn the_published_tree_offers_no_concrete_model_as_an_example() {
+        let root = repo_root();
+        let mut hits = Vec::new();
+        for path in published_text_files(&root) {
+            let shown = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            if MODEL_PAGES.iter().any(|(allowed, _)| *allowed == shown.as_str()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut excused_here = false;
+            for (number, line) in text.lines().enumerate() {
+                let marked = line.contains(MODEL_ALLOWED_MARKER);
+                if excused_here || marked {
+                    excused_here = marked;
+                    continue;
+                }
+                for token in tokens_in(line) {
+                    if names_a_model(token) {
+                        hits.push(format!(
+                            "{shown}:{}: {} — names the model `{token}`",
+                            number + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "a page, an example or a prompt is copied by somebody who cannot tell why that model \
+             and not another; {} line(s) name one:\n{}",
+            hits.len(),
+            hits.join("\n")
+        );
+    }
+
+    /// The same rule as [`every_allowed_path_still_names_something`], for the
+    /// one page that is allowed to name a model.
+    #[test]
+    fn every_model_exception_still_names_a_model() {
+        let root = repo_root();
+        let mut stale = Vec::new();
+        for (relative, _) in MODEL_PAGES {
+            let Ok(text) = std::fs::read_to_string(root.join(relative)) else {
+                stale.push(format!("{relative}: gone, so its exception goes too"));
+                continue;
+            };
+            let names = text
+                .lines()
+                .any(|line| tokens_in(line).into_iter().any(names_a_model));
+            if !names {
+                stale.push(format!("{relative}: names no model any more, so its exception goes"));
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "the model sweep carries an exception it no longer needs:\n{}",
+            stale.join("\n")
+        );
+    }
+
+    /// The rule itself, so it cannot quietly become «no word with a number».
+    #[test]
+    fn a_model_id_and_a_program_are_told_apart() {
+        for model in [
+            "qwen4-35b-a3b",
+            "Qwen/Qwen4-27B",
+            "gpt-5.6-luna",
+            "anthropic/claude-sonnet-4",
+            "deepseek-v4.1-flash",
+            "llama3.2",
+            "MiniMax-M2.7",
+        ] {
+            assert!(names_a_model(model), "`{model}` is a model id");
+        }
+        for other in [
+            "llama-server",
+            "llama.cpp",
+            "chatgpt-subscription.md",
+            "provider/model-name",
+            "model-name",
+            "models.dev",
+            "mistral",
+        ] {
+            assert!(!names_a_model(other), "`{other}` is not a model id");
+        }
     }
 }

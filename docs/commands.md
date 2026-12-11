@@ -7,8 +7,9 @@ drift from it.
 
 ## How a line becomes an order
 
-- **The first word decides.** `/model gpt-5` is the `model` order with `gpt-5`
-  as its argument; the rest of the line is passed through as typed.
+- **The first word decides.** `/model provider/model-name` is the `model` order
+  with `provider/model-name` as its argument; the rest of the line is passed
+  through as typed.
 - **Typing `/` opens the autocomplete.** One row per order: its name, its short
   spelling and what it does, filtered on what follows the slash (the short
   spellings and the aliases count too). `↑` `↓` walk it, `Tab` completes the
@@ -122,7 +123,7 @@ A family typed on its own never becomes a message for the model: it lists what
 it holds, or opens its panel. A word that is not one of its subcommands gets
 that list back instead of being sent — except in `/compact`, `/model`,
 `/provider`, `/server` and `/status`, whose orders take a free-form argument, so
-a second word is passed through to them (`/model gpt-5`).
+a second word is passed through to them (`/model provider/model-name`).
 
 There is no `/session` family: `/ses…` completes to `/sessions`, the picker.
 

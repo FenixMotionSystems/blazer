@@ -5,22 +5,23 @@
       "label": "OpenRouter",
       "source": "cloud",
       "baseUrl": "https://openrouter.ai/api/v1",
-      "defaultModel": "google/gemma-4-26b-a4b-it:free",
+      "defaultModel": "provider/model-name",
       "models": [
-        "google/gemma-4-26b-a4b-it:free",
-        "arcee-ai/trinity-large-preview:free"
+        "provider/model-name",
+        "another-provider/another-model"
       ],
       "apiKeyEnv": "OPENROUTER_API_KEY",
       "contextSize": 32768,
       "provider": "openai_compat"
     },
     {
-      "id": "minimax",
-      "label": "MiniMax",
+      "id": "cloud",
+      "label": "Another cloud",
       "source": "cloud",
-      "baseUrl": "https://api.minimax.io/v1",
-      "defaultModel": "MiniMax-M1",
-      "apiKeyEnv": "MINIMAX_API_KEY",
+      "baseUrl": "https://api.example.com/v1",
+      "defaultModel": "model-name",
+      "models": ["model-name"],
+      "apiKeyEnv": "CLOUD_API_KEY",
       "contextSize": 200000,
       "provider": "openai_compat"
     },
@@ -29,7 +30,7 @@
       "label": "Ollama",
       "source": "local",
       "baseUrl": "http://localhost:11434",
-      "defaultModel": "llama3.2",
+      "defaultModel": "model-name",
       "provider": "openai_compat"
     },
     {

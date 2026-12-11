@@ -184,7 +184,7 @@ that provider's `base_url`. A configured provider counts as Mistral's when it
 says so: its id, the dialect it declares, the variable its key is read from, or
 an address of `api.mistral.ai`. With more than one, the first in the server's
 own order wins, and the startup log names it (`Server ear: api, with the key of
-provider \`mistral-1\``) and never prints the key. The provider is read again for
+provider \`cloud-1\``) and never prints the key. The provider is read again for
 every phrase, so a key edited on the web is the ear's on the next phrase, with no
 restart. `BLAZER_AUDIO_API_KEY` or `MISTRAL_API_KEY`, when they are there, still
 decide, and `BLAZER_AUDIO_API_BASE` travels with them.

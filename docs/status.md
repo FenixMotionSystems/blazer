@@ -16,7 +16,7 @@ number.
 | a line under `Provider` | the provider the session names is switched off, and this is how to bring it back | `providers.<id>.enabled`; see [`providers.md`](providers.md#switching-a-provider-off) |
 | `Route disabled` | one line per route the server fell back from: which provider is off and who answers instead | `disabledRoutes` in `/api/backend`, which the server fills when a route's provider is switched off |
 | `Mode` | the session's permission mode | the session (`chat`, `ask`, `edit`, `auto`, `yolo`, `plan`) |
-| `AUTO jail` | only in `auto`: whether commands are contained | the `bwrap` probe; see [`permissions.md`](permissions.md) |
+| a line under `Mode` about the jail | whether commands are contained, and the reason this machine has | the `bwrap` probe; `auto` always carries it, and a platform with no jail carries it in `yolo` too, because there neither mode contains anything; see [`permissions.md`](permissions.md) |
 | `Auto-mode reviewer` | whether a decision model judges `High` actions, which one, and how many blocks this session has | the Decision slot of `/models`, and the session's reviewer state |
 | `WS chat` | the server connection, with any token in the URL redacted | the connection settings |
 | `Config` | the `client.toml` in force | the config walk (project, then `~/.blazer`) |
@@ -78,8 +78,8 @@ Put the file where Blazer can read it and name it once, per model id:
 
 ```toml
 [connection.model_tokenizers]
-"qwen4-35b" = "/models/qwen4/tokenizer.json"
-"glm-5.3-flash" = "/models/glm-5.3-flash/tokenizer.json"
+"model-name" = "/models/model-name/tokenizer.json"
+"another-model" = "/models/another-model/tokenizer.json"
 ```
 
 - The key is **the model id**, exactly as the model is named in the provider or
@@ -88,8 +88,8 @@ Put the file where Blazer can read it and name it once, per model id:
   expanded here. It is read in this process, once, the first time it is needed,
   and cached with its error: a typo is not re-read on every `/status`.
 - `tokenizer.json` is the file Hugging Face publishes beside a model's weights
-  (Files → `tokenizer.json`). A Qwen-class vocabulary is about 7 MB and takes
-  roughly a second to parse; GLM's is nearer 20 MB.
+  (Files → `tokenizer.json`). A 100k-token vocabulary is about 7 MB and takes
+  roughly a second to parse; a 150k-token one is nearer 20 MB.
 - **A GGUF is not read on purpose.** Its vocabulary is a binary blob whose
   splitting rules are named, not described, and counting with it means
   re-implementing llama.cpp's table and being quietly wrong when it drifts. A

@@ -6,23 +6,24 @@ credential the store already holds, or the built-in default — in that order.
 
 | Path | What it is | Default? |
 |---|---|---|
-| `official` | «Sign in with ChatGPT» with **plan usage**, OpenAI's own lane for open-source projects. Dynamic registration, our own issued client id, `api.openai.com`. | Not today. It is the path OpenAI's guide allows for open-source projects, and it becomes the default the day this repository goes public. |
-| `codex` | The Codex CLI flow Blazer has used until now: Codex's public client id, `localhost:1455`, `chatgpt.com/backend-api/codex`. | **Yes today.** Hidden behind `[chatgpt] signin = "codex"` and kept on purpose: it is what a working installation is spending. |
+| `official` | «Sign in with ChatGPT» with **plan usage**, OpenAI's own lane for open-source projects. Dynamic registration, our own issued client id, `api.openai.com`. | **Yes.** A machine that has never signed in starts here. |
+| `codex` | The Codex CLI flow Blazer has used until now: Codex's public client id, `localhost:1455`, `chatgpt.com/backend-api/codex`. | No. Selected by hand with `[chatgpt] signin = "codex"`, and kept on purpose: it is what some working installations are spending. |
 
 Nothing is deleted. A machine that is signed in today keeps working after an
 update with no file to edit: a stored Codex credential resolves to the Codex
-path even when the default changes.
+path even though the default is the official one.
 
-## The one value to change
+## Why the official path is the default
 
-`crates/blazer-common/src/chatgpt_oauth.rs`:
+It is the lane OpenAI documents for a client that is not theirs, and a fresh
+installation has no reason to present Codex's client id. The value is one line:
 
 ```rust
-pub const DEFAULT_SIGN_IN: SignInMethod = SignInMethod::Codex;
+pub const DEFAULT_SIGN_IN: SignInMethod = SignInMethod::Official;
 ```
 
-Flip it to `SignInMethod::Official` the day the repository is public, and
-nothing else in this feature changes:
+`crates/blazer-common/src/chatgpt_oauth.rs`. Changing it changes what a fresh
+install does and nothing else:
 
 - a fresh installation starts on the official path and never presents Codex's
   client id;
@@ -84,8 +85,9 @@ that will die in an hour.
 
 The model list belongs to the account. `GET /v1/models` is filtered to
 `visibility: "list"`, `slug` is what goes in the model field and `display_name`
-what the screen shows. `gpt-6-astra` remains the fallback default, as on the
-Codex path.
+what the screen shows. The provider is created with
+`chatgpt_oauth::DEFAULT_SUBSCRIPTION_MODEL`, the same fallback on both paths,
+until the account's own list replaces it in the picker.
 
 ## The server: the login travels, the machine does not
 

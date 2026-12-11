@@ -250,7 +250,7 @@ mod tests {
         serde_json::json!({
             "id": id,
             "title": title,
-            "project_dir": "/home/javi/proyectos/blazer",
+            "project_dir": "/home/user/proyectos/blazer",
             "origin": REMOTE_ORIGIN,
             "machine": machine,
             "install_id": "inst-portatil",
@@ -294,7 +294,7 @@ mod tests {
                 "origin": REMOTE_ORIGIN,
                 "machine": "oficina",
                 "connected": true,
-                "workspace": "/home/javi/landing",
+                "workspace": "/home/user/landing",
                 "state": "idle"
             }]
         });

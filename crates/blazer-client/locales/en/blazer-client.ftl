@@ -41,13 +41,17 @@ status-offline = Offline mode active
 # and macOS there is no jail on that platform, and the sentence says so instead
 # of sending anybody to install something. The first two are the brief's, word
 # for word.
+#
+# `status-jail-no-platform` is the state of a platform that has no jail at all
+# (lot 197, decision 12): it is not «bwrap not found» and not a jail turned off,
+# and it speaks for both modes because on that machine neither one isolates.
 auto-jail-missing = bwrap not found: in AUTO commands run unsandboxed.
 auto-jail-cannot-start = bwrap does not start on this machine: in AUTO commands run unsandboxed.
 auto-jail-no-platform = On { $platform }, AUTO doesn't sandbox commands: they run with your permissions; the reviewer still checks risky ones.
 status-auto-jail = AUTO jail: active (bwrap) · the folder is writable, the rest readable, no keys, network open; git and gh talking to a remote run outside
 status-auto-jail-missing = AUTO jail: no — bwrap not found: commands run unsandboxed
 status-auto-jail-cannot-start = AUTO jail: no — bwrap does not start here: commands run unsandboxed
-status-auto-jail-no-platform = AUTO jail: no — no jail on { $platform }: commands run with your permissions
+status-jail-no-platform = No jail on { $platform }: neither auto nor yolo sandboxes commands; they run with your permissions
 status-auto-jail-off = AUTO jail: turned off by hand (BLAZER_AUTO_JAIL=off)
 
 # /status: does auto carry a reviewer, and how many blocks has this session seen?

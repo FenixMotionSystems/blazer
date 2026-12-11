@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(mention_query("uno\ndos @pre", 12), Some((8, "pre".to_string())));
         // An address is not a mention, and neither is a path.
         assert_eq!(mention_query("user@example.com", 16), None);
-        assert_eq!(mention_query("/home/javi@host", 15), None);
+        assert_eq!(mention_query("/home/user@host", 15), None);
         // A space after the `@` means the person moved on.
         assert_eq!(mention_query("@informe y", 11), None);
         // The one under the cursor wins.

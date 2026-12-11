@@ -711,12 +711,12 @@ mod tests {
     /// has a jail to miss, Windows and macOS never had one.
     #[test]
     fn an_auto_session_says_once_why_its_commands_are_not_jailed() {
-        use crate::tui::jail_notice::Host;
         use blazer_core::tools::jail::JailStatus;
+        use blazer_core::tools::jail::Platform;
 
         let mut app = App::default();
         app.lang = i18n::lang_es();
-        app.host = Host::Linux;
+        app.host = Platform::Linux;
         app.sessions
             .insert("s1".into(), TuiSessionState::new("s1".into()));
         app.active_session_id = Some("s1".into());
@@ -748,7 +748,7 @@ mod tests {
         // note says what runs the commands and what still looks at them.
         let mut windows = App::default();
         windows.lang = i18n::lang_es();
-        windows.host = Host::Windows;
+        windows.host = Platform::Windows;
         windows
             .sessions
             .insert("s3".into(), TuiSessionState::new("s3".into()));
@@ -774,7 +774,7 @@ mod tests {
         // 06-12 is that `yolo` has no cage on purpose.
         let mut yolo = App::default();
         yolo.lang = i18n::lang_es();
-        yolo.host = Host::Windows;
+        yolo.host = Platform::Windows;
         yolo.sessions
             .insert("s4".into(), TuiSessionState::new("s4".into()));
         yolo.active_session_id = Some("s4".into());

@@ -64,6 +64,97 @@ pub enum JailProblem {
     CannotStart,
 }
 
+/// The machine a process runs on, as far as a jail goes.
+///
+/// An enum rather than a `cfg!` read at the call site: a test asks for a
+/// platform, it does not have to run on one, and the screens of both surfaces
+/// (the TUI's `/status` and the web's) have to be able to say "this platform
+/// has no jail" without compiling for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// The only platform with a jail, and the only one where a missing `bwrap`
+    /// is news the person can act on.
+    Linux,
+    MacOs,
+    /// Windows: no jail, and no plan near (decision 12: after v1).
+    Windows,
+}
+
+impl Platform {
+    /// The platform this process is running on.
+    pub fn here() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Linux
+        }
+    }
+
+    /// How a sentence names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Platform::Linux => "Linux",
+            Platform::MacOs => "macOS",
+            Platform::Windows => "Windows",
+        }
+    }
+
+    /// The name `std::env::consts::OS` gives it, for the wire payloads that
+    /// already publish `serverPlatform`.
+    pub fn os(self) -> &'static str {
+        match self {
+            Platform::Linux => "linux",
+            Platform::MacOs => "macos",
+            Platform::Windows => "windows",
+        }
+    }
+
+    /// Whether a jail can exist here at all. Where it cannot, the reason a
+    /// command runs with the person's own rights is the platform, not a package
+    /// that is missing.
+    pub fn has_a_jail(self) -> bool {
+        matches!(self, Platform::Linux)
+    }
+}
+
+/// How a command is contained on this machine, as a screen says it.
+///
+/// The four answers are the four things a person can do about it: nothing (it
+/// is in place), turn it on (they turned it off), install or fix `bwrap` (Linux
+/// cannot contain a command), or nothing at all because this platform was never
+/// going to have one. The last is its own state on purpose: `Missing` is a
+/// package to install and `NoPlatform` is a platform that has none, and a
+/// screen that says "no jail" for both sends somebody looking for something
+/// that cannot help (lot 197, decision 12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JailState {
+    /// `bwrap` answers and a jail comes up.
+    Active,
+    /// The person turned it off with `BLAZER_AUTO_JAIL=off`.
+    Off,
+    /// Linux, and there is no working jail: a package to install or to fix.
+    Unusable(JailProblem),
+    /// The platform has no jail at all, whatever the probe says.
+    NoPlatform(Platform),
+}
+
+/// [`JailState`] from the probe and the platform. Pure: the two are arguments,
+/// so a test pins both and never depends on the machine it runs on.
+pub fn state(status: &JailStatus, platform: Platform) -> JailState {
+    if *status == JailStatus::Disabled {
+        return JailState::Off;
+    }
+    if !platform.has_a_jail() {
+        return JailState::NoPlatform(platform);
+    }
+    match status.problem() {
+        None => JailState::Active,
+        Some(problem) => JailState::Unusable(problem),
+    }
+}
+
 impl JailStatus {
     /// The reason to say out loud, or `None` when the jail is in place.
     pub fn problem(&self) -> Option<JailProblem> {
@@ -360,6 +451,60 @@ mod tests {
             Some(&home)
         )
         .is_none());
+    }
+
+    /// The screens say what is true here, and a platform that never had a jail
+    /// is not a machine missing a package: those are two different answers and
+    /// two different sentences (lote 197, decision 12).
+    #[test]
+    fn a_platform_without_a_jail_is_its_own_state() {
+        assert_eq!(
+            state(&JailStatus::Missing, Platform::Linux),
+            JailState::Unusable(JailProblem::Missing),
+            "on Linux a missing bwrap is a package to install"
+        );
+        assert_eq!(
+            state(&JailStatus::CannotStart("no namespaces".into()), Platform::Linux),
+            JailState::Unusable(JailProblem::CannotStart)
+        );
+        assert_eq!(state(&JailStatus::Ready, Platform::Linux), JailState::Active);
+        assert_eq!(
+            state(&JailStatus::Missing, Platform::Windows),
+            JailState::NoPlatform(Platform::Windows),
+            "Windows has no jail to miss"
+        );
+        assert_eq!(
+            state(&JailStatus::Ready, Platform::MacOs),
+            JailState::NoPlatform(Platform::MacOs),
+            "a probe cannot invent a jail the platform does not have"
+        );
+    }
+
+    /// The person's own switch outranks every other reason, on every platform:
+    /// what they turned off is not the platform's fault and not a bad install.
+    #[test]
+    fn a_jail_turned_off_by_hand_is_said_the_same_everywhere() {
+        for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+            assert_eq!(state(&JailStatus::Disabled, platform), JailState::Off);
+        }
+    }
+
+    /// `here()` is what a real build reads: it must answer the platform this
+    /// test was compiled for, and only Linux has a jail to offer.
+    #[test]
+    fn this_platform_answers_for_itself() {
+        let here = Platform::here();
+        assert_eq!(here.has_a_jail(), cfg!(target_os = "linux"));
+        if cfg!(windows) {
+            assert_eq!(here, Platform::Windows);
+            assert_eq!(here.name(), "Windows");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(here, Platform::MacOs);
+            assert_eq!(here.name(), "macOS");
+        } else {
+            assert_eq!(here, Platform::Linux);
+            assert_eq!(here.name(), "Linux");
+        }
     }
 
     #[test]
