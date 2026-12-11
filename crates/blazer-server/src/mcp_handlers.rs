@@ -447,10 +447,13 @@ fn config_from_request(
         headers,
         bearer_token_env,
         tool_timeout_secs: previous.and_then(|server| server.tool_timeout_secs),
-        // The person's acceptance of the server's read-only hints is kept when
-        // the form saves the entry again; this form does not ask about it.
-        trust_read_only_hints: previous
-            .is_some_and(|server| server.trust_read_only_hints),
+        // The person's answer to «trust its read-only hint», from the checkbox
+        // of the form (decision of 11-12, question 23.4). A form that says
+        // nothing — an older client — neither turns it on nor throws away an
+        // acceptance the file already carries; a new server starts with it off.
+        trust_read_only_hints: request.trust_read_only_hints.unwrap_or_else(|| {
+            previous.is_some_and(|server| server.trust_read_only_hints)
+        }),
         // The form does not write the oauth block yet; an id written by hand in
         // `mcp.json` survives an edit from the web.
         oauth: previous.and_then(|server| server.oauth.clone()),
@@ -681,14 +684,17 @@ pub(crate) async fn mcp_disconnect_handler(
         );
     }
 
-    manager.disconnect(name).await;
+    // `/mcp disconnect` is the switch off, remembered (decision of 11-12,
+    // question 24.1): the next start does not bring it back. A file that cannot
+    // be written is reported beside the connection that was closed anyway.
+    let warning = manager.disconnect(name).await.err();
     (
         StatusCode::OK,
         axum::Json(serde_json::json!(McpActionResponse {
             enabled: true,
             config_path: mcp_config_path_string(),
             server: build_mcp_server_view(name, &manager),
-            message: None,
+            message: warning,
         })),
     )
 }
@@ -1073,6 +1079,7 @@ mod tests {
             url: None,
             headers: None,
             bearer_token_env: None,
+            trust_read_only_hints: None,
         }
     }
 
@@ -1182,6 +1189,41 @@ mod tests {
             Some("a-client-written-by-hand"),
             "an edit from the web threw the oauth client away"
         );
+    }
+
+    /// Decision of 11-12, question 23.4: whether a server's «this only reads»
+    /// counts is the person's answer, and it is a box in the form now. Off by
+    /// default on a server the form adds; an edit keeps what the file says
+    /// unless the form answers.
+    #[test]
+    fn the_checkbox_of_read_only_hints_is_what_gets_saved() {
+        /// The same form again, with the box as the person left it.
+        fn stdio(trust: Option<bool>) -> McpConfigUpsertRequest {
+            McpConfigUpsertRequest {
+                command: Some("run-me".to_string()),
+                trust_read_only_hints: trust,
+                ..request("stdio")
+            }
+        }
+
+        let off_by_default =
+            config_from_request(&stdio(None), None).expect("a stdio server was refused");
+        assert!(
+            !off_by_default.trust_read_only_hints,
+            "a server added without answering the box does not get the hint for free"
+        );
+
+        let config = config_from_request(&stdio(Some(true)), None).expect("the box was refused");
+        assert!(config.trust_read_only_hints);
+
+        // An edit from a client that does not know the box keeps the file's
+        // answer instead of turning it off behind the person's back.
+        let edit = config_from_request(&stdio(None), Some(&config)).expect("the edit was refused");
+        assert!(edit.trust_read_only_hints, "an edit threw the yes away");
+
+        // And saying no in the box is saying no.
+        let config = config_from_request(&stdio(Some(false)), Some(&edit)).expect("the box failed");
+        assert!(!config.trust_read_only_hints);
     }
 
     /// A config read back after saving must not print a key it carries.

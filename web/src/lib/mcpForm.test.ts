@@ -6,7 +6,7 @@ import { buildMcpServerBody, mcpFormProblem } from './mcpForm';
 // running. Getting that wrong in either direction fails in a way the person
 // cannot see from the form.
 
-const empty = { name: '', command: '', args: '', url: '', tokenEnv: '' };
+const empty = { name: '', command: '', args: '', url: '', tokenEnv: '', trustReadOnlyHints: false };
 
 describe('which kind of server the form describes', () => {
   test('a command is a local server, and its arguments are split on spaces', () => {
@@ -91,5 +91,39 @@ describe('what still stops the form from being saved', () => {
   test('a command is enough, and an https url is enough', () => {
     expect(mcpFormProblem({ ...empty, name: 'x', command: 'run-me' })).toBeNull();
     expect(mcpFormProblem({ ...empty, name: 'x', url: 'https://example.com/mcp' })).toBeNull();
+  });
+});
+
+// Decision of 11-12, question 23.4: «trust its “read-only”» is a box in the
+// form, off by default, and it only travels when the person checks it. The
+// server keeps its own answer when the form says nothing.
+describe('whether the server’s read-only hint is believed', () => {
+  test('a box left alone sends nothing, so the server keeps what it had', () => {
+    const body = buildMcpServerBody({ ...empty, name: 'files', command: 'run-me' });
+
+    expect(body).not.toHaveProperty('trustReadOnlyHints');
+  });
+
+  test('a checked box travels with a local server', () => {
+    const body = buildMcpServerBody({
+      ...empty,
+      name: 'files',
+      command: 'run-me',
+      trustReadOnlyHints: true,
+    });
+
+    expect(body.trustReadOnlyHints).toBe(true);
+  });
+
+  test('a checked box travels with a remote server too', () => {
+    const body = buildMcpServerBody({
+      ...empty,
+      name: 'mail',
+      url: 'https://mcp.example.com/mcp',
+      trustReadOnlyHints: true,
+    });
+
+    expect(body.trustReadOnlyHints).toBe(true);
+    expect(body.bearerTokenEnv).toBeUndefined();
   });
 });

@@ -104,6 +104,12 @@ pub struct TuiSessionState {
     /// shut. Deliberately not on disk: one process runs several sessions and
     /// a switch belongs to the one you are in.
     pub session_tools: blazer_core::tools::SessionTools,
+    /// This conversation's browser window, if it ever opened one. Kept here —
+    /// not in the agent, which is built per message — so a browsing task
+    /// survives from one message to the next; it ends when the agent closes the
+    /// browser or when the conversation does, and that is when this slot drops
+    /// (decision of 11-12, question 24.4).
+    pub browser_session: blazer_core::tools::BrowserSlot,
     pub pending_approvals: Vec<PendingApproval>,
     pub pending_user_question: Option<PendingUserQuestion>,
     pub streaming_response: Option<StreamingResponse>,
@@ -270,6 +276,7 @@ impl TuiSessionState {
             show_thinking: true,
             coauthor: true,
             session_tools: blazer_core::tools::SessionTools::CLOSED,
+            browser_session: Default::default(),
             pending_approvals: vec![],
             pending_user_question: None,
             streaming_response: None,

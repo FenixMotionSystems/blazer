@@ -114,8 +114,10 @@ connector: nothing of it is believed, and the connector is not refused.
 The Connectors screen in the web (and `/extras` in the terminal) lists Blazer's
 own connectors and every MCP server in one array, each with what it asks, and
 that is where a person says yes to it. A server in `mcp.json` is otherwise
-connected when Blazer starts, and `/mcp disconnect` is the other way to turn one
-off.
+connected when Blazer starts. Turning one off is the switch, and `/mcp
+disconnect` is the same switch: it writes `connectors.json` too, so the server
+stays off the next time Blazer starts. `/mcp restart` is the way back on — it
+writes the switch on and connects again.
 
 ## 4. Permissions: hints, not orders
 
@@ -204,8 +206,8 @@ The fields:
 - **`toolTimeoutSecs`**: how long one call may run, for servers whose work is
   long by nature.
 - **`trustReadOnlyHints`**: the person's acceptance of the server's
-  `readOnlyHint` (section 4). Today it is written by hand: the web form keeps
-  the value it finds and does not offer the switch.
+  `readOnlyHint` (section 4). The form asks it when a server is added — a box,
+  off unless checked — and so does the terminal: `/mcp add … trust-read-only`.
 
 **Project scope.** A repo may carry its own entries in `<repo>/.mcp.json` (the
 cross-tool shape, so a repo that already has one works here) and in
@@ -485,8 +487,11 @@ nada de ella y no se rechaza el conector.
 
 La pantalla de Conectores de la web (y `/extras` en el terminal) lista los
 servidores MCP que traen ficha, con lo que piden, y ahí es donde la persona les
-dice que sí. Un servidor que está en `mcp.json` se conecta al arrancar Blazer, y
-`/mcp disconnect` es la otra forma de apagarlo.
+dice que sí. Un servidor que está en `mcp.json` se conecta al arrancar Blazer.
+Apagarlo es lo que hace el interruptor, y `/mcp disconnect` es ese mismo
+interruptor: escribe `connectors.json` también, así que el servidor sigue
+apagado la próxima vez que arranques. `/mcp restart` es la vuelta: escribe el
+interruptor encendido y conecta otra vez.
 
 ### 4. Permisos: pistas, no órdenes
 
@@ -577,8 +582,9 @@ Los campos:
 - **`toolTimeoutSecs`**: cuánto puede durar una llamada, para servidores cuyo
   trabajo es largo por naturaleza.
 - **`trustReadOnlyHints`**: la aceptación de la persona del `readOnlyHint` del
-  servidor (apartado 4). Hoy se escribe a mano: el formulario de la web
-  conserva el valor que encuentra y no ofrece el interruptor.
+  servidor (apartado 4). El formulario la pregunta al añadir un servidor — una
+  casilla, apagada salvo que la marques — y el terminal también: `/mcp add …
+  trust-read-only`.
 
 **Alcance de proyecto.** Un repo puede llevar sus propias entradas en
 `<repo>/.mcp.json` (la forma que comparten las otras herramientas, para que un

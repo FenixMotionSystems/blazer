@@ -326,6 +326,17 @@ impl App {
             return Err(crate::tui::i18n::t_simple(lang, "mcp-usage-add-generic").into_owned());
         }
 
+        // «Fiarse de su “solo lectura”» is a box in the web's form; on a
+        // command line it is a word, and it is off unless the person writes it
+        // (decision of 11-12, question 23.4). It is taken out of the rest
+        // before anything else is read, so it is never a command's argument.
+        let trust = rest.iter().any(|word| *word == "trust-read-only");
+        let rest: Vec<&str> = rest
+            .iter()
+            .copied()
+            .filter(|word| *word != "trust-read-only")
+            .collect();
+
         match kind {
             "stdio" => {
                 let command = rest.first().copied().unwrap_or_default().trim();
@@ -335,14 +346,18 @@ impl App {
                     );
                 }
                 let (args, env) = Self::parse_mcp_stdio_args(lang, &rest[1..])?;
-                Ok(serde_json::json!({
+                let mut payload = serde_json::json!({
                     "name": name,
                     "serverType": "stdio",
                     "command": command,
                     "args": args,
                     "env": env,
                     "url": serde_json::Value::Null,
-                }))
+                });
+                if trust {
+                    payload["trustReadOnlyHints"] = serde_json::Value::Bool(true);
+                }
+                Ok(payload)
             }
             transport @ ("http" | "sse") => {
                 let url = rest.first().copied().unwrap_or_default().trim();
@@ -362,11 +377,15 @@ impl App {
                         crate::tui::i18n::t_simple(lang, "mcp-url-not-http").into_owned()
                     );
                 }
-                Ok(serde_json::json!({
+                let mut payload = serde_json::json!({
                     "name": name,
                     "serverType": transport,
                     "url": url,
-                }))
+                });
+                if trust {
+                    payload["trustReadOnlyHints"] = serde_json::Value::Bool(true);
+                }
+                Ok(payload)
             }
             _ => Err(crate::tui::i18n::t_simple(lang, "mcp-usage-add-generic").into_owned()),
         }
@@ -840,6 +859,45 @@ mod add_tests {
         assert_eq!(payload["args"], serde_json::json!(["server", "/tmp"]));
         assert_eq!(payload["env"]["KEY"], "value");
         assert!(payload["url"].is_null(), "{payload}");
+    }
+
+    /// Decision of 11-12, question 23.4: the box «trust its read-only» is off
+    /// unless the person answers it, and on the command line answering it is
+    /// the trailing word. It travels to the form the server reads, and it is
+    /// never mistaken for one of the server's own arguments.
+    #[test]
+    fn trusting_a_read_only_hint_is_a_word_the_person_writes() {
+        let plain = App::mcp_add_payload(&lang(), &["http", "mail", "http://127.0.0.1:8081/mcp"])
+            .expect("a remote server with its url");
+        assert!(
+            plain.get("trustReadOnlyHints").is_none(),
+            "the box starts off: {plain}"
+        );
+
+        let trusted = App::mcp_add_payload(
+            &lang(),
+            &[
+                "http",
+                "mail",
+                "http://127.0.0.1:8081/mcp",
+                "trust-read-only",
+            ],
+        )
+        .expect("a remote server with the box answered");
+        assert_eq!(trusted["trustReadOnlyHints"], serde_json::json!(true));
+        assert_eq!(trusted["url"], "http://127.0.0.1:8081/mcp");
+
+        let local = App::mcp_add_payload(
+            &lang(),
+            &["stdio", "fs", "npx", "server", "trust-read-only"],
+        )
+        .expect("a local server with the box answered");
+        assert_eq!(local["trustReadOnlyHints"], serde_json::json!(true));
+        assert_eq!(
+            local["args"],
+            serde_json::json!(["server"]),
+            "the word is not an argument of the command: {local}"
+        );
     }
 
     /// The two new lines are shown to a person reading either language; a key

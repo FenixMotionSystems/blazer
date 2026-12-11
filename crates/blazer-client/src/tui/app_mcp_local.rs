@@ -188,10 +188,12 @@ impl App {
         };
         let outcome = match action {
             "connect" => manager.connect(name).await,
-            "disconnect" => {
-                manager.disconnect(name).await;
-                Ok(())
-            }
+            // `/mcp disconnect` is the switch off, remembered: the next start
+            // does not bring it back (decision of 11-12, question 24.1).
+            "disconnect" => manager
+                .disconnect(name)
+                .await
+                .map_err(anyhow::Error::msg),
             _ => manager.restart(name).await,
         };
         match outcome {

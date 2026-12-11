@@ -56,6 +56,21 @@ impl CompositeMcpExecutor {
             None
         }
     }
+
+    /// The line the answer carries when a name exists on both sides: this
+    /// machine answered, and saying so is the notice AGENTS.md and the notes
+    /// promise (decision of 11-12, question 23.3). Without it the person
+    /// cannot tell their own connector from the server's, and a call that
+    /// looked the same as any other silently picked one.
+    fn with_shadow_notice(&self, server_name: &str, answer: String) -> String {
+        if !(self.local.knows_mcp_server(server_name) && self.server.knows_mcp_server(server_name))
+        {
+            return answer;
+        }
+        format!(
+            "{answer}\n\n[Blazer: '{server_name}' also exists on the server; this call used the one on this machine.]"
+        )
+    }
 }
 
 #[async_trait]
@@ -68,9 +83,10 @@ impl McpToolExecutor for CompositeMcpExecutor {
     ) -> anyhow::Result<String> {
         match self.owner_of(server_name) {
             Some(owner) => {
-                owner
+                let answer = owner
                     .call_mcp_tool(server_name, tool_name, arguments)
-                    .await
+                    .await?;
+                Ok(self.with_shadow_notice(server_name, answer))
             }
             None => Err(anyhow::anyhow!(
                 "Unknown MCP server '{server_name}': it is not one of this machine's and not one of the server's either."
@@ -267,6 +283,10 @@ mod tests {
         assert_eq!(server.calls(), vec![("correo".into(), "mail_read".into())]);
     }
 
+    // Decision of 11-12, question 23.3: when the same name exists on both
+    // sides, the answer says which one answered. The notice is what AGENTS.md
+    // and the notes promise, and without it the person cannot tell a server
+    // connector from their own.
     #[tokio::test]
     async fn a_name_on_both_sides_is_this_machines() {
         let local = Arc::new(FakeMcp::new("this machine", vec![("correo", vec!["mail_read"], None)]));
@@ -278,12 +298,43 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(answer, "this machine answered correo/mail_read");
+        assert!(
+            answer.starts_with("this machine answered correo/mail_read"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("this machine"),
+            "the answer says which one was used: {answer}"
+        );
+        assert!(
+            answer.contains("also exists on the server"),
+            "and that the name is not unique: {answer}"
+        );
         assert!(
             server.calls().is_empty(),
             "the local connector wins, and the server was not asked: {:?}",
             server.calls()
         );
+    }
+
+    // A name only one side knows is not a choice, so the answer does not
+    // explain one.
+    #[tokio::test]
+    async fn a_name_only_one_side_has_carries_no_notice() {
+        let local = Arc::new(FakeMcp::new("this machine", vec![("kicad", vec!["drc"], None)]));
+        let server = Arc::new(FakeMcp::new("the server", vec![("correo", vec!["mail_read"], None)]));
+        let both = pair(&local, &server);
+
+        for (server_name, tool) in [("kicad", "drc"), ("correo", "mail_read")] {
+            let answer = both
+                .call_mcp_tool(server_name, tool, serde_json::json!({}))
+                .await
+                .unwrap();
+            assert!(
+                !answer.contains("also exists on the server"),
+                "{server_name}: {answer}"
+            );
+        }
     }
 
     #[tokio::test]

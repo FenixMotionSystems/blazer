@@ -157,6 +157,20 @@ fn connectors_json(
         .iter()
         .map(|connector| {
             let enabled = config.is_enabled(connector.id);
+            // Decisions of 11-12, questions 26.1 and 26.4: the card says what
+            // this connector found where it runs — which key, which file, which
+            // helper binaries — or what it looked at and did not find. Nothing
+            // here changes where it looks: the probe is the connector's own
+            // resolver.
+            let (found, missing) = match blazer_core::connector_found(connector.id) {
+                Some(blazer_common::connectors::ConnectorFound::Found(detail)) => {
+                    (Some(detail), None)
+                }
+                Some(blazer_common::connectors::ConnectorFound::Missing(detail)) => {
+                    (None, Some(detail))
+                }
+                None => (None, None),
+            };
             serde_json::json!({
                 "kind": "native",
                 "id": connector.id,
@@ -168,6 +182,8 @@ fn connectors_json(
                 "state": if enabled { "on" } else { "off" },
                 // False when this server was built without `blazer-extras`.
                 "available": blazer_core::EXTRAS_COMPILED,
+                "found": found,
+                "missing": missing,
             })
         })
         .collect();
@@ -360,9 +376,33 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} is listed: {json}"))
     }
 
+    /// Decisions of 11-12, questions 26.1 and 26.4: every one of Blazer's own
+    /// connectors arrives with what it found where it runs — one of `found` and
+    /// `missing`, never neither and never both — so the card can say it. The
+    /// MCP rows, which have no such probe, carry neither.
     #[test]
-    fn the_list_shows_every_native_connector_with_its_tools_and_switch() {
+    fn a_native_connector_says_what_it_found_and_an_mcp_one_does_not() {
         let json = connectors_json(&ConnectorsConfig::default(), None);
+        for connector in CONNECTORS {
+            let row = row(&json, connector.name);
+            let found = row["found"].as_str().filter(|value| !value.is_empty());
+            let missing = row["missing"].as_str().filter(|value| !value.is_empty());
+            assert!(
+                found.is_some() != missing.is_some(),
+                "{} says nothing, or everything: found={found:?} missing={missing:?} {json}",
+                connector.id
+            );
+        }
+
+        let manager = two_servers();
+        let json = connectors_json(&ConnectorsConfig::default(), Some(&manager));
+        let mcp = row(&json, "correo");
+        assert_eq!(mcp["kind"], "mcp");
+        assert!(mcp["found"].is_null() && mcp["missing"].is_null(), "{json}");
+    }
+
+    #[test]
+    fn the_list_shows_every_native_connector_with_its_tools_and_switch() {        let json = connectors_json(&ConnectorsConfig::default(), None);
         let youtube = row(&json, "YouTube");
         assert_eq!(youtube["kind"], "native");
         assert_eq!(youtube["origin"], "native");

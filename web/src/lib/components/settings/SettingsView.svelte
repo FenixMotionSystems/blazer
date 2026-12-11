@@ -92,6 +92,9 @@
   /** The environment variable a remote server's key is read from. The key
    *  itself is never typed here, so it never reaches this page or the file. */
   let mcpTokenEnv = $state('');
+  /** «Trust its “read-only”»: the person's answer to whether a server saying a
+   *  tool only reads is enough to skip the question. Off unless checked. */
+  let mcpTrustReadOnlyHints = $state(false);
   let mcpBusy = $state<string | null>(null);
   let mcpMsg = $state<string | null>(null);
   let mcpQuery = $state('');
@@ -105,6 +108,7 @@
       args: mcpArgs,
       url: mcpUrl,
       tokenEnv: mcpTokenEnv,
+      trustReadOnlyHints: mcpTrustReadOnlyHints,
     };
     const problem = mcpFormProblem(fields);
     if (problem) {
@@ -125,6 +129,7 @@
       mcpArgs = '';
       mcpUrl = '';
       mcpTokenEnv = '';
+      mcpTrustReadOnlyHints = false;
     }
   }
 
@@ -979,6 +984,22 @@
               {copy.providerCatalog}
             </button>
           </div>
+          <!-- Decision of 11-12, question 23.4: a server saying a tool «only
+               reads» is a hint, and believing it is the person's call. Off by
+               default: a checkbox nobody touched asks. -->
+          <label class="mcp-trust">
+            <input
+              type="checkbox"
+              bind:checked={mcpTrustReadOnlyHints}
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
+            />
+            <span>{copy.mcpTrustReadOnlyHints}</span>
+          </label>
+          <p class="hint-box" style="margin:0">{copy.mcpTrustReadOnlyHintsHint}</p>
           <p class="hint-box" style="margin:0">
             {copy.mcpJailHint}
           </p>
@@ -1142,6 +1163,11 @@
   font-size: 12.5px; color: var(--text); font-weight: 400; cursor: pointer;
 }
 .s-panel :global(.skills-switch input) { cursor: pointer; margin: 0; }
+.s-panel :global(.mcp-trust) {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; color: var(--text); font-weight: 400; cursor: pointer;
+}
+.s-panel :global(.mcp-trust input) { cursor: pointer; margin: 0; }
 .s-panel :global(.finput) {
   background: var(--bg); border: 1px solid var(--border-2);
   color: var(--text); padding: 0 12px; min-height: var(--ctl-h);

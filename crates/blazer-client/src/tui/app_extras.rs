@@ -88,7 +88,19 @@ impl App {
                 }
             }
         }
-        extras_command_on(&self.lang, &path, &mcp, args).unwrap_or_else(|message| message)
+        extras_command_on_where(&self.lang, &path, &mcp, args, self.native_runs_on())
+            .unwrap_or_else(|message| message)
+    }
+
+    /// Where the connectors Blazer ships with run for the session in front:
+    /// here, or on the server when this TUI is connected to one. Decision of
+    /// 11-12, question 26.1.
+    fn native_runs_on(&self) -> RunsOn {
+        if Self::resolved_connection_mode() == "server" {
+            RunsOn::Server
+        } else {
+            RunsOn::Here
+        }
     }
 }
 
@@ -186,18 +198,43 @@ fn switch_mcp(
     }
 }
 
-/// `args` is what follows the command word. Empty lists the connectors;
-/// `<id|nombre> on|off` switches one. Both the text to show and the error to
-/// show come back as `Ok` / `Err`, and the caller shows either one.
 pub(super) fn extras_command_on(
     lang: &LanguageIdentifier,
     path: &Path,
     mcp: &[McpConnectorView],
     args: &str,
 ) -> Result<String, String> {
+    extras_command_on_where(lang, path, mcp, args, RunsOn::Here)
+}
+
+/// Where Blazer's own connectors run, from the point of view of the process
+/// drawing the list: this machine in direct mode, the server when the TUI is
+/// connected to one (AGENTS.md, the one exception). Decision of 11-12,
+/// question 26.1: the card says it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunsOn {
+    Here,
+    Server,
+}
+
+/// `args` is what follows the command word. Empty lists the connectors;
+/// `<id|nombre> on|off` switches one. Both the text to show and the error to
+/// show come back as `Ok` / `Err`, and the caller shows either one.
+pub(super) fn extras_command_on_where(
+    lang: &LanguageIdentifier,
+    path: &Path,
+    mcp: &[McpConnectorView],
+    args: &str,
+    runs_on: RunsOn,
+) -> Result<String, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
     match words.as_slice() {
-        [] => Ok(list_text(lang, &ConnectorsConfig::load_from(path), mcp)),
+        [] => Ok(list_text(
+            lang,
+            &ConnectorsConfig::load_from(path),
+            mcp,
+            runs_on,
+        )),
         [id, action] => {
             if let Some(connector) = connector_by_id(id) {
                 let Some(on) = parse_action(action) else {
@@ -273,6 +310,7 @@ fn list_text(
     lang: &LanguageIdentifier,
     config: &ConnectorsConfig,
     mcp: &[McpConnectorView],
+    runs_on: RunsOn,
 ) -> String {
     let mut lines = Vec::new();
     for connector in CONNECTORS {
@@ -307,6 +345,14 @@ fn list_text(
             description.into_owned()
         };
         lines.push(format!("  {description}"));
+        // Decisions of 11-12, questions 26.1 and 26.4: where this connector
+        // runs, what it needs there, and which of those it found.
+        lines.push(native_facts(lang, connector, runs_on));
+        // Question 27.3: Figma's own MCP does not connect today, and the card
+        // says so with the ways out the lote 43 tried.
+        if connector.id == "figma" {
+            lines.push(i18n::t_simple(lang, "extras-figma-mcp").into_owned());
+        }
     }
     if !blazer_core::EXTRAS_COMPILED {
         lines.push(i18n::t_simple(lang, "extras-unavailable").into_owned());
@@ -314,6 +360,35 @@ fn list_text(
     lines.push(i18n::t_simple(lang, "extras-hint").into_owned());
     lines.extend(mcp_rows(lang, mcp));
     lines.join("\n")
+}
+
+/// One of Blazer's own connectors, said in the person's language: where it runs
+/// — this machine in direct mode, the server when the TUI is linked to one —
+/// what it needs there, and what it found of that (the key, the file, the
+/// helper binaries) or what is missing.
+fn native_facts(
+    lang: &LanguageIdentifier,
+    connector: &blazer_common::connectors::Connector,
+    runs_on: RunsOn,
+) -> String {
+    let where_key = match runs_on {
+        RunsOn::Here => "extras-native-where-here",
+        RunsOn::Server => "extras-native-where-server",
+    };
+    let needs_key = format!("extras-needs-{}", connector.id);
+    let needs = i18n::t_simple(lang, &needs_key);
+    let needs = i18n::t(lang, "extras-native-needs", &[("needs", &needs)]).into_owned();
+    let key = match blazer_core::connector_found(connector.id) {
+        Some(blazer_common::connectors::ConnectorFound::Found(detail)) => {
+            i18n::t(lang, "extras-native-found", &[("detail", &detail)]).into_owned()
+        }
+        Some(blazer_common::connectors::ConnectorFound::Missing(detail)) => {
+            i18n::t(lang, "extras-native-missing", &[("detail", &detail)]).into_owned()
+        }
+        None => i18n::t_simple(lang, "extras-unavailable").into_owned(),
+    };
+    let where_it_runs = i18n::t_simple(lang, where_key);
+    format!("  {where_it_runs} · {needs} · {key}")
 }
 
 /// The MCP connectors, in the same list and with the same words, under
@@ -482,6 +557,55 @@ mod tests {
             assert_eq!(parse_action(word), Some(false), "{word}");
         }
         assert_eq!(parse_action("quizas"), None);
+    }
+
+    /// Decisions of 11-12, questions 26.1, 26.4 and 27.3: each of Blazer's own
+    /// connectors says where it runs — here in direct mode, the server when the
+    /// TUI is linked to one — what it needs there and which of those it found;
+    /// and Figma's card says that its own MCP does not connect today.
+    #[test]
+    fn a_native_connector_says_where_it_runs_and_what_it_found() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+
+        let here = extras_command_on_where(&es(), &path, &[], "", RunsOn::Here).unwrap();
+        assert!(here.contains("Corre en tu equipo (modo directo)"), "{here}");
+        assert!(
+            here.contains("necesita un token personal de Figma"),
+            "{here}"
+        );
+        // The guarded home has no address book: that is what it says it lacks.
+        assert!(here.contains("le falta"), "{here}");
+        assert!(here.contains("contacts.json"), "{here}");
+
+        let server = extras_command_on_where(&es(), &path, &[], "", RunsOn::Server).unwrap();
+        assert!(
+            server.contains("Corre en el servidor (la TUI va por servidor)"),
+            "{server}"
+        );
+
+        // The Figma note travels with Figma's card and nowhere else.
+        assert!(here.contains("Su MCP hoy no conecta"), "{here}");
+        assert!(here.contains("http://127.0.0.1:3845/mcp"), "{here}");
+        assert_eq!(
+            here.matches("Su MCP hoy no conecta").count(),
+            1,
+            "the note is said once, on Figma's row: {here}"
+        );
+
+        // Both languages, because both files carry every new line.
+        let en = extras_command_on_where(
+            &"en".parse().unwrap(),
+            &path,
+            &[],
+            "",
+            RunsOn::Here,
+        )
+        .unwrap();
+        assert!(en.contains("Runs on your machine (direct mode)"), "{en}");
+        assert!(en.contains("needs a Figma personal access token"), "{en}");
+        assert!(en.contains("Its MCP does not connect today"), "{en}");
     }
 
     #[test]

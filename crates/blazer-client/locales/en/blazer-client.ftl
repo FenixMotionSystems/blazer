@@ -1413,6 +1413,18 @@ extras-desc-contacts = Address book resolving names, aliases, roles and organiza
 extras-desc-github = Inspect repositories, issues, pull requests, diffs and GitHub Actions checks, or create issues, PRs and comments.
 extras-desc-figma = Inspect Figma designs (node trees, auto-layout, hex color tokens, typography) and export PNG/SVG frames into vision.
 extras-desc-mail = List, search and read emails and threads (mail-hub or local/JMAP store) with untrusted-content isolation, and draft or send replies.
+extras-native-where-here = Runs on your machine (direct mode)
+extras-native-where-server = Runs on the server (the TUI is linked to one)
+extras-native-needs = needs { $needs }
+extras-native-found = found { $detail }
+extras-native-missing = missing { $detail }
+extras-needs-youtube = yt-dlp and ffmpeg on PATH
+extras-needs-storage = a configured remote: storage.json, BLAZER_NAS_DIR, WebDAV or rclone
+extras-needs-contacts = an address book in contacts.json (or a .vcf import)
+extras-needs-github = a token; without one, public repositories and searches only
+extras-needs-figma = a Figma personal access token
+extras-needs-mail = an account in mail.json or the mail hub
+extras-figma-mcp =   Its MCP does not connect today: Figma rejects apps that are not on its list. Ways out: the desktop MCP (with the Figma app open, http://127.0.0.1:3845/mcp) or this built-in connector with a personal token.
 extras-unavailable = This TUI was built without extras: connectors cannot be used even when switched on.
 extras-usage = usage: /extras | /extras <id|name> on|off
 extras-no-home = There is no user folder to keep the connectors in.
@@ -1543,9 +1555,9 @@ mcp-config-path-info = Server MCP config: { $path }\n\nQuick syntax:\n/mcp add s
 mcp-config-path-error = Could not resolve the MCP config path: { $error }
 mcp-reload-error = Could not reload the MCP config: { $error }
 mcp-save-error = Could not save MCP '{ $name }': { $error }
-mcp-usage-add-stdio = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]
-mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] or /mcp add http <name> <url>
-mcp-usage-add-remote = Use /mcp add { $transport } <name> <url>
+mcp-usage-add-stdio = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] [trust-read-only]
+mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] or /mcp add http <name> <url>, adding trust-read-only at the end to trust its “read-only”
+mcp-usage-add-remote = Use /mcp add { $transport } <name> <url> [trust-read-only]
 mcp-url-not-http = The URL has to start with http:// or https://.
 mcp-usage-remove = Use /mcp remove <name>
 mcp-remove-request-error = Could not remove MCP '{ $name }': { $error }
