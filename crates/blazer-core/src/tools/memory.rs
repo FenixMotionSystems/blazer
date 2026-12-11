@@ -1929,9 +1929,16 @@ mod project_scope_tests {
                 message.contains("does not exist on this surface"),
                 "{scope}: must say the scope is wrong, not return a path: {message}"
             );
+            // The name it is offered is `project`: `workspace` is the old
+            // spelling of the same folder, answered in silence and not taught
+            // (lote 208, decided 11-12).
             assert!(
-                message.contains("workspace"),
+                message.contains("'project'"),
                 "{scope}: must name the scope to use instead: {message}"
+            );
+            assert!(
+                !message.contains("workspace"),
+                "{scope}: the old spelling is not offered any more: {message}"
             );
         }
 
