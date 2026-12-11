@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { coderAnswer, coderSteer, coderStop } from './coderControl';
+import { coderAnswer, coderResume, coderSteer, coderStop } from './coderControl';
 
 describe('the orders a Coder job takes', () => {
   // 2026-11-30, §4.1 step 6: stop, clarify and answer were addressed by
@@ -29,5 +29,13 @@ describe('the orders a Coder job takes', () => {
   test('nothing typed sends nothing', () => {
     expect(coderSteer('job-9', '   ')).toBeNull();
     expect(coderAnswer('job-9', '')).toBeNull();
+  });
+
+  // Lote 193: a stopped job is continued by the job it is — same branch, same
+  // workspace, same conversation — so the order names the job and nothing else.
+  test('resuming names the job it continues', () => {
+    const order = coderResume('job-9');
+    expect(order).toEqual({ type: 'resume_coder_job', job_id: 'job-9' });
+    expect(JSON.stringify(order)).not.toContain('session_id');
   });
 });

@@ -263,6 +263,16 @@ pub enum ClientMessage {
     CancelCoderJob {
         job_id: String,
     },
+    /// Continue a STOPPED coder job, by job id: the same branch, the same
+    /// workspace and the same conversation, running again.
+    ///
+    /// A stopped job used to be the end of it: `stopped` was a state nothing
+    /// could leave. By job id for the same reason as the other three orders —
+    /// two jobs can share a session — and because it is the job whose branch,
+    /// workspace and transcript are continued.
+    ResumeCoderJob {
+        job_id: String,
+    },
     /// Send a clarification/pointer to a RUNNING coder job without stopping it.
     /// Injected as a user turn at the agent's next iteration boundary.
     SteerCoderJob {
@@ -647,6 +657,22 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
     },
+    /// A stopped job is running again: same branch, same workspace, same
+    /// conversation. The tab flips that job back to "running" and keeps the
+    /// transcript it already has — nothing else on screen changes.
+    CoderJobResumed {
+        session_id: String,
+        job_id: String,
+        branch: String,
+    },
+    /// The resume could not start. `code` is a key the web words (the workspace
+    /// is gone, the job is not stopped); the job id is what gives the message an
+    /// owner, so it is shown on the job instead of lost in the chat.
+    CoderJobResumeRefused {
+        job_id: String,
+        code: String,
+        message: String,
+    },
 
     // ─── GitHub OAuth (Device Flow) ──────────────────────────────────────────
     /// Server has obtained a device code; client shows the code + URL to the user.
@@ -997,6 +1023,63 @@ mod tests {
             old_client,
             ClientMessage::LaunchCoderJob { project: None, .. }
         ));
+    }
+
+    /// A stopped job is continued by the job it is, never by "the job of this
+    /// session": two jobs can share a conversation, and resuming must land on
+    /// the one the tab is showing (same rule as stop, clarify and answer).
+    #[test]
+    fn a_resume_order_names_the_job_it_continues() {
+        let order: ClientMessage =
+            serde_json::from_str(r#"{"type":"resume_coder_job","job_id":"job-9"}"#)
+                .expect("a resume naming its job");
+        assert!(matches!(
+            order,
+            ClientMessage::ResumeCoderJob { ref job_id } if job_id == "job-9"
+        ));
+    }
+
+    /// The tab is told that the job is running again, by job id: it flips that
+    /// job back to "running" and nothing else on screen.
+    #[test]
+    fn the_resume_answer_names_the_job_that_is_running_again() {
+        let frame = ServerMessage::CoderJobResumed {
+            session_id: "sess-a".into(),
+            job_id: "job-9".into(),
+            branch: "blazer-auto-x".into(),
+        };
+        let json = serde_json::to_string(&frame).expect("it serializes");
+        assert!(json.contains(r#""type":"coder_job_resumed""#), "{json}");
+        let back: ServerMessage = serde_json::from_str(&json).expect("and parses back");
+        assert!(matches!(
+            back,
+            ServerMessage::CoderJobResumed { ref job_id, .. } if job_id == "job-9"
+        ));
+    }
+
+    /// A resume the server refused is news about THAT job: it carries a key the
+    /// web words (the workspace is gone, the job is not stopped) and the job id,
+    /// so the tab shows the reason on the job instead of losing it in the chat.
+    #[test]
+    fn a_refused_resume_carries_the_job_and_its_key() {
+        let frame = ServerMessage::CoderJobResumeRefused {
+            job_id: "job-9".into(),
+            code: "coder_workspace_gone".into(),
+            message: "The workspace is gone.".into(),
+        };
+        let json = serde_json::to_string(&frame).expect("it serializes");
+        assert!(
+            json.contains(r#""type":"coder_job_resume_refused""#),
+            "{json}"
+        );
+        let back: ServerMessage = serde_json::from_str(&json).expect("and parses back");
+        match back {
+            ServerMessage::CoderJobResumeRefused { job_id, code, .. } => {
+                assert_eq!(job_id, "job-9");
+                assert_eq!(code, "coder_workspace_gone");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     // The web sends the stop with the chat it is in ("stop_generation",

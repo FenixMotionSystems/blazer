@@ -2660,6 +2660,12 @@ async fn main() -> Result<()> {
             "/api/coder/jobs/{id}/cancel",
             post(cancel_coder_job_handler),
         )
+        // Continue a stopped job (lote 193): the same resume the tab asks for
+        // over the socket, for an API client.
+        .route(
+            "/api/coder/jobs/{id}/resume",
+            post(resume_coder_job_handler),
+        )
         // Browser notices with the tab closed: what the page needs to subscribe,
         // the subscription itself, and the presence that keeps the server quiet
         // for the session somebody is looking at.
@@ -4592,7 +4598,7 @@ async fn handle_client_message(
             )
             .await
             {
-                Ok((job_id, mut progress_rx)) => {
+                Ok((job_id, progress_rx)) => {
                     // Get agent_branch from the freshly created job
                     let agent_branch = state
                         .coder_manager
@@ -4612,144 +4618,69 @@ async fn handle_client_message(
                         .into(),
                     ));
 
-                    // Spawn forwarding task: relay progress messages to the WS client
-                    let tx_fwd = tx.clone();
-                    let state_fwd = Arc::clone(state);
-                    let job_id_fwd = job_id.clone();
-                    let session_id_fwd = session_id.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match progress_rx.recv().await {
-                                Ok(message) => {
-                                    // An agent that stops to ask is waiting on
-                                    // its person: tell the tabs that are not
-                                    // looking at this job.
-                                    if message.starts_with("[ask:") {
-                                        let job = state_fwd
-                                            .coder_manager
-                                            .jobs
-                                            .read()
-                                            .await
-                                            .get(&job_id_fwd)
-                                            .cloned();
-                                        if let Some(job) = job {
-                                            let title = if job.task.trim().is_empty() {
-                                                job.repo.clone()
-                                            } else {
-                                                job.task.clone()
-                                            };
-                                            state_fwd.push.notifier().notify_in_background(
-                                                crate::push::PushEvent::coder(
-                                                    &job.id,
-                                                    &title,
-                                                    crate::push::PushReason::Answer,
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    let _ = tx_fwd.send(WsMessage::Text(
-                                        serde_json::to_string(&ServerMessage::CoderJobProgress {
-                                            session_id: session_id_fwd.clone(),
-                                            job_id: job_id_fwd.clone(),
-                                            step: String::new(),
-                                            message,
-                                        })
-                                        .unwrap_or_default()
-                                        .into(),
-                                    ));
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                    // Job task finished — read final status
-                                    let job = state_fwd
-                                        .coder_manager
-                                        .jobs
-                                        .read()
-                                        .await
-                                        .get(&job_id_fwd)
-                                        .cloned();
-                                    let status = job.as_ref().map(|j| j.status.clone());
-                                    if matches!(
-                                        &status,
-                                        Some(coder::CoderJobStatus::Done { .. })
-                                    ) {
-                                        if let Some(job) = &job {
-                                            let title = if job.task.trim().is_empty() {
-                                                job.repo.clone()
-                                            } else {
-                                                job.task.clone()
-                                            };
-                                            state_fwd.push.notifier().notify_in_background(
-                                                crate::push::PushEvent::coder(
-                                                    &job.id,
-                                                    &title,
-                                                    crate::push::PushReason::Done,
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    match status {
-                                        Some(coder::CoderJobStatus::Done { pr_url }) => {
-                                            let _ = tx_fwd.send(WsMessage::Text(
-                                                serde_json::to_string(
-                                                    &ServerMessage::CoderJobDone {
-                                                        session_id: session_id_fwd,
-                                                        job_id: job_id_fwd,
-                                                        pr_url,
-                                                        branch: agent_branch,
-                                                    },
-                                                )
-                                                .unwrap_or_default()
-                                                .into(),
-                                            ));
-                                        }
-                                        Some(coder::CoderJobStatus::Error { message, code }) => {
-                                            let _ = tx_fwd.send(WsMessage::Text(
-                                                serde_json::to_string(
-                                                    &ServerMessage::CoderJobError {
-                                                        session_id: session_id_fwd,
-                                                        job_id: job_id_fwd,
-                                                        message,
-                                                        code,
-                                                    },
-                                                )
-                                                .unwrap_or_default()
-                                                .into(),
-                                            ));
-                                        }
-                                        Some(coder::CoderJobStatus::Cancelled) => {
-                                            // User stopped it. Terminal but not an
-                                            // error and not a PR — flip the UI out of
-                                            // "running" (the "[stopped]" progress line
-                                            // already explained what happened).
-                                            let _ = tx_fwd.send(WsMessage::Text(
-                                                serde_json::to_string(
-                                                    &ServerMessage::CoderJobDone {
-                                                        session_id: session_id_fwd,
-                                                        job_id: job_id_fwd,
-                                                        pr_url: None,
-                                                        branch: agent_branch,
-                                                    },
-                                                )
-                                                .unwrap_or_default()
-                                                .into(),
-                                            ));
-                                        }
-                                        _ => {}
-                                    }
-                                    break;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    // Missed some messages — continue, don't disconnect
-                                    continue;
-                                }
-                            }
-                        }
-                    });
+                    // Relay the job's feed to this tab: the same forwarder a
+                    // resume uses (lote 193).
+                    spawn_coder_progress_forwarder(
+                        tx.clone(),
+                        Arc::clone(state),
+                        job_id.clone(),
+                        session_id.clone(),
+                        agent_branch,
+                        progress_rx,
+                    );
                 }
                 Err(e) => {
                     let _ = tx.send(WsMessage::Text(
                         serde_json::to_string(&coder_launch_refusal(&session_id, e.to_string()))?
                             .into(),
+                    ));
+                }
+            }
+        }
+
+        ClientMessage::ResumeCoderJob { job_id } => {
+            // A stopped job goes on (lote 193): its own branch, its own
+            // workspace, its own conversation. Refused with a key the tab can
+            // show on the job — `error` frames tagged with a session that is not
+            // open are dropped, and the one this matters for ("the workspace is
+            // gone") is exactly what changes the offer on screen.
+            match coder::resume_coder_job(Arc::clone(state), &job_id).await {
+                Ok(progress_rx) => {
+                    let job = state
+                        .coder_manager
+                        .jobs
+                        .read()
+                        .await
+                        .get(&job_id)
+                        .cloned();
+                    let (session_id, branch) = job
+                        .map(|job| (job.session_id, job.agent_branch))
+                        .unwrap_or_default();
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::CoderJobResumed {
+                            session_id: session_id.clone(),
+                            job_id: job_id.clone(),
+                            branch: branch.clone(),
+                        })?
+                        .into(),
+                    ));
+                    spawn_coder_progress_forwarder(
+                        tx.clone(),
+                        Arc::clone(state),
+                        job_id,
+                        session_id,
+                        branch,
+                        progress_rx,
+                    );
+                }
+                Err(refusal) => {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::CoderJobResumeRefused {
+                            job_id,
+                            code: refusal.code.to_string(),
+                            message: refusal.message,
+                        })?
+                        .into(),
                     ));
                 }
             }
@@ -6508,6 +6439,140 @@ async fn list_github_branches_handler(
 // Coder REST Handlers
 // =============================================================================
 
+/// Relay one job's progress feed to the tab that asked for it, and say how it
+/// ended: `[ask:…]` also wakes the person's other tabs, and the last frame is
+/// the terminal state (done, error, or stopped).
+///
+/// Shared by the launch and the resume (lote 193): the two differ in what starts
+/// the job, not in what the tab watching it needs to hear.
+fn spawn_coder_progress_forwarder(
+    tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
+    state: Arc<AppState>,
+    job_id: String,
+    session_id: String,
+    agent_branch: String,
+    mut progress_rx: tokio::sync::broadcast::Receiver<String>,
+) {
+    tokio::spawn(async move {
+        loop {
+            match progress_rx.recv().await {
+                Ok(message) => {
+                    // An agent that stops to ask is waiting on its person: tell
+                    // the tabs that are not looking at this job.
+                    if message.starts_with("[ask:") {
+                        let job = state
+                            .coder_manager
+                            .jobs
+                            .read()
+                            .await
+                            .get(&job_id)
+                            .cloned();
+                        if let Some(job) = job {
+                            let title = if job.task.trim().is_empty() {
+                                job.repo.clone()
+                            } else {
+                                job.task.clone()
+                            };
+                            state.push.notifier().notify_in_background(
+                                crate::push::PushEvent::coder(
+                                    &job.id,
+                                    &title,
+                                    crate::push::PushReason::Answer,
+                                ),
+                            );
+                        }
+                    }
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::CoderJobProgress {
+                            session_id: session_id.clone(),
+                            job_id: job_id.clone(),
+                            step: String::new(),
+                            message,
+                        })
+                        .unwrap_or_default()
+                        .into(),
+                    ));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    // Job task finished — read final status
+                    let job = state
+                        .coder_manager
+                        .jobs
+                        .read()
+                        .await
+                        .get(&job_id)
+                        .cloned();
+                    let status = job.as_ref().map(|j| j.status.clone());
+                    if matches!(&status, Some(coder::CoderJobStatus::Done { .. })) {
+                        if let Some(job) = &job {
+                            let title = if job.task.trim().is_empty() {
+                                job.repo.clone()
+                            } else {
+                                job.task.clone()
+                            };
+                            state.push.notifier().notify_in_background(
+                                crate::push::PushEvent::coder(
+                                    &job.id,
+                                    &title,
+                                    crate::push::PushReason::Done,
+                                ),
+                            );
+                        }
+                    }
+                    match status {
+                        Some(coder::CoderJobStatus::Done { pr_url }) => {
+                            let _ = tx.send(WsMessage::Text(
+                                serde_json::to_string(&ServerMessage::CoderJobDone {
+                                    session_id,
+                                    job_id,
+                                    pr_url,
+                                    branch: agent_branch,
+                                })
+                                .unwrap_or_default()
+                                .into(),
+                            ));
+                        }
+                        Some(coder::CoderJobStatus::Error { message, code }) => {
+                            let _ = tx.send(WsMessage::Text(
+                                serde_json::to_string(&ServerMessage::CoderJobError {
+                                    session_id,
+                                    job_id,
+                                    message,
+                                    code,
+                                })
+                                .unwrap_or_default()
+                                .into(),
+                            ));
+                        }
+                        Some(coder::CoderJobStatus::Cancelled) => {
+                            // User stopped it. Terminal but not an error and not
+                            // a PR — flip the UI out of "running" (the
+                            // "[stopped]" progress line already explained what
+                            // happened).
+                            let _ = tx.send(WsMessage::Text(
+                                serde_json::to_string(&ServerMessage::CoderJobDone {
+                                    session_id,
+                                    job_id,
+                                    pr_url: None,
+                                    branch: agent_branch,
+                                })
+                                .unwrap_or_default()
+                                .into(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Missed some messages — continue, don't disconnect
+                    continue;
+                }
+            }
+        }
+    });
+}
+
 async fn list_coder_jobs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let jobs = state.coder_manager.jobs.read().await;
     let session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
@@ -6573,6 +6638,37 @@ async fn delete_coder_job_handler(
         Err(e) => (
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/coder/jobs/{id}/resume`: continue a stopped job on its own branch,
+/// workspace and conversation (lote 193).
+///
+/// A resume that cannot start is a `409` with the key of what went wrong — the
+/// workspace is gone, the job is not stopped — because the caller's next move
+/// depends on which of the two it is.
+async fn resume_coder_job_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    match coder::resume_coder_job(Arc::clone(&state), &id).await {
+        Ok(_progress_rx) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "resumed": id })),
+        )
+            .into_response(),
+        Err(refusal) => (
+            if refusal.code == coder::CODER_JOB_NOT_FOUND {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            },
+            axum::Json(serde_json::json!({
+                "error": refusal.message,
+                "code": refusal.code,
+            })),
         )
             .into_response(),
     }
@@ -6818,6 +6914,10 @@ mod project_root_tests {
             status,
             created_at: chrono::Utc::now(),
             pending_question: question.map(ToOwned::to_owned),
+            workspace_id: None,
+            provider_id: None,
+            model: None,
+            account: None,
             progress_tx: None,
             cancel: None,
             injection_tx: None,
@@ -8167,6 +8267,10 @@ mod coder_control_tests {
             status: crate::coder::CoderJobStatus::Running,
             created_at: chrono::Utc::now(),
             pending_question: Some("¿Keep a Changelog?".into()),
+            workspace_id: None,
+            provider_id: None,
+            model: None,
+            account: None,
             progress_tx: Some(progress_tx),
             cancel: Some(cancel.clone()),
             injection_tx: Some(injection_tx),
@@ -8296,6 +8400,152 @@ mod coder_control_tests {
             jobs["job-a"].pending_question.is_some(),
             "the job still waiting keeps its question"
         );
+    }
+
+    /// Lote 193: resume is an order about a job, like the other three, and the
+    /// answer names that job. A job that cannot continue says why in a frame the
+    /// tab can put on the job it was looking at — the chat has no conversation to
+    /// show it in, and `error` frames tagged with a session that is not open are
+    /// dropped.
+    #[tokio::test]
+    async fn resuming_names_the_job_and_hears_why_it_cannot_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        add_job(&state, "job-a", "sess-1").await; // running, as a launch leaves it
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tool_tx, _tool_rx) = mpsc::unbounded_channel();
+        let mut client_executes_tools = false;
+        handle_client_message(
+            &state,
+            ClientMessage::ResumeCoderJob {
+                job_id: "job-a".into(),
+            },
+            &tx,
+            &mut client_executes_tools,
+            &tool_tx,
+            None,
+        )
+        .await
+        .expect("a refused resume is an answer, not a failure");
+
+        let frame = resize_to_json(rx.try_recv().expect("the tab is told"));
+        assert_eq!(frame["type"], "coder_job_resume_refused");
+        assert_eq!(
+            frame["job_id"], "job-a",
+            "the job the tab asked about is the one the refusal names"
+        );
+        assert_eq!(frame["code"], "coder_not_stopped");
+        assert_eq!(
+            status(&state, "job-a").await,
+            crate::coder::CoderJobStatus::Running,
+            "and the job it refused is still the one that was running"
+        );
+    }
+
+    fn resize_to_json(message: axum::extract::ws::Message) -> serde_json::Value {
+        match message {
+            axum::extract::ws::Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+}
+
+/// `POST /api/coder/jobs/{id}/resume`: the same resume the tab asks for over the
+/// socket, for an API client, answering with the key of what went wrong.
+#[cfg(test)]
+mod coder_resume_route_tests {
+    use super::{resume_coder_job_handler, Arc, State, StatusCode};
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+    use axum::response::IntoResponse;
+
+    async fn answer_for(
+        job_status: crate::coder::CoderJobStatus,
+        workspace_id: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let job = crate::coder::CoderJob {
+            id: "job-1".into(),
+            session_id: "sess-coder-1".into(),
+            project_slug: None,
+            repo: "owner/repo".into(),
+            base_branch: "main".into(),
+            agent_branch: "blazer-auto-x".into(),
+            task: "do the thing".into(),
+            status: job_status,
+            created_at: chrono::Utc::now(),
+            pending_question: None,
+            workspace_id: workspace_id.map(str::to_string),
+            provider_id: None,
+            model: None,
+            account: None,
+            progress_tx: None,
+            cancel: None,
+            injection_tx: None,
+            host_tx: None,
+        };
+        state
+            .coder_manager
+            .jobs
+            .write()
+            .await
+            .insert("job-1".into(), job);
+
+        let response = resume_coder_job_handler(
+            axum::extract::Path("job-1".to_string()),
+            State(Arc::clone(&state)),
+        )
+        .await
+        .into_response();
+        let code = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            code,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// The workspace the job was stopped in was cleaned up: 409 with the key the
+    /// web words ("this job's workspace is gone"), and the job stays stopped.
+    #[tokio::test]
+    async fn a_job_whose_workspace_is_gone_answers_409_with_its_key() {
+        let (status, body) =
+            answer_for(crate::coder::CoderJobStatus::Cancelled, None).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "coder_workspace_gone");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("workspace"),
+            "the sentence says what is missing: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resuming_a_job_that_is_not_stopped_answers_409() {
+        let (status, body) =
+            answer_for(crate::coder::CoderJobStatus::Running, Some("ws-1")).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "coder_not_stopped");
+    }
+
+    #[tokio::test]
+    async fn resuming_a_job_nothing_knows_answers_404() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let response = resume_coder_job_handler(
+            axum::extract::Path("no-existe".to_string()),
+            State(Arc::clone(&state)),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
 

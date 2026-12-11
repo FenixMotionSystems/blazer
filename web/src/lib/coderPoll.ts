@@ -41,6 +41,10 @@ export function mergeCoderJobs(local: CoderJob[], polled: CoderJob[]): CoderJob[
       agentMessages: furthestProgress(mine.agentMessages, fresh.agentMessages),
       pendingQuestion: fresh.pendingQuestion
         ?? (pollIsBehind ? mine.pendingQuestion ?? null : null),
+      // Why the last resume failed is news only this tab got (lote 193): the
+      // server keeps no memory of it. It stays while the job is still stopped —
+      // the state the refusal was about — and a job that moved on drops it.
+      resumeError: fresh.status === 'cancelled' ? mine.resumeError ?? null : null,
     };
   });
 }

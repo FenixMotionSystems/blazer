@@ -1,14 +1,29 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
-  import { app, openNewCoderJob } from '$lib/stores/app.svelte';
+  import { app, openNewCoderJob, startCoderJobLike } from '$lib/stores/app.svelte';
+  import { resumeCoderJob } from '$lib/stores/ws.svelte';
   import type { CoderJob, CoderJobStatus } from '$lib/types';
   import { copyFor } from '$lib/i18n';
   import { serverText } from '$lib/serverText';
+  import { coderResumeOffer } from '$lib/coderResume';
 
   const copy = $derived(copyFor(app.locale));
 
-  interface Props { job: CoderJob; onclose?: () => void }
-  let { job, onclose }: Props = $props();
+  interface Props {
+    job: CoderJob;
+    onclose?: () => void;
+    /** Continue this job (lote 193). Its own defaults are the real actions; a
+     *  test hands in its own and sees which job the click named. */
+    onresume?: (jobId: string) => void;
+    /** The workspace is gone: start a new job with this one's task. */
+    onrestart?: (job: CoderJob) => void;
+  }
+  let {
+    job,
+    onclose,
+    onresume = resumeCoderJob,
+    onrestart = startCoderJobLike,
+  }: Props = $props();
 
   // The detailed step-by-step progress now lives in the chat (ChatPane); this
   // sidebar carries the repo/job identity, a coarse status, and the PR result.
@@ -16,6 +31,16 @@
   const done    = $derived(typeof job.status === 'object' && job.status.type === 'done');
   const errored = $derived(typeof job.status === 'object' && job.status.type === 'error');
   const stopped = $derived(job.status === 'cancelled');
+  // What a stopped job offers (lote 193): to be continued, or — when the jail it
+  // was working in is gone — a new job with the same task.
+  const resumeOffer = $derived(coderResumeOffer(job));
+  // Why the last resume failed, in the reader's language when the server sent a
+  // key (the workspace-gone one has its own words in `i18n.ts`).
+  const resumeErrorText = $derived(
+    job.resumeError
+      ? serverText(job.resumeError.code, job.resumeError.message, app.locale, copy)
+      : undefined,
+  );
 
   function statusLabel(s: CoderJobStatus): string {
     if (s === 'cloning') return copy.cloning;
@@ -94,7 +119,28 @@
     {:else if errored}
       <span class="phase-err">{errorMsg}</span>
     {:else if stopped}
-      <span class="phase-sub">{copy.stoppedPreserve}</span>
+      <div class="stopped-block">
+        <span class="phase-sub">{copy.stoppedPreserve}</span>
+        {#if resumeErrorText}
+          <span class="phase-err">{resumeErrorText}</span>
+        {/if}
+        {#if resumeOffer === 'resume'}
+          <button class="resume-btn" onclick={() => onresume(job.id)}>
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 3a5 5 0 1 0 4.546 2.914.5.5 0 0 1 .908-.417A6 6 0 1 1 8 2v1z"/>
+              <path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966a.25.25 0 0 1 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466z"/>
+            </svg>
+            {copy.coderResume}
+          </button>
+        {:else if resumeOffer === 'new-job'}
+          <button class="resume-btn" onclick={() => onrestart(job)}>
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
+            </svg>
+            {copy.coderStartNewWithSameTask}
+          </button>
+        {/if}
+      </div>
     {/if}
   </div>
 
@@ -179,6 +225,26 @@
 }
 .phase-sub { color: var(--text-3); }
 .phase-err { color: var(--red); font-family: var(--font-mono); font-size: 11px; }
+
+/* A stopped job is not a dead end (lote 193): the way on is right there, under
+   the sentence that says its changes were kept. */
+.stopped-block {
+  display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+  min-width: 0;
+}
+.resume-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: 7px;
+  background: var(--accent-soft); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  font-size: 12px; font-weight: 600; cursor: pointer;
+  transition: all 0.18s ease;
+}
+.resume-btn:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  transform: translateY(-1px);
+}
+.resume-btn svg { width: 12px; height: 12px; }
 
 /* PR card */
 .pr-card {

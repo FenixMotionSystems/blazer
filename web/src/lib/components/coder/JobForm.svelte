@@ -15,9 +15,14 @@
   const copy = $derived(copyFor(app.locale));
 
 
-  let repo       = $state(app.githubRepos[0] ?? '');
-  let branch     = $state('main');
-  let prompt     = $state('');
+  // A form opened from a job that cannot be continued (lote 193) arrives with
+  // that job's repo, base branch and task. The draft is read once and dropped:
+  // the next "new job" is the blank form it always was.
+  const draft = app.coderFormDraft;
+
+  let repo       = $state(draft?.repo || app.githubRepos[0] || '');
+  let branch     = $state(draft?.base_branch || 'main');
+  let prompt     = $state(draft?.prompt || '');
   let providerId = $state<string | undefined>(undefined);
   let model      = $state('');
   // DA5: the project this job belongs to, if any. It brings that project's
@@ -69,6 +74,8 @@
   });
 
   onMount(() => {
+    // The draft arrived with this form and is spent: the next one opens blank.
+    app.coderFormDraft = null;
     fetchGithubAccounts();
     fetchProjects();
   });

@@ -955,6 +955,9 @@ export const I18N = {
     jobPullRequestOpened: 'PR abierta',
     viewPrOnGithubJob: 'Ver la PR en GitHub',
     coderJobFailed: 'El trabajo falló',
+    // A stopped job is continued where it stopped (lote 193).
+    coderResume: 'Reanudar',
+    coderStartNewWithSameTask: 'Empezar uno nuevo con el mismo encargo',
     // Sentences the server worded: it sends a key, the words live here (see
     // `serverText.ts`). The Spanish is what the person reads; the server's own
     // English sentence is only the fallback.
@@ -969,6 +972,10 @@ export const I18N = {
     serverCoderUnknownProvider: 'El proveedor elegido no existe en este servidor. Elige otro en el formulario o deja el del servidor por defecto.',
     serverCoderStopped: 'Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.',
     serverCoderNoProject: 'Un trabajo autónomo necesita un proyecto: no llegó ninguno y la conversación no tiene. Abre el coder desde un proyecto.',
+    serverCoderWorkspaceGone: 'El espacio de trabajo de este trabajo ya no existe (el runner lo limpió o no llegó a prepararse), así que no hay nada que continuar: puedes empezar uno nuevo con el mismo encargo.',
+    serverCoderNotStopped: 'Este trabajo no está parado: ya se está ejecutando.',
+    serverCoderJobNotFound: 'Ese trabajo ya no existe.',
+    serverCoderResumeFailed: 'No se ha podido reanudar el trabajo.',
     askOptions: 'Opciones:',
     coderDoneNoChanges: 'El agente terminó sin proponer cambios: no hay commits nuevos sobre la rama base.',
     coderDoneNoPr: 'El agente terminó con {n} commit(s) en su rama, pero no se abrió ninguna PR: mira el log o el espacio de trabajo.',
@@ -2228,6 +2235,9 @@ export const I18N = {
     jobPullRequestOpened: 'Pull Request opened',
     viewPrOnGithubJob: 'View PR on GitHub',
     coderJobFailed: 'The job failed',
+    // A stopped job is continued where it stopped (lote 193).
+    coderResume: 'Resume',
+    coderStartNewWithSameTask: 'Start a new job with the same task',
     serverCoderNoGithubAccount: 'No GitHub account connected. Connect GitHub first.',
     serverCompactNeedsSession: 'A compaction needs the conversation, and none arrived.',
     serverCompactBusy: 'This conversation is answering: compact once it has finished.',
@@ -2239,6 +2249,10 @@ export const I18N = {
     serverCoderUnknownProvider: 'The chosen provider does not exist on this server. Pick another one in the form, or leave it on the server default.',
     serverCoderStopped: 'Stopped. Your changes stay in the runner workspace, ready to resume or redirect.',
     serverCoderNoProject: 'An autonomous job needs a project: none arrived and this conversation has none. Open the coder from a project.',
+    serverCoderWorkspaceGone: "This job's workspace is gone (the runner cleaned it up, or it never got prepared), so there is nothing left to continue: you can start a new job with the same task.",
+    serverCoderNotStopped: 'This job is not stopped: it is already running.',
+    serverCoderJobNotFound: 'That job does not exist any more.',
+    serverCoderResumeFailed: 'The job could not be resumed.',
     askOptions: 'Options:',
     coderDoneNoChanges: 'The agent finished without proposing changes: no new commits on the base branch.',
     coderDoneNoPr: 'The agent finished with {n} commit(s) on its branch, but no pull request was opened: check the log or the workspace.',

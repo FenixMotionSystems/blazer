@@ -36,7 +36,7 @@ import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
 import { maskKeyShapes } from '$lib/configDesigner';
-import { coderAnswer, coderSteer, coderStop } from '$lib/coderControl';
+import { coderAnswer, coderResume, coderSteer, coderStop } from '$lib/coderControl';
 import { hasSomethingToSend } from '$lib/chat/composerSend';
 import { retryPlan, withoutAttachment, type RetryMode } from '$lib/chat/retrySend';
 import { turnDidSomething } from '$lib/chat/turnProgress';
@@ -578,12 +578,20 @@ export function sendRuntimeContext(content: string): void {
   });
 }
 
-// ── Coder job controls (stop / clarify / answer) ───────────────────────────
+// ── Coder job controls (stop / resume / clarify / answer) ──────────────────
 
 /** Hard-stop a running coder job, by job id. Leaves the worktree on the
  *  server as-is. */
 export function cancelCoderJob(jobId: string): void {
   sendSocketMessage(coderStop(jobId));
+}
+
+/** Continue a stopped coder job: its own branch, its own workspace, its own
+ *  conversation (lote 193). Not queued, like the stop: it is a control about a
+ *  job that is stopped NOW, and replaying it after a reconnect would be a
+ *  resume of a job that may already be running. */
+export function resumeCoderJob(jobId: string): void {
+  sendSocketMessage(coderResume(jobId));
 }
 
 /** Send a clarification/pointer to a running job without stopping it. */
@@ -2881,6 +2889,31 @@ function handleMessage(msg: Record<string, unknown>): void {
         job.pendingQuestion = null;
       }
       if (app.activeJobId === (msg.job_id as string)) app.coderState = 'idle';
+      break;
+    }
+    // Lote 193: the stopped job is running again — same branch, same workspace,
+    // same conversation. Only that job changes: the transcript it already shows
+    // is the one it continues from.
+    case 'coder_job_resumed': {
+      const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
+      if (job) {
+        job.status = 'running';
+        job.resumeError = null;
+        job.pendingQuestion = null;
+      }
+      if (app.activeJobId === (msg.job_id as string)) app.coderState = 'running';
+      break;
+    }
+    // ...and why it did not. The reason belongs on the job, not in the chat: the
+    // workspace-gone one is what turns the Reanudar button into "start a new one".
+    case 'coder_job_resume_refused': {
+      const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
+      if (job) {
+        job.resumeError = {
+          code: typeof msg.code === 'string' ? msg.code : undefined,
+          message: (msg.message as string) || '',
+        };
+      }
       break;
     }
 
