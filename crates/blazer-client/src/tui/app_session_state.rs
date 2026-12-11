@@ -1378,12 +1378,38 @@ impl App {
 
     /// What the transcript says about a turn that died: one title and the
     /// reason, the same while it happens and after a reload.
+    ///
+    /// The label and the advice are said in the language of the interface
+    /// (decision of 11-12, 17.1). Both travel in the provider's message in one
+    /// language only — `provider_error` writes them, and it has no interface to
+    /// ask — so this screen takes Blazer's own two sentences out and puts its
+    /// own in: the words of the provider stay exactly where they were, and
+    /// nothing is guessed from them.
     pub(super) fn turn_failed_notice(lang: &unic_langid::LanguageIdentifier, error: &str) -> String {
-        format!(
-            "{}\n{}",
-            i18n::t_simple(lang, "turn-failed-title"),
-            blazer_common::provider_error::reason_for_a_notice(error)
-        )
+        use blazer_common::provider_error;
+
+        let reason = provider_error::reason_for_a_notice(error);
+        // The class the message names, read back from Blazer's own label: the
+        // same mark the classifier treats as a contract (`KEY_LIMIT_LABEL`).
+        let kind = provider_error::ALL_KINDS
+            .into_iter()
+            .find(|kind| reason.contains(provider_error::describe(*kind)));
+        // The provider's words stay exactly where they were; our two sentences
+        // leave and the same two come back in the language of the screen.
+        let words = provider_error::without_our_advice(&provider_error::without_our_label(&reason));
+        let Some(kind) = kind else {
+            return format!("{}\n{words}", i18n::t_simple(lang, "turn-failed-title"));
+        };
+        let label = i18n::t_simple(lang, provider_error::label_key(kind)).to_string();
+        let mut body = format!("{words} ({label})");
+        if let Some(key) = provider_error::advice_key(kind, error) {
+            let advice = match provider_error::advice_wait_secs(kind, error) {
+                Some(secs) => i18n::t(lang, key, &[("secs", &secs.to_string())]).to_string(),
+                None => i18n::t_simple(lang, key).to_string(),
+            };
+            body = format!("{body}\n\n{advice}");
+        }
+        format!("{}\n{body}", i18n::t_simple(lang, "turn-failed-title"))
     }
 
     /// The shared loader hands a failed turn over as an assistant message with a
@@ -2731,6 +2757,55 @@ mod queued_message_per_session_tests {
             app.sessions["member"].command_queue.is_empty(),
             "the wake left its own queue"
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_failed_notice_tests {
+    use super::App;
+    use crate::tui::i18n::{lang_en, lang_es};
+
+    /// A turn that died of a 429, as the agent loop hands it over: the
+    /// provider's words, Blazer's English label and the two-language advice.
+    const RATE_LIMITED: &str = "Retry in 30s. HTTP 429 (rate limit / quota): too many \
+requests\n\nEl proveedor limita el ritmo: espera 30 s o cambia de modelo con /model. / The \
+provider is rate-limiting: wait 30 s, or switch model with /model.";
+
+    /// Lote 205 (decision 17.1): the label and the advice are in the language of
+    /// the screen, never English with both languages in the same sentence.
+    #[test]
+    fn the_label_and_the_advice_are_said_in_the_language_of_the_screen() {
+        let es = App::turn_failed_notice(&lang_es(), RATE_LIMITED);
+        assert!(es.contains("límite de ritmo o cuota"), "{es}");
+        assert!(es.contains("espera 30 s"), "{es}");
+        assert!(!es.contains("rate limit / quota"), "no English label: {es}");
+        assert!(
+            !es.contains(" / The provider"),
+            "one language, not two: {es}"
+        );
+
+        let en = App::turn_failed_notice(&lang_en(), RATE_LIMITED);
+        assert!(en.contains("rate limit or quota"), "{en}");
+        assert!(en.contains("wait 30 s"), "{en}");
+        assert!(!en.contains("limita el ritmo"), "no Spanish advice: {en}");
+    }
+
+    /// What the provider said is not reworded, and the status stays where it
+    /// was: only Blazer's own two sentences are replaced.
+    #[test]
+    fn the_providers_own_words_stay_where_they_were() {
+        let es = App::turn_failed_notice(&lang_es(), RATE_LIMITED);
+        assert!(es.contains("HTTP 429"), "{es}");
+        assert!(es.contains("too many requests"), "{es}");
+        assert!(es.contains("Retry in 30s."), "{es}");
+    }
+
+    /// A failure that never carried a label keeps its words and gains nothing.
+    #[test]
+    fn a_failure_without_a_label_is_not_reworded() {
+        let es = App::turn_failed_notice(&lang_es(), "connection refused");
+        assert!(es.contains("connection refused"), "{es}");
+        assert!(es.contains("No se ha podido completar el turno"), "{es}");
     }
 }
 

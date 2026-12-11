@@ -23,6 +23,9 @@
   import GenerationCard from './GenerationCard.svelte';
   import GeneratedMedia from './GeneratedMedia.svelte';
   import { isGenerationTool } from '$lib/generationCard';
+  // The label and the advice of a provider failure, said in the locale of the
+  // screen (lot 205, 17.1). It rewrites only Blazer's own two sentences.
+  import { providerErrorText } from '$lib/providerError';
   import ResearchCard from '$lib/components/research/ResearchCard.svelte';
   import 'katex/dist/katex.min.css';
 
@@ -583,7 +586,7 @@
               </svg>
               <span>{msg.role === 'user' ? copy.sendFailed : copy.providerError}</span>
             </div>
-            <div class="error-bubble-body">{msg.errorText}</div>
+            <div class="error-bubble-body">{providerErrorText(msg.errorText, app.locale)}</div>
             {#if msg.role === 'user'}
               <!-- The message never left, or the turn it started never said
                    anything: the same words go out again, in the same bubble.

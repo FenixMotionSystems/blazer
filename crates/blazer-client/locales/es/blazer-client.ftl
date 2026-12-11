@@ -789,6 +789,29 @@ compacting-label = compactando
 # Empty stream diagnostics
 # ==============================================================================
 turn-failed-title = No se ha podido completar el turno
+
+# ==============================================================================
+# Errores del proveedor, en el idioma de la pantalla (lote 205, 17.1)
+# ==============================================================================
+# Las claves las elige `blazer-common` (`provider_error::label_key` y
+# `advice_key`): la etiqueta corta de cada clase de fallo y el consejo de lo que
+# la persona puede hacer. La web traduce las mismas claves en su `i18n.ts`.
+provider-error-label-context = ventana de contexto agotada
+provider-error-label-request-too-large = la petición no cabe
+provider-error-label-no-first-byte = el proveedor no empezó a contestar
+provider-error-label-rate-limit = límite de ritmo o cuota
+provider-error-label-subscription = ventana de la suscripción gastada
+provider-error-label-key-limit = tope de gasto de la clave
+provider-error-label-balance = saldo del proveedor agotado
+provider-error-label-auth = no se pudo autenticar
+provider-error-label-server = fallo del servidor del proveedor
+provider-error-label-other = error del proveedor
+provider-error-advice-balance = El saldo de la cuenta del proveedor está agotado: recárgala, o elige otro proveedor o modelo con /model. Reintentar no lo arregla.
+provider-error-advice-key-limit = El tope de gasto de esta clave está agotado, no el saldo de la cuenta: sube o reinicia el tope de la clave en el panel del proveedor, o usa otra clave o modelo con /model. Reintentar no lo arregla.
+provider-error-advice-rate-limit = El proveedor limita el ritmo: espera un poco o cambia de modelo con /model.
+provider-error-advice-rate-limit-wait = El proveedor limita el ritmo: espera { $secs } s o cambia de modelo con /model.
+provider-error-advice-request-too-large = La petición es demasiado grande para el proveedor: quita adjuntos (las imágenes viajan dentro de la petición y no cuentan como tokens, así que compactar el texto no lo arregla); si aun así no cabe, compacta con /compact.
+provider-error-advice-context = La sesión no cabe en la ventana del proveedor: compacta con /compact o abre otra.
 empty-stream-no-output = El modelo no devolvió texto ni herramientas visibles para este mensaje.
 empty-stream-duration = duración: { $duration } ms
 empty-stream-chunks = chunks: texto { $text } / thinking { $think } / tools { $tools }

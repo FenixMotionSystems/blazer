@@ -443,6 +443,102 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
+/// Every class, so a surface can walk them without a list of its own.
+pub const ALL_KINDS: [ProviderErrorKind; 10] = [
+    ProviderErrorKind::ContextOverflow,
+    ProviderErrorKind::RequestTooLarge,
+    ProviderErrorKind::FirstByteStall,
+    ProviderErrorKind::RateLimit,
+    ProviderErrorKind::SubscriptionLimit,
+    ProviderErrorKind::KeyLimit,
+    ProviderErrorKind::InsufficientBalance,
+    ProviderErrorKind::Auth,
+    ProviderErrorKind::ServerError,
+    ProviderErrorKind::Other,
+];
+
+/// The catalogue key a surface translates for [`describe`]'s label.
+///
+/// `describe` is what travels in the message and what the classifier reads
+/// back, so it stays in one language; the sentence the person reads is theirs
+/// (decision of 11-12, 17.1). The TUI has the words in its `.ftl`, the web in
+/// its `i18n.ts`, and this crate decides neither — it names the key and both
+/// surfaces translate the same one.
+pub fn label_key(kind: ProviderErrorKind) -> &'static str {
+    match kind {
+        ProviderErrorKind::ContextOverflow => "provider-error-label-context",
+        ProviderErrorKind::RequestTooLarge => "provider-error-label-request-too-large",
+        ProviderErrorKind::FirstByteStall => "provider-error-label-no-first-byte",
+        ProviderErrorKind::RateLimit => "provider-error-label-rate-limit",
+        ProviderErrorKind::SubscriptionLimit => "provider-error-label-subscription",
+        ProviderErrorKind::KeyLimit => "provider-error-label-key-limit",
+        ProviderErrorKind::InsufficientBalance => "provider-error-label-balance",
+        ProviderErrorKind::Auth => "provider-error-label-auth",
+        ProviderErrorKind::ServerError => "provider-error-label-server",
+        ProviderErrorKind::Other => "provider-error-label-other",
+    }
+}
+
+/// The catalogue key a surface translates for [`advice`]'s sentence, `None`
+/// where that function has none: the provider's own words are the whole answer.
+///
+/// The rate limit has two wordings — the wait is named when the provider named
+/// one, and the key says which — so the caller translates the same thing the
+/// person would have read here, in their own language.
+pub fn advice_key(kind: ProviderErrorKind, message: &str) -> Option<&'static str> {
+    match kind {
+        ProviderErrorKind::InsufficientBalance => Some("provider-error-advice-balance"),
+        ProviderErrorKind::KeyLimit => Some("provider-error-advice-key-limit"),
+        ProviderErrorKind::RateLimit => Some(match advice_wait_secs(kind, message) {
+            Some(_) => "provider-error-advice-rate-limit-wait",
+            None => "provider-error-advice-rate-limit",
+        }),
+        ProviderErrorKind::RequestTooLarge => Some("provider-error-advice-request-too-large"),
+        ProviderErrorKind::ContextOverflow => Some("provider-error-advice-context"),
+        _ => None,
+    }
+}
+
+/// The wait [`advice_key`]'s rate-limit sentence interpolates, when the
+/// provider named one. `None` everywhere else.
+pub fn advice_wait_secs(kind: ProviderErrorKind, message: &str) -> Option<u64> {
+    if kind != ProviderErrorKind::RateLimit {
+        return None;
+    }
+    crate::retry::parse_retry_after_in_body(message).map(|wait| wait.as_secs().max(1))
+}
+
+/// `message` without the label [`describe`] wrote: `HTTP 429: …` instead of
+/// `HTTP 429 (rate limit / quota): …`.
+///
+/// Removing our own mark, not reading a provider's prose: the string compared
+/// against is the one this module writes.
+pub fn without_our_label(message: &str) -> String {
+    let mut text = message.to_string();
+    for kind in ALL_KINDS {
+        let label = format!(" ({})", describe(kind));
+        if text.contains(&label) {
+            text = text.replace(&label, "");
+        }
+    }
+    text
+}
+
+/// `message` without the advice [`advice`] appended: the sentence this module
+/// wrote, matched whole. Everything else is left alone, including a provider's
+/// own trailing paragraph.
+pub fn without_our_advice(message: &str) -> String {
+    for kind in ALL_KINDS {
+        if let Some(advice) = advice(kind, message) {
+            let tail = format!("\n\n{advice}");
+            if message.ends_with(&tail) {
+                return message[..message.len() - tail.len()].to_string();
+            }
+        }
+    }
+    message.to_string()
+}
+
 /// What the person can do about a class their prompt cannot fix. `None` when
 /// the provider's own words already say everything (`describe` is the label,
 /// this is the instruction).

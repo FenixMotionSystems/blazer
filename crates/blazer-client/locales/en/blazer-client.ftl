@@ -790,6 +790,29 @@ compacting-label = compacting
 # Empty stream diagnostics
 # ==============================================================================
 turn-failed-title = The turn could not be completed
+
+# ==============================================================================
+# Provider errors, in the language of the screen (lot 205, 17.1)
+# ==============================================================================
+# `blazer-common` picks the keys (`provider_error::label_key` and `advice_key`):
+# the short label of each failure class and what the person can do about it. The
+# web translates the same keys in its `i18n.ts`.
+provider-error-label-context = context window exhausted
+provider-error-label-request-too-large = the request does not fit
+provider-error-label-no-first-byte = the provider never started answering
+provider-error-label-rate-limit = rate limit or quota
+provider-error-label-subscription = subscription window spent
+provider-error-label-key-limit = the key's own spend limit
+provider-error-label-balance = provider balance exhausted
+provider-error-label-auth = could not authenticate
+provider-error-label-server = the provider's server failed
+provider-error-label-other = provider error
+provider-error-advice-balance = The provider account is out of balance: top it up, or pick another provider or model with /model. Retrying does not fix it.
+provider-error-advice-key-limit = This key's own spend limit is spent, not the account's balance: raise or reset the key's limit in the provider's panel, or use another key or model with /model. Retrying does not fix it.
+provider-error-advice-rate-limit = The provider is rate-limiting: wait a moment, or switch model with /model.
+provider-error-advice-rate-limit-wait = The provider is rate-limiting: wait { $secs } s, or switch model with /model.
+provider-error-advice-request-too-large = The request is too large for the provider: drop attachments (images travel inside the request and do not count as tokens, so compacting the text cannot fix it); if it still does not fit, compact with /compact.
+provider-error-advice-context = The session does not fit the provider's window: compact with /compact or open another one.
 empty-stream-no-output = The model returned no visible text or tools for this message.
 empty-stream-duration = duration: { $duration } ms
 empty-stream-chunks = chunks: text { $text } / thinking { $think } / tools { $tools }

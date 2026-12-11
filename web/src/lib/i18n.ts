@@ -613,6 +613,26 @@ export const I18N = {
     pullRequestOpened: 'Pull Request abierta',
     viewPrOnGithub: 'Ver PR en GitHub',
     providerError: 'Error del provider',
+    // Lote 205: la etiqueta y el consejo de un fallo del proveedor, en el idioma
+    // de la pantalla. Las claves las elige `blazer-common`
+    // (`provider_error::label_key` y `advice_key`) y la TUI traduce las mismas en
+    // sus dos `.ftl`.
+    providerErrorLabelContext: 'ventana de contexto agotada',
+    providerErrorLabelRequestTooLarge: 'la petición no cabe',
+    providerErrorLabelNoFirstByte: 'el proveedor no empezó a contestar',
+    providerErrorLabelRateLimit: 'límite de ritmo o cuota',
+    providerErrorLabelSubscription: 'ventana de la suscripción gastada',
+    providerErrorLabelKeyLimit: 'tope de gasto de la clave',
+    providerErrorLabelBalance: 'saldo del proveedor agotado',
+    providerErrorLabelAuth: 'no se pudo autenticar',
+    providerErrorLabelServer: 'fallo del servidor del proveedor',
+    providerErrorLabelOther: 'error del proveedor',
+    providerErrorAdviceBalance: 'El saldo de la cuenta del proveedor está agotado: recárgala, o elige otro proveedor o modelo con /model. Reintentar no lo arregla.',
+    providerErrorAdviceKeyLimit: 'El tope de gasto de esta clave está agotado, no el saldo de la cuenta: sube o reinicia el tope de la clave en el panel del proveedor, o usa otra clave o modelo con /model. Reintentar no lo arregla.',
+    providerErrorAdviceRateLimit: 'El proveedor limita el ritmo: espera un poco o cambia de modelo con /model.',
+    providerErrorAdviceRateLimitWait: 'El proveedor limita el ritmo: espera { $secs } s o cambia de modelo con /model.',
+    providerErrorAdviceRequestTooLarge: 'La petición es demasiado grande para el proveedor: quita adjuntos (las imágenes viajan dentro de la petición y no cuentan como tokens, así que compactar el texto no lo arregla); si aun así no cabe, compacta con /compact.',
+    providerErrorAdviceContext: 'La sesión no cabe en la ventana del proveedor: compacta con /compact o abre otra.',
     // Lote 147: a turn that never reached the model leaves the message that
     // started it on screen with nothing after it. The sentence says so and the
     // button beside it sends the same words again.
@@ -1946,6 +1966,25 @@ export const I18N = {
     pullRequestOpened: 'Pull Request opened',
     viewPrOnGithub: 'View PR on GitHub',
     providerError: 'Provider error',
+    // Lot 205: the label and the advice of a provider failure, in the language of
+    // the screen. `blazer-common` picks the keys (`provider_error::label_key` and
+    // `advice_key`); the TUI translates the same ones in its two `.ftl`.
+    providerErrorLabelContext: 'context window exhausted',
+    providerErrorLabelRequestTooLarge: 'the request does not fit',
+    providerErrorLabelNoFirstByte: 'the provider never started answering',
+    providerErrorLabelRateLimit: 'rate limit or quota',
+    providerErrorLabelSubscription: 'subscription window spent',
+    providerErrorLabelKeyLimit: "the key's own spend limit",
+    providerErrorLabelBalance: 'provider balance exhausted',
+    providerErrorLabelAuth: 'could not authenticate',
+    providerErrorLabelServer: "the provider's server failed",
+    providerErrorLabelOther: 'provider error',
+    providerErrorAdviceBalance: 'The provider account is out of balance: top it up, or pick another provider or model with /model. Retrying does not fix it.',
+    providerErrorAdviceKeyLimit: "This key's own spend limit is spent, not the account's balance: raise or reset the key's limit in the provider's panel, or use another key or model with /model. Retrying does not fix it.",
+    providerErrorAdviceRateLimit: 'The provider is rate-limiting: wait a moment, or switch model with /model.',
+    providerErrorAdviceRateLimitWait: 'The provider is rate-limiting: wait { $secs } s, or switch model with /model.',
+    providerErrorAdviceRequestTooLarge: 'The request is too large for the provider: drop attachments (images travel inside the request and do not count as tokens, so compacting the text cannot fix it); if it still does not fit, compact with /compact.',
+    providerErrorAdviceContext: "The session does not fit the provider's window: compact with /compact or open another one.",
     turnNeverStarted: 'Could not send: the turn never started. Try again.',
     sendFailed: 'Could not send',
     retrySend: 'Retry',
