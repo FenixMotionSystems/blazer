@@ -346,8 +346,6 @@ export const I18N = {
     sendHintQueue: 'cola',
     sendHintNow: 'ya',
     sendHintSteer: 'redirigir',
-    // Shown instead of sendHint on a touch keyboard, where Shift+Enter does not exist.
-    sendHintTouch: 'Enter para nueva línea · pulsa el botón para enviar',
     sendSteer: 'Ya: lo lee en el siguiente punto seguro, sin cortar la llamada (Enter lo deja para el final del turno)',
     sendMenuTitle: 'Cómo mandarlo',
     sendQueue: 'A la cola',
@@ -389,6 +387,7 @@ export const I18N = {
     minutes: 'minutos',
     openGithub: 'Abrir GitHub',
     githubAuthInstructions: 'Para autorizar a Blazer a acceder a tus repositorios públicos y privados, introduce este código en GitHub:',
+    githubCopyCode: 'Copiar código',
     tryAgain: 'Reintentar',
     githubLinked: '{count} repos vinculados',
     // Settings — provider management
@@ -518,6 +517,22 @@ export const I18N = {
         'Trabajo parado: aquí ya no llega nada al agente; abre otro trabajo para seguir',
     coderComposerFailed:
         'El trabajo falló: aquí ya no llega nada al agente; abre otro trabajo para reintentar',
+    // CodeRunModal: the console a Python or JavaScript block runs in, which was
+    // written in Spanish in both languages.
+    runConsole: 'Consola',
+    runConsoleLabel: 'Consola de ejecución',
+    runRunning: 'ejecutando',
+    runClose: 'Cerrar',
+    runEmpty: 'Pulsa ▶ Ejecutar en cualquier bloque Python o JavaScript del chat. El entorno es persistente: las variables sobreviven entre ejecuciones, como en un notebook.',
+    runStdinPlaceholder: 'Escribe y pulsa Enter para responder al programa…',
+    runSend: 'Enviar',
+    runExecute: 'Ejecutar',
+    runStop: 'Detener',
+    runReset: 'Reiniciar entorno',
+    runResetTitle: 'Reinicia el entorno del lenguaje actual: las variables se pierden',
+    runClear: 'Limpiar',
+    runAuto: 'Auto-ejecutar',
+    runAutoTitle: 'Ejecuta automáticamente el último bloque runnable cuando el agente termina un mensaje',
     // ChatInput
     dropToAttach: 'Suelta para adjuntar',
     // Lote 138: Enter does nothing while an attachment is still on its way —
@@ -900,6 +915,12 @@ export const I18N = {
     saveVision: 'Guardar visión',
     saveOcr: 'Guardar OCR',
     saveTitle: 'Guardar título',
+    // The model of each route, by its own name. These four labels were written
+    // between single quotes, and the quotes reached the screen.
+    routingDecisionModel: 'Modelo de decisión',
+    routingVisionModel: 'Modelo de visión',
+    routingOcrModel: 'Modelo de OCR',
+    routingTitleModel: 'Modelo de título',
     // P4 — the `auto`-mode reviewer's route (decision workload).
     autoReviewerRouting: 'Revisor del modo auto',
     autoReviewerDesc: 'En el modo auto, las acciones de riesgo alto las juzga este modelo de decisión (/v1/systemone). Sin ruta configurada, el riesgo alto pasa como antes.',
@@ -1667,7 +1688,6 @@ export const I18N = {
     sendHintQueue: 'queue',
     sendHintNow: 'now',
     sendHintSteer: 'redirect',
-    sendHintTouch: 'Enter for a new line · tap the button to send',
     sendSteer: 'Now: it reads it at the next safe point, without cutting the call (Enter leaves it for the end of the turn)',
     sendMenuTitle: 'How to send it',
     sendQueue: 'Queue it',
@@ -1709,6 +1729,7 @@ export const I18N = {
     minutes: 'minutes',
     openGithub: 'Open GitHub',
     githubAuthInstructions: 'To authorize Blazer to access your public and private repositories, enter this code on GitHub:',
+    githubCopyCode: 'Copy code',
     tryAgain: 'Try again',
     githubLinked: '{count} repos linked',
     // Settings — provider management
@@ -1835,6 +1856,20 @@ export const I18N = {
         'Job stopped: nothing typed here reaches the agent; start another job to carry on',
     coderComposerFailed:
         'Job failed: nothing typed here reaches the agent; start another job to retry',
+    runConsole: 'Console',
+    runConsoleLabel: 'Run console',
+    runRunning: 'running',
+    runClose: 'Close',
+    runEmpty: 'Press ▶ Run in any Python or JavaScript block in the chat. The environment is persistent: variables survive between runs, as in a notebook.',
+    runStdinPlaceholder: 'Type and press Enter to answer the program…',
+    runSend: 'Send',
+    runExecute: 'Run',
+    runStop: 'Stop',
+    runReset: 'Reset environment',
+    runResetTitle: 'Restarts the current language environment: the variables are lost',
+    runClear: 'Clear',
+    runAuto: 'Auto-run',
+    runAutoTitle: 'Runs the last runnable block automatically when the agent finishes a message',
     // ChatInput
     dropToAttach: 'Drop to attach',
     waitForAttachment: 'Wait: the attachment is still being prepared…',
@@ -2195,6 +2230,10 @@ export const I18N = {
     saveVision: 'Save vision',
     saveOcr: 'Save OCR',
     saveTitle: 'Save title',
+    routingDecisionModel: 'Decision model',
+    routingVisionModel: 'Vision model',
+    routingOcrModel: 'OCR model',
+    routingTitleModel: 'Title model',
     // P4 — the auto-mode reviewer's route (decision workload).
     autoReviewerRouting: 'Auto-mode reviewer',
     autoReviewerDesc: 'In auto mode, high-risk actions are judged by this decision model (/v1/systemone). With no route configured, high risk passes as before.',

@@ -73,7 +73,7 @@
                 onclick={handleCopy}
                 class="gh-copy-btn"
                 class:gh-copy-ok={copied}
-                title={copied ? '✓ Copiado' : 'Copiar código'}
+                title={copied ? `✓ ${copy.copied}` : copy.githubCopyCode}
               >
                 {#if copied}
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width:15px;height:15px;color:var(--green)">

@@ -1,6 +1,10 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { codeRunner } from '$lib/codeRunner.svelte';
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
+
+  const copy = $derived(copyFor(app.locale));
 
   // Escape closes the panel but does NOT kill the envs: hot by design.
   function onKey(e: KeyboardEvent) {
@@ -30,21 +34,20 @@
 {#if codeRunner.open}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="run-overlay" role="presentation" onclick={onOverlay}>
-    <div class="run-modal" role="dialog" aria-label="Consola de ejecución">
+    <div class="run-modal" role="dialog" aria-label={copy.runConsoleLabel}>
       <div class="run-head">
-        <span class="run-title">▶ Consola</span>
+        <span class="run-title">▶ {copy.runConsole}</span>
         <span class="run-engine">{engineLabel}</span>
         {#if codeRunner.status !== 'idle'}
-          <span class="run-live"><span class="run-dot"></span>ejecutando</span>
+          <span class="run-live"><span class="run-dot"></span>{copy.runRunning}</span>
         {/if}
-        <button class="run-close" onclick={() => codeRunner.close()} aria-label="Cerrar">×</button>
+        <button class="run-close" onclick={() => codeRunner.close()} aria-label={copy.runClose}>×</button>
       </div>
 
       <div class="run-transcript" bind:this={transcriptEl}>
         {#if codeRunner.lines.length === 0}
           <div class="run-empty">
-            Pulsa ▶ Ejecutar en cualquier bloque Python o JavaScript del chat. El entorno es
-            persistente: las variables sobreviven entre ejecuciones, como en un notebook.
+            {copy.runEmpty}
           </div>
         {:else}
           {#each codeRunner.lines as line}
@@ -76,10 +79,10 @@
           <input
             class="stdin-input"
             bind:value={stdinText}
-            placeholder="Escribe y pulsa Enter para responder al programa…"
+            placeholder={copy.runStdinPlaceholder}
             autocomplete="off"
           />
-          <button class="run-btn" type="submit" disabled={!stdinText.trim()}>Enviar</button>
+          <button class="run-btn" type="submit" disabled={!stdinText.trim()}>{copy.runSend}</button>
         </form>
       {/if}
 
@@ -88,26 +91,26 @@
           class="run-btn primary"
           disabled={codeRunner.status !== 'idle' || !codeRunner.lastBlock}
           onclick={() => codeRunner.rerun()}
-        >▶ Ejecutar</button>
+        >▶ {copy.runExecute}</button>
         <button
           class="run-btn"
           disabled={codeRunner.status === 'idle'}
           onclick={() => codeRunner.stop()}
-        ><Icon name="stop" size={14} /> Detener</button>
+        ><Icon name="stop" size={14} /> {copy.runStop}</button>
         <button
           class="run-btn"
           disabled={!codeRunner.lastBlock}
           onclick={() => codeRunner.lastBlock && codeRunner.resetEnv(codeRunner.lastBlock.engine)}
-          title="Reinicia el entorno del lenguaje actual: las variables se pierden"
-        >↺ Reiniciar entorno</button>
-        <button class="run-btn" onclick={() => codeRunner.clearTranscript()}><Icon name="eraser" size={14} /> Limpiar</button>
-        <label class="run-auto" title="Ejecuta automáticamente el último bloque runnable cuando el agente termina un mensaje">
+          title={copy.runResetTitle}
+        >↺ {copy.runReset}</button>
+        <button class="run-btn" onclick={() => codeRunner.clearTranscript()}><Icon name="eraser" size={14} /> {copy.runClear}</button>
+        <label class="run-auto" title={copy.runAutoTitle}>
           <input
             type="checkbox"
             checked={codeRunner.autoRun}
             onchange={() => codeRunner.toggleAutoRun()}
           />
-          Auto-ejecutar
+          {copy.runAuto}
         </label>
       </div>
     </div>

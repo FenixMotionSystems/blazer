@@ -487,7 +487,7 @@
     </div>
     {#if decisionProviderDraft}
       <div class="field">
-        <label class="flabel">'Decision model'</label>
+        <label class="flabel">{copy.routingDecisionModel}</label>
         <ModelPicker
           bind:provider={decisionProviderDraft}
           workload="decision"
@@ -544,7 +544,7 @@
     </div>
     {#if visionProviderDraft}
       <div class="field">
-        <label class="flabel">'Vision model'</label>
+        <label class="flabel">{copy.routingVisionModel}</label>
         <ModelPicker
           bind:provider={visionProviderDraft}
           workload="vision"
@@ -571,7 +571,7 @@
     </div>
     {#if ocrProviderDraft}
       <div class="field">
-        <label class="flabel">'OCR model'</label>
+        <label class="flabel">{copy.routingOcrModel}</label>
         <ModelPicker
           bind:provider={ocrProviderDraft}
           workload="ocr"
@@ -598,7 +598,7 @@
     </div>
     {#if titleProviderDraft}
       <div class="field">
-        <label class="flabel">'Title model'</label>
+        <label class="flabel">{copy.routingTitleModel}</label>
         <ModelPicker
           bind:provider={titleProviderDraft}
           workload="title"
