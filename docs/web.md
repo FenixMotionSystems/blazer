@@ -31,8 +31,11 @@ while there are clicks or keys. A tab in the background, or one nobody has
 touched for an hour, renews nothing — a forgotten tab is not somebody working.
 Any `401` sends you back to the sign-in screen.
 
-Logging out is **Settings → Account → Log out**, and it is local: the server
-has no logout endpoint, so a token you discard stays valid until it expires.
+Logging out is **Settings → Account → Log out**, and it reaches the server:
+`POST /api/auth/logout` puts that token on the store's list of revoked sessions,
+in `accounts.json`, and every request is checked against it. The list prunes
+itself as those tokens would have expired anyway. A copy of the token, taken
+from a phone that was left behind, stops working too — which is the point.
 Five wrong passwords from one address lock that address out for five minutes.
 
 Accounts and API keys live in `~/.blazer/accounts.json`

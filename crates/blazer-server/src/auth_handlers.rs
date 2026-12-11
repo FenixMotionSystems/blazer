@@ -238,6 +238,52 @@ pub(crate) async fn auth_change_password_handler(
     }
 }
 
+/// Log out: the token in the request stops working, here and on any other
+/// device a copy of it reached.
+///
+/// This used to be the browser forgetting a string (`/api/auth/logout` did not
+/// exist), which left a lost phone signed in for the rest of the seven days.
+/// The list of revoked tokens is the store's (see `AccountStore::revoke_token`).
+pub(crate) async fn auth_logout_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(blazer_common::accounts::bearer_token)
+        .map(str::to_string);
+    let Some(token) = token else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "unauthenticated" })),
+        )
+            .into_response();
+    };
+    let mut store = state.accounts.write().await;
+    let mut candidate = store.clone();
+    let revoked = candidate.revoke_token(&token);
+    // An API key is not a session and this door has nothing to revoke; it is
+    // removed from Settings → API keys. Answering OK keeps the client's logout
+    // from failing over a credential it did not mint.
+    if revoked {
+        if let Err(error) = persist_accounts(&state, &candidate) {
+            tracing::error!(%error, "failed to persist token revocation");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": "could not persist the logout" })),
+            )
+                .into_response();
+        }
+        *store = candidate;
+    }
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "ok": true, "revoked": revoked })),
+    )
+        .into_response()
+}
+
 pub(crate) async fn create_api_key_handler(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -381,9 +427,9 @@ mod login_limit_tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
             .unwrap();
-        request.extensions_mut().insert(ConnectInfo(
-            format!("{ip}:40404").parse::<SocketAddr>().unwrap(),
-        ));
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(format!("{ip}:40404").parse::<SocketAddr>().unwrap()));
         let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let retry = response
@@ -450,6 +496,7 @@ mod login_limit_tests {
         assert_eq!(status, StatusCode::OK);
     }
 }
+
 #[cfg(test)]
 mod change_password_tests {
     use super::*;
@@ -497,8 +544,7 @@ mod change_password_tests {
         current: &str,
         new: &str,
     ) -> (StatusCode, Option<String>) {
-        let body =
-            serde_json::json!({ "currentPassword": current, "newPassword": new }).to_string();
+        let body = serde_json::json!({ "currentPassword": current, "newPassword": new }).to_string();
         let request = Request::post("/api/auth/password")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -511,11 +557,7 @@ mod change_password_tests {
             .unwrap();
         let code = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
-            .and_then(|body| {
-                body.get("code")
-                    .and_then(|c| c.as_str())
-                    .map(str::to_string)
-            });
+            .and_then(|body| body.get("code").and_then(|c| c.as_str()).map(str::to_string));
         (status, code)
     }
 
@@ -532,7 +574,12 @@ mod change_password_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(code.as_deref(), Some("wrong_current_password"));
         assert!(
-            state.accounts.read().await.login("ana", PASSWORD).is_some(),
+            state
+                .accounts
+                .read()
+                .await
+                .login("ana", PASSWORD)
+                .is_some(),
             "a refused change must leave the old password working"
         );
     }
@@ -569,6 +616,111 @@ mod change_password_tests {
         assert!(
             on_disk.login("ana", NEW_PASSWORD).is_some(),
             "the change has to survive a restart"
+        );
+    }
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, Request},
+        routing::{get, post},
+        Router,
+    };
+    use tower::ServiceExt;
+
+    const PASSWORD: &str = "secreta-de-verdad";
+
+    fn state(worktrees: &std::path::Path) -> Arc<AppState> {
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(worktrees);
+        let mut store = blazer_common::accounts::AccountStore::default();
+        store.create_admin("ana", PASSWORD).unwrap();
+        let state = AppState {
+            accounts: Arc::new(tokio::sync::RwLock::new(store)),
+            ..state
+        };
+        Arc::new(state)
+    }
+
+    /// The real shape: the middleware in front of the handlers, so the test
+    /// answers whether a logged-out token gets past `require_token`.
+    fn app(state: Arc<AppState>) -> Router {
+        Router::new()
+            .route("/api/auth/me", get(auth_me_handler))
+            .route("/api/auth/logout", post(auth_logout_handler))
+            .route_layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state.accounts),
+                crate::api_auth::require_token,
+            ))
+            .with_state(state)
+    }
+
+    async fn call(app: &Router, method: &str, path: &str, token: &str) -> StatusCode {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// Signing out reaches the store: the same token is refused on the next
+    /// request, which is what a phone left behind needed.
+    #[tokio::test]
+    async fn logging_out_stops_the_token_from_working() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = state(worktrees.path());
+        let app = app(Arc::clone(&state));
+        let (token, _) = state
+            .accounts
+            .read()
+            .await
+            .login("ana", PASSWORD)
+            .expect("the account opens");
+
+        assert_eq!(
+            call(&app, "GET", "/api/auth/me", &token).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", "/api/auth/logout", &token).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/auth/me", &token).await,
+            StatusCode::UNAUTHORIZED,
+            "a logged-out token is no longer a way in"
+        );
+        // Not just in memory: the record is on disk, so a restart keeps it out.
+        let on_disk = blazer_common::accounts::AccountStore::load_from_path(&state.accounts_path)
+            .expect("the store is readable");
+        assert!(on_disk.authenticate(&token).is_none());
+    }
+
+    /// An API key is not a session. Logging out with one answers OK — the tab
+    /// asked to leave — and does not pretend it revoked anything.
+    #[tokio::test]
+    async fn an_api_key_is_not_a_session_to_revoke() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = state(worktrees.path());
+        let app = app(Arc::clone(&state));
+        let key = state
+            .accounts
+            .write()
+            .await
+            .add_api_key("ana", "laptop")
+            .expect("a key is minted");
+
+        assert_eq!(
+            call(&app, "POST", "/api/auth/logout", &key).await,
+            StatusCode::OK
+        );
+        assert!(
+            state.accounts.read().await.authenticate(&key).is_some(),
+            "an API key is revoked from Settings, not by logging out"
         );
     }
 }

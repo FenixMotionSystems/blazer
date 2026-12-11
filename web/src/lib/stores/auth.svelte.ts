@@ -245,8 +245,19 @@ export async function login(username: string, password: string): Promise<void> {
   }
 }
 
-/** Drop the stored token and return to the login screen. */
-export function logout(): void {
+/**
+ * Log out: the server forgets this token, then so does the tab.
+ *
+ * It used to be the tab alone. A token copied off a phone that was lost kept
+ * working for the rest of its seven days, which is the case this endpoint
+ * exists for. A server that cannot be reached does not trap the person here:
+ * the tab leaves anyway and the token expires on its own.
+ */
+export async function logout(): Promise<void> {
+  const base = serverBase();
+  const token = conn.config.apiToken?.trim();
+  stopSessionRenewal();
+  if (base && token) await revokeSession(base, token, fetch);
   conn.config.apiToken = '';
   persistConfig();
   auth.username = '';

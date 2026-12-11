@@ -101,7 +101,7 @@ mod util;
 use blazer_server::{backend, config, run_snippets, slots};
 
 use auth_handlers::{
-    auth_change_password_handler, auth_login_handler, auth_me_handler,
+    auth_change_password_handler, auth_login_handler, auth_logout_handler, auth_me_handler,
     auth_refresh_handler, auth_setup_handler, auth_status_handler, create_api_key_handler,
     delete_api_key_handler, list_api_keys_handler,
 };
@@ -2732,6 +2732,9 @@ async fn main() -> Result<()> {
         // Change the password with the current one in hand: the store is the
         // only way in, so a password nobody can change is one nobody recovers.
         .route("/api/auth/password", post(auth_change_password_handler))
+        // Logging out is the server forgetting the token, not this tab: a copy
+        // taken from a phone that was left behind stops working here.
+        .route("/api/auth/logout", post(auth_logout_handler))
         .route(
             "/api/projects/{slug}/agents/{agent_slug}/history/{version}",
             get(agentes::get_agent_history_version_handler),

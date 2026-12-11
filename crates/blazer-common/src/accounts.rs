@@ -42,6 +42,20 @@ pub struct Account {
     pub api_keys: Vec<ApiKeyRecord>,
 }
 
+/// A JWT that was logged out before its own expiry.
+///
+/// Only the hash is kept: a token copied out of this file would be a way in, so
+/// the file never holds one. The expiry travels with it so the list cleans
+/// itself — past that moment the token is refused by its own `exp` and the
+/// record is dead weight.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedToken {
+    /// Base64 SHA-256 of the whole token, the same digest API keys use.
+    pub hash: String,
+    /// The `exp` the token carried: when it would have died on its own.
+    pub exp: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AccountStore {
     /// Base64 of the random HS256 signing secret. Empty until setup completes.
@@ -49,6 +63,11 @@ pub struct AccountStore {
     pub jwt_secret: String,
     #[serde(default)]
     pub accounts: Vec<Account>,
+    /// Sessions that were logged out. Persistent on purpose: the case this
+    /// exists for is a phone left behind, and the server may restart before
+    /// that token would have expired anyway.
+    #[serde(default)]
+    pub revoked: Vec<RevokedToken>,
 }
 
 /// JWT claims for an authenticated session.
@@ -123,12 +142,16 @@ pub fn default_accounts_path() -> Option<PathBuf> {
 
 impl AccountStore {
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
+        let mut store = match std::fs::read_to_string(path) {
             Ok(content) => serde_json::from_str(&content)
-                .with_context(|| format!("parsing accounts store {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+                .with_context(|| format!("parsing accounts store {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        // The revoked list lives on disk so a restart does not resurrect a
+        // session; the records that no longer matter go on the way in.
+        store.prune_revoked();
+        Ok(store)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
@@ -328,11 +351,50 @@ impl AccountStore {
         issue_jwt(&self.jwt_secret, &claims.sub, &claims.role).ok()
     }
 
+    /// Forget every revoked record whose token would have expired by now.
+    fn prune_revoked(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        self.revoked.retain(|record| record.exp > now);
+    }
+
+    /// True when this exact token was logged out.
+    fn is_revoked(&self, token: &str) -> bool {
+        if self.revoked.is_empty() {
+            return false;
+        }
+        let hash = sha256_hex(token);
+        self.revoked.iter().any(|record| record.hash == hash)
+    }
+
+    /// Log a token out for good: it stops authenticating here, and everywhere a
+    /// copy of it was taken. Returns false when the token is not one of ours
+    /// (or already expired), which is the same outcome.
+    pub fn revoke_token(&mut self, token: &str) -> bool {
+        self.prune_revoked();
+        let Some(claims) = validate_jwt(&self.jwt_secret, token) else {
+            return false;
+        };
+        let hash = sha256_hex(token);
+        if !self.revoked.iter().any(|record| record.hash == hash) {
+            self.revoked.push(RevokedToken {
+                hash,
+                exp: claims.exp,
+            });
+        }
+        true
+    }
+
     /// Resolve a bearer token: a valid JWT, or a matching API key hash.
     pub fn authenticate(&self, token: &str) -> Option<Authenticated> {
         // 1. JWT
         if !self.jwt_secret.is_empty() {
             if let Some(claims) = validate_jwt(&self.jwt_secret, token) {
+                // Logging out used to be this browser forgetting the string,
+                // and nothing else: a copy taken from a lost phone kept working
+                // until its seven days ran out.
+                if self.is_revoked(token) {
+                    return None;
+                }
                 return Some(Authenticated {
                     username: claims.sub,
                     role: claims.role,
@@ -495,6 +557,78 @@ mod tests {
         let key_id = store.accounts[0].api_keys[0].id.clone();
         assert!(store.remove_api_key("admin", &key_id).unwrap());
         assert!(store.authenticate(&raw).is_none());
+    }
+
+    /// Logging out is the server forgetting the token, not this tab: a copy
+    /// taken from a lost phone stops working at once.
+    #[test]
+    fn logging_out_revokes_that_token_and_only_that_one() {
+        let mut store = AccountStore::default();
+        store.create_admin("admin", "longenoughpw").unwrap();
+        let (token, _) = store.login("admin", "longenoughpw").unwrap();
+        assert!(store.authenticate(&token).is_some());
+        assert!(store.revoke_token(&token));
+        assert!(
+            store.authenticate(&token).is_none(),
+            "a logged-out token is no longer a way in"
+        );
+        // Signing in again makes another token, and that one opens the door.
+        let (fresh, _) = store.login("admin", "longenoughpw").unwrap();
+        assert!(store.authenticate(&fresh).is_some());
+        // Something that is not one of our tokens has nothing to revoke.
+        assert!(!store.revoke_token("not-a-token"));
+    }
+
+    /// A logout survives a restart, and the file never holds the token itself.
+    #[test]
+    fn a_revoked_token_is_still_revoked_after_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut store = AccountStore::default();
+        store.create_admin("admin", "longenoughpw").unwrap();
+        let (token, _) = store.login("admin", "longenoughpw").unwrap();
+        assert!(store.revoke_token(&token));
+        store.save_to_path(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains(&token),
+            "the store must not keep a usable token: only its hash"
+        );
+        let reloaded = AccountStore::load_from_path(&path).unwrap();
+        assert!(reloaded.authenticate(&token).is_none());
+    }
+
+    /// The list is not a file that grows for years: a record whose token would
+    /// have expired on its own is dropped, on the way in and on every revoke.
+    #[test]
+    fn the_revoked_list_drops_what_has_expired() {
+        let now = chrono::Utc::now().timestamp();
+        let expiring = |exp: i64| RevokedToken {
+            hash: format!("hash-{exp}"),
+            exp,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut store = AccountStore::default();
+        store.create_admin("admin", "longenoughpw").unwrap();
+        store.revoked.push(expiring(now - 1));
+        store.revoked.push(expiring(now + 3600));
+        store.save_to_path(&path).unwrap();
+
+        let reloaded = AccountStore::load_from_path(&path).unwrap();
+        assert_eq!(
+            reloaded.revoked.len(),
+            1,
+            "the expired record must not survive the load"
+        );
+
+        let mut store = reloaded;
+        store.revoked.push(expiring(now - 2));
+        store.revoke_token("not-ours");
+        assert!(
+            store.revoked.iter().all(|record| record.exp > now),
+            "revoking must clean the list too"
+        );
     }
 
     #[test]
