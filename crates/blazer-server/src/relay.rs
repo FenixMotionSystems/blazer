@@ -27,9 +27,12 @@ pub(crate) struct OpenAiChatRequest {
     #[serde(default)]
     messages: Vec<OpenAiChatMessage>,
     /// Optional routing hint: a configured provider id, or
-    /// "provider_id/model-name" to also override the model. An explicit pair
-    /// that does not resolve is an error; only a request that names nothing
-    /// falls back to the active provider.
+    /// "provider_id/model-name" to also override the model — the prefix counts
+    /// as a provider only when a provider with that id exists, because a model
+    /// id may carry a `/` of its own. An explicit pair that does not resolve is
+    /// an error, and so is a request that names neither: since 03-12 the relay
+    /// never falls back to the active provider, which used to answer a session
+    /// with whatever the last one left behind.
     #[serde(default)]
     model: Option<String>,
     /// The provider the session belongs to. Typed (not left in `extra`) so a
@@ -39,9 +42,11 @@ pub(crate) struct OpenAiChatRequest {
     /// The conversation this request belongs to, and what kind of call it is.
     ///
     /// Blazer's own fields: their whole purpose is to name the llama-server
-    /// slot a request should ride in, so they are typed here and REMOVED
-    /// before anything goes upstream (see `strip_blazer_fields`). They would
-    /// otherwise land in `extra` and travel to the provider as unknown keys.
+    /// slot a request should ride in. Typed here, so serde keeps them out of
+    /// `extra`, and the body that goes upstream is composed from `extra` plus
+    /// the fields `ChatInput` names (`compose_extra_body`) — never from this
+    /// struct. An undeclared key would land in `extra` and travel to the
+    /// provider as an unknown one.
     #[serde(default)]
     blazer_session_id: Option<String>,
     /// `"session"` (a conversation, worth a slot's KV cache) or `"aux"` (a
