@@ -76,10 +76,10 @@ What the footer says, and why it matters:
 
 | State | The line |
 |---|---|
-| Opening the ear | `preparando el oído local…` |
-| Listening | `● grabando 0:03 ▁▂▅··· · Ctrl+Space para parar` — a level meter, the seconds and the key |
-| Waiting for the text | `· transcribiendo…`, and `· transcribiendo: ⟨lo que va entendiendo⟩` when the ear streams |
-| It ended | `dictado: 9 palabras · Esc para deshacer`, or the reason: `se paró: 60 s sin oírte`, `no encuentro micrófono`, `el dictado local no está listo: falta el modelo (⟨ruta⟩)` |
+| Opening the ear | `preparing the local ear…` |
+| Listening | `● recording 0:03 ▁▂▅··· · Ctrl+Space to stop` — a level meter, the seconds and the key |
+| Waiting for the text | `· transcribing…`, and `· transcribing: ⟨what it is hearing⟩` when the ear streams |
+| It ended | `dictated: 9 words · Esc to undo`, or the reason: `stopped: 60 s without hearing you`, `no microphone found`, `local dictation is not ready: the model is missing (⟨path⟩)` |
 
 ### Which ear hears you
 
@@ -201,7 +201,7 @@ empty paste looks at the clipboard for a picture.
 - **Enter never sends with a paste pending.** Reading the clipboard can take a
   moment — a big screenshot, a slow compositor — so the read happens off the
   loop and the keyboard waits it out: a key pressed meanwhile is applied after
-  the paste, never before it. Past 300 ms the composer says «Pegando…», and if
+  the paste, never before it. Past 300 ms the composer says «Pasting…», and if
   the clipboard never answers it says so and stops waiting instead of
   swallowing the keyboard. A message therefore never leaves without the image
   the person had just pasted.
