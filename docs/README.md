@@ -100,9 +100,9 @@ in the project's private repository, and nothing below points at them.
 ## Guides
 
 - [`guides/chatgpt-subscription.md`](guides/chatgpt-subscription.md) — the
-  ChatGPT plan's two sign-in paths (official «Sign in with ChatGPT» and the
-  hidden Codex one), which is the default, and how a server gets a credential it
-  cannot obtain itself. Experimental: not announced as available
+  ChatGPT plan's two sign-in paths (official «Sign in with ChatGPT», the
+  default, and the hidden Codex one), and how a server gets a credential it
+  cannot obtain itself
 - [`guides/subagents.md`](guides/subagents.md) — children of a turn: the brief,
   the three kinds, and what one may do with nobody to ask
 - [`guides/local-swarm.md`](guides/local-swarm.md) — durable local swarm

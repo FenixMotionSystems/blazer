@@ -427,8 +427,9 @@
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>{copy.blankCloud}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('chatgpt-account')}>{copy.chatgptAuthMode}</button>
       </div>
-      <!-- The subscription is wired up, but OpenAI has not agreed to another
-           client reaching it. The option stays; it cannot read as released. -->
+      <!-- The official path is what a fresh install starts on, and it spends the
+           plan of whichever account signs in: the notice says so where the
+           option is picked. -->
       <p class="hint-box">{copy.chatgptExperimentalNotice}</p>
     </div>
 

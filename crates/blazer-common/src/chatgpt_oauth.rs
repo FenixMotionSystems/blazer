@@ -68,13 +68,14 @@ pub enum SignInMethod {
 /// What `[chatgpt] signin` falls back to when nobody wrote it and no
 /// credential has an opinion.
 ///
-/// **This is the one value to change the day the repository goes public.** The
-/// official path is the one OpenAI allows for open-source projects; while the
-/// repository is private, a fresh install keeps starting on the path that
-/// already works. Flip it to [`SignInMethod::Official`] and nothing else here
-/// changes: an existing Codex credential still resolves to the Codex path
-/// (see [`resolve_sign_in`]), so nobody's working session breaks.
-pub const DEFAULT_SIGN_IN: SignInMethod = SignInMethod::Codex;
+/// The official path is the one OpenAI documents for a client that is not
+/// theirs, so it is what a fresh install starts on: presenting Codex's client
+/// id is a machine's own decision, written as `[chatgpt] signin = "codex"`, not
+/// something anyone is given by default (lot 197, decision 9).
+///
+/// Nothing else changes with it: an existing Codex credential still resolves to
+/// the Codex path (see [`resolve_sign_in`]), so nobody's working session breaks.
+pub const DEFAULT_SIGN_IN: SignInMethod = SignInMethod::Official;
 
 impl SignInMethod {
     /// Read the value of `[chatgpt] signin`. `None` for anything else, so a
@@ -98,12 +99,13 @@ impl SignInMethod {
 /// The path to use: what the file says, else what the stored credential says,
 /// else [`DEFAULT_SIGN_IN`].
 ///
-/// The credential wins over the default on purpose. `signin` defaulting to
-/// `codex` while a Codex token sits in `auth.json` is the whole reason the maintainer's
-/// daily session does not notice this lot; the inverse (a default of
-/// `official` over a working Codex token) would ask him to sign in again for
-/// nothing. When the repository opens and the default flips, this same rule
-/// keeps every existing Codex session running.
+/// The credential wins over the default on purpose. A Codex token sitting in
+/// `auth.json` is a login that can only be renewed with Codex's client id, so
+/// resolving it to the official path would ask that machine to sign in again
+/// for nothing. What the file says wins over everything: a person who wrote
+/// `signin = "codex"` asked for that path, and a person who wrote `official`
+/// with a Codex token stored asked for it too — the surfaces then offer to link
+/// again instead of spending a token the path cannot renew.
 pub fn resolve_sign_in(
     configured: Option<SignInMethod>,
     has_codex_credential: bool,
@@ -2207,11 +2209,28 @@ mod tests {
         assert_eq!(SignInMethod::parse("oficial"), None);
     }
 
+    /// A machine that has never signed in starts on the official path: it is
+    /// the lane OpenAI documents for a client that is not theirs, and a fresh
+    /// installation has no reason to present Codex's client id.
+    #[test]
+    fn a_fresh_install_starts_on_the_official_path() {
+        assert_eq!(
+            DEFAULT_SIGN_IN,
+            SignInMethod::Official,
+            "the built-in default is the official path, not Codex's"
+        );
+        assert_eq!(
+            resolve_sign_in(None, false, false),
+            SignInMethod::Official,
+            "nothing configured and nothing stored: the official path"
+        );
+    }
+
     #[test]
     fn a_working_codex_credential_keeps_its_path_even_when_the_default_says_otherwise() {
         // This is what keeps a live session on the path it can renew: the
-        // default flips the day the repository opens, and nothing about a
-        // stored Codex token changes that day. A login that cannot be renewed
+        // default is the official path since lot 197, and nothing about a
+        // stored Codex token changes with that. A login that cannot be renewed
         // with the client id it was issued under is a login that dies in an
         // hour.
         assert_eq!(
@@ -2227,7 +2246,7 @@ mod tests {
         assert_eq!(
             resolve_sign_in(None, false, false),
             DEFAULT_SIGN_IN,
-            "nothing stored: the one value to change that day decides"
+            "nothing stored: the built-in default decides"
         );
         assert_eq!(
             resolve_sign_in(Some(SignInMethod::Official), true, false),

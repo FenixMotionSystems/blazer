@@ -5,11 +5,12 @@
 //!
 //! * **`official`** — «Sign in with ChatGPT» with plan usage, dynamic
 //!   registration and a loopback listener on any free port. It is the path
-//!   OpenAI's own guide describes for open-source projects.
+//!   OpenAI's own guide describes for open-source projects, and the one a fresh
+//!   installation starts on (lot 197, decision 9).
 //! * **`codex`** — the flow Blazer has used until now: Codex's client id and its
 //!   fixed `localhost:1455` callback. It stays behind
-//!   `[chatgpt] signin = "codex"` because it is what a working installation is
-//!   spending today, and because a path that cannot be selected is a path that
+//!   `[chatgpt] signin = "codex"` for the machines that already hold a Codex
+//!   credential, and because a path that cannot be selected is a path that
 //!   cannot be fixed when the other one breaks.
 //!
 //! In direct mode the TUI and the browser are the same machine, so a loopback
@@ -107,10 +108,9 @@ impl App {
     ///
     /// `[chatgpt] signin` wins when it is there; otherwise the stored
     /// credential decides, and only when nothing is stored does the built-in
-    /// default apply (today `codex`, and the day the repository opens it flips
-    /// in one place: `chatgpt_oauth::DEFAULT_SIGN_IN`). That order is the whole
-    /// contract of this lot: nobody's working session changes on update, and
-    /// nobody has to edit a file to keep it working.
+    /// default apply (today `official`: `chatgpt_oauth::DEFAULT_SIGN_IN`). That
+    /// order is the whole contract: nobody's working session changes on update,
+    /// and nobody has to edit a file to keep it working.
     pub(super) fn chatgpt_sign_in() -> SignInMethod {
         let configured = find_client_config_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
