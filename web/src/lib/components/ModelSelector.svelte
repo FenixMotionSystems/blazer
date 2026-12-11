@@ -47,6 +47,11 @@
   /** `/provider` opened the modal: the provider column is where the person is
    *  being asked to look, so it says so until they pick one. */
   let providerHighlight = $state(false);
+  /** El modelo MARCADO en la lista: un clic lo marca, un doble clic (o Enter)
+   *  lo aplica (lote 192). Antes cualquier clic aplicaba y cerraba, así que el
+   *  esfuerzo del modelo que acababas de mirar no se podía elegir sin volver a
+   *  abrir el modal; en el móvil, donde no hay doble clic, lo aplica «Usar». */
+  let marked = $state<{ providerId: string; model: string } | null>(null);
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
   const copy = $derived(copyFor(app.locale));
@@ -307,6 +312,7 @@
     showFavs = false;
     effortMenuOpen = false;
     providerHighlight = false;
+    marked = null;
     filter = '';
     picker.reset();
   }
@@ -364,6 +370,9 @@
     open = true;
     localProviderId = chatPair?.providerId ?? conn.backend?.activeProviderId ?? null;
     seedDrafts();
+    // Lo que está en vigor entra ya marcado: abrir el modal y mirar no cambia
+    // nada, y el primer clic elige otra cosa.
+    marked = chatPair ? { providerId: chatPair.providerId ?? '', model: chatPair.model } : null;
     // The order that opened it says where to land: `/provider` on the provider
     // column, `/effort` on the reasoning-effort menu (decided 02-12). The chip
     // opens on the model list, as before.
@@ -380,6 +389,39 @@
     if (!applied) return;
     manualModel = modelId.trim();
     closePanel();
+  }
+
+  /** Un clic en una fila: la marca, sin aplicarla. La píldora del chat no se
+   *  mueve hasta que se aplica, y el modal se queda abierto para elegir el
+   *  esfuerzo del modelo que se acaba de marcar. */
+  function markRow(row: { id: string; providerId: string }): void {
+    if (pickerState.applying) return;
+    marked = { providerId: row.providerId, model: row.id };
+    localProviderId = row.providerId;
+    // The effort control follows the marked model, not the one in force.
+    manualModel = row.id;
+  }
+
+  /** Doble clic (o Enter) en una fila: aplica ese par y cierra. */
+  function applyRow(row: { id: string; providerId: string }): void {
+    if (pickerState.applying) return;
+    void applyModel(row.id, row.providerId);
+  }
+
+  /** «Usar»: el gesto que aplica en el móvil, donde no hay doble clic. */
+  function applyMarked(): void {
+    if (!marked || pickerState.applying) return;
+    void applyModel(marked.model, marked.providerId);
+  }
+
+  function isMarkedRow(row: { id: string; providerId: string }): boolean {
+    return marked !== null && marked.model === row.id && marked.providerId === row.providerId;
+  }
+
+  function onRowKeydown(event: KeyboardEvent, row: { id: string; providerId: string }): void {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    applyRow(row);
   }
 
   async function applyReasoningEffort(value: string) {
@@ -536,8 +578,8 @@
               </div>
             {/if}
 
-            <div class="selector-list" role="list" aria-label={copy.modelsListAria}>
-              <div class="trow thead">
+            <div class="selector-list" role="listbox" aria-label={copy.modelsListAria}>
+              <div class="trow thead" role="presentation">
                 <span>{copy.modelsColumnModel}</span>
                 <span>{copy.modelsColumnCaps}</span>
                 <span>{copy.modelsColumnContext}</span>
@@ -552,12 +594,18 @@
                   <div
                     class="trow model-row"
                     class:is-active={row.id === currentModel && row.providerId === (chatPair?.providerId ?? row.providerId)}
+                    class:is-marked={isMarkedRow(row)}
                     class:is-disabled={pickerState.applying}
                     data-model-row={row.id}
-                    onclick={() => void applyModel(row.id, row.providerId)}
+                    tabindex="0"
+                    role="option"
+                    aria-selected={isMarkedRow(row)}
+                    onclick={() => markRow(row)}
+                    ondblclick={() => applyRow(row)}
+                    onkeydown={(event) => onRowKeydown(event, row)}
                   >
                     <div class="cell-name">
-                      <button class="name-btn" type="button" disabled={pickerState.applying} title={row.id} onclick={(e) => { e.stopPropagation(); void applyModel(row.id, row.providerId); }}>
+                      <button class="name-btn" type="button" disabled={pickerState.applying} title={row.id} onclick={(e) => { e.stopPropagation(); markRow(row); }}>
                         {formatModelLabel(row.id)}
                       </button>
                       {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
@@ -616,7 +664,7 @@
         </div>
 
         <div class="selector-foot">
-          <div class="effort-row" class:is-visible={!!reasoningEffortModel}>
+          <div class="effort-row" class:is-visible={!!reasoningEffortModel} data-effort-for={reasoningEffortModel}>
             <div class="effort-copy">
               <span class="effort-label">{copy.reasoningEffort}</span>
                         </div>
@@ -667,6 +715,19 @@
               />
               <button class="apply-btn" type="button" onclick={() => void applyModel(manualModel)} disabled={pickerState.applying || !manualModel.trim()}>
                 {copy.apply}
+              </button>
+              <!-- El gesto del móvil (y el de quien prefiera no hacer doble
+                   clic): aplica lo marcado. En un portátil el doble clic sigue
+                   siendo el camino corto. -->
+              <button
+                class="use-btn"
+                type="button"
+                data-use-marked
+                title={marked ? `${copy.useMarkedModel}: ${marked.model}` : copy.useMarkedModelHint}
+                onclick={applyMarked}
+                disabled={pickerState.applying || !marked}
+              >
+                {copy.useMarkedModel}
               </button>
             </div>
           </div>
@@ -1157,10 +1218,34 @@
 .model-row { cursor: pointer; }
 .model-row:hover { background: rgba(255,255,255,0.03); border-color: var(--border); }
 .model-row.is-disabled { opacity: 0.6; cursor: default; }
+.model-row:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: -2px;
+}
+/* Marcado (un clic) y en vigor (`is-active`, el par del chat) son dos cosas
+   distintas: la marca es la que espera un doble clic o «Usar» (lote 192). */
+.model-row.is-marked {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
 .model-row.is-active {
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
   border-color: color-mix(in srgb, var(--accent) 32%, transparent);
 }
+.use-btn {
+  border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  background: transparent;
+  color: var(--accent);
+  border-radius: var(--r-sm);
+  padding: 0 14px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.use-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.use-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .cell-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .name-btn {

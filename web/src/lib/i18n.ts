@@ -245,6 +245,10 @@ export const I18N = {
     filterModels: 'Filtrar modelos…',
     refresh: 'Refrescar',
     apply: 'Aplicar',
+    // Un clic marca y un doble clic (o Enter) aplica; en el móvil aplica este
+    // botón (lote 192).
+    useMarkedModel: 'Usar',
+    useMarkedModelHint: 'Marca un modelo en la lista y pégalo con Usar',
     serverManagedRouting: 'enrutado gestionado por el server',
     directProviderMode: 'modo provider directo',
     noModelsMatch: 'Ningún modelo coincide con ese filtro.',
@@ -1542,6 +1546,8 @@ export const I18N = {
     filterModels: 'Filter models…',
     refresh: 'Refresh',
     apply: 'Apply',
+    useMarkedModel: 'Use',
+    useMarkedModelHint: 'Mark a model in the list and apply it with Use',
     serverManagedRouting: 'server-managed routing',
     directProviderMode: 'direct provider mode',
     noModelsMatch: 'No models match that filter.',
