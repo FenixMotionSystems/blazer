@@ -494,7 +494,13 @@ impl LaunchSpec {
             cwd,
             model: model.clone(),
             provider: provider.clone(),
-            mode: mode.clone().unwrap_or_else(|| "auto".into()),
+            // Checked, not taken as it comes: a word nobody knows used to
+            // become `auto`, which is the permission that asks nothing.
+            mode: match mode.as_deref() {
+                Some(value) => checked_permission_mode_name(value)?,
+                None => "auto".into(),
+            },
+
             profile: profile.clone(),
             connection,
             // The words `/effort` knows, checked here so a typo is answered
@@ -519,6 +525,35 @@ impl LaunchSpec {
         switches.run_script = self.tools.iter().any(|tool| tool == "script");
         switches
     }
+}
+
+/// The permission modes a headless agent can be started in, as the
+/// `agent_start` tool's schema declares them.
+pub const AGENT_PERMISSION_MODES: [&str; 5] = ["ask", "edit", "auto", "yolo", "plan"];
+
+/// The two spellings the TUI has for `default`, which `permission_mode_for`
+/// already understood. They are not in the tool's schema, but they are not
+/// typos either, so they keep working.
+const AGENT_PERMISSION_MODE_SYNONYMS: [&str; 2] = ["chat", "default"];
+
+/// Check a mode name at the door, with the valid names in the refusal.
+///
+/// Anything else used to fall through to `auto` — the mode that approves
+/// everything — so a typo bought a permission nobody asked for (23.2). The
+/// answer names the five the tool declares, which is what the caller has to
+/// choose from.
+pub fn checked_permission_mode_name(name: &str) -> Result<String> {
+    let lowered = name.trim().to_lowercase();
+    let known = AGENT_PERMISSION_MODES.contains(&lowered.as_str())
+        || AGENT_PERMISSION_MODE_SYNONYMS.contains(&lowered.as_str());
+    if !known {
+        return Err(anyhow!(
+            "modo desconocido «{}»: usa {}",
+            name.trim(),
+            AGENT_PERMISSION_MODES.join(", ")
+        ));
+    }
+    Ok(lowered)
 }
 
 pub fn permission_mode_for(name: &str) -> PermissionMode {
@@ -6849,6 +6884,54 @@ mod tests {
             wait_replies: false,
             coauthor: true,
             tools: Vec::new(),
+        }
+    }
+
+    /// A mode nobody knows is refused at the door, with the names that do
+    /// exist. Taking it as `auto` granted a permission nobody asked for.
+    #[test]
+    fn a_mode_that_does_not_exist_is_refused_with_the_valid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let start = |mode: &str| Request::Start {
+            prompt: "hazlo".into(),
+            cwd: cwd.clone(),
+            model: Some("m".into()),
+            provider: Some("p".into()),
+            mode: Some(mode.into()),
+            profile: None,
+            connection: None,
+            effort: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "mcp".into(),
+            wait_replies: false,
+            coauthor: true,
+            tools: Vec::new(),
+        };
+
+        let refused = LaunchSpec::from_request(&start("autoo"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("autoo"),
+            "the refusal names what it read: {refused}"
+        );
+        for mode in AGENT_PERMISSION_MODES {
+            assert!(
+                refused.contains(mode),
+                "the refusal lists «{mode}»: {refused}"
+            );
+        }
+
+        // The five the schema declares, and the two the map already knew.
+        for mode in [
+            "ask", "edit", "auto", "yolo", "plan", "chat", "default", "  AUTO ",
+        ] {
+            let spec = LaunchSpec::from_request(&start(mode))
+                .unwrap_or_else(|error| panic!("«{mode}» must be accepted: {error}"));
+            assert_eq!(spec.mode, mode.trim().to_lowercase());
         }
     }
 
