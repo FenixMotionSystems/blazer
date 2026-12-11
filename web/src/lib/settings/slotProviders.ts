@@ -38,3 +38,24 @@ export function slotProviderPanels<T extends SlotProvider>(providers: readonly T
   // is one provider — the first one wins, as the section's own rows expect.
   return uniqueBy(eligible, (provider) => provider.id);
 }
+
+/** What the declared window does against the slots llama-server reports.
+ *
+ *  `slots_n_ctx` is how much context each slot has; the window declared for the
+ *  model is what a turn asks for. A declared window bigger than the biggest
+ *  slot is a turn waiting to fail: llama-server answers «request … exceeds the
+ *  available context size». The screen says so instead of leaving the person to
+ *  compare the two numbers by eye (decision 2026-12-11, 18.2).
+ *
+ *  Nothing to say when either number is missing: a guess here would warn about
+ *  a slot nobody declared. */
+export function declaredWindowFit(
+  declared: number | null | undefined,
+  slotsNctx: readonly number[] | null | undefined,
+): { fits: true } | { fits: false; biggest: number } {
+  if (!declared || declared <= 0) return { fits: true };
+  const sizes = (slotsNctx ?? []).filter((size) => size > 0);
+  if (sizes.length === 0) return { fits: true };
+  const biggest = Math.max(...sizes);
+  return declared > biggest ? { fits: false, biggest } : { fits: true };
+}
