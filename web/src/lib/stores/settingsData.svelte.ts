@@ -273,6 +273,73 @@ export async function deleteMemoryFile(scope: string, name: string): Promise<str
   }
 }
 
+/** Whether the destination already has a file by that name.
+ *
+ *  Asked before a move: a move that landed on top of another note would destroy
+ *  a note nobody asked to replace. `unknown` is everything that is not a clean
+ *  "no" — a server that does not answer is not permission to write.
+ */
+async function memoryFileState(scope: string, name: string): Promise<'free' | 'taken' | 'unknown'> {
+  try {
+    const res = await serverFetch(memoryFileUrl(scope, name));
+    if (res.status === 404) return 'free';
+    if (res.ok) return 'taken';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export type MemoryMoveOutcome =
+  | { ok: true }
+  | { ok: false; reason: 'read' | 'exists' | 'write' | 'delete'; detail?: string };
+
+/** Move one note from one scope to another (lote 206, decision Memoria 7).
+ *
+ *  Saved in the destination first, deleted from the origin second, and in that
+ *  order on purpose: a note is never gone from both places. If the write fails
+ *  the note stays where it was; if the delete fails it stays in the two, and the
+ *  answer says so — losing it silently is the one outcome that is not allowed.
+ */
+export async function moveMemoryFile(
+  scope: string,
+  name: string,
+  toScope: string,
+): Promise<MemoryMoveOutcome> {
+  if (!toScope || toScope === scope) return { ok: false, reason: 'read' };
+  const content = await fetchMemoryFile(scope, name);
+  if (content === null) return { ok: false, reason: 'read' };
+  const destination = await memoryFileState(toScope, name);
+  if (destination === 'taken') return { ok: false, reason: 'exists' };
+  if (destination === 'unknown') return { ok: false, reason: 'write' };
+  const writeError = await saveMemoryFile(toScope, name, content);
+  if (writeError) return { ok: false, reason: 'write', detail: writeError };
+  const deleteError = await deleteMemoryFile(scope, name);
+  if (deleteError) return { ok: false, reason: 'delete', detail: deleteError };
+  return { ok: true };
+}
+
+export type MemoryCreateOutcome =
+  | { ok: true }
+  | { ok: false; reason: 'exists' | 'write'; detail?: string };
+
+/** Create a note, and only create it: a name that is already taken is answered,
+ *  never written over. The panel's «Nueva nota» goes through here for that
+ *  reason — `saveMemoryFile` would happily replace somebody's note with an
+ *  empty one. */
+export async function createMemoryFile(
+  scope: string,
+  name: string,
+  content = '',
+): Promise<MemoryCreateOutcome> {
+  const state = await memoryFileState(scope, name);
+  if (state === 'taken') return { ok: false, reason: 'exists' };
+  if (state === 'unknown') return { ok: false, reason: 'write' };
+  const error = await saveMemoryFile(scope, name, content);
+  if (error) return { ok: false, reason: 'write', detail: error };
+  return { ok: true };
+}
+
 /** POST /api/mcp/config/upsert — add or replace one server.
  *  Returns an error string, or null on success. */
 export async function upsertMcpServer(body: {

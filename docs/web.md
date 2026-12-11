@@ -94,7 +94,7 @@ are this browser's own say so below.
 | Personal | **Notifications** | Browser notifications when a session needs you or finishes a turn |
 | Personal | **Personalización** | Who you are and how you want to be answered — nickname, occupation, instructions, about you, and four tone axes (warmth, enthusiasm, emoji, structure). It goes into the prompt of every conversation, from its next turn |
 | Personal | **Diseño** | Accent colour, where the model is chosen, the shape of the answers, text size |
-| Personal | **Memoria** | The server's memory files by scope: read, edit, delete |
+| Personal | **Memoria** | The server's memory files by scope: read, create, edit, move between scopes, delete |
 | Personal | **Skills** | Whether the agent may use its skills at all, and the list it has |
 | Personal | **Archivos** | Everything stored on the server: uploads and what the agent published, by project and by conversation |
 | Integraciones | **Connectors** | Blazer's own connectors and the MCP servers, one switch each ([`built-in-connectors.md`](built-in-connectors.md)) |
