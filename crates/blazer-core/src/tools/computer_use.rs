@@ -118,6 +118,13 @@ pub struct DesktopUiArgs {
     pub role: Option<String>,
     pub text: Option<String>,
     pub clipboard: bool,
+    /// `set-value`: what to write into the control.
+    pub value: Option<String>,
+    /// `expand`: close the row or the combo box instead of opening it.
+    pub collapse: bool,
+    /// `drag`: the control to drop onto, by name or by automation id.
+    pub to_name: Option<String>,
+    pub to_id: Option<String>,
     pub timeout_secs: Option<u64>,
     pub min_idle_secs: Option<u64>,
     pub active_window: Option<String>,
@@ -357,10 +364,55 @@ mod crosshair_tests {
             action: "explode".into(),
             ..Default::default()
         };
-        assert!(run_desktop_ui(&args)
+        let error = run_desktop_ui(&args).unwrap_err().to_string();
+        assert!(error.contains("Expected windows"), "{error}");
+        for action in ["set-value", "double-click", "right-click", "drag"] {
+            assert!(error.contains(action), "the message misses {action}: {error}");
+        }
+    }
+
+    /// The control actions mk 0.7.2 exposes next to `click`: each one has to
+    /// refuse a call that lacks its target — or its value, or where to drop —
+    /// before it reaches the desktop, so the model is told what is missing
+    /// instead of a click landing on the wrong control.
+    #[test]
+    fn the_control_actions_check_their_arguments_before_the_desktop() {
+        for action in [
+            "set-value",
+            "toggle",
+            "expand",
+            "double-click",
+            "right-click",
+            "menu",
+            "drag",
+        ] {
+            let args = DesktopUiArgs {
+                action: action.into(),
+                ..Default::default()
+            };
+            let error = run_desktop_ui(&args).unwrap_err().to_string();
+            assert!(error.contains("needs name or id"), "{action}: {error}");
+        }
+
+        let no_value = DesktopUiArgs {
+            action: "set-value".into(),
+            name: Some("Zoom".into()),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_value)
             .unwrap_err()
             .to_string()
-            .contains("Expected windows"));
+            .contains("needs value"));
+
+        let no_drop_target = DesktopUiArgs {
+            action: "drag".into(),
+            name: Some("Card".into()),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_drop_target)
+            .unwrap_err()
+            .to_string()
+            .contains("needs to_name or to_id"));
     }
 
     #[test]
@@ -657,6 +709,80 @@ fn run_desktop_ui(args: &DesktopUiArgs) -> anyhow::Result<String> {
             let (query, mode) = desktop_target(args)?;
             json(&ui::ui_click(&desktop_window(args)?, &query, &mode)?)
         }
+        // The rest of mk's control API — the actions a control needs beyond a
+        // plain press — with the same target resolution as `click`.
+        "double-click" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_double_click(
+                &desktop_window(args)?,
+                &query,
+                &mode,
+            )?)
+        }
+        "right-click" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_right_click(
+                &desktop_window(args)?,
+                &query,
+                &mode,
+            )?)
+        }
+        "set-value" => {
+            let (query, mode) = desktop_target(args)?;
+            let value = args
+                .value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("desktop_ui set-value needs value: what to write into it")
+                })?;
+            json(&ui::ui_set_value(
+                &desktop_window(args)?,
+                &query,
+                value,
+                &mode,
+            )?)
+        }
+        "toggle" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_toggle(&desktop_window(args)?, &query, &mode)?)
+        }
+        "expand" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_expand(
+                &desktop_window(args)?,
+                &query,
+                &mode,
+                args.collapse,
+            )?)
+        }
+        "menu" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_show_menu(&desktop_window(args)?, &query, &mode)?)
+        }
+        "drag" => {
+            let (query, mode) = desktop_target(args)?;
+            // mk matches both ends of a drag with one mode, so naming the drop
+            // target by automation id names both that way.
+            let (to, mode) = match (args.to_id.as_deref(), args.to_name.as_deref()) {
+                (Some(id), _) if !id.trim().is_empty() => {
+                    (id.trim().to_string(), ui::MatchMode::AutomationId)
+                }
+                (_, Some(name)) if !name.trim().is_empty() => (name.trim().to_string(), mode),
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "desktop_ui drag needs to_name or to_id: where to drop it"
+                    ))
+                }
+            };
+            json(&ui::ui_drag(
+                &desktop_window(args)?,
+                &query,
+                &to,
+                &mode,
+            )?)
+        }
         "focus" => {
             let (query, mode) = desktop_target(args)?;
             json(&ui::ui_focus(&desktop_window(args)?, &query, &mode)?)
@@ -676,7 +802,8 @@ fn run_desktop_ui(args: &DesktopUiArgs) -> anyhow::Result<String> {
             )?)
         }
         other => Err(anyhow::anyhow!(
-            "Unknown desktop_ui action '{other}'. Expected windows, tree, find, value, wait, check, click, focus or type."
+            "Unknown desktop_ui action '{other}'. Expected windows, tree, find, value, wait, check, \
+             click, double-click, right-click, focus, type, set-value, toggle, expand, menu or drag."
         )),
     }
 }
