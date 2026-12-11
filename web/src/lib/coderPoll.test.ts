@@ -90,4 +90,33 @@ describe('coder progress after a reload', () => {
     expect(CODER_POLL_MS).toBeGreaterThanOrEqual(2000);
     expect(CODER_POLL_MS).toBeLessThanOrEqual(5000);
   });
+
+  // Lote 193: the server does not know why a resume of this tab failed (it kept
+  // no memory of it), so a poll that replaced the job would wipe the reason from
+  // the screen three seconds after it appeared. It stays while the job is still
+  // stopped — the state the refusal was about — and goes when the job moves on.
+  test('a refusal this tab was told about survives the poll of a stopped job', () => {
+    const local = [
+      {
+        ...job('a', 'cancelled'),
+        resumeError: { code: 'coder_workspace_gone', message: 'gone' },
+      },
+    ];
+    const polled = [job('a', 'cancelled')];
+    expect(mergeCoderJobs(local, polled)[0].resumeError).toEqual({
+      code: 'coder_workspace_gone',
+      message: 'gone',
+    });
+  });
+
+  test('and it goes when the job is not stopped any more', () => {
+    const local = [
+      {
+        ...job('a', 'cancelled'),
+        resumeError: { code: 'coder_workspace_gone', message: 'gone' },
+      },
+    ];
+    const polled = [job('a', 'running')];
+    expect(mergeCoderJobs(local, polled)[0].resumeError ?? null).toBeNull();
+  });
 });

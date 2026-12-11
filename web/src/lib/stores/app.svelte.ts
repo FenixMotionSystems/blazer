@@ -234,6 +234,10 @@ export const app = $state({
   // refusal is the form's to show, not the chat's.
   coderLaunching: false,
   coderLaunchError: null as string | null,
+  /** The fields a new job's form opens with, when the person got there from a
+   *  job that cannot be continued (lote 193). The form reads it once and clears
+   *  it, so the next "new job" is the blank one it always was. */
+  coderFormDraft: null as { repo: string; base_branch: string; prompt: string } | null,
 
   // GitHub / Connections
   githubAccounts: [] as GitHubAccount[],
@@ -1262,6 +1266,22 @@ export function openNewCoderJob(): void {
   app.activeRemoteId = null;
   app.coderState = 'idle';
   app.activeJobId = null;
+}
+
+/** A new job with the same task as one whose workspace is gone (lote 193).
+ *
+ *  The stopped job cannot be continued — the jail it was working in was cleaned
+ *  up — so the pane offers the thing that can work: the form, filled with that
+ *  job's repo, base branch and task. Nothing else is copied (the provider is the
+ *  server's default again, and the branch is a new one), because those belong to
+ *  the job that is over. */
+export function startCoderJobLike(job: CoderJob): void {
+  app.coderFormDraft = {
+    repo: job.repo,
+    base_branch: job.base_branch,
+    prompt: job.task,
+  };
+  openNewCoderJob();
 }
 
 /** Open a job in the pane — from the list, a notice, or the job that started.

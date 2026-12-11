@@ -24,6 +24,12 @@ const SERVER_TEXT_KEYS = {
   coder_stopped: 'serverCoderStopped',
   // A coder job with no project: it clones and pushes, so it cannot guess one.
   coder_no_project: 'serverCoderNoProject',
+  // A resume that could not start (lote 193): the workspace is gone, the job is
+  // not stopped, or the server could not bring it back.
+  coder_workspace_gone: 'serverCoderWorkspaceGone',
+  coder_not_stopped: 'serverCoderNotStopped',
+  coder_job_not_found: 'serverCoderJobNotFound',
+  coder_resume_failed: 'serverCoderResumeFailed',
   // `/compact`: the two refusals the server words, and the "nothing to shrink".
   compact_needs_session: 'serverCompactNeedsSession',
   compact_busy: 'serverCompactBusy',

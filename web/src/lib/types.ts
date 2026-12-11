@@ -345,6 +345,10 @@ export interface CoderJob {
   /** Set when the agent asked a question (AskUserQuestion) and is waiting for an
    *  answer. The input switches to "answer" mode; cleared once answered. */
   pendingQuestion?: string | null;
+  /** Why the last resume of this job was refused (lote 193), as the server sent
+   *  it. Shown on the job while it is still stopped; a job that moved on drops
+   *  it. */
+  resumeError?: { code?: string; message: string } | null;
 }
 
 export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';

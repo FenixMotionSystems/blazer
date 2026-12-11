@@ -8,12 +8,20 @@
 
 export type CoderOrder =
   | { type: 'cancel_coder_job'; job_id: string }
+  | { type: 'resume_coder_job'; job_id: string }
   | { type: 'steer_coder_job'; job_id: string; text: string }
   | { type: 'answer_coder_question'; job_id: string; answer: string };
 
 /** Hard-stop a job. Its worktree stays on the server as the agent left it. */
 export function coderStop(jobId: string): CoderOrder {
   return { type: 'cancel_coder_job', job_id: jobId };
+}
+
+/** Continue a stopped job: its own branch, its own workspace, its own
+ *  conversation, running again (lote 193). By job id, like the other orders:
+ *  the tab knows the job it is looking at, and a stopped job is what it has. */
+export function coderResume(jobId: string): CoderOrder {
+  return { type: 'resume_coder_job', job_id: jobId };
 }
 
 /** A clarification/pointer for a running job, which keeps going. `null` when
