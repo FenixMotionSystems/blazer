@@ -1,5 +1,5 @@
 import { conn, effectiveServerUrl, isServerMode, serverFetch } from '$lib/stores/connection.svelte';
-import type { LedgerEntry, LedgerResponse, SubagentParents } from '$lib/spend';
+import { parseAccounts, type AccountRow, type LedgerEntry, type LedgerResponse, type SubagentParents } from '$lib/spend';
 
 /**
  * The spending ledger as the `/cost` screen reads it: the entries of a period,
@@ -58,5 +58,46 @@ export async function loadSpend(since: string): Promise<void> {
     spend.error = error instanceof Error ? error.message : String(error);
   } finally {
     if (ticket === inFlight) spend.loading = false;
+  }
+}
+
+/**
+ * What is left in the accounts this server pays with, straight from
+ * `GET /api/accounts`. Asked when the screen is opened and when the person
+ * asks again — never on a timer: a balance is a request to somebody else's
+ * service, made by the server with the keys that only it holds.
+ */
+export const accounts = $state({
+  loading: false,
+  rows: [] as AccountRow[],
+  error: '',
+});
+
+let accountsInFlight = 0;
+
+export async function loadAccounts(): Promise<void> {
+  if (!isServerMode(conn.config)) {
+    accounts.loading = false;
+    accounts.error = '';
+    accounts.rows = [];
+    return;
+  }
+  const ticket = ++accountsInFlight;
+  accounts.loading = true;
+  accounts.error = '';
+  try {
+    const res = await serverFetch(`${effectiveServerUrl()}/api/accounts`, {
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rows = parseAccounts(await res.json());
+    if (ticket !== accountsInFlight) return;
+    accounts.rows = rows;
+  } catch (error) {
+    if (ticket !== accountsInFlight) return;
+    accounts.rows = [];
+    accounts.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (ticket === accountsInFlight) accounts.loading = false;
   }
 }

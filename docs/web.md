@@ -209,7 +209,9 @@ own ledger in minutes, with surface `server`.
   the list is read-only on purpose.
 - **No user management**: one admin account, and API keys.
 - **The Costs section needs the server's ledger**; with the ledger off it says
-  so, and account balances are not read from the web yet.
+  so. The account balances it shows are the server's, read from
+  `GET /api/accounts` when the section is opened: the keys never leave the
+  server, and a provider that publishes no balance says «no lo dice».
 
 ## See also
 

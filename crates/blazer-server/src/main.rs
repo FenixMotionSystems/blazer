@@ -50,6 +50,7 @@ use tracing::{debug, error, info, warn};
 
 use axum::http::HeaderValue;
 
+mod accounts_handler;
 mod agent_draft;
 mod agent_probe;
 mod agentes;
@@ -2279,6 +2280,12 @@ async fn main() -> Result<()> {
         )
         .route("/api/diagnostics", get(diagnostics_handler))
         .route("/api/ledger", get(ledger_handler::ledger_handler))
+        // What is left in each provider account this server pays with. The
+        // keys live here and never travel; a TUI in server mode reads this
+        // instead of asking a provider it holds no key for. Sits beside
+        // /api/ledger because they answer the two halves of one question:
+        // what this server spent, and what is left to spend.
+        .route("/api/accounts", get(accounts_handler::accounts_handler))
         // A machine that books its own calls hands over what this server does
         // not have yet. The union is by id, so a retry is harmless.
         .route(
