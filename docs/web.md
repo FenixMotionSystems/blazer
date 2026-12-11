@@ -74,7 +74,9 @@ Keyboard, in full: **Enter** sends and **Shift+Enter** breaks the line (on a
 touch keyboard the button sends); the slash menu takes ↑↓, Enter and Escape;
 Escape closes a modal anywhere; and while nothing has focus, any printable key
 focuses the composer and keeps the character — typing anywhere is the normal way
-to answer.
+to answer. Two things it does not do: with a modal open the key belongs to the
+modal, and while the agent is working the keyboard is how the turn is stopped,
+so a letter does not pull focus into the box.
 
 A browser notification opens `/?session=<id>&origin=<chat|remote|coder>`, and
 the app strips the query from the address bar once it has read it.
