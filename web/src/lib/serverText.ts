@@ -39,6 +39,9 @@ const SERVER_TEXT_KEYS = {
   // nothing after it, so the chat offers the retry (lote 147).
   empty_message: 'serverEmptyMessage',
   turn_failed: 'serverTurnFailed',
+  // 21.3: the turn's own task on the server panicked. Same retry as a failed
+  // turn, different sentence — nothing about the request was wrong.
+  turn_crashed: 'serverTurnCrashed',
   // A session another window of Blazer holds: the core carries who and since
   // when, the reader gets the sentence in their language.
   session_open_elsewhere: 'sessionOpenElsewhere',

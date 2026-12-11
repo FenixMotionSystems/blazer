@@ -37,7 +37,7 @@ use blazer_core::{
     sanitize_session_title, session_has_locked_title, AgentBuilder, AgentMessage, PermissionMode,
     SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
 };
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -162,6 +162,49 @@ pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
 pub(crate) fn sessions_dir_for_surface(config: &Config, surface: Option<ClientSurface>) -> PathBuf {
     let surface = surface.unwrap_or(config.agent.default_surface);
     PathBuf::from(&config.storage.sessions_dir).join(surface.as_str())
+}
+
+/// Run the turn's future with a panic caught.
+///
+/// `Ok(Ok(()))` is a turn that finished, `Ok(Err(..))` one that failed the way
+/// it always could (lote 147 answers that one), and `Err(detail)` a task that
+/// panicked — the case that had no answer at all (21.3).
+async fn watched_turn<F>(turn: F) -> Result<Result<(), anyhow::Error>, String>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    match std::panic::AssertUnwindSafe(turn).catch_unwind().await {
+        Ok(finished) => Ok(finished),
+        Err(payload) => Err(panic_message(payload.as_ref())),
+    }
+}
+
+/// What the tab is told when the turn's task panicked.
+///
+/// The `code` is what the chat translates, and it is the same kind of answer as
+/// `turn_failed`: the message that asked is left with its retry, so the turn can
+/// be sent again.
+fn turn_crashed_frame(session_id: &str, detail: &str) -> ServerMessage {
+    ServerMessage::Error {
+        message: format!("The turn was cut short by an internal fault: {detail}"),
+        session_id: session_id.to_string(),
+        code: Some("turn_crashed".to_string()),
+    }
+}
+
+/// What a panic payload says, when it says anything.
+///
+/// `panic!("…")` carries a `&str`, `panic!("{}", x)` a `String`, and a boxed
+/// error nothing readable here. The sentence is for the log and for the tail of
+/// the line the tab shows, never a whole answer.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "panic sin mensaje".to_string()
 }
 
 /// The steps of a turn that are worth waking a closed tab for: a call waiting
@@ -6005,29 +6048,48 @@ async fn handle_client_message(
                 let error_tx = tx.clone();
                 tokio::spawn(async move {
                     let mut agent = agent;
-                    let run_result = if native_media.is_empty() {
-                        agent
-                            .run_autonomous_loop_with_display(full_content, display_content)
-                            .await
-                    } else {
-                        agent
-                            .run_with_images_with_display(
-                                full_content,
-                                display_content,
-                                native_media,
-                                // The upload handler already wrote the entry.
-                                blazer_core::agent::AttachmentRecord::AlreadyWritten,
-                            )
-                            .await
-                    };
-                    if let Err(e) = run_result {
-                        warn!("Agent execution failed: {}", e);
-                        let frame = ServerMessage::Error {
-                            message: format!("The turn could not be completed: {e}"),
-                            session_id: sid.clone(),
-                            code: Some("turn_failed".to_string()),
-                        };
-                        let _ = sinks.deliver(&sid, &frame, &error_tx).await;
+                    // The turn's own task is watched (21.3). A panic inside it
+                    // used to take the task down with NOTHING on the wire — no
+                    // end and no error — so the tab kept the reply open and
+                    // could not tell whether the turn was still going. It is
+                    // caught here: the tab gets a failed turn it can resend,
+                    // worded by its own `code`.
+                    let turn = std::panic::AssertUnwindSafe(async {
+                        if native_media.is_empty() {
+                            agent
+                                .run_autonomous_loop_with_display(full_content, display_content)
+                                .await
+                        } else {
+                            agent
+                                .run_with_images_with_display(
+                                    full_content,
+                                    display_content,
+                                    native_media,
+                                    // The upload handler already wrote the entry.
+                                    blazer_core::agent::AttachmentRecord::AlreadyWritten,
+                                )
+                                .await
+                        }
+                    });
+                    match watched_turn(turn).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!("Agent execution failed: {}", e);
+                            let frame = ServerMessage::Error {
+                                message: format!("The turn could not be completed: {e}"),
+                                session_id: sid.clone(),
+                                code: Some("turn_failed".to_string()),
+                            };
+                            let _ = sinks.deliver(&sid, &frame, &error_tx).await;
+                        }
+                        Err(detail) => {
+                            // A log line, not the person's answer: the tab is
+                            // told the turn was cut by an internal fault, in
+                            // its own words (`turn_crashed`).
+                            tracing::error!(%detail, session_id = %sid, "the turn's task panicked");
+                            let frame = turn_crashed_frame(&sid, &detail);
+                            let _ = sinks.deliver(&sid, &frame, &error_tx).await;
+                        }
                     }
                     session_mgr.remove(&sid).await;
                 });
@@ -9444,6 +9506,66 @@ mod privacy_note_tests {
                 None,
                 "{surface:?}/{workload:?}/designer={designer} is not the web chat"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod panicking_turn_tests {
+    //! 21.3: the task that runs a turn on the server is watched. A panic inside
+    //! it used to leave the tab with an open reply and no end at all; now it is
+    //! a failed turn with the code the chat knows how to retry.
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_turn_that_panics_is_reported_with_its_sentence() {
+        let outcome = watched_turn(async {
+            panic!("el índice de la sesión venía vacío");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await;
+
+        match outcome {
+            Err(detail) => assert!(
+                detail.contains("el índice de la sesión venía vacío"),
+                "the panic's own words reach the log: {detail}"
+            ),
+            other => panic!("a panicking turn must be caught, got {other:?}"),
+        }
+    }
+
+    /// The ordinary ends of a turn are untouched: finished, and failed the way
+    /// it always could fail.
+    #[tokio::test]
+    async fn a_turn_that_finishes_or_fails_is_not_a_crash() {
+        assert!(matches!(watched_turn(async { Ok(()) }).await, Ok(Ok(()))));
+
+        let failed = watched_turn(async { Err(anyhow::anyhow!("sin cuota")) }).await;
+        match failed {
+            Ok(Err(error)) => assert!(error.to_string().contains("sin cuota")),
+            other => panic!("an error is not a crash: {other:?}"),
+        }
+    }
+
+    /// What the tab receives: an error frame whose code is `turn_crashed`, so
+    /// the chat words it and leaves the message with its retry.
+    #[test]
+    fn the_tab_is_told_the_turn_was_cut_by_an_internal_fault() {
+        let frame = turn_crashed_frame("sess-1", "boom");
+        match frame {
+            ServerMessage::Error {
+                message,
+                session_id,
+                code,
+            } => {
+                assert_eq!(session_id, "sess-1");
+                assert_eq!(code.as_deref(), Some("turn_crashed"));
+                assert!(message.contains("internal fault"), "{message}");
+                assert!(message.contains("boom"), "the detail travels: {message}");
+            }
+            _ => panic!("a crashed turn is an error frame"),
         }
     }
 }
