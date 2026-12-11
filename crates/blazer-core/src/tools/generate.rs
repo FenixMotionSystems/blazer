@@ -595,8 +595,20 @@ pub async fn generate(
         if total == 1 { "" } else { "s" },
         cost_line(&cost, &provider),
     );
+    // The name goes relative to the folder the turn runs in — the folder every
+    // surface resolves it against — because the web asks the server for those
+    // bytes (`/api/media/<session>?path=…`) and the server, which takes the name
+    // from a client, only accepts one inside the session. A file the call put
+    // outside that folder keeps its absolute path: it is nothing the server can
+    // serve.
     for path in &paths {
-        text.push_str(&format!("path: {}\n", path.display()));
+        let shown = path
+            .strip_prefix(&base)
+            .ok()
+            .filter(|inside| !inside.as_os_str().is_empty())
+            .map(|inside| inside.display().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        text.push_str(&format!("path: {shown}\n"));
     }
     text.push_str(&format!(
         "Saved: {}\nModel: {}",
@@ -943,6 +955,36 @@ mod tests {
             .expect("a path: line");
         assert!(path_line.ends_with("aurora.png"), "{path_line}");
         assert_eq!(receipt.files.len(), 1);
+    }
+
+    /// The line the surfaces read is the name **inside the folder the turn
+    /// runs in**, not the machine's absolute path.
+    ///
+    /// The web chat asks the server for those bytes
+    /// (`/api/media/<session>?path=…`), and `resolve_session_media` resolves the
+    /// name inside the session's own folders and refuses anything absolute — by
+    /// design, because the name comes from the client. A receipt carrying
+    /// `/home/…/sessions/<id>/assets/fenix.png` was therefore a picture the web
+    /// could never show. `Saved:` keeps the full path: it is the line the person
+    /// and the model read.
+    #[tokio::test]
+    async fn the_path_line_is_relative_to_the_folder_the_turn_runs_in() {
+        let receipt = run_muse(Some("1")).await;
+        let path_line = receipt
+            .text
+            .lines()
+            .find(|l| l.starts_with("path: "))
+            .expect("a path: line");
+        assert_eq!(path_line, "path: aurora.png", "{}", receipt.text);
+        let saved_line = receipt
+            .text
+            .lines()
+            .find(|l| l.starts_with("Saved: "))
+            .expect("a Saved: line");
+        assert!(
+            saved_line.contains('/'),
+            "the line for reading keeps the full path: {saved_line}"
+        );
     }
 
     #[test]
