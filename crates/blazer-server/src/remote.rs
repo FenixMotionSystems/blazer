@@ -939,6 +939,9 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
                             } else {
                                 install_id.clone()
                             },
+                            // Filled in where the copy is stored: every
+                            // computer that has synced it keeps owning it.
+                            owners: Vec::new(),
                             title: info.title.clone(),
                             workspace: info.workspace.clone(),
                             permission_mode: info.permission_mode.clone(),

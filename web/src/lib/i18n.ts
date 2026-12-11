@@ -121,19 +121,15 @@ export const I18N = {
     remoteAttachmentSendFailed: 'No se pudo leer el archivo.',
     remoteAttachmentsNextTurn: 'La sesión está trabajando: el archivo se puede mandar cuando acabe el turno.',
     remoteConnecting: 'Conectando con el equipo…',
-    // Copies of sessions on another computer: archiving, recovering, deleting
+    // Copies of sessions on another computer: archiving and recovering
     remoteCopiesTitle: 'Copias de sesión',
     remoteArchive: 'Archivar copia',
     remoteArchiveHint: 'La copia deja de salir en la lista; no se borra nada y se puede recuperar.',
     remoteArchived: 'Archivadas ({count})',
     remoteRecover: 'Recuperar',
-    remoteDelete: 'Borrar copia',
-    remoteDeleteConfirm: 'Se borra del servidor para siempre, sin vuelta atrás: «{title}». Si la quieres guardar, archívala en vez de borrarla.',
-    remoteDeleteConfirmAction: 'Borrar para siempre',
     remoteArchivedDone: 'Copia archivada: «{title}». Está en Archivadas.',
     remoteRecoveredDone: 'Copia recuperada: «{title}» vuelve a la lista.',
-    remoteDeletedDone: 'Copia borrada del servidor: «{title}».',
-    remoteCopyNotOwner: 'Solo el equipo que tiene la copia ({machine}) puede hacerlo desde aquí.',
+    remoteCopyNotOwner: 'Solo un equipo que haya sincronizado la copia ({machine}) puede hacerlo desde aquí.',
     remoteCopyNoAnswer: 'el servidor no contestó',
     remoteCopyFailed: 'No se pudo: {error}',
     // Browser notices (a session that needs you, or that finished a turn)
@@ -1471,19 +1467,15 @@ export const I18N = {
     remoteAttachmentSendFailed: 'The file could not be read.',
     remoteAttachmentsNextTurn: 'The session is working: the file can go with the next turn.',
     remoteConnecting: 'Connecting to the computer…',
-    // Copies of sessions on another computer: archiving, recovering, deleting
+    // Copies of sessions on another computer: archiving and recovering
     remoteCopiesTitle: 'Session copies',
     remoteArchive: 'Archive copy',
     remoteArchiveHint: 'The copy leaves the list; nothing is deleted and it can be recovered.',
     remoteArchived: 'Archived ({count})',
     remoteRecover: 'Recover',
-    remoteDelete: 'Delete copy',
-    remoteDeleteConfirm: 'It is deleted from the server for good, with no way back: "{title}". To keep it, archive it instead of deleting it.',
-    remoteDeleteConfirmAction: 'Delete for good',
     remoteArchivedDone: 'Copy archived: "{title}". It is under Archived.',
     remoteRecoveredDone: 'Copy recovered: "{title}" is back in the list.',
-    remoteDeletedDone: 'Copy deleted from the server: "{title}".',
-    remoteCopyNotOwner: 'Only the computer that holds the copy ({machine}) can do that from here.',
+    remoteCopyNotOwner: 'Only a computer that has synced the copy ({machine}) can do that from here.',
     remoteCopyNoAnswer: 'the server did not answer',
     remoteCopyFailed: 'It could not be done: {error}',
     // Browser notices (a session that needs you, or that finished a turn)
