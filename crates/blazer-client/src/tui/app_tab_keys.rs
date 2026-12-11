@@ -163,6 +163,7 @@ mod tab_key_tests {
             selected,
             scroll: 0,
             target: crate::tui::modals::PickerTarget::Active,
+            effort: None,
         })
     }
 

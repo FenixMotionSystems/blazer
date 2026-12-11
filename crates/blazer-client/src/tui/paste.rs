@@ -783,6 +783,7 @@ mod paste_routing_tests {
             selected: 0,
             scroll: 0,
             target: PickerTarget::Active,
+            effort: None,
         })
     }
 

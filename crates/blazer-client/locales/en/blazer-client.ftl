@@ -603,6 +603,7 @@ model-picker-direct-title = Direct models
 model-picker-fetch-models-error = Could not fetch models: { $error }
 model-picker-configure-provider-first = Configure a provider first: { $error }
 model-picker-no-matching-models = No models match the current filter.
+model-picker-effort-model = model
 
 # ==============================================================================
 # Input area
@@ -2522,6 +2523,8 @@ picker-hint-activate = activate
 picker-hint-enable = turn on/off
 picker-hint-delete-twice = delete ×2
 picker-hint-mark = mark
+picker-hint-one-click = 1 click
+picker-hint-two-clicks = 2 clicks
 picker-hint-approve = approve
 picker-hint-reject = reject
 picker-hint-exit = exit

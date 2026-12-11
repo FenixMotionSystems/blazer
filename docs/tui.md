@@ -164,12 +164,21 @@ Some modals have keys of their own, and their footer says which: `Ctrl+R`
 renames and `Ctrl+D` deletes in `/sessions`, `Ctrl+E` runs the highlighted
 order in `/help`, `Ctrl+K` edits the provider's key in the provider picker.
 
+The model picker asks two questions without closing. `Enter` on a model applies
+it and the same box switches to its reasoning ladder: `↑↓` walk it, `Enter`
+sets the level and closes, and `Esc` steps back to the models with the model
+still applied. A model with a single rung — `Auto` and nothing else, which is
+what a model nobody describes gets — skips the second question. A click marks a
+row and leaves the picker open; a second click on the same row applies it, so a
+model can be looked at before it is committed to.
+
 ## Mouse
 
 | Action | What it does |
 |---|---|
 | Wheel | Scrolls whatever is under the pointer: the transcript, a picker's list, a sub-agent panel |
 | Click | On a tool call, opens its result; on a thinking block, folds it; on a skill proposal, saves or drops it; on an attached file, previews it |
+| Click on a model row | Marks it and leaves the picker open; a second click on the same row applies it, the same as `Enter` |
 | Click outside a modal | The same as `Esc` |
 | Click on a sub-agent header | Gives that pane the keyboard |
 | Drag | Selects text in the transcript; releasing copies it |

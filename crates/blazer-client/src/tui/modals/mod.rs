@@ -1760,6 +1760,25 @@ pub struct ModelPickerModal {
     pub selected: usize,
     pub scroll: usize,
     pub target: PickerTarget,
+    /// The effort step, when the model the person just applied has a ladder to
+    /// choose from (lote 191, decision 7). The same modal keeps the keyboard,
+    /// so choosing a level does not close one selector and open another; Esc
+    /// steps back to the model list.
+    pub effort: Option<ModelPickerEffortStep>,
+}
+
+/// The ladder of the model the picker has just applied, as its second step.
+#[derive(Clone, Debug)]
+pub struct ModelPickerEffortStep {
+    pub provider_id: String,
+    pub model: String,
+    /// The line that names the pair and the effort in force, in the words
+    /// `/effort` uses for the same pair.
+    pub subtitle: String,
+    /// Same rows the standalone `/effort` selector draws, same order.
+    pub options: Vec<EffortPickerOption>,
+    /// Index into `options`.
+    pub selected: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2862,7 +2881,7 @@ pub struct PermissionRuleEntry {
     pub kind: blazer_common::permission_rules::RuleKind,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EffortPickerOption {
     pub label: String,
     pub value: Option<String>,
@@ -3468,17 +3487,53 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let type_word = hints::word(&lang, hints::label::TYPE);
-    let legend = hints::Legend::new(
-        &lang,
-        &[
-            (type_word.as_str(), hints::label::FILTER),
-            ("↑↓", hints::label::MOVE),
-            ("Enter", hints::label::CHOOSE),
-            ("Esc", hints::label::CLOSE),
-        ],
-    );
-    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
+    // Two pages share this selector since lote 191 (decision 7): the models,
+    // and the effort ladder of the model just marked. The second page draws in
+    // the same box with the same geometry, so a pointer that finds a model row
+    // finds a level too — and Esc goes back to the models without closing.
+    let on_effort_step = modal.effort.is_some();
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
+    let mut legend: Vec<(String, String)> = Vec::new();
+    if on_effort_step {
+        legend.push(("↑↓".to_string(), t(hints::label::MOVE)));
+        legend.push(("Enter".to_string(), t(hints::label::CHOOSE)));
+        legend.push(("Esc".to_string(), t(hints::label::BACK)));
+    } else {
+        legend.push((t(hints::label::TYPE), t(hints::label::FILTER)));
+        legend.push(("↑↓".to_string(), t(hints::label::MOVE)));
+        legend.push(("Enter".to_string(), t(hints::label::CHOOSE)));
+        legend.push(("Esc".to_string(), t(hints::label::CLOSE)));
+        // The click grammar is the newest thing here and the first to go: on a
+        // narrow modal the four keys above are what a person needs, and a
+        // legend that drops `Esc cerrar` to fit a mouse hint teaches the wrong
+        // thing. A click marks the row, a second click on it applies it.
+        let clicks = [
+            (t(hints::label::ONE_CLICK), t(hints::label::MARK)),
+            (t(hints::label::TWO_CLICKS), t(hints::label::CHOOSE)),
+        ];
+        let room = area.width.saturating_sub(2) as usize;
+        let click_width: usize = clicks
+            .iter()
+            .map(|(key, label)| key.chars().count() + 1 + label.chars().count() + 3)
+            .sum();
+        let shown: Vec<Hint> = legend
+            .iter()
+            .map(|(key, label)| (key.as_str(), label.as_str()))
+            .collect();
+        if hints::hint_width(&shown) + click_width <= room {
+            legend.extend(clicks);
+        }
+    }
+    let shown: Vec<Hint> = legend
+        .iter()
+        .map(|(key, label)| (key.as_str(), label.as_str()))
+        .collect();
+    let title = if on_effort_step {
+        t("effort-picker-title")
+    } else {
+        modal.title.clone()
+    };
+    let block = hints::picker_block(title, &shown, area.width, theme);
 
     f.render_widget(block, area);
 
@@ -3491,97 +3546,150 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // Subtitle
-            Constraint::Length(3), // Filter
+            Constraint::Length(3), // Filter, or the model being given a level
             Constraint::Min(0),    // List
         ])
         .split(inner);
 
+    let subtitle = match modal.effort.as_ref() {
+        Some(step) => step.subtitle.clone(),
+        None => modal.subtitle.clone(),
+    };
     f.render_widget(
-        Paragraph::new(modal.subtitle.clone()).style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
         chunks[0],
     );
 
-    let filter_style = if modal.regex_error.is_some() {
-        Style::default().fg(theme.error)
-    } else {
-        Style::default().fg(theme.primary)
+    // On the effort page the box names the model the level applies to instead
+    // of holding a filter nobody can type into.
+    let (box_title, box_body, box_style) = match modal.effort.as_ref() {
+        Some(step) => (
+            t("model-picker-effort-model"),
+            step.model.clone(),
+            Style::default().fg(theme.fg),
+        ),
+        None => (
+            t("picker-filter-regex"),
+            modal.filter.clone(),
+            if modal.regex_error.is_some() {
+                Style::default().fg(theme.error)
+            } else {
+                Style::default().fg(theme.primary)
+            },
+        ),
     };
 
     f.render_widget(
-        Paragraph::new(modal.filter.clone())
+        Paragraph::new(box_body)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(format!(
-                        " {} ",
-                        i18n::t_simple(&lang, "picker-filter-regex")
-                    ))
-                    .border_style(filter_style),
+                    .title(format!(" {box_title} "))
+                    .border_style(box_style),
             )
             .style(Style::default().fg(theme.fg)),
         chunks[1],
     );
 
-    let items: Vec<ListItem> = modal
-        .filtered_indices
-        .iter()
-        .enumerate()
-        .map(|(i, &idx)| {
-            let name = &modal.all_models[idx];
-            let is_selected = i == modal.selected;
-            let row_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
-            } else {
-                Style::default().fg(theme.fg)
-            };
-            // Secondary text on a SELECTED row is not dimmed: it takes the
-            // highlight's own colours, exactly like the label.
-            //
-            // Two bugs lived here. First the span had the highlight's
-            // foreground but not its background, so a selected model's id was
-            // painted dark-on-dark and disappeared. Adding the background
-            // fixed that but kept `Modifier::DIM`, which blends the foreground
-            // toward the background — dark text on a light highlight came out
-            // washed out and still hard to read. On a highlighted row,
-            // legibility beats hierarchy: the highlight already says which row
-            // is selected, so the subtitle has nothing left to signal by being
-            // faint.
-            let dim_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
-            } else {
-                Style::default().fg(theme.fg_dim)
-            };
-            // A served id is what the API wants; a person wants the name.
-            // Show both — the id still has to be readable, because it is what
-            // gets typed to filter and what appears in errors.
-            let mut spans = if let Some(label) = modal.model_labels.get(idx).and_then(Option::as_ref)
-            {
-                vec![
-                    Span::styled(label.clone(), row_style),
-                    Span::styled(format!("  {name}"), dim_style),
-                ]
-            } else if let Some((namespace, model)) = name.split_once('/') {
-                vec![
-                    Span::raw(model),
-                    Span::styled(format!("  {}", namespace), dim_style),
-                ]
-            } else {
-                vec![Span::raw(name.clone())]
-            };
-            // What the model is known to do, when somebody says: an endpoint
-            // that declares video and tools used to look exactly like one that
-            // declares nothing, and the person picked blind (lote 190).
-            if let Some(word) = modal
-                .model_capabilities
-                .get(idx)
-                .map(|capabilities| capability_words(&lang, capabilities))
-                .filter(|word| !word.is_empty())
-            {
-                spans.push(Span::styled(format!("  {word}"), dim_style));
-            }
-            ListItem::new(Line::from(spans)).style(row_style)
-        })
-        .collect();
+    let (items, selected): (Vec<ListItem>, usize) = match modal.effort.as_ref() {
+        Some(step) => {
+            // The same rows `/effort` draws: the level bold, what it means
+            // beside it.
+            let items = step
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, option)| {
+                    let is_selected = i == step.selected;
+                    let row_style = if is_selected {
+                        Style::default().bg(theme.primary).fg(theme.bg)
+                    } else {
+                        Style::default().fg(theme.fg)
+                    };
+                    let detail_style = if is_selected {
+                        Style::default().bg(theme.primary).fg(theme.bg)
+                    } else {
+                        Style::default().fg(theme.fg_dim)
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            option.label.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("  {}", option.detail), detail_style),
+                    ]))
+                    .style(row_style)
+                })
+                .collect();
+            (items, step.selected)
+        }
+        None => {
+            let items: Vec<ListItem> = modal
+                .filtered_indices
+                .iter()
+                .enumerate()
+                .map(|(i, &idx)| {
+                    let name = &modal.all_models[idx];
+                    let is_selected = i == modal.selected;
+                    let row_style = if is_selected {
+                        Style::default().bg(theme.primary).fg(theme.bg)
+                    } else {
+                        Style::default().fg(theme.fg)
+                    };
+                    // Secondary text on a SELECTED row is not dimmed: it takes
+                    // the highlight's own colours, exactly like the label.
+                    //
+                    // Two bugs lived here. First the span had the highlight's
+                    // foreground but not its background, so a selected model's
+                    // id was painted dark-on-dark and disappeared. Adding the
+                    // background fixed that but kept `Modifier::DIM`, which
+                    // blends the foreground toward the background — dark text
+                    // on a light highlight came out washed out and still hard
+                    // to read. On a highlighted row, legibility beats
+                    // hierarchy: the highlight already says which row is
+                    // selected, so the subtitle has nothing left to signal by
+                    // being faint.
+                    let dim_style = if is_selected {
+                        Style::default().bg(theme.primary).fg(theme.bg)
+                    } else {
+                        Style::default().fg(theme.fg_dim)
+                    };
+                    // A served id is what the API wants; a person wants the
+                    // name. Show both — the id still has to be readable,
+                    // because it is what gets typed to filter and what appears
+                    // in errors.
+                    let mut spans =
+                        if let Some(label) = modal.model_labels.get(idx).and_then(Option::as_ref) {
+                            vec![
+                                Span::styled(label.clone(), row_style),
+                                Span::styled(format!("  {name}"), dim_style),
+                            ]
+                        } else if let Some((namespace, model)) = name.split_once('/') {
+                            vec![
+                                Span::raw(model),
+                                Span::styled(format!("  {namespace}"), dim_style),
+                            ]
+                        } else {
+                            vec![Span::raw(name.clone())]
+                        };
+                    // What the model is known to do, when somebody says: an
+                    // endpoint that declares video and tools used to look
+                    // exactly like one that declares nothing, and the person
+                    // picked blind (lote 190).
+                    if let Some(word) = modal
+                        .model_capabilities
+                        .get(idx)
+                        .map(|capabilities| capability_words(&lang, capabilities))
+                        .filter(|word| !word.is_empty())
+                    {
+                        spans.push(Span::styled(format!("  {word}"), dim_style));
+                    }
+                    ListItem::new(Line::from(spans)).style(row_style)
+                })
+                .collect();
+            (items, modal.selected)
+        }
+    };
 
     // Drawn from a persistent offset, not from zero: the wheel scrolls this
     // window and leaves the highlight alone, and a click can be mapped back
@@ -3589,7 +3697,6 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let list_area = chunks[2];
     let visible = (list_area.height / 1) as usize;
     let len = items.len();
-    let selected = modal.selected;
     let offset = crate::tui::list_view::settle(
         &mut modal.scroll,
         &mut app.modal_list_seen,
