@@ -8,12 +8,16 @@ black box.
 ## Memory (layered, file-based)
 
 A small **index** (one line per memory) is injected into the system prompt; the full
-note is loaded on demand via a tool. Memories are organised in layers that mirror how
-context actually scopes:
+note is loaded on demand via a tool. Memories are organised in the scopes the memory
+tools offer, each with one home:
 
-- **Local-side** (the machine you run on): `user`, `project`, `local`, managed.
-- **Shared-side** (the server, a shared brain across surfaces): `workspace`,
-  `platform`, `global`.
+- **This project**: `project`, kept in `~/.blazer/workspaces/<project>/memory/` and
+  never inside the repository. A server-managed session calls the same folder
+  `workspace`.
+- **This instalment**: `platform`, `~/.blazer/memory/platform/<surface>/`.
+- **Every project**: `global`, `~/.blazer/memory/`.
+- **The project's memory on the server**: `shared`, there only when the folder is
+  linked to a server project.
 
 The agent writes memories when it learns something durable about you, the project, or
 how you want it to work. Because the index is always in context, recall is automatic;
@@ -31,7 +35,9 @@ What makes it *self-improving* is a closed loop, not a static library:
 
 1. **Auto-author.** When a non-trivial turn finishes successfully, a lightweight
    reflection asks the model whether a reusable procedure was demonstrated. If so, it
-   writes a new skill (`skill_write`) — and announces it.
+   keeps it as a **proposal** and tells you so — nothing lands in the library until
+   you accept it. `skill_proposals` shows the proposal; your Yes on its card is what
+   writes the skill, and the agent never says it is saved before that.
 2. **Teacher → student.** If the local model gets stuck and escalates to a stronger
    "oracle" model that rescues the turn, the rescue is captured as a skill — the cheap
    local model keeps the expensive model's lesson.
