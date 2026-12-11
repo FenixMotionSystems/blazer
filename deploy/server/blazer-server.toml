@@ -18,27 +18,27 @@ active_provider = "local"
 allow_outbound_api = true
 # Dedicated provider for the /api/ocr endpoint (image/PDF text extraction).
 # Falls back to vision_provider, then active_provider, when unset.
-# ocr_provider = "glm-ocr"
+# ocr_provider = "ocr"
 # Dedicated provider for session-title generation (tiny title model).
 # Falls back to the active provider when unset.
 title_provider = "gemma-title"
 
-# ---- GLM-OCR via llama.cpp (OCR endpoint backend) ----
+# ---- OCR model via llama.cpp (OCR endpoint backend) ----
 # Run on the GPU box, e.g.:
-#   llama-server -m GLM-OCR-Q8_0.gguf --mmproj mmproj-GLM-OCR-Q8_0.gguf \
+#   llama-server -m your-ocr-model.gguf --mmproj mmproj-your-ocr-model.gguf \
 #       --flash-attn on --ctx-size 8192 -np 1 --temp 0.1 --host 0.0.0.0 --port 8080
-# IMPORTANT: --flash-attn ON. With it OFF the attention buffer balloons VRAM
-# from ~2.4GB to ~6.7GB on this model (quality is identical either way).
+# IMPORTANT: --flash-attn ON. With it OFF the attention buffer of the OCR model
+# we measured ballooned from ~2.4GB to ~6.7GB (quality is identical either way).
 # NOTE: vision_supported = true is REQUIRED — without it the server drops the
 # image and the model receives text only. context_size/max_tokens/top_p/
 # stop_sequences are also required by LlmConfig (no defaults).
-# [providers.glm-ocr]
-# label = "GLM-OCR"
+# [providers.ocr]
+# label = "OCR"
 # provider = "openai_compat"
 # source = "lan"
-# base_url = "http://glm-ocr:8080/v1"
-# model_name = "glm-ocr"
-# models = ["glm-ocr"]
+# base_url = "http://your-ocr-host:8080/v1"
+# model_name = "your-model-name"
+# models = ["your-model-name"]
 # context_size = 16384
 # temperature = 0.1
 # max_tokens = 8192
@@ -90,13 +90,16 @@ top_p = 0.95
 stop_sequences = []
 
 # ---- Anthropic cloud (optional) ----
+# Model ids are yours to fill in: every published example names none, so that
+# nobody copies a vendor's week (decision 19 of 10-12). `your-model-name` is the
+# same placeholder `[providers.local]` uses below.
 # [providers.anthropic]
 # label = "Claude"
 # provider = "anthropic"
 # source = "cloud"
 # api_key_env = "ANTHROPIC_API_KEY"
-# model_name = "claude-sonnet-4-6"
-# models = ["claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"]
+# model_name = "your-model-name"
+# models = ["your-model-name"]
 # context_size = 200000
 
 # ---- OpenAI (optional) ----
@@ -105,8 +108,8 @@ stop_sequences = []
 # provider = "openai"
 # source = "cloud"
 # api_key_env = "OPENAI_API_KEY"
-# model_name = "gpt-4o"
-# models = ["gpt-4o", "gpt-4o-mini", "o3-mini"]
+# model_name = "your-model-name"
+# models = ["your-model-name"]
 # context_size = 128000
 
 [storage]
