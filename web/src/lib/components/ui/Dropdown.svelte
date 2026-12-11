@@ -34,11 +34,16 @@
     value,
     onchange,
     placeholder = '',
+    disabled = false,
   }: {
     options: DropdownFilterOption[];
     value: string;
     onchange: (value: string) => void;
     placeholder?: string;
+    /** Nothing to choose yet (a session that is not connected): the field is
+     *  drawn off and the list does not open, instead of taking a click that
+     *  cannot go anywhere. */
+    disabled?: boolean;
   } = $props();
 
   const copy = $derived(copyFor(app.locale));
@@ -77,6 +82,7 @@
   );
 
   function openList() {
+    if (disabled) return;
     open = true;
     filter = '';
     // The list opens on the row the field already holds, so Enter on it keeps
@@ -189,6 +195,7 @@
     class="dropdown-trigger"
     class:open
     bind:this={triggerEl}
+    {disabled}
     onclick={toggle}
     onkeydown={handleKeydown}
     aria-haspopup="listbox"
@@ -286,6 +293,10 @@
 
   .dropdown-trigger:hover {
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
+  }
+  .dropdown-trigger:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
   }
   .dropdown-trigger.open,
   .dropdown-trigger:focus-visible {

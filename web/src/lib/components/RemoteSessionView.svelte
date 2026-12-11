@@ -3,6 +3,7 @@
   // points 5 and 6). The work stays on that computer; this is the same chat
   // pane as ever, reading the frames its watch socket sends.
   import MarqueeText from '$lib/components/ui/MarqueeText.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatPane from './chat/ChatPane.svelte';
   import AgentQuestion from './chat/AgentQuestion.svelte';
   import { copyFor } from '$lib/i18n';
@@ -54,9 +55,8 @@
     },
   };
 
-  function onModeChange(event: Event) {
-    const mode = (event.currentTarget as HTMLSelectElement).value as RemoteMode;
-    if (id) setRemotePermissionMode(id, mode);
+  function onModeChange(mode: string) {
+    if (id) setRemotePermissionMode(id, mode as RemoteMode);
   }
 </script>
 
@@ -96,20 +96,15 @@
       </div>
     </div>
 
-    <label class="remote-mode">
+    <div class="remote-mode">
       <span class="remote-mode-label">{copy.remotePermissionMode}</span>
-      <select
-        class="remote-mode-select"
-        aria-label={copy.remotePermissionMode}
+      <Dropdown
+        options={REMOTE_MODES.map((mode) => ({ value: mode, label: copy[modeLabelKey(mode)] }))}
         value={view?.mode ?? 'chat'}
-        onchange={onModeChange}
         disabled={!view?.connected}
-      >
-        {#each REMOTE_MODES as mode (mode)}
-          <option value={mode}>{copy[modeLabelKey(mode)]}</option>
-        {/each}
-      </select>
-    </label>
+        onchange={onModeChange}
+      />
+    </div>
   </header>
 
   {#if view && !view.connected}
@@ -238,23 +233,21 @@
     flex-shrink: 0;
   }
   .remote-mode-label { font-size: 11px; color: var(--text-3); }
-  /* A short pill, never a dropdown that spills over the title: the name of the
-     mode is the whole of it, so it costs the header the width of one word. */
-  .remote-mode-select {
-    font-family: inherit;
+  /* The web's own dropdown, worn small: the header is one line of 11px text and
+     a full-height field there would push the title out. Only the box shrinks;
+     the list it opens is the shared one, with its rows at their normal size. */
+  .remote-mode :global(.dropdown-trigger) {
+    min-height: 24px;
+    padding: 0 8px;
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.02em;
     text-transform: uppercase;
-    color: var(--text);
     background: var(--surface-2);
-    border: 1px solid var(--border);
+    border-color: var(--border);
     border-radius: 999px;
-    padding: 3px 8px;
     max-width: 7.5em;
-    cursor: pointer;
   }
-  .remote-mode-select:disabled { opacity: 0.5; cursor: default; }
 
   .remote-banner {
     flex-shrink: 0;

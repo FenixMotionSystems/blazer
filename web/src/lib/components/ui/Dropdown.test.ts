@@ -165,3 +165,29 @@ describe('the dropdown with a long list', () => {
     expect(document.querySelector('.dropdown-pop')).toBeNull();
   });
 });
+
+// A field with nothing to choose yet (a session that is not connected) used to
+// be a `<select>` with `disabled`. The list must not open there either: a click
+// that lands on a row would be a choice that cannot be sent anywhere.
+describe('the dropdown that is off', () => {
+  test('does not open its list and reports nothing', () => {
+    const picked: string[] = [];
+    mount(Dropdown, {
+      target: target(),
+      props: {
+        options: optionsOf(SHORT),
+        value: SHORT[0],
+        onchange: (value: string) => picked.push(value),
+        disabled: true,
+      },
+    });
+    flushSync();
+    const trigger = document.querySelector('.dropdown-trigger') as HTMLButtonElement;
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.textContent?.trim()).toBe(SHORT[0]);
+    trigger.click();
+    flushSync();
+    expect(document.querySelector('.dropdown-pop')).toBeNull();
+    expect(picked).toEqual([]);
+  });
+});
