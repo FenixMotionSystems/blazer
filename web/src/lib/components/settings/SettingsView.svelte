@@ -413,7 +413,6 @@
         <div class="card-label">{copy.spendCostsTitle}</div>
         <p class="hint-box" style="margin:0">{copy.spendCostsIntro}</p>
         <SpendSettings />
-        <p class="hint-box" style="margin:0">{copy.spendAccountsNote}</p>
       </section>
     {/if}
 

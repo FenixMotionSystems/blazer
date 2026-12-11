@@ -189,17 +189,28 @@ else's service.
 
 | Provider | Where the balance comes from |
 |---|---|
-| OpenRouter | `GET /api/v1/credits`: credits, minus usage |
+| OpenRouter | `GET /api/v1/credits`: credits, minus usage. `GET /api/v1/key` adds the cap the key itself carries, when it has one |
 | DeepSeek | `GET /user/balance` |
 | a PrimaLabs-style LiteLLM proxy | `GET /user/info`: budget minus spend; the address is asked without the `/v1` |
 | fal | `GET /v1/account/billing`, which needs an **admin** key: `FAL_ADMIN_KEY`, or one stored with `/gen key fal-admin`. The key that generates images cannot read it |
 
 The provider is recognised by its id or its address (`openrouter.ai`,
 `api.deepseek.com`, `primalabs.ai`), so a reseller under another name shows its
-spend and not its balance. A provider that publishes no balance says so, and one
-this period spent money on appears with its spend and no balance. The first
-figure in the row is what this book recorded for that provider in the period; the
-second is the provider's own. They answer different questions.
+spend and not its balance. **A provider that publishes no balance says so — «no
+lo dice» — and is not called at all**: Mistral publishes no balance endpoint, and
+neither do OpenAI, Anthropic or a local llama-server. It is not an error and not
+a zero. A provider this period spent money on appears with its spend and no
+balance; one with no key says which key is missing and is not called either. The
+first figure in the row is what this book recorded for that provider in the
+period; the second is the provider's own. They answer different questions.
+
+**One routine, two surfaces.** The asking lives in `blazer_common::balance`
+(`for_provider`), so the TUI and the server cannot disagree about what to ask or
+where. In **direct mode** the TUI asks its own providers with its own keys. In
+**server mode** the accounts that matter are the server's, and the keys are the
+server's too: the TUI reads `GET /api/accounts`, which is the server asking its
+own providers once per request. The web's Ajustes → Costes does the same. Keys
+never travel in either answer.
 
 ## `/usage`
 

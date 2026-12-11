@@ -1,16 +1,30 @@
 //! What is left in an account, for the providers that say.
 //!
 //! Most providers publish no balance; the ones that do are asked here, once,
-//! when a person opens the cost screen — never in the background. A provider
-//! that does not publish one is shown as such, not as zero.
+//! when a person opens the screen that shows it — never in the background. A
+//! provider that does not publish one is shown as such, not as zero.
 //!
-//! * OpenRouter: `GET /api/v1/credits` → `{"data":{"total_credits","total_usage"}}`.
+//! [`for_provider`] is the one routine every surface asks through: it takes a
+//! provider as that surface has it configured (id, address, keys) and answers
+//! one [`AccountState`]. The TUI asks its own providers with it in direct mode,
+//! `blazer-server` asks its own and publishes the answer, and a TUI in server
+//! mode reads the published one. The rules — what to ask, with which key, and
+//! what «it does not say» means — live here once.
+//!
+//! * OpenRouter: `GET /api/v1/credits` → `{"data":{"total_credits","total_usage"}}`,
+//!   plus `GET /api/v1/key` for the cap the key itself carries, if any.
 //! * DeepSeek: `GET /user/balance` → `{"balance_infos":[{"currency","total_balance",…}]}`.
 //! * LiteLLM proxies (PrimaLabs): `GET /user/info` → `user_info.{max_budget,spend}`;
 //!   the balance is the budget minus the spend (checked 2026-10-03).
 //! * fal: `GET /v1/account/billing?expand=credits` with an ADMIN key →
 //!   `credits.current_balance` (the ordinary key cannot read it).
+//!
+//! Everything else says nothing: Mistral publishes no balance endpoint, and
+//! neither do OpenAI, Anthropic or a local llama-server. That is
+//! [`AccountState::NotPublished`] — «no lo dice» — and it is not an error and
+//! not a zero, so nobody is sent looking for a figure that never existed.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -24,7 +38,7 @@ pub enum BalanceKind {
     Fal,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Balance {
     /// What is left, in dollars, when the account is in dollars.
     pub remaining_usd: Option<f64>,
@@ -32,6 +46,78 @@ pub struct Balance {
     pub used_usd: Option<f64>,
     /// How the provider put it, for anything that is not plain dollars.
     pub note: String,
+}
+
+/// What is known about one provider's account.
+///
+/// This is the whole answer [`for_provider`] gives, and it is also the wire
+/// format of the server's `GET /api/accounts`: one `state` tag, and the
+/// provider's own figures beside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AccountState {
+    /// The provider publishes no way to ask: «no lo dice». Nobody calls it.
+    NotPublished,
+    /// It has an endpoint, and this side holds no key to ask with.
+    NoKey,
+    /// fal publishes its balance only to an admin key, which is not the key
+    /// that pays for the generations.
+    NeedsAdminKey,
+    /// The ask is on its way. Local to the screen that asked it: it is never
+    /// written to the wire, and a surface that reads one says so.
+    Loading,
+    /// It said what is left.
+    Left {
+        #[serde(flatten)]
+        balance: Balance,
+    },
+    /// It was asked and could not answer. The reason never carries the key.
+    Failed {
+        /// Why, in the provider's own words where it gave any.
+        why: String,
+    },
+}
+
+/// One provider's row: who it is, and what is known about its account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountRow {
+    pub provider: String,
+    #[serde(flatten)]
+    pub state: AccountState,
+}
+
+/// The server's answer to `GET /api/accounts`: every provider it holds a key
+/// for, and what each one says. Keys are not in it, and never are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccountsAnswer {
+    pub accounts: Vec<AccountRow>,
+}
+
+/// A provider as the surface asking has it configured: what it takes to ask,
+/// and nothing that may travel.
+///
+/// The keys stay on the side that resolved them. `Debug` is written by hand so
+/// that the day one of these ends up in a log line, what lands there is the
+/// provider and its address, never the key.
+#[derive(Clone, PartialEq)]
+pub struct ProviderAccount {
+    pub id: String,
+    pub base_url: String,
+    /// The key that pays for this provider's calls.
+    pub key: Option<String>,
+    /// fal's billing key, which is not the one that generates.
+    pub admin_key: Option<String>,
+}
+
+impl std::fmt::Debug for ProviderAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderAccount")
+            .field("id", &self.id)
+            .field("base_url", &self.base_url)
+            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .field("admin_key", &self.admin_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Which balance endpoint a provider has, judged by its id and address.
@@ -214,8 +300,136 @@ pub async fn fetch(kind: BalanceKind, key: &str, base: Option<&str>) -> Result<B
         .json()
         .await
         .map_err(|e| format!("unreadable answer: {e}"))?;
-    parse(&json)
+    let mut balance = parse(&json)?;
+    if kind == BalanceKind::OpenRouter {
+        // The credits are the account's; a key may also carry a cap of its own,
+        // and that is the figure that stops a person first. Best effort: a key
+        // endpoint that does not answer leaves the credits as they were.
+        let url = format!(
+            "{}/api/v1/key",
+            base.unwrap_or("https://openrouter.ai").trim_end_matches('/')
+        );
+        if let Ok(Some(cap)) = openrouter_key_cap(&client, &url, key).await {
+            if !balance.note.is_empty() {
+                balance.note.push_str(" · ");
+            }
+            balance.note.push_str(&cap);
+        }
+    }
+    Ok(balance)
 }
+
+/// `{"data":{"label":"…","limit":10.0,"usage":2.5,"limit_remaining":7.5}}`:
+/// what this key may still spend, of its own cap. `None` when the key has no
+/// cap — a plain pay-as-you-go key answers `null`, and an invented zero would
+/// read as money that is not there.
+pub fn parse_openrouter_key_cap(json: &Value) -> Result<Option<(f64, f64)>, String> {
+    let data = json
+        .get("data")
+        .ok_or("OpenRouter's key answered without a «data» field")?;
+    let limit = data.get("limit").and_then(number);
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
+    let already = data.get("usage").and_then(number).unwrap_or(0.0);
+    let left = data
+        .get("limit_remaining")
+        .and_then(number)
+        .unwrap_or((limit - already).max(0.0));
+    Ok(Some((left, limit)))
+}
+
+/// One `GET /api/v1/key`, turned into the sentence the row shows. Errors are
+/// the caller's to ignore: the cap is the extra, not the balance.
+async fn openrouter_key_cap(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let response = client
+        .get(url)
+        .header("Authorization", format!("Bearer {key}"))
+        .send()
+        .await
+        .map_err(|e| format!("could not reach the provider: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("the provider answered {}", response.status()));
+    }
+    let json: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("unreadable answer: {e}"))?;
+    Ok(parse_openrouter_key_cap(&json)?.map(|(left, limit)| {
+        format!("this key's cap: {left:.2} of {limit:.2} left")
+    }))
+}
+
+/// fal's billing key, for reading the account: `FAL_ADMIN_KEY`, or a
+/// «fal-admin» credential in the caller's namespaces. Never shown.
+pub fn fal_admin_key(namespaces: &[String]) -> Option<String> {
+    if let Ok(value) = std::env::var("FAL_ADMIN_KEY") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    crate::auth::resolve_provider_api_key(namespaces, "fal-admin")
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Where to ask this provider: its configured address, brought back to the root
+/// its balance lives at.
+///
+/// A provider is configured with the address of its *chat* API, which carries
+/// the OpenAI-style `/v1` (`https://api.deepseek.com/v1`,
+/// `https://openrouter.ai/api/v1`) while the balance endpoint sits at the root
+/// beside it (`/user/balance`, `/api/v1/credits`). Appending to the configured
+/// address unchanged would ask `/v1/user/balance` and get a 404. An empty
+/// address is none, and each kind has its own default.
+fn ask_base(kind: BalanceKind, base_url: &str) -> Option<String> {
+    let url = base_url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return None;
+    }
+    let root = match kind {
+        // OpenRouter's balance lives under `/api/v1` itself, so that whole
+        // suffix comes off before it is added back below.
+        BalanceKind::OpenRouter => url.trim_end_matches("/api/v1").trim_end_matches("/v1"),
+        _ => url.trim_end_matches("/v1"),
+    };
+    Some(root.to_string())
+}
+
+/// Ask one provider as the calling surface has it configured.
+///
+/// A provider with no balance endpoint is [`AccountState::NotPublished`] and is
+/// not called at all; one whose key is missing says which key, and is not
+/// called either. Anything else is one request to the address it is configured
+/// with — never to a hard-coded one a mirror would not answer.
+pub async fn for_provider(account: &ProviderAccount) -> AccountState {
+    let Some(kind) = kind_for(&account.id, &account.base_url) else {
+        return AccountState::NotPublished;
+    };
+    let key = match kind {
+        BalanceKind::Fal => match non_empty(account.admin_key.as_deref()) {
+            Some(key) => key,
+            None => return AccountState::NeedsAdminKey,
+        },
+        _ => match non_empty(account.key.as_deref()) {
+            Some(key) => key,
+            None => return AccountState::NoKey,
+        },
+    };
+    let base = ask_base(kind, &account.base_url);
+    match fetch(kind, key, base.as_deref()).await {
+        Ok(balance) => AccountState::Left { balance },
+        Err(why) => AccountState::Failed { why },
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

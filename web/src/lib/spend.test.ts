@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  accountSay,
   formatUsd,
+  parseAccounts,
   periodStartDay,
   rowAmount,
   rootSession,
@@ -267,5 +269,67 @@ describe('csv', () => {
     expect(second).toContain(',0.500000,');
     // The columns of the entry with no price: cost_usd empty.
     expect(first.split(',')[15]).toBe('');
+  });
+});
+
+describe('accounts', () => {
+  test('the server answer is read row by row, and its absence is an error', () => {
+    const rows = parseAccounts({
+      accounts: [
+        {
+          provider: 'openrouter',
+          state: 'left',
+          remaining_usd: 14.75,
+          used_usd: 10.25,
+          note: '25.00 credited in total',
+        },
+        { provider: 'mistral', state: 'not_published' },
+        { provider: 'deepseek', state: 'failed', why: 'the provider answered 401' },
+      ],
+    });
+    expect(rows.map((row) => row.provider)).toEqual(['openrouter', 'mistral', 'deepseek']);
+    expect(rows[0].remaining_usd).toBe(14.75);
+    expect(rows[1].note).toBe('');
+    expect(rows[2].why).toContain('401');
+    // An answer with no accounts is a reason to say so, not an empty table.
+    expect(() => parseAccounts({ error: 'no' })).toThrow();
+    expect(() => parseAccounts(null)).toThrow();
+  });
+
+  test('each state becomes the sentence it was decided to be', () => {
+    expect(accountSay({ provider: 'a', state: 'left', remaining_usd: 3.5, note: 'x' })).toEqual({
+      kind: 'left',
+      amount: 3.5,
+      note: 'x',
+    });
+    expect(accountSay({ provider: 'a', state: 'not_published' })).toEqual({
+      kind: 'words',
+      word: 'notPublished',
+    });
+    expect(accountSay({ provider: 'a', state: 'no_key' })).toEqual({ kind: 'words', word: 'noKey' });
+    expect(accountSay({ provider: 'a', state: 'needs_admin_key' })).toEqual({
+      kind: 'words',
+      word: 'needsAdminKey',
+    });
+    expect(accountSay({ provider: 'a', state: 'loading' })).toEqual({
+      kind: 'words',
+      word: 'asking',
+    });
+    expect(accountSay({ provider: 'a', state: 'failed', why: 'boom' })).toEqual({
+      kind: 'failed',
+      why: 'boom',
+    });
+    // Something this web has never heard of is shown, not hidden.
+    expect(accountSay({ provider: 'a', state: 'someday' })).toEqual({
+      kind: 'unknown',
+      state: 'someday',
+    });
+  });
+
+  test('a balance in another currency never reads as zero dollars', () => {
+    // The provider said something, and not in dollars: the note is all there is.
+    expect(accountSay({ provider: 'a', state: 'left', remaining_usd: null, note: '50.00 CNY' })).toEqual(
+      { kind: 'note', note: '50.00 CNY' },
+    );
   });
 });

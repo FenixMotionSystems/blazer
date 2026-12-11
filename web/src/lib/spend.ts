@@ -36,6 +36,85 @@ export interface LedgerResponse {
 
 export type SubagentParents = Record<string, string>;
 
+/**
+ * One provider's account, as `GET /api/accounts` sends it: the answer of
+ * `blazer_common::balance::for_provider` for the providers the server pays
+ * with. `state` is the tag, and the provider's own figures sit beside it.
+ * A key is never in it.
+ */
+export interface AccountRow {
+  provider: string;
+  /** `left`, `not_published`, `no_key`, `needs_admin_key` or `failed`. */
+  state: string;
+  remaining_usd?: number | null;
+  used_usd?: number | null;
+  note?: string;
+  why?: string;
+}
+
+export interface AccountsResponse {
+  accounts: AccountRow[];
+}
+
+/** What one row has to say, without a word of any language in it. */
+export type AccountSay =
+  | { kind: 'left'; amount: number; note: string }
+  /** It said what is left, but not in dollars: the note is all there is. */
+  | { kind: 'note'; note: string }
+  | { kind: 'words'; word: 'notPublished' | 'noKey' | 'needsAdminKey' | 'asking' }
+  | { kind: 'failed'; why: string }
+  /** A state this web does not know: show it rather than hide the account. */
+  | { kind: 'unknown'; state: string };
+
+/**
+ * Parse the server's accounts. The list arrives whole or not at all, so a
+ * missing field is an error worth saying, not an empty table read as «nobody
+ * has an account».
+ */
+export function parseAccounts(body: unknown): AccountRow[] {
+  const accounts = (body as AccountsResponse | null)?.accounts;
+  if (!Array.isArray(accounts)) throw new Error('the server answered without "accounts"');
+  const rows: AccountRow[] = [];
+  for (const row of accounts) {
+    if (!row || typeof row.provider !== 'string') continue;
+    rows.push({
+      provider: row.provider,
+      state: typeof row.state === 'string' ? row.state : 'unknown',
+      remaining_usd: typeof row.remaining_usd === 'number' ? row.remaining_usd : null,
+      used_usd: typeof row.used_usd === 'number' ? row.used_usd : null,
+      note: typeof row.note === 'string' ? row.note : '',
+      why: typeof row.why === 'string' ? row.why : '',
+    });
+  }
+  return rows;
+}
+
+/**
+ * The words a row needs, keyed the way the copy is: one place that decides
+ * which state means which sentence, so the table and its test agree.
+ */
+export function accountSay(row: AccountRow): AccountSay {
+  switch (row.state) {
+    case 'left':
+      // A balance in another currency is a note, not a dollar figure: showing
+      // «$0.00 left» over it would be a lie the provider never told.
+      if (typeof row.remaining_usd !== 'number') return { kind: 'note', note: row.note ?? '' };
+      return { kind: 'left', amount: row.remaining_usd, note: row.note ?? '' };
+    case 'not_published':
+      return { kind: 'words', word: 'notPublished' };
+    case 'no_key':
+      return { kind: 'words', word: 'noKey' };
+    case 'needs_admin_key':
+      return { kind: 'words', word: 'needsAdminKey' };
+    case 'loading':
+      return { kind: 'words', word: 'asking' };
+    case 'failed':
+      return { kind: 'failed', why: row.why || '—' };
+    default:
+      return { kind: 'unknown', state: row.state };
+  }
+}
+
 export type SpendPeriod = 'today' | 'week' | 'month' | 'quarter' | 'year' | 'all';
 export const SPEND_PERIODS: SpendPeriod[] = [
   'today',

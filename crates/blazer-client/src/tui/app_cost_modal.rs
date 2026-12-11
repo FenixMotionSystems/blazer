@@ -8,7 +8,8 @@
 //! under it (per model, per day, per kind, per provider, per surface, this
 //! conversation, accounts), scrolling for the long ones. Accounts asks the
 //! providers that publish a balance, when that view is opened — never in the
-//! background.
+//! background. In server mode the accounts are the server's: its providers, its
+//! keys, and `GET /api/accounts` is what this screen reads.
 //!
 //! Spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`.
 
@@ -17,7 +18,7 @@ use super::modals::{centered_rect, AppModal};
 use super::text_utils::compact_token_count;
 use super::theme::Theme;
 use super::*;
-use blazer_common::balance::{self, Balance};
+use blazer_common::balance::{self, AccountRow, AccountState, ProviderAccount};
 use blazer_common::ledger::{self, GroupBy, LedgerEntry, Period, Row};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -77,19 +78,16 @@ fn period_key(period: Period) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum AccountState {
-    /// The provider publishes no balance endpoint.
-    NoEndpoint,
-    Loading,
-    Ready(Balance),
-    Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AccountRow {
-    pub provider: String,
-    pub state: AccountState,
+/// What the accounts view knows right now: one row per provider, and why the
+/// list itself could not be read.
+///
+/// In direct mode the rows arrive one by one, as each provider answers. In
+/// server mode the list arrives whole or not at all, so its failure has a place
+/// of its own instead of a row that pretends to be a provider.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountsBoard {
+    pub rows: Vec<AccountRow>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -104,7 +102,7 @@ pub struct CostModal {
     ledger_on: bool,
     /// Month files on disk and their size, for the footer.
     disk: (usize, u64),
-    pub accounts: Arc<Mutex<Vec<AccountRow>>>,
+    pub accounts: Arc<Mutex<AccountsBoard>>,
     accounts_asked: bool,
     /// What the last export or refresh said.
     pub notice: Option<String>,
@@ -231,6 +229,54 @@ struct TableRow {
     row: Row,
 }
 
+/// Parse the server's answer to `GET /api/accounts`: every provider it pays
+/// with, in the shared shape, and not one key.
+pub fn parse_server_accounts(json: &serde_json::Value) -> Result<Vec<AccountRow>, String> {
+    let accounts = json
+        .get("accounts")
+        .cloned()
+        .ok_or("the server answered without «accounts»")?;
+    serde_json::from_value(accounts).map_err(|e| format!("unreadable accounts: {e}"))
+}
+
+/// Read the server's accounts into `board`. The list arrives whole or not at
+/// all: the keys are the server's, so there is nothing to ask from here.
+fn ask_server_accounts(url: String, board: Arc<Mutex<AccountsBoard>>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let base = App::server_http_base_url(&url);
+        let answer = async {
+            let response = App::server_http_client()
+                .get(format!("{base}/api/accounts"))
+                .send()
+                .await
+                .map_err(|e| format!("could not reach the server: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("the server answered {}", response.status()));
+            }
+            let json: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| format!("unreadable answer: {e}"))?;
+            parse_server_accounts(&json)
+        }
+        .await;
+        let mut guard = board.lock().unwrap_or_else(|e| e.into_inner());
+        match answer {
+            Ok(rows) => {
+                guard.rows = rows;
+                guard.error = None;
+            }
+            Err(error) => {
+                guard.rows.clear();
+                guard.error = Some(error);
+            }
+        }
+    });
+}
+
 impl CostModal {
     pub fn from_entries(
         entries: Vec<LedgerEntry>,
@@ -247,7 +293,7 @@ impl CostModal {
             conversation_ids,
             ledger_on,
             disk: (0, 0),
-            accounts: Arc::new(Mutex::new(Vec::new())),
+            accounts: Arc::new(Mutex::new(AccountsBoard::default())),
             accounts_asked: false,
             notice: None,
             server_url: None,
@@ -504,15 +550,33 @@ impl App {
     }
 
     /// Ask every provider that publishes a balance, once per opening.
+    ///
+    /// In server mode the accounts are the server's: its providers, and the
+    /// keys this machine does not hold, so the only thing this screen can do is
+    /// read what the server published. In direct mode it asks them itself,
+    /// through the routine `blazer-common` shares with the server.
     fn ask_accounts(&self, modal: &mut CostModal) {
         if modal.accounts_asked {
             return;
         }
         modal.accounts_asked = true;
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let url = self.resolved_server_url_snapshot();
+            if !url.trim().is_empty() {
+                ask_server_accounts(url, modal.accounts.clone());
+                return;
+            }
+        }
+        self.ask_accounts_direct(modal);
+    }
+
+    /// The direct path: this machine's providers, its own keys, a request each.
+    fn ask_accounts_direct(&self, modal: &mut CostModal) {
         let cwd = std::env::current_dir().ok();
         let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
+        let admin_key = fal_admin_key();
         let mut rows: Vec<AccountRow> = Vec::new();
-        let mut jobs: Vec<(usize, balance::BalanceKind, String, Option<String>)> = Vec::new();
+        let mut jobs: Vec<(usize, ProviderAccount)> = Vec::new();
         for entry in catalog.iter() {
             let spent_here = modal.entries.iter().any(|e| e.provider == entry.id);
             let kind = balance::kind_for(&entry.id, &entry.base_url);
@@ -521,28 +585,23 @@ impl App {
             if kind.is_none() && !spent_here {
                 continue;
             }
-            let state = match kind {
-                None => AccountState::NoEndpoint,
-                Some(kind) => match account_key(entry) {
-                    Some(key) => {
-                        // A LiteLLM proxy is asked at its own address, without the
-                        // OpenAI-style `/v1` the chat calls use.
-                        let base = (kind == balance::BalanceKind::LiteLlm).then(|| {
-                            entry
-                                .base_url
-                                .trim_end_matches('/')
-                                .trim_end_matches("/v1")
-                                .to_string()
-                        });
-                        jobs.push((rows.len(), kind, key, base));
-                        AccountState::Loading
-                    }
-                    None => AccountState::Failed("no key configured for it".to_string()),
+            // The row starts as an ask on its way. A provider with no key, or
+            // one that publishes no balance, resolves inside the routine
+            // without a single request, so every row is filled the same way.
+            jobs.push((
+                rows.len(),
+                ProviderAccount {
+                    id: entry.id.clone(),
+                    base_url: entry.base_url.clone(),
+                    key: account_key(entry),
+                    admin_key: (kind == Some(balance::BalanceKind::Fal))
+                        .then(|| admin_key.clone())
+                        .flatten(),
                 },
-            };
+            ));
             rows.push(AccountRow {
                 provider: entry.id.clone(),
-                state,
+                state: AccountState::Loading,
             });
         }
         // Providers the ledger knows that the catalog does not (fal, for the
@@ -556,40 +615,36 @@ impl App {
             if rows.iter().any(|r| r.provider == provider) {
                 continue;
             }
-            if provider == "fal" {
-                // fal's balance needs an ADMIN key, a different one from the key
-                // that generates; it is only read, never used to generate.
-                let state = match fal_admin_key() {
-                    Some(key) => {
-                        jobs.push((rows.len(), balance::BalanceKind::Fal, key, None));
-                        AccountState::Loading
-                    }
-                    None => AccountState::Failed(tr!(self, "costm-fal-needs-admin").to_string()),
-                };
-                rows.push(AccountRow { provider, state });
-                continue;
-            }
+            // fal's balance needs an ADMIN key, a different one from the key
+            // that generates; it is only read, never used to generate.
+            jobs.push((
+                rows.len(),
+                ProviderAccount {
+                    id: provider.clone(),
+                    base_url: String::new(),
+                    key: None,
+                    admin_key: (provider == "fal").then(|| admin_key.clone()).flatten(),
+                },
+            ));
             rows.push(AccountRow {
                 provider,
-                state: AccountState::NoEndpoint,
+                state: AccountState::Loading,
             });
         }
-        *modal.accounts.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+        {
+            let mut board = modal.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            board.rows = rows;
+            board.error = None;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        for (index, kind, key, base) in jobs {
+        for (index, account) in jobs {
             let accounts = modal.accounts.clone();
             handle.spawn(async move {
-                let state = match balance::fetch(kind, &key, base.as_deref()).await {
-                    Ok(balance) => AccountState::Ready(balance),
-                    Err(error) => AccountState::Failed(error),
-                };
-                if let Some(row) = accounts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(index)
-                {
+                let state = balance::for_provider(&account).await;
+                let mut board = accounts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(row) = board.rows.get_mut(index) {
                     row.state = state;
                 }
             });
@@ -712,16 +767,11 @@ impl CostModal {
 /// fal's admin key, for reading the balance and usage: `FAL_ADMIN_KEY`, or a
 /// «fal-admin» entry saved with `/gen key fal-admin`. Never shown.
 fn fal_admin_key() -> Option<String> {
-    if let Ok(value) = std::env::var("FAL_ADMIN_KEY") {
-        if !value.trim().is_empty() {
-            return Some(value.trim().to_string());
-        }
-    }
     let namespaces: Vec<String> = ["tui", "server", "shared"]
         .iter()
         .map(|s| s.to_string())
         .collect();
-    blazer_common::auth::resolve_provider_api_key(&namespaces, "fal-admin")
+    balance::fal_admin_key(&namespaces)
 }
 
 /// The key to ask a provider's balance with. Never shown.
@@ -995,11 +1045,21 @@ fn conversation_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'
 }
 
 fn accounts_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>> {
-    let rows = modal
+    let board = modal
         .accounts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if let Some(error) = &board.error {
+        return vec![Line::from(Span::styled(
+            format!(
+                " {}",
+                i18n::t(&app.lang, "costm-accounts-server-failed", &[("why", error)]).to_string()
+            ),
+            Style::default().fg(theme.error),
+        ))];
+    }
+    let rows = board.rows;
     if rows.is_empty() {
         return vec![Line::from(Span::styled(
             format!(" {}", tr!(app, "costm-accounts-none")),
@@ -1019,19 +1079,27 @@ fn accounts_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'stat
             .filter_map(|e| e.cost_usd)
             .sum();
         let (text, style) = match &row.state {
-            AccountState::NoEndpoint => (
-                tr!(app, "costm-account-no-endpoint").to_string(),
+            AccountState::NotPublished => (
+                tr!(app, "costm-account-not-published").to_string(),
                 Style::default().fg(theme.fg_dim),
+            ),
+            AccountState::NoKey => (
+                tr!(app, "costm-account-no-key").to_string(),
+                Style::default().fg(theme.fg_dim),
+            ),
+            AccountState::NeedsAdminKey => (
+                tr!(app, "costm-fal-needs-admin").to_string(),
+                Style::default().fg(theme.warning),
             ),
             AccountState::Loading => (
                 tr!(app, "costm-account-loading").to_string(),
                 Style::default().fg(theme.warning),
             ),
-            AccountState::Failed(why) => (
+            AccountState::Failed { why } => (
                 i18n::t(&app.lang, "costm-account-failed", &[("why", why)]).to_string(),
                 Style::default().fg(theme.error),
             ),
-            AccountState::Ready(balance) => {
+            AccountState::Left { balance } => {
                 let mut parts = Vec::new();
                 if let Some(left) = balance.remaining_usd {
                     parts.push(
@@ -1194,6 +1262,7 @@ pub fn render_cost_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blazer_common::balance::Balance;
     use blazer_common::ledger::CostSource;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1549,29 +1618,211 @@ mod tests {
     fn the_accounts_view_lists_what_each_provider_says() {
         let mut modal = sample();
         modal.view = CostView::Accounts;
-        *modal.accounts.lock().unwrap() = vec![
-            AccountRow {
-                provider: "openrouter".into(),
-                state: AccountState::Ready(Balance {
-                    remaining_usd: Some(14.75),
-                    used_usd: Some(10.25),
-                    note: String::new(),
-                }),
-            },
-            AccountRow {
-                provider: "fal".into(),
-                state: AccountState::NoEndpoint,
-            },
-            AccountRow {
-                provider: "deepseek".into(),
-                state: AccountState::Failed("the provider answered 401".into()),
-            },
-        ];
+        *modal.accounts.lock().unwrap() = AccountsBoard {
+            rows: vec![
+                AccountRow {
+                    provider: "openrouter".into(),
+                    state: AccountState::Left {
+                        balance: Balance {
+                            remaining_usd: Some(14.75),
+                            used_usd: Some(10.25),
+                            note: String::new(),
+                        },
+                    },
+                },
+                AccountRow {
+                    provider: "fal".into(),
+                    state: AccountState::NotPublished,
+                },
+                AccountRow {
+                    provider: "deepseek".into(),
+                    state: AccountState::Failed {
+                        why: "the provider answered 401".into(),
+                    },
+                },
+            ],
+            error: None,
+        };
         let screen = draw(&mut app_with(modal), 120, 30);
         assert!(screen.contains("$14.75"), "{screen}");
         assert!(
             screen.contains("openrouter") && screen.contains("fal") && screen.contains("401"),
             "{screen}"
+        );
+        assert!(
+            screen.contains("no lo dice") || screen.contains("it does not say"),
+            "a provider that publishes nothing says so in the words it was decided: {screen}"
+        );
+    }
+
+    /// The server's answer is the shared wire shape, one row per provider, and
+    /// an answer without the field is a reason to say so rather than an empty
+    /// list pretending nobody has an account.
+    #[test]
+    fn the_servers_accounts_are_read_in_the_shared_shape() {
+        let answer = serde_json::json!({
+            "accounts": [
+                {"provider": "openrouter", "state": "left", "remaining_usd": 14.75, "used_usd": 10.25, "note": "25.00 credited in total"},
+                {"provider": "mistral", "state": "not_published"},
+                {"provider": "deepseek", "state": "failed", "why": "the provider answered 401"}
+            ]
+        });
+        let rows = parse_server_accounts(&answer).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].provider, "openrouter");
+        assert_eq!(
+            rows[0].state,
+            AccountState::Left {
+                balance: Balance {
+                    remaining_usd: Some(14.75),
+                    used_usd: Some(10.25),
+                    note: "25.00 credited in total".into(),
+                }
+            }
+        );
+        assert_eq!(rows[1].state, AccountState::NotPublished);
+        assert!(matches!(rows[2].state, AccountState::Failed { .. }));
+        assert!(parse_server_accounts(&serde_json::json!({"error": "no"})).is_err());
+    }
+
+    /// One canned HTTP answer on a local port: what the TUI in server mode
+    /// reads instead of asking a provider it holds no key for.
+    fn pretend_server(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        url
+    }
+
+    fn server_mode_app(url: &str) -> App {
+        let mut app = App::default();
+        app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some(url.to_string()),
+            ..Default::default()
+        };
+        app
+    }
+
+    fn open_accounts(app: &mut App) -> CostModal {
+        let mut modal = match app.modal.take() {
+            Some(AppModal::Cost(modal)) => modal,
+            _ => panic!("the cost screen is not open"),
+        };
+        app.ask_accounts(&mut modal);
+        modal
+    }
+
+    /// In server mode the providers that matter are the server's, and so are
+    /// the keys: the screen reads `GET /api/accounts` and never asks a provider
+    /// from here, where it has nothing to pay with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_server_mode_the_accounts_come_from_the_server() {
+        let url = pretend_server(
+            "200 OK",
+            r#"{"accounts":[{"provider":"openrouter","state":"left","remaining_usd":14.75,"used_usd":10.25,"note":""},{"provider":"mistral","state":"not_published"}]}"#,
+        );
+        let mut app = server_mode_app(&url);
+        let mut modal = sample();
+        modal.view = CostView::Accounts;
+        app.modal = Some(AppModal::Cost(modal));
+        let mut modal = open_accounts(&mut app);
+        for _ in 0..100 {
+            if !modal.accounts.lock().unwrap().rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let board = modal.accounts.lock().unwrap().clone();
+        assert_eq!(board.rows.len(), 2, "{board:?}");
+        assert_eq!(board.rows[1].state, AccountState::NotPublished);
+        app.modal = Some(AppModal::Cost(modal));
+        let screen = draw(&mut app, 120, 30);
+        assert!(screen.contains("$14.75"), "{screen}");
+        assert!(
+            screen.contains("no lo dice") || screen.contains("it does not say"),
+            "{screen}"
+        );
+    }
+
+    /// A server that cannot answer says why, in the view, instead of showing an
+    /// empty list that reads as «nobody has an account».
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_cannot_answer_says_so() {
+        let url = pretend_server("500 Internal Server Error", r#"{"error":"boom"}"#);
+        let mut app = server_mode_app(&url);
+        let mut modal = sample();
+        modal.view = CostView::Accounts;
+        app.modal = Some(AppModal::Cost(modal));
+        let mut modal = open_accounts(&mut app);
+        for _ in 0..100 {
+            if modal.accounts.lock().unwrap().error.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let error = modal.accounts.lock().unwrap().error.clone().unwrap();
+        assert!(error.contains("500"), "{error}");
+        app.modal = Some(AppModal::Cost(modal));
+        let screen = draw(&mut app, 120, 30);
+        assert!(
+            screen.contains("500")
+                && (screen.contains("servidor") || screen.contains("server")),
+            "{screen}"
+        );
+    }
+
+    /// A provider the period spent on that publishes no balance is «no lo
+    /// dice», and one with no key to ask with says that instead — both are
+    /// facts the screen words itself, with no request to anybody. (The asking
+    /// side of the direct path is `balance::for_provider`, tested in
+    /// `blazer-common` against a fake provider; a test here would read this
+    /// machine's real credentials.)
+    #[test]
+    fn the_two_facts_that_are_not_a_balance_have_words_of_their_own() {
+        let mut modal = sample();
+        modal.view = CostView::Accounts;
+        *modal.accounts.lock().unwrap() = AccountsBoard {
+            rows: vec![
+                AccountRow {
+                    provider: "local".into(),
+                    state: AccountState::NotPublished,
+                },
+                AccountRow {
+                    provider: "someone".into(),
+                    state: AccountState::NoKey,
+                },
+                AccountRow {
+                    provider: "fal".into(),
+                    state: AccountState::NeedsAdminKey,
+                },
+            ],
+            error: None,
+        };
+        let screen = draw(&mut app_with(modal), 120, 30);
+        assert!(
+            screen.contains("no lo dice") || screen.contains("it does not say"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("sin clave") || screen.contains("no key"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("FAL_ADMIN_KEY"),
+            "the admin key fal needs is named, once: {screen}"
         );
     }
 
