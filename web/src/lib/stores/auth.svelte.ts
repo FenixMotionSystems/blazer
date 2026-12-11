@@ -235,3 +235,27 @@ export async function revokeApiKey(id: string): Promise<void> {
 setUnauthorizedHandler(() => {
   if (auth.gate === 'authed') auth.gate = 'login';
 });
+/**
+ * Change the account's password, with the current one in hand.
+ *
+ * The refusal carries the server's `code` (`wrong_current_password`,
+ * `password_too_short`) so the screen can say it in the reader's language; the
+ * message is the fallback for a code this client does not know yet.
+ */
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  const base = serverBase();
+  if (!base) throw new Error('Configure a server URL first');
+  const res = await serverFetch(`${base}/api/auth/password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.ok) return;
+  const body = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+  throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), {
+    code: body.code ?? null,
+  });

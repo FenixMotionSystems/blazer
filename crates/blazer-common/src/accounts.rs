@@ -66,6 +66,50 @@ pub struct Authenticated {
     pub role: String,
 }
 
+/// Why a password change was refused.
+///
+/// One answer each, not one string: the door that asks is the web's Settings, and
+/// it has to say this in the language the person is reading. A free-form English
+/// message would reach a Spanish screen in English.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordChangeError {
+    NoSuchAccount,
+    /// The password typed as the current one is not the account's.
+    WrongCurrent,
+    /// Shorter than the eight characters the setup door asks for.
+    TooShort,
+    /// Argon2 refused to produce a hash. Nothing about the request is wrong;
+    /// the store is left as it was.
+    Hashing,
+}
+
+impl PasswordChangeError {
+    /// A stable word for the wire, so a client translates instead of parsing
+    /// prose (`code` in the answer).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoSuchAccount => "no_such_account",
+            Self::WrongCurrent => "wrong_current_password",
+            Self::TooShort => "password_too_short",
+            Self::Hashing => "password_not_hashed",
+        }
+    }
+}
+
+impl std::fmt::Display for PasswordChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::NoSuchAccount => "no such account",
+            Self::WrongCurrent => "current password is wrong",
+            Self::TooShort => "password must be at least 8 characters",
+            Self::Hashing => "could not hash the password",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for PasswordChangeError {}
+
 // ---------------------------------------------------------------------------
 // Store load/save
 // ---------------------------------------------------------------------------
@@ -308,6 +352,33 @@ impl AccountStore {
         None
     }
 
+    /// Change an account's password, with the current one in hand.
+    ///
+    /// The store is the only way in and a store Blazer cannot read stops the
+    /// server from starting, so a password nobody can change is one nobody can
+    /// recover without deleting the file. The current password is asked for the
+    /// same reason any other door asks: holding a token is not being the person.
+    /// The length rule is `create_admin`'s: one rule for the one account.
+    pub fn change_password(
+        &mut self,
+        username: &str,
+        current: &str,
+        new: &str,
+    ) -> std::result::Result<(), PasswordChangeError> {
+        let account = self
+            .find_mut(username)
+            .ok_or(PasswordChangeError::NoSuchAccount)?;
+        if !verify_password(current, &account.password_hash) {
+            return Err(PasswordChangeError::WrongCurrent);
+        }
+        if new.len() < 8 {
+            return Err(PasswordChangeError::TooShort);
+        }
+        let hash = hash_password(new).map_err(|_| PasswordChangeError::Hashing)?;
+        account.password_hash = hash;
+        Ok(())
+    }
+
     /// Create an API key for a user. Returns the raw key (shown once).
     pub fn add_api_key(&mut self, username: &str, label: &str) -> Result<String> {
         let (raw, record) = generate_api_key(label);
@@ -382,6 +453,31 @@ mod tests {
     fn create_admin_rejects_short_password() {
         let mut store = AccountStore::default();
         assert!(store.create_admin("a", "short").is_err());
+    }
+
+    #[test]
+    fn change_password_asks_for_the_current_one() {
+        let mut store = AccountStore::default();
+        store.create_admin("admin", "longenoughpw").unwrap();
+        // The wrong current password is refused, and nothing changes: the
+        // account still opens with the password it had.
+        assert_eq!(
+            store.change_password("admin", "not-it", "anotherpass"),
+            Err(PasswordChangeError::WrongCurrent)
+        );
+        assert!(store.login("admin", "longenoughpw").is_some());
+        // The same eight characters as the door that created it, no more.
+        assert_eq!(
+            store.change_password("admin", "longenoughpw", "short"),
+            Err(PasswordChangeError::TooShort)
+        );
+        // With the current one, the new one takes and the old one stops.
+        assert_eq!(
+            store.change_password("admin", "longenoughpw", "anotherpass"),
+            Ok(())
+        );
+        assert!(store.login("admin", "anotherpass").is_some());
+        assert!(store.login("admin", "longenoughpw").is_none());
     }
 
     #[test]

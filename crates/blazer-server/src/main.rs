@@ -101,8 +101,9 @@ mod util;
 use blazer_server::{backend, config, run_snippets, slots};
 
 use auth_handlers::{
-    auth_login_handler, auth_me_handler, auth_refresh_handler, auth_setup_handler,
-    auth_status_handler, create_api_key_handler, delete_api_key_handler, list_api_keys_handler,
+    auth_change_password_handler, auth_login_handler, auth_me_handler,
+    auth_refresh_handler, auth_setup_handler, auth_status_handler, create_api_key_handler,
+    delete_api_key_handler, list_api_keys_handler,
 };
 use backend::BackendManager;
 use backend_handlers::{
@@ -2728,6 +2729,9 @@ async fn main() -> Result<()> {
             "/api/projects/{slug}/agents/{agent_slug}/history",
             get(agentes::list_agent_history_handler),
         )
+        // Change the password with the current one in hand: the store is the
+        // only way in, so a password nobody can change is one nobody recovers.
+        .route("/api/auth/password", post(auth_change_password_handler))
         .route(
             "/api/projects/{slug}/agents/{agent_slug}/history/{version}",
             get(agentes::get_agent_history_version_handler),

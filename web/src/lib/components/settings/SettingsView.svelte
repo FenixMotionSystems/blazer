@@ -24,6 +24,7 @@
   import { lastSettingsSection, rememberSettingsSection } from '$lib/settingsSectionMemory';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
+  import PasswordSection from '$lib/components/auth/PasswordSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
   import ResearchSection from './sections/ResearchSection.svelte';
   import DesignSection from './sections/DesignSection.svelte';
@@ -406,6 +407,7 @@
 
     {#if activeSection === 'account' && isServerMode}
       <ApiKeysSection />
+      <PasswordSection />
     {/if}
 
     {#if activeSection === 'costs' && isServerMode}

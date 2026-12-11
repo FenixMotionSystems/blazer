@@ -38,6 +38,16 @@ Accounts and API keys live in `~/.blazer/accounts.json`
 (`BLAZER_ACCOUNTS_FILE`). Long-lived API keys — **Settings → Account → API
 keys** — are for scripts and other clients, not for the browser.
 
+**Settings → Account → Password** changes the account's password: the current
+one, the new one twice, eight characters at least — the same rule the setup
+screen asks. There is no recovery by mail, so a forgotten password leaves only
+the file: stop the server, delete the accounts file it reads
+(`~/.blazer/accounts.json`, or whatever `BLAZER_ACCOUNTS_FILE` names), and start
+it again. With no store the server comes up in setup mode, as on the first day,
+and the account is created again; the API keys that lived in that file go with
+it. Nothing else is touched — conversations, projects and memory live in their
+own folders.
+
 ## The screen
 
 A sidebar and one pane.
@@ -105,7 +115,7 @@ are this browser's own say so below.
 | Modelos | **Generation** | The paid image and video models, added by their fal id |
 | Cuenta | **Connection** | The server URL and the API token this browser uses |
 | Cuenta | **Costs** | The spending ledger: conversations, calls, tokens and cost, with a CSV download |
-| Cuenta | **Account** | Sign out, the API keys, and their revocation |
+| Cuenta | **Account** | The password, signing out, the API keys, and their revocation |
 
 The section names in *Diseño*, *Memoria*, *Skills*, *Archivos* and **MCP**, the
 four group headings, and several labels and hints inside **Routing** are still
