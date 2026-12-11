@@ -58,6 +58,7 @@ fn model_picker() -> AppModal {
         selected: 0,
         scroll: 0,
         target: PickerTarget::Active,
+        effort: None,
     })
 }
 

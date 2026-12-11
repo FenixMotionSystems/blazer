@@ -42,12 +42,13 @@ describe('buildRow', () => {
   });
 
   // 08-12: Ember compactaba la conversación tras un «hola». La ventana que se
-  // usa entonces es la del proveedor por defecto (16 384), y el selector tiene
-  // que decirlo en vez de enseñar «—» como si no hubiera nada que contar.
+  // usa entonces es la del proveedor por defecto (32 768 desde la decisión del
+  // 10-12), y el selector tiene que decirlo en vez de enseñar «—» como si no
+  // hubiera nada que contar.
   test('una ventana desconocida se marca, y una del proveedor no', () => {
     const withoutWindow: ProviderModelData = {
       id: 'openrouter',
-      contextSize: 16384,
+      contextSize: 32768,
       contextIsDefault: true,
       modelContextSizes: { 'con-ventana': 1048576 },
     };

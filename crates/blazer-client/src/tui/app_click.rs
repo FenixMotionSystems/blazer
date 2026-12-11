@@ -1,5 +1,13 @@
 use super::*;
 
+/// How long two clicks on the same model row still count as a double click.
+///
+/// The terminal hands the TUI clicks, not double clicks, so the window is what
+/// tells a person marking two rows apart from one applying the row they already
+/// marked (lote 191, decision 7).
+pub(super) const MODEL_PICKER_DOUBLE_CLICK: std::time::Duration =
+    std::time::Duration::from_millis(400);
+
 impl App {
     pub(super) fn handle_click(&mut self, x: u16, y: u16) {
         // If modal is open: close only when clicking outside the modal area
@@ -43,11 +51,7 @@ impl App {
                             }
                         }
                         ClickAction::SelectModelEntry(idx) => {
-                            if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
-                                modal.selected =
-                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
-                                self.pending_modal_click = Some(ClickAction::SelectModelEntry(idx));
-                            }
+                            self.click_model_row(idx);
                         }
                         ClickAction::SelectSessionEntry(idx) => {
                             if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
@@ -71,10 +75,12 @@ impl App {
                         }
                     }
                     ClickAction::SelectModelEntry(idx) => {
-                        if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
-                            modal.selected =
-                                idx.min(modal.filtered_indices.len().saturating_sub(1));
-                        }
+                        // One click marks the row and leaves the picker open;
+                        // the same row clicked again is the double click that
+                        // defers the model to `answer_pending_modal_click`
+                        // (lote 191, decision 7).
+                        self.click_model_row(idx);
+                        return;
                     }
                     ClickAction::SelectSessionEntry(idx) => {
                         if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
@@ -485,6 +491,39 @@ impl App {
             .map(|region| region.action.clone())
     }
 
+    /// One click on a model row marks it; the same row clicked again inside
+    /// [`MODEL_PICKER_DOUBLE_CLICK`] is the double click that applies it.
+    ///
+    /// Until lote 191 a single click applied the model and closed the selector,
+    /// so the row could be looked at only after it had been committed to, and
+    /// its effort was asked for by a second modal. Now the mark is what leaves
+    /// the picker open long enough to choose that effort.
+    ///
+    /// In the effort step the rows are levels and one click is the choice: the
+    /// step does not ask twice for what Enter answers once.
+    fn click_model_row(&mut self, idx: usize) {
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
+            return;
+        };
+        if let Some(step) = modal.effort.as_mut() {
+            step.selected = idx.min(step.options.len().saturating_sub(1));
+            self.pending_modal_click = Some(ClickAction::SelectModelEntry(idx));
+            self.last_model_click = None;
+            return;
+        }
+        let next = idx.min(modal.filtered_indices.len().saturating_sub(1));
+        modal.selected = next;
+        let is_double_click = matches!(
+            self.last_model_click,
+            Some((last, at))
+                if last == next && at.elapsed() <= MODEL_PICKER_DOUBLE_CLICK
+        );
+        self.last_model_click = Some((next, std::time::Instant::now()));
+        if is_double_click {
+            self.pending_modal_click = Some(ClickAction::SelectModelEntry(next));
+        }
+    }
+
     pub(super) fn handle_modal_hover(&mut self, x: u16, y: u16) -> bool {
         let Some(action) = self.modal_click_action(x, y) else {
             return false;
@@ -502,6 +541,15 @@ impl App {
             }
             ClickAction::SelectModelEntry(idx) => {
                 if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+                    // In the effort step the same rows are levels.
+                    if let Some(step) = modal.effort.as_mut() {
+                        let next = idx.min(step.options.len().saturating_sub(1));
+                        if step.selected != next {
+                            step.selected = next;
+                            return true;
+                        }
+                        return false;
+                    }
                     let next = idx.min(modal.filtered_indices.len().saturating_sub(1));
                     if modal.selected != next {
                         modal.selected = next;
@@ -1017,6 +1065,7 @@ mod list_pointer_tests {
             selected,
             scroll: 0,
             target: crate::tui::modals::PickerTarget::Active,
+            effort: None,
         }));
         app
     }
@@ -1073,6 +1122,12 @@ mod list_pointer_tests {
             2
         );
         app.handle_click(x, y);
+        assert_eq!(
+            selected(&app),
+            wanted,
+            "the click marks the row drawn under it"
+        );
+        app.handle_click(x, y);
         assert!(
             matches!(app.pending_modal_click, Some(ClickAction::SelectModelEntry(i)) if i == wanted)
         );
@@ -1109,5 +1164,133 @@ mod list_pointer_tests {
         let x = app.modal_rendered_area.unwrap().x + 5;
         assert!(!app.handle_modal_hover(x, geometry.top + 10));
         assert_eq!(selected(&app), 0);
+    }
+
+    /// One click marks (decision of 10-12, item 7): the picker stays open and
+    /// nothing is applied, so the row can be looked at — and its effort chosen —
+    /// before committing to it.
+    #[test]
+    fn one_click_marks_the_model_and_leaves_the_picker_open() {
+        let mut app = app_with_models(5, 0);
+        draw(&mut app);
+        let geometry = app.modal_list.expect("the list was drawn");
+        let x = app.modal_rendered_area.unwrap().x + 5;
+        let y = geometry.top + 2;
+
+        app.handle_click(x, y);
+
+        assert_eq!(selected(&app), 2, "the row under the pointer is marked");
+        assert!(
+            app.pending_modal_click.is_none(),
+            "a click marks; it does not apply"
+        );
+        assert!(
+            matches!(app.modal, Some(AppModal::ModelPicker(_))),
+            "and the picker stays open"
+        );
+    }
+
+    /// The second click on the same row is the double click that applies it.
+    #[test]
+    fn a_second_click_on_the_same_row_applies_it() {
+        let mut app = app_with_models(5, 0);
+        draw(&mut app);
+        let geometry = app.modal_list.expect("the list was drawn");
+        let x = app.modal_rendered_area.unwrap().x + 5;
+        let y = geometry.top + 2;
+
+        app.handle_click(x, y);
+        app.handle_click(x, y);
+
+        assert!(
+            matches!(
+                app.pending_modal_click,
+                Some(ClickAction::SelectModelEntry(2))
+            ),
+            "the double click is the apply"
+        );
+    }
+
+    /// A click on another row in between is not a double click on either.
+    #[test]
+    fn clicks_on_two_different_rows_only_mark() {
+        let mut app = app_with_models(5, 0);
+        draw(&mut app);
+        let geometry = app.modal_list.expect("the list was drawn");
+        let x = app.modal_rendered_area.unwrap().x + 5;
+
+        app.handle_click(x, geometry.top + 1);
+        app.handle_click(x, geometry.top + 3);
+
+        assert_eq!(selected(&app), 3);
+        assert!(
+            app.pending_modal_click.is_none(),
+            "two different rows are two marks, never an apply"
+        );
+    }
+
+    /// The picker's second page draws the model's ladder in the same box the
+    /// models were in, with the same geometry, so a click lands on a level and
+    /// not on whatever model sat in that row (lote 191, decision 7).
+    #[test]
+    fn the_effort_step_draws_the_ladder_in_the_same_box() {
+        let mut app = app_with_models(3, 1);
+        let had_picker = if let Some(AppModal::ModelPicker(modal)) = app.modal.as_mut() {
+            modal.effort = Some(ModelPickerEffortStep {
+                provider_id: "local".into(),
+                model: "vendor/model-01".into(),
+                subtitle: "proveedor: Local  ·  modelo: vendor/model-01".into(),
+                options: vec![
+                    EffortPickerOption {
+                        label: "Default".into(),
+                        value: None,
+                        detail: "el del proveedor".into(),
+                    },
+                    EffortPickerOption {
+                        label: "Bajo".into(),
+                        value: Some("low".into()),
+                        detail: "poco".into(),
+                    },
+                    EffortPickerOption {
+                        label: "Máximo".into(),
+                        value: Some("max".into()),
+                        detail: "todo".into(),
+                    },
+                ],
+                selected: 2,
+            });
+            true
+        } else {
+            false
+        };
+        assert!(had_picker, "the picker was open");
+
+        let rows = draw(&mut app);
+        let geometry = app.modal_list.expect("the ladder reports where it was drawn");
+        assert_eq!(geometry.len, 3, "three rungs, not three models");
+        assert!(rows[geometry.top as usize].contains("Default"));
+        assert!(rows[geometry.top as usize + 2].contains("Máximo"));
+        assert!(
+            rows.iter().any(|row| row.contains("vendor/model-01")),
+            "the box names the model the level applies to: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("model-00")
+                || row.contains("model-02")),
+            "the models stay behind the step: {rows:?}"
+        );
+
+        // One click on a rung is the choice; it closes through the same drain
+        // Enter uses, so nothing here applies a model by accident.
+        let x = app.modal_rendered_area.unwrap().x + 5;
+        app.handle_click(x, geometry.top + 1);
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the step is still the picker");
+        };
+        assert_eq!(modal.effort.as_ref().unwrap().selected, 1);
+        assert!(matches!(
+            app.pending_modal_click,
+            Some(ClickAction::SelectModelEntry(1))
+        ));
     }
 }

@@ -13,6 +13,10 @@
 //!    paste. It now reads the clipboard through `arboard` (see `attach_image`
 //!    in `tui::mod`).
 //!
+//! A paste is text, whatever its size (decision of 10-12: the
+//! `[Pegado N líneas]` chip is gone). It lands whole and is edited, selected
+//! and undone like a sentence typed by hand; the composer scrolls it.
+//!
 //! The clipboard is behind `Clipboard` so the tests never read the machine's
 //! clipboard: a screenshot left there used to turn a text paste into
 //! "[Image 1]" and made the suite depend on what the person had last copied.
@@ -139,21 +143,6 @@ pub(super) enum PasteOutcome {
     Images(usize),
     /// No text and no image: the paste brought nothing.
     Empty,
-}
-
-/// A paste with more lines than this is folded into a chip.
-///
-/// Ten lines is Vibe's bar rather than opencode's three: this is a coding
-/// agent, and a three-line snippet or a 150-character stack frame pasted into a
-/// sentence is an ordinary thing to do. What hurts is the page-long log.
-pub(super) const MAX_INLINE_LINES: usize = 10;
-/// A paste with more characters than this is folded too, however few lines it
-/// has: one endless minified line also fills the box.
-pub(super) const MAX_INLINE_CHARS: usize = 1000;
-
-/// Too long to keep in the composer.
-pub(super) fn is_long_paste(text: &str) -> bool {
-    text.chars().count() > MAX_INLINE_CHARS || text.lines().count() > MAX_INLINE_LINES
 }
 
 /// Split pasted text into path candidates.
@@ -326,17 +315,11 @@ impl App {
                 }
                 return PasteOutcome::Images(count);
             }
-            // The same text again, right after the chip it became: it wanted
-            // to see it, not to paste it twice.
-            if self.expand_chip_at_cursor(text) {
-                return PasteOutcome::Text;
-            }
+            // A paste is text, however long: the composer scrolls it like the
+            // sentence it is, and it is edited, selected and undone like one
+            // (decision of 10-12, the `[Pegado N líneas]` chip removed).
             self.push_undo();
-            if is_long_paste(text) {
-                self.insert_long_paste_chip(text);
-            } else {
-                self.insert_text_at_cursor(text);
-            }
+            self.insert_text_at_cursor(text);
             return PasteOutcome::Text;
         }
 
@@ -367,112 +350,6 @@ impl App {
             }
             Err(error) => Err(error),
         }
-    }
-
-    /// What the chip for a long paste reads, in the session's language.
-    fn long_paste_label(&self, text: &str) -> String {
-        let lines = text.lines().count();
-        if lines > MAX_INLINE_LINES {
-            crate::tui::i18n::t(&self.lang, "paste-chip-lines", &[("lines", &lines)]).to_string()
-        } else {
-            let chars = text.chars().count();
-            crate::tui::i18n::t(&self.lang, "paste-chip-chars", &[("chars", &chars)]).to_string()
-        }
-    }
-
-    /// Put the chip in the box and keep the text beside it.
-    fn insert_long_paste_chip(&mut self, text: &str) {
-        let label = self.long_paste_label(text);
-        self.insert_text_at_cursor(&label);
-        if let Some(session) = self.active_session_mut() {
-            session.collapsed_pastes.push(super::session_state::CollapsedPaste {
-                label,
-                text: text.to_string(),
-            });
-        }
-        // Said once, where the person is looking: a chip nobody can unfold is
-        // a lost message.
-        self.toasts.push(
-            crate::tui::toast::ToastKind::Info,
-            "Blazer",
-            crate::tui::i18n::t_simple(&self.lang, "paste-chip-hint"),
-        );
-    }
-
-    /// The same text pasted again with the cursor right after its chip: the
-    /// chip turns back into the text, which is how a paste is read in full.
-    fn expand_chip_at_cursor(&mut self, text: &str) -> bool {
-        let Some(session) = self.active_session_mut() else {
-            return false;
-        };
-        let cursor = session.input_cursor.min(session.input.len());
-        if !session.input.is_char_boundary(cursor) {
-            return false;
-        }
-        let found = session.collapsed_pastes.iter().position(|paste| {
-            paste.text == text
-                && cursor >= paste.label.len()
-                && session.input[..cursor].ends_with(paste.label.as_str())
-        });
-        let Some(index) = found else {
-            return false;
-        };
-        let paste = session.collapsed_pastes.remove(index);
-        let start = cursor - paste.label.len();
-        session.input.replace_range(start..cursor, &paste.text);
-        session.input_cursor = start + paste.text.len();
-        self.refresh_command_menu();
-        true
-    }
-
-    /// Every chip still in the box becomes the text it stands for.
-    ///
-    /// Called where the composer's text becomes a message: the model reads the
-    /// paste, never the chip. Two chips with the same label (two pastes of the
-    /// same size) are expanded left to right, in the order they were pasted,
-    /// and a record whose chip is no longer in the box — deleted, or undone —
-    /// is dropped with it.
-    pub(super) fn expand_collapsed_pastes(&mut self) {
-        let Some(session) = self.active_session_mut() else {
-            return;
-        };
-        if session.collapsed_pastes.is_empty() {
-            return;
-        }
-        let records = std::mem::take(&mut session.collapsed_pastes);
-        let mut input = std::mem::take(&mut session.input);
-        let mut cursor = session.input_cursor.min(input.len());
-        // Newest first, keeping no more records per label than the box shows.
-        let mut kept: Vec<super::session_state::CollapsedPaste> =
-            Vec::with_capacity(records.len());
-        for record in records.into_iter().rev() {
-            let occurrences = input.matches(record.label.as_str()).count();
-            let already = kept
-                .iter()
-                .filter(|paste| paste.label == record.label)
-                .count();
-            if already < occurrences {
-                kept.push(record);
-            }
-        }
-        kept.reverse();
-        for record in kept {
-            let Some(at) = input.find(record.label.as_str()) else {
-                continue;
-            };
-            let end = at + record.label.len();
-            input.replace_range(at..end, &record.text);
-            if end <= cursor {
-                cursor = cursor - record.label.len() + record.text.len();
-            } else if at < cursor {
-                // The cursor was inside the chip: it ends up at the end of the
-                // text the chip stood for, never in the middle of a byte.
-                cursor = at + record.text.len();
-            }
-        }
-        session.input_cursor = cursor.min(input.len());
-        session.input = input;
-        self.refresh_command_menu();
     }
 }
 
@@ -770,104 +647,19 @@ mod paste_tests {
     }
 }
 
-/// A paste too long to sit in the composer becomes one chip, and the text it
-/// stands for waits beside it (audit 03-12, #15: a long paste filled the box
-/// with lines and there was no way to fold it away).
+/// A long paste is the composer's text, whole and editable, like any other
+/// paste (decision of 10-12: the `[Pegado N líneas]` chip is gone). The chip
+/// kept the text beside the box and offered to unfold it when the same paste
+/// came again, which is one more state to explain for a box that already
+/// scrolls.
 #[cfg(test)]
 mod long_paste_tests {
     use super::paste_tests::FakeClipboard;
     use super::*;
-    use crate::tui::i18n;
 
     fn twenty_lines() -> String {
         (1..=20)
             .map(|n| format!("línea {n}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn chip(app: &App, lines: isize) -> String {
-        i18n::t(&app.lang, "paste-chip-lines", &[("lines", &lines)]).to_string()
-    }
-
-    #[test]
-    fn a_paste_of_more_than_ten_lines_becomes_a_chip() {
-        let text = twenty_lines();
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-
-        let outcome = app.paste_with(&text, &mut clipboard);
-
-        assert_eq!(outcome, PasteOutcome::Text);
-        let expected = chip(&app, 20);
-        let session = app.active_session().unwrap();
-        assert_eq!(session.input, expected);
-        assert_eq!(session.collapsed_pastes.len(), 1);
-        assert_eq!(
-            session.collapsed_pastes[0].text, text,
-            "the text the chip stands for is kept whole"
-        );
-    }
-
-    #[test]
-    fn a_paste_of_more_than_a_thousand_characters_becomes_a_chip() {
-        let text = "x".repeat(1001);
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-
-        app.paste_with(&text, &mut clipboard);
-
-        let expected = i18n::t(&app.lang, "paste-chip-chars", &[("chars", &1001isize)]).to_string();
-        let session = app.active_session().unwrap();
-        assert_eq!(session.input, expected);
-        assert_eq!(session.collapsed_pastes.len(), 1);
-    }
-
-    #[test]
-    fn a_short_paste_keeps_every_line_in_the_box() {
-        let text = (1..=10)
-            .map(|n| format!("línea {n}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-
-        app.paste_with(&text, &mut clipboard);
-
-        let session = app.active_session().unwrap();
-        assert_eq!(session.input, text, "ten lines still fit in the box");
-        assert!(session.collapsed_pastes.is_empty());
-    }
-
-    #[test]
-    fn pasting_the_same_text_again_right_after_the_chip_shows_it_in_full() {
-        let text = twenty_lines();
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-        app.paste_with(&text, &mut clipboard);
-
-        // The cursor sits right after the chip the first paste left.
-        app.paste_with(&text, &mut clipboard);
-
-        let session = app.active_session().unwrap();
-        assert_eq!(session.input, text, "the chip became the text it stood for");
-        assert!(
-            session.collapsed_pastes.is_empty(),
-            "and the text is no longer waiting beside it"
-        );
-    }
-}
-
-/// What happens to the chip after the box: the model must never read a chip,
-/// and re-pasting must be able to unfold one.
-#[cfg(test)]
-mod long_paste_flow_tests {
-    use super::paste_tests::FakeClipboard;
-    use super::*;
-
-    fn lines(prefix: &str, count: usize) -> String {
-        (1..=count)
-            .map(|n| format!("{prefix} {n}"))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -882,9 +674,70 @@ mod long_paste_flow_tests {
         app
     }
 
+    #[test]
+    fn a_paste_of_twenty_lines_lands_whole_in_the_box() {
+        let text = twenty_lines();
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+
+        let outcome = app.paste_with(&text, &mut clipboard);
+
+        assert_eq!(outcome, PasteOutcome::Text);
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, text, "the paste is the text, not a chip");
+        assert_eq!(session.input_cursor, text.len(), "the cursor ends after it");
+    }
+
+    #[test]
+    fn a_paste_of_more_than_a_thousand_characters_lands_whole_too() {
+        let text = "x".repeat(1500);
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+
+        app.paste_with(&text, &mut clipboard);
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, text);
+        assert_eq!(session.input_cursor, text.len());
+    }
+
+    #[test]
+    fn a_long_paste_is_edited_like_any_other_text() {
+        let text = twenty_lines();
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+        app.paste_with(&text, &mut clipboard);
+
+        // The cursor goes to the top of the box and text lands there: what was
+        // pasted moves down, as it would with a sentence typed by hand.
+        app.active_session_mut().unwrap().input_cursor = 0;
+        app.insert_text_at_cursor("Revisa esto:\n");
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, format!("Revisa esto:\n{text}"));
+        assert_eq!(session.input_cursor, "Revisa esto:\n".len());
+    }
+
+    #[test]
+    fn one_undo_takes_a_long_paste_back_whole() {
+        let text = twenty_lines();
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+        app.insert_text_at_cursor("hola ");
+        app.paste_with(&text, &mut clipboard);
+
+        app.undo_input();
+
+        let session = app.active_session().unwrap();
+        assert_eq!(
+            session.input, "hola ",
+            "one undo takes the whole paste back, in one step"
+        );
+    }
+
     #[tokio::test]
-    async fn the_message_that_leaves_the_box_carries_the_text_and_not_the_chip() {
-        let text = lines("línea", 20);
+    async fn the_message_that_leaves_the_box_carries_the_paste_whole() {
+        let text = twenty_lines();
         let mut app = busy_app();
         let mut clipboard = FakeClipboard::empty();
         app.paste_with(&text, &mut clipboard);
@@ -902,64 +755,7 @@ mod long_paste_flow_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            queued,
-            vec![text],
-            "the model gets the paste, never the chip that stood for it"
-        );
-    }
-
-    #[test]
-    fn two_chips_are_expanded_in_the_order_they_were_pasted() {
-        let first = lines("una", 20);
-        let second = lines("otra", 20);
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-        app.paste_with(&first, &mut clipboard);
-        app.paste_with(" y además ", &mut clipboard);
-        app.paste_with(&second, &mut clipboard);
-
-        app.expand_collapsed_pastes();
-
-        assert_eq!(
-            app.active_session().unwrap().input,
-            format!("{first} y además {second}"),
-            "left to right, each chip by the text it stood for"
-        );
-    }
-
-    #[test]
-    fn a_chip_that_was_undone_does_not_haunt_the_next_one() {
-        let first = lines("vieja", 20);
-        let second = lines("nueva", 20);
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-        app.paste_with(&first, &mut clipboard);
-        app.undo_input();
-        app.paste_with(&second, &mut clipboard);
-
-        app.expand_collapsed_pastes();
-
-        assert_eq!(
-            app.active_session().unwrap().input,
-            second,
-            "the chip that was undone took its text with it"
-        );
-    }
-
-    #[test]
-    fn the_cursor_ends_after_the_text_a_chip_stood_for() {
-        let text = lines("línea", 20);
-        let mut app = App::default();
-        let mut clipboard = FakeClipboard::empty();
-        app.paste_with(&text, &mut clipboard);
-        app.paste_with(" delante", &mut clipboard);
-
-        app.expand_collapsed_pastes();
-
-        let session = app.active_session().unwrap();
-        assert_eq!(session.input, format!("{text} delante"));
-        assert_eq!(session.input_cursor, session.input.len());
+        assert_eq!(queued, vec![text], "the model gets the paste, once and whole");
     }
 }
 
@@ -990,6 +786,7 @@ mod paste_routing_tests {
             selected: 0,
             scroll: 0,
             target: PickerTarget::Active,
+            effort: None,
         })
     }
 

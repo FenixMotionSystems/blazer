@@ -965,6 +965,10 @@ pub struct App {
     // Approval option clicked via mouse; processed async in main loop
     pending_approval_click: Option<usize>,
     pending_modal_click: Option<ClickAction>,
+    /// The model row the pointer last marked, and when: a second click on the
+    /// same row inside [`MODEL_PICKER_DOUBLE_CLICK`] is the double click that
+    /// applies it (lote 191, decision 7).
+    last_model_click: Option<(usize, std::time::Instant)>,
     /// Where the open modal's list was drawn, and what it was drawn for; see
     /// `list_view`.
     modal_list: Option<list_view::ListGeometry>,
@@ -1385,6 +1389,7 @@ impl Default for App {
             deny_input_cursor: 0,
             pending_approval_click: None,
             pending_modal_click: None,
+            last_model_click: None,
             modal_list: None,
             modal_list_seen: None,
             modal_pointer: false,
@@ -2239,9 +2244,6 @@ impl App {
     }
 
     async fn handle_submit_kind(&mut self, kind: SubmitKind) {
-        // A chip in the box stands for a paste too long to show: what leaves
-        // here is always the text itself, whichever path below takes it.
-        self.expand_collapsed_pastes();
         // Anything but a typed message carries no input of its own.
         let internal_mailbox_turn = kind != SubmitKind::Typed;
         // A message typed into a sub-agent / swarm-member panel is a note to that

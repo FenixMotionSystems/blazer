@@ -1,6 +1,18 @@
 use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 
+/// What an effort selector draws for one `(provider, model)` pair: its rows,
+/// the row it starts on, and the line that names the pair.
+///
+/// One answer for two places — the standalone `/effort` selector and the model
+/// picker's second step (lote 191, decision 7) — so the step can never offer a
+/// ladder the order would not.
+pub(super) struct EffortLadder {
+    pub(super) options: Vec<EffortPickerOption>,
+    pub(super) selected: usize,
+    pub(super) subtitle: String,
+}
+
 impl App {
     pub(super) fn refilter_model_picker(modal: &mut ModelPickerModal) {
         let filter = modal.filter.trim();
@@ -76,6 +88,11 @@ impl App {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
+        // The effort step draws no filter box, so a letter typed on it is not
+        // filtering the models behind the person's back (lote 191, decision 7).
+        if modal.effort.is_some() {
+            return true;
+        }
 
         if let Some(edit) = FilterEdit::from_keys(push, backspace) {
             if edit_filter(&mut modal.filter, edit) {
@@ -91,6 +108,9 @@ impl App {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
+        if modal.effort.is_some() {
+            return true;
+        }
         let text = crate::tui::paste::paste_line(text);
         if text.is_empty() {
             return false;
@@ -547,15 +567,15 @@ impl App {
         self.open_effort_picker_for(&provider_id, &model)
     }
 
-    /// The selector for ONE `(provider, model)` pair: the one the session is
-    /// on, or the one `/model` has just chosen. Everything it shows comes from
-    /// that pair — the header, the ladder, the row under the cursor — so a
-    /// stale `App`-wide answer cannot leak into it.
+    /// The effort selector for ONE `(provider, model)` pair: the one the
+    /// session is on, or the one `/model` has just chosen. Everything it shows
+    /// comes from that pair — the header, the ladder, the row under the cursor
+    /// — so a stale `App`-wide answer cannot leak into it.
     ///
     /// `selected` starts on the effort in force, not on «Default»: the picker
     /// is opened right after choosing a model, and Enter must keep the effort
     /// instead of turning it off. Esc still leaves everything as it was.
-    pub(super) fn open_effort_picker_for(&mut self, provider_id: &str, model: &str) -> String {
+    pub(super) fn effort_ladder_for(&self, provider_id: &str, model: &str) -> EffortLadder {
         let in_force = self.effort_in_force_for(provider_id, model);
         let mut options = match self.effort_values_for(provider_id, model) {
             Some(values) => Self::filter_effort_options_to_values(
@@ -609,13 +629,23 @@ impl App {
         )
         .to_string();
 
+        EffortLadder {
+            options,
+            selected,
+            subtitle,
+        }
+    }
+
+    /// `/effort`'s own selector, opened on the pair the session is on.
+    pub(super) fn open_effort_picker_for(&mut self, provider_id: &str, model: &str) -> String {
+        let ladder = self.effort_ladder_for(provider_id, model);
         self.modal = Some(AppModal::EffortPicker(EffortPickerModal {
             title: i18n::t_simple(&self.lang, "effort-picker-title").to_string(),
-            subtitle,
-            filtered_indices: (0..options.len()).collect(),
-            options,
+            subtitle: ladder.subtitle,
+            filtered_indices: (0..ladder.options.len()).collect(),
+            options: ladder.options,
             filter: String::new(),
-            selected,
+            selected: ladder.selected,
             kind: EffortPickerKind::Effort,
         }));
         self.modal_scroll = 0;

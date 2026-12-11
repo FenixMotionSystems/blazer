@@ -110,6 +110,7 @@ async fn new_with_the_model_picker_open_is_never_sent_as_text() {
         selected: 0,
         scroll: 0,
         target: PickerTarget::Active,
+        effort: None,
     }));
     enter_never_sends_new_as_text(&mut app, "ModelPicker").await;
 }

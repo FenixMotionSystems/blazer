@@ -5646,7 +5646,9 @@ impl Agent {
             model: Some(current_model),
             generation: self.generation.clone(),
             system_prompt: Some(self.system_prompt.clone()),
-            max_iterations: Some(self.config.max_iterations),
+            // A child inherits the ceiling this turn runs under: none, unless
+            // somebody asked for one (decision of 10-12).
+            max_iterations: self.config.max_iterations,
             permission_mode: Some(self.permission_mode.clone()),
             tools_blocked: self
                 .agent_definition
@@ -15489,7 +15491,7 @@ mod subagent_relay_identity_tests {
             model: model.into(),
             generation: GenerationConfig::default(),
             system_prompt: String::new(),
-            max_iterations: 10,
+            max_iterations: Some(10),
             permission_mode: PermissionMode::BypassPermissions,
             tools_blocked: Vec::new(),
             tool_mode: blazer_common::llm::ToolMode::Text,

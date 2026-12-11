@@ -616,6 +616,7 @@ model-kind-video = vídeo
 model-kind-speech = voz
 model-kind-embedding = embeddings
 model-kind-transcription = transcripción
+model-picker-effort-model = modelo
 
 # ==============================================================================
 # Input area
@@ -834,9 +835,6 @@ attach-clipboard-no-image-windows = No hay imagen en el portapapeles.
 attach-clipboard-error = No se pudo leer el portapapeles: { $error }
 attach-save-error = No se pudo guardar la imagen pegada: { $error }
 paste-empty-hint = El pegado llegó vacío. Para adjuntar la imagen del portapapeles usa Alt+V (Windows Terminal y VS Code se quedan Ctrl+V).
-paste-chip-lines = [Pegado { $lines } líneas]
-paste-chip-chars = [Pegado { $chars } caracteres]
-paste-chip-hint = Pegado largo resumido en un chip: pega el mismo texto otra vez para verlo entero.
 image-paste-terminal-hint = La terminal se queda Ctrl+V para su propio pegado ({ $terminal }). Usa Alt+V para la imagen, arrastra el fichero a esta ventana o /attach <ruta>.
 image-paste-ssh-hint = Esta sesión va por SSH: el portapapeles es el de la máquina remota. Arrastra el fichero a esta ventana o usa /attach <ruta>.
 attach-not-supported = /attach no está soportado en este sistema operativo.
@@ -2541,6 +2539,8 @@ picker-hint-activate = activar
 picker-hint-enable = activar/desactivar
 picker-hint-delete-twice = borrar ×2
 picker-hint-mark = marcar
+picker-hint-one-click = 1 clic
+picker-hint-two-clicks = 2 clics
 picker-hint-approve = aprobar
 picker-hint-reject = rechazar
 picker-hint-exit = salir

@@ -13,6 +13,16 @@ use crate::tui::modals::AppModal;
 impl App {
     /// Close the modal in front, one step at a time.
     pub(super) fn close_modal_from_the_key(&mut self) {
+        // The model picker's effort step is a page of that selector, not a
+        // screen of its own: Esc goes back to the model list with the model
+        // already applied, and only the next Esc closes the picker (lote 191,
+        // decision 7).
+        if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+            if modal.effort.take().is_some() {
+                modal.scroll = 0;
+                return;
+            }
+        }
         // Check if ProviderPicker has api_key_step open (dismiss step only)
         let was_api_step =
             if let Some(AppModal::ProviderPicker(m)) = self.modal.as_mut() {

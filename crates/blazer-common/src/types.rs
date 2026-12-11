@@ -123,7 +123,8 @@ impl Default for AgentConfig {
             server_url: "ws://localhost:8080".into(),
             model_name: "april-v1.6".into(),
             default_mode: "rust_embedded".into(),
-            max_context_tokens: 16384,
+            // Same default window as everywhere else (decision of 10-12).
+            max_context_tokens: crate::llm::DEFAULT_CONTEXT_WINDOW_TOKENS as usize,
         }
     }
 }

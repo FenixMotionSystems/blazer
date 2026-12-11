@@ -49,8 +49,8 @@ typing waits about two seconds after your last key, and `F2` ends the wait. Ente
 that arrives in that window is yours, not an approval.
 
 **`Ctrl+S` parks the message**, Claude Code's `chat:stash`: what is in the box
-goes aside whole — the cursor where it was, the images and the cited files, the
-chips of the long pastes — and the box is empty for the next thought. The
+goes aside whole — the cursor where it was, the images and the cited files —
+and the box is empty for the next thought. The
 message you send instead leaves, and the parked one comes back on its own, with
 its cursor. One slot per session: `Ctrl+S` on an empty box brings it back early,
 and parking a second message replaces the first and says so. The composer's
@@ -164,12 +164,21 @@ Some modals have keys of their own, and their footer says which: `Ctrl+R`
 renames and `Ctrl+D` deletes in `/sessions`, `Ctrl+E` runs the highlighted
 order in `/help`, `Ctrl+K` edits the provider's key in the provider picker.
 
+The model picker asks two questions without closing. `Enter` on a model applies
+it and the same box switches to its reasoning ladder: `↑↓` walk it, `Enter`
+sets the level and closes, and `Esc` steps back to the models with the model
+still applied. A model with a single rung — `Auto` and nothing else, which is
+what a model nobody describes gets — skips the second question. A click marks a
+row and leaves the picker open; a second click on the same row applies it, so a
+model can be looked at before it is committed to.
+
 ## Mouse
 
 | Action | What it does |
 |---|---|
 | Wheel | Scrolls whatever is under the pointer: the transcript, a picker's list, a sub-agent panel |
 | Click | On a tool call, opens its result; on a thinking block, folds it; on a skill proposal, saves or drops it; on an attached file, previews it |
+| Click on a model row | Marks it and leaves the picker open; a second click on the same row applies it, the same as `Enter` |
 | Click outside a modal | The same as `Esc` |
 | Click on a sub-agent header | Gives that pane the keyboard |
 | Drag | Selects text in the transcript; releasing copies it |
@@ -196,11 +205,10 @@ empty paste looks at the clipboard for a picture.
   the clipboard never answers it says so and stops waiting instead of
   swallowing the keyboard. A message therefore never leaves without the image
   the person had just pasted.
-- **A long paste is folded.** More than ten lines, or more than a thousand
-  characters, becomes a chip in the box — `[Pasted 120 lines]` — with the text
-  kept beside it, and a notice saying so. Paste the same text again with the
-  cursor right after the chip and it unfolds. The model always receives the
-  text, never the chip.
+- **A long paste is text.** Whatever its size, a paste lands in the box whole —
+  a page-long log included — and it is edited, selected and undone like a
+  sentence typed by hand; the box scrolls it. What was pasted is what the model
+  receives. Images are the exception: they become attachments.
 - **Attachments are files, not text.** Images, audio and video, up to 36 MB,
   because the file travels whole inside the request. What is attached shows as
   a chip above the composer with its name; clicking it previews an image or
@@ -210,8 +218,8 @@ empty paste looks at the clipboard for a picture.
   multiplexer that drops it — sends what was pasted as a burst of very fast key
   presses, and so does a file dropped on the window. The burst is held back and
   released as a single paste, so it appears at once instead of letter by letter,
-  a dropped video becomes `[Video 1]` like on Linux, a long one becomes one
-  chip, and Enter inside it is a line break. Typing is untouched: a hand does
+  a dropped video becomes `[Video 1]` like on Linux, a long one arrives whole,
+  and Enter inside it is a line break. Typing is untouched: a hand does
   not type under 8 ms apart. A burst whose characters never reached the composer
   — a modal owns the keyboard, an approval is on screen — is typed out key by
   key as it always was.

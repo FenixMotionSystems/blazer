@@ -694,9 +694,8 @@ impl App {
 
         // Take the box out before putting the next item in it, and send it to
         // the back of the queue so Ctrl+T can walk the whole queue without
-        // losing the draft. Images travel with their text, and a chip becomes
-        // the paste it stands for: the queue is text for the model.
-        self.expand_collapsed_pastes();
+        // losing the draft. Images travel with their text: the queue is text
+        // for the model.
         let (draft_text, draft_images, draft_citations) = match self.active_session_mut() {
             Some(session) => (
                 std::mem::take(&mut session.input),

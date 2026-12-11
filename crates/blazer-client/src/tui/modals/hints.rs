@@ -132,6 +132,10 @@ pub mod label {
     pub const ENABLE: &str = "picker-hint-enable";
     pub const DELETE_TWICE: &str = "picker-hint-delete-twice";
     pub const MARK: &str = "picker-hint-mark";
+    /// A key whose name is a word, and the words this modal needed first: a
+    /// click marks a row, a second click applies it (lote 191, decision 7).
+    pub const ONE_CLICK: &str = "picker-hint-one-click";
+    pub const TWO_CLICKS: &str = "picker-hint-two-clicks";
     pub const APPROVE: &str = "picker-hint-approve";
     pub const REJECT: &str = "picker-hint-reject";
     pub const EXIT: &str = "picker-hint-exit";
@@ -176,6 +180,8 @@ pub mod label {
         ENABLE,
         DELETE_TWICE,
         MARK,
+        ONE_CLICK,
+        TWO_CLICKS,
         APPROVE,
         REJECT,
         EXIT,

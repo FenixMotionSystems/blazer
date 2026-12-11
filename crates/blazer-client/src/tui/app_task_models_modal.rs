@@ -415,6 +415,7 @@ impl App {
             selected: 0,
             scroll: 0,
             target: PickerTarget::TaskRow,
+            effort: None,
         }));
         self.modal_scroll = 0;
         true
@@ -1579,6 +1580,7 @@ mod task_row_picker_tests {
             selected: 0,
             scroll: 0,
             target: crate::tui::modals::PickerTarget::Active,
+            effort: None,
         }));
 
         assert!(!app.return_to_task_models_from_picker());

@@ -72,8 +72,9 @@ export const I18N = {
     untypedModelBadge: 'tipo desconocido',
     servedModelMissing: 'El modelo activo «{model}» no lo sirve este proveedor: sirve {served}. Elígelo en la lista y pulsa Aplicar, o arréglalo en los ajustes del proveedor.',
     // 08-12: Ember compactó la conversación tras un «hola». Nadie declaraba su
-    // ventana, así que se usaba la del proveedor por defecto (16 384) y se
-    // compactó en silencio. El selector de modelos lo dice ahora.
+    // ventana, así que se usaba la del proveedor por defecto y se compactó en
+    // silencio. El selector de modelos lo dice ahora. Esa ventana por defecto
+    // son 32k desde la decisión del 10-12 (antes 16 384).
     contextUnknownTitle: 'ventana de contexto desconocida',
     contextUnknownNotice: 'Nadie dice la ventana de contexto de «{model}»: se usan {tokens} tokens por defecto, así que la conversación se compactará mucho antes de lo que cabría. Ponla en Ajustes → Routing → Datos del modelo.',
     chatModeHint: 'Lo que el servidor aplica a los siguientes turnos de esta conversación. Empieza en «auto» —la jaula del runner es la que contiene lo que corre dentro— y lo que elijas se recuerda en este navegador.',

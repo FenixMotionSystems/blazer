@@ -354,6 +354,7 @@ impl App {
             selected: 0,
             scroll: 0,
             target: super::modals::PickerTarget::Active,
+            effort: None,
         };
         // Only what this selector serves is offered, so the highlight starts
         // where the current model is IN THAT LIST — the model in force may be
@@ -719,6 +720,15 @@ impl App {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
+        // In the effort step the same two arrows walk the ladder.
+        if let Some(step) = modal.effort.as_mut() {
+            if step.options.is_empty() {
+                return true;
+            }
+            let len = step.options.len() as isize;
+            step.selected = (step.selected as isize + delta).clamp(0, len - 1) as usize;
+            return true;
+        }
         if modal.filtered_indices.is_empty() {
             return true;
         }
@@ -736,6 +746,9 @@ impl App {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
+        if modal.effort.is_some() {
+            return true;
+        }
         if edit_filter(&mut modal.filter, FilterEdit::DeleteWord) {
             Self::refilter_model_picker(modal);
             show_first_match(&mut modal.selected, &mut modal.scroll);
@@ -747,6 +760,14 @@ impl App {
         let Some(AppModal::ModelPicker(_)) = self.modal.as_ref() else {
             return false;
         };
+        // Second step (lote 191, decision 7): the model is already the
+        // session's, so this Enter is about its effort and closes the selector.
+        if matches!(
+            self.modal.as_ref(),
+            Some(AppModal::ModelPicker(modal)) if modal.effort.is_some()
+        ) {
+            return self.apply_model_picker_effort();
+        }
         // Borrowed by a `/models` row: the choice fills that row and comes
         // back, instead of switching the session's active model.
         let task_row = matches!(
@@ -778,11 +799,10 @@ impl App {
             return true;
         };
 
-        self.close_modal();
         let message = self.set_model_for_current_connection(&model);
         self.push_system_message(message);
 
-        // Opencode-style follow-up: right after picking a model, prompt for that
+        // Opencode-style follow-up: right after picking a model, ask for that
         // model's reasoning effort instead of leaving it as a separate `/effort`.
         //
         // This used to be server-mode only, on the grounds that a direct
@@ -802,10 +822,56 @@ impl App {
         // nothing to wait for; a refused change never reaches here with the model
         // in place, and is skipped below.
         let (provider_id, active_model) = self.active_provider_and_model();
-        if active_model == model {
-            let hint = self.open_effort_picker_for(&provider_id, &model);
-            self.push_system_message(hint);
+        if active_model != model {
+            // A refused change is not a model: the notice above says why, and
+            // there is no ladder to ask about. The selector closes as it did.
+            self.close_modal();
+            return true;
         }
+
+        // Since lote 191 (decision 7) the ladder is the picker's own second
+        // page: the model is marked, its effort is chosen with the same keys,
+        // and no selector closes so another can open.
+        let ladder = self.effort_ladder_for(&provider_id, &model);
+        // One row is «Default» and nothing else — MiniMax, or any model nobody
+        // describes. A page holding a single «Auto» asks nothing, so the
+        // selector closes instead of teaching a key that changes nothing.
+        if ladder.options.len() < 2 {
+            self.close_modal();
+            return true;
+        }
+        if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+            modal.effort = Some(ModelPickerEffortStep {
+                provider_id,
+                model,
+                subtitle: ladder.subtitle,
+                options: ladder.options,
+                selected: ladder.selected,
+            });
+            modal.scroll = 0;
+        }
+        true
+    }
+
+    /// Enter (or a click) in the picker's effort step: the level becomes the
+    /// pair's and the selector closes.
+    ///
+    /// The level is written by the same function `/effort` uses, so a level
+    /// chosen here reads and reports exactly like one chosen by the order.
+    fn apply_model_picker_effort(&mut self) -> bool {
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        let Some(step) = modal.effort.as_ref() else {
+            return false;
+        };
+        let Some(option) = step.options.get(step.selected) else {
+            return false;
+        };
+        let value = option.value.clone();
+        self.close_modal();
+        let message = self.set_reasoning_effort_for_current_connection(value.as_deref());
+        self.push_system_message(message);
         true
     }
 }
@@ -1192,11 +1258,19 @@ mod tests {
             Some("inkling-2-mini"),
             "the session moved and the server did not"
         );
-        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
-            panic!("choosing a model must ask for its effort next");
+        // The ladder is the picker's own second step (lote 191): the model is
+        // applied and the person chooses its effort without the selector
+        // closing and another one opening.
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker stays open for its effort step");
         };
-        let values: Vec<Option<&str>> = modal.options.iter().map(|o| o.value.as_deref()).collect();
+        let step = modal
+            .effort
+            .as_ref()
+            .expect("choosing a model shows its ladder next");
+        let values: Vec<Option<&str>> = step.options.iter().map(|o| o.value.as_deref()).collect();
         assert_eq!(values, vec![None, Some("low"), Some("max")]);
+        assert_eq!(step.model, "inkling-2-mini");
     }
 
     /// The effort prompt follows the model in server mode too, on the
@@ -1246,8 +1320,77 @@ mod tests {
         app.confirm_model_picker().await;
 
         assert!(
-            matches!(app.modal.as_ref(), Some(AppModal::EffortPicker(_))),
+            matches!(
+                app.modal.as_ref(),
+                Some(AppModal::ModelPicker(modal)) if modal.effort.is_some()
+            ),
             "picking a model must ask for its effort next, not drop the person back in the chat"
+        );
+    }
+
+    /// The effort step keeps the keyboard the picker already had: ↑↓ walk the
+    /// ladder, Enter applies the level and closes, Esc steps back to the model
+    /// list with the model still applied (lote 191).
+    #[tokio::test]
+    async fn the_effort_step_applies_the_level_and_esc_goes_back_to_the_models() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "server-model",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "server-model",
+                    "models": ["server-model", "inkling-2-mini"],
+                    "modelEffortValues": {"inkling-2-mini": ["low", "max"]}
+                }]
+            }))
+            .unwrap(),
+        );
+        app.set_focused_session_pair(Some("local".into()), Some("server-model".into()))
+            .unwrap();
+        app.open_model_picker_modal(
+            "Modelos",
+            "local",
+            vec!["server-model".into(), "inkling-2-mini".into()],
+            Some("inkling-2-mini".into()),
+        );
+        app.confirm_model_picker().await;
+
+        // Esc drops the step and leaves the picker open, on the models again.
+        app.close_modal_from_the_key();
+        assert!(
+            matches!(app.modal.as_ref(), Some(AppModal::ModelPicker(modal)) if modal.effort.is_none()),
+            "Esc steps back to the list instead of closing the picker"
+        );
+
+        // Enter on the model applies it again (same model, no new notice) and
+        // the step comes back; then the level is what closes it.
+        app.confirm_model_picker().await;
+        assert!(
+            matches!(app.modal.as_ref(), Some(AppModal::ModelPicker(modal)) if modal.effort.is_some()),
+            "the ladder is back"
+        );
+        assert!(
+            app.move_model_picker_selection(2),
+            "the arrows walk the ladder"
+        );
+        let enter = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter);
+        assert!(app.handle_modal_enter(enter).await);
+
+        assert!(app.modal.is_none(), "choosing the level closes the picker");
+        assert_eq!(
+            app.connection_snapshot.reasoning_effort.as_deref(),
+            Some("max"),
+            "and the level is the one written for the pair"
         );
     }
 

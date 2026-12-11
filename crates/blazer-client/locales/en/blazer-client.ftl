@@ -617,6 +617,7 @@ model-kind-video = video
 model-kind-speech = voice
 model-kind-embedding = embeddings
 model-kind-transcription = transcription
+model-picker-effort-model = model
 
 # ==============================================================================
 # Input area
@@ -835,9 +836,6 @@ attach-clipboard-no-image-windows = No image in the clipboard.
 attach-clipboard-error = Could not read the clipboard: { $error }
 attach-save-error = Could not save the pasted image: { $error }
 paste-empty-hint = The paste arrived empty. To attach the clipboard image use Alt+V (Windows Terminal and VS Code keep Ctrl+V for themselves).
-paste-chip-lines = [Pasted { $lines } lines]
-paste-chip-chars = [Pasted { $chars } characters]
-paste-chip-hint = Long paste folded into a chip: paste the same text again to see it in full.
 image-paste-terminal-hint = The terminal keeps Ctrl+V for its own paste ({ $terminal }). Use Alt+V for the image, drag the image file into this window, or /attach <path>.
 image-paste-ssh-hint = This session runs over SSH: the clipboard is the remote machine's. Drag the image file into this window or use /attach <path>.
 attach-not-supported = /attach is not supported on this operating system.
@@ -2541,6 +2539,8 @@ picker-hint-activate = activate
 picker-hint-enable = turn on/off
 picker-hint-delete-twice = delete ×2
 picker-hint-mark = mark
+picker-hint-one-click = 1 click
+picker-hint-two-clicks = 2 clicks
 picker-hint-approve = approve
 picker-hint-reject = reject
 picker-hint-exit = exit

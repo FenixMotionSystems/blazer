@@ -251,6 +251,9 @@ impl App {
         self.modal = None;
         self.modal_scroll = 0;
         self.modal_rendered_area = None;
+        // The marked model row went with the selector: reopening it must not
+        // read the old click as half of a double click.
+        self.last_model_click = None;
         // A borrowed picker closed by anything other than its own keys leaves
         // nothing to return to: drop the `/models` it was standing in for.
         self.parked_task_models = None;

@@ -419,6 +419,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             target: crate::tui::modals::PickerTarget::Active,
+            effort: None,
         }));
         let theme = Theme::default();
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
