@@ -1553,9 +1553,13 @@ impl App {
     /// the person would be left with is a session where every turn fails
     /// against an endpoint nobody signed up for.
     fn is_the_last_provider_on(&self, row: &ProviderPickerEntry) -> bool {
-        let cwd = std::env::current_dir().ok();
+        // No anchor: the question is about *this machine's* setup, which is the
+        // file the switch edits plus the keys `/key` wrote. A `providers.json`
+        // in a folder up the tree belongs to that folder, not to the picker, and
+        // reading it here would count a project's declaration as a provider this
+        // screen can turn back on.
         let namespaces = auth_lookup_namespaces(Some("tui"));
-        let another = blazer_common::llm::load_keyed_provider_catalog(cwd.as_deref(), &namespaces)
+        let another = blazer_common::llm::load_keyed_provider_catalog(None, &namespaces)
             .iter()
             .any(|provider| provider.id != row.provider_id);
         if another {
@@ -2216,6 +2220,47 @@ mod tests {
         assert!(!picker(&app).is_disabled("moonshot"));
     }
 
+    /// Every provider env key the catalogue declares, taken away for as long as
+    /// the guard lives.
+    ///
+    /// `entry_has_available_key` counts a variable that is set as a provider
+    /// this machine can dial, and those variables are process-global: another
+    /// module's test sets `FAL_KEY` and, with it, `fal` is «a provider that is
+    /// on». That is the right answer for the product and the wrong one for a
+    /// test about which rows are on, so the test puts the environment back to a
+    /// machine nobody has signed into.
+    struct NoProviderEnv {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl NoProviderEnv {
+        fn clear() -> Self {
+            let mut previous = Vec::new();
+            let catalog = blazer_common::llm::load_direct_provider_catalog_shared(None);
+            for name in catalog
+                .iter()
+                .filter_map(|entry| entry.api_key_env.as_deref())
+                .collect::<std::collections::BTreeSet<_>>()
+            {
+                let name: &'static str = Box::leak(name.to_string().into_boxed_str());
+                previous.push((name, std::env::var_os(name)));
+                std::env::remove_var(name);
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for NoProviderEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.previous.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
     /// Lote 205 (decision 15.1): the terminal refuses to switch off the last
     /// provider it could dial, with the way out the server gives — «añade otro,
     /// o bórralo» — instead of leaving every later turn on an endpoint with no
@@ -2223,6 +2268,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn ctrl_e_refuses_to_switch_off_the_last_provider_that_is_on() {
         let _files = home_with_one_provider_off();
+        // The store decides too: a real key for another provider would be
+        // «another provider that is on», and this test is about the rows.
+        let _auth = crate::tui::test_env::AuthFileGuard::empty();
+        let _env = NoProviderEnv::clear();
         let mut app = direct_app_on_moonshot();
         app.lang = i18n::lang_es();
         app.open_provider_picker();

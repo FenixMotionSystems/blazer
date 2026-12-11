@@ -581,7 +581,7 @@ mod tests {
         let report = app.month_report(&[approximate], "2026-10");
         assert!(report.contains("aproximado"), "{report}");
         assert!(
-            !report.contains("es un máximo"),
+            !report.contains("el proveedor no dijo cuánto"),
             "it does not claim a ceiling it is not: {report}"
         );
 

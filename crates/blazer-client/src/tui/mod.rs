@@ -237,6 +237,54 @@ pub(crate) mod test_env {
             }
         }
     }
+
+    /// The lock over `BLAZER_AUTH_FILE`, taken by every test that points the
+    /// credential store somewhere of its own. Its own lock and not the home one:
+    /// a test that wants both guards would deadlock on a non-reentrant mutex.
+    pub(crate) fn auth_file_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A credential store of this test's own, pointed at through
+    /// `BLAZER_AUTH_FILE` for as long as the guard lives.
+    ///
+    /// `HomeGuard` is not enough: two modules of this crate move `HOME` with a
+    /// guard of their own, outside the shared lock, so a test that reads the
+    /// store can find the real one — with the real person's provider keys in it
+    /// — for a window of a few milliseconds. That window made a provider-picker
+    /// test see «another provider that is on» on a machine with keys and pass on
+    /// one without. The variable wins over the home, so the answer stops
+    /// depending on who else is running.
+    pub(crate) struct AuthFileGuard {
+        _lock: MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl AuthFileGuard {
+        pub(crate) fn empty() -> Self {
+            let lock = auth_file_lock();
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("auth.json");
+            let previous = std::env::var_os("BLAZER_AUTH_FILE");
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
+            Self {
+                _lock: lock,
+                _dir: dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for AuthFileGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(previous) => std::env::set_var("BLAZER_AUTH_FILE", previous),
+                None => std::env::remove_var("BLAZER_AUTH_FILE"),
+            }
+        }
+    }
 }
 
 mod app_mcp_client;

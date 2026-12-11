@@ -1867,8 +1867,15 @@ mod chatgpt_expired_tests {
 
     /// A `client.toml` whose direct connection is the ChatGPT account, and a
     /// stored credential that expired `minutes_from_now` minutes from now.
-    fn a_linked_account(minutes_from_now: i64) -> crate::tui::test_env::HomeGuard {
+    fn a_linked_account(minutes_from_now: i64) -> (
+        crate::tui::test_env::HomeGuard,
+        crate::tui::test_env::AuthFileGuard,
+    ) {
         let home = crate::tui::test_env::HomeGuard::new();
+        // The store of this test's own: `HOME` alone is not enough while another
+        // module of this binary moves it, and a test must never write into the
+        // person's real credentials.
+        let auth = crate::tui::test_env::AuthFileGuard::empty();
         let mut store = AuthStore::load().expect("a credential store");
         store.set_oauth_token(
             "tui",
@@ -1891,7 +1898,7 @@ mod chatgpt_expired_tests {
         connection.provider = Some("chatgpt".into());
         config.connection = Some(connection);
         App::save_client_toml(&path, &config).expect("the config is written");
-        home
+        (home, auth)
     }
 
     fn toasts(app: &App) -> Vec<String> {
@@ -1900,7 +1907,7 @@ mod chatgpt_expired_tests {
 
     #[test]
     fn an_expired_session_says_how_to_link_it_again() {
-        let _home = a_linked_account(-2);
+        let _files = a_linked_account(-2);
         let mut app = App::default();
         app.connection_snapshot.mode = Some("direct".into());
         app.connection_snapshot.provider = Some("chatgpt".into());
@@ -1928,7 +1935,7 @@ mod chatgpt_expired_tests {
     /// gets a 401 is a key problem, and the key notice is the useful answer.
     #[test]
     fn a_live_account_that_is_refused_keeps_the_key_notice() {
-        let _home = a_linked_account(60);
+        let _files = a_linked_account(60);
         let mut app = App::default();
         app.connection_snapshot.mode = Some("direct".into());
         app.connection_snapshot.provider = Some("chatgpt".into());
