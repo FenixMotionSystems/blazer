@@ -810,6 +810,8 @@ export const I18N = {
     passwordTooShort: 'La contraseña nueva necesita al menos 8 caracteres.',
     currentPasswordWrong: 'La contraseña actual no es esa.',
     logOut: 'Cerrar sesión',
+    stoppedWhileAwaitingApproval:
+      'Lo paraste mientras esperaba tu permiso: «{tool}» no se ejecutó.',
     apiKeys: 'API keys',
     longLivedTokens: 'Tokens de larga duración para clientes (CLI, scripts, otros servers).',
     copyKeyNow: 'Copia esta key ahora. No se mostrará de nuevo.',
@@ -2138,6 +2140,8 @@ export const I18N = {
     passwordChanged: 'Password changed.',
     passwordMismatch: 'The two new passwords do not match.',
     passwordTooShort: 'The new password needs at least 8 characters.',
+    stoppedWhileAwaitingApproval:
+      'You stopped it while it was waiting for your permission: «{tool}» did not run.',
     currentPasswordWrong: 'The current password is not that one.',
     copy: 'Copy',
     done: 'Done',

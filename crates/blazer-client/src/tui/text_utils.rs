@@ -18,6 +18,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::ToolRequest { .. } => "ToolRequest",
         AgentMessage::ToolNotRun { .. } => "ToolNotRun",
         AgentMessage::TurnStopped { .. } => "TurnStopped",
+        AgentMessage::StoppedWhileAwaitingApproval { .. } => "StoppedWhileAwaitingApproval",
         AgentMessage::ProviderStallRetry { .. } => "ProviderStallRetry",
         AgentMessage::ProviderWait { .. } => "ProviderWait",
         AgentMessage::ToolCallPending { .. } => "ToolCallPending",

@@ -22,6 +22,10 @@ pub(crate) enum ToolApprovalDecision {
     },
     /// User rejected the tool.
     Rejected,
+    /// The person stopped the turn while the question was up: a cancel, the
+    /// web's «send now», or a steer. Nothing ran and nothing failed — the card
+    /// left because the turn did, and the turn closes saying so (21.2).
+    Stopped,
 }
 
 #[async_trait]

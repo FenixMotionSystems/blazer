@@ -2490,7 +2490,9 @@ impl Agent {
         let decision = loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => {
-                    break Err(anyhow::anyhow!("Tool execution cancelled via token"));
+                    // The turn is being stopped, not the call: the loop closes
+                    // it with the line that says who stopped it (21.2).
+                    break Ok(ToolApprovalDecision::Stopped);
                 }
                 msg = host_rx.recv() => {
                     match msg {
@@ -2524,9 +2526,7 @@ impl Agent {
                         }
                         Some(HostMessage::Cancel) => {
                             self.cancel.cancel();
-                            break Err(anyhow::anyhow!(
-                                "Tool execution cancelled while waiting for approval"
-                            ));
+                            break Ok(ToolApprovalDecision::Stopped);
                         }
                         Some(HostMessage::UserInputResponse(response)) => {
                             self.handle_user_response(response).await?;
@@ -2547,9 +2547,12 @@ impl Agent {
                             self.apply_host_permission_mode(mode);
                         }
                         Some(HostMessage::Steer { text }) => {
+                            // A steer with words is a change of direction: the
+                            // turn goes on with it. An empty one is the web's
+                            // «send now», which stops the call.
                             self.steer_pending = Some(text);
                             self.cancel.cancel();
-                            break Err(anyhow::anyhow!("Steered by user"));
+                            break Ok(ToolApprovalDecision::Stopped);
                         }
                         Some(_) => {}
                         None => {

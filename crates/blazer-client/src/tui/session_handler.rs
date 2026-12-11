@@ -1420,6 +1420,32 @@ impl App {
                 }
                 self.push_system_message_to(session_id, text);
             }
+            // The person stopped the turn while a call waited for their
+            // permission (21.2). It used to arrive as an English error —
+            // «Tool execution cancelled via token», «Steered by user» — which
+            // reads as a fault when nothing failed. Close the reply in flight
+            // first, like any stop, and say it in the reader's language.
+            AgentMessage::StoppedWhileAwaitingApproval { tool_name } => {
+                let reply_in_progress = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.content.trim().is_empty()
+                            || !stream.thinking.trim().is_empty()
+                            || !stream.tool_results.is_empty()
+                    });
+                if reply_in_progress {
+                    self.seal_streaming_message(session_id, is_active);
+                }
+                let text = i18n::t(
+                    &self.lang,
+                    "stopped-while-awaiting-approval",
+                    &[("tool", &tool_name)],
+                )
+                .to_string();
+                self.push_system_message_to(session_id, text);
+            }
             // A call the turn decided not to run. It is shown as a finished row
             // that failed with the reason. It is never a request: nothing here
             // asks for approval or runs the tool.
