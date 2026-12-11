@@ -48,7 +48,9 @@
     get canSend() { return Boolean(view?.connected); },
     get pendingQuestion() { return view?.question?.text ?? null; },
     send(text, attachments, opts) {
-      if (id) sendRemoteMessage(id, text, attachments, opts);
+      // The composer keeps what did not leave — a file while the session works
+      // — so the answer travels back to the box it came from.
+      return id ? sendRemoteMessage(id, text, attachments, opts) : false;
     },
     stop() {
       if (id) stopRemoteSession(id);

@@ -25,8 +25,14 @@ export interface ChatController {
    *  pendingQuestion if one is set). */
   /** `delivery` is which of the three kinds the message is while the agent
    *  works (lote 192): Enter queues it for the end of the turn, Ctrl+Enter is a
-   *  «ya» and Ctrl+Shift+Enter cuts the call and redirects. */
-  send(text: string, attachments?: Attachment[], opts?: { delivery?: InjectionDelivery }): void;
+   *  «ya» and Ctrl+Shift+Enter cuts the call and redirects.
+   *
+   *  `false` means the surface did NOT take the message — nothing left the
+   *  composer, and what was in it belongs back in it. A session that runs on
+   *  somebody's computer cannot carry a file mid-turn, and the file stays in
+   *  the box for the next turn instead of vanishing (lote 206, decision 7.1).
+   *  Anything else — `true`, or nothing — means it left. */
+  send(text: string, attachments?: Attachment[], opts?: { delivery?: InjectionDelivery }): boolean | void;
   /** Cancel/stop the running turn or job. */
   stop(): void;
 }

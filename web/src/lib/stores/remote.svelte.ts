@@ -347,27 +347,33 @@ function sendOrder(id: string, frame: Record<string, unknown>): boolean {
 // ── Orders the person gives from the web ───────────────────────────────────
 
 /** A message typed while following. While the session waits on a question,
- *  what is typed is the answer to it. */
-export function sendRemoteMessage(id: string, content: string, attachments: Attachment[] = [], opts: { delivery?: InjectionDelivery } = {}): void {
+ *  what is typed is the answer to it.
+ *
+ *  Answers whether the message left. `false` is the case the composer needs to
+ *  hear about: a file cannot ride an injection, so mid-turn nothing goes out and
+ *  the file waits in the box for the next turn (decision 7.1) instead of being
+ *  dropped from it. */
+export function sendRemoteMessage(id: string, content: string, attachments: Attachment[] = [], opts: { delivery?: InjectionDelivery } = {}): boolean {
   const body = content.trim();
   // A file from the phone rides inside the message: the session runs on the
   // person's computer, and the PC is what writes it into the session's assets.
   const files = attachments
     .map((attachment) => attachment.dataUrl?.trim())
     .filter((value): value is string => Boolean(value));
-  if (!body && files.length === 0) return;
+  if (!body && files.length === 0) return false;
   const view = remoteWatch.views[id];
-  if (!view) return;
+  if (!view) return false;
   if (view.question) {
     answerRemoteQuestion(id, body);
-    return;
+    return true;
   }
   if (files.length && view.state === 'working') {
-    // Mid-turn there is no message to attach to: the file waits for the next
-    // turn instead of being dropped without a word.
+    // Mid-turn there is no message to attach to, and the file must not be lost:
+    // it stays in the composer and leaves with the next turn. The notice says
+    // that, because a send that did nothing has to say why.
     const copy = copyFor(app.locale);
     pushToast({ kind: 'warning', title: copy.remoteListLabel, body: copy.remoteAttachmentsNextTurn, sticky: false });
-    return;
+    return false;
   }
   // Mid-turn, a message is an injection; idle, it starts a turn of its own. The
   // session runs on somebody's machine, and that TUI knows two injections and no
@@ -381,8 +387,9 @@ export function sendRemoteMessage(id: string, content: string, attachments: Atta
         steer: opts.delivery === 'steer',
       })
     : sendOrder(id, { type: 'message', content: body, ...(files.length ? { attachments: files } : {}) });
-  if (!sent) return;
+  if (!sent) return false;
   remoteWatch.views[id] = withUserMessage(view, body, context());
+  return true;
 }
 
 export function stopRemoteSession(id: string): void {

@@ -119,7 +119,7 @@ export const I18N = {
     remoteToolDenied: 'Rechazada',
     remoteAttachmentTooBig: 'El archivo pasa del tope de {limit} MB, así que no se ha enviado.',
     remoteAttachmentSendFailed: 'No se pudo leer el archivo.',
-    remoteAttachmentsNextTurn: 'La sesión está trabajando: el archivo se puede mandar cuando acabe el turno.',
+    remoteAttachmentsNextTurn: 'La sesión está trabajando: el archivo se queda en la caja y sale con el turno siguiente.',
     remoteConnecting: 'Conectando con el equipo…',
     // Copies of sessions on another computer: archiving, recovering, deleting
     remoteCopiesTitle: 'Copias de sesión',
@@ -1470,7 +1470,7 @@ export const I18N = {
     remoteToolDenied: 'Denied',
     remoteAttachmentTooBig: 'The file is past the {limit} MB cap, so it was not sent.',
     remoteAttachmentSendFailed: 'The file could not be read.',
-    remoteAttachmentsNextTurn: 'The session is working: the file can go with the next turn.',
+    remoteAttachmentsNextTurn: 'The session is working: the file waits in the box and goes with the next turn.',
     remoteConnecting: 'Connecting to the computer…',
     // Copies of sessions on another computer: archiving, recovering, deleting
     remoteCopiesTitle: 'Session copies',
