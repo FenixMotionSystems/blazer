@@ -446,9 +446,29 @@ where
     }
 }
 
+/// What of the keys held behind a clipboard read survives giving up on it.
+///
+/// The read of lote 138 has two endings. When the paste lands, every key comes
+/// back behind it, the Enter included. When it never lands — the clipboard
+/// stopped answering — the Enter is the one key that must not: it was typed to
+/// send a message the paste was part of, and sending it without the paste would
+/// be worse than sending nothing, because the message leaves half-written and
+/// nobody sees which half (decision of 11-12, 2.1). What was written stays in
+/// the box, with the notice of the failed paste, until the person sends it
+/// again.
+///
+/// Alt+Enter is a line break, not a send, so it still lands.
+fn survives_a_lost_paste(event: &Event) -> bool {
+    !matches!(
+        event,
+        Event::Key(key)
+            if key.code == KeyCode::Enter && key.modifiers != KeyModifiers::ALT
+    )
+}
+
 #[cfg(test)]
 mod event_pump_tests {
-    use super::{App, EventPump, PasteBurst};
+    use super::{survives_a_lost_paste, App, EventPump, PasteBurst, StampedEvent};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use futures::stream;
     use std::time::{Duration, Instant};
@@ -561,6 +581,53 @@ mod event_pump_tests {
             "their own instants travel with them"
         );
         assert!(pump.next().await.is_none(), "nothing was duplicated");
+    }
+
+    /// The other ending of the wait of lote 138 (decision of 11-12, 2.1): the
+    /// clipboard never answers, so the paste never lands. The Enter that was
+    /// waiting behind it must not send the message on its own — it was typed to
+    /// send a message the paste was part of, and that message does not exist —
+    /// while everything else the person pressed comes back, in order.
+    #[tokio::test]
+    async fn the_enter_held_behind_a_lost_paste_never_sends() {
+        let mut pump = EventPump::new(waiting(vec![ch('a'), enter(), ch('c')]));
+        let held: Vec<_> = vec![pump.next().await.unwrap(), pump.next().await.unwrap()];
+
+        // The read was given up on: what goes back is what survives it.
+        let back: Vec<_> = held
+            .iter()
+            .filter(|held| survives_a_lost_paste(&held.event))
+            .map(|held| StampedEvent {
+                event: held.event.clone(),
+                arrived_at: held.arrived_at,
+            })
+            .collect();
+        assert_eq!(back.len(), 1, "the Enter is the one that does not come back");
+        pump.requeue_front(back.into_iter());
+
+        let first = pump.next().await.expect("the letter typed before it");
+        assert_eq!(as_key(first.event).code, KeyCode::Char('a'));
+        let next = pump.next().await.expect("the letter typed after it");
+        assert_eq!(
+            as_key(next.event).code,
+            KeyCode::Char('c'),
+            "no Enter between them: nothing was sent"
+        );
+        assert!(pump.next().await.is_none());
+    }
+
+    /// Only the Enter goes: a bracketed paste or a letter held behind the read
+    /// still lands, and so does an Alt+Enter, which is a line break, not a send.
+    #[test]
+    fn only_the_enter_of_a_lost_paste_is_dropped() {
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let alt_enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        let letter = ch('x');
+        let bracketed = Event::Paste("hola".to_string());
+        assert!(!survives_a_lost_paste(&enter));
+        assert!(survives_a_lost_paste(&alt_enter));
+        assert!(survives_a_lost_paste(&letter));
+        assert!(survives_a_lost_paste(&bracketed));
     }
 
     #[tokio::test]
@@ -1239,7 +1306,14 @@ where
             if paste_desk.waited(now) >= paste::PASTE_GIVE_UP_AFTER {
                 paste_desk.give_up();
                 app.paste_gave_up();
-                give_back.extend(held_events.drain(..));
+                // The Enter that was waiting behind the read sends nothing (see
+                // `survives_a_lost_paste`): what the person wrote stays in the
+                // box instead of leaving without the paste it was typed for.
+                give_back.extend(
+                    held_events
+                        .drain(..)
+                        .filter(|held| survives_a_lost_paste(&held.event)),
+                );
                 needs_redraw = true;
             }
         }

@@ -410,7 +410,10 @@ impl App {
 
     /// The read did not come back. Say so — a paste that never arrives is worse
     /// than one that fails, because the keyboard waited behind it — and stop
-    /// waiting so the composer works again.
+    /// waiting so the composer works again. The Enter that was waiting behind
+    /// the read is the one key the loop does not give back (see
+    /// `survives_a_lost_paste`): the message it would have sent is missing what
+    /// the paste was bringing, so it stays in the box.
     pub(super) fn paste_gave_up(&mut self) {
         self.paste_landed();
         self.toasts.push(

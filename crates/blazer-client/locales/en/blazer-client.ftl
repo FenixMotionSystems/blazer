@@ -201,9 +201,10 @@ clipboard-copied = Copied
 clipboard-copy-failed = Could not copy
 # Lot 138: reading the clipboard can take a while (a large image, a `wl-paste`
 # starting up); past 300 ms the composer says what it is doing, and if the read
-# never comes back it says so and stops waiting.
+# never comes back it says so and stops waiting. Lot 205: giving up takes the
+# Enter that was waiting behind it — what was written stays in the box.
 paste-in-progress = Pasting…
-paste-gave-up = The paste never arrived: the clipboard did not answer. Try again.
+paste-gave-up = The paste never arrived: the clipboard did not answer. What you wrote is still in the box and nothing was sent.
 
 # ==============================================================================
 # ChatGPT link (app_chatgpt_modal.rs)
