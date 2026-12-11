@@ -166,9 +166,10 @@ impl Demand {
 /// The demands each server's person has already said yes to, kept in one small
 /// file next to the rest of Blazer's configuration.
 ///
-/// It is a record of consent, not a cache: it is written when a connector is
-/// first seen and each time a person says yes again, and it is read to answer
-/// one question — does this connector ask for more than it did then?
+/// It is a record of consent, not a cache: it is written when a person says yes
+/// — switching the connector on, or accepting what an update asks — and never
+/// just because a connector was seen. It is read to answer one question: does
+/// this connector ask for more than it did when they said yes?
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
     #[serde(default)]

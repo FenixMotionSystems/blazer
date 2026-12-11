@@ -144,6 +144,11 @@ fn switched_on(mgr: McpConnectionManager) -> SwitchedOn {
         .save_to(&path)
         .expect("a test can write its switches");
     mgr.set_connectors_path(Some(path.clone()));
+    // The yes a switched-on connector carries is a file too, and it belongs to
+    // this manager and no one else: a connector switched on now writes what it
+    // asks (decision of 11-12, question 24.3), and two tests sharing one file
+    // would read each other's cards and park a connector nobody asked about.
+    mgr.set_acceptance_path(Some(dir.path().join("connector-cards.json")));
     SwitchedOn {
         manager: Arc::new(mgr),
         switches: path,
@@ -502,7 +507,7 @@ async fn disconnecting_ends_the_server_and_what_it_started() {
     let pids = read_pids(&pid_file).await;
     assert!(pids.iter().all(|pid| is_alive(*pid)));
 
-    mgr.disconnect("tree").await;
+    mgr.disconnect("tree").await.unwrap();
 
     wait_for("the process tree to end", Duration::from_secs(3), || {
         // A zombie still answers to signal 0, so look at what state it is in.
@@ -561,7 +566,7 @@ async fn the_tool_list_follows_the_servers() {
         tools[0].input_schema
     );
 
-    mgr.disconnect("listed").await;
+    mgr.disconnect("listed").await.unwrap();
     assert!(mgr.live_mcp_tools().unwrap().is_empty());
 }
 
@@ -1185,7 +1190,9 @@ fn card_server(version: &str, always_ask: &str) -> McpServerConfig {
 // Design of 01-12, §3.4, lote 6 task 2: an update that asks for more turns the
 // connector off and asks again, and a person's yes turns it back on. The
 // comparison is of what the connector asks — its card and its tools' hints —
-// not of the card alone.
+// not of the card alone. Decision of 11-12, question 24.3: the yes that the
+// switch carries is written down, so a version that asks more is parked
+// instead of becoming the next starting point.
 #[tokio::test]
 async fn a_new_version_that_asks_more_turns_the_connector_off_until_the_person_says_yes() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1196,6 +1203,12 @@ async fn a_new_version_that_asks_more_turns_the_connector_off_until_the_person_s
     )]);
     mgr.set_acceptance_path(Some(cards.clone()));
     mgr.connect("correo").await.unwrap();
+
+    // The connector is on, so the person's yes is the one written down: what
+    // it asks today is what the next version will be compared with.
+    let yes = std::fs::read_to_string(&cards).expect("the yes of the switch is written");
+    assert!(yes.contains("0.1.0"), "the version said yes to: {yes}");
+    assert!(yes.contains("leer"), "and what its tools claim: {yes}");
 
     let listed = |mgr: &McpConnectionManager| {
         mgr.live_mcp_tools()
@@ -1229,7 +1242,6 @@ async fn a_new_version_that_asks_more_turns_the_connector_off_until_the_person_s
     assert!(refused.contains("asks for more"), "{refused}");
     assert!(refused.contains("leer"), "{refused}");
     assert!(refused.contains("/extras correo on"), "{refused}");
-    assert!(!cards.exists(), "a sighting is not a consent: nothing written");
 
     // The person says yes again, in the Connectors screen or in /extras.
     mgr.accept("correo").unwrap();
@@ -1360,5 +1372,94 @@ async fn a_connector_nobody_switched_on_is_off() {
     assert!(
         mgr.live_mcp_tools().unwrap_or_default().is_empty(),
         "a new connector is born switched off"
+    );
+}
+
+// Decision of 11-12, question 24.1: `/mcp disconnect` is not a pause that
+// forgets. It turns the connector off the way the switch does — the file says
+// so, so the next start does not bring it back — and `/mcp restart` is the way
+// back on.
+#[tokio::test]
+async fn a_disconnect_is_remembered_and_a_restart_switches_it_back_on() {
+    let mgr = manager(vec![script_config(
+        "standin",
+        stand_in_server(ANSWERS_THE_CALL),
+    )]);
+    let switches = mgr.switches_path().to_path_buf();
+    mgr.connect("standin").await.unwrap();
+    assert!(is_connected(&mgr, "standin"));
+    assert!(
+        blazer_common::connectors::ConnectorsConfig::load_from(&switches).is_mcp_enabled("standin"),
+        "the test starts from a connector that is on"
+    );
+
+    mgr.disconnect("standin")
+        .await
+        .expect("the switch is written");
+
+    assert!(
+        !is_connected(&mgr, "standin"),
+        "disconnecting closes the connection"
+    );
+    let saved = blazer_common::connectors::ConnectorsConfig::load_from(&switches);
+    assert!(
+        !saved.is_mcp_enabled("standin"),
+        "a disconnect is the switch off, remembered: {saved:?}"
+    );
+    assert!(
+        mgr.live_mcp_tools().unwrap_or_default().is_empty(),
+        "and the agent is not offered what is off"
+    );
+
+    // A new process reads the same file: what was disconnected stays off.
+    let tomorrow = McpConnectionManager::new(HashMap::from([script_config(
+        "standin",
+        stand_in_server(ANSWERS_THE_CALL),
+    )]));
+    tomorrow.set_connectors_path(Some(switches.clone()));
+    assert!(
+        !tomorrow.is_switched_on("standin"),
+        "the file is what remembers"
+    );
+
+    // `/mcp restart` is the way back: the switch on again, and connected.
+    mgr.restart("standin").await.expect("it comes back");
+    assert!(is_connected(&mgr, "standin"));
+    let saved = blazer_common::connectors::ConnectorsConfig::load_from(&switches);
+    assert!(
+        saved.is_mcp_enabled("standin"),
+        "a restart is the switch back on: {saved:?}"
+    );
+    assert!(
+        mgr.live_mcp_tools()
+            .unwrap_or_default()
+            .iter()
+            .any(|tool| tool.tool_name == "echo"),
+        "and the connector is offered again"
+    );
+}
+
+// The other half of question 24.3: a connector nobody switched on is seen at
+// every start and still not consented to. Writing the sighting would make its
+// card the yes, which is exactly what the switch is for.
+#[tokio::test]
+async fn a_connector_that_is_off_is_seen_and_not_consented_to() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let switches = dir.path().join("connectors.json");
+    std::fs::write(&switches, r#"{"enabled":{},"mcp":{}}"#).unwrap();
+    let cards = dir.path().join("connector-cards.json");
+
+    let mgr = McpConnectionManager::new(HashMap::from([(
+        "correo".to_string(),
+        card_server("0.1.0", r#"["escribir"]"#),
+    )]));
+    mgr.set_connectors_path(Some(switches));
+    mgr.set_acceptance_path(Some(cards.clone()));
+    mgr.connect("correo").await.unwrap();
+
+    assert!(!mgr.is_switched_on("correo"));
+    assert!(
+        !cards.exists(),
+        "nobody said yes to this connector, so nothing is written"
     );
 }

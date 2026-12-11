@@ -281,10 +281,47 @@ impl Inner {
             .map_err(|error| format!("could not save {}: {error}", path.display()))
     }
 
+    /// The file the switches are in: the one a test pointed at, or the
+    /// person's.
+    fn connectors_path(&self) -> Option<std::path::PathBuf> {
+        lock(&self.connectors_path)
+            .clone()
+            .or_else(blazer_common::connectors::ConnectorsConfig::home_path)
+    }
+
+    /// The switches as they are on disk right now. Read per call, not kept:
+    /// the person switches a connector on in another window and the next turn
+    /// has to see it without a restart.
+    ///
+    /// The read migrates a `connectors.json` from before the MCP switch existed
+    /// (lote 49b): the servers configured at that moment were working until the
+    /// upgrade, so they stay on instead of going silent, and the file says so
+    /// once. A server added later is born off.
+    fn switches(&self) -> blazer_common::connectors::ConnectorsConfig {
+        let Some(path) = self.connectors_path() else {
+            return Default::default();
+        };
+        blazer_common::connectors::ConnectorsConfig::load_migrating_mcp_switches(
+            &path,
+            &lock(&self.servers).keys().cloned().collect::<Vec<String>>(),
+        )
+    }
+
+    /// Whether the person has this connector switched on. Never ask it while
+    /// holding `servers`: it reads the names through that same lock.
+    fn switch_is_on(&self, name: &str) -> bool {
+        self.switches().is_mcp_enabled(name)
+    }
+
     fn install(self: &Arc<Self>, name: &str, client: McpClient) -> usize {
         let tool_count = client.tools.len();
         let card = client.card.clone();
         let client = Arc::new(client);
+        // Whether the person has this connector on, read before the servers
+        // lock below: the switches are a file read through the list of names,
+        // and that list takes the same lock.
+        let switched_on = self.switch_is_on(name);
+        let mut answered = false;
         {
             let mut servers = lock(&self.servers);
             let Some(server) = servers.get_mut(name) else {
@@ -303,13 +340,23 @@ impl Inner {
                 if accepted.accepted(name).is_none() {
                     // A connector seen for the first time is not an update:
                     // there is nothing to compare it with, so what it asks now
-                    // is its starting point. What changes later is what gets
-                    // asked about. Nothing is written: a sighting is not a
-                    // consent, and only a person's yes goes in the file.
+                    // is its starting point. Nothing is written for a connector
+                    // nobody switched on: a sighting is not a consent. One that
+                    // is on was said yes to, and that yes is written down —
+                    // without it, a version that asks for more would be its own
+                    // starting point on every start and would never be parked
+                    // (decision of 11-12, question 24.3).
                     accepted.accept(name, demands);
+                    answered = switched_on;
                 }
             }
         };
+        if answered {
+            let acceptance = self.acceptance();
+            if let Err(error) = self.write_acceptance(&acceptance) {
+                warn!(server = %name, %error, "could not write the connector's yes");
+            }
+        }
         self.watch_for_death(name, &client);
         tool_count
     }
@@ -598,7 +645,7 @@ impl McpConnectionManager {
     pub async fn reconfigure(&self, configs: HashMap<String, McpServerConfig>) {
         let current = self.server_names();
         for name in current.iter().filter(|name| !configs.contains_key(*name)) {
-            self.disconnect(name).await;
+            self.close(name).await;
             lock(&self.inner.servers).remove(name);
         }
 
@@ -610,7 +657,7 @@ impl McpConnectionManager {
             if unchanged {
                 continue;
             }
-            self.disconnect(&name).await;
+            self.close(&name).await;
             lock(&self.inner.servers).insert(name.clone(), Self::fresh_state(config));
             attempts.push(tokio::spawn(
                 Arc::clone(&self.inner).connect_supervised(name),
@@ -669,8 +716,43 @@ impl McpConnectionManager {
         }
     }
 
-    /// Disconnect a server, ending its process and any recovery in progress.
-    pub async fn disconnect(&self, name: &str) {
+    /// The switch, written where the Connectors screen writes it: the same
+    /// `connectors.json` the manager reads on every turn, so what this says is
+    /// what the next start sees.
+    fn write_switch(&self, name: &str, on: bool) -> Result<(), String> {
+        let Some(path) = self.connectors_path() else {
+            return Err("there is no folder to keep connectors.json in".to_string());
+        };
+        // The migration comes first, as in every other read and write of this
+        // file: flipping one switch must not bury the connectors that were
+        // working before the MCP switch existed.
+        let mut config = blazer_common::connectors::ConnectorsConfig::load_migrating_mcp_switches(
+            &path,
+            &self.server_names(),
+        );
+        config.set_mcp_enabled(name, on);
+        config
+            .save_to(&path)
+            .map_err(|error| format!("could not save {}: {error}", path.display()))
+    }
+
+    /// `/mcp disconnect`: the switch off, as the Connectors screen turns it
+    /// off, and the connection closed. Not a pause that ends at the next
+    /// start — `/mcp restart` is the way back (decision of 11-12, question
+    /// 24.1).
+    ///
+    /// A file that cannot be written is reported to the caller, and the
+    /// connection is closed anyway: the person asked for that now.
+    pub async fn disconnect(&self, name: &str) -> Result<(), String> {
+        let written = self.write_switch(name, false);
+        self.close(name).await;
+        written
+    }
+
+    /// Close the connection, ending its process and any recovery in progress.
+    /// The switch is not touched: this is what a config change, a token renewal
+    /// or a restart needs, and none of them is a person saying no.
+    async fn close(&self, name: &str) {
         self.inner.cancel_recovery(name);
         let client = lock(&self.inner.servers).get_mut(name).and_then(|server| {
             server.status = McpServerStatus::Disconnected { last_error: None };
@@ -684,10 +766,17 @@ impl McpConnectionManager {
         debug!(server = %name, "MCP server disconnected");
     }
 
-    /// Disconnect then reconnect a server. Also the way back from `Dead`.
+    /// Disconnect then reconnect a server. Also the way back from `Dead`, and
+    /// the way back on from `/mcp disconnect`: the switch is written on, so the
+    /// next start keeps it (decision of 11-12, question 24.1). A file that
+    /// cannot be written is said in the log, not in the caller's face: the
+    /// restart they asked for happens anyway.
     pub async fn restart(&self, name: &str) -> anyhow::Result<()> {
         info!(server = %name, "Restarting MCP server");
-        self.disconnect(name).await;
+        if let Err(error) = self.write_switch(name, true) {
+            warn!(server = %name, %error, "could not write the switch on restart");
+        }
+        self.close(name).await;
         self.connect(name).await
     }
 
@@ -811,7 +900,7 @@ impl McpConnectionManager {
             }
         }
         let config = self.inner.config_of(name)?;
-        self.disconnect(name).await;
+        self.close(name).await;
         self.inner.set_status(name, McpServerStatus::Connecting);
         match self.inner.open_connection(&config).await {
             Ok(client) => {
@@ -903,9 +992,7 @@ impl McpConnectionManager {
     /// The file the switches are in: the one a test pointed at, or the
     /// person's.
     fn connectors_path(&self) -> Option<std::path::PathBuf> {
-        lock(&self.inner.connectors_path)
-            .clone()
-            .or_else(blazer_common::connectors::ConnectorsConfig::home_path)
+        self.inner.connectors_path()
     }
 
     /// The switches as they are on disk right now. Read per call, not kept:
@@ -917,19 +1004,13 @@ impl McpConnectionManager {
     /// upgrade, so they stay on instead of going silent, and the file says so
     /// once. A server added later is born off.
     fn switches(&self) -> blazer_common::connectors::ConnectorsConfig {
-        let Some(path) = self.connectors_path() else {
-            return Default::default();
-        };
-        blazer_common::connectors::ConnectorsConfig::load_migrating_mcp_switches(
-            &path,
-            &self.server_names(),
-        )
+        self.inner.switches()
     }
 
     /// Whether the person has switched this connector on. A name the file does
     /// not carry is off.
     pub fn is_switched_on(&self, name: &str) -> bool {
-        self.switches().is_mcp_enabled(name)
+        self.inner.switch_is_on(name)
     }
 
     /// Replaces where the servers are said to come from. A reload of the

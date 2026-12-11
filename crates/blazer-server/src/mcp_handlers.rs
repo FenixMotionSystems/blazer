@@ -681,14 +681,17 @@ pub(crate) async fn mcp_disconnect_handler(
         );
     }
 
-    manager.disconnect(name).await;
+    // `/mcp disconnect` is the switch off, remembered (decision of 11-12,
+    // question 24.1): the next start does not bring it back. A file that cannot
+    // be written is reported beside the connection that was closed anyway.
+    let warning = manager.disconnect(name).await.err();
     (
         StatusCode::OK,
         axum::Json(serde_json::json!(McpActionResponse {
             enabled: true,
             config_path: mcp_config_path_string(),
             server: build_mcp_server_view(name, &manager),
-            message: None,
+            message: warning,
         })),
     )
 }

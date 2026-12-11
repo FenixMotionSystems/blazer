@@ -114,8 +114,10 @@ connector: nothing of it is believed, and the connector is not refused.
 The Connectors screen in the web (and `/extras` in the terminal) lists Blazer's
 own connectors and every MCP server in one array, each with what it asks, and
 that is where a person says yes to it. A server in `mcp.json` is otherwise
-connected when Blazer starts, and `/mcp disconnect` is the other way to turn one
-off.
+connected when Blazer starts. Turning one off is the switch, and `/mcp
+disconnect` is the same switch: it writes `connectors.json` too, so the server
+stays off the next time Blazer starts. `/mcp restart` is the way back on — it
+writes the switch on and connects again.
 
 ## 4. Permissions: hints, not orders
 
