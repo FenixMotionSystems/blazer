@@ -1380,6 +1380,28 @@ pub(crate) async fn backend_complete_handler(
         );
     }
 
+    // One rule for the two doors: a program that names neither a provider nor a
+    // model gets the chat's answer, not the active provider's. Falling back was
+    // how a title or a summary was written by whatever model a sibling left
+    // behind (22.3/22.4), and the relay already refuses it in
+    // `relay::NO_PAIR_NOTICE`.
+    if request
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+        && requested_model(request.model.as_deref()).is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": crate::relay::NO_PAIR_NOTICE,
+                "code": "no_pair",
+            })),
+        );
+    }
+
     let active = match state
         .backend
         .provider_handle_for_request(
@@ -1391,11 +1413,14 @@ pub(crate) async fn backend_complete_handler(
         Ok(handle) => handle,
         // A named provider/model that does not resolve is an error. Quietly
         // using the active provider would spend the caller's tokens on a
-        // model it did not ask for.
+        // model it did not ask for. 400, as the relay answers: the caller named
+        // something that is not here, and that is theirs to fix.
         Err(error) => {
             return (
-                StatusCode::NOT_FOUND,
-                axum::Json(serde_json::json!({ "error": error.to_string() })),
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": error.to_string(),
+                    "code": "pair_not_found",
+                })),
             );
         }
     };
@@ -2591,5 +2616,88 @@ mod diagnostics_tests {
         let _ = std::fs::remove_file(&auth_path);
         let _ = std::fs::remove_file(&routes_path);
         let _ = std::fs::remove_dir_all(&worktrees);
+    }
+}
+
+#[cfg(test)]
+mod complete_pair_tests {
+    //! «Completar» is the door a terminal uses for loose work. It used to fall
+    //! back to the active provider when a request named neither a provider nor a
+    //! model, which is the one rule the chat's door removed: no turn is answered
+    //! by a model nobody asked for.
+
+    use super::*;
+
+    fn state(worktrees: &std::path::Path) -> Arc<AppState> {
+        Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            worktrees,
+        ))
+    }
+
+    fn request(provider: Option<&str>, model: Option<&str>) -> BackendCompleteRequest {
+        BackendCompleteRequest {
+            system: "eres un asistente".into(),
+            prompt: "resume esto".into(),
+            max_tokens: None,
+            temperature: None,
+            model: model.map(str::to_string),
+            provider_id: provider.map(str::to_string),
+            blazer_session_id: None,
+            blazer_call_kind: None,
+        }
+    }
+
+    async fn answer(
+        state: Arc<AppState>,
+        request: BackendCompleteRequest,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = backend_complete_handler(State(state), Json(request))
+            .await
+            .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// No pair named: the same refusal the chat gives, before any provider is
+    /// touched (no network in this test, and it would have gone out).
+    #[tokio::test]
+    async fn without_a_pair_it_says_what_is_missing() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let (status, body) = answer(state(worktrees.path()), request(None, None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "no_pair");
+        let sentence = body["error"].as_str().unwrap_or_default();
+        assert!(
+            sentence.contains("relay"),
+            "the refusal has to say it is not the server's place to choose: {sentence}"
+        );
+        assert!(sentence.contains("proveedor"), "in Spanish too: {sentence}");
+    }
+
+    /// Blank strings are the same as absent: a title call that sent `""` used to
+    /// read as a named pair.
+    #[tokio::test]
+    async fn blank_names_are_not_a_pair() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let (status, body) = answer(state(worktrees.path()), request(Some("  "), Some(""))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "no_pair");
+    }
+
+    /// A pair that names something the server does not have is the caller's
+    /// mistake, and it is answered as such — never by the active provider.
+    #[tokio::test]
+    async fn a_pair_that_does_not_resolve_is_refused() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let (status, body) = answer(
+            state(worktrees.path()),
+            request(Some("no-existe"), Some("tampoco")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "pair_not_found");
     }
 }
