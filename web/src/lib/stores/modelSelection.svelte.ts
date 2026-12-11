@@ -1,10 +1,12 @@
 import { conn, isServerMode, persistConfig, probeServer, updateModelReasoningEffort } from '$lib/stores/connection.svelte';
 import { noteModelUsed } from '$lib/stores/modelFavorites.svelte';
 import { modelRefFor } from '$lib/modelSelection';
-import { pickSessionModelToApply } from '$lib/sessionModel';
+import { pickSessionModelToApply, type SessionModelRef } from '$lib/sessionModel';
+import { modeFromPrefs, pairFromPrefs } from '$lib/sessionPrefs';
 import { agentModelToApply } from '$lib/agentModel';
 import { isProviderEnabled, selectableProviders } from '$lib/providerEnabled';
-import { app } from '$lib/stores/app.svelte';
+import { app, setChatMode } from '$lib/stores/app.svelte';
+import { fetchSessionPrefs, saveSessionPrefs } from '$lib/stores/sessionPrefs.svelte';
 import {
   clearSelectedPair,
   rememberSessionPairFor,
@@ -74,6 +76,11 @@ export async function applyModelSelection(model: string, providerId?: string | n
 
   const ref = modelRefFor(server, usedProvider, trimmed);
   if (ref) noteModelUsed(ref);
+  // …and the conversation itself keeps it, on the server, so the same chat on
+  // another device shows this model (lote 192).
+  if (app.activeChatId) {
+    await saveSessionPrefs(app.activeChatId, { providerId: usedProvider ?? undefined, model: trimmed });
+  }
 }
 
 /**
@@ -86,7 +93,10 @@ export async function applyModelSelection(model: string, providerId?: string | n
  * `routes.json` (diseño 2026-11-14, paso 7). Sin nada que restaurar, la sesión
  * se queda con el defecto que publica el servidor.
  */
-export async function restoreSessionModel(sessionId: string): Promise<void> {
+export async function restoreSessionModel(
+  sessionId: string,
+  fromServer?: SessionModelRef | null,
+): Promise<void> {
   const server = isServerMode(conn.config);
   const current = selectedPair(sessionId) ?? {};
   // A provider that is switched off is not somewhere the pill can go back to
@@ -95,17 +105,40 @@ export async function restoreSessionModel(sessionId: string): Promise<void> {
     server && conn.backend
       ? selectableProviders(conn.backend.providers).map((provider) => provider.id)
       : null;
-  const remembered = rememberedSessionModel(sessionId);
-  const target =
-    pickSessionModelToApply(remembered, current, server, availableProviderIds) ??
-    agentModelFor(sessionId, current);
-  if (!target) {
+  // What the server kept with the conversation wins over what this browser
+  // remembers (lote 192): the memory is a cache of the last run, not the truth.
+  const remembered = fromServer ?? rememberedSessionModel(sessionId);
+  const target = pickSessionModelToApply(remembered, current, server, availableProviderIds);
+  if (target) {
+    selectPairForTurn(target, sessionId);
+    return;
+  }
+  // A pair the server named and that is already in force is the whole answer:
+  // this tab invents nothing over it.
+  if (fromServer) return;
+  const fallback = agentModelFor(sessionId, current);
+  if (!fallback) {
     // The chat has no model of its own: the pill goes back to the server's
     // default instead of keeping whatever the last chat had.
     clearSelectedPair();
     return;
   }
-  selectPairForTurn(target, sessionId);
+  selectPairForTurn(fallback, sessionId);
+}
+
+/**
+ * Abrir una conversación: se le pone el modelo y el modo con los que se dejó.
+ *
+ * Los dos los guarda el servidor con la conversación (lote 192), así que el
+ * mismo chat abierto en otro aparato sale igual. El navegador solo aporta lo
+ * que tenía apuntado, y solo cuando el servidor no dice nada: un servidor que
+ * no conoce el chat —o que no contesta— no puede dejar la pestaña en blanco.
+ */
+export async function restoreSessionPrefs(sessionId: string): Promise<void> {
+  const prefs = await fetchSessionPrefs(sessionId);
+  await restoreSessionModel(sessionId, prefs ? pairFromPrefs(prefs) : undefined);
+  const mode = prefs ? modeFromPrefs(prefs) : null;
+  if (mode) setChatMode(mode);
 }
 
 /**

@@ -148,7 +148,7 @@ use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     archive_session_handler, delete_session_handler, export_session_handler,
     import_session_handler, list_sessions_handler, rename_session_handler,
-    session_status_handler,
+    session_prefs_handler, session_status_handler, set_session_prefs_handler,
 };
 use util::*;
 
@@ -2514,6 +2514,13 @@ async fn main() -> Result<()> {
         .route(
             "/api/sessions/{id}/status",
             get(session_status_handler),
+        )
+        // How the chat is held: the pair its next turn goes with and the mode
+        // its turns ask in. Saved with the conversation, read by every device
+        // (lote 192).
+        .route(
+            "/api/sessions/{id}/prefs",
+            get(session_prefs_handler).post(set_session_prefs_handler),
         )
         // D6 — out of the list, every file still there; `{"archived": false}`
         // brings it back. `?archived=1` lists the archived ones.
@@ -5198,6 +5205,31 @@ async fn handle_client_message(
                 &session_id,
                 valid_existing_project_slug(state, project.as_deref()).as_deref(),
             )?;
+            // What this turn says about how the conversation is held. The web
+            // writes it the moment a chip changes (`/api/sessions/:id/prefs`);
+            // a client that only speaks turns — an older tab, or one that never
+            // opens the selector — still leaves the conversation knowing its
+            // pair and its mode, which is what the next device reads.
+            if !ephemeral {
+                let named = blazer_core::session::SessionPrefs {
+                    provider_id: provider_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string),
+                    model: model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_string),
+                    // The turn's own mode, not the resolved one: a research turn
+                    // runs as `research`, which is a workload the chat's mode
+                    // chip cannot send back.
+                    mode: client_named_mode
+                        .then(|| normalize_client_mode(mode.as_deref())),
+                };
+                let _ = store.append_prefs(&named);
+            }
             if ephemeral {
                 let _ = store.append_ephemeral_metadata(true);
                 let _ =

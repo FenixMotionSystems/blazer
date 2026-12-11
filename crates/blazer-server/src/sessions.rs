@@ -692,6 +692,170 @@ pub async fn import_session_handler(
 }
 
 // ---------------------------------------------------------------------------
+// GET/POST /api/sessions/:id/prefs  (how the chat is held: pair and mode)
+// ---------------------------------------------------------------------------
+//
+// Lote 192. The pair a web chat runs on and the mode its turns ask in used to
+// live on the browser that chose them (the pair in its `localStorage`, the mode
+// in memory), so the same conversation opened on a phone came up with another
+// model and another mode. They belong to the conversation: this reads them from
+// its transcript and writes them into it, which is what makes "the same chat"
+// mean the same thing on every device.
+
+use blazer_core::session::SessionPrefs;
+
+/// A prefs write. Every field is optional and only the ones present are
+/// written: the model modal sends the pair, the mode chip sends the mode, and
+/// neither restates the other.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefsBody {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// What the chat is told about a conversation's prefs, in the web's spelling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrefsAnswer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+fn prefs_answer(prefs: SessionPrefs) -> PrefsAnswer {
+    PrefsAnswer {
+        provider_id: prefs.provider_id,
+        model: prefs.model,
+        mode: prefs.mode,
+    }
+}
+
+/// The five modes `normalize_client_mode` understands: the only names a chat can
+/// send back, so the only ones worth storing.
+fn known_client_mode(mode: &str) -> bool {
+    matches!(mode, "chat" | "ask" | "edit" | "auto" | "plan")
+}
+
+/// What the server holds for a conversation, or `None` when it holds no such
+/// conversation (a chat the browser minted an id for but never sent).
+pub(crate) fn read_session_prefs(dir: &std::path::Path, id: &str) -> Option<SessionPrefs> {
+    if !is_safe_session_id(id) {
+        return None;
+    }
+    let path = blazer_core::session::session_file_path(dir, id);
+    path.is_file()
+        .then(|| blazer_core::session::load_session_prefs_in_dir(dir, id))
+}
+
+/// Write what a conversation remembers, and answer what it holds now.
+///
+/// An unknown mode is refused instead of folded: a name the chat cannot send
+/// back would come out as a chip nobody can press.
+pub(crate) fn write_session_prefs(
+    dir: &std::path::Path,
+    id: &str,
+    prefs: SessionPrefs,
+) -> anyhow::Result<SessionPrefs> {
+    if !is_safe_session_id(id) {
+        anyhow::bail!("invalid session id");
+    }
+    let mode = prefs
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .map(|mode| {
+            if !known_client_mode(mode) {
+                anyhow::bail!("unknown chat mode: {mode}");
+            }
+            Ok(mode.to_string())
+        })
+        .transpose()?;
+    let sane = SessionPrefs {
+        provider_id: prefs
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        model: prefs
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string),
+        mode,
+    };
+    let mut store = blazer_core::SessionStore::new_in_dir(dir, id)?;
+    store.append_prefs(&sane)?;
+    Ok(blazer_core::session::load_session_prefs_in_dir(dir, id))
+}
+
+pub async fn session_prefs_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    match read_session_prefs(&sessions_dir(&state.config), &id) {
+        Some(prefs) => (StatusCode::OK, Json(prefs_answer(prefs))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "session not found" })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn set_session_prefs_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<PrefsBody>,
+) -> impl IntoResponse {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    let dir = sessions_dir(&state.config);
+    if !blazer_core::session::session_file_path(&dir, &id).is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "session not found" })),
+        )
+            .into_response();
+    }
+    let prefs = SessionPrefs {
+        provider_id: body.provider_id,
+        model: body.model,
+        mode: body.mode,
+    };
+    match write_session_prefs(&dir, &id, prefs) {
+        Ok(saved) => (StatusCode::OK, Json(prefs_answer(saved))).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // POST /api/sessions/:id/rename
 // ---------------------------------------------------------------------------
 
@@ -1397,6 +1561,117 @@ mod archive_tests {
             !session_dir(&dir, "s4").exists(),
             "and the browser could throw the copy out"
         );
+    }
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+    use blazer_core::session::SessionPrefs;
+
+    // Lote 192: how a web chat is held — the pair it runs on and the mode its
+    // turns ask in — belongs to the conversation, on the server, so opening it
+    // on a phone shows the same model and the same mode as the PC did.
+    #[test]
+    fn the_server_saves_and_reads_the_pair_and_the_mode_of_a_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "web-chat";
+        assert_eq!(
+            read_session_prefs(dir.path(), id),
+            None,
+            "a conversation the server does not hold has no prefs to answer"
+        );
+
+        let mut store = blazer_core::SessionStore::new_in_dir(dir.path(), id).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola".into(),
+                ts: blazer_core::session::now_ts(),
+                kind: None,
+            })
+            .unwrap();
+
+        let prefs = SessionPrefs {
+            provider_id: Some("chatgpt".into()),
+            model: Some("gpt-6.2-sol".into()),
+            mode: Some("plan".into()),
+        };
+        let saved = write_session_prefs(dir.path(), id, prefs.clone()).unwrap();
+        assert_eq!(saved, prefs);
+        assert_eq!(read_session_prefs(dir.path(), id), Some(prefs));
+    }
+
+    // A mode the server does not apply is refused instead of stored: the five
+    // names are the vocabulary of `normalize_client_mode`, and a stored sixth
+    // would come back to a chip that cannot send it.
+    #[test]
+    fn an_unknown_mode_is_refused_instead_of_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "web-chat";
+        let mut store = blazer_core::SessionStore::new_in_dir(dir.path(), id).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola".into(),
+                ts: blazer_core::session::now_ts(),
+                kind: None,
+            })
+            .unwrap();
+
+        let refused = write_session_prefs(
+            dir.path(),
+            id,
+            SessionPrefs {
+                mode: Some("yolo".into()),
+                ..SessionPrefs::default()
+            },
+        );
+        assert!(refused.is_err(), "yolo is not one of the chat's modes");
+        assert_eq!(
+            read_session_prefs(dir.path(), id).and_then(|prefs| prefs.mode),
+            None
+        );
+    }
+
+    // The two halves of what a chat remembers arrive from different places: the
+    // model from the selector, the mode from the chip. Writing one must leave
+    // the other where it was.
+    #[test]
+    fn saving_only_the_mode_leaves_the_model_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "web-chat";
+        let mut store = blazer_core::SessionStore::new_in_dir(dir.path(), id).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola".into(),
+                ts: blazer_core::session::now_ts(),
+                kind: None,
+            })
+            .unwrap();
+        write_session_prefs(
+            dir.path(),
+            id,
+            SessionPrefs {
+                provider_id: Some("local".into()),
+                model: Some("ornith".into()),
+                mode: Some("auto".into()),
+            },
+        )
+        .unwrap();
+
+        write_session_prefs(
+            dir.path(),
+            id,
+            SessionPrefs {
+                mode: Some("ask".into()),
+                ..SessionPrefs::default()
+            },
+        )
+        .unwrap();
+
+        let prefs = read_session_prefs(dir.path(), id).unwrap();
+        assert_eq!(prefs.mode.as_deref(), Some("ask"));
+        assert_eq!(prefs.model.as_deref(), Some("ornith"));
+        assert_eq!(prefs.provider_id.as_deref(), Some("local"));
     }
 }
 
