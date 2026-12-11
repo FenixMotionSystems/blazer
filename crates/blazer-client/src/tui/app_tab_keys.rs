@@ -208,18 +208,19 @@ mod tab_key_tests {
         assert_eq!(session_mode(&app), before, "the mode moved behind a modal");
     }
 
-    /// With nothing in the way, Shift+Tab is the mode's key.
+    /// With nothing in the way, Shift+Tab is the mode's key. A conversation
+    /// that has just started is `auto`, so the wheel turns from there.
     #[test]
     fn shift_tab_with_nothing_in_the_way_turns_the_wheel() {
         let mut app = App::default();
         app.sessions
             .insert("s".into(), TuiSessionState::new("s".into()));
         app.active_session_id = Some("s".into());
-        assert_eq!(session_mode(&app), "chat");
+        assert_eq!(session_mode(&app), "auto");
 
         assert!(app.handle_tab_key(true, false));
 
-        assert_eq!(session_mode(&app), "ask", "the wheel starts at ask");
+        assert_eq!(session_mode(&app), "yolo", "the step after auto");
     }
 
     /// Ctrl+Tab walks the sub-agent panels; with none, it does nothing and the

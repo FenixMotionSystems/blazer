@@ -1817,7 +1817,7 @@ help-cmd-matrix-detail = Replays the startup screen's character rain for two sec
 
 # Modes
 help-mode-chat-title = /mode chat
-help-mode-chat-summary = Default mode: reads without asking, asks for the rest.
+help-mode-chat-summary = The middle mode: reads without asking, asks for the rest.
 help-mode-chat-detail = The standard mode. Reading never asks; the rest asks as the agent decides. In every mode, your /permissions rules can deny, ask for or allow specific tools and commands.
 
 help-mode-ask-title = /mode ask

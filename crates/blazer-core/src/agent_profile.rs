@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The mode a conversation starts in, in every surface (decided 11-12-2026):
+/// `auto`, on the TUI, the web, the coder and the headless agents alike.
+///
+/// Nothing is inherited: a conversation that has just started is `auto` even
+/// when the tab it was opened in — or the conversation it was started from —
+/// was running in `yolo`. A conversation that is reopened keeps the mode saved
+/// with it, which is what `session_mode::persist_session_mode` writes.
+pub const DEFAULT_SESSION_MODE: &str = "auto";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {

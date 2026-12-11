@@ -136,13 +136,16 @@ on the phone; the tab only keeps a cache of the last answer it saw, to paint
 something before the server replies.
 
 A conversation starts in **`auto`**, the mode the terminal calls by that name
-([`permissions.md`](permissions.md)): the chat's tools run inside the runner's
-jail, so a write there does not ask — the sandbox is the containment — while a
-write that leaves the session's workspace is a `High` action and still goes to
-the reviewer, or to you when the server has none. The chip in the composer shows
-the mode and changes it; `/mode` does the same from the keyboard, and Settings →
-Permissions repeats it. A mode saved in a project's agent file is only the
-default for a turn that names none: what you choose here wins.
+([`permissions.md`](permissions.md)), and it starts there every time: a new chat
+takes nothing from the one that was open before (11-12). The chat's tools run
+inside the runner's jail, so a write there does not ask — the sandbox is the
+containment — while a write that leaves the session's workspace is a `High`
+action and still goes to the reviewer, or to you when the server has none. The
+chip in the composer shows the mode and changes it; `/mode` does the same from
+the keyboard, and Settings → Permissions repeats it. What you pick is saved with
+that conversation, so reopening it brings its own mode back. A mode saved in a
+project's agent file is only the default for a turn that names none: what you
+choose here wins.
 
 ## What the web chat can do
 

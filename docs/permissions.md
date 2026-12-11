@@ -67,12 +67,20 @@ never the pair it is answering through. Nor the permission rules themselves:
 `permissions.json` by hand instead of writing a rule that forbids or makes a call
 ask.
 
-**The web chat starts in `auto`.** Its tools run inside the runner's jail, one
-sandbox per session, so approving a write in there one by one contained nothing
-the jail was not already containing (06-12). The chip beside the composer shows
-the mode and changes it, `/mode` does the same from the keyboard, and the choice
-is remembered per browser. The mode in a project's agent file is a default for a
-turn that names none — the chat's own choice wins over it.
+**Every conversation starts in `auto`.** On the TUI, in the web chat, in a coder
+job and in a headless agent: the mode is not inherited from the conversation it
+was opened next to, nor from the tab (decided 11-12). The web chat's tools run
+inside the runner's jail, one sandbox per session, so approving a write in there
+one by one contained nothing the jail was not already containing (06-12); the
+same mode is the factory one everywhere now, and here it is the mode with a net
+behind it — the reviewer judges what is `High`, and on Linux the shell is jailed.
+
+The mode is saved with the conversation, so a conversation that is reopened
+keeps the mode it was left in. A new one never does. In the web, the chip beside
+the composer shows the mode and changes it and `/mode` does the same from the
+keyboard; nothing is remembered for the next conversation. The mode in a
+project's agent file is a default for a turn that names none — the
+conversation's own choice wins over it.
 
 `swarm` is not a `/mode` choice: a session enters it when it becomes the
 coordinator of a team, and leaves it with the team.

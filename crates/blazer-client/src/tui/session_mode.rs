@@ -6,13 +6,18 @@
 
 use blazer_core::PermissionMode;
 
+/// The mode a conversation starts in, on every surface. It lives in the core
+/// because the web, the coder and the headless agents start conversations too,
+/// and they all have to answer the same thing (decided 11-12-2026).
+pub(crate) const DEFAULT_SESSION_MODE: &str = blazer_core::DEFAULT_SESSION_MODE;
+
 /// Picker order, top to bottom.
 pub(crate) const PICKER_MODES: &[&str] = &["ask", "edit", "auto", "yolo", "plan", "chat"];
 
 /// The wheel `Shift+Tab` turns, in order (07-12): the modes of a session that
 /// is working, `yolo` among them, and back to the first after the last. `chat`
-/// is not a step: it is what a session is before anybody picked a mode, and the
-/// wheel starts at `ask` from there.
+/// is not a step: it is a mode somebody picked, and a session in anything the
+/// wheel does not know starts at the first step.
 pub(crate) const MODE_WHEEL: &[&str] = &["ask", "edit", "auto", "yolo", "plan"];
 
 /// The next mode in the wheel. A session in `chat` — or in anything the wheel
@@ -79,6 +84,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(session.mode, "auto");
+    }
+
+    /// A conversation that has not started yet is `auto` (decided 11-12-2026):
+    /// the mode is not inherited from the tab, nor from the conversation the
+    /// new one was born from. `chat` used to be the factory mode everywhere.
+    #[test]
+    fn a_conversation_that_has_not_started_is_auto() {
+        let state = crate::tui::session_state::TuiSessionState::new("nueva".into());
+        assert_eq!(state.mode, super::DEFAULT_SESSION_MODE);
+        assert_eq!(state.mode, "auto");
     }
 
     #[test]

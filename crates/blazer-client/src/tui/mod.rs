@@ -1708,20 +1708,21 @@ impl App {
         let id = uuid::Uuid::new_v4().to_string();
         let mut state = session_state::TuiSessionState::new(id.clone());
         let default_pair = self.default_session_pair();
-        let (focused_mode, focused_pair, focused_pending) = match self.active_session() {
+        let (focused_pair, focused_pending) = match self.active_session() {
             Some(session) => (
-                session.mode.clone(),
                 (
                     session.model.clone(),
                     session.provider_id.clone(),
                 ),
                 session.model_pair_pending,
             ),
-            None => ("chat".to_string(), (None, None), true),
+            None => ((None, None), true),
         };
         // A new conversation continues with the pair of the conversation it
         // was born from; only a session with none of its own falls to the
-        // installation default.
+        // installation default. Its mode is NOT inherited: every conversation
+        // starts in `auto` (decided 11-12-2026), and only a conversation
+        // reopened from disk brings its own back.
         let has_pair = focused_pair.0.is_some() || focused_pair.1.is_some();
         // A half pair is completed without crossing providers (see
         // `complete_session_pair`); a whole one passes through untouched.
@@ -1731,7 +1732,6 @@ impl App {
             self.server_backend_state.as_ref(),
             default_pair,
         );
-        state.mode = focused_mode;
         state.model = model;
         state.provider_id = provider_id;
         state.model_pair_pending = if has_pair {

@@ -1817,7 +1817,7 @@ help-cmd-matrix-detail = Vuelve a lanzar la lluvia de caracteres de la pantalla 
 
 # Modes
 help-mode-chat-title = /mode chat
-help-mode-chat-summary = Modo por defecto: lee sin preguntar y pregunta lo demás.
+help-mode-chat-summary = El modo intermedio: lee sin preguntar y pregunta lo demás.
 help-mode-chat-detail = El modo estándar. Leer no pregunta; lo demás pregunta según el agente. En cualquier modo, tus reglas de /permisos pueden prohibir, hacer preguntar o permitir herramientas y comandos concretos.
 
 help-mode-ask-title = /mode ask

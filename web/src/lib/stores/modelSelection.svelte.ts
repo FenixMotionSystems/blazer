@@ -2,6 +2,7 @@ import { conn, isServerMode, persistConfig, probeServer, updateModelReasoningEff
 import { noteModelUsed } from '$lib/stores/modelFavorites.svelte';
 import { modelRefFor } from '$lib/modelSelection';
 import { pickSessionModelToApply, type SessionModelRef } from '$lib/sessionModel';
+import { DEFAULT_CHAT_MODE } from '$lib/chat/chatModes';
 import { modeFromPrefs, pairFromPrefs } from '$lib/sessionPrefs';
 import { agentModelToApply } from '$lib/agentModel';
 import { isProviderEnabled, selectableProviders } from '$lib/providerEnabled';
@@ -133,11 +134,14 @@ export async function restoreSessionModel(
  * mismo chat abierto en otro aparato sale igual. El navegador solo aporta lo
  * que tenía apuntado, y solo cuando el servidor no dice nada: un servidor que
  * no conoce el chat —o que no contesta— no puede dejar la pestaña en blanco.
+ *
+ * Una conversación sin modo guardado —de antes de que se guardara— se abre en
+ * el de fábrica y no en el que tuviera la pestaña (decidido 11-12).
  */
 export async function restoreSessionPrefs(sessionId: string): Promise<void> {
   const prefs = await fetchSessionPrefs(sessionId);
   await restoreSessionModel(sessionId, prefs ? pairFromPrefs(prefs) : undefined);
-  const mode = prefs ? modeFromPrefs(prefs) : null;
+  const mode = prefs ? (modeFromPrefs(prefs) ?? DEFAULT_CHAT_MODE) : null;
   if (mode) setChatMode(mode);
 }
 
