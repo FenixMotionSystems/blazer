@@ -49,6 +49,9 @@ fn model_picker() -> AppModal {
         all_models: vec!["claude-sonnet-4".into(), "gpt-5.1".into()],
         model_labels: vec![None, None],
         model_capabilities: vec![Vec::new(), Vec::new()],
+        kind: blazer_common::llm::ModelKind::Chat,
+        model_kinds: vec![None, None],
+        show_all: false,
         filtered_indices: vec![0, 1],
         filter: String::new(),
         regex_error: None,
@@ -430,6 +433,7 @@ fn a_paste_with_the_task_models_open_lands_in_the_model_cell() {
 fn a_paste_with_the_generation_tiers_open_lands_in_the_model_cell() {
     let mut app = app_with(AppModal::GenerationTiers(GenerationTiersModal::new(
         GenerationTiersConfig::default(),
+        Vec::new(),
     )));
 
     app.paste_text("fal-ai/ltx-video\n");

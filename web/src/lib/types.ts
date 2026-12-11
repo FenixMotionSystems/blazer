@@ -118,6 +118,11 @@ export interface BackendProvider {
    *  default. Note that `chat` is also what a model nobody describes resolves
    *  to, so the model picker only trusts a non-chat value here. */
   modelTypes?: Record<string, string>;
+  /** The ids of `models` nobody describes: no hand-written kind, no catalogue
+   *  entry that states one, nothing the provider declared (lote 195). They stay
+   *  in `chatModels` and this is what lets the picker mark them «unknown type»
+   *  instead of showing the guess as a fact. */
+  untypedModels?: string[];
   /** The context window the provider serves, for its active model. */
   contextSize?: number;
   /** True when `contextSize` is the generic fallback (nothing describes this

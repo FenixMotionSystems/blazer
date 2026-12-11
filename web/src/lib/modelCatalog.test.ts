@@ -368,3 +368,44 @@ describe('lo que el servidor sirve de verdad', () => {
     expect(activeModelMissing(silent)).toBeNull();
   });
 });
+
+describe('un modelo que nadie describe (lote 195)', () => {
+  // El servidor dice en `untypedModels` los ids que no describe nadie: ni la
+  // mano de la persona, ni el catálogo, ni el proveedor. Se quedan en el chat
+  // —esconder uno que probablemente charle es peor— y la fila lo dice. Los ids
+  // llevan a propósito palabras que el nombre leería como otra cosa
+  // (`whisper`, `flux`): es justo el caso en que la palabra del servidor tiene
+  // que mandar sobre la heurística del nombre.
+  const provider: ProviderModelData = {
+    id: 'openrouter',
+    modelTypes: { 'openai/gpt-5.4': 'chat' },
+    untypedModels: ['acme/mystery-1', 'acme/flux-9', 'acme/whisper-mini'],
+  };
+
+  test('la fila sale marcada', () => {
+    expect(buildRow(provider, 'acme/mystery-1').kindUnknown).toBe(true);
+    expect(buildRow(provider, 'openai/gpt-5.4').kindUnknown).toBeUndefined();
+  });
+
+  test('su nombre no lo esconde del chat, aunque suene a otra cosa', () => {
+    const rows = [
+      buildRow(provider, 'openai/gpt-5.4'),
+      buildRow(provider, 'acme/mystery-1'),
+      buildRow(provider, 'acme/flux-9'),
+      buildRow(provider, 'acme/whisper-mini'),
+    ];
+    expect(chatModelRows(rows).map((row) => row.id)).toEqual([
+      'openai/gpt-5.4',
+      'acme/mystery-1',
+      'acme/flux-9',
+      'acme/whisper-mini',
+    ]);
+  });
+
+  test('el selector de chat los ofrece y los demás no', () => {
+    const models = ['openai/gpt-5.4', 'acme/whisper-mini'];
+    expect(modelsOfKind(provider, models, 'chat')).toEqual(models);
+    expect(modelsOfKind(provider, models, 'transcription')).toEqual([]);
+    expect(modelsOfKind(provider, models, 'image')).toEqual([]);
+  });
+});

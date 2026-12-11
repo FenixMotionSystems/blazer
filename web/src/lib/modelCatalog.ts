@@ -40,6 +40,9 @@ export interface ModelRow {
   source: string;
   /** Qué es el modelo. Solo `chat` puede sostener una conversación. */
   kind: ListedKind;
+  /** Nadie describe este modelo (lote 195): va en la lista de chat, marcado
+   *  «tipo desconocido», en vez de desaparecer de todas. */
+  kindUnknown?: boolean;
   capabilities: Capability[];
   context?: number;
   /** True when the window shown is the provider's generic default because
@@ -161,6 +164,12 @@ export interface ProviderModelData {
   modelCapabilities?: Record<string, string[]>;
   modelPricing?: Record<string, ModelPrice>;
   modelTypes?: Record<string, string>;
+  /** Los ids que nadie describe: ni la mano de la persona, ni el catálogo, ni
+   *  lo que el proveedor declara (lote 195). El servidor los sigue ofreciendo
+   *  para el chat — esconder un modelo que probablemente charle es peor — y
+   *  esto es lo que deja marcarlo «tipo desconocido» en vez de presentar la
+   *  suposición como un hecho. */
+  untypedModels?: string[];
 }
 
 const KNOWN_CAPABILITIES = Object.keys(CAPABILITY_LABELS) as Capability[];
@@ -194,6 +203,10 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
   }
   const context = provider.modelContextSizes?.[model];
   const served = servedState(provider, model);
+  // El servidor es el único que puede decir que nadie describe un modelo: la
+  // mano de la persona, el catálogo y la declaración del proveedor ya están
+  // cruzados en su tabla. Sin esa palabra, el nombre decide (como siempre).
+  const kindUnknown = (provider.untypedModels ?? []).includes(model);
   return {
     providerId: provider.id,
     providerLabel: provider.label || provider.id,
@@ -204,6 +217,7 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
       declared: provider.modelTypes?.[model],
       capabilities: declaredCapabilities,
     }),
+    ...(kindUnknown ? { kindUnknown: true } : {}),
     capabilities,
     context: typeof context === 'number' && context > 0 ? context : undefined,
     // Only the server can tell a real provider-wide ceiling from the generic
@@ -246,9 +260,15 @@ export function activeModelMissing(
 /** Las filas con las que se puede charlar: las únicas que el modal enseña.
  *
  *  A row the endpoint says it does not serve is not one of them: offering it is
- *  offering a call that cannot work. «Mostrar todos» still shows it, badged. */
+ *  offering a call that cannot work. «Mostrar todos» still shows it, badged.
+ *
+ *  A row nobody describes stays too (lote 195): it is marked «unknown type» in
+ *  the list and never guessed out by its name, because a model newer than
+ *  every table is exactly the one a person is looking for. */
 export function chatModelRows(rows: ModelRow[]): ModelRow[] {
-  return rows.filter((row) => row.kind === 'chat' && row.served !== false);
+  return rows.filter(
+    (row) => (row.kind === 'chat' || row.kindUnknown === true) && row.served !== false,
+  );
 }
 
 /** La lista que dibuja el modal: solo las de chat, o todas si se piden todas. */
@@ -267,7 +287,7 @@ export function visibleModelRows(rows: ModelRow[], showAll: boolean): ModelRow[]
  *
  * El tipo sale de lo que el servidor resolvió (`modelTypes`, que es la
  * declaración del proveedor y el catálogo), no del id; un modelo que nadie
- * describe es de chat, como siempre.
+ * describe lo dice el servidor en `untypedModels` y va en el de chat, marcado.
  */
 export function modelsOfKind(
   provider: ProviderModelData,
@@ -277,13 +297,23 @@ export function modelsOfKind(
 ): string[] {
   if (showAll) return [...models];
   const unique = uniqueBy([...models], (model) => model);
-  return unique.filter(
-    (model) =>
+  // Chat is also where a model nobody describes goes (lote 195). The server
+  // said so; its name cannot overrule that, because the name is exactly what
+  // is missing.
+  const untyped = provider.untypedModels ?? [];
+  return unique.filter((model) => {
+    // The server's «nobody describes it» beats the name: it is the one word
+    // that is not a guess, and every selector but chat leaves the model out.
+    // The way back is the hand: Settings → Model data sets its type, and the
+    // server stops calling it untyped.
+    if (untyped.includes(model)) return kind === 'chat';
+    return (
       listedKind(model, {
         declared: provider.modelTypes?.[model],
         capabilities: provider.modelCapabilities?.[model],
-      }) === kind,
-  );
+      }) === kind
+    );
+  });
 }
 
 /** Capacidad a la que apunta una palabra de búsqueda, si es una. */

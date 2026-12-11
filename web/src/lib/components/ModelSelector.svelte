@@ -239,6 +239,9 @@
           modelCapabilities: provider.modelCapabilities,
           modelPricing: provider.modelPricing,
           modelTypes: provider.modelTypes,
+          // 195: which ids nobody describes, so the row can say the type is a
+          // guess instead of the picker trusting the name.
+          untypedModels: provider.untypedModels,
           // What window this provider serves and whether that number is only the
           // generic default: the context column has to say when nobody knows.
           contextSize: provider.contextSize,
@@ -563,6 +566,9 @@
                       {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
                       {#if row.served === false}
                         <span class="ghost-badge" title={copy.servedModelBadge}>{copy.servedModelBadge}</span>
+                      {/if}
+                      {#if row.kindUnknown}
+                        <span class="ghost-badge untyped-badge" title={copy.untypedModelBadge}>{copy.untypedModelBadge}</span>
                       {/if}
                     </div>
                     <div class="cell-caps">
@@ -1358,6 +1364,13 @@
     background: color-mix(in srgb, var(--warn, #d08b2c) 16%, transparent);
     border: 1px solid color-mix(in srgb, var(--warn, #d08b2c) 35%, transparent);
     white-space: nowrap;
+  }
+  /* 195: nadie describe este modelo; el tipo es una suposición, así que la
+     marca va en el tono de las dudas y no en el de los avisos. */
+  .untyped-badge {
+    color: var(--text-3);
+    background: color-mix(in srgb, var(--text-3) 14%, transparent);
+    border-color: color-mix(in srgb, var(--text-3) 32%, transparent);
   }
   .ghost-notice {
     display: flex;

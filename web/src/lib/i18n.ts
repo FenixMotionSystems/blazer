@@ -67,6 +67,9 @@ export const I18N = {
     chatModeCurrent: 'Ahora',
     chatModeChipTitle: 'Permisos de este chat: pulsa para cambiarlos',
     servedModelBadge: 'no está en el servidor',
+    // 195: nadie describe este modelo — ni la mano, ni el catálogo, ni el
+    // proveedor. Se ofrece igual (probablemente charle) y la marca lo dice.
+    untypedModelBadge: 'tipo desconocido',
     servedModelMissing: 'El modelo activo «{model}» no lo sirve este proveedor: sirve {served}. Elígelo en la lista y pulsa Aplicar, o arréglalo en los ajustes del proveedor.',
     // 08-12: Ember compactó la conversación tras un «hola». Nadie declaraba su
     // ventana, así que se usaba la del proveedor por defecto (16 384) y se
@@ -1370,6 +1373,10 @@ export const I18N = {
     chatModeCurrent: 'Now',
     chatModeChipTitle: 'This chat\'s permissions: click to change them',
     servedModelBadge: 'not on the server',
+    // 195: nobody describes this model — not the person, not the catalogue, not
+    // the provider. It is still offered (it probably chats) and the badge says
+    // the type is a guess.
+    untypedModelBadge: 'unknown type',
     servedModelMissing: 'The active model «{model}» is not served by this provider: it serves {served}. Pick one from the list and press Apply, or fix it in the provider settings.',
     contextUnknownTitle: 'unknown context window',
     contextUnknownNotice: 'Nobody declares the context window of «{model}»: {tokens} tokens are used by default, so the conversation is compacted far earlier than it should be. Set it in Settings → Routing → Model data.',

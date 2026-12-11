@@ -187,7 +187,9 @@ impl App {
                         .as_ref()
                         .and_then(|state| state.active_model.clone())
                 });
-                let message = self.open_model_picker_modal(
+                let message = self.open_model_picker_modal_of_kind(
+                    blazer_common::llm::ModelKind::Chat,
+                    Some(provider_id.as_str()),
                     title,
                     subtitle,
                     provider.models.clone(),
@@ -206,6 +208,11 @@ impl App {
                 if models.is_empty() {
                     return;
                 }
+                // The kinds come with the list: a refresh that added a model
+                // nobody describes must mark it in the same turn the row
+                // appears, and a table of the old length would read the new
+                // rows as unknown (lote 195).
+                let kinds = self.model_kinds_for(Some(provider_id.as_str()), &models);
                 let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
                     return;
                 };
@@ -222,6 +229,7 @@ impl App {
                     .cloned();
                 modal.all_models = models.clone();
                 modal.model_labels = Self::catalog_model_labels(&models);
+                modal.model_kinds = kinds;
                 Self::refilter_model_picker(modal);
                 if let Some(model) = under_cursor {
                     if let Some(position) = modal

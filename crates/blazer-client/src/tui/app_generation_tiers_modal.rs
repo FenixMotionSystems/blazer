@@ -52,6 +52,13 @@ pub struct GenerationTiersModal {
     pub importing: bool,
     /// What the last add did, said under the tiers.
     pub note: Option<String>,
+    /// The provider models the person can pick, each with the kind it paints
+    /// or films (lote 195): `openrouter:<model>` ids, resolved from what the
+    /// provider declares. An image row offers the image ones and a video row
+    /// the video ones — never a chat model, never a whisper, and never the
+    /// other medium's. The families of the generation catalogue come first,
+    /// because those are the ones the schemas describe.
+    pub provider_models: Vec<(GenerationKind, String)>,
 }
 
 fn kind_of(row: usize) -> GenerationKind {
@@ -97,7 +104,10 @@ fn operations_text(
 }
 
 impl GenerationTiersModal {
-    pub fn new(tiers: GenerationTiersConfig) -> Self {
+    pub fn new(
+        tiers: GenerationTiersConfig,
+        provider_models: Vec<(GenerationKind, String)>,
+    ) -> Self {
         Self {
             tiers,
             selected: 0,
@@ -107,7 +117,22 @@ impl GenerationTiersModal {
             import: None,
             importing: false,
             note: None,
+            provider_models,
         }
+    }
+
+    /// What the model column of a row of this kind offers: the generation
+    /// families that paint (or film), then the provider models the same kind
+    /// declared (lote 195). A family id is what `GenerationCatalog::resolve`
+    /// takes; a provider model is `openrouter:<id>`.
+    fn model_options(&self, kind: GenerationKind) -> Vec<String> {
+        let mut options = family_ids(kind);
+        for (model_kind, id) in &self.provider_models {
+            if *model_kind == kind && !options.iter().any(|known| known == id) {
+                options.push(id.clone());
+            }
+        }
+        options
     }
 
     pub fn rows(&self) -> usize {
@@ -163,7 +188,11 @@ impl GenerationTiersModal {
         let row = self.selected;
         match self.column {
             TierColumn::Model => {
-                let options = family_ids(kind_of(row));
+                // Only what paints here (or only what films), families and
+                // provider models alike: an image row that could be walked
+                // into a video model would be the same reparto mistake the
+                // chat picker had (lote 195).
+                let options = self.model_options(kind_of(row));
                 if options.is_empty() {
                     return;
                 }
@@ -303,9 +332,95 @@ impl GenerationTiersModal {
 
 impl App {
     pub(super) fn open_generation_tiers_modal(&mut self) {
+        let provider_models = self.generation_provider_models();
         self.modal = Some(AppModal::GenerationTiers(GenerationTiersModal::new(
             GenerationTiersConfig::load(),
+            provider_models,
         )));
+    }
+
+    /// The image and video models a provider serves, as the generation tiers
+    /// can take them: `openrouter:<model>`, with the kind each one declared
+    /// (lote 195). A chat model, a whisper or a voice never lands here — the
+    /// rows are for painting and filming.
+    ///
+    /// Server mode asks the server's table (the same one the pickers read);
+    /// direct mode reads the catalogue's OpenRouter entry, which is the one
+    /// generation endpoint that is not a fal family.
+    fn generation_provider_models(&self) -> Vec<(GenerationKind, String)> {
+        use blazer_common::llm::ModelKind;
+
+        fn push(out: &mut Vec<(GenerationKind, String)>, kind: ModelKind, model: &str) {
+            let generation_kind = match kind {
+                ModelKind::Image => GenerationKind::Image,
+                ModelKind::Video => GenerationKind::Video,
+                _ => return,
+            };
+            let id = format!("openrouter:{model}");
+            if !out.iter().any(|(_, known)| known == &id) {
+                out.push((generation_kind, id));
+            }
+        }
+
+        let mut out: Vec<(GenerationKind, String)> = Vec::new();
+        if self.resolved_connection_mode_snapshot() == "server" {
+            if let Some(state) = self.server_backend_state.as_ref() {
+                for provider in &state.providers {
+                    if blazer_common::models_dev::normalize_provider_id(&provider.id)
+                        != "openrouter"
+                    {
+                        continue;
+                    }
+                    for (model, kind) in &provider.model_types {
+                        if provider.untyped_models.iter().any(|known| known == model) {
+                            continue;
+                        }
+                        push(&mut out, *kind, model);
+                    }
+                }
+            }
+            return out;
+        }
+        let cwd = std::env::current_dir().ok();
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
+        // The catalogue's OpenRouter entry (a hand-written `providers.json` is
+        // the person's word), then what its own `/models` declared, which the
+        // refresh wrote into `[connection]`. Only for an OpenRouter connection:
+        // a model of another endpoint has no `openrouter:` id to be named by.
+        let declared = self.connection_snapshot.declared_model_facts();
+        let connection = self.session_connection_snapshot();
+        let is_openrouter = Self::current_client_direct_provider_id_for(&connection)
+            .map(|id| blazer_common::models_dev::normalize_provider_id(&id) == "openrouter")
+            .unwrap_or(false)
+            || connection
+                .base_url
+                .as_deref()
+                .is_some_and(|url| url.contains("openrouter"));
+        if is_openrouter {
+            for (model, outputs) in &declared.model_output_modalities {
+                let inputs = declared.model_input_modalities.get(model);
+                if let Some(kind) = ModelKind::from_declared_modalities(
+                    inputs.map(Vec::as_slice),
+                    Some(outputs.as_slice()),
+                ) {
+                    push(&mut out, kind, model);
+                }
+            }
+        }
+        for entry in catalog.iter().filter(|entry| {
+            blazer_common::models_dev::normalize_provider_id(&entry.id) == "openrouter"
+        }) {
+            for (model, outputs) in &entry.model_output_modalities {
+                let inputs = entry.model_input_modalities.get(model);
+                if let Some(kind) = ModelKind::from_declared_modalities(
+                    inputs.map(Vec::as_slice),
+                    Some(outputs.as_slice()),
+                ) {
+                    push(&mut out, kind, model);
+                }
+            }
+        }
+        out
     }
 
     /// Keys while the modal is open; true when consumed.
@@ -649,8 +764,15 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
 mod tests {
     use super::*;
 
+    /// `BLAZER_GENERATION_FILE` is process-wide, and two tests here point it at
+    /// their own temp file. Without this lock one of them removed the variable
+    /// while the other was saving, the Esc wrote to the default path, and the
+    /// client suite went red for an interleaving that has nothing to do with
+    /// what it was testing (seen 11-12, lote 195).
+    static TIERS_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn modal() -> GenerationTiersModal {
-        GenerationTiersModal::new(GenerationTiersConfig::default())
+        GenerationTiersModal::new(GenerationTiersConfig::default(), Vec::new())
     }
 
     /// The model requested on 23-11, as an added family.
@@ -739,6 +861,7 @@ mod tests {
     #[test]
     fn escaping_out_of_the_import_box_leaves_the_tiers_open() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _env = TIERS_FILE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("generation.json");
         std::env::set_var("BLAZER_GENERATION_FILE", &file);
@@ -961,6 +1084,7 @@ mod tests {
     #[test]
     fn typing_an_endpoint_on_the_video_ember_row_and_pressing_esc_makes_ember_use_it() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _env = TIERS_FILE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("generation.json");
         std::env::set_var("BLAZER_GENERATION_FILE", &file);
@@ -983,5 +1107,73 @@ mod tests {
         assert!(saved.contains("fal-ai/ltx-video"), "{saved}");
         assert_eq!(loaded.video[0].model, "fal-ai/ltx-video");
         assert!(app.modal.is_none(), "the modal closed");
+    }
+}
+
+/// Lote 195: the generation rows offer the models of their own medium.
+#[cfg(test)]
+mod reparto_por_tipo_tests {
+    use super::*;
+
+    fn modal_with_provider_models() -> GenerationTiersModal {
+        GenerationTiersModal::new(
+            GenerationTiersConfig::default(),
+            vec![
+                (GenerationKind::Image, "openrouter:paint/one".into()),
+                (GenerationKind::Video, "openrouter:film/two".into()),
+            ],
+        )
+    }
+
+    /// Walking the model column of an image row never lands on the video model
+    /// and the other way round: the provider models join the families, but
+    /// only the ones of the row's medium.
+    #[test]
+    fn the_model_column_of_a_row_offers_only_its_medium() {
+        let image = modal_with_provider_models().model_options(GenerationKind::Image);
+        assert!(
+            image.contains(&"openrouter:paint/one".to_string()),
+            "what paints is offered to a row that paints: {image:?}"
+        );
+        assert!(
+            !image.contains(&"openrouter:film/two".to_string()),
+            "and what films is not: {image:?}"
+        );
+
+        let video = modal_with_provider_models().model_options(GenerationKind::Video);
+        assert!(video.contains(&"openrouter:film/two".to_string()));
+        assert!(!video.contains(&"openrouter:paint/one".to_string()));
+    }
+
+    /// Cycling the first image row all the way round never sets a video model.
+    #[test]
+    fn cycling_an_image_row_never_reaches_the_video_model() {
+        let mut modal = modal_with_provider_models();
+        let options = modal.model_options(GenerationKind::Image).len();
+        assert!(options > 1, "the default tiers have several image rows");
+        for _ in 0..options {
+            modal.cycle(1);
+            let model = modal.tier(0).map(|tier| tier.model.clone()).unwrap_or_default();
+            assert_ne!(
+                model, "openrouter:film/two",
+                "an image row was walked into the video model"
+            );
+        }
+    }
+
+    /// A model the person typed by hand is still theirs: the reparto filters
+    /// what is OFFERED, and the cell keeps what was written in it.
+    #[test]
+    fn a_hand_typed_model_stays_in_its_row() {
+        let mut modal = modal_with_provider_models();
+        for c in "fal-ai/ltx-video".chars() {
+            modal.type_char(c);
+        }
+        modal.commit_typing();
+        assert_eq!(
+            modal.tier(0).map(|tier| tier.model.clone()).unwrap_or_default(),
+            "fal-ai/ltx-video",
+            "the person's word wins over the row's kind"
+        );
     }
 }

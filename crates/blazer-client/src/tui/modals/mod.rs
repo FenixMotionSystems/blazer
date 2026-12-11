@@ -1754,12 +1754,47 @@ pub struct ModelPickerModal {
     /// Filled when the picker opens, like `model_labels`: the catalogue load
     /// behind it is not something a frame can afford.
     pub model_capabilities: Vec<Vec<String>>,
+    /// What this selector is for (lote 195): only models of this kind are
+    /// offered — chat for `/model` and the agents, image or video for the
+    /// generation tiers, transcription for the ear, speech for the voice. A
+    /// model nobody describes is offered by the chat selector only, marked
+    /// «unknown type»: hiding a model that probably chats is worse than
+    /// offering a guess the row admits to.
+    pub kind: blazer_common::llm::ModelKind,
+    /// The kind of each entry of `all_models`, same length and order. `None`
+    /// means nobody describes it (no hand-written kind, no catalogue entry
+    /// that states one, no declaration from the provider).
+    pub model_kinds: Vec<Option<blazer_common::llm::ModelKind>>,
+    /// «Show all»: the way out when the kind resolved for a model is wrong —
+    /// a provider that declares nothing, or a model newer than every table.
+    /// The list is then the whole provider list, each row with its kind.
+    pub show_all: bool,
     pub filtered_indices: Vec<usize>,
     pub filter: String,
     pub regex_error: Option<String>,
     pub selected: usize,
     pub scroll: usize,
     pub target: PickerTarget,
+}
+
+impl ModelPickerModal {
+    /// How many models the kind left out: what «mostrar todos» would add.
+    pub fn hidden_by_kind(&self) -> usize {
+        self.all_models.len() - self.offered_indices().len()
+    }
+
+    /// The indices this selector may offer: its own kind, plus the unknown
+    /// ones for chat. `show_all` returns the whole list.
+    pub fn offered_indices(&self) -> Vec<usize> {
+        (0..self.all_models.len())
+            .filter(|index| {
+                self.show_all
+                    || self
+                        .kind
+                        .offers(self.model_kinds.get(*index).copied().flatten())
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3456,6 +3491,25 @@ fn capability_words(lang: &unic_langid::LanguageIdentifier, capabilities: &[Stri
         .join(" · ")
 }
 
+/// The name of a model's type, or «unknown type» when nobody describes it
+/// (lote 195). Two languages, and the same words the web uses.
+fn kind_word(
+    lang: &unic_langid::LanguageIdentifier,
+    kind: Option<blazer_common::llm::ModelKind>,
+) -> String {
+    use blazer_common::llm::ModelKind;
+    let key = match kind {
+        None => "model-picker-kind-unknown",
+        Some(ModelKind::Chat) => "model-kind-chat",
+        Some(ModelKind::Image) => "model-kind-image",
+        Some(ModelKind::Video) => "model-kind-video",
+        Some(ModelKind::Speech) => "model-kind-speech",
+        Some(ModelKind::Embedding) => "model-kind-embedding",
+        Some(ModelKind::Transcription) => "model-kind-transcription",
+    };
+    i18n::t_simple(lang, key).to_string()
+}
+
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(60, 60, f.area());
     app.modal_rendered_area = Some(area);
@@ -3474,6 +3528,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         &[
             (type_word.as_str(), hints::label::FILTER),
             ("↑↓", hints::label::MOVE),
+            ("Ctrl+A", hints::label::ALL_KINDS),
             ("Enter", hints::label::CHOOSE),
             ("Esc", hints::label::CLOSE),
         ],
@@ -3496,8 +3551,26 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         ])
         .split(inner);
 
+    // The kind left models out, and a picker that hides rows has to say how
+    // many and how to see them (lote 195): the count is what makes Ctrl+A
+    // findable at the moment it matters.
+    let hidden_by_kind = modal.hidden_by_kind();
+    let subtitle = if modal.show_all || hidden_by_kind == 0 {
+        modal.subtitle.clone()
+    } else {
+        format!(
+            "{}  ·  {}",
+            modal.subtitle,
+            i18n::t(
+                &lang,
+                "model-picker-hidden-by-kind",
+                &[("count", &hidden_by_kind.to_string())],
+            )
+        )
+    };
+
     f.render_widget(
-        Paragraph::new(modal.subtitle.clone()).style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
         chunks[0],
     );
 
@@ -3578,6 +3651,17 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .filter(|word| !word.is_empty())
             {
                 spans.push(Span::styled(format!("  {word}"), dim_style));
+            }
+            // Its type, when this row is here because «mostrar todos» is on
+            // (each row then has to say why it is in a list it did not belong
+            // to) or when nobody describes it — the marked guess the chat
+            // selector keeps instead of hiding (lote 195).
+            let kind = modal.model_kinds.get(idx).copied().flatten();
+            if modal.show_all || kind.is_none() {
+                spans.push(Span::styled(
+                    format!("  {}", kind_word(&lang, kind)),
+                    dim_style,
+                ));
             }
             ListItem::new(Line::from(spans)).style(row_style)
         })

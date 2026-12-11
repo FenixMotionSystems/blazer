@@ -163,7 +163,10 @@ fn last_notice(app: &App) -> String {
 
 fn generation_tiers() -> AppModal {
     AppModal::GenerationTiers(
-        crate::tui::app_generation_tiers_modal::GenerationTiersModal::new(Default::default()),
+        crate::tui::app_generation_tiers_modal::GenerationTiersModal::new(
+            Default::default(),
+            Vec::new(),
+        ),
     )
 }
 

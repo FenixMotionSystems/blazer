@@ -179,6 +179,7 @@ impl App {
                     // Nothing has been asked about this provider yet: the
                     // refresh fills these in the first time it lands.
                     model_input_modalities: BTreeMap::new(),
+                    model_output_modalities: BTreeMap::new(),
                     model_tool_call: BTreeMap::new(),
                     model_reasoning_support: BTreeMap::new(),
                     preserve_reasoning: current.as_ref().and_then(|cfg| cfg.preserve_reasoning),

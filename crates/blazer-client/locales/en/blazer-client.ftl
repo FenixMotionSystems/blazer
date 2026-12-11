@@ -607,6 +607,16 @@ model-picker-direct-title = Direct models
 model-picker-fetch-models-error = Could not fetch models: { $error }
 model-picker-configure-provider-first = Configure a provider first: { $error }
 model-picker-no-matching-models = No models match the current filter.
+# Lote 195: every selector offers the models of its own type. A model nobody
+# describes shows up in the chat one, marked, instead of being hidden.
+model-picker-kind-unknown = unknown type
+model-picker-hidden-by-kind = { $count } of another type · Ctrl+A shows them
+model-kind-chat = chat
+model-kind-image = image
+model-kind-video = video
+model-kind-speech = voice
+model-kind-embedding = embeddings
+model-kind-transcription = transcription
 
 # ==============================================================================
 # Input area
@@ -2544,6 +2554,8 @@ picker-hint-another-model = another model
 picker-hint-add-from-fal = add from fal
 picker-hint-as-default = as default
 picker-hint-space = Space
+# Lote 195: the key that uncovers the models of another type in the picker.
+picker-hint-all-kinds = all
 task-models-title = Models per task
 # The title of a picker's filter box.
 picker-filter = Filter
