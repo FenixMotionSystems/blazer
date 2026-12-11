@@ -3,7 +3,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 
-use crate::agents_proto::{AgentSummary, Request, Response, StopKind, StopEvent, TraceRecord};
+use crate::agents_proto::{AgentSummary, Request, Response, StopEvent, StopKind, TraceRecord};
 use crate::cli::{AgentsCommand, ReplyOptions};
 use crate::host::{self, RuntimePaths};
 
@@ -94,6 +94,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                         }
                         host::send_line(
                             &mut *stream,
+                            &paths,
                             &Request::AckStop {
                                 name: event.agent.clone(),
                                 seq: event.seq,

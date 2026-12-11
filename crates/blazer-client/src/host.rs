@@ -275,6 +275,88 @@ impl RuntimePaths {
             .clone()
             .unwrap_or_else(|| self.dir.join("host.sock"))
     }
+
+    /// Where the host leaves the credential every order has to carry.
+    pub fn token_path(&self) -> PathBuf {
+        self.dir.join(HOST_TOKEN_FILE)
+    }
+
+    /// Leave a fresh credential for the clients: `0600`, in a folder only this
+    /// user can open.
+    ///
+    /// Called by the host when it binds. Writing a new one every time is on
+    /// purpose — a token left behind by a host that died is not a password that
+    /// still works.
+    pub fn write_token(&self) -> Result<String> {
+        restrict_to_this_user(&self.dir)?;
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        blazer_common::auth::write_secret_file(&self.token_path(), token.as_bytes()).with_context(
+            || {
+                format!(
+                    "no pude escribir la credencial del anfitrión en {}",
+                    self.token_path().display()
+                )
+            },
+        )?;
+        Ok(token)
+    }
+
+    /// The credential the host left. A client that cannot read one does not
+    /// send the order: without it, any process of this machine could launch
+    /// agents that spend the person's keys (26.2).
+    pub fn read_token(&self) -> Result<String> {
+        let path = self.token_path();
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "el anfitrión de agentes no ha dejado credencial en {} (¿está arrancado?)",
+                path.display()
+            )
+        })?;
+        let token = text.trim().to_string();
+        if token.is_empty() {
+            anyhow::bail!("la credencial {} está vacía", path.display());
+        }
+        Ok(token)
+    }
+}
+
+/// The file inside the host's folder that holds the credential.
+pub const HOST_TOKEN_FILE: &str = "token";
+
+/// Close the host's folder to everybody but this user.
+///
+/// `0700` on Unix: the credential is worth nothing if another account can read
+/// the folder and take the token for its own orders. Windows has no mode bits —
+/// the folder lives under the person's own profile, whose ACL already leaves
+/// other users out, and the credential (still created `0600` through the same
+/// helper) is what actually decides who may give an order.
+/// [`docs/environment.md`](../docs/environment.md) has the whole rule.
+fn restrict_to_this_user(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("no pude crear la carpeta {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("no pude cerrar la carpeta {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Whether two credentials are the same, comparing every byte whatever the
+/// difference is — the same shape the server's internal token uses.
+fn tokens_match(expected: &str, given: &str) -> bool {
+    expected.len() == given.len()
+        && expected
+            .as_bytes()
+            .iter()
+            .zip(given.as_bytes())
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0
 }
 
 /// FNV-1a of a folder, as sixteen hex digits: tiny, and the same on every
@@ -500,7 +582,6 @@ impl LaunchSpec {
                 Some(value) => checked_permission_mode_name(value)?,
                 None => "auto".into(),
             },
-
             profile: profile.clone(),
             connection,
             // The words `/effort` knows, checked here so a typo is answered
@@ -5938,10 +6019,26 @@ async fn write_state<W: AsyncWrite + Unpin + ?Sized>(
     write_json(stream, &Response::State { agent }).await
 }
 
+/// One order on the wire: the credential the host left, and the request.
+async fn write_order(
+    stream: &mut dyn AsyncStream,
+    paths: &RuntimePaths,
+    request: &Request,
+) -> Result<()> {
+    let order = Order {
+        token: paths.read_token()?,
+        request: request.clone(),
+    };
+    write_json(stream, &order).await
+}
+
 /// Send one more request line on a connection that is already open: a watch
 /// confirming the stops it showed.
-pub async fn send_line(stream: &mut dyn AsyncStream, request: &Request) -> Result<()> {
-    write_json(stream, request).await
+pub async fn send_line(stream: &mut dyn AsyncStream,
+    paths: &RuntimePaths,
+    request: &Request,
+) -> Result<()> {
+    write_order(stream, paths, request).await
 }
 
 /// The host closed the connection before answering. Its own type so the
@@ -6178,7 +6275,7 @@ pub async fn request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
 async fn send_request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
     ensure_host(paths).await?;
     let mut stream = connect(paths).await?;
-    write_json(&mut *stream, req).await?;
+    write_order(&mut *stream, paths, req).await?;
     read_response(&mut *stream).await
 }
 
@@ -6206,7 +6303,7 @@ async fn open_stream(
 ) -> Result<Box<dyn AsyncStream>> {
     ensure_host(paths).await?;
     let mut stream = connect(paths).await?;
-    write_json(&mut *stream, req).await?;
+    write_order(&mut *stream, paths, req).await?;
     Ok(stream)
 }
 
@@ -6226,8 +6323,9 @@ pub async fn next_response(stream: &mut dyn AsyncStream) -> Result<Option<Respon
 /// later.
 pub async fn publish(paths: &RuntimePaths, publisher: &str) -> Result<Box<dyn AsyncStream>> {
     let mut stream = connect(paths).await?;
-    write_json(
+    write_order(
         &mut *stream,
+        paths,
         &Request::Publish {
             publisher: publisher.to_string(),
         },
@@ -6295,6 +6393,10 @@ pub async fn serve(
     shutdown: CancellationToken,
     exit_when_idle: bool,
 ) -> Result<()> {
+    // The credential first: a host that is listening before it has a token
+    // would refuse its own clients (or, worse, have nothing to refuse them
+    // with). Its folder is closed to other users at the same time.
+    let token = Arc::new(paths.write_token()?);
     let listener = Listener::bind(&paths)?;
     let clients = Arc::new(AtomicUsize::new(0));
     // When the last client left (or the host started). An idle host leaves
@@ -6379,9 +6481,10 @@ pub async fn serve(
         let idle = Arc::clone(&idle);
         let last_client = Arc::clone(&last_client);
         let connection_shutdown = shutdown.clone();
+        let connection_token = Arc::clone(&token);
         tokio::spawn(async move {
             if let Err(error) =
-                handle_connection(host.clone(), stream, connection_shutdown).await
+                handle_connection(host.clone(), stream, connection_shutdown, connection_token).await
             {
                 tracing::debug!("agent host connection ended: {error:#}");
             }
@@ -6402,19 +6505,62 @@ pub async fn serve(
     // only then does this process end.
     drop(listener);
     watchdog.abort();
+    // A credential nobody can use: with the socket gone, the token would only
+    // be a password to a host that is not there.
+    let _ = std::fs::remove_file(paths.token_path());
     Ok(())
+}
+
+/// The one line every order travels in: the credential and the order.
+///
+/// The socket is local, and "local" is every process on the machine. Without a
+/// credential, any of them could start agents that spend the person's keys
+/// (26.2) — the file permissions alone were the whole control, and the code did
+/// not even set those.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Order {
+    pub token: String,
+    pub request: Request,
 }
 
 async fn handle_connection(
     host: Arc<Host>,
     mut stream: Box<dyn AsyncStream>,
     shutdown: CancellationToken,
+    token: Arc<String>,
 ) -> Result<()> {
     let line = match read_request_line(&mut *stream).await? {
         Some(line) => line,
         None => return Ok(()),
     };
-    let request: Request = serde_json::from_str(&line)?;
+    // Parsed in two steps: the credential decides whether the order is read at
+    // all, and a caller that has it still gets a real parse error for a request
+    // it wrote wrong.
+    let value: serde_json::Value = serde_json::from_str(&line)?;
+    let given = value
+        .get("token")
+        .and_then(|token| token.as_str())
+        .unwrap_or_default();
+    if !tokens_match(&token, given) {
+        tracing::warn!("agent host refused an order that carried no valid credential");
+        write_json(
+            &mut *stream,
+            &Response::Error {
+                code: Some("unauthorized".to_string()),
+                message: "cada orden tiene que llevar la credencial del anfitrión (el fichero \
+                          `token` de su carpeta) / every order must carry the host's credential"
+                    .to_string(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let request: Request = serde_json::from_value(
+        value
+            .get("request")
+            .cloned()
+            .ok_or_else(|| anyhow!("la orden no trae su petición"))?,
+    )?;
     match request.clone() {
         Request::Start { .. } => {
             // A start the host refuses — a bad origin, a folder that is not
@@ -13928,5 +14074,96 @@ mod tests {
         .await;
 
         assert!(server_connectors_for(&base, None).await.is_none());
+    }
+    /// The socket is not a public door: an order that carries no credential is
+    /// answered with a refusal and changes nothing. This is what any process of
+    /// the machine could do before 26.2 — and it could start agents that spend
+    /// the person's keys.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_order_without_the_credential_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("agentes"));
+        let host = Arc::new(Host::new(1).with_state_dir(dir.path().join("estado")));
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let host = Arc::clone(&host);
+            let paths = paths.clone();
+            let shutdown = shutdown.clone();
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        for _ in 0..200 {
+            if paths.socket_path().exists() && paths.token_path().exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // What every client used to send: the request on its own.
+        let mut stream = connect(&paths).await.expect("the host listens");
+        write_json(&mut *stream, &Request::List).await.unwrap();
+        match read_response(&mut *stream).await.unwrap() {
+            Response::Error { code, message } => {
+                assert_eq!(code.as_deref(), Some("unauthorized"));
+                assert!(
+                    message.contains("credencial"),
+                    "the refusal says what is missing: {message}"
+                );
+            }
+            other => panic!("a bare order must be refused, got {other:?}"),
+        }
+
+        // With the credential the host left, the same order is answered.
+        let mut stream = connect(&paths).await.expect("the host listens");
+        write_order(&mut *stream, &paths, &Request::List)
+            .await
+            .unwrap();
+        match read_response(&mut *stream).await.unwrap() {
+            Response::Agents { .. } => {}
+            other => panic!("an order with the credential must be answered, got {other:?}"),
+        }
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+
+    /// The credential and the folder it lives in are for this user alone, and
+    /// the host leaves a new one every time it comes up.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_credential_and_its_folder_belong_to_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("agentes"));
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let first = paths.write_token().unwrap();
+        let folder = std::fs::metadata(&paths.dir).unwrap().permissions().mode() & 0o777;
+        let file = std::fs::metadata(paths.token_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(folder, 0o700, "the folder is 0700");
+        assert_eq!(file, 0o600, "the credential is 0600");
+        assert_eq!(paths.read_token().unwrap(), first);
+
+        // A new host means a new credential: a token left by a host that died
+        // is not a password that still works.
+        let second = paths.write_token().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(paths.read_token().unwrap(), second);
+    }
+
+    /// No credential anywhere is an error the client can act on, not an empty
+    /// string sent as if it were a password.
+    #[test]
+    fn a_host_that_left_no_credential_cannot_be_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("agentes"));
+        let error = paths.read_token().unwrap_err().to_string();
+        assert!(error.contains("credencial"), "{error}");
     }
 }
