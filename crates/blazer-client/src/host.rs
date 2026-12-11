@@ -212,7 +212,7 @@ pub fn peers_remote_from_config(cwd: Option<&Path>) -> blazer_core::peer_session
             return RemoteInbound::from_setting(peers.remote.as_deref());
         }
     }
-    RemoteInbound::Ask
+    RemoteInbound::default()
 }
 
 /// The ceilings `agents serve` starts with.
@@ -10934,22 +10934,46 @@ mod tests {
         .unwrap();
         assert_eq!(peers_remote_from_config(Some(&off)), RemoteInbound::Off);
 
-        // No table at all, a table with no value and a value nobody knows:
-        // all three keep the safe answer.
-        for (name, body) in [
-            ("sin-tabla", "[connection]\nmode = \"direct\"\n"),
-            ("sin-valor", "[peers]\n"),
-            ("raro", "[peers]\nremote = \"allowed?\"\n"),
-        ] {
+        // 11-12-2026 (25.4): a file with no table and a file with a table and
+        // no value are both "nothing said", and nothing said is `allow`: a
+        // message from another machine enters like a subagent's.
+        for name in ["sin-tabla", "sin-valor"] {
             let dir = home.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
+            let body = if name == "sin-tabla" {
+                "[connection]\nmode = \"direct\"\n"
+            } else {
+                "[peers]\n"
+            };
             std::fs::write(dir.join("blazer-client.toml"), body).unwrap();
             assert_eq!(
                 peers_remote_from_config(Some(&dir)),
-                RemoteInbound::Ask,
-                "{name} must keep asking"
+                RemoteInbound::Allow,
+                "{name} says nothing, so they enter"
             );
         }
+        // A value nobody knows is still a question rather than a yes.
+        let raro = home.path().join("raro");
+        std::fs::create_dir_all(&raro).unwrap();
+        std::fs::write(
+            raro.join("blazer-client.toml"),
+            "[peers]\nremote = \"allowed?\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            peers_remote_from_config(Some(&raro)),
+            RemoteInbound::Ask,
+            "a typo never opens the door"
+        );
+
+        // And with no file at all, the same factory answer.
+        let vacio = home.path().join("vacio");
+        std::fs::create_dir_all(&vacio).unwrap();
+        assert_eq!(
+            peers_remote_from_config(Some(&vacio)),
+            RemoteInbound::Allow,
+            "no config is not a no"
+        );
     }
 
     /// What `agents serve` starts with: the environment on top of the file.

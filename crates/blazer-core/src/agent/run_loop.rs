@@ -5642,6 +5642,73 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// 11-12-2026 (12.1): `/compact` written by the person is a standalone
+    /// action — summarise and stop, waiting for the next message. The automatic
+    /// rung is mid-turn and keeps going (its control is
+    /// `a_known_byte_ceiling_compacts_before_the_request_leaves`, where the
+    /// third call is the turn carrying on after the summary).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_manual_compaction_summarises_once_and_never_carries_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("una respuesta"),
+            answer("otra respuesta"),
+            answer(
+                "<BRIEF>hablamos de dos cosas</BRIEF><EVENTS>dos turnos</EVENTS>\
+                 <CURRENT_STATE>en espera</CURRENT_STATE>",
+            ),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("manual-compaction".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("uno".into(), vec![]).await.unwrap();
+        agent.run_with_images("dos".into(), vec![]).await.unwrap();
+        let before = provider.inputs.lock().unwrap().len();
+        // What the two turns said is done with; only the compaction is watched.
+        while event_rx.try_recv().is_ok() {}
+
+        // What the TUI does: the trigger, then the manual run.
+        let _ = host_tx.send(crate::protocol::HostMessage::Compact);
+        agent.run_manual_compaction().await.unwrap();
+
+        let inputs = provider.inputs.lock().unwrap().len();
+        assert_eq!(inputs, before + 1, "two turns and ONE summary call");
+
+        // And it stops there: no turn is asked for after the summary.
+        let mut chunks_after = 0;
+        while let Ok(message) = event_rx.try_recv() {
+            if matches!(
+                message,
+                AgentMessage::ResponseChunk(_) | AgentMessage::ToolRequest { .. }
+            ) {
+                chunks_after += 1;
+            }
+        }
+        assert_eq!(
+            chunks_after, 0,
+            "nothing of a new turn reaches the screen after /compact"
+        );
+        assert!(
+            matches!(agent.state, AgentState::Idle),
+            "the agent waits for the next message, it does not keep working"
+        );
+    }
+
     /// 2026-11-02: the canvas content rides in the call, and the web still
     /// sees it being written: fragments of a `canvas` call's arguments come
     /// out as `CanvasPreview` with the content decoded so far.

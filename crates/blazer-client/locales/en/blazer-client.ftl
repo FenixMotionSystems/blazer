@@ -1505,9 +1505,9 @@ cmddesc-help = Show available commands
 # /sk command (the master switch; /skill and /skills are the proposals)
 # ==============================================================================
 cmd-skills-status-on = Skills: ON. The agent sees its skills index and can read them.  Usage: /sk on | /sk off
-cmd-skills-status-off = Skills: OFF. The agent does not see the index — it does not even know skills exist.  Usage: /sk on | /sk off
-cmd-skills-on = Skills ON. From the next turn the agent sees its skills index again. Saved to { $path }
-cmd-skills-off = Skills OFF. From the next turn the agent stops seeing the index: it will not know skills exist, nor be able to invoke them. Saved to { $path }
+cmd-skills-status-off = Skills: OFF. No skill load is accepted.  Usage: /sk on | /sk off
+cmd-skills-on = Skills ON. In a conversation already under way the agent is told which skills there are and its prompt is not rewritten; in the next one the index is in the prompt. Saved to { $path }
+cmd-skills-off = Skills OFF. In a conversation already under way the agent is told you do not want them and every load is refused; in the next one the index is not in the prompt. Saved to { $path }
 cmd-skills-usage = Usage: /sk on | /sk off (no argument shows the current state)
 cmd-skills-save-failed = Could not save the skills setting: { $error }
 
@@ -1690,7 +1690,7 @@ help-cmd-fork-detail = Creates a new session with a new id, copies the history, 
 
 help-cmd-peers-title = /peers
 help-cmd-peers-summary = The messages other machines want to leave here, waiting for your yes.
-help-cmd-peers-detail = With `[peers] remote = "ask"` in `client.toml` (the default), a message from another machine does not enter: it is held, and this screen shows it — which machine and session it comes from, and what it says. «Accept and hand it over» puts it into the conversation as that peer's message, marked as its own; the agent reads it between two tools, never mid-command, and it can approve no permission and change no mode. «Reject» drops it and answers the sender, so nobody is left waiting. Esc closes and leaves it waiting: `/peers` opens it again. With `remote = "allow"` they come in on their own; with `off` they are not even held. They can be answered typed, too: `/peers accept [id]` and `/peers reject [id]`.
+help-cmd-peers-detail = With `[peers] remote = "ask"` in `client.toml`, a message from another machine does not enter: it is held, and this screen shows it — which machine and session it comes from, and what it says. «Accept and hand it over» puts it into the conversation as that peer's message, marked as its own; the agent reads it between two tools, never mid-command, and it can approve no permission and change no mode. «Reject» drops it and answers the sender, so nobody is left waiting. Esc closes and leaves it waiting: `/peers` opens it again. With `remote = "allow"` (the default) they come in on their own, like a subagent's; with `off` they are not even held. They can be answered typed, too: `/peers accept [id]` and `/peers reject [id]`.
 help-cmd-take-title = /take
 help-cmd-take-summary = Take this session over for this window or this computer.
 help-cmd-take-detail = Handing a session over is the session's business, not remote control's: it is asked for with `/take`. Between two windows of the same PC, the other one lets go and this one writes the session from then on; between two computers, the server asks the owner to let go and upload what it had, and this one brings that copy. When the owner is not connected there is nobody to ask: the first `/take` says who holds it and since when, and `/take yes` takes it with the last thing uploaded (work it never uploaded stays there, apart). Only the owner can offer a session remotely; asking for the hand-over is for whoever is looking at the copy.
@@ -1867,7 +1867,7 @@ help-cmd-matrix-detail = Replays the startup screen's character rain for two sec
 
 # Modes
 help-mode-chat-title = /mode chat
-help-mode-chat-summary = Default mode: reads without asking, asks for the rest.
+help-mode-chat-summary = The middle mode: reads without asking, asks for the rest.
 help-mode-chat-detail = The standard mode. Reading never asks; the rest asks as the agent decides. In every mode, your /permissions rules can deny, ask for or allow specific tools and commands.
 
 help-mode-ask-title = /mode ask

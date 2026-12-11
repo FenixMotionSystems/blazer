@@ -260,15 +260,17 @@ pub(crate) fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<P
         //
         // Saying which scope to use instead costs one line and turns a confident
         // wrong answer into a correction the model can act on.
-        // `project` is the older name of `workspace`: same folder, always.
+        // `project` is the name the model is taught; `workspace` is the old
+        // spelling of the same folder and is still answered here, in silence,
+        // for a conversation that learned it (decided 11-12).
         "project" => project_memory_dir(ws.as_deref(), project_root.as_deref()),
         "user" | "local" => {
             if project_root.is_none() && has_remote_scopes(manifest) {
                 bail!(
                     "scope '{scope}' does not exist on this surface — it is a local-runtime \
-                     scope and this session is server-managed. Use 'project' (a server-managed \
-                     session also answers 'workspace') for this session's project memory, \
-                     'platform' for surface preferences, or 'global' for cross-surface notes."
+                     scope and this session is server-managed. Use 'project' for this \
+                     session's project memory, 'platform' for surface preferences, or \
+                     'global' for cross-surface notes."
                 );
             }
             local_scope_dir(scope, project_root.as_deref())
@@ -1927,9 +1929,16 @@ mod project_scope_tests {
                 message.contains("does not exist on this surface"),
                 "{scope}: must say the scope is wrong, not return a path: {message}"
             );
+            // The name it is offered is `project`: `workspace` is the old
+            // spelling of the same folder, answered in silence and not taught
+            // (lote 208, decided 11-12).
             assert!(
-                message.contains("workspace"),
+                message.contains("'project'"),
                 "{scope}: must name the scope to use instead: {message}"
+            );
+            assert!(
+                !message.contains("workspace"),
+                "{scope}: the old spelling is not offered any more: {message}"
             );
         }
 

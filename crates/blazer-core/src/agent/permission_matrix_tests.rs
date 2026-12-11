@@ -1388,6 +1388,58 @@ fn auto_dir() -> tempfile::TempDir {
     dir
 }
 
+/// 11-12-2026 (13.4): a conversation that began with skills on keeps its index
+/// and its tools — the prompt is not rewritten mid-conversation — so what tells
+/// the model the person switched them off is this refusal, with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_load_is_refused_while_the_person_has_skills_off() {
+    let dir = auto_dir();
+    let mut agent = auto_session(
+        dir.path(),
+        Arc::new(RecordingReviewer {
+            seen: Arc::default(),
+            verdict: [0.10, 0.10, 0.10],
+        }),
+        true,
+        false,
+    );
+    agent.config.skills_allowed = false;
+
+    for tool in [ToolType::SkillRead, ToolType::SkillIndex] {
+        let gate = agent
+            .gate_tool_call(&tool, tool.name(), &json!({ "name": "design" }), false)
+            .await;
+        let refusal = gate
+            .refusal
+            .expect("no skill is used while the person has them off");
+        assert!(
+            refusal.record.contains("skills off"),
+            "the refusal says why: {}",
+            refusal.record
+        );
+        assert!(
+            !gate.requires_approval,
+            "it is a no, not a card: the person already said it"
+        );
+    }
+
+    // The control: with them on, the same load is not refused.
+    agent.config.skills_allowed = true;
+    let gate = agent
+        .gate_tool_call(
+            &ToolType::SkillRead,
+            "skill_read",
+            &json!({ "name": "design" }),
+            false,
+        )
+        .await;
+    assert!(
+        gate.refusal.is_none(),
+        "with skills on the load goes through: {:?}",
+        gate.refusal.as_ref().map(|r| r.record.clone())
+    );
+}
+
 /// `git push` is High (it leaves the machine), which is the cell `auto` hands
 /// to the reviewer.
 fn high_call() -> serde_json::Value {

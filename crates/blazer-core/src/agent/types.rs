@@ -145,6 +145,12 @@ pub struct AgentConfig {
     /// 0 = never escalate automatically.
     pub oracle_escalation_threshold: u32,
     pub skills_enabled: bool,
+    /// Whether the person wants skills used *now*. It is the live switch, and
+    /// it can differ from `skills_enabled`, which is what the conversation's
+    /// prompt was built with: flipping skills under a running conversation is a
+    /// no in the tools, never a rewrite of the cached prefix (decided
+    /// 11-12-2026).
+    pub skills_allowed: bool,
     /// Read-only import of Claude Code skills (`~/.claude/skills`) and user
     /// memory (`~/.claude/CLAUDE.md`). Independent of `skills_enabled` — that
     /// one gates the whole skills subsystem, this one only the Claude source.
@@ -170,6 +176,9 @@ impl Default for AgentConfig {
             permission_mode: PermissionMode::Default,
             oracle_escalation_threshold: 3,
             skills_enabled: true,
+            // The live switch is the same as the prompt's until a surface says
+            // otherwise: one value, no divergence, until somebody flips it.
+            skills_allowed: true,
             claude_code_skills_enabled: true,
             builtin_customize_skill: false,
         }

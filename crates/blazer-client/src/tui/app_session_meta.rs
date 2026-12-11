@@ -1009,6 +1009,42 @@ mod tests {
         );
     }
 
+    /// A new conversation starts in `auto` whatever the one before was doing
+    /// (decided 11-12-2026). It used to inherit the focused session's mode, so
+    /// leaving a `yolo` conversation and pressing `/new` gave you a second
+    /// `yolo` conversation nobody had chosen.
+    #[test]
+    fn a_new_conversation_starts_in_auto_after_a_yolo_one() {
+        let mut app = App::default();
+        app.set_active_session_mode("yolo");
+        assert_eq!(app.display_mode_name(), "yolo");
+
+        app.new_session();
+
+        assert_eq!(app.display_mode_name(), "auto");
+        assert_eq!(
+            app.active_session().map(|s| s.mode.as_str()),
+            Some("auto"),
+            "the panel keeps the factory mode, not the previous one"
+        );
+    }
+
+    /// And the conversation left behind does not lose the mode it had: only a
+    /// fresh one resets.
+    #[test]
+    fn starting_another_conversation_leaves_the_previous_modes_alone() {
+        let mut app = App::default();
+        app.set_active_session_mode("plan");
+        let previous = app.active_session_id.clone().unwrap();
+
+        app.new_session();
+
+        assert_eq!(
+            app.sessions.get(&previous).map(|s| s.mode.as_str()),
+            Some("plan")
+        );
+    }
+
     #[test]
     fn an_empty_dedicated_title_uses_the_metadata_reply() {
         let xml = "<META><TITLE>Diseño del hypercar</TITLE><SUMMARY>x</SUMMARY></META>";
@@ -1146,6 +1182,8 @@ mod tests {
         app.sessions
             .insert("s".into(), TuiSessionState::new("s".into()));
         app.active_session_id = Some("s".into());
+        // A mode that is not a step of the wheel, so the first press is `ask`.
+        app.sessions.get_mut("s").unwrap().mode = "chat".into();
 
         let mut walked = Vec::new();
         for _ in 0..5 {
@@ -1172,6 +1210,8 @@ mod tests {
         app.sessions
             .insert("s".into(), TuiSessionState::new("s".into()));
         app.active_session_id = Some("s".into());
+        // A mode that is not a step of the wheel, so the first press is `ask`.
+        app.sessions.get_mut("s").unwrap().mode = "chat".into();
 
         let mut seen = Vec::new();
         for _ in 0..5 {
@@ -1201,6 +1241,8 @@ mod tests {
         app.sessions
             .insert("s".into(), TuiSessionState::new("s".into()));
         app.active_session_id = Some("s".into());
+        // A mode that is not a step of the wheel, so the first press is `ask`.
+        app.sessions.get_mut("s").unwrap().mode = "chat".into();
 
         app.cycle_session_mode();
 
@@ -1228,6 +1270,8 @@ mod tests {
             .mode = "plan".into();
         let mut member = TuiSessionState::new("member".into());
         member.is_subagent = true;
+        // A mode that is not a step of the wheel, so the first press is `ask`.
+        member.mode = "chat".into();
         member.parent_session_id = Some(coordinator.clone());
         app.sessions.insert("member".into(), member);
         app.active_session_id = Some("member".into());
@@ -1242,15 +1286,16 @@ mod tests {
         );
     }
 
-    /// A session that never picked a mode is on `chat`, which is not a stop of
-    /// the wheel: the first press lands on `ask`.
+    /// A session whose mode is `chat` — a conversation reopened from before
+    /// the mode was saved — is not on a stop of the wheel: the first press
+    /// lands on `ask`.
     #[test]
     fn a_session_on_chat_starts_the_wheel_at_ask() {
         let mut app = App::default();
         app.sessions
             .insert("s".into(), TuiSessionState::new("s".into()));
         app.active_session_id = Some("s".into());
-        assert_eq!(app.sessions["s"].mode, "chat");
+        app.sessions.get_mut("s").unwrap().mode = "chat".into();
 
         app.cycle_session_mode();
 

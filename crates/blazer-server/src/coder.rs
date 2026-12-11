@@ -1117,6 +1117,14 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         // settings copy ("the agent does not know skills exist") untrue for
         // this one surface.
         .skills_enabled(*state.skills_enabled.read().await)
+        .skills_allowed(*state.skills_enabled.read().await)
+        // A job starts in the factory mode of every conversation (decided
+        // 11-12-2026): `auto`. Left unset it was `PermissionMode::Default`
+        // (`chat`), which raises approval cards for its own edits — and a job
+        // that runs unattended has nobody in front to answer them.
+        .permission_mode(crate::permission_mode_for_client_mode(
+            blazer_core::DEFAULT_SESSION_MODE,
+        ))
         .main_provider(provider)
         .context_window_tokens(job_provider.context_window_tokens)
         .session_store_dir(session_store_dir.clone())

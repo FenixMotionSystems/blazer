@@ -816,13 +816,16 @@ pub fn build_host_capabilities_manifest(
     // sitting in `workspace` all along.
     let memory_notes = {
         let mut notes = vec![
-            json!("Three memory levels: `project` for this project's shared context (a server-managed session also answers `workspace` for the same folder), `platform` for app/surface-level preferences, and `global` only when the user explicitly wants cross-surface carry-over."),
+            // One name per level (decided 11-12): `workspace` is the old
+            // spelling of `project`, still answered when a conversation that
+            // learned it asks, and no longer taught here.
+            json!("Three memory levels: `project` for this project's shared context, `platform` for app/surface-level preferences, and `global` only when the user explicitly wants cross-surface carry-over."),
             json!("Call memory_index(scope) to browse files with section line ranges. Call memory_read(path, section?) to load a file or a specific section. Call memory_save(scope, path, content) to persist notes."),
             json!("Only the scopes listed in memory.dirs above exist on this surface. `user` and `local` are LOCAL-runtime scope names and index nothing here — do not use them, and never read an empty result from one as evidence that nothing is stored."),
         ];
         if let Some(slug) = session_project_scope.as_deref() {
             notes.push(json!(format!(
-                "This session belongs to project '{slug}'. Its memory is the `project` scope (`workspace` names the same folder) — that is where to look for, and where to save, anything project-specific."
+                "This session belongs to project '{slug}'. Its memory is the `project` scope — that is where to look for, and where to save, anything project-specific."
             )));
         }
         serde_json::Value::Array(notes)

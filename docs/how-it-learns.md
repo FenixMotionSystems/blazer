@@ -12,8 +12,9 @@ note is loaded on demand via a tool. Memories are organised in the scopes the me
 tools offer, each with one home:
 
 - **This project**: `project`, kept in `~/.blazer/workspaces/<project>/memory/` and
-  never inside the repository. A server-managed session calls the same folder
-  `workspace`.
+  never inside the repository. It is one name on every surface: `workspace` is
+  the old spelling, still answered for a note written before this, and no longer
+  offered.
 - **This instalment**: `platform`, `~/.blazer/memory/platform/<surface>/`.
 - **Every project**: `global`, `~/.blazer/memory/`.
 - **The project's memory on the server**: `shared`, there only when the folder is

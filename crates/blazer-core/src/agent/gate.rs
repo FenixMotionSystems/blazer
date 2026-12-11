@@ -131,6 +131,33 @@ impl ToolGate {
 }
 
 impl Agent {
+    /// A skill tool while the person has skills switched off.
+    ///
+    /// The conversation may still carry the index and the skills tools — it was
+    /// built while they were on, and rewriting that prefix under it would throw
+    /// the provider's cache away — so the answer is a refusal that names the
+    /// reason, not an offer the model can act on (decided 11-12-2026).
+    fn skills_refusal(&self, tool_type: &ToolType) -> Option<String> {
+        if self.config.skills_allowed {
+            return None;
+        }
+        matches!(
+            tool_type,
+            ToolType::SkillIndex
+                | ToolType::SkillRead
+                | ToolType::SkillWrite
+                | ToolType::SkillRefine
+                | ToolType::SkillDelete
+                | ToolType::SkillProposals
+        )
+        .then(|| {
+            "The person has switched skills off: no skill is used in this conversation now. \
+             Do not retry it — carry on with what you have, or say what the skill would have \
+             given you and why you needed it."
+                .to_string()
+        })
+    }
+
     /// The gate. See the module's doc: this is the only place that decides
     /// whether a tool call runs.
     pub(crate) async fn gate_tool_call(
@@ -179,6 +206,7 @@ impl Agent {
         };
         if let Some(reason) = guarded
             .or(rule_denied)
+            .or_else(|| self.skills_refusal(tool_type))
             .or_else(|| self.blocked_tool_reason(tool_type, name, arguments))
         {
             return ToolGate::refused(reason);

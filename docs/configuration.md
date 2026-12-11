@@ -75,7 +75,7 @@ modal even though the server is what reads it.
 |---|---|---|---|---|
 | `ui.theme` | a theme name | `client.toml` | `now` | The colours of the interface: any name `/theme` lists. |
 | `ui.lang` | `es` or `en` | `client.toml` | `now` | The language of the interface. Absent, the system's language decides. |
-| `ui.skills_enabled` | bool | `client.toml` | `next turn` | The switch for skills, not a filter: off, the agent does not know they exist. |
+| `ui.skills_enabled` | bool | `client.toml` | `next turn` | The switch for skills, not a filter: a conversation that starts with it off does not know they exist. One already running keeps the prompt it was built with — the switch reaches it as a note, and a load is refused (11-12). |
 | `ui.claude_code_skills_enabled` | bool | `client.toml` | `next turn` | Whether the skills under `~/.claude` are imported, read-only. |
 | `ui.bar.spend` | bool | `client.toml` | `now` | Whether the top bar paints what this conversation has spent. |
 | `ui.bar.branch` | bool | `client.toml` | `now` | Whether the status bar paints the git branch and its distance to the upstream. |
@@ -114,7 +114,7 @@ write them and says which file to edit instead. The three stores live beside
 | `providers.<id>.model_output_tokens.<model>` | tokens | `providers.json` | `now` | The most tokens one answer may have, per model and provider. |
 | `providers.<id>.model_sampling.<model>` | an object | `providers.json` | `now` | Temperature, `top_p`, `top_k`, `min_p`, the two penalties and `repeat_penalty`, together. `thinking` and `plain` override them per mode; absent, the endpoint's defaults hold. |
 | `providers.<id>.model_variants.<variant>` | an object | `providers.json` | `now` | A name of its own that points at a real model of the same provider, with an optional `label` and a `body` merged into its requests. A body key Blazer manages is refused. |
-| `agent.skills_enabled` | bool | `skills-settings.json` | `now` | The server's skills switch, the one the web chat and the coder see. |
+| `agent.skills_enabled` | bool | `skills-settings.json` | `now` | The server's skills switch, the one the web chat and the coder see. A conversation already under way keeps the prompt it was built with, as in the terminal. |
 | `git.coauthor` | bool | `coauthor-settings.json` | `now` | Whether the commits Blazer makes carry its co-author line. |
 | `research.searcher_model` | a model name | `research-settings.json` | `now` | The model that runs the searches of a Deep Research run. |
 | `research.curator_model` | a model name | `research-settings.json` | `now` | The model that curates what a Deep Research run found. |
@@ -153,7 +153,7 @@ refusal says which of these it is and where the value is typed.
 | `agent.system_prompt` | `blazer-server.toml` | `restart` | The server's own system prompt: changed from a chat it is a surprise, not a setting. |
 | `server.host` | `blazer-server.toml` | `restart` | The address the server listens on. |
 | `server.port` | `blazer-server.toml` | `restart` | The port the server listens on. |
-| `peers.remote` | `client.toml` | `restart` | What this client does with a message from another machine: it decides who may talk to you, and it is read once on purpose. |
+| `peers.remote` | `client.toml` | `restart` | What this client does with a message from another machine: `allow` (the factory answer, they enter like a subagent's), `ask` (held for you) or `off`. It decides who may talk to you, and it is read once on purpose. |
 | `remote.all` | `client.toml` | `now` | Whether every session of this client may be driven from elsewhere. Remote control is your decision. |
 | `deck.enabled` | `client.toml` | `restart` | Whether the sessions of this client are announced to the Deck: it says where you are. |
 

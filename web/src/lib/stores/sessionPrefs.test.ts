@@ -5,7 +5,7 @@
 
 import { beforeEach, describe, expect, test } from 'bun:test';
 import { stubFetch } from '$lib/testing/svelte-client';
-import { app } from '$lib/stores/app.svelte';
+import { app, startNewChat } from '$lib/stores/app.svelte';
 import { conn } from '$lib/stores/connection.svelte';
 import {
   fetchSessionPrefs,
@@ -159,5 +159,44 @@ describe('el modelo y el modo de cada conversación, en el servidor', () => {
 
     expect(await fetchSessionPrefs('chat-7')).toBeNull();
     await expect(saveSessionPrefs('chat-7', { mode: 'ask' })).resolves.toBeUndefined();
+  });
+
+  /* 11-12-2026 (10.1): una conversación nueva arranca en `auto` y no hereda el
+     modo de la anterior ni el último que se eligió en esta pestaña. La pestaña
+     lo recordaba en `blazer.chatMode` y el chat nuevo nacía con él. */
+  test('un chat nuevo empieza en auto aunque el anterior estuviera en plan', () => {
+    app.chatMode = 'plan';
+    app.activeChatId = 'chat-anterior';
+
+    startNewChat();
+
+    expect(String(app.chatMode)).toBe('auto');
+    expect(localStorage.getItem('blazer.chatMode')).toBeNull();
+  });
+
+  /* Y el modo elegido se guarda con la conversación, no con la pestaña: quien
+     abra otro chat no lo hereda. */
+  test('elegir el modo no lo deja apuntado para el siguiente chat', async () => {
+    app.activeChatId = 'chat-8';
+    serverAnswers({});
+
+    setChatModeForChat('plan');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(localStorage.getItem('blazer.chatMode')).toBeNull();
+    startNewChat();
+    expect(String(app.chatMode)).toBe('auto');
+  });
+
+  /* Un chat guardado sin modo —de antes de que se guardara— se abre en el modo
+     de fábrica, no en el que tuviera la pestaña. */
+  test('un chat guardado sin modo se abre en auto', async () => {
+    app.chatMode = 'ask';
+    serverAnswers({ providerId: 'local', model: 'mimo' });
+
+    await restoreSessionPrefs('chat-9');
+
+    expect(String(app.chatMode)).toBe('auto');
   });
 });

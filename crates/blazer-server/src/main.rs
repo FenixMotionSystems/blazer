@@ -2581,6 +2581,9 @@ async fn main() -> Result<()> {
         // A session on another machine leaving a message for a session this
         // server has on offer: relayed to its owner, decided there.
         .route("/api/peers/send", post(remote::send_peer_handler))
+        // And the way back for a sender that was never on offer: its answers
+        // wait here until it asks for them.
+        .route("/api/peers/inbox", get(remote::peer_inbox_handler))
         .route("/api/sessions/{id}", delete(delete_session_handler))
         // What the chat's `/status` card shows: the session's context, its mode
         // and where compaction fires. Measured, never written.
@@ -3624,17 +3627,18 @@ fn turn_owns_workspace(
         && !builder_mode
 }
 
+/// The mode a chat turn runs in, from the name the client sent.
+///
+/// A turn that names none is the first turn of a conversation, and a
+/// conversation starts in `auto` on every surface (decided 11-12-2026). A name
+/// nobody knows still folds into `chat`, which is the one that asks the most:
+/// a typo must never widen what the agent may do on its own.
 fn normalize_client_mode(mode: Option<&str>) -> String {
-    match mode
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let named = mode.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    match named.as_str() {
         "question" => "chat".to_string(),
-        "chat" | "ask" | "edit" | "auto" | "plan" => {
-            mode.unwrap_or("chat").trim().to_ascii_lowercase()
-        }
+        "chat" | "ask" | "edit" | "auto" | "plan" => named,
+        "" => blazer_core::DEFAULT_SESSION_MODE.to_string(),
         _ => "chat".to_string(),
     }
 }
@@ -5884,6 +5888,14 @@ async fn handle_client_message(
             } else {
                 *state.skills_enabled.read().await
             });
+            // The same switch, live: the prompt an already-started conversation
+            // carries is frozen at its first build, and this is what decides
+            // whether a load is refused now (decided 11-12-2026).
+            builder = builder.skills_allowed(if builder_mode || config_designer_mode {
+                false
+            } else {
+                *state.skills_enabled.read().await
+            });
             // Independent of skills_enabled (and NOT forced off in builder
             // mode): this only gates the read-only Claude Code source.
             builder =
@@ -7031,6 +7043,36 @@ mod injection_plan_tests {
     fn the_named_kind_wins_over_the_old_switch() {
         assert!(injection_plan(Some(InjectionDelivery::Queue), true).after_turn);
         assert!(!injection_plan(Some(InjectionDelivery::Now), true).steer);
+    }
+}
+
+#[cfg(test)]
+mod client_mode_tests {
+    use super::{normalize_client_mode, permission_mode_for_client_mode};
+    use blazer_core::PermissionMode;
+
+    /// 11-12-2026 (10.1): a conversation that has just started runs in `auto`
+    /// on every surface. A turn that names no mode — the first one of a chat,
+    /// or any turn from a client that never touched the chip — used to fall to
+    /// `chat`, so the factory mode of the server was the old one.
+    #[test]
+    fn a_turn_that_names_no_mode_starts_the_conversation_in_auto() {
+        assert_eq!(normalize_client_mode(None), "auto");
+        assert_eq!(normalize_client_mode(Some("")), "auto");
+        assert_eq!(normalize_client_mode(Some("   ")), "auto");
+        assert_eq!(
+            permission_mode_for_client_mode(&normalize_client_mode(None)),
+            PermissionMode::BypassPermissions
+        );
+    }
+
+    /// What a client does name is still read as itself, and a name nobody
+    /// knows keeps folding into `chat`, the mode that asks the most.
+    #[test]
+    fn a_named_mode_is_read_as_itself_and_a_typo_is_chat() {
+        assert_eq!(normalize_client_mode(Some("plan")), "plan");
+        assert_eq!(normalize_client_mode(Some(" QUESTION ")), "chat");
+        assert_eq!(normalize_client_mode(Some("yol")), "chat");
     }
 }
 

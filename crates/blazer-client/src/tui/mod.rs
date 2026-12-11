@@ -1097,6 +1097,15 @@ pub struct App {
     peer_reply_out: Vec<app_peers::PeerReply>,
     peer_reply_inbox:
         std::sync::Arc<std::sync::Mutex<Vec<app_peers::PeerReplyOutcome>>>,
+    /// The answers the server was holding for this window's sessions, as the
+    /// last look at the inbox brought them: a reply to a message sent by a
+    /// session that is not on offer comes back this way (see `app_peers`).
+    peer_taken_inbox: std::sync::Arc<
+        std::sync::Mutex<Vec<(String, blazer_common::remote_session::RemotePeerMessage)>>,
+    >,
+    /// When the inbox was last asked for. Cheap and one hop away, but not on
+    /// every frame: a person is waiting on the answer, so seconds, not minutes.
+    peer_taken_at: Option<std::time::Instant>,
     /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
     /// The event loop drains this each frame instead of polling a single agent_rx.
     pub(crate) session_events_tx:
@@ -1510,6 +1519,8 @@ impl Default for App {
             peer_held_notice: None,
             peer_reply_out: Vec::new(),
             peer_reply_inbox: std::sync::Arc::default(),
+            peer_taken_inbox: std::sync::Arc::default(),
+            peer_taken_at: None,
         };
         app.sync_peer_sessions();
         app
@@ -1758,20 +1769,21 @@ impl App {
         let id = uuid::Uuid::new_v4().to_string();
         let mut state = session_state::TuiSessionState::new(id.clone());
         let default_pair = self.default_session_pair();
-        let (focused_mode, focused_pair, focused_pending) = match self.active_session() {
+        let (focused_pair, focused_pending) = match self.active_session() {
             Some(session) => (
-                session.mode.clone(),
                 (
                     session.model.clone(),
                     session.provider_id.clone(),
                 ),
                 session.model_pair_pending,
             ),
-            None => ("chat".to_string(), (None, None), true),
+            None => ((None, None), true),
         };
         // A new conversation continues with the pair of the conversation it
         // was born from; only a session with none of its own falls to the
-        // installation default.
+        // installation default. Its mode is NOT inherited: every conversation
+        // starts in `auto` (decided 11-12-2026), and only a conversation
+        // reopened from disk brings its own back.
         let has_pair = focused_pair.0.is_some() || focused_pair.1.is_some();
         // A half pair is completed without crossing providers (see
         // `complete_session_pair`); a whole one passes through untouched.
@@ -1781,7 +1793,6 @@ impl App {
             self.server_backend_state.as_ref(),
             default_pair,
         );
-        state.mode = focused_mode;
         state.model = model;
         state.provider_id = provider_id;
         state.model_pair_pending = if has_pair {
@@ -3057,6 +3068,11 @@ impl App {
             // so the index never reaches the system prompt and the agent does
             // not know skills exist. That is the intended semantics, not a bug.
             .skills_enabled(skills_enabled)
+            // The person's wish right now. The builder freezes what the
+            // conversation's prompt carries at its first build, so flipping the
+            // switch mid-conversation is this refusal plus a note, never a
+            // rewritten prefix (decided 11-12-2026).
+            .skills_allowed(skills_enabled)
             .claude_code_skills_enabled(claude_code_skills)
             // TUI-only built-in skill (config-schema anti-hallucination
             // vaccine); the server leaves it off. Always on here — no config

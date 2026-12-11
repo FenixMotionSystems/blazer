@@ -576,7 +576,10 @@ impl App {
                         .preview
                         .as_deref()
                         .and_then(blazer_core::sanitize_session_preview),
-                    mode: "chat".to_string(),
+                    // A conversation from the history whose transcript is
+                    // gone brings no mode back, so it opens in the factory one
+                    // (decided 11-12-2026).
+                    mode: crate::tui::session_mode::DEFAULT_SESSION_MODE.to_string(),
                     workspace: entry
                         .project_dir
                         .clone()

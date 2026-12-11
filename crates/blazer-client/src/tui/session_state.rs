@@ -249,7 +249,7 @@ impl TuiSessionState {
             model: None,
             provider_id: None,
             model_pair_pending: false,
-            mode: "chat".into(),
+            mode: super::session_mode::DEFAULT_SESSION_MODE.into(),
             auto_jail_said: false,
             messages: vec![],
             message_lines: Vec::new(),

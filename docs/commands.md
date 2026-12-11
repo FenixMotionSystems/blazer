@@ -137,6 +137,11 @@ that have to pass — and checks; that is the agent's job, not something you typ
 `/goal` alone reports the active goal, how long it has been running, its checks
 and its last reason; `/goal clear` (also `stop`, `off`, `cancel`) removes it.
 
+**Activating one asks you, in every mode.** The card is the moment you agree to
+a work order that will not stop until its contract is met, so `auto` and `yolo`
+show it too (decided 11-12). A sub-agent cannot activate one: it has nobody to
+ask, and the loop is yours to agree to.
+
 ### `/ask ⟨profile⟩ ⟨question⟩`
 
 Asks a saved agent profile a question without writing the tool call yourself:

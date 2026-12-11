@@ -157,15 +157,37 @@ machine:
 
 | `peers.remote` there | What happens | What the sender reads |
 |---|---|---|
-| `ask` (the default) | Held on the `/peers` screen until you say yes | *Handed to the server* |
-| `allow` | It enters like a local message | *Handed to the server* |
+| `allow` (the default) | It enters like a local message — the same as a subagent's (11-12) | *Handed to the server* |
+| `ask` | Held on the `/peers` screen until you say yes | *Handed to the server* |
 | `off` | Refused before it is even held | *Handed to the server*, then a peer message that says it was refused and why |
+
+A message from another machine is not a stranger by default: another machine of
+yours is another way into the same work, so it enters directly unless you say
+otherwise. `ask` gives you the `/peers` screen, and `off` closes the door
+before anything is held. A value nobody knows still asks.
 
 So the tool's answer is about the relay, never a delivery: the sender is told
 what the server did, and the receiving side decides with its own rules. With
 `off`, the refusal comes back as an ordinary peer message answering the one it
 refused, and the sender reads it marked as written by another session — the
 same way it reads any peer message.
+
+### The answer finds the sender
+
+Writing to another machine never required being on offer, so the answer cannot
+require it either. A reply — a refusal with `off`, or the person's own answer
+on the `/peers` screen — is addressed to the session that wrote, and the server
+keeps it for that session when it is not announcing anything (`ask` or `allow`
+are irrelevant here: the mailbox is the relay's, not the policy's). The session
+takes it on the link it already keeps, the same one the listing and the offers
+use, and it enters by the door any peer message uses, with its own
+`[peers] remote` applied.
+
+What reaches the sender that way is a message like any other: it is marked as
+written by another session, it names the message it answers, and a reply to it
+goes back down the same road. The one thing that is still refused is a *first*
+message to a session id this machine does not know: the mailbox is for answers,
+not a hole where anything can be posted.
 
 ## What works today, and what does not
 
@@ -179,10 +201,9 @@ same way it reads any peer message.
   `[peers] remote`: held for the person (`ask`), delivered (`allow`) or refused
   with an answer that says why (`off`). A rejection on the `/peers` screen
   travels back the way the message came.
-- A message that answers a held one and one that refuses it (`off`) both need
-  the sender to be **offering** a session; if it is not, the receiving TUI says
-  it could not tell it, and that is the truth. Moving that answer onto the
-  owner's own link is the next thing this feature wants (`PeerVerdict`).
+- A message that answers a held one and one that refuses it (`off`) reach the
+  sender whether or not it is offering a session (11-12). The first message to
+  an id this machine does not know is still refused as unknown.
 - Held messages are kept in `~/.blazer/peers/held-peers.json`, written whole
   and read back at startup: a TUI that exits and starts again still has the
   ones waiting for it. Answering one is saved too, so a restart does not ask

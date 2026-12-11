@@ -19,7 +19,7 @@ import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { armCoderLaunchDeadline } from '$lib/coderLaunch';
 import { isDrawerWidth } from '$lib/sidebarDrawer';
-import { loadChatMode, saveChatMode, type ChatMode } from '$lib/chat/chatModes';
+import { DEFAULT_CHAT_MODE, type ChatMode } from '$lib/chat/chatModes';
 import { loadTheme, nextTheme, saveTheme, type Theme } from '$lib/theme';
 import { uniqueBy } from '$lib/unique';
 
@@ -240,11 +240,13 @@ export const app = $state({
   skillProposals: {} as Record<string, { id: string; name: string; description: string }>,
   incognito:     false,
   // The permission mode this chat's turns travel with (`/mode`, and the
-  // composer's chip). `auto` by default and remembered per browser: what runs
-  // in the runner's jail is contained by the jail, so asking for each write in
-  // it was friction nobody was buying safety with (06-12). The server reads it
-  // from each message and builds the turn's permissions from it.
-  chatMode:      loadChatMode() as ChatMode,
+  // composer's chip). Every new conversation starts in `auto` and inherits
+  // nothing: what runs in the runner's jail is contained by the jail, so asking
+  // for each write in it was friction nobody was buying safety with (06-12).
+  // The mode is saved with the conversation, so reopening one brings its own
+  // back; the tab remembers none (11-12). The server reads it from each message
+  // and builds the turn's permissions from it.
+  chatMode:      DEFAULT_CHAT_MODE as ChatMode,
   // Deep Research: per-chat toggle, localStorage-persisted, rides on every
   // message while on (spec §B1). Toggling off mid-run does not kill the run.
   deepResearch:  loadDeepResearch(),
@@ -445,10 +447,15 @@ export function toggleDeepResearch(): void {
   persistDeepResearch();
 }
 
-/** Choose the permission mode of this window's turns, and remember it. */
+/**
+ * Choose the permission mode of the turns in this conversation.
+ *
+ * Only the chip moves here: the conversation gets the mode when the chip's own
+ * path saves it with the session (`setChatModeForChat`). Nothing is kept for
+ * the next conversation, which starts in `auto` like every other (11-12).
+ */
 export function setChatMode(mode: ChatMode): void {
   app.chatMode = mode;
-  saveChatMode(mode);
 }
 
 // ---- Deep Research card + canvas (spec §B5) ----
@@ -1135,8 +1142,10 @@ export function startNewChat(): void {
   app.canvas = createEmptyCanvas() as CanvasState;
   app.mode = 'chat';
   app.pendingAgentSlug = null;
-  // A new chat starts at the server's default pair, not at the model of the
-  // chat that was open before (design 2026-11-14, step 7).
+  // A new chat starts at the factory mode and at the server's default pair,
+  // not at those of the chat that was open before (design 2026-11-14, step 7;
+  // mode, 11-12).
+  app.chatMode = DEFAULT_CHAT_MODE;
   clearSelectedPair();
   persistActiveChatId();
 }

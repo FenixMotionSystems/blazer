@@ -3711,7 +3711,10 @@ fn protocol_session_from_lines(
             id: session_id.to_string(),
             name: derived_title,
             preview: derived_preview,
-            mode: mode.unwrap_or_else(|| "chat".to_string()),
+            // A transcript that never recorded a mode is a conversation with
+            // nothing to bring back: it reads as the factory one (decided
+            // 11-12-2026).
+            mode: mode.unwrap_or_else(|| crate::agent_profile::DEFAULT_SESSION_MODE.to_string()),
             workspace: project_dir.unwrap_or_else(|| "server".to_string()),
             agent_slug: None,
             created_at,
@@ -3963,6 +3966,48 @@ fn truncate(content: &str, max_chars: usize) -> String {
             .collect::<String>()
             .trim()
     )
+}
+
+#[cfg(test)]
+mod factory_mode_tests {
+    use super::*;
+
+    /// 11-12-2026 (10.1): a transcript that never recorded a mode — one from
+    /// before modes were saved, or one whose first turn wrote no metadata —
+    /// reads back as `auto`, the factory mode of the whole product.
+    #[test]
+    fn a_transcript_with_no_mode_reads_back_as_auto() {
+        let entries = vec![SessionEntry::User {
+            content: "hola".into(),
+            ts: "2026-12-11T23:00:00Z".into(),
+            kind: None,
+        }];
+        let (session, _) = protocol_session_from_entries("s1", entries);
+        assert_eq!(
+            session.mode,
+            crate::agent_profile::DEFAULT_SESSION_MODE
+        );
+        assert_eq!(session.mode, "auto");
+    }
+
+    #[test]
+    fn a_transcript_that_recorded_a_mode_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), "con-plan").unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "haz el plan".into(),
+                ts: "2026-12-11T23:00:00Z".into(),
+                kind: None,
+            })
+            .unwrap();
+        store.append_metadata(None, None, Some("plan")).unwrap();
+
+        let (session, _) = load_protocol_session(dir.path(), "con-plan")
+            .unwrap()
+            .expect("the session is on disk");
+        assert_eq!(session.mode, "plan", "reopening keeps the mode it had");
+    }
 }
 
 #[cfg(test)]

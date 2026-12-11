@@ -25,6 +25,10 @@ use crate::remote_session::{RemotePeerMessage, REMOTE_ORIGIN};
 /// Where a session hands another machine's session a message.
 pub const PEER_SEND_PATH: &str = "/api/peers/send";
 
+/// Where a session takes the answers that wait for it: a message to another
+/// machine never required being on offer, so its answer cannot either.
+pub const PEER_INBOX_PATH: &str = "/api/peers/inbox";
+
 /// The listing that says what each owner is offering, remote ones included.
 pub const SESSIONS_PATH: &str = "/api/sessions";
 
@@ -134,6 +138,79 @@ impl Relay {
             .unwrap_or_default()
             .to_string())
     }
+
+    /// The answers waiting for these sessions, oldest first, with the session
+    /// each one is for.
+    ///
+    /// Taking them is what empties the mailbox: the server hands one over
+    /// once. A session takes this on the same link it already keeps, which is
+    /// why an answer reaches one that is not on offer at all.
+    pub async fn inbox(
+        &self,
+        sessions: &[String],
+        timeout: Duration,
+    ) -> Result<Vec<(String, RemotePeerMessage)>, String> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}{}{}", self.base, PEER_INBOX_PATH, inbox_query(sessions));
+        let answer = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.token)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|error| format!("could not reach the server: {error}"))?;
+        let status = answer.status();
+        let body: serde_json::Value = answer
+            .json()
+            .await
+            .map_err(|error| format!("the server did not answer JSON: {error}"))?;
+        if !status.is_success() {
+            return Err(server_words(&body, status.as_u16()));
+        }
+        Ok(inbox_from_answer(&body))
+    }
+}
+
+/// `?session=a&session=b`, each id written the way a URL writes it.
+fn inbox_query(sessions: &[String]) -> String {
+    let mut query = String::new();
+    for (index, id) in sessions.iter().enumerate() {
+        query.push(if index == 0 { '?' } else { '&' });
+        query.push_str("session=");
+        query.push_str(&urlencoding::encode(id));
+    }
+    query
+}
+
+/// The messages in a `/api/peers/inbox` answer: each one with the session it is
+/// for, and a message that does not say who wrote it dropped rather than handed
+/// to a session as an anonymous one.
+pub fn inbox_from_answer(body: &serde_json::Value) -> Vec<(String, RemotePeerMessage)> {
+    body.get("messages")
+        .and_then(|messages| messages.as_array())
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|row| {
+                    let session = row
+                        .get("session_id")
+                        .and_then(|id| id.as_str())
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())?;
+                    let message = row.get("message")?;
+                    let message: RemotePeerMessage =
+                        serde_json::from_value(message.clone()).ok()?;
+                    if message.id.trim().is_empty() || message.from_id.trim().is_empty() {
+                        return None;
+                    }
+                    Some((session.to_string(), message))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What `POST /api/peers/send` takes, field by field. Split out so the shape
@@ -304,6 +381,54 @@ mod tests {
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].name, "sesion-01234567");
         assert_eq!(offered[0].project, "landing");
+    }
+
+    /// The look at the inbox is a list of names the server reads back: one
+    /// `session=` per id, written the way a URL writes it.
+    #[test]
+    fn the_inbox_query_names_each_session() {
+        let sessions = vec!["a".to_string(), "s2".to_string()];
+        assert_eq!(inbox_query(&sessions), "?session=a&session=s2");
+        assert_eq!(inbox_query(&[]), "");
+    }
+
+    /// The answer is the relay's own message shape, with the session it is for:
+    /// who wrote it, what it says and which message it answers all arrive, and a
+    /// row that cannot be read as a message is dropped instead of handed over
+    /// without an author.
+    #[test]
+    fn the_inbox_answer_keeps_the_message_and_the_session_it_is_for() {
+        let row = |session: &str, id: &str, reply_to: Option<&str>| {
+            serde_json::json!({
+                "session_id": session,
+                "message": {
+                    "id": id,
+                    "from_id": "b",
+                    "from": "casa/fix-build",
+                    "text": "no, gracias",
+                    "reply_to": reply_to,
+                    "wake": false,
+                    "ts": "2026-12-11T00:00:00Z",
+                },
+            })
+        };
+        let body = serde_json::json!({
+            "messages": [
+                row("a", "m-2", Some("m-1")),
+                row("", "m-3", None),
+                row("c", "", None),
+            ]
+        });
+
+        let taken = inbox_from_answer(&body);
+
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0].0, "a");
+        assert_eq!(taken[0].1.id, "m-2");
+        assert_eq!(taken[0].1.from, "casa/fix-build");
+        assert_eq!(taken[0].1.text, "no, gracias");
+        assert_eq!(taken[0].1.reply_to.as_deref(), Some("m-1"));
+        assert!(inbox_from_answer(&serde_json::json!({})).is_empty());
     }
 
     /// The body is the server's contract: the id travels, so a repeated relay
