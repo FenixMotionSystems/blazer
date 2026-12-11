@@ -3949,13 +3949,22 @@ impl Agent {
         any
     }
 
-    /// Deliver the mid-turn messages waiting in the injection box that are not
-    /// being edited, in send order, each reported by its id. True when any went.
-    async fn deliver_boxed_injections(&mut self) -> bool {
+    /// Deliver the messages waiting in the injection box that are not being
+    /// edited, in send order, each reported by its id. True when any went.
+    ///
+    /// `after_turn` picks which of the two moments this is: the middle of the
+    /// turn (a tool boundary, or the top of another iteration) reads what was
+    /// sent with Ctrl+Enter, and the close of the turn reads what Enter queued
+    /// for the end of it (lote 192).
+    async fn deliver_boxed_injections(&mut self, after_turn: bool) -> bool {
         let Some(inbox) = self.injection_box.clone() else {
             return false;
         };
-        let ready = inbox.take_ready();
+        let ready = if after_turn {
+            inbox.take_after_turn()
+        } else {
+            inbox.take_ready()
+        };
         let any = !ready.is_empty();
         for entry in ready {
             let text = entry.model_text();
@@ -4193,7 +4202,7 @@ impl Agent {
             }
         }
 
-        let boxed = self.deliver_boxed_injections().await;
+        let boxed = self.deliver_boxed_injections(false).await;
         let peers = if self.has_peer_messages() {
             self.drain_peer_messages().await
         } else {

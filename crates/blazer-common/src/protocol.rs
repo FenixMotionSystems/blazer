@@ -21,6 +21,26 @@ pub struct ClientContext {
     pub canvas_active: bool,
 }
 
+/// How a message sent while the agent is working reaches it (lote 192).
+///
+/// The TUI has had three kinds for a long time — Enter waits for the end of the
+/// turn, Ctrl+Enter is read at the next safe point, Ctrl+Shift+Enter cuts the
+/// call in flight and redirects — and the web only had the middle one. The wire
+/// names them so both surfaces, and any client, say the same three things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectionDelivery {
+    /// Enter: read when the turn in flight has finished — a queue at the end of
+    /// the turn, never in the middle of the reply.
+    Queue,
+    /// Ctrl+Enter: read at the next safe point (the next tool result, or the
+    /// end of the reply) without cutting anything.
+    Now,
+    /// Ctrl+Shift+Enter: the call in flight is cut and the text is read as an
+    /// explicit change of direction.
+    Steer,
+}
+
 /// Messages sent from client (web UI / TUI) to server
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -157,8 +177,15 @@ pub enum ClientMessage {
         /// "Send now": cut the call in progress so the message is read at
         /// once. Without it the message waits for the next point where the
         /// model can take it (a tool result, or the end of the reply).
+        ///
+        /// Kept for a client from before [`InjectionDelivery`]: when
+        /// `delivery` is present it wins.
         #[serde(default)]
         steer: bool,
+        /// Which of the three kinds this is (lote 192). Absent on a client that
+        /// only knows `steer`, and then `steer` decides.
+        #[serde(default)]
+        delivery: Option<InjectionDelivery>,
         /// The client's id for the message. With it the message waits in the
         /// session's queue, where the messages below can still change it, and
         /// its delivery is reported with this id.
@@ -996,6 +1023,61 @@ mod tests {
         assert!(matches!(
             old_client,
             ClientMessage::LaunchCoderJob { project: None, .. }
+        ));
+    }
+
+    // Lote 192: a message sent while the agent works has three kinds, the ones
+    // the TUI already has. The wire names them, and `steer` keeps its old
+    // meaning for a client that has not learned them yet.
+    #[test]
+    fn an_injection_says_which_of_the_three_it_is() {
+        let queued: ClientMessage = serde_json::from_str(
+            r#"{"type":"inject_user_message","session_id":"s","content":"luego","delivery":"queue"}"#,
+        )
+        .expect("a queued message");
+        assert!(matches!(
+            queued,
+            ClientMessage::InjectUserMessage {
+                delivery: Some(InjectionDelivery::Queue),
+                ..
+            }
+        ));
+
+        let now: ClientMessage = serde_json::from_str(
+            r#"{"type":"inject_user_message","session_id":"s","content":"ya","delivery":"now"}"#,
+        )
+        .expect("a now message");
+        assert!(matches!(
+            now,
+            ClientMessage::InjectUserMessage {
+                delivery: Some(InjectionDelivery::Now),
+                ..
+            }
+        ));
+
+        let steer: ClientMessage = serde_json::from_str(
+            r#"{"type":"inject_user_message","session_id":"s","content":"no, así","delivery":"steer"}"#,
+        )
+        .expect("a steer");
+        assert!(matches!(
+            steer,
+            ClientMessage::InjectUserMessage {
+                delivery: Some(InjectionDelivery::Steer),
+                ..
+            }
+        ));
+
+        let old_client: ClientMessage = serde_json::from_str(
+            r#"{"type":"inject_user_message","session_id":"s","content":"de antes","steer":true}"#,
+        )
+        .expect("a client that only knows the switch");
+        assert!(matches!(
+            old_client,
+            ClientMessage::InjectUserMessage {
+                delivery: None,
+                steer: true,
+                ..
+            }
         ));
     }
 

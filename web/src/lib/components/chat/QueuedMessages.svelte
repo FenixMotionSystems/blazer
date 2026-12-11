@@ -4,6 +4,7 @@
     setQueuedEditing,
     saveQueuedEdit,
     removeQueuedMessage,
+    hurryQueuedMessage,
     steerQueuedMessage,
     sendQueuedNow,
   } from '$lib/stores/ws.svelte';
@@ -11,30 +12,40 @@
   // Messages sent while the agent works wait here, pinned above the composer,
   // until the model reads them (2026-10-22). While one is being edited the
   // server holds it back, so a half-written message never goes out.
+  //
+  // Each one says which of the three kinds it is, with the TUI's own words
+  // (lote 192): Enter's queue waits for the end of the turn, «ya» is read at the
+  // next safe point, and a redirect cuts the call and changes the course.
   const T = {
     es: {
-      waiting: 'En cola · lo leerá en el próximo hueco',
-      hurrying: 'Mandando ya…',
+      queue: 'En cola · al final del turno',
+      now: 'Ya · lo leerá en el siguiente punto seguro',
+      steer: 'Redirigiendo · corta y cambia de rumbo',
       editing: 'Editando · no sale hasta que guardes',
       pending: 'Sin enviar',
       edit: 'Editar',
       save: 'Guardar',
       cancel: 'Cancelar',
-      now: 'Mandar ya',
-      nowTitle: 'Corta la llamada en curso para que lo lea ahora',
+      nowAction: 'Ya',
+      nowActionTitle: 'Lo lee en el siguiente punto seguro, sin cortar la generación',
+      steerAction: 'Redirigir',
+      steerActionTitle: 'Corta la generación en seco y manda esto como cambio de dirección',
       send: 'Enviar',
       remove: 'Quitar',
     },
     en: {
-      waiting: 'Queued · read at the next opening',
-      hurrying: 'Sending now…',
+      queue: 'Queued · at the end of the turn',
+      now: 'Now · read at the next safe point',
+      steer: 'Steering · cuts and changes course',
       editing: 'Editing · held until you save',
       pending: 'Not sent',
       edit: 'Edit',
       save: 'Save',
       cancel: 'Cancel',
-      now: 'Send now',
-      nowTitle: 'Cut the current call so it reads this now',
+      nowAction: 'Now',
+      nowActionTitle: 'Read at the next safe point, without cutting the generation',
+      steerAction: 'Redirect',
+      steerActionTitle: 'Cuts the generation and sends this as a change of direction',
       send: 'Send',
       remove: 'Remove',
     },
@@ -78,8 +89,8 @@
     {#each items as item (item.id)}
       <div class="q-item" class:editing={item.editing} role="listitem">
         <div class="q-head">
-          <span class="q-state">
-            {item.editing ? t.editing : item.steer && running ? t.hurrying : running ? t.waiting : t.pending}
+          <span class="q-state" data-delivery={item.delivery}>
+            {item.editing ? t.editing : running ? t[item.delivery] : t.pending}
           </span>
           <div class="q-actions">
             {#if item.editing}
@@ -88,8 +99,11 @@
             {:else}
               <button class="q-btn" onclick={() => startEdit(item.id, item.content)}>{t.edit}</button>
               {#if running}
-                {#if !item.steer}
-                  <button class="q-btn primary" title={t.nowTitle} onclick={() => steerQueuedMessage(sessionId, item.id)}>{t.now}</button>
+                {#if item.delivery === 'queue'}
+                  <button class="q-btn primary" title={t.nowActionTitle} onclick={() => hurryQueuedMessage(sessionId, item.id)}>{t.nowAction}</button>
+                {/if}
+                {#if item.delivery !== 'steer'}
+                  <button class="q-btn" title={t.steerActionTitle} onclick={() => steerQueuedMessage(sessionId, item.id)}>{t.steerAction}</button>
                 {/if}
               {:else}
                 <button class="q-btn primary" onclick={() => sendQueuedNow(sessionId)}>{t.send}</button>

@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { enqueue, takeDelivered, takeById, takeAll, mergeForResend, type QueuedMessage } from './messageQueue';
+import { enqueue, takeDelivered, takeById, takeAll, mergeForResend, goesToTheServerWhileWorking, type QueuedMessage } from './messageQueue';
 
 function item(id: string, content: string, extra: Partial<QueuedMessage> = {}): QueuedMessage {
-  return { id, content, attachments: [], steer: false, timestamp: '2026-10-22T17:35:00Z', ...extra };
+  return { id, content, attachments: [], delivery: 'queue', timestamp: '2026-10-22T17:35:00Z', ...extra };
 }
 
 describe('message queue', () => {
@@ -48,5 +48,20 @@ describe('message queue', () => {
     ]);
     expect(merged.content).toBe('céntrate en la de 8 canales\n\ny mira esto');
     expect(merged.attachments).toEqual([img]);
+  });
+});
+
+// Lote 192: los tres tipos. Enter deja el mensaje a la cola del final del
+// turno — y eso ocurre en esta pestaña, como la cola de la TUI: no se inyecta
+// nada en la generación que corre. Los otros dos sí son inyecciones, y el
+// agente que trabaja tiene que verlas.
+describe('what goes to the server while the agent works', () => {
+  test('the queue for the end of the turn stays in this tab', () => {
+    expect(goesToTheServerWhileWorking('queue')).toBe(false);
+  });
+
+  test('«ya» and the redirect go to the running agent', () => {
+    expect(goesToTheServerWhileWorking('now')).toBe(true);
+    expect(goesToTheServerWhileWorking('steer')).toBe(true);
   });
 });

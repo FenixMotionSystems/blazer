@@ -993,7 +993,7 @@ impl Agent {
                 for (injected, kind) in injected_messages {
                     self.append_injected_message(injected, kind).await;
                 }
-                self.deliver_boxed_injections().await;
+                self.deliver_boxed_injections(false).await;
                 self.drain_background_events();
 
                 // The tool-result boundary: the safe point where new work can
@@ -2927,7 +2927,11 @@ impl Agent {
                     // the session-scoped registry; when one completes, its monitor
                     // wakes the coordinator with the result (new turn via the TUI
                     // bridge, or the session outbox drained at the next run start).
-                    if self.wait_for_background_injection(false).await {
+                    // What Enter queued while this turn ran: the reply is
+                    // written and the turn is closing, which is exactly when a
+                    // queued message is meant to be read (lote 192).
+                    let queued_for_the_end = self.deliver_boxed_injections(true).await;
+                    if self.wait_for_background_injection(false).await || queued_for_the_end {
                         continue;
                     }
 
@@ -7708,6 +7712,8 @@ pub(crate) mod native_loop_tests {
             images: Vec::new(),
             images_stored: true,
             locked: true,
+            after_turn: false,
+            steer: false,
         });
         inbox.push(PendingInjection {
             id: "listo".into(),
@@ -7716,6 +7722,8 @@ pub(crate) mod native_loop_tests {
             images: vec![image.clone()],
             images_stored: true,
             locked: false,
+            after_turn: false,
+            steer: false,
         });
         assert!(agent.wait_for_background_injection(false).await);
 
@@ -7766,6 +7774,8 @@ pub(crate) mod native_loop_tests {
             images: Vec::new(),
             images_stored: false,
             locked: false,
+            after_turn: false,
+            steer: false,
         });
         assert!(agent.wait_for_background_injection(false).await);
 
@@ -7805,6 +7815,8 @@ pub(crate) mod native_loop_tests {
             )],
             images_stored: false,
             locked: false,
+            after_turn: false,
+            steer: false,
         });
         assert!(agent.wait_for_background_injection(false).await);
 

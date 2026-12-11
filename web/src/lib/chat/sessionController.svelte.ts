@@ -2,6 +2,7 @@ import { app } from '$lib/stores/app.svelte';
 import { answerAgentQuestion, sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
 import type { ChatController } from './types';
 import type { Attachment } from '$lib/types';
+import type { InjectionDelivery } from '$lib/messageQueue';
 
 export function createSessionController(): ChatController {
   const question = () => (app.activeChatId ? app.pendingQuestions[app.activeChatId] : undefined);
@@ -11,7 +12,7 @@ export function createSessionController(): ChatController {
     mode: 'interactive',
     get canSend() { return !app.isGenerating || Boolean(question()); },
     get pendingQuestion() { return question()?.text ?? null; },
-    send(text: string, attachments: Attachment[] = [], opts: { steer?: boolean } = {}) {
+    send(text: string, attachments: Attachment[] = [], opts: { delivery?: InjectionDelivery } = {}) {
       // While the agent waits on ask_user, what is typed is the answer.
       if (question() && app.activeChatId) {
         answerAgentQuestion(app.activeChatId, text);

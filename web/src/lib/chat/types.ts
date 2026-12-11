@@ -1,4 +1,5 @@
 import type { ChatMessage, Attachment } from '$lib/types';
+import type { InjectionDelivery } from '$lib/messageQueue';
 export type { ChatMessage };
 
 export type ChatPaneMode = 'interactive' | 'observe';
@@ -22,8 +23,10 @@ export interface ChatController {
   readonly placeholder?: string;
   /** interactive: start a new turn. observe: steer/inject (or answer a
    *  pendingQuestion if one is set). */
-  /** `steer`: "send now" — cut the call in progress instead of waiting. */
-  send(text: string, attachments?: Attachment[], opts?: { steer?: boolean }): void;
+  /** `delivery` is which of the three kinds the message is while the agent
+   *  works (lote 192): Enter queues it for the end of the turn, Ctrl+Enter is a
+   *  «ya» and Ctrl+Shift+Enter cuts the call and redirects. */
+  send(text: string, attachments?: Attachment[], opts?: { delivery?: InjectionDelivery }): void;
   /** Cancel/stop the running turn or job. */
   stop(): void;
 }
