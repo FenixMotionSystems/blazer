@@ -363,25 +363,9 @@ pull-failed = Pull de '{ $name }' falló.
 # ==============================================================================
 # Command menu / Help
 # ==============================================================================
-help-coder = Coder — agente de código autónomo
-help-agent = Agent — agente personalizado desde catalogo
-help-chat = Chat — conversación general
-help-docs = Docs — modo documentación
-help-session-new = Nueva sesión
-help-session-list = Listar sesiones
-help-session-delete = Eliminar sesión
-help-compact = Compactar sesión actual
-help-save = Guardar snapshot
-help-help = Mostrar esta ayuda
-help-model-picker = Seleccionar modelo
-help-provider-picker = Configurar provider
-help-mcp-picker = Seleccionar herramientas MCP
-help-agent-config = Configurar agentes
-help-tools = Mostrar herramientas disponibles
-help-sync = Sincronizar proyecto remoto
-help-copy-last = Copiar última respuesta
-help-clear = Limpiar pantalla
-help-exit = Salir
+# The old menu's flat `help-*` rows lived here. The help of 03-12 draws from
+# `help_entries()` (modals/mod.rs) with `help-cmd-*`, `help-key-*` and
+# `help-concept-*` keys, so those rows could not reach any screen.
 
 # ==============================================================================
 # Provider picker
@@ -1868,10 +1852,12 @@ help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
 help-key-ctrl-d-summary = En el selector de sesiones: borrar la sesión resaltada (Ctrl+D dos veces).
 help-key-ctrl-d-detail =
-    Dentro de /sessions, Ctrl+D arma la sesion resaltada y un segundo Ctrl+D
-    sobre esa misma la borra: se van su carpeta y su entrada del indice.
-    Moverse de fila o escribir en el filtro cancela. La sesion abierta no se
-    puede borrar; cambia a otra primero.
+    Dentro de /sessions, Ctrl+D arma la sesión resaltada y un segundo Ctrl+D
+    sobre esa misma la borra: se van su carpeta y su entrada del índice.
+    Moverse de fila o escribir en el filtro cancela. Cuatro casos se niegan, y
+    el aviso dice por qué: la sesión abierta, una con un agente trabajando, una
+    abierta en otra ventana de Blazer y una que es de otro equipo (se borra
+    donde vive).
 help-key-enter-summary = Enviar el input, o responder a una pregunta o aprobación pendiente.
 help-key-enter-detail = Envía el texto del input al agente. Si un modal está abierto, confirma la selección. Si el agente te pregunta algo, responde con la opción marcada; si pide aprobar una herramienta, aplica la opción marcada (aprobar, aprobar la sesión o denegar).
 
@@ -1929,7 +1915,7 @@ help-key-ctrl-r-summary = Buscar hacia atrás en el historial del input.
 help-key-ctrl-r-detail = Abre una búsqueda sobre lo que ya has escrito. Escribe para filtrar; Ctrl+R o la flecha arriba van a una coincidencia más antigua, Enter lleva la línea al input y Esc devuelve el borrador que tenías. Cualquier otra tecla se queda con la coincidencia y hace allí lo que hace siempre. En /sessions esa misma tecla renombra la sesión resaltada, y el pie de ese selector lo dice.
 help-key-ctrl-s-title = Ctrl+S
 help-key-ctrl-s-summary = Aparcar el mensaje y vaciar el cuadro.
-help-key-ctrl-s-detail = Con texto en el cuadro lo guarda aparte, entero — el cursor donde estaba, las imágenes y los ficheros citados, y los chips de los pegados largos — y deja el cuadro vacío para escribir otra cosa. Cuando ese otro mensaje sale, lo aparcado vuelve solo al cuadro, tal y como estaba. Ctrl+S con el cuadro vacío y algo aparcado lo recupera antes de tiempo. Hay un solo hueco por sesión: aparcar otra cosa sustituye lo anterior y se avisa. La marca «· aparcado» junto al cuadro dice que hay algo esperando.
+help-key-ctrl-s-detail = Con texto en el cuadro lo guarda aparte, entero — el cursor donde estaba, las imágenes y los ficheros citados — y deja el cuadro vacío para escribir otra cosa. Cuando ese otro mensaje sale, lo aparcado vuelve solo al cuadro, tal y como estaba. Ctrl+S con el cuadro vacío y algo aparcado lo recupera antes de tiempo. Hay un solo hueco por sesión: aparcar otra cosa sustituye lo anterior y se avisa. La marca «· aparcado» junto al cuadro dice que hay algo esperando.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Aprobar / Aprobar sesión / Denegar tool, o elegir una opción de una pregunta.
@@ -1941,7 +1927,7 @@ help-key-alt-w-detail = Abre o cierra el panel de grid de sub-agentes. Cuando es
 
 help-key-tab-title = Tab
 help-key-tab-summary = Completar el comando del menú o pasar el foco al siguiente sub-agente.
-help-key-tab-detail = Con el menú de comandos abierto, completa el seleccionado; la flecha derecha, con el cursor al final de la línea, hace lo mismo. En los selectores avanza la selección y en los formularios cambia de campo. Con sub-agentes: en el grid mueve el foco al siguiente panel en vivo; desde el coordinador pasa al siguiente sub-agente sin cambiar de vista. A pantalla completa no hace nada.
+help-key-tab-detail = Con el desplegable de `@` abierto, Tab acepta el fichero señalado y Shift+Tab recorre esa lista hacia atrás. Con el menú de comandos abierto, completa el seleccionado; la flecha derecha, con el cursor al final de la línea, hace lo mismo. En los selectores avanza la selección y en los formularios cambia de campo. Con sub-agentes: en el grid mueve el foco al siguiente panel en vivo; desde el coordinador pasa al siguiente sub-agente sin cambiar de vista. A pantalla completa no hace nada.
 
 help-key-shift-tab-title = Shift+Tab
 help-key-shift-tab-summary = Girar el modo de la sesión; en una lista o un formulario, ir hacia atrás.
@@ -2017,7 +2003,7 @@ help-key-ctrl-l-detail = Vuelve a dibujar toda la pantalla, por si quedan restos
 
 help-key-ctrl-shift-n-title = Ctrl+Shift+N
 help-key-ctrl-shift-n-summary = Abrir una sesión nueva junto a las demás.
-help-key-ctrl-shift-n-detail = Crea una sesión nueva y la deja activa, sin pedir confirmación aunque la actual tenga mensajes. La anterior no se borra. A diferencia de /new, que sí pregunta.
+help-key-ctrl-shift-n-detail = Crea una sesión nueva y la deja activa, sin pedir confirmación aunque la actual tenga mensajes. La anterior no se borra.
 
 help-key-backslash-enter-title = \ + Enter
 help-key-backslash-enter-summary = Salto de línea sin enviar, alternativo a Shift+Enter.

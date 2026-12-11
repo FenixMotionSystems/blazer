@@ -364,25 +364,9 @@ pull-failed = Pull of '{ $name }' failed.
 # ==============================================================================
 # Command menu / Help
 # ==============================================================================
-help-coder = Coder — autonomous coding agent
-help-agent = Agent — custom agent from catalog
-help-chat = Chat — general conversation
-help-docs = Docs — documentation mode
-help-session-new = New session
-help-session-list = List sessions
-help-session-delete = Delete session
-help-compact = Compact current session
-help-save = Save snapshot
-help-help = Show this help
-help-model-picker = Select model
-help-provider-picker = Configure provider
-help-mcp-picker = Select MCP tools
-help-agent-config = Configure agents
-help-tools = Show available tools
-help-sync = Sync remote project
-help-copy-last = Copy last response
-help-clear = Clear screen
-help-exit = Exit
+# The old menu's flat `help-*` rows lived here. The help of 03-12 draws from
+# `help_entries()` (modals/mod.rs) with `help-cmd-*`, `help-key-*` and
+# `help-concept-*` keys, so those rows could not reach any screen.
 
 # ==============================================================================
 # Provider picker
@@ -1870,8 +1854,10 @@ help-key-ctrl-d-summary = In the session picker: delete the highlighted session 
 help-key-ctrl-d-detail =
     Inside /sessions, Ctrl+D arms the highlighted session and a second Ctrl+D
     on that same row deletes it: its folder and its index entry both go.
-    Moving row or typing in the filter cancels. The session you are in cannot
-    be deleted; switch to another first.
+    Moving row or typing in the filter cancels. Four cases are refused, and the
+    notice says why: the session you are in, one with an agent working, one
+    open in another Blazer window, and one that belongs to another computer (it
+    is deleted where it lives).
 help-key-enter-summary = Send the input, or answer a pending question or approval.
 help-key-enter-detail = Submits the input text to the agent. If a modal is open, confirms the selection. When the agent asks you something, answers with the highlighted option; when it asks to approve a tool, applies the highlighted option (approve, approve for the session, or deny).
 
@@ -1929,7 +1915,7 @@ help-key-ctrl-r-summary = Search your input history backwards.
 help-key-ctrl-r-detail = Opens a search over what you have already typed. Type to filter; Ctrl+R or the up arrow go to an older match, Enter takes the line into the input, and Esc gives back the draft you had. Any other key keeps the match and does there what it always does. In /sessions the same key renames the highlighted session instead, and the picker's own footer says so.
 help-key-ctrl-s-title = Ctrl+S
 help-key-ctrl-s-summary = Park the message and empty the box.
-help-key-ctrl-s-detail = With text in the box it keeps it aside, whole — the cursor where it was, the images and the cited files, and the chips of the long pastes — and leaves the box empty for something else. When that other message leaves, what was parked comes back on its own, exactly as it was. Ctrl+S on an empty box with something parked brings it back early. One slot per session: parking another message replaces the earlier one, and the notice says so. The «· parked» mark beside the box says something is waiting.
+help-key-ctrl-s-detail = With text in the box it keeps it aside, whole — the cursor where it was, the images and the cited files — and leaves the box empty for something else. When that other message leaves, what was parked comes back on its own, exactly as it was. Ctrl+S on an empty box with something parked brings it back early. One slot per session: parking another message replaces the earlier one, and the notice says so. The «· parked» mark beside the box says something is waiting.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Approve / Approve session / Deny tool, or choose an option of a question.
@@ -1941,7 +1927,7 @@ help-key-alt-w-detail = Opens or closes the sub-agent panel grid. When in a sub-
 
 help-key-tab-title = Tab
 help-key-tab-summary = Complete the menu's command, or move focus to the next sub-agent.
-help-key-tab-detail = With the command menu open, completes the highlighted command; the right arrow does the same when the cursor is at the end of the line. In pickers it moves the selection, and in forms it moves to the next field. With sub-agents: in the grid it moves focus to the next live panel; from the coordinator it moves to the next sub-agent without changing view. Full-screen, it does nothing.
+help-key-tab-detail = With the `@` popup open, Tab accepts the highlighted file and Shift+Tab walks that list backwards. With the command menu open, completes the highlighted command; the right arrow does the same when the cursor is at the end of the line. In pickers it moves the selection, and in forms it moves to the next field. With sub-agents: in the grid it moves focus to the next live panel; from the coordinator it moves to the next sub-agent without changing view. Full-screen, it does nothing.
 
 help-key-shift-tab-title = Shift+Tab
 help-key-shift-tab-summary = Rotate the session's mode; in a list or a form, go back one.
@@ -2017,7 +2003,7 @@ help-key-ctrl-l-detail = Redraws the whole screen, in case remnants of another w
 
 help-key-ctrl-shift-n-title = Ctrl+Shift+N
 help-key-ctrl-shift-n-summary = Open a new session next to the others.
-help-key-ctrl-shift-n-detail = Creates a new session and makes it active, without asking for confirmation even if the current one has messages. The previous one is not deleted. Unlike /new, which does ask.
+help-key-ctrl-shift-n-detail = Creates a new session and makes it active, without asking for confirmation even if the current one has messages. The previous one is not deleted.
 
 help-key-backslash-enter-title = \ + Enter
 help-key-backslash-enter-summary = Line break without sending, an alternative to Shift+Enter.
