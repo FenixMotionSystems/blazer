@@ -319,12 +319,18 @@ pub(crate) async fn execute_via_runner(
     }
     // The runner's OOM watchdog killed the command because the machine was
     // short of memory. It is not a cap the command hit, and a bare SIGKILL
-    // would read as a crash, so it gets its own words (lote 80).
+    // would read as a crash, so it gets its own words (lote 80). The person
+    // hears about it out of band too: the error is in the chat, and the notice
+    // goes to the inbox their phone and desktop read (decision 2026-12-11,
+    // 18.4).
     if payload
         .get("killed_by_watchdog")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
+        crate::notices::publish(crate::notices::PersonNotice::CommandKilledByMemory {
+            tool: tool.to_string(),
+        });
         bail!(
             "{}",
             blazer_common::tools::oom_watchdog_error_message(tool)
@@ -1414,6 +1420,91 @@ async fn run_workspace_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A runner that answers one canned body per path and remembers what it was
+    /// asked — enough for `execute_via_runner`, which only speaks `/exec`.
+    async fn pretend_runner(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let body = answers
+                        .iter()
+                        .find(|(route, _)| *route == path)
+                        .map(|(_, body)| *body)
+                        .unwrap_or("{}");
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A command the watchdog killed is an error for the model and, out of band,
+    /// a notice for the person: the turn it happened in may be closed by the
+    /// time they look, and the inbox is where their phone reads it (decision
+    /// 2026-12-11, 18.4).
+    #[tokio::test]
+    async fn a_command_the_watchdog_killed_is_also_a_notice_for_the_person() {
+        let base = pretend_runner(vec![(
+            "/exec",
+            r#"{"stdout":"","stderr":"","exit_code":null,"killed_by_watchdog":true}"#,
+        )])
+        .await;
+        let manifest = serde_json::json!({
+            "workspace": {
+                "runner": { "baseUrl": base, "workspaceId": "ws-notice" }
+            }
+        })
+        .to_string();
+        let runner = parse_runner(Some(&manifest)).expect("a runner block");
+        let mut notices = crate::notices::subscribe();
+
+        let error = execute_via_runner(
+            &runner,
+            "workspace_exec",
+            "general",
+            "cargo build",
+            None,
+            5_000,
+        )
+        .await
+        .expect_err("a watchdog kill is an error");
+        assert!(error.to_string().contains("watchdog"), "{error}");
+
+        let mine = crate::notices::PersonNotice::CommandKilledByMemory {
+            tool: "workspace_exec".into(),
+        };
+        let mut seen = Vec::new();
+        while let Ok(notice) = notices.try_recv() {
+            seen.push(notice);
+        }
+        assert!(
+            seen.contains(&mine),
+            "the person is not told: {seen:?}"
+        );
+    }
 
     #[test]
     fn parse_exit_from_stdout_reads_trailing_exit_line() {
