@@ -6352,6 +6352,7 @@ pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         SyncScreen::Sessions => format!(" {} ", tr!(app, "sync-title-sessions")),
         SyncScreen::Confirm => format!(" {} ", tr!(app, "sync-title-confirm")),
         SyncScreen::BindMemo => format!(" {} ", tr!(app, "sync-title-bindmemo")),
+        SyncScreen::Overwrite => format!(" {} ", tr!(app, "sync-title-overwrite")),
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -6370,6 +6371,7 @@ pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         SyncScreen::Sessions => render_sync_sessions_screen(f, app, inner, &modal, theme),
         SyncScreen::Confirm => render_sync_confirm_screen(f, app, inner, &modal, theme),
         SyncScreen::BindMemo => render_sync_bind_memo_screen(f, app, inner, &modal, theme),
+        SyncScreen::Overwrite => render_sync_overwrite_screen(f, app, inner, &modal, theme),
     }
 }
 
@@ -6880,6 +6882,75 @@ fn render_sync_confirm_screen(
                 .add_modifier(Modifier::BOLD),
         )),
     ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+/// A pull that found conversations already here stops and asks (21.4):
+/// replace them, or keep them and save the pulled ones under another name.
+/// Nothing has been written while this is on screen.
+fn render_sync_overwrite_screen(
+    f: &mut Frame,
+    app: &App,
+    inner: Rect,
+    modal: &crate::tui::app_sync_modal::SyncModal,
+    theme: &Theme,
+) {
+    let (collisions, choice) = match modal.pending_pull.as_ref() {
+        Some(pending) => (pending.collisions.as_slice(), pending.choice),
+        None => (&[][..], 0),
+    };
+
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            tr!(app, "sync-overwrite-question", count = collisions.len()).to_string(),
+            Style::default().fg(theme.fg_dim),
+        )),
+    ];
+    for id in collisions.iter().take(8) {
+        lines.push(Line::from(Span::styled(
+            format!("   • {id}"),
+            Style::default().fg(theme.fg),
+        )));
+    }
+    if collisions.len() > 8 {
+        lines.push(Line::from(Span::styled(
+            format!("   … ({})", collisions.len() - 8),
+            Style::default().fg(theme.fg_dim),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    let options = [
+        (0usize, tr!(app, "sync-overwrite-replace")),
+        (1, tr!(app, "sync-overwrite-rename")),
+    ];
+    for (index, label) in options {
+        let focused = choice == index;
+        let marker = if focused { " ▸ " } else { "   " };
+        let mut style = Style::default().fg(if focused { theme.accent } else { theme.fg });
+        if focused {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{label}"),
+            style,
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr!(app, "sync-overwrite-footer").to_string(),
+        Style::default()
+            .fg(theme.success)
+            .add_modifier(Modifier::BOLD),
+    )));
+
     f.render_widget(
         Paragraph::new(lines)
             .alignment(Alignment::Left)

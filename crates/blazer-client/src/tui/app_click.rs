@@ -763,6 +763,9 @@ impl App {
                 (row == SYNC_CONFIRM_BUTTON_ROW).then_some(ClickAction::SyncConfirm)
             }
             SyncScreen::BindMemo => None,
+            // The answer on the Overwrite screen is a choice between two
+            // rows; it is given from the keyboard (21.4).
+            SyncScreen::Overwrite => None,
         }
     }
 }

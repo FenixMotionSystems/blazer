@@ -117,6 +117,85 @@ pub fn extract_bundle(sessions_dir: &Path, data: &[u8]) -> Result<Vec<String>> {
     Ok(ids.into_iter().collect())
 }
 
+/// The session ids a bundle would write, read without writing anything.
+///
+/// Pulling is restoring: a conversation that is already here is not something
+/// to run over with a copy, so the ids are known before a single file lands
+/// (lote 207, 21.4). The same guards the extraction applies are applied here —
+/// an archive that climbs out of the sessions folder is refused either way.
+pub fn bundle_session_ids(data: &[u8]) -> Result<Vec<String>> {
+    use tar::Archive;
+    use zstd::stream::read::Decoder;
+
+    let decoder = Decoder::new(Cursor::new(data))?;
+    let mut archive = Archive::new(decoder);
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let entry_path = entry.path()?.to_path_buf();
+        if !is_safe_entry(&entry_path) {
+            bail!("unsafe archive entry: {}", entry_path.display());
+        }
+        if let Some(Component::Normal(first)) = entry_path.components().next() {
+            ids.insert(first.to_string_lossy().into_owned());
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Which of these conversations are already here, in the order given.
+pub fn existing_sessions(sessions_dir: &Path, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| sessions_dir.join(id.as_str()).is_dir())
+        .cloned()
+        .collect()
+}
+
+/// Extract a pulled bundle, saving the ones that are already here under a new
+/// id instead of over them: «guardar con otro nombre».
+///
+/// Returns the ids as they now sit on disk. The unpacked bundle lands in a
+/// staging folder inside the sessions dir (same filesystem, so the moves are
+/// renames) and is removed afterwards; a failure while moving leaves the
+/// existing conversations untouched.
+pub fn extract_under_new_ids(
+    sessions_dir: &Path,
+    data: &[u8],
+    keep_existing: &[String],
+) -> Result<Vec<String>> {
+    let staging = sessions_dir.join(format!(".pull-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&staging)?;
+    let unpacked = match extract_bundle(&staging, data) {
+        Ok(ids) => ids,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    let mut placed = Vec::new();
+    for id in unpacked {
+        let target_id = if keep_existing.iter().any(|kept| kept == &id) {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            id.clone()
+        };
+        let from = staging.join(&id);
+        let to = sessions_dir.join(&target_id);
+        if to.exists() {
+            // A different conversation took that name while this one was
+            // unpacking. A copy under a fresh id is the only safe answer.
+            let fresh = uuid::Uuid::new_v4().to_string();
+            std::fs::rename(&from, sessions_dir.join(&fresh))?;
+            placed.push(fresh);
+            continue;
+        }
+        std::fs::rename(&from, &to)?;
+        placed.push(target_id);
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(placed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +227,75 @@ mod tests {
             b"img"
         );
         assert!(!dst.path().join("sess-b").exists());
+    }
+
+    /// 21.4: pulling a conversation that is already here asks first. Knowing
+    /// which ones collide costs one read of the bundle, and nothing is written
+    /// to find out.
+    #[test]
+    fn a_bundle_says_which_conversations_it_would_write() {
+        let src = tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("sess-a")).unwrap();
+        std::fs::write(src.path().join("sess-a/conversation.jsonl"), b"a\n").unwrap();
+        std::fs::create_dir_all(src.path().join("sess-b")).unwrap();
+        std::fs::write(src.path().join("sess-b/conversation.jsonl"), b"b\n").unwrap();
+        let bundle = build_bundle(src.path(), &["sess-a".into(), "sess-b".into()]).unwrap();
+
+        let ids = bundle_session_ids(&bundle).unwrap();
+        assert_eq!(ids, vec!["sess-a".to_string(), "sess-b".to_string()]);
+
+        // Nothing was written by asking.
+        let dst = tempdir().unwrap();
+        let here = existing_sessions(dst.path(), &ids);
+        assert!(here.is_empty());
+        assert!(!dst.path().join("sess-a").exists());
+    }
+
+    /// An existing conversation is what a pull finds; asked to keep it, the
+    /// incoming one is saved under another name.
+    #[test]
+    fn keeping_the_one_that_is_here_saves_the_other_under_a_new_name() {
+        let src = tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("sess-a")).unwrap();
+        std::fs::write(
+            src.path().join("sess-a/conversation.jsonl"),
+            b"la de fuera\n",
+        )
+        .unwrap();
+        let bundle = build_bundle(src.path(), &["sess-a".into()]).unwrap();
+
+        let dst = tempdir().unwrap();
+        std::fs::create_dir_all(dst.path().join("sess-a")).unwrap();
+        std::fs::write(
+            dst.path().join("sess-a/conversation.jsonl"),
+            b"la de antes\n",
+        )
+        .unwrap();
+
+        let collisions = existing_sessions(dst.path(), &["sess-a".to_string()]);
+        assert_eq!(collisions, vec!["sess-a".to_string()]);
+
+        let placed = extract_under_new_ids(dst.path(), &bundle, &collisions).unwrap();
+        assert_eq!(placed.len(), 1);
+        assert_ne!(placed[0], "sess-a", "the copy gets an id of its own");
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("sess-a/conversation.jsonl")).unwrap(),
+            "la de antes\n",
+            "the conversation that was here is untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join(&placed[0]).join("conversation.jsonl"))
+                .unwrap(),
+            "la de fuera\n"
+        );
+        // The staging folder is not left behind.
+        let leftovers: Vec<String> = std::fs::read_dir(dst.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".pull-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

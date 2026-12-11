@@ -954,6 +954,7 @@ sync-title-target = Sync — target
 sync-title-sessions = Sync — sessions
 sync-title-confirm = Sync — confirm
 sync-title-bindmemo = Sync — bind memory
+sync-title-overwrite = Sync — that one is already here
 sync-label-category = Category:
 sync-label-action = Action:
 sync-label-target = Target:
@@ -989,6 +990,10 @@ sync-confirm-footer = [Enter] Confirm   [Esc] Cancel
 sync-bindmemo-prompt = Bind memory from an existing project?
 sync-bindmemo-none-focused =  ▸ None (own memory)
 sync-bindmemo-none =    None (own memory)
+sync-overwrite-question = { $count } conversation(s) you are pulling already exist here:
+sync-overwrite-replace = Replace them with the pulled ones
+sync-overwrite-rename = Keep them and save the pulled ones under another name
+sync-overwrite-footer = [↑/↓] choose   [Enter] confirm   [Esc] cancel
 
 # ==============================================================================
 # /sync and /workspace command handlers (app_session_state.rs)
@@ -1006,6 +1011,7 @@ sync-list-error = Could not list the sync: { $error }
 sync-pull-empty = No session arrived.
 sync-pull-success = Pull OK from '{ $slug }': { $count } session(s) brought to local ({ $ids }). Open them with /sessions.
 sync-pull-unpack-error = Pull failed while unpacking: { $error }
+sync-pull-collisions = Nothing was overwritten: { $count } conversation(s) of this pull are already here ({ $ids }). Open /sync to choose between replacing them and saving the pulled ones under another name.
 sync-pull-error = Pull failed: { $error }
 sync-push-empty = No local sessions to send.
 sync-push-preview-item =   • { $id }  { $label }
