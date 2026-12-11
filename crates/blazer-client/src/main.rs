@@ -374,6 +374,10 @@ async fn main() -> Result<()> {
     // ~/.blazer/tmp). Polite signal first, then the final one.
     blazer_core::tools::process_tree::stop_all().await;
 
+    // The audio of a failed dictation is kept for one retry, and for the run
+    // that kept it: closing Blazer takes it too (decision of 11-12, 24.2).
+    tui::forget_the_kept_audio();
+
     // Restore terminal
     disable_raw_mode()?;
     if keyboard_enhancement_supported {

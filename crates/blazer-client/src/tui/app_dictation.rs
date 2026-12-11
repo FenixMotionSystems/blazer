@@ -558,7 +558,11 @@ impl App {
                     match &reason {
                         StopReason::Ear(_) | StopReason::NoMicrophone => {}
                         _ => {
-                            self.dictation.retry = None;
+                            // The file was kept for this one attempt: answered,
+                            // it has nobody left to serve (24.2).
+                            if let Some(path) = self.dictation.retry.take() {
+                                let _ = std::fs::remove_file(path);
+                            }
                             self.dictation.recorder.clear();
                             let body = crate::tr!(
                                 self,
@@ -1121,6 +1125,22 @@ fn write_retry_wav(dir: &std::path::Path, samples: &[i16]) -> Option<std::path::
     Some(path)
 }
 
+/// Delete the kept audio in `dir`. `true` when there was one to delete.
+///
+/// The file exists for exactly one thing: the retry of a phrase that failed. It
+/// goes when that retry comes back with words, and it goes when Blazer closes,
+/// because a minute of somebody's voice is not something to leave lying around
+/// for a retry nobody is going to make (decision of 11-12, 24.2). Best effort:
+/// a missing file is the ordinary case, not an error to report.
+fn forget_the_kept_audio_in(dir: &std::path::Path) -> bool {
+    std::fs::remove_file(dir.join("last.wav")).is_ok()
+}
+
+/// [`forget_the_kept_audio_in`] for the folder the app actually uses.
+pub(crate) fn forget_the_kept_audio() -> bool {
+    forget_the_kept_audio_in(&crate::dictation::config::dictation_dir())
+}
+
 /// `0:03`, the way a dictation's length is read.
 fn clock_of(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -1579,6 +1599,68 @@ mod tests {
         assert_eq!(app.dictation.phase, Phase::Off, "nothing was left in flight");
         assert!(app.dictation.retry.is_some(), "the audio is kept for another try");
         assert!(!app.toasts.is_empty(), "the person reads why");
+    }
+
+    /// A retry that comes back with words takes the kept audio with it: the
+    /// file existed for one attempt, and an answered phrase has no use for it
+    /// (decision of 11-12, 24.2).
+    #[test]
+    fn a_retry_that_works_deletes_the_kept_audio() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().expect("temp");
+        let path = write_retry_wav(dir.path(), &vec![0i16; 320]).expect("the audio");
+        let mut app = app_with_draft("");
+        app.dictation.retry = Some(path.clone());
+        app.dictation.retrying = true;
+        app.dictation.phase = Phase::Transcribing;
+
+        app.dictation_event(DictationEvent::Text {
+            text: "la frase".to_string(),
+            partial: false,
+        });
+        app.dictation_event(DictationEvent::Finished(StopReason::Stopped));
+
+        assert!(app.dictation.retry.is_none(), "nothing left to retry");
+        assert!(
+            !path.exists(),
+            "the audio of an answered retry stays nowhere on disk"
+        );
+        assert_eq!(box_text(&app), "la frase", "and the words are in the box");
+    }
+
+    /// The other ending: the retry fails again, so the audio is still the only
+    /// way back and must stay.
+    #[test]
+    fn a_retry_that_fails_again_keeps_the_audio() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().expect("temp");
+        let path = write_retry_wav(dir.path(), &vec![0i16; 320]).expect("the audio");
+        let mut app = app_with_draft("");
+        app.dictation.retry = Some(path.clone());
+        app.dictation.retrying = true;
+        app.dictation.phase = Phase::Transcribing;
+
+        app.dictation_event(DictationEvent::Finished(StopReason::Ear(EarError::Network {
+            message: "sin red".to_string(),
+        })));
+
+        assert!(path.exists(), "the audio is still there for another try");
+        assert!(app.dictation.retry.is_some());
+    }
+
+    /// Closing Blazer takes it too: a file kept for a retry nobody will make is
+    /// only a minute of somebody's voice left on the disk.
+    #[test]
+    fn closing_blazer_deletes_the_kept_audio() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = write_retry_wav(dir.path(), &vec![0i16; 320]).expect("the audio");
+
+        assert!(forget_the_kept_audio_in(dir.path()), "it was there");
+        assert!(!path.exists(), "and closing Blazer took it");
+        assert!(
+            !forget_the_kept_audio_in(dir.path()),
+            "nothing to do the second time"
+        );
     }
 
     /// The chosen ear is remembered in the file the next run reads.
