@@ -801,8 +801,9 @@ fn status_summary_of(app: &App, theme: &Theme) -> (&'static str, String, ratatui
                 // before the matching ToolRequest arrives (the
                 // block can take seconds to stream in full).
                 // Waiting for one of the local model's slots is NOT working:
-                // the turn is queued behind two conversations whose KV caches
-                // are worth more than the minute it waits (2026-11-27).
+                // the turn is queued behind the conversations that hold them,
+                // whose KV caches are worth more than the minute it waits
+                // (2026-11-27).
                 if app.active_session_is_queued_for_local_model() {
                     tr!(app, "status-queued-local").to_string()
                 } else if let Some(tool_name) = stream.partial_tool.as_deref() {

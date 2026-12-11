@@ -379,6 +379,53 @@ async fn two_conversations_take_the_two_agent_slots() {
     assert_eq!(waiting, 0);
 }
 
+/// How many main slots there are is whatever the provider declares — never
+/// «two»: a box that declares three runs three conversations at once, each in
+/// its own slot, and the fourth waits in the queue (decision 2026-12-11, 18.1).
+#[tokio::test]
+async fn every_slot_a_provider_declares_holds_a_conversation() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0, 1, 2], None).with_wait(Duration::from_secs(30)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let mut held = Vec::new();
+    for conv in ["conv-a", "conv-b", "conv-c"] {
+        let lease = scheduler
+            .acquire(Some(conv), CallKind::Session, &CancellationToken::new())
+            .await
+            .unwrap();
+        held.push(lease);
+    }
+    let slots: Vec<Option<u32>> = held
+        .iter()
+        .map(|(lease, _)| lease.as_ref().map(SlotLease::slot))
+        .collect();
+    assert_eq!(
+        slots,
+        vec![Some(0), Some(1), Some(2)],
+        "one conversation per slot the provider declared"
+    );
+
+    // A fourth has nowhere to go: it waits, it does not land in an aux slot
+    // that was never declared.
+    let waiting = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move {
+            scheduler
+                .acquire(Some("conv-d"), CallKind::Session, &CancellationToken::new())
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (_, waiting_count) = scheduler.snapshot();
+    assert_eq!(waiting_count, 1, "the fourth conversation is in the queue");
+    assert!(!waiting.is_finished(), "and it has no slot yet");
+    waiting.abort();
+}
+
 /// A third conversation with one slot idle: the idle one is saved (when the
 /// provider asked for that), the newcomer's own file is restored, and the exact
 /// order of the `/slots` calls is save-then-restore — never a restore into a
