@@ -502,6 +502,9 @@ provider-badge-disabled = DESACTIVADO
 provider-disabled-toggle-off = Proveedor '{ $id }' desactivado. Su clave y todos sus ajustes siguen donde estaban.
 provider-disabled-toggle-on = Proveedor '{ $id }' vuelve a estar activo.
 provider-disabled-toggle-error = No se pudo cambiar el interruptor: { $error }
+# Lote 205: la misma regla que el servidor, con la misma salida. Apagar el
+# último proveedor encendido deja cada turno contra un servicio sin credencial.
+provider-disabled-toggle-last = No se puede desactivar el último proveedor: añade otro, o bórralo.
 provider-custom-auth-none = sin clave
 provider-custom-auth-inline = clave inline
 provider-custom-auth-env = variable de entorno

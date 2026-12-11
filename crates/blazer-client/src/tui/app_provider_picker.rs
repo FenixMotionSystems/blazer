@@ -1471,6 +1471,16 @@ impl App {
         };
 
         if self.resolved_connection_mode_snapshot() != "server" {
+            // The last provider on is not switched off (decision of 11-12,
+            // 15.1). The server has always refused it, with the way out in the
+            // sentence; this side used to allow it and leave every later turn
+            // on an endpoint with nothing behind it. Same rule, same words.
+            if !enabled && self.is_the_last_provider_on(&entry) {
+                self.push_system_message(
+                    i18n::t_simple(&self.lang, "provider-disabled-toggle-last").to_string(),
+                );
+                return true;
+            }
             let outcome = Self::set_direct_provider_enabled(&entry, enabled);
             let message = match &outcome {
                 Ok(()) => i18n::t(
@@ -1528,6 +1538,32 @@ impl App {
             }
         }
         true
+    }
+
+    /// Whether switching `row` off would leave this machine with nothing to
+    /// dial.
+    ///
+    /// The direct-mode half of the server's rule (`set_provider_enabled` in
+    /// `blazer-server`, same sentence): the providers this machine can actually
+    /// dial and has not switched off — `load_keyed_provider_catalog`, which is
+    /// what every picker and every child agent reads, plus the keys `/key`
+    /// wrote — and the ChatGPT account when it is linked, because it is a
+    /// provider with no row in `providers.json` and no catalogue entry of its
+    /// own. Switching off the only one left is refused rather than done: what
+    /// the person would be left with is a session where every turn fails
+    /// against an endpoint nobody signed up for.
+    fn is_the_last_provider_on(&self, row: &ProviderPickerEntry) -> bool {
+        let cwd = std::env::current_dir().ok();
+        let namespaces = auth_lookup_namespaces(Some("tui"));
+        let another = blazer_common::llm::load_keyed_provider_catalog(cwd.as_deref(), &namespaces)
+            .iter()
+            .any(|provider| provider.id != row.provider_id);
+        if another {
+            return false;
+        }
+        // The account is one of the ways a turn can run, so it is one of the
+        // ones that has to stay for the switch to be allowed.
+        !(row.provider_id != "chatgpt" && Self::chatgpt_account_linked())
     }
 
     /// The direct-mode half of the switch: one boolean in this machine's
@@ -1948,6 +1984,26 @@ mod tests {
         (home, providers)
     }
 
+    /// The same file with a second provider that is on, so that switching
+    /// either of them off is not the last one out.
+    fn home_with_two_providers_on() -> (
+        crate::tui::test_env::HomeGuard,
+        crate::tui::test_env::ProvidersFileGuard,
+    ) {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let providers = crate::tui::test_env::ProvidersFileGuard::with(
+            r#"{"providers": [
+                {"id": "moonshot", "label": "Moonshot", "baseUrl": "https://api.moonshot.test/v1",
+                 "models": ["k2"], "defaultModel": "k2", "source": "cloud"},
+                {"id": "openrouter", "label": "OpenRouter", "baseUrl": "https://openrouter.test/v1",
+                 "models": ["m1"], "defaultModel": "m1", "source": "cloud"},
+                {"id": "lapsed", "label": "Lapsed", "baseUrl": "https://api.lapsed.test/v1",
+                 "models": ["m1"], "defaultModel": "m1", "source": "cloud", "enabled": false}
+            ]}"#,
+        );
+        (home, providers)
+    }
+
     /// A direct-mode `App` on `moonshot`, the provider that is on.
     fn direct_app_on_moonshot() -> App {
         let mut app = App::default();
@@ -2123,7 +2179,7 @@ mod tests {
     /// and the same key brings it back.
     #[tokio::test(flavor = "multi_thread")]
     async fn ctrl_e_switches_the_highlighted_provider_off_and_back_on() {
-        let _files = home_with_one_provider_off();
+        let _files = home_with_two_providers_on();
         let mut app = direct_app_on_moonshot();
         app.lang = i18n::lang_es();
         app.open_provider_picker();
@@ -2158,6 +2214,50 @@ mod tests {
             .unwrap();
         assert!(moonshot.is_enabled(), "and the same key brings it back");
         assert!(!picker(&app).is_disabled("moonshot"));
+    }
+
+    /// Lote 205 (decision 15.1): the terminal refuses to switch off the last
+    /// provider it could dial, with the way out the server gives — «añade otro,
+    /// o bórralo» — instead of leaving every later turn on an endpoint with no
+    /// provider behind it. Nothing is written and the row keeps saying it is on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctrl_e_refuses_to_switch_off_the_last_provider_that_is_on() {
+        let _files = home_with_one_provider_off();
+        let mut app = direct_app_on_moonshot();
+        app.lang = i18n::lang_es();
+        app.open_provider_picker();
+        if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
+            modal.selected = modal
+                .filtered_indices
+                .iter()
+                .position(|&idx| modal.entries[idx].provider_id == "moonshot")
+                .expect("the provider that is on is in the list");
+        }
+
+        assert!(
+            app.toggle_provider_enabled().await,
+            "the key is this screen's: it answers instead of falling through"
+        );
+
+        let path = blazer_common::llm::writable_providers_path().expect("a home");
+        let moonshot = blazer_common::providers_store::load_at(&path)
+            .into_iter()
+            .find(|entry| entry.id == "moonshot")
+            .expect("the provider is still there");
+        assert!(moonshot.is_enabled(), "the last one on stays on");
+        assert!(
+            !picker(&app).is_disabled("moonshot"),
+            "and the row does not say otherwise"
+        );
+        let said = app
+            .active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(
+            said.contains("añade otro, o bórralo"),
+            "the notice names the way out, as the server's does: {said}"
+        );
     }
 
     /// Server mode: the switch is the server's, so the answer is too. The list

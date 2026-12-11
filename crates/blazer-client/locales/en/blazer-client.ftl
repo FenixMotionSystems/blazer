@@ -503,6 +503,9 @@ provider-badge-disabled = DISABLED
 provider-disabled-toggle-off = Provider '{ $id }' switched off. Its key and every setting stay where they are.
 provider-disabled-toggle-on = Provider '{ $id }' is on again.
 provider-disabled-toggle-error = Could not flip the switch: { $error }
+# Lot 205: the server's own rule, with the same way out. Switching off the last
+# provider that is on leaves every turn on a service with no credential.
+provider-disabled-toggle-last = Cannot switch off the last provider: add another one, or delete it.
 provider-custom-auth-none = no key
 provider-custom-auth-inline = inline key
 provider-custom-auth-env = environment variable
