@@ -33,6 +33,11 @@ pub enum CostSource {
     Computed,
     /// Priced, but a maximum: the provider did not say how much was cached.
     Estimated,
+    /// Priced, and close, but not a maximum: this model charges more to write
+    /// the cache than to read fresh input, so a write-heavy turn could bill a
+    /// little above the figure. Kept apart from `Estimated` because the notice
+    /// beside the total says which one it is (decision of 11-12, 17.3).
+    Approximate,
     /// The model has no known price.
     #[default]
     Unknown,
@@ -148,7 +153,8 @@ pub fn price_with(cost: Option<ModelCost>, usage: &TokenUsage) -> (Option<f64>, 
     let estimate = cost.estimate(usage);
     let source = match estimate.precision {
         CostPrecision::Exact => CostSource::Computed,
-        CostPrecision::UpperBound | CostPrecision::Approximate => CostSource::Estimated,
+        CostPrecision::UpperBound => CostSource::Estimated,
+        CostPrecision::Approximate => CostSource::Approximate,
     };
     (Some(estimate.usd), source)
 }
@@ -730,6 +736,9 @@ pub struct Row {
     pub unpriced_calls: u64,
     /// Calls whose figure is a maximum rather than the bill.
     pub estimated_calls: u64,
+    /// Calls whose figure is close but not a maximum: this model charges more
+    /// to write the cache than to read fresh input (17.3).
+    pub approximate_calls: u64,
     pub latency_ms_total: u64,
     pub latency_calls: u64,
     /// Minutes of audio heard (`Modality::Audio`). Kept beside the tokens
@@ -786,6 +795,9 @@ pub fn summarize(entries: &[LedgerEntry], group: GroupBy) -> Vec<Row> {
         if entry.cost_source == CostSource::Estimated {
             row.estimated_calls += 1;
         }
+        if entry.cost_source == CostSource::Approximate {
+            row.approximate_calls += 1;
+        }
         if let Some(ms) = entry.latency_ms {
             row.latency_ms_total += ms;
             row.latency_calls += 1;
@@ -812,6 +824,7 @@ pub fn total(entries: &[LedgerEntry]) -> Row {
                 acc.cost_usd += row.cost_usd;
                 acc.unpriced_calls += row.unpriced_calls;
                 acc.estimated_calls += row.estimated_calls;
+                acc.approximate_calls += row.approximate_calls;
                 acc.latency_ms_total += row.latency_ms_total;
                 acc.latency_calls += row.latency_calls;
                 acc.minutes += row.minutes;
@@ -1306,6 +1319,52 @@ mod tests {
             "an unpriced call is counted, not zeroed"
         );
         assert_eq!(local.hit_rate(), None, "no split reported means no rate");
+    }
+
+    /// The book keeps the two kinds of «not the bill» apart (decision of
+    /// 11-12, 17.3): a ceiling and a figure a cache-write-heavy turn could
+    /// outrun. `estimated_calls` counts the ceiling, `approximate_calls` the
+    /// other, and the notice above the total names whichever is there.
+    #[test]
+    fn a_figure_that_is_not_a_ceiling_is_counted_apart() {
+        // Writing the cache costs more than reading fresh input, so a blind
+        // estimate is close but not a bound.
+        let dear_writes = ModelCost {
+            input: 1.0,
+            output: 2.0,
+            cache_read: Some(0.1),
+            cache_write: Some(2.0),
+        };
+        let (usd, source) = price_with(Some(dear_writes), &TokenUsage::from_totals(1_000_000, 0));
+        assert!(usd.is_some_and(|usd| usd > 0.0));
+        assert_eq!(source, CostSource::Approximate);
+
+        let mut approximate = entry(
+            "1",
+            "2026-10-03T10:00:00Z",
+            "prima",
+            "mimo",
+            1000,
+            None,
+            100,
+            Some(0.002),
+        );
+        approximate.cost_source = source;
+        let mut ceiling = entry(
+            "2",
+            "2026-10-03T11:00:00Z",
+            "prima",
+            "mimo",
+            1000,
+            None,
+            100,
+            Some(0.010),
+        );
+        ceiling.cost_source = CostSource::Estimated;
+
+        let total = total(&[approximate, ceiling]);
+        assert_eq!(total.approximate_calls, 1, "the one that is not a bound");
+        assert_eq!(total.estimated_calls, 1, "and the one that is");
     }
 
     #[test]

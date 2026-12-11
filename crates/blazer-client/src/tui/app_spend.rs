@@ -269,6 +269,14 @@ impl App {
                 &[("n", &total.estimated_calls.to_string())],
             ));
         }
+        if total.approximate_calls > 0 {
+            out.push('\n');
+            out.push_str(&i18n::t(
+                &self.lang,
+                "cost-approximate",
+                &[("n", &total.approximate_calls.to_string())],
+            ));
+        }
         format!("```\n{}\n```", out.trim_end())
     }
 
@@ -550,6 +558,45 @@ mod tests {
         let report = app_in_session("sess").month_report(&[], "2026-10");
         assert!(report.contains("2026-10"));
         assert!(!report.contains("$0"), "{report}");
+    }
+
+    /// The notice under the total says which kind of estimated figure it is
+    /// (decision of 11-12, 17.3): «máximo» only when the number is a ceiling,
+    /// «aproximado» when a cache-write-heavy turn could bill above it.
+    #[test]
+    fn the_estimate_notice_names_the_kind_of_estimate_it_is() {
+        let mut app = app_in_session("sess");
+        app.lang = crate::tui::i18n::lang_es();
+
+        let approximate = e(
+            "1",
+            "2026-10-03T10:00:00Z",
+            "m",
+            1000,
+            None,
+            10,
+            Some(0.01),
+            CostSource::Approximate,
+        );
+        let report = app.month_report(&[approximate], "2026-10");
+        assert!(report.contains("aproximado"), "{report}");
+        assert!(
+            !report.contains("es un máximo"),
+            "it does not claim a ceiling it is not: {report}"
+        );
+
+        let ceiling = e(
+            "2",
+            "2026-10-03T11:00:00Z",
+            "m",
+            1000,
+            None,
+            10,
+            Some(0.01),
+            CostSource::Estimated,
+        );
+        let report = app.month_report(&[ceiling], "2026-10");
+        assert!(report.contains("es un máximo"), "{report}");
     }
 
     #[test]

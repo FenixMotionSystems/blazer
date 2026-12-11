@@ -236,9 +236,11 @@ impl CostEstimate {
     /// into printing `$0.00`. Unpriced models never reach here at all — they
     /// have no `CostEstimate`.
     ///
-    /// The prefix carries the honesty: `≤` for a ceiling, `~` for an
-    /// approximation, nothing for an exact figure. A symbol rather than a word
-    /// because it has to fit beside a model pill.
+    /// The prefix carries the honesty, in one mark: `~` for anything that is
+    /// not the bill. A ceiling and an approximation share it on purpose
+    /// (decision of 11-12, 17.3): a symbol cannot tell them apart to somebody
+    /// who has not looked it up, and the notice beside the total says which one
+    /// this is in words — «es un máximo» or «es aproximado».
     pub fn label(&self) -> Option<String> {
         // Sub-cent sessions get four decimals; anything else two. Rounding to
         // two would turn a real $0.0042 into "$0.00", which is the placeholder
@@ -259,8 +261,7 @@ impl CostEstimate {
         }
         let prefix = match self.precision {
             CostPrecision::Exact => "",
-            CostPrecision::UpperBound => "≤",
-            CostPrecision::Approximate => "~",
+            CostPrecision::UpperBound | CostPrecision::Approximate => "~",
         };
         Some(format!("{prefix}${text}"))
     }
@@ -770,7 +771,14 @@ mod tests {
         };
         let est = read_only.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
         assert_eq!(est.precision, CostPrecision::UpperBound);
-        assert!(est.label().is_some_and(|l| l.starts_with('≤')));
+        assert!(
+            est.label().is_some_and(|l| l.starts_with('~')),
+            "a ceiling and an approximation wear the same mark (decision of \
+             11-12, 17.3): what tells them apart is the notice beside them, not \
+             a symbol nobody can look up. Got {:?}",
+            est.label()
+        );
+        assert_eq!(est.caveat(), Some(UPPER_BOUND_REASON));
 
         // A model with no cache pricing at all bills every prompt token at one
         // rate: there is no split to be ignorant of, so this really is exact.

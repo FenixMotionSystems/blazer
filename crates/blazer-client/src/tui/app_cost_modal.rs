@@ -877,6 +877,16 @@ fn header_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static
             .to_string(),
         );
     }
+    if total.approximate_calls > 0 {
+        notes.push(
+            i18n::t(
+                &app.lang,
+                "cost-approximate",
+                &[("n", &total.approximate_calls.to_string())],
+            )
+            .to_string(),
+        );
+    }
     let server_note = match modal.server_status() {
         ServerStatus::None => None,
         ServerStatus::Loading => Some((tr!(app, "costm-server-loading").to_string(), theme.fg_dim)),
