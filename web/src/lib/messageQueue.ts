@@ -1,6 +1,14 @@
 import type { Attachment } from '$lib/types';
 
 /**
+ * Los tres tipos de mensaje que se mandan con el agente trabajando, los mismos
+ * que tiene la TUI (lote 192): `queue` (Enter) espera al final del turno, `now`
+ * (Ctrl+Enter) se lee en el siguiente punto seguro y `steer` (Ctrl+Shift+Enter)
+ * corta la llamada en curso y redirige.
+ */
+export type InjectionDelivery = 'queue' | 'now' | 'steer';
+
+/**
  * Messages sent while the agent works.
  *
  * They used to be painted into the transcript the moment Enter was pressed,
@@ -13,11 +21,23 @@ export interface QueuedMessage {
   id: string;
   content: string;
   attachments: Attachment[];
-  /** "Send now": the call in progress is cut so it is read at once. */
-  steer: boolean;
+  /** Which of the three kinds it is; `queue` waits for the end of the turn. */
+  delivery: InjectionDelivery;
   timestamp: string;
   /** Being edited: the server holds it back until it is saved. */
   editing?: boolean;
+}
+
+/**
+ * Whether the message goes to the server while the agent is working.
+ *
+ * Enter's queue does not: it waits in this tab, pinned, and goes out as the
+ * next turn when the reply ends — which is exactly what "at the end of the
+ * turn" means, and the same thing the TUI's own command queue does. The other
+ * two are injections the running agent has to see, so they go now.
+ */
+export function goesToTheServerWhileWorking(delivery: InjectionDelivery): boolean {
+  return delivery !== 'queue';
 }
 
 export function enqueue(queues: Record<string, QueuedMessage[]>, sessionId: string, message: QueuedMessage): void {

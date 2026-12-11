@@ -29,6 +29,10 @@ impl App {
                 images: images.clone(),
                 images_stored: false,
                 locked: false,
+                // The TUI's reminder is read at the next safe point, like the
+                // web's Ctrl+Enter.
+                after_turn: false,
+                steer: false,
             });
         // Recallable with the arrows, like any other message sent.
         if session.input_history.last() != Some(&text) {
@@ -193,6 +197,8 @@ impl App {
                     images,
                     images_stored: false,
                     locked: false,
+                    after_turn: false,
+                    steer: false,
                 });
         }
         QueuedKindFlip::Promoted

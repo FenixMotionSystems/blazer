@@ -31,6 +31,12 @@ pub struct PendingInjection {
     pub images_stored: bool,
     /// Being edited: not delivered until unlocked.
     pub locked: bool,
+    /// Queued with Enter: read when the turn in flight ends, never at a tool
+    /// boundary in the middle of it (lote 192).
+    pub after_turn: bool,
+    /// Sent with Ctrl+Shift+Enter: the text is a change of direction, so the
+    /// model reads it wrapped as one.
+    pub steer: bool,
 }
 
 #[derive(Debug, Default)]
@@ -39,9 +45,10 @@ pub struct InjectionBox {
 }
 
 impl PendingInjection {
-    /// The text the model receives: the words, then the attachment note.
+    /// The text the model receives: the words, then the attachment note, and —
+    /// when this is a steer — the wrapper that says the task has changed.
     pub fn model_text(&self) -> String {
-        match self.note.as_deref() {
+        let body = match self.note.as_deref() {
             Some(note) if self.text.trim().is_empty() => {
                 format!("Please inspect the uploaded attachment(s) for this turn.\n\n{note}")
             }
@@ -50,7 +57,16 @@ impl PendingInjection {
                 "Look at the attached image(s).".to_string()
             }
             None => self.text.clone(),
+        };
+        if !self.steer {
+            return body;
         }
+        // The same sentence the TUI's steer has always used: a direction
+        // change, not an error, and the old approach stops here.
+        format!(
+            "[User has steered the task. This is a direction change, not an error.\n\
+             Stop the current approach. New instruction follows.]\n{body}"
+        )
     }
 }
 
@@ -81,6 +97,19 @@ impl InjectionBox {
         }
     }
 
+    /// Turn a waiting message into a redirect, for a person who asked for one
+    /// after sending it: the model then reads it as a change of direction and
+    /// not as another note (lote 192).
+    pub fn set_steer(&self, id: &str, steer: bool) -> bool {
+        match self.lock_entries().iter_mut().find(|e| e.id == id) {
+            Some(entry) => {
+                entry.steer = steer;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn remove(&self, id: &str) -> Option<PendingInjection> {
         let mut entries = self.lock_entries();
         let at = entries.iter().position(|e| e.id == id)?;
@@ -91,10 +120,24 @@ impl InjectionBox {
         self.lock_entries().iter().any(|e| e.id == id)
     }
 
-    /// Everything ready to be read, in send order. Locked messages stay.
+    /// Everything ready to be read at a safe point of the turn in flight, in
+    /// send order. Locked messages stay, and so do the ones queued for the end
+    /// of the turn.
     pub fn take_ready(&self) -> Vec<PendingInjection> {
+        self.take_matching(false)
+    }
+
+    /// Everything queued with Enter, ready now that the turn in flight is
+    /// ending. Locked messages stay: an edit in progress is not a delivery.
+    pub fn take_after_turn(&self) -> Vec<PendingInjection> {
+        self.take_matching(true)
+    }
+
+    fn take_matching(&self, after_turn: bool) -> Vec<PendingInjection> {
         let mut entries = self.lock_entries();
-        let (ready, held): (Vec<_>, Vec<_>) = entries.drain(..).partition(|e| !e.locked);
+        let (ready, held): (Vec<_>, Vec<_>) = entries
+            .drain(..)
+            .partition(|e| !e.locked && e.after_turn == after_turn);
         *entries = held;
         ready
     }
@@ -120,7 +163,67 @@ mod tests {
             images: Vec::new(),
             images_stored: false,
             locked: false,
+            after_turn: false,
+            steer: false,
         }
+    }
+
+    // Lote 192: Enter is a message for the END of the turn. The middle of a
+    // reply is where a tool-result boundary sits, and reading it there is what
+    // Ctrl+Enter («ya») means — not this.
+    #[test]
+    fn a_queued_message_waits_for_the_end_of_the_turn() {
+        let inbox = InjectionBox::default();
+        let mut queued = entry("queue", "cuando termines");
+        queued.after_turn = true;
+        inbox.push(queued);
+        inbox.push(entry("now", "ya"));
+
+        let at_a_tool = inbox.take_ready();
+        assert_eq!(at_a_tool.len(), 1, "only the «ya» one goes mid-turn");
+        assert_eq!(at_a_tool[0].id, "now");
+
+        let at_the_end = inbox.take_after_turn();
+        assert_eq!(at_the_end.len(), 1);
+        assert_eq!(at_the_end[0].id, "queue");
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn a_queued_message_being_edited_waits_even_for_the_end_of_the_turn() {
+        let inbox = InjectionBox::default();
+        let mut queued = entry("queue", "a medio escribir");
+        queued.after_turn = true;
+        inbox.push(queued);
+        assert!(inbox.set_locked("queue", true));
+        assert!(inbox.take_after_turn().is_empty(), "held until it is saved");
+        assert!(inbox.set_locked("queue", false));
+        assert_eq!(inbox.take_after_turn().len(), 1);
+    }
+
+    // Ctrl+Shift+Enter: the same words, read as a change of direction. The
+    // wrapper is the one the TUI's steer has always used, and it is the model
+    // that has to see it — the person's own text is what the transcript keeps.
+    #[test]
+    fn a_steer_is_read_as_a_change_of_direction() {
+        let inbox = InjectionBox::default();
+        let mut steered = entry("steer", "no, por la otra rama");
+        steered.steer = true;
+        inbox.push(steered);
+
+        let ready = inbox.take_ready();
+        assert_eq!(ready.len(), 1, "a steer is read as soon as the call is cut");
+        let text = ready[0].model_text();
+        assert!(text.starts_with("[User has steered the task."), "{text}");
+        assert!(text.ends_with("no, por la otra rama"), "{text}");
+    }
+
+    #[test]
+    fn only_the_steer_carries_the_direction_change() {
+        let inbox = InjectionBox::default();
+        inbox.push(entry("now", "sigue por ahí"));
+        let text = inbox.take_ready()[0].model_text();
+        assert_eq!(text, "sigue por ahí", "a «ya» is read bare (2026-12-03)");
     }
 
     #[test]

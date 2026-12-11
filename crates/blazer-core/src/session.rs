@@ -1011,6 +1011,38 @@ impl SessionStore {
         })
     }
 
+    /// Record how this conversation is held — the pair its turns run on and the
+    /// mode they ask in — and write only what is news.
+    ///
+    /// Returns whether anything was written. The file is append-only and a line
+    /// per turn is noise, so a turn that carries the pair and the mode the
+    /// conversation already had costs nothing (lote 192).
+    pub fn append_prefs(&mut self, prefs: &SessionPrefs) -> anyhow::Result<bool> {
+        let current = session_prefs_from_entries(&self.load()?);
+        let model = non_empty_owned(prefs.model.as_deref());
+        let provider = non_empty_owned(prefs.provider_id.as_deref());
+        let mut wrote = false;
+        // The pair is one thing: the same model reached through another
+        // provider is another pair. A model with nothing said about its
+        // provider is rewritten only when the model itself changed — the line
+        // would otherwise drop the provider it used to carry.
+        let pair_changed = model != current.model
+            || (provider.is_some() && provider != current.provider_id);
+        if model.is_some() && pair_changed {
+            self.append_model_pair(
+                provider.as_deref().unwrap_or_default(),
+                model.as_deref().unwrap_or_default(),
+            )?;
+            wrote = true;
+        }
+        let mode = non_empty_owned(prefs.mode.as_deref());
+        if mode.is_some() && mode != current.mode {
+            self.append_metadata(None, None, mode.as_deref())?;
+            wrote = true;
+        }
+        Ok(wrote)
+    }
+
     pub fn append_ephemeral_metadata(&mut self, ephemeral: bool) -> anyhow::Result<()> {
         self.append(&SessionEntry::SessionMeta {
             title: None,
@@ -1349,6 +1381,54 @@ fn repaired_pair(entries: &[SessionEntry], mut pair: SessionModelPair) -> Sessio
         pair.provider_id = Some(provider);
     }
     pair
+}
+
+/// How a conversation is held: the pair its next turn goes with and the
+/// permission mode its turns ask in.
+///
+/// Both used to live on one browser — the pair in its `localStorage`, the mode
+/// in memory — so the same conversation opened on a phone came up with another
+/// model and another mode. They belong to the conversation, and the
+/// conversation is the transcript: this is what the server reads and writes
+/// (lote 192).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// What a transcript says about [`SessionPrefs`]. The pair comes from
+/// [`session_model_pair_from_entries`] — the person's own pick first, the last
+/// answer that named both halves when they never picked — and the mode from the
+/// last metadata line that named one, so a later title or preview line erases
+/// neither.
+pub fn session_prefs_from_entries(entries: &[SessionEntry]) -> SessionPrefs {
+    let pair = session_model_pair_from_entries(entries);
+    let mode = entries.iter().rev().find_map(|entry| match entry {
+        SessionEntry::SessionMeta { mode, .. } => non_empty_owned(mode.as_deref()),
+        _ => None,
+    });
+    SessionPrefs {
+        provider_id: pair.provider_id,
+        model: pair.model,
+        mode,
+    }
+}
+
+/// Read how a session is held. A missing or unsafe session yields the empty
+/// prefs, the same way an old transcript does.
+pub fn load_session_prefs_in_dir(base_dir: &Path, session_id: &str) -> SessionPrefs {
+    if !is_safe_session_id(session_id) {
+        return SessionPrefs::default();
+    }
+    let path = session_file_path(base_dir, session_id);
+    load_entries_from_path(&path)
+        .map(|entries| session_prefs_from_entries(&entries))
+        .unwrap_or_default()
 }
 
 /// Read the pair a session was left on. A missing or unsafe session yields the
@@ -6024,6 +6104,93 @@ mod owner_lock_windows_tests {
             kind: None,
         })
         .expect("the store owns it now on Windows too");
+    }
+}
+
+/// Lote 192: how a conversation is held — the pair it runs on and the mode it
+/// asks in — is remembered by the server, with the conversation, so a chat
+/// opened from another device shows the same model and the same mode.
+#[cfg(test)]
+mod session_prefs_tests {
+    use super::*;
+
+    fn lines_of(dir: &Path, id: &str) -> usize {
+        std::fs::read_to_string(session_file_path(dir, id))
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn the_pair_and_the_mode_are_saved_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), "web-chat").unwrap();
+        assert_eq!(
+            load_session_prefs_in_dir(dir.path(), "web-chat"),
+            SessionPrefs::default(),
+            "a conversation nobody held yet has no opinion"
+        );
+
+        let prefs = SessionPrefs {
+            provider_id: Some("chatgpt".into()),
+            model: Some("gpt-6.2-sol".into()),
+            mode: Some("plan".into()),
+        };
+        assert!(store.append_prefs(&prefs).unwrap(), "the first write is news");
+        assert_eq!(load_session_prefs_in_dir(dir.path(), "web-chat"), prefs);
+    }
+
+    // The file is append-only and grows one line per turn: a turn that carries
+    // the pair and the mode the conversation already had must not add one.
+    #[test]
+    fn writing_what_is_already_there_adds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), "quiet").unwrap();
+        let prefs = SessionPrefs {
+            provider_id: Some("chatgpt".into()),
+            model: Some("gpt-6.2-sol".into()),
+            mode: Some("auto".into()),
+        };
+        assert!(store.append_prefs(&prefs).unwrap());
+        let written = lines_of(dir.path(), "quiet");
+
+        assert!(!store.append_prefs(&prefs).unwrap(), "nothing new to say");
+        assert_eq!(lines_of(dir.path(), "quiet"), written);
+    }
+
+    #[test]
+    fn a_new_mode_does_not_erase_the_pair_and_a_new_model_does_not_erase_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new_in_dir(dir.path(), "changing").unwrap();
+        store
+            .append_prefs(&SessionPrefs {
+                provider_id: Some("local".into()),
+                model: Some("ornith".into()),
+                mode: Some("auto".into()),
+            })
+            .unwrap();
+
+        store
+            .append_prefs(&SessionPrefs {
+                mode: Some("plan".into()),
+                ..SessionPrefs::default()
+            })
+            .unwrap();
+        let after_mode = load_session_prefs_in_dir(dir.path(), "changing");
+        assert_eq!(after_mode.mode.as_deref(), Some("plan"));
+        assert_eq!(after_mode.model.as_deref(), Some("ornith"), "the pair stays");
+        assert_eq!(after_mode.provider_id.as_deref(), Some("local"));
+
+        store
+            .append_prefs(&SessionPrefs {
+                provider_id: Some("chatgpt".into()),
+                model: Some("gpt-6.2-sol".into()),
+                ..SessionPrefs::default()
+            })
+            .unwrap();
+        let after_model = load_session_prefs_in_dir(dir.path(), "changing");
+        assert_eq!(after_model.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(after_model.provider_id.as_deref(), Some("chatgpt"));
+        assert_eq!(after_model.mode.as_deref(), Some("plan"), "the mode stays");
     }
 }
 

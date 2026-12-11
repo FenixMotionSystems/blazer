@@ -17,7 +17,7 @@ import {
   startNewChat,
 } from '$lib/stores/app.svelte';
 import { conn, isServerMode } from '$lib/stores/connection.svelte';
-import { restoreSessionModel } from '$lib/stores/modelSelection.svelte';
+import { restoreSessionPrefs } from '$lib/stores/modelSelection.svelte';
 import { requestLoadSession } from '$lib/stores/ws.svelte';
 import type { View } from './routes';
 import type { SettingsSection } from './settingsSections';
@@ -40,7 +40,7 @@ export function openConversation(id: string): void {
   if (!id.trim()) return;
   app.mode = 'chat';
   app.activeRemoteId = null;
-  void restoreSessionModel(id);
+  void restoreSessionPrefs(id);
   if (APP_HOST === 'web' && isServerMode(conn.config)) {
     showServerChatSession(id);
     requestLoadSession(id);

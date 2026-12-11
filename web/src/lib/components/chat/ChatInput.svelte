@@ -8,7 +8,8 @@
   import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { requestCompact, sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata, setChatMode } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata } from '$lib/stores/app.svelte';
+  import { setChatModeForChat } from '$lib/stores/sessionPrefs.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, applyProviderSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
@@ -31,7 +32,9 @@
     mentionQuery,
   } from '$lib/chat/mentionMenu';
   import type { LibraryChat, LibraryItem } from '$lib/artifactLibrary';
-  import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
+  import { hasSoftKeyboard } from '$lib/softKeyboard';
+  import { sendKindFor, type SendKind } from '$lib/sendShortcut';
+  import type { InjectionDelivery } from '$lib/messageQueue';
   import { composerSend } from '$lib/chat/composerSend';
   import { attachmentIcon, attachmentKind, attachmentTint } from '$lib/attachments';
   import type { AttachType, Attachment } from '$lib/types';
@@ -59,7 +62,7 @@
     /** The chat this composer writes for, when it is not `app.activeChatId`
      *  (a remote session). Left out, the window's open chat is the one. */
     draftKey?: string;
-    onsend?: (text: string, attachments: Attachment[], opts?: { steer?: boolean }) => void;
+    onsend?: (text: string, attachments: Attachment[], opts?: { delivery?: InjectionDelivery }) => void;
     onstop?: () => void;
     /** `/btw`: open the margin on this chat. The panel lives in the pane, so
      *  the composer only says that somebody asked for one. */
@@ -234,6 +237,8 @@
   let mobileToolsOpen = $state(false);
   /** The permission-mode menu, which the chip in the toolbar opens. */
   let modeMenuOpen = $state(false);
+  /** The three ways to send while the agent works, on a phone with no Ctrl. */
+  let sendMenuOpen = $state(false);
 
   /** Enter types a newline on a touch keyboard and sends on a physical one.
    *  Note this is NOT the ≤768px breakpoint the toolbar uses: that one is about
@@ -290,12 +295,13 @@
    *  mode, and its label already says which one is in force. */
   function cycleChatMode() {
     const at = CHAT_MODES.indexOf(app.chatMode);
-    setChatMode(CHAT_MODES[(at + 1) % CHAT_MODES.length] as ChatMode);
+    setChatModeForChat(CHAT_MODES[(at + 1) % CHAT_MODES.length] as ChatMode);
   }
 
   function onDocClickMobileTools() {
     mobileToolsOpen = false;
     modeMenuOpen = false;
+    sendMenuOpen = false;
   }
 
   // "Type anywhere" — when a printable key is pressed while no input/textarea/
@@ -590,11 +596,15 @@
         return;
       }
     }
-    // Anything this doesn't claim falls through to the textarea, which for
-    // Enter means a newline — the only way to write one on a phone.
-    if (shouldSendOnEnter(e, softKeyboard)) {
+    // The three kinds the TUI has (lote 192): Enter leaves the message for the
+    // end of the turn, Ctrl+Enter is a «ya» and Ctrl+Shift+Enter cuts the
+    // generation and redirects. Anything this does not claim falls through to
+    // the textarea, which for Enter means a newline — the only way to write one
+    // on a phone.
+    const kind = sendKindFor(e, softKeyboard);
+    if (kind) {
       e.preventDefault();
-      send();
+      void send(kind);
     }
   }
 
@@ -657,7 +667,7 @@
       // The mode the server applies to this chat's turns: `auto` unless this
       // window chose another, and remembered after a reload.
       currentChatMode: () => app.chatMode,
-      setChatMode: (m) => setChatMode(m as ChatMode),
+      setChatMode: (m) => setChatModeForChat(m as ChatMode),
       newChat: () => startNewChat(),
       // `/status`: the pair the next turn will carry, and the session's own
       // figures, measured by the server that holds the transcript.
@@ -720,8 +730,10 @@
     });
   }
 
-  /** `steer`: the composer's "send now" while the agent works. Enter queues. */
-  async function send(steer = false) {
+  /** Which of the three kinds this message is (lote 192). Enter queues it for
+   *  the end of the turn; Ctrl+Enter and Ctrl+Shift+Enter are the two
+   *  injections, and the phone picks any of them in the send button's menu. */
+  async function send(delivery: InjectionDelivery = 'queue') {
     // A message never leaves with an attachment still on its way — a chip the
     // server has not registered, or a paste still being read (lote 138). The
     // person is told why the key did nothing; "nothing happened" reads as a
@@ -794,9 +806,9 @@
     pending = [];
     if (taEl) taEl.style.height = 'auto';
     if (onsend) {
-      onsend(body, attachments, { steer });
+      onsend(body, attachments, { delivery });
     } else {
-      sendChatMessage(body, attachments, { steer });
+      sendChatMessage(body, attachments, { delivery });
     }
   }
 
@@ -1019,7 +1031,7 @@
                   aria-selected={app.chatMode === mode}
                   onclick={(event) => {
                     event.stopPropagation();
-                    setChatMode(mode as ChatMode);
+                    setChatModeForChat(mode as ChatMode);
                     modeMenuOpen = false;
                   }}
                 >
@@ -1106,7 +1118,12 @@
            thing to go when the row runs out of room. -->
       <div class="send-group">
         {#if !softKeyboard}
-          <span class="hint" title={copy.sendHint}><kbd>↵</kbd> enviar · <kbd>⇧↵</kbd> salto</span>
+          <!-- The three kinds, in three words: the title spells all of them out,
+               Shift+Enter included. It is the first thing to go when the row
+               runs out of room. -->
+          <span class="hint" title={copy.sendHint}>
+            <kbd>↵</kbd> {copy.sendHintQueue} · <kbd>Ctrl+↵</kbd> {copy.sendHintNow} · <kbd>Ctrl+⇧↵</kbd> {copy.sendHintSteer}
+          </span>
         {/if}
         {#if showStop || app.isGenerating}
           <!-- Enter steers while the agent runs, but the only button was Stop, so
@@ -1119,17 +1136,50 @@
             </svg>
           </button>
           {#if text.trim() || pending.length}
-            <button
-              class="send-btn steer"
-              aria-label={copy.sendSteer}
-              title={copy.sendSteer}
-              onclick={() => send(true)}
-              disabled={uploadInFlight || preparing > 0}
-            >
-              <svg viewBox="0 0 16 16" fill="white">
-                <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
-              </svg>
-            </button>
+            {#if softKeyboard}
+              <!-- A phone has no Ctrl: the button opens the three options. -->
+              <button
+                class="send-btn steer"
+                aria-haspopup="menu"
+                aria-expanded={sendMenuOpen}
+                aria-label={copy.sendMenuTitle}
+                title={copy.sendMenuTitle}
+                onclick={() => (sendMenuOpen = !sendMenuOpen)}
+                disabled={uploadInFlight || preparing > 0}
+              >
+                <svg viewBox="0 0 16 16" fill="white">
+                  <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+                </svg>
+              </button>
+              {#if sendMenuOpen}
+                <div class="send-menu" role="menu" aria-label={copy.sendMenuTitle}>
+                  <button class="send-menu-row" role="menuitem" data-send-kind="queue" onclick={() => { sendMenuOpen = false; void send('queue'); }}>
+                    <span class="send-menu-name">{copy.sendQueue}</span>
+                    <span class="send-menu-note">{copy.sendQueueNote}</span>
+                  </button>
+                  <button class="send-menu-row" role="menuitem" data-send-kind="now" onclick={() => { sendMenuOpen = false; void send('now'); }}>
+                    <span class="send-menu-name">{copy.sendNow}</span>
+                    <span class="send-menu-note">{copy.sendNowNote}</span>
+                  </button>
+                  <button class="send-menu-row" role="menuitem" data-send-kind="steer" onclick={() => { sendMenuOpen = false; void send('steer'); }}>
+                    <span class="send-menu-name">{copy.sendRedirect}</span>
+                    <span class="send-menu-note">{copy.sendRedirectNote}</span>
+                  </button>
+                </div>
+              {/if}
+            {:else}
+              <button
+                class="send-btn steer"
+                aria-label={copy.sendSteer}
+                title={copy.sendSteer}
+                onclick={() => send('now')}
+                disabled={uploadInFlight || preparing > 0}
+              >
+                <svg viewBox="0 0 16 16" fill="white">
+                  <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+                </svg>
+              </button>
+            {/if}
           {/if}
         {:else}
           <button
@@ -1217,7 +1267,32 @@
   display: flex; align-items: center;
   margin-left: auto;
   min-width: 0;
+  position: relative;
 }
+/* The phone's three ways to send while the agent works (lote 192): they open
+   above the button, one line each, with the sentence that says what it does. */
+.send-menu {
+  position: absolute;
+  bottom: calc(100% + 8px); right: 0;
+  width: 260px;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+  z-index: 60;
+}
+.send-menu-row {
+  display: flex; flex-direction: column; gap: 2px;
+  width: 100%; text-align: left;
+  padding: 8px 10px; border: none; border-radius: 8px;
+  background: transparent; color: var(--text); font: inherit;
+  cursor: pointer;
+}
+.send-menu-row:hover, .send-menu-row:focus-visible { background: var(--surface-2); }
+.send-menu-name { font-size: 13px; font-weight: 600; }
+.send-menu-note { font-size: 11.5px; color: var(--text-3); line-height: 1.3; }
 .canvas-btn {
   display: flex; align-items: center; gap: 4px;
   padding: 4px 8px; border-radius: 5px;

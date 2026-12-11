@@ -29,7 +29,7 @@ import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
 import { pendingQuestionFromProgressLine } from '$lib/chat/coderMessages';
 import { serverText } from '$lib/serverText';
 import { toolRowStatus } from '$lib/toolRowStatus';
-import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
+import { enqueue as enqueueMessage, goesToTheServerWhileWorking, takeById, takeAll, mergeForResend, type InjectionDelivery, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
@@ -1330,7 +1330,7 @@ export function stopGeneration(): void {
 export function sendChatMessage(
   content: string,
   attachments: Attachment[] = [],
-  opts: { steer?: boolean } = {},
+  opts: { delivery?: InjectionDelivery } = {},
 ): void {
   // A turn with no words and no attachment is nothing to ask: the composer
   // refuses it (button disabled) and this is the second door, for any other
@@ -1369,20 +1369,27 @@ export function sendChatMessage(
   _lastSendAt = nowMs;
 
   // Sent while the agent works: the message waits in this chat's queue, pinned
-  // above the composer, and in the server's injection box, where it can still be
-  // edited or withdrawn. It enters the transcript only when the model reads it
-  // (`user_message_delivered`). Painting it at once split the reply being
-  // streamed in two (2026-10-22).
+  // above the composer, and — for the two that are injections — in the server's
+  // injection box, where it can still be edited or withdrawn. It enters the
+  // transcript only when the model reads it (`user_message_delivered`). Painting
+  // it at once split the reply being streamed in two (2026-10-22).
+  //
+  // The kind is the TUI's three (lote 192). Enter's queue stays here, like the
+  // TUI's own command queue, and goes out as the next turn when the reply ends;
+  // «ya» and the redirect are what the running agent has to see now.
   if (app.isGenerating && app.activeChatId) {
+    const delivery = opts.delivery ?? 'queue';
     const item: QueuedMessage = {
       id: crypto.randomUUID(),
       content,
       attachments,
-      steer: Boolean(opts.steer),
+      delivery,
       timestamp: now(),
     };
     enqueueMessage(app.queuedMessages, app.activeChatId, item);
-    sendQueuedToServer(app.activeChatId, item);
+    if (goesToTheServerWhileWorking(delivery)) {
+      sendQueuedToServer(app.activeChatId, item);
+    }
     return;
   }
 
@@ -1554,7 +1561,11 @@ function sendQueuedToServer(sessionId: string, item: QueuedMessage): void {
       content: item.content,
       attachment_ids: attachmentIds,
       client_context: clientContext(),
-      steer: item.steer,
+      // The kind, spelled both ways: `delivery` is the three kinds (lote 192)
+      // and `steer` is what a TUI relaying this session, or a server from
+      // before them, still reads.
+      delivery: item.delivery,
+      steer: item.delivery === 'steer',
       client_id: item.id,
     },
     messageId: item.id,
@@ -1598,16 +1609,33 @@ export function removeQueuedMessage(sessionId: string, id: string): void {
   }
 }
 
-/** "Send now": cut the call in progress so the model reads this at once. */
+/** «Ya» on a message queued for the end of the turn: it goes in now, and the
+ *  agent reads it at the next safe point without cutting anything (lote 192). */
+export function hurryQueuedMessage(sessionId: string, id: string): void {
+  const item = queuedItem(sessionId, id);
+  if (!item || item.delivery !== 'queue') return;
+  item.delivery = 'now';
+  item.editing = false;
+  if (isSessionRunning(sessionId)) sendQueuedToServer(sessionId, item);
+  else releaseQueueAfterTurn(sessionId);
+}
+
+/** "Redirect": cut the call in progress and send this as a change of direction. */
 export function steerQueuedMessage(sessionId: string, id: string): void {
   const item = queuedItem(sessionId, id);
   if (!item) return;
-  item.steer = true;
+  // Whether the server already holds it: a message queued for the end of the
+  // turn never left this tab, so it has to go now; one that did only needs the
+  // order that turns it into a redirect.
+  const alreadySent = item.delivery !== 'queue';
+  item.delivery = 'steer';
   item.editing = false;
-  if (isSessionRunning(sessionId)) {
+  if (!isSessionRunning(sessionId)) {
+    releaseQueueAfterTurn(sessionId);
+  } else if (alreadySent) {
     sendSocketMessage({ type: 'steer_queued_message', session_id: sessionId, id });
   } else {
-    releaseQueueAfterTurn(sessionId);
+    sendQueuedToServer(sessionId, item);
   }
 }
 

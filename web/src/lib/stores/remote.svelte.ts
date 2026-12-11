@@ -44,6 +44,7 @@ import {
   type RemoteView,
 } from '$lib/remote/watch';
 import type { Attachment } from '$lib/types';
+import type { InjectionDelivery } from '$lib/messageQueue';
 
 export const remoteList = $state({
   rows: [] as RemoteSessionRow[],
@@ -347,7 +348,7 @@ function sendOrder(id: string, frame: Record<string, unknown>): boolean {
 
 /** A message typed while following. While the session waits on a question,
  *  what is typed is the answer to it. */
-export function sendRemoteMessage(id: string, content: string, attachments: Attachment[] = [], opts: { steer?: boolean } = {}): void {
+export function sendRemoteMessage(id: string, content: string, attachments: Attachment[] = [], opts: { delivery?: InjectionDelivery } = {}): void {
   const body = content.trim();
   // A file from the phone rides inside the message: the session runs on the
   // person's computer, and the PC is what writes it into the session's assets.
@@ -368,9 +369,17 @@ export function sendRemoteMessage(id: string, content: string, attachments: Atta
     pushToast({ kind: 'warning', title: copy.remoteListLabel, body: copy.remoteAttachmentsNextTurn, sticky: false });
     return;
   }
-  // Mid-turn, a message is an injection; idle, it starts a turn of its own.
+  // Mid-turn, a message is an injection; idle, it starts a turn of its own. The
+  // session runs on somebody's machine, and that TUI knows two injections and no
+  // queue (lote 192): a message sent with Enter there is read at the next safe
+  // point, exactly as «ya» would be, instead of being lost.
   const sent = view.state === 'working'
-    ? sendOrder(id, { type: 'inject_user_message', content: body, steer: opts.steer === true })
+    ? sendOrder(id, {
+        type: 'inject_user_message',
+        content: body,
+        delivery: opts.delivery ?? 'queue',
+        steer: opts.delivery === 'steer',
+      })
     : sendOrder(id, { type: 'message', content: body, ...(files.length ? { attachments: files } : {}) });
   if (!sent) return;
   remoteWatch.views[id] = withUserMessage(view, body, context());

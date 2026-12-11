@@ -149,7 +149,7 @@ use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     archive_session_handler, delete_session_handler, export_session_handler,
     import_session_handler, list_sessions_handler, rename_session_handler,
-    session_status_handler,
+    session_prefs_handler, session_status_handler, set_session_prefs_handler,
 };
 use util::*;
 
@@ -2522,6 +2522,13 @@ async fn main() -> Result<()> {
             "/api/sessions/{id}/status",
             get(session_status_handler),
         )
+        // How the chat is held: the pair its next turn goes with and the mode
+        // its turns ask in. Saved with the conversation, read by every device
+        // (lote 192).
+        .route(
+            "/api/sessions/{id}/prefs",
+            get(session_prefs_handler).post(set_session_prefs_handler),
+        )
         // D6 — out of the list, every file still there; `{"archived": false}`
         // brings it back. `?archived=1` lists the archived ones.
         .route(
@@ -3313,6 +3320,8 @@ async fn mid_turn_text_for_live_agent(
         images: Vec::new(),
         images_stored: true,
         locked: false,
+        after_turn: false,
+        steer: false,
     };
     let mut text = entry.model_text();
     if !images.is_empty() {
@@ -3326,6 +3335,50 @@ async fn mid_turn_text_for_live_agent(
         }
     }
     Ok(text)
+}
+
+/// What the server does with a message the person sent while the agent works.
+///
+/// The three kinds the TUI has (lote 192), as flags the injection box and the
+/// host channel understand:
+///
+/// - `queue` (Enter): waits for the end of the turn. Nothing is cut.
+/// - `now` (Ctrl+Enter): read at the next safe point. Nothing is cut.
+/// - `steer` (Ctrl+Shift+Enter): the call in flight is cut and the text is read
+///   as a direction change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InjectionPlan {
+    pub after_turn: bool,
+    pub steer: bool,
+    pub hurry: bool,
+}
+
+fn injection_plan(
+    delivery: Option<blazer_common::protocol::InjectionDelivery>,
+    legacy_steer: bool,
+) -> InjectionPlan {
+    use blazer_common::protocol::InjectionDelivery;
+    match delivery.unwrap_or(if legacy_steer {
+        InjectionDelivery::Steer
+    } else {
+        InjectionDelivery::Now
+    }) {
+        InjectionDelivery::Queue => InjectionPlan {
+            after_turn: true,
+            steer: false,
+            hurry: false,
+        },
+        InjectionDelivery::Now => InjectionPlan {
+            after_turn: false,
+            steer: false,
+            hurry: false,
+        },
+        InjectionDelivery::Steer => InjectionPlan {
+            after_turn: false,
+            steer: true,
+            hurry: true,
+        },
+    }
 }
 
 /// "Cut the call in progress": an empty steer only interrupts, and the loop
@@ -4047,6 +4100,7 @@ async fn handle_client_message(
             attachment_ids,
             client_context,
             steer,
+            delivery,
             client_id,
         } => {
             let no_agent = |session_id: String| -> anyhow::Result<WsMessage> {
@@ -4073,6 +4127,10 @@ async fn handle_client_message(
                     text: runtime_context.to_string(),
                 });
             }
+            // Which of the three kinds this is: Enter's queue, Ctrl+Enter's
+            // «ya», or Ctrl+Shift+Enter's redirect. `steer` is what a client
+            // from before the three kinds sends, and it still means the third.
+            let plan = injection_plan(delivery, steer);
             let sent = if let Some(id) = client_id.filter(|id| !id.trim().is_empty()) {
                 // The web's queue: the message waits in the injection box,
                 // where it can still be edited, held or withdrawn, and its
@@ -4088,8 +4146,10 @@ async fn handle_client_message(
                         images,
                         images_stored: true,
                         locked: false,
+                        after_turn: plan.after_turn,
+                        steer: plan.steer,
                     });
-                if steer {
+                if plan.hurry {
                     hurry_live_agent(&handle);
                 }
                 Ok(())
@@ -4102,7 +4162,10 @@ async fn handle_client_message(
                     &attachment_ids,
                 )
                 .await?;
-                match handle.host_tx.as_ref().filter(|_| steer) {
+                // Without a client id there is no queue to wait in: the text
+                // goes down the host channel, and only a redirect cuts the call
+                // — a queued message with no id would have nowhere to wait.
+                match handle.host_tx.as_ref().filter(|_| plan.steer) {
                     Some(host_tx) => host_tx
                         .send(blazer_core::protocol::HostMessage::Steer {
                             text: injected_content,
@@ -4163,6 +4226,10 @@ async fn handle_client_message(
                 // Released first: "send now" on a message being edited means
                 // the edit is done.
                 handle.injection_box.set_locked(&id, false);
+                // And it is a redirect from now on (lote 192): the person asked
+                // for the text to be read as a change of direction, not as one
+                // more note beside the work in flight.
+                handle.injection_box.set_steer(&id, true);
                 hurry_live_agent(&handle);
             }
         }
@@ -5136,6 +5203,31 @@ async fn handle_client_message(
                 &session_id,
                 valid_existing_project_slug(state, project.as_deref()).as_deref(),
             )?;
+            // What this turn says about how the conversation is held. The web
+            // writes it the moment a chip changes (`/api/sessions/:id/prefs`);
+            // a client that only speaks turns — an older tab, or one that never
+            // opens the selector — still leaves the conversation knowing its
+            // pair and its mode, which is what the next device reads.
+            if !ephemeral {
+                let named = blazer_core::session::SessionPrefs {
+                    provider_id: provider_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string),
+                    model: model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|model| !model.is_empty())
+                        .map(str::to_string),
+                    // The turn's own mode, not the resolved one: a research turn
+                    // runs as `research`, which is a workload the chat's mode
+                    // chip cannot send back.
+                    mode: client_named_mode
+                        .then(|| normalize_client_mode(mode.as_deref())),
+                };
+                let _ = store.append_prefs(&named);
+            }
             if ephemeral {
                 let _ = store.append_ephemeral_metadata(true);
                 let _ =
@@ -6780,6 +6872,66 @@ pub(crate) mod test_env {
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+}
+
+#[cfg(test)]
+mod injection_plan_tests {
+    use super::{injection_plan, InjectionPlan};
+    use blazer_common::protocol::InjectionDelivery;
+
+    // Lote 192: the three kinds the TUI has, and what the server does with
+    // each. Enter's queue waits for the end of the turn and cuts nothing; «ya»
+    // is read at the next safe point and cuts nothing; the redirect cuts the
+    // call in flight and its text is read as a direction change.
+    #[test]
+    fn each_of_the_three_kinds_asks_for_its_own_delivery() {
+        assert_eq!(
+            injection_plan(Some(InjectionDelivery::Queue), false),
+            InjectionPlan {
+                after_turn: true,
+                steer: false,
+                hurry: false
+            }
+        );
+        assert_eq!(
+            injection_plan(Some(InjectionDelivery::Now), false),
+            InjectionPlan {
+                after_turn: false,
+                steer: false,
+                hurry: false
+            }
+        );
+        assert_eq!(
+            injection_plan(Some(InjectionDelivery::Steer), false),
+            InjectionPlan {
+                after_turn: false,
+                steer: true,
+                hurry: true
+            }
+        );
+    }
+
+    // A client from before the three kinds only sends `steer`, and it means
+    // exactly what it meant: the third one.
+    #[test]
+    fn an_old_client_keeps_its_meaning() {
+        assert_eq!(
+            injection_plan(None, true),
+            injection_plan(Some(InjectionDelivery::Steer), false)
+        );
+        assert_eq!(
+            injection_plan(None, false),
+            injection_plan(Some(InjectionDelivery::Now), false)
+        );
+    }
+
+    // The kind named in the frame wins over the old switch: a web that sends
+    // both (`steer: false` with `delivery: "queue"`) is asking for the queue.
+    #[test]
+    fn the_named_kind_wins_over_the_old_switch() {
+        assert!(injection_plan(Some(InjectionDelivery::Queue), true).after_turn);
+        assert!(!injection_plan(Some(InjectionDelivery::Now), true).steer);
     }
 }
 
