@@ -128,13 +128,14 @@ impl App {
     /// `[peers] remote` from the client config, read once at startup: what
     /// this client does with a message from a session on another machine. A
     /// file that cannot be read, or a value this build does not know, keeps
-    /// asking — the answer that moves nothing without the person.
+    /// asking — the answer that moves nothing without the person. A file with
+    /// nothing said about it is the factory answer: `allow` (decided 11-12).
     pub(super) fn peers_remote_policy() -> RemoteInbound {
         crate::tui::config_paths::find_client_config_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|content| toml::from_str::<super::models::BlazerClientToml>(&content).ok())
             .map(|config| Self::peers_remote_in(&config))
-            .unwrap_or(RemoteInbound::Ask)
+            .unwrap_or_default()
     }
 
     /// The policy a parsed config names. Split from the file read so the three
@@ -897,9 +898,13 @@ mod tests {
             toml::from_str("[connection]\nmode = \"direct\"\n").expect("client toml");
         assert_eq!(
             App::peers_remote_in(&absent),
-            RemoteInbound::Ask,
-            "absent means ask"
+            RemoteInbound::Allow,
+            "nothing said means the factory answer: they enter (11-12)"
         );
+
+        let asking: super::super::models::BlazerClientToml =
+            toml::from_str("[peers]\nremote = \"ask\"\n").expect("client toml");
+        assert_eq!(App::peers_remote_in(&asking), RemoteInbound::Ask);
 
         let typo: super::super::models::BlazerClientToml =
             toml::from_str("[peers]\nremote = \"allowed?\"\n").expect("client toml");
@@ -930,8 +935,8 @@ mod tests {
         std::fs::remove_file(&path).expect("remove");
         assert_eq!(
             App::peers_remote_policy(),
-            RemoteInbound::Ask,
-            "no file is not a yes"
+            RemoteInbound::Allow,
+            "no file is the factory answer: remote messages enter (11-12)"
         );
     }
 

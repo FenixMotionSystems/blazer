@@ -153,7 +153,7 @@ refusal says which of these it is and where the value is typed.
 | `agent.system_prompt` | `blazer-server.toml` | `restart` | The server's own system prompt: changed from a chat it is a surprise, not a setting. |
 | `server.host` | `blazer-server.toml` | `restart` | The address the server listens on. |
 | `server.port` | `blazer-server.toml` | `restart` | The port the server listens on. |
-| `peers.remote` | `client.toml` | `restart` | What this client does with a message from another machine: it decides who may talk to you, and it is read once on purpose. |
+| `peers.remote` | `client.toml` | `restart` | What this client does with a message from another machine: `allow` (the factory answer, they enter like a subagent's), `ask` (held for you) or `off`. It decides who may talk to you, and it is read once on purpose. |
 | `remote.all` | `client.toml` | `now` | Whether every session of this client may be driven from elsewhere. Remote control is your decision. |
 | `deck.enabled` | `client.toml` | `restart` | Whether the sessions of this client are announced to the Deck: it says where you are. |
 

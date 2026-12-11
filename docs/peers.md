@@ -157,9 +157,14 @@ machine:
 
 | `peers.remote` there | What happens | What the sender reads |
 |---|---|---|
-| `ask` (the default) | Held on the `/peers` screen until you say yes | *Handed to the server* |
-| `allow` | It enters like a local message | *Handed to the server* |
+| `allow` (the default) | It enters like a local message — the same as a subagent's (11-12) | *Handed to the server* |
+| `ask` | Held on the `/peers` screen until you say yes | *Handed to the server* |
 | `off` | Refused before it is even held | *Handed to the server*, then a peer message that says it was refused and why |
+
+A message from another machine is not a stranger by default: another machine of
+yours is another way into the same work, so it enters directly unless you say
+otherwise. `ask` gives you the `/peers` screen, and `off` closes the door
+before anything is held. A value nobody knows still asks.
 
 So the tool's answer is about the relay, never a delivery: the sender is told
 what the server did, and the receiving side decides with its own rules. With

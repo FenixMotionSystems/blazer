@@ -372,7 +372,7 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteInbound {
-    /// Hold it until the person accepts it. The default.
+    /// Hold it until the person accepts it.
     Ask,
     /// Deliver it like a local one.
     Allow,
@@ -380,14 +380,33 @@ pub enum RemoteInbound {
     Off,
 }
 
+impl Default for RemoteInbound {
+    /// A message from another session is the same thing as a message from a
+    /// subagent, so by factory it enters directly (decided 11-12-2026):
+    /// `allow`. `ask` and `off` are still written in `[peers] remote` by
+    /// whoever wants them, and a build that does not know a value keeps asking.
+    fn default() -> Self {
+        Self::Allow
+    }
+}
+
 impl RemoteInbound {
-    /// `peers.remote` in the client config. Anything unknown keeps the safe
-    /// answer, so a typo never opens the door.
+    /// `peers.remote` in the client config.
+    ///
+    /// Nothing said — no table, an empty value — is the factory answer,
+    /// `allow`. A value this build does not know keeps asking: a typo must
+    /// never open the door, and the two are not the same silence.
     pub fn from_setting(value: Option<&str>) -> Self {
-        match value.map(str::trim).map(str::to_lowercase).as_deref() {
+        match value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_lowercase)
+            .as_deref()
+        {
+            None => Self::default(),
             Some("allow") | Some("si") | Some("sí") | Some("yes") | Some("on") => Self::Allow,
             Some("off") | Some("no") | Some("none") => Self::Off,
-            _ => Self::Ask,
+            Some(_) => Self::Ask,
         }
     }
 
@@ -436,7 +455,7 @@ impl Default for PeerSessions {
     fn default() -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
-            remote: Mutex::new(RemoteInbound::Ask),
+            remote: Mutex::new(RemoteInbound::default()),
             relay: Mutex::new(None),
             held_path: Mutex::new(None),
         }
@@ -1311,7 +1330,9 @@ mod tests {
 
     #[test]
     fn a_message_from_another_machine_is_held_until_the_person_accepts_it() {
-        let registry = registry();
+        // `ask` is not the factory answer any more (11-12), so the screen a
+        // person asked for is the one that says so.
+        let registry = Arc::new(PeerSessions::with_remote(RemoteInbound::Ask));
         local(&registry, "a", "workstation");
         registry.register(PeerRegistration {
             id: "b".into(),
@@ -1383,8 +1404,23 @@ mod tests {
     fn the_remote_setting_never_opens_the_door_on_a_typo() {
         assert_eq!(RemoteInbound::from_setting(Some("allow")), RemoteInbound::Allow);
         assert_eq!(RemoteInbound::from_setting(Some(" OFF ")), RemoteInbound::Off);
-        assert_eq!(RemoteInbound::from_setting(None), RemoteInbound::Ask);
+        assert_eq!(RemoteInbound::from_setting(Some("ask")), RemoteInbound::Ask);
         assert_eq!(RemoteInbound::from_setting(Some("allowed?")), RemoteInbound::Ask);
+    }
+
+    /// 11-12-2026 (25.4): a message from another machine enters like a local
+    /// one — like a subagent's — unless the person says otherwise. Nothing in
+    /// the file is that "otherwise": `ask` and `off` are still there to be
+    /// written, and the factory answer is `allow`.
+    #[test]
+    fn nothing_said_means_remote_messages_enter_directly() {
+        assert_eq!(RemoteInbound::from_setting(None), RemoteInbound::Allow);
+        assert_eq!(RemoteInbound::from_setting(Some("")), RemoteInbound::Allow);
+        assert_eq!(RemoteInbound::from_setting(Some("   ")), RemoteInbound::Allow);
+        assert_eq!(RemoteInbound::default(), RemoteInbound::Allow);
+        // The registry a host starts with is the same answer, so a machine with
+        // no `[peers]` table does not hold a message it would have delivered.
+        assert_eq!(PeerSessions::default().remote_policy(), RemoteInbound::Allow);
     }
 
     fn relayed(from_id: &str, from: &str, text: &str) -> RemotePeerMessage {
