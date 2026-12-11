@@ -17,6 +17,7 @@ import {
 } from './connection.svelte';
 import { app } from './app.svelte';
 import { copyFor } from '$lib/i18n';
+import { RENEW_EVERY_MS, renewalDue, renewSession, revokeSession } from '$lib/authSession';
 
 export type AuthGate = 'unknown' | 'setup' | 'login' | 'authed';
 
@@ -40,6 +41,69 @@ function serverBase(): string {
 function storeToken(token: string): void {
   conn.config.apiToken = token.trim();
   persistConfig();
+}
+
+// ── Renewing while the tab is being used ───────────────────────────────────
+//
+// The token used to be renewed only when the page loaded: a tab left open kept
+// the one it started with and, seven days later, sent you to the sign-in screen
+// mid-sentence. It now renews itself while there is somebody here (`authSession`
+// holds the rules: visible tab, recent activity).
+
+/** When the person last did something in this tab. */
+let lastActivity = Date.now();
+let renewalTimer: ReturnType<typeof setInterval> | null = null;
+let activityWired = false;
+
+function noteActivity(): void {
+  lastActivity = Date.now();
+}
+
+/**
+ * Renew now, if the tab is in use.
+ *
+ * A 401 means the server no longer accepts the token (it expired, or it was
+ * logged out somewhere else): the gate goes back to the sign-in screen, which
+ * is where the next request would have sent it anyway.
+ */
+export async function renewNow(): Promise<void> {
+  const base = serverBase();
+  if (!base) return;
+  const token = conn.config.apiToken?.trim();
+  if (!token) return;
+  const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+  if (!renewalDue({ visible, hasToken: true, lastActivity, now: Date.now() })) return;
+  try {
+    const answer = await renewSession(base, token, fetch);
+    if (answer.token) storeToken(answer.token);
+    else if (answer.refused) auth.gate = 'login';
+  } catch {
+    /* keep the token we have; the next tick tries again */
+  }
+}
+
+/** Start renewing the session while this tab is being used. Idempotent. */
+export function startSessionRenewal(): void {
+  if (typeof window === 'undefined') return;
+  if (!activityWired) {
+    activityWired = true;
+    // Capture and passive: these events are read, never consumed.
+    for (const event of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+      window.addEventListener(event, noteActivity, { passive: true, capture: true });
+    }
+    document.addEventListener('visibilitychange', noteActivity);
+  }
+  if (renewalTimer !== null) return;
+  renewalTimer = setInterval(() => {
+    void renewNow();
+  }, RENEW_EVERY_MS);
+}
+
+/** Stop the timer: the session is over, or another tab is driving it. */
+export function stopSessionRenewal(): void {
+  if (renewalTimer === null) return;
+  clearInterval(renewalTimer);
+  renewalTimer = null;
 }
 
 /**
@@ -85,6 +149,7 @@ export async function refreshAuthGate(): Promise<void> {
         auth.role = body.role ?? '';
       } catch { /* username is cosmetic */ }
       auth.gate = 'authed';
+      startSessionRenewal();
 
       // Best-effort session sliding refresh
       try {
@@ -197,6 +262,32 @@ export interface ApiKeyInfo {
   createdAt: string;
 }
 
+/**
+ * Change the account's password, with the current one in hand.
+ *
+ * The refusal carries the server's `code` (`wrong_current_password`,
+ * `password_too_short`) so the screen can say it in the reader's language; the
+ * message is the fallback for a code this client does not know yet.
+ */
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  const base = serverBase();
+  if (!base) throw new Error('Configure a server URL first');
+  const res = await serverFetch(`${base}/api/auth/password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.ok) return;
+  const body = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+  throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), {
+    code: body.code ?? null,
+  });
+}
+
 export async function listApiKeys(): Promise<ApiKeyInfo[]> {
   const base = serverBase();
   if (!base) return [];
@@ -233,29 +324,7 @@ export async function revokeApiKey(id: string): Promise<void> {
 // Wire the 401 hook once: any protected request that comes back unauthenticated
 // (token expired/revoked) bounces the UI back to the login screen.
 setUnauthorizedHandler(() => {
-  if (auth.gate === 'authed') auth.gate = 'login';
+  if (auth.gate !== 'authed') return;
+  stopSessionRenewal();
+  auth.gate = 'login';
 });
-/**
- * Change the account's password, with the current one in hand.
- *
- * The refusal carries the server's `code` (`wrong_current_password`,
- * `password_too_short`) so the screen can say it in the reader's language; the
- * message is the fallback for a code this client does not know yet.
- */
-export async function changePassword(
-  currentPassword: string,
-  newPassword: string,
-): Promise<void> {
-  const base = serverBase();
-  if (!base) throw new Error('Configure a server URL first');
-  const res = await serverFetch(`${base}/api/auth/password`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ currentPassword, newPassword }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (res.ok) return;
-  const body = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-  throw Object.assign(new Error(body.error ?? `HTTP ${res.status}`), {
-    code: body.code ?? null,
-  });
