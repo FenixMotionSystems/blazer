@@ -158,7 +158,10 @@ operation on demand.
 - `/compact undo` undoes the last **emergency** compaction (the automatic one,
   and the useless ones right before it). Nothing is deleted from the file: the
   session goes back to its full history the next time it is loaded.
-- While a turn is running, `/compact` waits in the queue for the turn to end.
+- While a turn is running, `/compact` in the terminal waits in the queue for the
+  turn to end. The web chat has no queue for it: the order is refused while the
+  conversation is answering, with «compact once it has finished»
+  (`crates/blazer-server/src/main.rs`, `chat_order`).
 - A read-only session (one owned by another window) refuses it and says so.
 
 ## What this page is not

@@ -128,10 +128,14 @@ in the project's private repository, and nothing below points at them.
 ## Authority
 
 For current behavior, trust the code and tests first, then `architecture/`.
-Where a document and the code disagree, the code is right. Three tests keep this
-tree honest: every source path a page names has to exist, no page may carry a
-host name, a private address or a home directory, and this index has to list
-every page.
+Where a document and the code disagree, the code is right. Ten tests keep this
+tree honest, all of them in `crates/blazer-core/src/repo_docs.rs`: the private
+documents are not in this repository and nothing names where they used to be;
+every source path a page names has to exist; no page may carry a host name, a
+private address or a home directory, and the source tree has its own version of
+that one; this index has to list every page and only pages; every exception
+still has to name what it excuses; and the pages, the examples, the prompts and
+the files under `deploy/` offer no concrete model as an example.
 
 ## Entry points
 

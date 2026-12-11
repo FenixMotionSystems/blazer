@@ -200,10 +200,11 @@ read.
 
 ## Permissions
 
-Three of the write tools ask for your yes in **every** mode, YOLO and the web's
-blanket allow included: `storage_write`, `github_write` and `mail_write`. They
-change the outside world — a file on the NAS, a repository, somebody's inbox —
-and nothing leaves without the person saying so.
+Four of the write tools ask for your yes in **every** mode, YOLO and the web's
+blanket allow included: `storage_write`, `contacts_write`, `github_write` and
+`mail_write`. They change the outside world — a file on the NAS, the address
+book, a repository, somebody's inbox — and nothing leaves without the person
+saying so.
 
 The read tools are read-only tools, so the permission modes treat them as such:
 they pass in Plan, and they ask in Ask. Everything else follows

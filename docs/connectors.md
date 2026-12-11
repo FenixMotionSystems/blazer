@@ -209,12 +209,14 @@ The fields:
 
 **Project scope.** A repo may carry its own entries in `<repo>/.mcp.json` (the
 cross-tool shape, so a repo that already has one works here) and in
-`<repo>/.blazer/mcp.json`, which wins on the same name. The cascade is written
-and tested — `McpConfig::load_cascade` in
-`crates/blazer-mcp/src/mcp_config.rs`, merged per server name, a malformed file
-skipped with a warning — but **today nothing calls it**: only
-`~/.blazer/mcp.json` is read. Turning a server on or off for one project only
-is not built either.
+`<repo>/.blazer/mcp.json`, which wins on the same name. The cascade is
+`McpConfig::load_cascade` in `crates/blazer-mcp/src/mcp_config.rs`, merged per
+server name and a malformed file skipped with a warning, and both surfaces read
+it: the terminal through `load_cascade_with_origins` (`tui/app_mcp_local.rs`),
+which also remembers which file each server came from, and the server through
+`load_project_only` (`mcp_project.rs`), which adds the project's own servers to
+the ones the server declares. What is not built is the switch that turns a
+server on or off for one project only.
 
 After editing the file, `/mcp reload` picks it up. `/mcp` lists the servers and
 their state. The operational side, command by command, is in

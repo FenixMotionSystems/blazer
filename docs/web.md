@@ -22,8 +22,10 @@ section does, and what the web chat can and cannot do.
 
 The token is a JWT, stored in the browser's `localStorage` and sent as
 `Authorization: Bearer`, and as `?token=` on the two WebSockets. It lasts seven
-days (`JWT_TTL_SECONDS`) and is renewed as you work; any `401` sends you back to
-the sign-in screen.
+days (`JWT_TTL_SECONDS`) and is renewed when the page loads — the boot check
+calls `POST /api/auth/refresh`, which hands back a fresh one — not while you
+work: a tab left open keeps the token it started with, and any `401` sends you
+back to the sign-in screen.
 
 Logging out is **Settings → Account → Log out**, and it is local: the server
 has no logout endpoint, so a token you discard stays valid until it expires.
