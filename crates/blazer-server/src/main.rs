@@ -579,6 +579,10 @@ pub(crate) struct McpConfigUpsertRequest {
     url: Option<String>,
     headers: Option<std::collections::HashMap<String, String>>,
     bearer_token_env: Option<String>,
+    /// The checkbox «fiarse de su “solo lectura”». Absent is off for a server
+    /// the form adds, and keeps what the file already says when it edits one
+    /// (decision of 11-12, question 23.4).
+    trust_read_only_hints: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]

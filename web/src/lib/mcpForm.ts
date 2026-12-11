@@ -7,6 +7,8 @@ export type McpServerBody = {
   url?: string;
   /** The environment variable the key of a remote server is read from. */
   bearerTokenEnv?: string;
+  /** «Trust its “read-only”». Only sent when the box is checked. */
+  trustReadOnlyHints?: boolean;
 };
 
 export type McpFormFields = {
@@ -16,6 +18,8 @@ export type McpFormFields = {
   url: string;
   /** The name of the variable, never the key itself: nothing here sees it. */
   tokenEnv: string;
+  /** «Trust its “read-only”»: off unless the person checks it (11-12, 23.4). */
+  trustReadOnlyHints: boolean;
 };
 
 /** Why the form cannot be saved yet, as a copy key; null when it can. */
@@ -34,6 +38,9 @@ export function buildMcpServerBody(fields: McpFormFields): McpServerBody {
     const body: McpServerBody = { name, serverType: 'http', url };
     const tokenEnv = fields.tokenEnv.trim();
     if (tokenEnv) body.bearerTokenEnv = tokenEnv;
+    // «Trust its “read-only”» is the person's answer, and it only travels when
+    // they gave it: the server keeps the file's answer otherwise (11-12, 23.4).
+    if (fields.trustReadOnlyHints) body.trustReadOnlyHints = true;
     return body;
   }
 
@@ -42,6 +49,7 @@ export function buildMcpServerBody(fields: McpFormFields): McpServerBody {
   // it is what a person will paste.
   const args = fields.args.trim();
   if (args) body.args = args.split(/\s+/);
+  if (fields.trustReadOnlyHints) body.trustReadOnlyHints = true;
   return body;
 }
 

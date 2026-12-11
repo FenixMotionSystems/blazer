@@ -1505,9 +1505,9 @@ mcp-config-path-info = Server MCP config: { $path }\n\nQuick syntax:\n/mcp add s
 mcp-config-path-error = Could not resolve the MCP config path: { $error }
 mcp-reload-error = Could not reload the MCP config: { $error }
 mcp-save-error = Could not save MCP '{ $name }': { $error }
-mcp-usage-add-stdio = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]
-mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] or /mcp add http <name> <url>
-mcp-usage-add-remote = Use /mcp add { $transport } <name> <url>
+mcp-usage-add-stdio = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] [trust-read-only]
+mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] or /mcp add http <name> <url>, adding trust-read-only at the end to trust its “read-only”
+mcp-usage-add-remote = Use /mcp add { $transport } <name> <url> [trust-read-only]
 mcp-url-not-http = The URL has to start with http:// or https://.
 mcp-usage-remove = Use /mcp remove <name>
 mcp-remove-request-error = Could not remove MCP '{ $name }': { $error }
