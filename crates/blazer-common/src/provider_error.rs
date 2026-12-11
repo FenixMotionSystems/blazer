@@ -145,11 +145,24 @@ const CONNECTION_DROP_PATTERNS: &[&str] = &[
     "finish_reason: error",
 ];
 
-/// The two codes Codex treats as terminal for a subscription (`codex-api`'s
+/// The codes that mean "this account may not spend any more of this window
+/// right now", which retrying cannot change.
+///
+/// The first two are Codex's terminal ones (`codex-api`'s
 /// `parse_terminal_provider_error` → `ApiError::UsageNotIncluded` /
-/// `usage_limit_reached`). Both mean "this account may not spend more of this
-/// window right now", which retrying cannot change.
-const SUBSCRIPTION_LIMIT_PATTERNS: &[&str] = &["usage_limit_reached", "usage_not_included"];
+/// `usage_limit_reached`). The two `subscription_sharing_*` codes are the plan's
+/// shared window — what a ChatGPT subscription answers once it is spent, and
+/// what `docs/guides/chatgpt-subscription.md` already called «the plan's window
+/// is spent». They arrived as a 429 whose words are "usage limit", so before
+/// this they were read as a rate limit: five retries and «wait a moment», with
+/// no hour (lote 208). opencode lists the same two as non-retryable
+/// (`packages/core/src/plugin/provider/chatgpt.ts`).
+const SUBSCRIPTION_LIMIT_PATTERNS: &[&str] = &[
+    "usage_limit_reached",
+    "usage_not_included",
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_workplace_individual_usage_limit_exceeded",
+];
 
 /// Machine codes that name the request itself as wrong, checked before the
 /// transient words below.
@@ -895,6 +908,48 @@ mod tests {
         );
         let body = r#"HTTP 400: {"error":{"code":400,"message":"request (140025 tokens) exceeds the available context size (100096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":140025,"n_ctx":100096}}"#;
         assert_eq!(classify(Some(400), body), ProviderErrorKind::ContextOverflow);
+    }
+
+    /// 11-12-2026 (9.4): la ventana del plan compartido de ChatGPT se gasta a
+    /// mitad de turno y contesta un 429 con su propio código. No se leía como
+    /// ventana gastada — el patrón sólo conocía `usage_limit_reached` — así que
+    /// el bucle lo trataba como un límite de ritmo: cinco reintentos y «espera
+    /// un poco», sin la hora. La guía ya lo contaba como «la ventana está
+    /// gastada, espera el reinicio» (`docs/guides/chatgpt-subscription.md`).
+    #[test]
+    fn the_shared_plans_spent_window_is_the_window_and_not_a_rate_limit() {
+        let body = r#"HTTP 429 (rate limit / quota): {"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"The usage limit for this account has been reached","resets_in_seconds":3600}}"#;
+        let kind = classify(Some(429), body);
+        assert_eq!(kind, ProviderErrorKind::SubscriptionLimit, "{body}");
+        assert!(!is_retryable(kind), "waiting does not refill a window");
+
+        let body = r#"HTTP 429: {"error":{"code":"subscription_sharing_workplace_individual_usage_limit_exceeded"}}"#;
+        assert_eq!(
+            classify(Some(429), body),
+            ProviderErrorKind::SubscriptionLimit,
+            "the workplace spelling of the same window"
+        );
+
+        // The notice says the hour, as it does for the other code.
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 11, 22, 0, 0).unwrap();
+        let notice = subscription_limit_notice_at(
+            kind,
+            r#"HTTP 429: {"error":{"code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":3600}}"#,
+            now,
+        )
+        .expect("a notice");
+        assert!(notice.contains("23:00"), "the hour comes back: {notice}");
+        assert!(
+            notice.contains("límite de tu suscripción de ChatGPT"),
+            "{notice}"
+        );
+
+        // And a meter that refills stays a rate limit: this is not the words
+        // "usage limit" in general, it is the plan's own window.
+        assert_eq!(
+            classify(Some(429), r#"{"error":{"code":"rate_limit_exceeded"}}"#),
+            ProviderErrorKind::RateLimit
+        );
     }
 
     /// Un 402 es saldo agotado, no un límite de ritmo ni una clave mala: esperar

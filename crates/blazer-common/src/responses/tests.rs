@@ -2072,6 +2072,20 @@ fn a_spent_subscription_carries_the_hour_of_its_window() {
     let with_seconds = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#;
     assert!(subscription_reset_marker(429, with_seconds, &windows).is_empty());
 
+    // El plan compartido contesta con su propio código cuando su ventana se
+    // gasta: es la misma ventana, y la hora se lee del mismo marco (lote 208).
+    let sharing = r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#;
+    assert_eq!(
+        subscription_reset_marker(429, sharing, &windows),
+        " [reset_at=1796378400 window=300]"
+    );
+    let workplace =
+        r#"{"error":{"code":"subscription_sharing_workplace_individual_usage_limit_exceeded"}}"#;
+    assert_eq!(
+        subscription_reset_marker(429, workplace, &windows),
+        " [reset_at=1796378400 window=300]"
+    );
+
     // Y ningún otro 429 se toca: un límite de ritmo conserva sus palabras.
     assert!(subscription_reset_marker(429, "slow down", &windows).is_empty());
     assert!(subscription_reset_marker(503, body, &windows).is_empty());

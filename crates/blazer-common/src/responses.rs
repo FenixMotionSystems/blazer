@@ -62,7 +62,12 @@ fn subscription_reset_marker(
         return String::new();
     }
     let lower = detail.to_ascii_lowercase();
-    let spent = lower.contains("usage_limit_reached") || lower.contains("usage_not_included");
+    // The plan's sharing window answers with its own code, and it is spent just
+    // the same: the hour still has to reach the person (lote 208).
+    let spent = lower.contains("usage_limit_reached")
+        || lower.contains("usage_not_included")
+        || lower.contains("subscription_sharing_usage_limit_exceeded")
+        || lower.contains("subscription_sharing_workplace_individual_usage_limit_exceeded");
     if !spent || lower.contains("resets_in_seconds") {
         return String::new();
     }
