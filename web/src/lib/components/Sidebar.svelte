@@ -6,7 +6,7 @@
   import { recentSessions } from '$lib/sessionTitle';
 import { app, startNewChat, setPendingAgentSlug, toggleLocale, cycleTheme, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderHome, closeSidebarOnPick }  from '$lib/stores/app.svelte';
 import { openConversation, openSettings as showSettings } from '$lib/navigate';
-import { remoteList, startRemoteListSync, stopRemoteListSync, setRemoteCopyArchived, confirmDeleteRemoteCopy } from '$lib/stores/remote.svelte';
+import { remoteList, startRemoteListSync, stopRemoteListSync, setRemoteCopyArchived } from '$lib/stores/remote.svelte';
 import { copyActionsFor } from '$lib/remote/copies';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
 import { isProjectGenerating } from '$lib/projectGenerating';
@@ -803,8 +803,9 @@ import MarqueeText from './ui/MarqueeText.svelte';
               </span>
               {#if actions.archive}
                 <!-- Only for a copy whose computer is not connected: a live
-                     session is being worked on, and neither of these may pull
-                     the floor from under it. -->
+                     session is being worked on, and archiving may not pull the
+                     floor from under it. Deleting a copy has no button here:
+                     that is done on a computer that synced it. -->
                 <button
                   class="remote-action remote-archive"
                   title={copy.remoteArchiveHint}
@@ -814,17 +815,6 @@ import MarqueeText from './ui/MarqueeText.svelte';
                   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M2.2 5.6h11.6M3.1 3h9.8l1 2.6v7.9a.9.9 0 0 1-.9.9H3a.9.9 0 0 1-.9-.9V5.6z"/>
                     <path d="M6.2 8.2h3.6"/>
-                  </svg>
-                </button>
-                <button
-                  class="remote-action remote-del"
-                  title={copy.remoteDelete}
-                  aria-label={copy.remoteDelete}
-                  onclick={(e) => { e.stopPropagation(); confirmDeleteRemoteCopy(row.id); }}
-                >
-                  <svg viewBox="0 0 16 16" fill="currentColor">
-                    <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
-                    <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
                   </svg>
                 </button>
               {/if}
@@ -1208,7 +1198,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
 
 /* A copy left behind by its computer carries its two actions on the meta line,
    in the same place and at the same size as the chat rows' pencil and bin. */
-.remote-item.with-actions .remote-meta { padding-right: 46px; }
+.remote-item.with-actions .remote-meta { padding-right: 30px; }
 .remote-action {
   position: absolute; bottom: 6px;
   width: 20px; height: 20px;
@@ -1218,14 +1208,12 @@ import MarqueeText from './ui/MarqueeText.svelte';
   transition: all 0.18s;
 }
 .remote-action svg { width: 11px; height: 11px; }
-.remote-archive { right: 28px; }
-.remote-del { right: 8px; }
+.remote-archive { right: 8px; }
 .remote-item:hover .remote-action { opacity: 1; }
 .remote-archive:hover { background: rgba(99,102,241,0.15); color: var(--accent); }
-.remote-del:hover { background: rgba(248,113,113,0.15); color: var(--red); }
-/* A touch screen has no hover: on a phone these are the only way to put a copy
-   away or throw it out, so they are always visible there — like the pencil and
-   the bin of the chat rows (`bde28dd5`, `0abcae8d`). */
+/* A touch screen has no hover: on a phone this is the only way to put a copy
+   away, so it is always visible there — like the pencil and the bin of the chat
+   rows (`bde28dd5`, `0abcae8d`). */
 @media (hover: none) {
   .remote-item .remote-action { opacity: 1; }
 }

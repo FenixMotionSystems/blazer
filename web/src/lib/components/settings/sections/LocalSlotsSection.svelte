@@ -9,6 +9,7 @@
     type LocalSlotsProps,
   } from '$lib/stores/connection.svelte';
   import type { BackendProvider } from '$lib/types';
+  import { declaredWindowFit } from '$lib/settings/slotProviders';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -46,6 +47,23 @@
     if (!entry) return null;
     return { ...entry, slots: uniqueBy(entry.slots, (slot) => String(slot.slot)) };
   });
+
+  /** Whether the window declared for the model fits in the slots the server
+   *  reports. Asked here, next to the numbers it compares, so a person does not
+   *  have to work it out by eye (decision 2026-12-11, 18.2). */
+  const fit = $derived(
+    declaredWindowFit(provider.contextSize, serverProps?.slotsNctx ?? undefined),
+  );
+
+  /** The sentence for a declared window the biggest slot cannot hold, or
+   *  nothing when the two numbers have nothing to say to each other. */
+  const tooBigForTheSlots = $derived(
+    fit.fits
+      ? ''
+      : copy.localSlotsDeclaredTooBig
+          .replace('{declared}', String(provider.contextSize))
+          .replace('{slot}', String(fit.biggest)),
+  );
 
   /** "0, 1" → [0, 1]; `null` when anything is not a plain non-negative number. */
   function parseSlots(text: string): number[] | null {
@@ -194,6 +212,9 @@
               >
             {/each}
           </div>
+        {/if}
+        {#if tooBigForTheSlots}
+          <div class="conn-status s-err">{tooBigForTheSlots}</div>
         {/if}
       </div>
     {:else}

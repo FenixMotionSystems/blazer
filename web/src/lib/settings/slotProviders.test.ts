@@ -7,7 +7,7 @@
 // (08-12): el filtro miraba la clase del proveedor y no dónde vive.
 
 import { describe, expect, test } from 'bun:test';
-import { slotProviderPanels } from './slotProviders';
+import { declaredWindowFit, slotProviderPanels } from './slotProviders';
 
 const provider = (over: Partial<Parameters<typeof slotProviderPanels>[0][number]> = {}) => ({
   id: 'local',
@@ -53,5 +53,32 @@ describe('el panel de huecos de llama-server', () => {
 
   test('un id repetido es un proveedor, no dos paneles', () => {
     expect(slotProviderPanels([provider(), provider({ source: 'lan' })]).length).toBe(1);
+  });
+});
+
+describe('la ventana declarada contra lo que cabe en el hueco', () => {
+  test('declarar más de lo que tiene el hueco más grande se avisa', () => {
+    // 32.768 declarados en un servidor con dos huecos de 16.384: el turno que
+    // pase de ahí recibe «exceeds the available context size».
+    expect(declaredWindowFit(32768, [16384, 16384, 4096])).toEqual({
+      fits: false,
+      biggest: 16384,
+    });
+  });
+
+  test('lo que cabe no dice nada', () => {
+    expect(declaredWindowFit(8192, [16384, 16384, 4096])).toEqual({ fits: true });
+    expect(declaredWindowFit(16384, [16384, 16384, 4096])).toEqual({ fits: true });
+  });
+
+  test('el hueco más grande es el que manda, no el primero', () => {
+    expect(declaredWindowFit(20000, [4096, 24576])).toEqual({ fits: true });
+  });
+
+  test('sin números con los que comparar no se inventa un aviso', () => {
+    expect(declaredWindowFit(undefined, [16384])).toEqual({ fits: true });
+    expect(declaredWindowFit(0, [16384])).toEqual({ fits: true });
+    expect(declaredWindowFit(32768, [])).toEqual({ fits: true });
+    expect(declaredWindowFit(32768, null)).toEqual({ fits: true });
   });
 });

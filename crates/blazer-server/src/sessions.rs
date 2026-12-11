@@ -128,30 +128,54 @@ fn archived_by_default() -> bool {
     true
 }
 
+/// What a caller is asking to do with a copy: archiving can be undone, deleting
+/// cannot, and only a computer that synced the copy may delete it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyAction {
+    Archive,
+    Delete,
+}
+
 /// The refusal for a caller that does not own this copy, if there is one.
 ///
 /// `None` means "go ahead": the session is the server's own, the installation
-/// asking is the one that wrote the copy, or the caller is a browser — which is
-/// the account itself and has no installation to compare.
+/// asking is one of the copy's owners, or the caller is a browser — which is
+/// the account itself and may put a copy away and bring it back, but never
+/// delete it: that stays with the computers that synced it (decision
+/// 2026-12-11, 20.4).
 fn owner_refusal(
     dir: &std::path::Path,
     id: &str,
     caller_install: Option<&str>,
     from_browser: bool,
+    action: CopyAction,
 ) -> Option<Response> {
     let (_, marker) = remote_copy(dir, id)?;
     if from_browser {
-        return None;
+        if action == CopyAction::Archive {
+            return None;
+        }
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "from the web a copy can only be archived: deleting it for good is \
+                              done on a computer that has synced it",
+                    "owner_install": marker.install_id,
+                })),
+            )
+                .into_response(),
+        );
     }
     let caller = caller_install.unwrap_or_default().trim();
-    if caller == marker.install_id {
+    if marker.owns(caller) {
         return None;
     }
     Some(
         (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "only the computer that owns this copy can do that",
+                "error": "only a computer that has synced this copy can do that",
                 "owner_install": marker.install_id,
             })),
         )
@@ -167,7 +191,17 @@ fn owner_refusal(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RemoteCopyMarker {
     pub machine: String,
+    /// The computer that wrote this copy last, as it named itself.
     pub install_id: String,
+    /// Every computer that has synced this copy, in the order they arrived.
+    /// Whoever syncs it becomes one of its owners (decision 2026-12-11, 20.4):
+    /// the laptop that takes a session over from the workstation may put it
+    /// away or delete it afterwards, exactly like the one it came from.
+    ///
+    /// Absent from copies written before it existed: those own their copy
+    /// through `install_id` alone (`owner_installs`).
+    #[serde(default)]
+    pub owners: Vec<String>,
     pub title: String,
     pub workspace: String,
     pub permission_mode: String,
@@ -182,6 +216,38 @@ pub(crate) struct RemoteCopyMarker {
     pub uploaded_at: String,
     /// From the last compaction on, exactly as the owner sent it.
     pub messages: Vec<blazer_common::protocol::ChatMessage>,
+}
+
+impl RemoteCopyMarker {
+    /// The computers that own this copy: the ones listed, plus the one that
+    /// wrote it (a marker from before owners existed has only that one).
+    pub(crate) fn owner_installs(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for install in self.owners.iter().chain(std::iter::once(&self.install_id)) {
+            let install = install.trim();
+            if !install.is_empty() && !out.iter().any(|known| known == install) {
+                out.push(install.to_string());
+            }
+        }
+        out
+    }
+
+    /// Whether this copy is `install`'s to put away or delete.
+    pub(crate) fn owns(&self, install: &str) -> bool {
+        let install = install.trim();
+        !install.is_empty() && self.owner_installs().iter().any(|own| own == install)
+    }
+
+    /// The owners this copy has once `install` uploads it again: everyone it
+    /// had, and the new one at the end.
+    pub(crate) fn owners_after_an_upload(&self, install: &str) -> Vec<String> {
+        let mut out = self.owner_installs();
+        let install = install.trim();
+        if !install.is_empty() && !out.iter().any(|known| known == install) {
+            out.push(install.to_string());
+        }
+        out
+    }
 }
 
 fn first_owner_number() -> u64 {
@@ -272,6 +338,16 @@ pub(crate) async fn store_remote_copy(
     }
     let dir = sessions_dir(&state.config);
     std::fs::create_dir_all(&dir)?;
+    // Every computer that syncs this copy becomes one of its owners, so the
+    // list of owners is the old one plus whoever is uploading now — never only
+    // the last one (decision 2026-12-11, 20.4).
+    let marker = match read_remote_copy_marker(&dir, session_id) {
+        Some(previous) => RemoteCopyMarker {
+            owners: previous.owners_after_an_upload(&marker.install_id),
+            ..marker
+        },
+        None => marker,
+    };
     let staging = dir.join(format!(".incoming-{session_id}"));
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
@@ -440,7 +516,8 @@ fn session_rows(state: &Arc<crate::AppState>) -> Result<Vec<serde_json::Value>, 
 /// deleted: every file stays in the folder, which is what makes it safe.
 ///
 /// A copy of another computer's session is the owner's to archive: the TUI that
-/// wrote it says so with `install_id`, and the web with `browser`.
+/// wrote it says so with `install_id`, and the web with `browser` — which may
+/// put it away but never delete it (`CopyAction`).
 pub async fn archive_session_handler(
     State(state): State<Arc<crate::AppState>>,
     Path(id): Path<String>,
@@ -454,7 +531,13 @@ pub async fn archive_session_handler(
             .into_response();
     }
     let dir = sessions_dir(&state.config);
-    if let Some(refusal) = owner_refusal(&dir, &id, body.install_id.as_deref(), body.browser) {
+    if let Some(refusal) = owner_refusal(
+        &dir,
+        &id,
+        body.install_id.as_deref(),
+        body.browser,
+        CopyAction::Archive,
+    ) {
         return refusal;
     }
     if !session_dir(&dir, &id).is_dir() {
@@ -562,14 +645,16 @@ pub async fn delete_session_handler(
         )
             .into_response();
     }
-    // D6 — a copy belongs to the computer that wrote it: no spectator deletes
+    // D6 — a copy belongs to the computers that synced it: no spectator deletes
     // somebody else's work. A browser (`?browser=1`) is the account, not a
-    // computer, so the copy is its own to throw out.
+    // computer: from the web a copy is archived and recovered, and deleting it
+    // for good is left to an owner (decision 2026-12-11, 20.4).
     if let Some(refusal) = owner_refusal(
         &sessions_dir(&state.config),
         &id,
         owner.install_id.as_deref(),
         owner.browser,
+        CopyAction::Delete,
     ) {
         return refusal;
     }
@@ -1659,12 +1744,19 @@ mod archive_tests {
             .expect("a message");
     }
 
-    /// The marker that says the folder belongs to another computer. Its owner
-    /// is the installation that wrote it, and only that one may touch it.
+    /// The marker that says the folder belongs to another computer, written by
+    /// `install`. Every computer in `owners` owns it, and so does `install`.
     fn copy_marker(state: &Arc<crate::AppState>, id: &str, install: &str) {
+        copy_marker_of(state, id, install, &[install]);
+    }
+
+    /// The same, for a copy that more than one computer has synced: every one
+    /// of them is its owner.
+    fn copy_marker_of(state: &Arc<crate::AppState>, id: &str, install: &str, owners: &[&str]) {
         let marker = RemoteCopyMarker {
             machine: "workstation".into(),
             install_id: install.into(),
+            owners: owners.iter().map(|owner| owner.to_string()).collect(),
             title: "una copia".into(),
             workspace: "/home/user/project".into(),
             permission_mode: "auto".into(),
@@ -1828,10 +1920,12 @@ mod archive_tests {
     }
 
     /// The web is the account, not a computer: it has no installation, and says
-    /// so. The shape of the request is half of that contract, so these go
-    /// through the real deserializers.
+    /// so. From the web a copy is only ever put away and brought back — taking
+    /// it out for good stays with the computers that synced it (decision
+    /// 2026-12-11, 20.4). The shape of the request is half of that contract, so
+    /// these go through the real deserializers.
     #[tokio::test]
-    async fn a_browser_may_archive_and_delete_a_copy_the_way_its_owner_could() {
+    async fn the_web_archives_a_copy_and_only_its_own_computers_delete_it() {
         let (_dir, state) = state();
         session(&state, "s4");
         copy_marker(&state, "s4", "inst-workstation");
@@ -1846,7 +1940,7 @@ mod archive_tests {
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "a browser is the account, not another computer"
+            "a browser is the account, and archiving is undoable"
         );
         assert!(session_is_archived(&dir, "s4"), "and the copy went away");
 
@@ -1860,11 +1954,107 @@ mod archive_tests {
         )
         .await
         .into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            !session_dir(&dir, "s4").exists(),
-            "and the browser could throw the copy out"
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "deleting for good belongs to the computer that synced the copy"
         );
+        assert!(
+            sessions_dir(&state.config).join("s4/conversation.jsonl").is_file(),
+            "the copy is still there"
+        );
+
+        // And the computer that wrote it may still take it out for good.
+        let uri: axum::http::Uri = "/api/sessions/s4?install_id=inst-workstation"
+            .parse()
+            .expect("a uri");
+        let Query(owner) = Query::<OwnerQuery>::try_from_uri(&uri).expect("the owner's query");
+        let response = delete_session_handler(
+            State(Arc::clone(&state)),
+            Path("s4".to_string()),
+            Query(owner),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!session_dir(&dir, "s4").exists(), "the copy is gone");
+    }
+
+    /// Every computer that syncs a copy becomes one of its owners, not only the
+    /// first one: the session came from the workstation, the laptop took it
+    /// over and uploaded it again, and from then on both may put it away or
+    /// delete it.
+    #[tokio::test]
+    async fn every_computer_that_synced_a_copy_owns_it() {
+        let (_dir, state) = state();
+        session(&state, "s5");
+        copy_marker_of(
+            &state,
+            "s5",
+            "inst-portatil",
+            &["inst-workstation", "inst-portatil"],
+        );
+
+        assert_eq!(
+            archive(&state, "s5", true, Some("inst-workstation")).await,
+            StatusCode::OK,
+            "the computer the copy came from still owns it"
+        );
+        assert_eq!(
+            archive(&state, "s5", false, Some("inst-portatil")).await,
+            StatusCode::OK,
+            "and so does the one that synced it last"
+        );
+
+        let uri: axum::http::Uri = "/api/sessions/s5?install_id=inst-portatil"
+            .parse()
+            .expect("a uri");
+        let Query(owner) = Query::<OwnerQuery>::try_from_uri(&uri).expect("the owner's query");
+        let response = delete_session_handler(
+            State(Arc::clone(&state)),
+            Path("s5".to_string()),
+            Query(owner),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK, "the second owner deletes it");
+
+        // A computer that never synced it is still a spectator.
+        session(&state, "s6");
+        copy_marker_of(&state, "s6", "inst-portatil", &["inst-workstation", "inst-portatil"]);
+        assert_eq!(
+            archive(&state, "s6", true, Some("inst-tercero")).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// A copy uploaded again by another computer keeps the owners it had: the
+    /// marker is merged, never overwritten with only the last one.
+    #[test]
+    fn an_upload_from_another_computer_adds_an_owner_and_keeps_the_rest() {
+        let first = RemoteCopyMarker {
+            machine: "workstation".into(),
+            install_id: "inst-workstation".into(),
+            owners: Vec::new(),
+            title: "una copia".into(),
+            workspace: String::new(),
+            permission_mode: "auto".into(),
+            owner_epoch: 1,
+            uploaded_at: String::new(),
+            messages: Vec::new(),
+        };
+        let owners = first.owners_after_an_upload("inst-portatil");
+        assert_eq!(owners, vec!["inst-workstation", "inst-portatil"]);
+        // Uploading again from the same computer does not repeat it.
+        let second = RemoteCopyMarker {
+            install_id: "inst-portatil".into(),
+            owners: owners.clone(),
+            ..first.clone()
+        };
+        assert_eq!(second.owners_after_an_upload("inst-portatil"), owners);
+        // A marker written before owners existed still owns its copy.
+        assert!(first.owns("inst-workstation"));
+        assert!(!first.owns("inst-tercero"));
     }
 }
 

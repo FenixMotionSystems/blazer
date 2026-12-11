@@ -457,10 +457,33 @@ fn base_dir(base: Option<&Path>) -> PathBuf {
         .unwrap_or_default()
 }
 
+/// The token the generation watches: the turn's own, where the provider can
+/// really cancel.
+///
+/// fal's queue answers a `cancel_url` on submit, and a job that is still queued
+/// is "removed immediately and never processed" (fal docs, "Cancel a Request"),
+/// so the stop of the turn reaches it and nothing is billed. OpenRouter cancels
+/// only streaming chat requests, and only with some providers: for a
+/// non-streaming request "the model will continue processing and you will be
+/// billed for the complete response" (its docs, "Stream cancellation"), and its
+/// generation endpoints are not streaming. There the turn's stop is not joined:
+/// the generation is already paid for, so it is allowed to finish and its file
+/// is kept — and the approval card said so before the money went out.
+fn cancellable_token(
+    provider: &GenerationProvider,
+    turn: Option<&CancellationToken>,
+) -> CancellationToken {
+    match (provider, turn) {
+        (GenerationProvider::Fal, Some(turn)) => turn.child_token(),
+        _ => CancellationToken::new(),
+    }
+}
+
 pub async fn generate(
     kind: GenerationKind,
     args: &Value,
     base: Option<&Path>,
+    turn: Option<CancellationToken>,
 ) -> Result<GenerationReceipt> {
     let started = std::time::Instant::now();
     let base = base_dir(base);
@@ -479,7 +502,9 @@ pub async fn generate(
         .resolve(&model, request.operation)
         .map_err(|e| anyhow!(e))?;
     let key = api_key(&resolved.provider)?;
-    let cancel = CancellationToken::new();
+    // The turn's stop, where the provider can honour it (see
+    // `cancellable_token`).
+    let cancel = cancellable_token(&resolved.provider, turn.as_ref());
 
     let (outcome, notes, download_auth) = match &resolved.provider {
         GenerationProvider::Fal => {
@@ -915,6 +940,7 @@ mod tests {
             GenerationKind::Image,
             &json!({"prompt": "an aurora", "output_path": output, "model": "muse"}),
             Some(dir.path()),
+            None,
         )
         .await
         .expect("the generation completes");
@@ -1050,5 +1076,118 @@ mod tests {
         .await
         .unwrap_err();
         assert!(!wrong_op.is_empty());
+    }
+
+    // ---- stopping a generation -------------------------------------------
+
+    /// A fal queue that never leaves `IN_QUEUE`, and that writes down every
+    /// request it was given: the submit, the status polls and the cancel.
+    async fn pretend_fal_queue() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://{addr}");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let served = root.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let root = served.clone();
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let got = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..got]).to_string();
+                    let mut first = request.lines().next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("").to_string();
+                    let path = first.next().unwrap_or("/").to_string();
+                    recorded.lock().unwrap().push(format!("{method} {path}"));
+                    let body = if path.starts_with("/meta/muse-image") {
+                        format!(
+                            r#"{{"request_id":"held","status_url":"{root}/status","response_url":"{root}/result","cancel_url":"{root}/cancel"}}"#
+                        )
+                    } else if path == "/status" {
+                        // A job that waits for a runner that never comes.
+                        r#"{"status":"IN_QUEUE","queue_position":3}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (root, seen)
+    }
+
+    /// The stop of the turn reaches the generation: fal's queue is cancelled
+    /// (its docs, "Cancel a Request": a queued job is removed and never
+    /// processed) and nothing is written where the file would have gone.
+    #[tokio::test]
+    async fn the_turns_stop_cancels_the_queued_job_at_fal() {
+        let _env = ENV.lock().await;
+        let (fal, seen) = pretend_fal_queue().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        std::env::set_var("BLAZER_FAL_QUEUE_BASE", &fal);
+        let output = dir.path().join("never.png");
+        let turn = CancellationToken::new();
+        let stop = turn.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            stop.cancel();
+        });
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            generate(
+                GenerationKind::Image,
+                &json!({"prompt": "an aurora", "output_path": output, "model": "muse"}),
+                Some(dir.path()),
+                Some(turn),
+            ),
+        )
+        .await
+        .expect("the stop reaches the generation: without it the call waits for ever")
+        .expect_err("the stop reaches the generation");
+        for var in ["FAL_KEY", "BLAZER_FAL_QUEUE_BASE"] {
+            std::env::remove_var(var);
+        }
+        let asked = seen.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|line| line == "PUT /cancel"),
+            "the queued job is taken out at fal: {asked:?}"
+        );
+        assert!(!output.exists(), "nothing is written for a cancelled job");
+        assert!(
+            error.to_string().to_lowercase().contains("cancel"),
+            "{error}"
+        );
+    }
+
+    /// OpenRouter's generation endpoints are not cancellable: its own docs
+    /// (`api_reference/streaming`) say an aborted non-streaming request keeps
+    /// processing and is billed in full, so the turn's stop is not joined to it
+    /// and the approval card is what warns about it.
+    #[test]
+    fn the_turn_stop_is_joined_only_where_the_provider_takes_a_cancellation() {
+        let turn = CancellationToken::new();
+        let fal = cancellable_token(&GenerationProvider::Fal, Some(&turn));
+        let openrouter = cancellable_token(&GenerationProvider::OpenRouter, Some(&turn));
+        turn.cancel();
+        assert!(fal.is_cancelled(), "fal's queue takes a cancellation");
+        assert!(
+            !openrouter.is_cancelled(),
+            "cutting an OpenRouter generation stops nothing and the money is gone anyway"
+        );
+        assert!(
+            !cancellable_token(&GenerationProvider::Fal, None).is_cancelled(),
+            "a call with no turn in hand has nothing to join"
+        );
     }
 }

@@ -14,7 +14,7 @@
 // Everything a frame does to the pane lives in `$lib/remote/watch` (pure and
 // tested); this file only opens sockets and keeps the store in step.
 
-import { app, closeRemoteSession, confirmModal } from './app.svelte';
+import { app, closeRemoteSession } from './app.svelte';
 import { copyFor } from '$lib/i18n';
 import { conn, effectiveServerUrl, isServerMode, serverFetch, serverRemoteWatchUrl } from './connection.svelte';
 import { pushToast } from './toasts.svelte';
@@ -26,7 +26,6 @@ import {
 } from '$lib/remote/sessions';
 import {
   archiveCopyOnServer,
-  deleteCopyOnServer,
   partitionRemoteCopies,
   type CopyOutcome,
 } from '$lib/remote/copies';
@@ -451,7 +450,7 @@ function copyToast(kind: 'success' | 'error', body: string): void {
  *  copy's owner, and that is worth saying by name; anything else is the
  *  server's own words, which is all there is to go on. */
 function copyRefusal(
-  outcome: Exclude<Extract<CopyOutcome, { ok: false }>, { reason: 'unconfirmed' }>,
+  outcome: Extract<CopyOutcome, { ok: false }>,
   machine: string,
 ): string {
   const copy = copyFor(app.locale);
@@ -472,8 +471,6 @@ function reportCopyOutcome(
     copyToast('success', done);
     return;
   }
-  // Not confirmed means nothing left the browser: there is nothing to report.
-  if (outcome.reason === 'unconfirmed') return;
   copyToast('error', copyRefusal(outcome, machine));
 }
 
@@ -500,24 +497,6 @@ export async function setRemoteCopyArchived(id: string, archived: boolean): Prom
   await refreshRemoteSessions();
 }
 
-/** Deleting a copy asks first, in words that say what it costs. Nothing is
- *  sent until the person says yes: `deleteCopyOnServer` refuses to build the
- *  request without it. */
-export function confirmDeleteRemoteCopy(id: string): void {
-  const row = copyRow(id);
-  const title = row?.title ?? id;
-  const machine = row?.machine ?? '';
-  const copy = copyFor(app.locale);
-  confirmModal(
-    copy.remoteDeleteConfirm.replace('{title}', title),
-    () => {
-      void (async () => {
-        const outcome = await deleteCopyOnServer(effectiveServerUrl(), id, serverFetch, { confirmed: true });
-        reportCopyOutcome(outcome, copy.remoteDeletedDone.replace('{title}', title), machine);
-        if (outcome.ok) closePaneIfOpen(id);
-        await refreshRemoteSessions();
-      })();
-    },
-    copy.remoteDeleteConfirmAction,
-  );
-}
+/** Nothing here deletes a copy: from the web a copy is archived and recovered,
+ *  and deleting it for good stays with the computers that synced it (decision
+ *  2026-12-11, 20.4). */

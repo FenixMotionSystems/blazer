@@ -5,10 +5,11 @@
 //! the endpoint itself, with no server in between, and until lote 140 that
 //! path sent no `id_slot` at all: llama.cpp then hands each request the slot it
 //! used least recently, so a title or a second conversation lands in the slot
-//! holding the first one's KV cache. Measured 06-12: −30/−40 % of decoding
-//! speed with two conversations open, because `split_equal()` only
-//! batches two *contiguous* slots of the same size and half the requests were
-//! landing in the small third one.
+//! holding the first one's KV cache. Measured 06-12 on a box with two main
+//! slots and one aux: −30/−40 % of decoding speed, because `split_equal()` only
+//! batches *contiguous* slots of the same size and half the requests were
+//! landing in the small one. How many slots there are, and how big each one is,
+//! is whatever the provider declares — never a number known here.
 //!
 //! So the same scheduler runs here, one per endpoint, for the life of the
 //! process:

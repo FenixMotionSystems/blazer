@@ -4371,8 +4371,8 @@ dependencies = [
 
 [[package]]
 name = "mk"
-version = "0.7.0"
-source = "git+https://github.com/FenixMotionSystems/mk?branch=master#41d2a0f19dbd745407e56c8c8c37844008cbe47c"
+version = "0.7.2"
+source = "git+https://github.com/FenixMotionSystems/mk?branch=master#860fd178f7e65b1d3016e6356254be0e646dbc53"
 dependencies = [
  "anyhow",
  "chrono",

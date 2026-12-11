@@ -2,16 +2,16 @@ import { describe, test, expect } from 'bun:test';
 import {
   archiveCopyOnServer,
   copyActionsFor,
-  deleteCopyOnServer,
   partitionRemoteCopies,
 } from './copies';
 import type { RemoteSessionRow } from './sessions';
 
-// D6, the web's half (design 2026-11-13, «Con copia»): a copy of a session
-// that runs on somebody's computer can be put away or thrown out from the
-// browser. Archiving keeps every file and hides the row; deleting erases it
-// from the server for good. A session whose TUI is connected is being worked
-// on — neither is offered for it.
+// D6, the web's half (design 2026-11-13, «Con copia»; decision 2026-12-11,
+// 20.4): from the browser a copy of a session that runs on somebody's computer
+// can only be put away and brought back. Archiving keeps every file and hides
+// the row; deleting it for good stays with the computers that synced it. A
+// session whose TUI is connected is being worked on — archiving it is not
+// offered either.
 const row = (over: Partial<RemoteSessionRow> = {}): RemoteSessionRow => ({
   id: 'r-3',
   title: 'Sesión vieja',
@@ -83,13 +83,13 @@ describe('archived copies', () => {
   });
 });
 
-describe('a live copy', () => {
-  test('offers neither archive nor delete', () => {
+describe('what a copy offers from the web', () => {
+  test('a live copy offers nothing', () => {
     expect(copyActionsFor({ connected: true })).toEqual({ archive: false, delete: false });
   });
 
-  test('a copy left behind by its computer offers both', () => {
-    expect(copyActionsFor({ connected: false })).toEqual({ archive: true, delete: true });
+  test('a copy left behind by its computer can be archived, never deleted', () => {
+    expect(copyActionsFor({ connected: false })).toEqual({ archive: true, delete: false });
   });
 });
 
@@ -127,48 +127,32 @@ describe('archiving a copy', () => {
 
     expect(calls[0]?.url).toBe('http://server/api/sessions/r%2F3/archive');
   });
-});
-
-describe('deleting a copy', () => {
-  test('asks to be confirmed before anything is called', async () => {
-    const { calls, doFetch } = recorder(() => json({ deleted: 'r-3' }));
-
-    const outcome = await deleteCopyOnServer('http://server', 'r-3', doFetch, { confirmed: false });
-
-    expect(outcome).toEqual({ ok: false, reason: 'unconfirmed' });
-    expect(calls).toHaveLength(0);
-  });
-
-  test('confirmed, calls the session route with DELETE', async () => {
-    const { calls, doFetch } = recorder(() => json({ deleted: 'r-3' }));
-
-    const outcome = await deleteCopyOnServer('http://server', 'r-3', doFetch, { confirmed: true });
-
-    expect(outcome).toEqual({ ok: true });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.url).toBe('http://server/api/sessions/r-3?browser=1');
-    expect(calls[0]?.init.method).toBe('DELETE');
-  });
 
   test('the server’s refusal is kept with its reason, so the row can say it', async () => {
     const { doFetch } = recorder(() =>
-      json({ error: 'only the computer that owns this copy can do that', owner_install: 'inst-workstation' }, 403),
+      json(
+        {
+          error: 'only a computer that has synced this copy can do that',
+          owner_install: 'inst-workstation',
+        },
+        403,
+      ),
     );
 
-    const outcome = await deleteCopyOnServer('http://server', 'r-3', doFetch, { confirmed: true });
+    const outcome = await archiveCopyOnServer('http://server', 'r-3', true, doFetch);
 
     expect(outcome).toEqual({
       ok: false,
       reason: 'server',
       status: 403,
-      message: 'only the computer that owns this copy can do that',
+      message: 'only a computer that has synced this copy can do that',
     });
   });
 
   test('a network that never answers is a reason too, not a crash', async () => {
     const { doFetch } = recorder(() => new Error('offline'));
 
-    const outcome = await deleteCopyOnServer('http://server', 'r-3', doFetch, { confirmed: true });
+    const outcome = await archiveCopyOnServer('http://server', 'r-3', true, doFetch);
 
     expect(outcome).toEqual({ ok: false, reason: 'network' });
   });

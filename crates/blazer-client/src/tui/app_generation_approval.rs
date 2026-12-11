@@ -1142,6 +1142,15 @@ fn build_lines(
         tr!(app, "genapp-always-asks").to_string(),
         dim,
     )));
+    // Where the provider cannot take a cancellation, saying nothing here would
+    // promise a stop that does not exist: the generation keeps running and is
+    // billed in full.
+    if matches!(&view.resolved, Ok(resolved) if !resolved.provider.can_cancel()) {
+        lines.push(Line::from(Span::styled(
+            tr!(app, "genapp-cannot-stop").to_string(),
+            Style::default().fg(theme.warning),
+        )));
+    }
 
     // Where the terminal cursor goes, relative to the lines above.
     let cursor = match modal.focus {

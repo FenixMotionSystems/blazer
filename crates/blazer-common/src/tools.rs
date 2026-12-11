@@ -3636,17 +3636,21 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["windows", "tree", "find", "value", "wait", "check", "click", "focus", "type"],
-                        "description": "windows: list windows. tree: list a window's controls. find: search every window. value: read a control's state. wait: wait for a control. check: test if acting is safe. click: press a control. focus: focus a control. type: enter text in a control, only if its window is active."
+                        "enum": ["windows", "tree", "find", "value", "wait", "check", "click", "double-click", "right-click", "focus", "type", "set-value", "toggle", "expand", "menu", "drag"],
+                        "description": "windows: list windows. tree: list a window's controls. find: search every window. value: read a control's state. wait: wait for a control. check: test if acting is safe. click: press a control. double-click and right-click: press it twice or with the right button. focus: focus a control. type: enter text in a control, only if its window is active. set-value: write a value into a field or slider. toggle: switch a check box or a switch. expand: open a tree row or a combo box (collapse to close it). menu: open a control's context menu. drag: move one control onto another."
                     },
                     "window": { "type": "string", "description": "Window id from the windows action. Default: the active window" },
-                    "name": { "type": "string", "description": "Control name, exact and case-insensitive. Required by find, value, wait, click, focus and type unless id is set" },
+                    "name": { "type": "string", "description": "Control name, exact and case-insensitive. Required by find, value, wait, click, double-click, right-click, focus, type, set-value, toggle, expand, menu and drag unless id is set" },
                     "id": { "type": "string", "description": "Control automation id, used instead of name" },
                     "contains": { "type": "boolean", "description": "Treat name as a substring. For tree, filters by it" },
                     "regex": { "type": "boolean", "description": "Treat name as a regular expression" },
                     "role": { "type": "string", "description": "tree only: keep this role, such as button or edit" },
                     "text": { "type": "string", "description": "type only: text to enter" },
                     "clipboard": { "type": "boolean", "description": "type only: paste instead of typing. Replaces the clipboard, and handles accents and long text" },
+                    "value": { "type": "string", "description": "set-value only: what to write into the control" },
+                    "collapse": { "type": "boolean", "description": "expand only: close the row or the combo box instead of opening it" },
+                    "to_name": { "type": "string", "description": "drag only: name of the control to drop onto" },
+                    "to_id": { "type": "string", "description": "drag only: automation id of the control to drop onto, used instead of to_name" },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60, "description": "wait only: seconds to wait, default 10" },
                     "min_idle_secs": { "type": "integer", "minimum": 0, "description": "check only: seconds without user input" },
                     "active_window": { "type": "string", "description": "check only: the active window's title must contain this" },
@@ -4533,6 +4537,7 @@ impl ToolType {
                     { "action": "tree", "role": "button" },
                     { "action": "click", "name": "Send message" },
                     { "action": "type", "name": "Message input", "text": "hello", "clipboard": true },
+                    { "action": "set-value", "name": "Zoom", "value": "80" },
                     { "action": "check", "min_idle_secs": 1800, "active_window": "Code" }
                 ]
             }),
@@ -4719,7 +4724,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
+            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, value?: str, collapse?: bool, to_name?: str, to_id?: str, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
             Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
@@ -4865,7 +4870,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
+            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, value?: str, collapse?: bool, to_name?: str, to_id?: str, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
             Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
@@ -5908,6 +5913,39 @@ mod tests {
         assert_eq!(ToolType::KeyPress.name(), "key_press");
         assert_eq!(ToolType::TypeText.name(), "type_text");
         assert_eq!(ToolType::DesktopUi.name(), "desktop_ui");
+    }
+
+    /// mk 0.7.2 hands over more of the accessibility API than the tool used to
+    /// expose: setting a control's value, flipping a toggle, opening a context
+    /// menu and dragging one control onto another are the same call shape as
+    /// `click`, and the model only reaches them by name.
+    #[test]
+    fn desktop_ui_offers_the_control_actions_by_name() {
+        let schema = ToolType::DesktopUi.parameters_schema();
+        let actions: Vec<&str> = schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("the action enum")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for action in [
+            "set-value",
+            "toggle",
+            "expand",
+            "double-click",
+            "right-click",
+            "menu",
+            "drag",
+        ] {
+            assert!(
+                actions.contains(&action),
+                "the schema does not offer {action}: {actions:?}"
+            );
+        }
+        // The arguments those actions cannot work without.
+        assert!(schema["properties"]["value"].is_object(), "{schema}");
+        assert!(schema["properties"]["to_name"].is_object(), "{schema}");
+        assert!(schema["properties"]["collapse"].is_object(), "{schema}");
     }
 
     #[test]

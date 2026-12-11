@@ -2245,6 +2245,7 @@ genapp-cost-price-page = { $count } images at { $quality } quality, { $width }×
 genapp-cost-price-page-unknown = unknown: fal's price page publishes no { $quality } price for { $width }×{ $height }
 genapp-cannot = Cannot run: { $reason }
 genapp-always-asks = Generating costs money, so it always asks, in every mode.
+genapp-cannot-stop = Once it is sent, this generation can no longer be stopped; you are charged either way.
 genapp-key-generate = generate
 genapp-key-cancel = cancel
 genapp-key-next = next field
