@@ -2627,6 +2627,15 @@ pub fn direct_connection_tool_mode(
 /// concrete default even though the request itself has no floor anymore.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 
+/// The context window a model nobody gave a number runs with.
+///
+/// 32k (decision of 10-12; it was 16 384). It is the number a provider created
+/// without a window gets — the web form, `add_provider` — and the one the
+/// selector reports as «the default» while still saying the window is unknown,
+/// so the person can set a real one by hand. Nothing here invents a window for
+/// a model the catalogue knows: a declared or catalogued value always wins.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 32_768;
+
 /// Resolve the maximum output tokens for a (provider, model) pair.
 ///
 /// Precedence, highest first:

@@ -1559,7 +1559,10 @@ impl Default for LlmConfig {
             model_reasoning_support: BTreeMap::new(),
             api_key: None,
             api_key_env: None,
-            context_size: 16384,
+            // A provider nobody gave a window to runs at 32k (decision of
+            // 10-12; it was 16 384). The selector still says the window is
+            // unknown and offers to set a real one.
+            context_size: blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS,
             // Nothing declared: the request omits temperature/top_p/stop and
             // the model-family table (`blazer_common::llm::resolve_sampling`)
             // or the provider's own default applies. This used to bake in a
@@ -3049,6 +3052,19 @@ temperature = 0.65
             ..LlmConfig::default()
         };
         assert_eq!(cfg.context_size_for_active_model(), 16_384);
+    }
+
+    /// A provider nobody gave a window to runs with 32k, not 16k (decision of
+    /// 10-12): the same number the web's selector reports as «the default»
+    /// while saying the window is unknown, and the one the TUI reads back
+    /// through `/api/backend`.
+    #[test]
+    fn a_provider_that_declares_no_window_defaults_to_32k() {
+        let cfg = LlmConfig {
+            model_name: Some("undocumented".into()),
+            ..LlmConfig::default()
+        };
+        assert_eq!(cfg.context_size_for_active_model(), 32_768);
     }
 
     #[test]

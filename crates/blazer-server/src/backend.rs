@@ -3508,7 +3508,9 @@ impl BackendManager {
                 model_reasoning_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env,
-                context_size: 16384,
+                // 32k, not 16 384 (decision of 10-12): the window a provider
+                // added from the web runs with until somebody declares one.
+                context_size: blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS,
                 // Nothing baked in anymore: a new provider used to get a
                 // llama.cpp-flavoured 0.2/0.95/`<|im_end|>` regardless of
                 // what it actually served. The model-family table
@@ -5232,6 +5234,17 @@ pub(crate) mod tests {
         assert_eq!(response.state.active_model.as_deref(), Some("alpha"));
         assert!(response.models.is_empty());
         assert!(!response.needs_manual_model);
+        // A provider added from the web with no window of its own runs at the
+        // default 32k, and still says its window is the default one, so the
+        // selector keeps warning that nobody declared it (decision of 10-12).
+        let added = response
+            .state
+            .providers
+            .iter()
+            .find(|provider| provider.id == "fresh")
+            .expect("the provider was added");
+        assert_eq!(added.context_size, 32_768);
+        assert!(added.context_is_default);
     }
 
     #[tokio::test]
