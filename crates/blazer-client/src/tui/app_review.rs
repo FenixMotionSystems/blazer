@@ -635,6 +635,11 @@ mod tests {
         app.connection_snapshot = BlazerClientTomlConnection {
             mode: Some("server".into()),
             server_url: Some(url),
+            // The order names the pair it goes out with: without one the relay
+            // refuses it (22.3/22.4), so a connection that has one is what a
+            // real tab is.
+            server_provider: Some("mistral".into()),
+            server_model: Some("mistral-small".into()),
             ..Default::default()
         };
         let key = app.active_session_id.clone().expect("a session");

@@ -10383,6 +10383,9 @@ mod tests {
     #[cfg(unix)]
     fn fake_host(paths: &RuntimePaths, drops: usize) -> Arc<StdMutex<Vec<String>>> {
         std::fs::create_dir_all(&paths.dir).unwrap();
+        // A real host leaves the credential before it listens; a client without
+        // one does not send its order (26.2), so the fake host leaves one too.
+        paths.write_token().unwrap();
         let listener = tokio::net::UnixListener::bind(paths.socket_path()).unwrap();
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
