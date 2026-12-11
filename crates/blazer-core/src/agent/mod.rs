@@ -665,6 +665,15 @@ fn allows_tool_without_host_approval_for(
     if matches!(tool_type, ToolType::AskUser) {
         return true;
     }
+    // Approving an objective is the person's own call in EVERY mode (decided
+    // 11-12-2026): the loop it starts does not stop until its contract is met,
+    // so `auto` and `yolo` ask too — the card is the moment the person agrees
+    // to a work order, not a permission to touch a file. It is kept out of
+    // `always_requires_approval` on purpose: `plan` and `swarm` refuse what is
+    // on that list, and a planning turn still has to be able to propose a goal.
+    if matches!(tool_type, ToolType::ActivateGoal) {
+        return false;
+    }
     // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
     if matches!(tool_type, ToolType::SwitchMode) {
         return matches!(
@@ -12259,13 +12268,38 @@ mod approval_gating_tests {
         ));
     }
 
+    /// 11-12-2026 (11.3): approving an objective is the person's call in every
+    /// mode. The loop it starts runs unattended until its contract is met, so
+    /// `auto` — and `yolo` — cannot start it without a card.
     #[test]
-    fn activate_goal_does_not_require_approval_in_bypass_mode() {
-        assert!(allows_tool_without_host_approval_pure(
+    fn activate_goal_requires_approval_in_bypass_mode() {
+        assert!(!allows_tool_without_host_approval_pure(
             &ToolType::ActivateGoal,
             &PermissionMode::BypassPermissions,
             false,
             false,
+        ));
+    }
+
+    #[test]
+    fn activate_goal_requires_approval_in_yolo_mode() {
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::Yolo,
+            false,
+            false,
+        ));
+    }
+
+    /// The web chat and the headless agents do not have the tool at all, but if
+    /// it ever reached them the answer is the same one: no card, no goal.
+    #[test]
+    fn activate_goal_requires_approval_on_the_web_surface_too() {
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::BypassPermissions,
+            true,
+            true,
         ));
     }
 

@@ -161,6 +161,11 @@ pub fn refusal(tool_type: &ToolType, level: Option<&RiskLevel>) -> Option<Refusa
     if matches!(tool_type, ToolType::AskUser) {
         return Some(Refusal::AsksThePerson);
     }
+    // Activating a goal asks the person in every mode (11-12-2026), and a child
+    // has nobody to ask: it is refused here instead of being granted unseen.
+    if matches!(tool_type, ToolType::ActivateGoal) {
+        return Some(Refusal::NeedsThePerson);
+    }
     if matches!(
         tool_type,
         ToolType::SubAgent | ToolType::SubAgentResume | ToolType::SubAgentInject
@@ -893,6 +898,13 @@ mod tests {
         assert_eq!(
             refusal(&ToolType::AskUser, None),
             Some(Refusal::AsksThePerson)
+        );
+        // 11-12-2026 (11.3): a child cannot commit the person to an unattended
+        // loop. Activating a goal needs their yes, and a child has nobody to
+        // ask, so it is refused and sent back to the parent.
+        assert_eq!(
+            refusal(&ToolType::ActivateGoal, None),
+            Some(Refusal::NeedsThePerson)
         );
         for tool in [
             ToolType::SubAgent,
