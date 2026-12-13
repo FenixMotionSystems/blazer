@@ -107,7 +107,22 @@ async fn search_with_rg(
     file_pattern: Option<&str>,
     case_sensitive: bool,
 ) -> anyhow::Result<String> {
+    // ripgrep matches `-g` against the paths it prints, and it prints them
+    // relative to the folder the *process* runs in. An agent's folder is not
+    // that one — one host runs several — so a glob written from the folder
+    // (`src/**/*`) threw away every line of a full `src/` and the answer was
+    // «No matches found» (13-12, lote 229, the half nobody had reported). The
+    // search therefore runs inside the folder it was given, with `.` as the
+    // path, and each line gets that folder back so the answer reads as it
+    // always did. A file named on its own keeps the plain call: ripgrep ignores
+    // globs for a path given explicitly.
+    let base = std::path::Path::new(path.unwrap_or("."));
+    let inside_the_folder = base.is_dir();
+
     let mut cmd = Command::new("rg");
+    if inside_the_folder {
+        cmd.current_dir(base);
+    }
 
     if !case_sensitive {
         cmd.arg("-i");
@@ -122,7 +137,11 @@ async fn search_with_rg(
     cmd.arg(pattern);
 
     // Path comes last (rg positional arg)
-    cmd.arg(path.unwrap_or("."));
+    cmd.arg(if inside_the_folder {
+        "."
+    } else {
+        path.unwrap_or(".")
+    });
 
     let output = cmd.output()?;
 
@@ -136,6 +155,11 @@ async fn search_with_rg(
             if out.trim().is_empty() {
                 Ok("No matches found".to_string())
             } else {
+                let out = if inside_the_folder {
+                    with_the_folder_back(&out, base)
+                } else {
+                    out
+                };
                 truncate_if_long(out).await
             }
         }
@@ -150,6 +174,26 @@ async fn search_with_rg(
             Err(anyhow::anyhow!("Search failed: {detail}"))
         }
     }
+}
+
+/// Undo the `.` rg was run with: it prints `./src/main.rs:3:…`, and a caller
+/// that asked about `/…/proyecto` has always been answered with the path it
+/// gave. A line that is not `path:line:text` is left alone.
+fn with_the_folder_back(matches: &str, base: &std::path::Path) -> String {
+    matches
+        .lines()
+        .map(|line| {
+            let rest = line
+                .strip_prefix("./")
+                .or_else(|| line.strip_prefix(".\\"))
+                .and_then(|rest| rest.split_once(':'));
+            match rest {
+                Some((file, tail)) => format!("{}:{}", base.join(file).display(), tail),
+                None => line.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Find files by glob pattern using walkdir
@@ -173,8 +217,19 @@ pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
         let path = entry.path();
         if let Some(path_str) = path.to_str() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // Match against both full relative path and filename
-            if glob_pattern.matches(path_str) || glob_pattern.matches(name) {
+            // A pattern is written from the folder being walked (`src/**/*`,
+            // `tests/**/*`), so it is matched against the path relative to it.
+            // Matching only the full path failed on every folder a local
+            // runtime hands over resolved — an agent's folder is absolute — and
+            // `src/**/*` answered «No files matching» over a full `src/`
+            // (13-12, lote 229). The full path and the bare name stay: a
+            // pattern that walks every depth (`**/*.rs`) and one that is only a
+            // name keep finding what they always did.
+            let relative = glob_relative(path, std::path::Path::new(base_path));
+            if glob_pattern.matches(path_str)
+                || glob_pattern.matches(&relative)
+                || glob_pattern.matches(name)
+            {
                 files.push(path_str.to_string());
             }
         }
@@ -186,6 +241,17 @@ pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
     } else {
         truncate_if_long(files.join("\n")).await
     }
+}
+
+/// The path as a glob spells it: relative to the folder being walked, with `/`
+/// between the parts on every platform.
+fn glob_relative(path: &std::path::Path, base: &std::path::Path) -> String {
+    let relative = path.strip_prefix(base).unwrap_or(path);
+    relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Search using walkdir as fallback when ripgrep is not available.
@@ -1290,6 +1356,57 @@ mod search_tests {
         .await
         .unwrap();
         assert_eq!(out, "No matches found");
+    }
+
+    /// 13-12 (lote 229, point 2, the half the owner did not see): `grep` with a
+    /// glob has the same defect as `glob`. ripgrep matches `-g` against the
+    /// paths it prints, and it prints them relative to the folder the *process*
+    /// runs in. An agent's folder is not the process's — one host runs several
+    /// — so `-g 'src/**/*'` threw away every line of a `src/` full of `.rs` and
+    /// the answer was "No matches found".
+    #[tokio::test]
+    async fn a_glob_filter_looks_in_the_folder_it_was_given() {
+        // Visible on purpose: one defect at a time.
+        let dir = tempfile::Builder::new()
+            .prefix("blazer-grep-")
+            .tempdir()
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("tests/it.rs"), "fn main() {}\n").unwrap();
+        let base = dir.path().to_str().unwrap();
+
+        let found = search(&json!({
+            "pattern": "fn main",
+            "glob": "src/**/*",
+            "path": base,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            found.contains("main.rs"),
+            "`grep -g src/**/*` must find the file under the folder it was given: {found}"
+        );
+        assert!(
+            found.contains(base),
+            "the answer keeps naming the file by the path it was given: {found}"
+        );
+
+        // And the filter still filters: the same text under `tests/` is not
+        // part of what `src/**/*` asked for.
+        assert!(
+            !found.contains("it.rs"),
+            "`src/**/*` must not answer with `tests/it.rs`: {found}"
+        );
+        let none = search(&json!({
+            "pattern": "fn main",
+            "glob": "otra-carpeta/**/*",
+            "path": base,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(none, "No matches found");
     }
 
     /// The two answers have to be different: a path nobody can find is a
