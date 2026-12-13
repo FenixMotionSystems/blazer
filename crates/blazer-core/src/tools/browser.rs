@@ -110,222 +110,33 @@ pub fn resolve_viewport(args: &BrowserResizeArgs) -> (u32, u32) {
 
 // ─── Browser and driver detection ────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserProtocol {
-    Cdp,
-    Bidi,
+mod detect;
+
+pub use detect::BrowserProtocol;
+pub use detect::DetectedBrowser;
+pub use detect::{detect_browsers, detect_browsers_with, normalize_browser_id};
+
+/// The executable the CDP-only paths of this file launch when nobody has
+/// chosen a browser yet: Chromium when it is there, then Chrome, then any
+/// other Chromium-family browser. The selector and the engines choose by
+/// `DetectedBrowser`; this is the door for the code that predates them.
+#[cfg(feature = "browser")]
+pub(crate) fn find_chromium_binary() -> Option<std::path::PathBuf> {
+    let cdp = detect_browsers()
+        .into_iter()
+        .filter(|browser| browser.protocol == BrowserProtocol::Cdp)
+        .collect::<Vec<_>>();
+    cdp.iter()
+        .find(|browser| browser.id == "chromium")
+        .or_else(|| cdp.first())
+        .and_then(|browser| browser.executable.clone())
 }
 
-#[derive(Debug, Clone)]
-pub struct DetectedBrowser {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub protocol: BrowserProtocol,
-    pub executable: Option<std::path::PathBuf>,
-    pub driver: Option<std::path::PathBuf>,
-}
-
-impl DetectedBrowser {
-    pub fn usable(&self) -> bool {
-        self.executable.is_some()
-            && (self.protocol == BrowserProtocol::Cdp || self.driver.is_some())
-    }
-}
-
-fn find_binary(env_vars: &[&str], names: &[&str]) -> Option<std::path::PathBuf> {
-    for var in env_vars {
-        if let Ok(path) = std::env::var(var) {
-            let path = std::path::PathBuf::from(path);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    names.iter().find_map(|name| which::which(name).ok())
-}
-
-fn find_firefox_binary() -> Option<std::path::PathBuf> {
-    let found = find_binary(&["FIREFOX_PATH"], &["firefox", "firefox-esr"]);
-    if found.is_some() {
-        return found;
-    }
-    #[cfg(target_os = "linux")]
-    for path in [
-        "/usr/bin/firefox",
-        "/usr/bin/firefox-esr",
-        "/snap/bin/firefox",
-    ] {
-        let path = std::path::PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let path = std::path::PathBuf::from("/Applications/Firefox.app/Contents/MacOS/firefox");
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn find_edge_binary() -> Option<std::path::PathBuf> {
-    let found = find_binary(
-        &["EDGE_PATH", "MSEDGE_PATH"],
-        &["microsoft-edge", "microsoft-edge-stable", "msedge"],
-    );
-    if found.is_some() {
-        return found;
-    }
-    #[cfg(target_os = "linux")]
-    for path in ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"] {
-        let path = std::path::PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let path = std::path::PathBuf::from(
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        );
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn find_driver(env_vars: &[&str], names: &[&str]) -> Option<std::path::PathBuf> {
-    find_binary(env_vars, names)
-}
-
-pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
-    // 1. Environment variables
-    for var in &["CHROME_PATH", "CHROMIUM_PATH"] {
-        if let Ok(path) = std::env::var(var) {
-            let p = std::path::PathBuf::from(path);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-
-    // 2. Known names in PATH
-    let names = [
-        "chromium",
-        "chromium-browser",
-        "google-chrome",
-        "google-chrome-stable",
-    ];
-    for name in &names {
-        if let Ok(p) = which::which(name) {
-            return Some(p);
-        }
-    }
-
-    // 3. OS-specific hardcoded paths
-    #[cfg(target_os = "linux")]
-    {
-        let candidates = [
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/local/bin/chromium",
-            "/snap/bin/chromium",
-        ];
-        for c in &candidates {
-            let p = std::path::PathBuf::from(c);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ];
-        for c in &candidates {
-            let p = std::path::PathBuf::from(c);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let pf = std::env::var("PROGRAMFILES").unwrap_or_default();
-        let candidates = [
-            format!(r"{}\Google\Chrome\Application\chrome.exe", local),
-            format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
-        ];
-        for c in &candidates {
-            let p = std::path::PathBuf::from(c);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-    }
-
-    None
-}
-
-/// Detect installed browsers and the driver required by each protocol. This
-/// function performs no installation and is safe to call from error paths.
-pub fn detect_browsers() -> Vec<DetectedBrowser> {
-    let mut browsers = Vec::new();
-    if let Some(executable) = find_chromium_binary() {
-        browsers.push(DetectedBrowser {
-            id: "chromium",
-            display_name: "Chrome/Chromium",
-            protocol: BrowserProtocol::Cdp,
-            executable: Some(executable),
-            driver: None,
-        });
-    }
-
-    if let Some(executable) = find_firefox_binary() {
-        browsers.push(DetectedBrowser {
-            id: "firefox",
-            display_name: "Firefox",
-            protocol: BrowserProtocol::Bidi,
-            executable: Some(executable),
-            driver: find_driver(&["GECKODRIVER_PATH"], &["geckodriver"]),
-        });
-    }
-
-    if let Some(executable) = find_edge_binary() {
-        browsers.push(DetectedBrowser {
-            id: "edge",
-            display_name: "Microsoft Edge",
-            protocol: BrowserProtocol::Bidi,
-            executable: Some(executable),
-            driver: find_driver(&["MSEDGEDRIVER_PATH", "EDGEDRIVER_PATH"], &["msedgedriver"]),
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let safari = std::path::PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari");
-        if safari.is_file() {
-            browsers.push(DetectedBrowser {
-                id: "safari",
-                display_name: "Safari",
-                protocol: BrowserProtocol::Bidi,
-                executable: Some(safari),
-                driver: find_driver(&["SAFARIDRIVER_PATH"], &["safaridriver"]),
-            });
-        }
-    }
-
-    browsers
+/// Whether this machine can drive a browser at all: what `web_fetch` with
+/// `render: true` and the browser tools answer when it is false depends on
+/// the caller, but the question itself is one place.
+pub fn any_usable_browser() -> bool {
+    detect_browsers().iter().any(|browser| browser.usable())
 }
 
 #[cfg(feature = "browser")]
@@ -534,14 +345,6 @@ mod tests {
             std::fs::symlink_metadata(&lock).is_err(),
             "a crashed browser's lock blocked the profile forever"
         );
-    }
-
-    #[test]
-    fn detect_chromium_returns_none_when_no_binary() {
-        let result = std::panic::catch_unwind(|| {
-            let _ = find_chromium_binary();
-        });
-        assert!(result.is_ok());
     }
 
     #[test]
