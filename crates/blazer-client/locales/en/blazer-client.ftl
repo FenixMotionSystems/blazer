@@ -1043,6 +1043,7 @@ sync-bindmemo-none =    None (own memory)
 sync-overwrite-question = { $count } conversation(s) you are pulling already exist here:
 sync-overwrite-replace = Replace them with the pulled ones
 sync-overwrite-rename = Keep them and save the pulled ones under another name
+sync-overwrite-cancel = Cancel: bring nothing
 sync-overwrite-footer = [↑/↓] choose   [Enter] confirm   [Esc] cancel
 
 # ==============================================================================
@@ -1061,7 +1062,7 @@ sync-list-error = Could not list the sync: { $error }
 sync-pull-empty = No session arrived.
 sync-pull-success = Pull OK from '{ $slug }': { $count } session(s) brought to local ({ $ids }). Open them with /sessions.
 sync-pull-unpack-error = Pull failed while unpacking: { $error }
-sync-pull-collisions = Nothing was overwritten: { $count } conversation(s) of this pull are already here ({ $ids }). Open /sync to choose between replacing them and saving the pulled ones under another name.
+sync-pull-cancelled = Cancelled: nothing was pulled and no conversation here was touched.
 sync-pull-error = Pull failed: { $error }
 sync-push-empty = No local sessions to send.
 sync-push-preview-item =   • { $id }  { $label }

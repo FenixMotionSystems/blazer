@@ -77,15 +77,63 @@ pub struct SyncModal {
 /// A pull held back because it would run over what is already here.
 #[derive(Clone)]
 pub struct PendingPull {
+    /// The folder the pull came from: the answer writes under its name, so a
+    /// pull started by `/sync pull` says where the conversations landed
+    /// instead of naming the modal.
+    pub slug: String,
     pub bytes: Vec<u8>,
     /// The ids that already exist in the local session store, in bundle order.
     pub collisions: Vec<String>,
     /// 0 = replace them, 1 = keep them and save the pulled ones with another
-    /// name.
+    /// name, 2 = cancel and write nothing.
     pub choice: usize,
 }
 
 impl SyncModal {
+    /// The question on its own: a pull arrived through `/sync pull` and one of
+    /// its conversations is already here.
+    ///
+    /// The fast form has no target, no diff and no category to show — the
+    /// folder came with the command and the bundle is already in hand — so the
+    /// modal holds only the pending pull and opens on its question screen.
+    pub fn asking(slug: String, bytes: Vec<u8>, collisions: Vec<String>) -> Self {
+        let mut modal = Self::new_without_a_target();
+        modal.pending_pull = Some(PendingPull {
+            slug,
+            bytes,
+            collisions,
+            // The first row is «pisar», and nothing is written until Enter.
+            choice: 0,
+        });
+        modal.screen = SyncScreen::Overwrite;
+        modal
+    }
+
+    /// A modal with no folder picked and nothing fetched yet: the shape
+    /// `open_sync_modal` fills in, and where a `/sync pull` question starts.
+    pub fn new_without_a_target() -> Self {
+        SyncModal {
+            screen: SyncScreen::Target,
+            available_slugs: Vec::new(),
+            target_index: usize::MAX,
+            new_slug_name: String::new(),
+            category: SyncCategory::Both,
+            action: None,
+            diff: Vec::new(),
+            memory_diff: Vec::new(),
+            selected_session_ids: Default::default(),
+            selected_memory_names: Default::default(),
+            error: None,
+            sessions_cursor: 0,
+            memory_cursor: 0,
+            focused_list: ListFocus::Sessions,
+            memory_bind_targets: Vec::new(),
+            memory_bind_cursor: 0,
+            memory_bind_choice: None,
+            pending_pull: None,
+        }
+    }
+
     /// Never auto-selects — the caller (a keypress/click handler) always
     /// calls this in response to an EXPLICIT Push/Pull button activation,
     /// never as a side effect of picking "nuevo".
@@ -194,26 +242,10 @@ impl super::App {
         } else {
             0
         };
-        self.modal = Some(super::modals::AppModal::Sync(SyncModal {
-            screen: SyncScreen::Target,
-            available_slugs,
-            target_index,
-            new_slug_name: String::new(),
-            category: SyncCategory::Both,
-            action: None,
-            diff: Vec::new(),
-            memory_diff: Vec::new(),
-            selected_session_ids: Default::default(),
-            selected_memory_names: Default::default(),
-            error: None,
-            sessions_cursor: 0,
-            memory_cursor: 0,
-            focused_list: ListFocus::Sessions,
-            memory_bind_targets: Vec::new(),
-            memory_bind_cursor: 0,
-            memory_bind_choice: None,
-            pending_pull: None,
-        }));
+        let mut modal = SyncModal::new_without_a_target();
+        modal.available_slugs = available_slugs;
+        modal.target_index = target_index;
+        self.modal = Some(super::modals::AppModal::Sync(modal));
     }
 
     /// Fires when leaving screen 1. If target is an existing slug: fetches
@@ -435,7 +467,15 @@ impl super::App {
     /// here, the bundle used to run over it without a word — and the copy is
     /// what somebody keeps to protect a conversation, not what eats it (21.4).
     /// Nothing is written until the person answers on the Overwrite screen.
-    pub(super) async fn sync_modal_receive_pull(&mut self, dir: &std::path::Path, bytes: Vec<u8>) {
+    ///
+    /// `slug` is the folder the pull came from: the answer names it when it
+    /// says where the conversations landed.
+    pub(super) fn sync_receive_pull(
+        &mut self,
+        slug: &str,
+        dir: &std::path::Path,
+        bytes: Vec<u8>,
+    ) {
         let incoming = match crate::tui::session_sync::bundle_session_ids(&bytes) {
             Ok(ids) => ids,
             Err(error) => {
@@ -447,11 +487,24 @@ impl super::App {
         };
         let collisions = crate::tui::session_sync::existing_sessions(dir, &incoming);
         if collisions.is_empty() {
-            self.finish_pull(dir, &bytes, &[]);
+            self.finish_pull(slug, dir, &bytes, &[]);
+            return;
+        }
+        // The question, in place. `/sync`'s own pull already has a modal on
+        // screen and fills it; the fast form has none, and one opens just for
+        // this — sending the person to `/sync` after the command had already
+        // refused was the command not doing what it says (lote 221).
+        if !matches!(self.modal, Some(super::modals::AppModal::Sync(_))) {
+            self.modal = Some(super::modals::AppModal::Sync(SyncModal::asking(
+                slug.to_string(),
+                bytes.clone(),
+                collisions.clone(),
+            )));
             return;
         }
         if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
             modal.pending_pull = Some(PendingPull {
+                slug: slug.to_string(),
                 bytes,
                 collisions,
                 choice: 0,
@@ -465,7 +518,13 @@ impl super::App {
     /// `keep` empty is a plain pull — the ids land as they come. With ids in
     /// `keep`, each of those is saved under a name of its own and the one that
     /// was here is left untouched.
-    fn finish_pull(&mut self, dir: &std::path::Path, bytes: &[u8], keep: &[String]) {
+    fn finish_pull(
+        &mut self,
+        slug: &str,
+        dir: &std::path::Path,
+        bytes: &[u8],
+        keep: &[String],
+    ) {
         let pulled = if keep.is_empty() {
             match crate::tui::session_sync::extract_bundle(dir, bytes) {
                 Ok(ids) => ids,
@@ -497,7 +556,7 @@ impl super::App {
                 tr!(
                     self,
                     "sync-pull-success",
-                    slug = "sync",
+                    slug = slug,
                     count = pulled.len(),
                     ids = pulled.join(", ")
                 )
@@ -506,7 +565,7 @@ impl super::App {
         }
     }
 
-    /// Enter on the Overwrite screen: replace, or keep and save a copy.
+    /// Enter on the Overwrite screen: replace, keep and save a copy, or cancel.
     pub(super) async fn sync_modal_answer_overwrite(&mut self) {
         let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
             return;
@@ -515,14 +574,19 @@ impl super::App {
             return;
         };
         let dir = Self::local_sessions_dir();
-        // The answer decides: 0 is «pisar», anything else keeps what is here.
+        // The answer decides: 0 is «pisar», 1 keeps what is here, 2 brings
+        // nothing at all.
+        self.modal = None;
+        if pending.choice == 2 {
+            self.push_system_message(tr!(self, "sync-pull-cancelled").to_string());
+            return;
+        }
         let keep = if pending.choice == 0 {
             Vec::new()
         } else {
             pending.collisions.clone()
         };
-        self.modal = None;
-        self.finish_pull(&dir, &pending.bytes, &keep);
+        self.finish_pull(&pending.slug, &dir, &pending.bytes, &keep);
     }
 
     /// Called when user presses Enter on the BindMemo screen. cursor=0 means
@@ -698,7 +762,7 @@ impl super::App {
                     Some(selected)
                 };
                 if let Ok(bytes) = Self::sync_pull(url, slug, ids_opt).await {
-                    self.sync_modal_receive_pull(&dir, bytes).await;
+                    self.sync_receive_pull(slug, &dir, bytes);
                 }
             }
         }
@@ -732,7 +796,10 @@ impl super::App {
             SyncScreen::Confirm => {}
             SyncScreen::Overwrite => {
                 if let Some(pending) = modal.pending_pull.as_mut() {
-                    pending.choice = if delta > 0 { 1 } else { 0 };
+                    // Three rows on the question: «pisar», «guardar con otro
+                    // nombre» and «cancelar», in a ring.
+                    let next = (pending.choice as isize + delta).rem_euclid(3);
+                    pending.choice = next as usize;
                 }
             }
             SyncScreen::BindMemo => {
@@ -1329,7 +1396,7 @@ mod tests {
 
         let mut app = super::super::App::default();
         app.modal = Some(super::super::modals::AppModal::Sync(empty_slugs_modal(0)));
-        app.sync_modal_receive_pull(here.path(), bundle).await;
+        app.sync_receive_pull("simracing", here.path(), bundle);
 
         let Some(super::super::modals::AppModal::Sync(modal)) = app.modal.as_ref() else {
             panic!("the sync modal closed instead of asking");
@@ -1343,6 +1410,144 @@ mod tests {
             "la de antes\n",
             "nothing was written while the question is on screen"
         );
+    }
+
+    /// The two temp folders a pull needs: a conversation of the copy with its
+    /// own text, and a store that already holds one with the same id.
+    fn a_copy_and_a_store_that_already_has_it() -> (tempfile::TempDir, tempfile::TempDir, Vec<u8>) {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("sess-a")).unwrap();
+        std::fs::write(
+            source.path().join("sess-a/conversation.jsonl"),
+            b"la de fuera\n",
+        )
+        .unwrap();
+        let bundle =
+            crate::tui::session_sync::build_bundle(source.path(), &["sess-a".to_string()]).unwrap();
+
+        let here = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(here.path().join("sess-a")).unwrap();
+        std::fs::write(
+            here.path().join("sess-a/conversation.jsonl"),
+            b"la de antes\n",
+        )
+        .unwrap();
+        (source, here, bundle)
+    }
+
+    /// Lote 221: `/sync pull` asks in place. The fast form has no modal of its
+    /// own, so the question has to open one — the command no longer stops with
+    /// «abre /sync» and writes nothing.
+    #[test]
+    fn the_fast_pull_opens_the_question_instead_of_sending_the_person_to_sync() {
+        let (_source, here, bundle) = a_copy_and_a_store_that_already_has_it();
+
+        let mut app = super::super::App::default();
+        app.sync_receive_pull("simracing", here.path(), bundle);
+
+        let Some(super::super::modals::AppModal::Sync(modal)) = app.modal.as_ref() else {
+            panic!("the fast pull left no question on screen");
+        };
+        assert_eq!(modal.screen, SyncScreen::Overwrite);
+        let pending = modal.pending_pull.as_ref().expect("the pending pull");
+        assert_eq!(pending.collisions, vec!["sess-a".to_string()]);
+        assert_eq!(
+            pending.slug, "simracing",
+            "the answer writes under the folder the pull came from"
+        );
+        assert_eq!(pending.choice, 0, "the first row is «pisar»");
+        assert_eq!(
+            std::fs::read_to_string(here.path().join("sess-a/conversation.jsonl")).unwrap(),
+            "la de antes\n",
+            "nothing was written while the question is on screen"
+        );
+    }
+
+    /// With nothing in the way the fast pull writes as it always did, and the
+    /// question never appears.
+    #[test]
+    fn a_fast_pull_with_nothing_in_the_way_writes_without_asking() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("sess-b")).unwrap();
+        std::fs::write(
+            source.path().join("sess-b/conversation.jsonl"),
+            b"la de fuera\n",
+        )
+        .unwrap();
+        let bundle =
+            crate::tui::session_sync::build_bundle(source.path(), &["sess-b".to_string()]).unwrap();
+        let here = tempfile::tempdir().unwrap();
+
+        let mut app = super::super::App::default();
+        app.sync_receive_pull("simracing", here.path(), bundle);
+
+        assert!(app.modal.is_none(), "no question was needed");
+        assert_eq!(
+            std::fs::read_to_string(here.path().join("sess-b/conversation.jsonl")).unwrap(),
+            "la de fuera\n"
+        );
+    }
+
+    /// The third row of the question: cancel. Nothing lands, the modal closes
+    /// and the person is told that nothing here changed.
+    #[tokio::test]
+    async fn cancelling_the_question_writes_nothing_and_says_so() {
+        let (_source, here, bundle) = a_copy_and_a_store_that_already_has_it();
+
+        let mut app = super::super::App::default();
+        app.sync_receive_pull("simracing", here.path(), bundle);
+        if let Some(super::super::modals::AppModal::Sync(modal)) = app.modal.as_mut() {
+            modal.pending_pull.as_mut().expect("the pending pull").choice = 2;
+        } else {
+            panic!("the fast pull left no question on screen");
+        }
+
+        app.sync_modal_answer_overwrite().await;
+
+        assert!(app.modal.is_none(), "answering closes the question");
+        assert_eq!(
+            std::fs::read_to_string(here.path().join("sess-a/conversation.jsonl")).unwrap(),
+            "la de antes\n",
+            "«cancelar» leaves the conversation that is here untouched"
+        );
+        let landed: Vec<String> = std::fs::read_dir(here.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            landed,
+            vec!["sess-a".to_string()],
+            "«cancelar» brings nothing in, not even a copy under another name"
+        );
+    }
+
+    /// Three rows now, so the arrows reach «cancelar» and come back round.
+    #[test]
+    fn the_question_offers_the_three_answers_in_a_ring() {
+        let mut app = super::super::App::default();
+        app.modal = Some(super::super::modals::AppModal::Sync(SyncModal::asking(
+            "simracing".to_string(),
+            Vec::new(),
+            vec!["sess-a".to_string()],
+        )));
+
+        let choice = |app: &super::super::App| match app.modal.as_ref() {
+            Some(super::super::modals::AppModal::Sync(modal)) => {
+                modal.pending_pull.as_ref().expect("the pending pull").choice
+            }
+            _ => panic!("the question closed"),
+        };
+
+        assert_eq!(choice(&app), 0);
+        app.move_sync_selection(1);
+        assert_eq!(choice(&app), 1);
+        app.move_sync_selection(1);
+        assert_eq!(choice(&app), 2, "the third row is «cancelar»");
+        app.move_sync_selection(1);
+        assert_eq!(choice(&app), 0, "and it wraps back to «pisar»");
+        app.move_sync_selection(-1);
+        assert_eq!(choice(&app), 2);
     }
 
     #[test]

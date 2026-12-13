@@ -734,6 +734,41 @@ mod tests {
     // Ctrl+Shift+T now recalls the queue instead of emptying it; the notice
     // must say what happened in both languages, with the count filled in.
     // Esc no longer returns the queue (lote 177) and says so in its own line.
+    /// Lote 221: `/sync pull` asks in place, so the question and its three
+    /// answers reach the person in the language of the screen — a missing key
+    /// there is `{missing: …}` printed where the choice should be.
+    #[test]
+    fn the_pull_question_and_its_answers_speak_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            let question = t(&lang, "sync-overwrite-question", &[("count", &3u32)]);
+            assert!(
+                !question.starts_with("{missing") && question.contains('3'),
+                "sync-overwrite-question for {lang:?}: {question}"
+            );
+            for key in [
+                "sync-overwrite-replace",
+                "sync-overwrite-rename",
+                "sync-overwrite-cancel",
+                "sync-overwrite-footer",
+                "sync-pull-cancelled",
+                "sync-pull-empty",
+                "sync-pull-success",
+            ] {
+                // A superset of what any one message uses: Fluent ignores the
+                // arguments it is not asked for.
+                let msg = t(
+                    &lang,
+                    key,
+                    &[("count", &1u32), ("slug", &"simracing"), ("ids", &"sess-a")],
+                );
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn queue_recovery_notices_resolve_in_both_languages() {
         for lang in [lang_es(), lang_en()] {

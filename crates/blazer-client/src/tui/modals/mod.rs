@@ -6929,6 +6929,7 @@ fn render_sync_overwrite_screen(
     let options = [
         (0usize, tr!(app, "sync-overwrite-replace")),
         (1, tr!(app, "sync-overwrite-rename")),
+        (2, tr!(app, "sync-overwrite-cancel")),
     ];
     for (index, label) in options {
         let focused = choice == index;

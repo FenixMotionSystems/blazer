@@ -585,62 +585,11 @@ impl App {
             "pull" => {
                 let dir = Self::local_sessions_dir();
                 match Self::sync_pull(&url, &slug, selection.as_deref()).await {
-                    Ok(bytes) => {
-                        // Pulling is restoring: a conversation that is already
-                        // here is not something to run over without asking
-                        // (21.4). The ids are read before a single file lands;
-                        // the modal offers the choice, this form does not
-                        // guess it.
-                        let collisions = match crate::tui::session_sync::bundle_session_ids(&bytes)
-                        {
-                            Ok(ids) => crate::tui::session_sync::existing_sessions(&dir, &ids),
-                            Err(e) => {
-                                self.push_system_message(
-                                    tr!(self, "sync-pull-unpack-error", error = e).to_string(),
-                                );
-                                return;
-                            }
-                        };
-                        if !collisions.is_empty() {
-                            self.push_system_message(
-                                tr!(
-                                    self,
-                                    "sync-pull-collisions",
-                                    count = collisions.len(),
-                                    ids = collisions.join(", ")
-                                )
-                                .to_string(),
-                            );
-                            return;
-                        }
-                        match crate::tui::session_sync::extract_bundle(&dir, &bytes) {
-                            Ok(ids) if ids.is_empty() => {
-                                self.push_system_message(tr!(self, "sync-pull-empty").to_string())
-                            }
-                            Ok(ids) => {
-                                let mut pulled = Vec::new();
-                                for id in &ids {
-                                    let _ = blazer_core::update_session_index_in_dir(
-                                        &dir, id, None, None, None, None,
-                                    );
-                                    pulled.push(id.as_str());
-                                }
-                                self.push_system_message(
-                                    tr!(
-                                        self,
-                                        "sync-pull-success",
-                                        slug = slug,
-                                        count = pulled.len(),
-                                        ids = pulled.join(", ")
-                                    )
-                                    .to_string(),
-                                );
-                            }
-                            Err(e) => self.push_system_message(
-                                tr!(self, "sync-pull-unpack-error", error = e).to_string(),
-                            ),
-                        }
-                    }
+                    // The bundle goes through the same door as `/sync`'s pull:
+                    // with a conversation of the copy already here it asks in
+                    // place, and takes it as it comes when nothing is in the
+                    // way (lote 221).
+                    Ok(bytes) => self.sync_receive_pull(&slug, &dir, bytes),
                     Err(e) => self
                         .push_system_message(tr!(self, "sync-pull-error", error = e).to_string()),
                 }
