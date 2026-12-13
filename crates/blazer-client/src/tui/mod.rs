@@ -1630,15 +1630,46 @@ impl App {
     /// `AGENTS.md` and its hooks come from there, the way they did when the
     /// session was created.
     pub(super) fn session_workspace_dir(&self) -> PathBuf {
-        Self::workspace_dir_of(self.active_session())
+        self.workspace_dir_of(self.active_session())
     }
 
-    fn workspace_dir_of(state: Option<&session_state::TuiSessionState>) -> PathBuf {
-        let local = Self::current_workspace_dir();
-        state
-            .and_then(|state| state.workspace_dir.clone())
-            .filter(|dir| dir != &local && dir.is_dir())
-            .unwrap_or(local)
+    /// The folder a session works in, when one can be named for it.
+    ///
+    /// A session without a folder of its own follows its mother: a child
+    /// (`parent_session_id`) is born where its mother works, so it inherits
+    /// hers instead of the folder this process was started in — which belongs
+    /// to no session (decision of 13-12, tanda A9, lote 107). The chain is
+    /// walked to the top, capped like [`App::top_level_session_key`] in case
+    /// corrupt state ever forms a cycle. A child whose chain names no folder
+    /// keeps what it had: nothing here, and the launch folder in
+    /// [`App::workspace_dir_of`], which is what every session without one
+    /// reads today.
+    fn inherited_workspace_dir(
+        &self,
+        state: Option<&session_state::TuiSessionState>,
+    ) -> Option<PathBuf> {
+        let mut current = state;
+        for _ in 0..32 {
+            let Some(state) = current else {
+                return None;
+            };
+            if let Some(dir) = state.workspace_dir.as_ref().filter(|dir| dir.is_dir()) {
+                return Some(dir.clone());
+            }
+            if !state.is_subagent {
+                return None;
+            }
+            current = state
+                .parent_session_id
+                .as_deref()
+                .and_then(|key| self.sessions.get(key));
+        }
+        None
+    }
+
+    fn workspace_dir_of(&self, state: Option<&session_state::TuiSessionState>) -> PathBuf {
+        self.inherited_workspace_dir(state)
+            .unwrap_or_else(Self::current_workspace_dir)
     }
 
     /// The session store that holds the focused session.
@@ -1647,14 +1678,14 @@ impl App {
     /// in: writing a resumed session's turn under the launch folder split one
     /// conversation into two JSONLs.
     pub(super) fn session_store_dir(&self) -> PathBuf {
-        Self::store_dir_of(self.active_session())
+        self.store_dir_of(self.active_session())
     }
 
     /// The session store that holds the panel `key`, focused or not. An event
     /// an agent sends from a background panel belongs to that panel's folder,
     /// not to the one on screen.
     pub(super) fn session_store_dir_of(&self, key: &str) -> PathBuf {
-        Self::store_dir_of(self.sessions.get(key))
+        self.store_dir_of(self.sessions.get(key))
     }
 
     /// The session store that holds the transcript `session_id` — the inner
@@ -1664,28 +1695,28 @@ impl App {
     /// have moved to another panel by then. The title belongs to the panel the
     /// conversation is in, and that panel may be in another project's folder.
     pub(super) fn session_store_dir_of_disk_id(&self, session_id: &str) -> PathBuf {
-        Self::store_dir_of(self.state_holding_disk_id(session_id))
+        self.store_dir_of(self.state_holding_disk_id(session_id))
     }
 
     /// The project folder of the transcript `session_id`, found the same way:
     /// by the inner id, across every panel.
     pub(super) fn session_workspace_dir_of_disk_id(&self, session_id: &str) -> PathBuf {
-        Self::workspace_dir_of(self.state_holding_disk_id(session_id))
+        self.workspace_dir_of(self.state_holding_disk_id(session_id))
     }
 
     /// The folder a tool this window runs for the server belongs to: the one
     /// the asking session works in, and `None` when no panel here holds that
-    /// session.
+    /// session or its chain names no folder.
     ///
     /// Not the folder the panel was opened from, and never the one the process
     /// was started in: one process carries several sessions, and a tool that
     /// guessed has written in the wrong project. `None` is the honest answer,
     /// and the executor refuses relative paths it cannot place (see
-    /// `path_that_needs_a_folder`).
+    /// `path_that_needs_a_folder`). A child without a folder of its own
+    /// inherits its mother's here too, so its relative paths and `/goal` land
+    /// in her project (decision of 13-12, tanda A9).
     pub(super) fn tool_workspace_dir_of_disk_id(&self, session_id: &str) -> Option<PathBuf> {
-        self.state_holding_disk_id(session_id)
-            .and_then(|state| state.workspace_dir.clone())
-            .filter(|dir| dir.is_dir())
+        self.inherited_workspace_dir(self.state_holding_disk_id(session_id))
     }
 
     fn state_holding_disk_id(
@@ -1697,11 +1728,11 @@ impl App {
             .find(|state| state.session.as_ref().is_some_and(|entry| entry.id == session_id))
     }
 
-    fn store_dir_of(state: Option<&session_state::TuiSessionState>) -> PathBuf {
+    fn store_dir_of(&self, state: Option<&session_state::TuiSessionState>) -> PathBuf {
         state
             .and_then(|state| state.store_dir.clone())
             .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| Self::sessions_dir_for_workspace(&Self::workspace_dir_of(state)))
+            .unwrap_or_else(|| Self::sessions_dir_for_workspace(&self.workspace_dir_of(state)))
     }
 
     pub(super) fn all_known_session_dirs() -> Vec<PathBuf> {
@@ -4511,7 +4542,7 @@ mod session_switch_token_counter_tests {
 
 #[cfg(test)]
 mod sub_agent_rotation_tests {
-    use super::{session_state, App};
+    use super::{session_state, App, SessionIndexEntry};
 
     fn subagent(id: &str, parent: Option<&str>) -> session_state::TuiSessionState {
         let mut s = session_state::TuiSessionState::new(id.to_string());
@@ -4586,6 +4617,101 @@ mod sub_agent_rotation_tests {
         assert_eq!(
             app.sub_agent_parent_session_id().as_deref(),
             Some(coord.as_str())
+        );
+    }
+
+    /// Decision of 13-12 (tanda A9, lote 107): a child session with no folder
+    /// of its own inherits its mother's. The child's panel is born without
+    /// one, and the folder this process was started in belongs to no session —
+    /// before, a child re-tasked from another project's session worked on the
+    /// launch folder, and its `/goal` and relative paths went there too.
+    #[test]
+    fn a_child_without_a_folder_inherits_its_mother_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mothers_folder = tmp.path().join("proyecto-de-la-madre");
+        std::fs::create_dir_all(&mothers_folder).unwrap();
+
+        let mut app = App::default();
+        let mother = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions.get_mut(&mother).unwrap().workspace_dir = Some(mothers_folder.clone());
+        let mut child = subagent("hijo", Some(&mother));
+        child.session = Some(SessionIndexEntry {
+            id: "hijo-disk".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        });
+        app.sessions.insert("hijo".into(), child);
+
+        // The child's own turn — the agent's folder, the `/goal` judge's and
+        // every relative path's — is the mother's project.
+        app.active_session_id = Some("hijo".into());
+        assert_eq!(
+            app.session_workspace_dir(),
+            mothers_folder,
+            "the child works where its mother works"
+        );
+        assert_eq!(
+            app.tool_workspace_dir_of_disk_id("hijo-disk").as_deref(),
+            Some(mothers_folder.as_path()),
+            "the executor's folder is the inherited one, not the launch folder"
+        );
+
+        // A grandchild with no folder of its own climbs one more rung.
+        let mut grandchild = subagent("nieto", Some("hijo"));
+        grandchild.workspace_dir = None;
+        app.sessions.insert("nieto".into(), grandchild);
+        app.active_session_id = Some("nieto".into());
+        assert_eq!(
+            app.session_workspace_dir(),
+            mothers_folder,
+            "the chain is followed, not one hop"
+        );
+
+        // A mother with no folder leaves the child as it was: the launch
+        // folder for its turn (as every session without one), and `None` for
+        // the executor, which refuses what it cannot place — said as today.
+        let mut app = App::default();
+        let mother2 = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions.get_mut(&mother2).unwrap().workspace_dir = None;
+        let mut orphan = subagent("hijo-sin", Some(&mother2));
+        orphan.session = Some(SessionIndexEntry {
+            id: "hijo-sin-disk".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        });
+        app.sessions.insert("hijo-sin".into(), orphan);
+        app.active_session_id = Some("hijo-sin".into());
+        assert_eq!(
+            app.tool_workspace_dir_of_disk_id("hijo-sin-disk"),
+            None,
+            "nothing to inherit: the executor is told there is no folder"
+        );
+        assert_eq!(
+            app.session_workspace_dir(),
+            App::current_workspace_dir(),
+            "and the turn keeps today's fallback, the launch folder"
         );
     }
 
