@@ -264,6 +264,16 @@ export function designerOpeners(kind: ConfigKind, locale: ConfigLocale = 'es'): 
 }
 
 /**
+ * What the person's own bubble paints where a pasted key was (lote 222,
+ * tanda A6: «tapada también en tu burbuja»).
+ *
+ * Four dots, not the server's notice: the notice is the model's words for the
+ * model's copy of the message, and the bubble has a button that teaches the
+ * key instead.
+ */
+export const KEY_BUBBLE_MASK = '••••';
+
+/**
  * The notice the server puts where a key was.
  *
  * The panel does not filter anything itself — the server does, before the model
@@ -299,18 +309,20 @@ export const KEY_SHAPE_PATTERNS: string[] = [
 ];
 
 /**
- * The same key shapes, taken out of a message and replaced by {@link KEY_NOTICE}.
+ * The same key shapes, taken out of a message and replaced by
+ * {@link KEY_BUBBLE_MASK}.
  *
- * Answers how many holes were made, the way the server counts them (by the
- * notice in the result), so a message with two keys says so twice. Text with
- * no key comes back untouched, byte for byte.
+ * Answers how many holes were made, the way the server counts them, so a
+ * message with two keys says so twice. Text with no key comes back untouched,
+ * byte for byte. The raw text is the caller's to keep: the bubble's reveal
+ * button needs it.
  */
 export function maskKeyShapes(text: string): { text: string; holes: number } {
   let out = text;
   for (const pattern of KEY_SHAPE_PATTERNS) {
     const insensitive = pattern.startsWith('(?i)');
     const source = insensitive ? pattern.slice(4) : pattern;
-    out = out.replace(new RegExp(source, insensitive ? 'gi' : 'g'), KEY_NOTICE);
+    out = out.replace(new RegExp(source, insensitive ? 'gi' : 'g'), KEY_BUBBLE_MASK);
   }
-  return { text: out, holes: out.split(KEY_NOTICE).length - 1 };
+  return { text: out, holes: out.split(KEY_BUBBLE_MASK).length - 1 };
 }

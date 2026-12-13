@@ -523,6 +523,9 @@ export const I18N = {
     chatgptNeedsPush:
         'Este servidor no tiene credenciales de la vía oficial, y el inicio de sesión solo puede terminar en el navegador de tu portátil. Inícialo allí y cópiala aquí con una orden:',
     chatgptPushCommand: 'En el portátil:',
+    // 222: the copy affordance beside the push-login order, on screen instead
+    // of hidden in a click on the order itself.
+    chatgptCopyCommand: 'Copiar',
     chatgptPushHint:
         'El servidor pone su propio identificador de máquina antes de guardarla, y renueva la sesión por su cuenta desde ahí.',
     chatgptPathHint:
@@ -665,6 +668,10 @@ export const I18N = {
     // ofrece mandar las mismas palabras sin él, o quitar los adjuntos uno a uno.
     retryWithoutAttachments: 'Reintentar sin adjuntos',
     retryWithoutAttachmentsHint: 'Ese mensaje solo llevaba adjuntos: sin ellos no queda nada que enviar. Escribe uno nuevo.',
+    // 222: la clave pegada en el chat del configurador, tapada en tu propia
+    // burbuja con puntos y un botón para verla un momento.
+    maskedKeyShow: 'Enseñar la clave',
+    maskedKeyHide: 'Ocultar la clave',
     skillLoaded: 'Skill cargada',
     toolCallLabel: 'Llamada',
     toolResultLabel: 'Resultado',
@@ -1329,6 +1336,13 @@ export const I18N = {
     configDesignerSaved: 'Guardado',
     configDesignerClose: 'Cerrar',
     configDesignerOpenFailed: 'No se pudo abrir el asistente: {error}',
+    // Quién contesta en este panel (lote 222): la ruta del diseñador, a la
+    // vista y editable ahí mismo. Con «Automático» la elige el servidor.
+    configDesignerAnswersWith: 'Quién contesta',
+    configDesignerRouteAuto: 'Automático (el modelo local; si no, el activo)',
+    configDesignerRouteApply: 'Aplicar',
+    configDesignerRouteSaved: 'Cambiado: contesta el que has puesto.',
+    configDesignerRouteFailed: 'No se pudo cambiar: {error}',
     // El audio que abre el modal (08-12): lo que se sabe del adjunto, y nada
     // más. La duración sale del reproductor al leer los metadatos; frecuencia y
     // canales solo si el fichero los trae; la transcripción solo si existe.
@@ -1940,6 +1954,9 @@ export const I18N = {
     chatgptNeedsPush:
         'This server has no official-path credential, and a sign-in can only finish in your laptop\'s browser. Start it there and copy it here with one command:',
     chatgptPushCommand: 'On the laptop:',
+    // 222: the copy affordance beside the push-login order, on screen instead
+    // of hidden in a click on the order itself.
+    chatgptCopyCommand: 'Copy',
     chatgptPushHint:
         'The server stamps its own machine id before storing it, and renews the session on its own from then on.',
     chatgptPathHint:
@@ -2066,6 +2083,10 @@ export const I18N = {
     retrySend: 'Retry',
     retryWithoutAttachments: 'Retry without attachments',
     retryWithoutAttachmentsHint: 'That message carried only attachments: without them there is nothing left to send. Write a new one.',
+    // 222: the key pasted into the designer's chat, masked in your own bubble
+    // with dots and a button to look at it for a moment.
+    maskedKeyShow: 'Show the key',
+    maskedKeyHide: 'Hide the key',
     skillLoaded: 'Skill loaded',
     toolCallLabel: 'Call',
     toolResultLabel: 'Result',
@@ -2707,6 +2728,13 @@ export const I18N = {
     configDesignerSaved: 'Saved',
     configDesignerClose: 'Close',
     configDesignerOpenFailed: 'The assistant could not be opened: {error}',
+    // Who answers in this panel (lote 222): the designer's route, on display
+    // and editable right there. "Automatic" leaves the choice to the server.
+    configDesignerAnswersWith: 'Who answers',
+    configDesignerRouteAuto: 'Automatic (the local model; else the active one)',
+    configDesignerRouteApply: 'Apply',
+    configDesignerRouteSaved: 'Changed: the one you picked answers now.',
+    configDesignerRouteFailed: 'Could not change it: {error}',
     // The audio the modal opens (08-12): what is known about the attachment and
     // nothing more. Duration comes from the player once it reads the metadata;
     // sample rate and channels only when the file carries them; the transcript

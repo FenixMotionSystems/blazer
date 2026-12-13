@@ -104,6 +104,11 @@ pub struct TuiSessionState {
     /// shut. Deliberately not on disk: one process runs several sessions and
     /// a switch belongs to the one you are in.
     pub session_tools: blazer_core::tools::SessionTools,
+    /// The near-miss order whose suggestion the last Enter answered (lote 222,
+    /// punto 8). The same line submitted again goes to the model as typed; any
+    /// other line — a real order, a message, anything — forgets it. Runtime
+    /// only: a reopened session suggests from scratch.
+    pub near_miss_answered: Option<String>,
     /// This conversation's browser window, if it ever opened one. Kept here —
     /// not in the agent, which is built per message — so a browsing task
     /// survives from one message to the next; it ends when the agent closes the
@@ -276,6 +281,7 @@ impl TuiSessionState {
             show_thinking: true,
             coauthor: true,
             session_tools: blazer_core::tools::SessionTools::CLOSED,
+            near_miss_answered: None,
             browser_session: Default::default(),
             pending_approvals: vec![],
             pending_user_question: None,

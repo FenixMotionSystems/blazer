@@ -258,6 +258,33 @@
     );
   }
 
+  // ── The masked key of your own message (lote 222, tanda A6) ────────────────
+  //
+  // The configuration designer's chat takes a pasted key out of the bubble and
+  // paints `••••`; the raw text stays on the message so this button can teach
+  // it. Only the messages the client masked carry `unmasked`, so no other chat
+  // gets a button.
+  let revealedKeys = $state(new Set<string>());
+
+  function toggleRevealedKey(id: string): void {
+    const next = new Set(revealedKeys);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    revealedKeys = next;
+  }
+
+  /** What this message's bubble paints: the masked text, or the raw one while
+   *  the person is looking at it. */
+  function bubbleText(msg: ChatMessage): string {
+    if (msg.role === 'user' && msg.unmasked !== undefined && revealedKeys.has(msg.id)) {
+      return withAttachmentLinks(
+        displayContent({ ...msg, content: msg.unmasked }),
+        turnAttachments(messages, msgIndex(msg)),
+      );
+    }
+    return contentWithAttachmentLinks(msg);
+  }
+
   type CanvasCardInfo = {
     title: string;
     type: CanvasType;
@@ -573,8 +600,15 @@
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <div class="bubble" onclick={(e) => handleContentClick(e, msg)}>
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderContent(contentWithAttachmentLinks(msg))}
+              {@html renderContent(bubbleText(msg))}
             </div>
+          {/if}
+          {#if msg.role === 'user' && msg.unmasked !== undefined}
+            <!-- The key is the person's own paste: masked by default, one
+                 click away when they want to check what they pasted. -->
+            <button class="key-toggle" onclick={() => toggleRevealedKey(msg.id)}>
+              {revealedKeys.has(msg.id) ? copy.maskedKeyHide : copy.maskedKeyShow}
+            </button>
           {/if}
         {/if}
 
@@ -1694,6 +1728,22 @@
 }
 .msg-wrap:hover .bubble {
   border-color: var(--border-2);
+}
+/* The «teach me» button under a bubble whose key is masked (lote 222): quiet,
+   on the message's own side, next to the text it is about. */
+.key-toggle {
+  margin-top: 4px;
+  align-self: flex-start;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.key-toggle:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 /* User bubble: glassmorphism — frosted accent glass over the chat background,
    with a top inset highlight + soft shadow so it reads as a raised pane rather

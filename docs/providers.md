@@ -65,6 +65,14 @@ badged — and warns when the saved active model is one of them, on the chip and
 the picker. Nothing answered means nothing is claimed: absent is not an empty
 list, and a server that has not started yet keeps its catalogue on screen.
 
+**A cloud provider's refresh replaces the list, but what you wrote by hand
+stays.** «Refrescar» asks the provider's own `/models` and that answer is the
+list: what the provider stopped publishing goes. An id you typed in the
+custom-model field is remembered (`manualModels` in `providers.json`) and
+survives the refresh even the day the provider stops publishing it — you said
+the id was yours. Deleting the model forgets it with the id, so a deleted model
+never comes back.
+
 ## Switching a provider off
 
 A provider can be **switched off without being deleted**: the key, the models and

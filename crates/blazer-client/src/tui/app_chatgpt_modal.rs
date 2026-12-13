@@ -85,6 +85,23 @@ fn chatgpt_code_toast(copied: bool) -> (crate::tui::toast::ToastKind, &'static s
     }
 }
 
+/// The `c` key in the `needs_push` state: copying the shell order, not a code.
+fn chatgpt_command_toast(copied: bool) -> (crate::tui::toast::ToastKind, &'static str) {
+    use crate::tui::toast::ToastKind;
+    if copied {
+        (ToastKind::Success, "chatgpt-command-copied")
+    } else {
+        (ToastKind::Error, "chatgpt-command-copy-failed")
+    }
+}
+
+/// The order the `needs_push` state tells the person to run here, copied with
+/// `c` and painted by the modal: one place, so the clipboard and the screen
+/// cannot disagree about what to run.
+pub(super) fn chatgpt_push_command() -> String {
+    format!("blazer chatgpt push-login {}", App::resolved_server_url())
+}
+
 /// The `o` key: opening the verification page again, on request.
 fn chatgpt_browser_toast(opened: bool) -> (crate::tui::toast::ToastKind, &'static str) {
     use crate::tui::toast::ToastKind;
@@ -169,7 +186,11 @@ pub(super) fn chatgpt_key_meaning(
         KeyCode::Enter if plain && !linked => Some(ChatGptKey::StartLogin),
         KeyCode::Char('r' | 'R') if plain => Some(ChatGptKey::Refresh),
         KeyCode::Char('d' | 'D') if plain && linked => Some(ChatGptKey::Unlink),
-        KeyCode::Char('c' | 'C') if plain && pending => Some(ChatGptKey::CopyCode),
+        // In `needs_push` there is no code; `c` copies the order instead (lote
+        // 222, punto 6: «en la TUI, si se puede copiar con una tecla»).
+        KeyCode::Char('c' | 'C') if plain && (pending || modal.link == ChatGptLink::NeedsPush) => {
+            Some(ChatGptKey::CopyCode)
+        }
         KeyCode::Char('o' | 'O') if plain && pending => Some(ChatGptKey::OpenBrowser),
         _ => None,
     }
@@ -324,11 +345,23 @@ impl App {
             ChatGptKey::Refresh => self.refresh_chatgpt_link(),
             ChatGptKey::Unlink => self.unlink_chatgpt(),
             ChatGptKey::CopyCode => {
-                let copied = try_copy_to_clipboard(&pending.as_ref().unwrap().0);
+                // `needs_push` has no code: the thing to copy is the order.
+                let (copied, kind, key) = match pending.as_ref() {
+                    Some((code, _)) => {
+                        let copied = try_copy_to_clipboard(code);
+                        let (kind, key) = chatgpt_code_toast(copied);
+                        (copied, kind, key)
+                    }
+                    None if modal.link == ChatGptLink::NeedsPush => {
+                        let copied = try_copy_to_clipboard(&chatgpt_push_command());
+                        let (kind, key) = chatgpt_command_toast(copied);
+                        (copied, kind, key)
+                    }
+                    None => return false,
+                };
                 if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
                     modal.code_copied = copied;
                 }
-                let (kind, key) = chatgpt_code_toast(copied);
                 self.toasts.push(
                     kind,
                     tr!(self, "chatgpt-title").to_string(),
@@ -411,6 +444,65 @@ mod tests {
         assert!(modal.assisted_user_code.is_none());
         assert!(!modal.code_copied);
         assert!(!modal.browser_opened);
+    }
+
+    /// Lote 222, punto 6: the `needs_push` state shows a shell order, and `c`
+    /// copies it — the same key that copies the device code when there is one.
+    #[test]
+    fn c_means_copy_in_the_needs_push_state_too() {
+        let modal = ChatGptModal {
+            link: ChatGptLink::NeedsPush,
+            ..ChatGptModal::new()
+        };
+        let key = |c: char| {
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            )
+        };
+        assert_eq!(
+            chatgpt_key_meaning(&modal, &key('c')),
+            Some(ChatGptKey::CopyCode)
+        );
+        assert_eq!(chatgpt_key_meaning(&modal, &key('o')), None);
+    }
+
+    /// Pressing `c` there copies the order and does not fall into the pending
+    /// branch, which has no code to unwrap. A test build's clipboard answers
+    /// success without touching the person's real one.
+    #[test]
+    fn pressing_c_on_needs_push_copies_the_order_instead_of_panicking() {
+        let mut app = crate::tui::App::default();
+        app.lang = lang_es();
+        app.modal = Some(AppModal::ChatGpt(ChatGptModal {
+            link: ChatGptLink::NeedsPush,
+            ..ChatGptModal::new()
+        }));
+        let key = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert!(app.handle_chatgpt_key(key));
+        let Some(AppModal::ChatGpt(modal)) = app.modal.as_ref() else {
+            panic!("the modal is gone");
+        };
+        assert!(
+            modal.code_copied,
+            "the order was copied: the test build's clipboard always answers yes"
+        );
+    }
+
+    #[test]
+    fn the_command_toasts_speak_the_language_of_the_session() {
+        use crate::tui::i18n::t_simple;
+        for (ok, es, en) in [
+            (true, "Orden copiada.", "Command copied."),
+            (false, "No se pudo copiar la orden.", "Could not copy the command."),
+        ] {
+            let (_kind, key) = chatgpt_command_toast(ok);
+            assert_eq!(t_simple(&lang_es(), key), es, "key {key}");
+            assert_eq!(t_simple(&lang_en(), key), en, "key {key}");
+        }
     }
 
     #[test]

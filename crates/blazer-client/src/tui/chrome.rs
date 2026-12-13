@@ -512,43 +512,24 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
             Style::default().fg(theme.warning),
         ));
     }
-    // The branch of the folder and how far it is from the one it tracks
-    // (lote 135g): `⎇ main ↑2 ↓1`. It lives down here because this bar has the
-    // room the top one did not (06-12), and it is the loop that reads it —
-    // `Bar::branch_label` only cuts the label to the columns left. The figures
-    // leave before the name, and the name leaves whole, so nothing here is
-    // painted half.
+    // The branch left this bar when it moved under the composer (13-12,
+    // «rama abajo»): the mode line has the room and this row never did. The
+    // legend gets every column that is left, and still gives way whole.
     let used: usize = status_spans
         .iter()
         .map(|span| display_width(span.content.as_ref()))
         .sum();
-    let branch_width = match app
-        .bar
-        .branch_label((area.width as usize).saturating_sub(used + 3))
-    {
-        Some(label) => {
-            let text = format!(" · {label}");
-            let width = display_width(&text);
-            status_spans.push(Span::styled(text, Style::default().fg(theme.fg_dim)));
-            width
-        }
-        None => 0,
-    };
     // P5b — right-side shortcuts as chips (bg = theme.bg_alt,
     // fg = theme.bg) so the eye reads them as actionable tags
     // instead of dim prose. Split on whitespace: each non-empty
     // token becomes a chip; tokens that start with '/' stay
     // fg_dim as before (they're commands, not keybinds).
-    //
-    // They give way before the branch does: a legend teaches a key, the branch
-    // says where you are, and the room this bar has is the reason the branch
-    // moved here. A group of the legend that does not fit is not painted at all.
     let queue_width = if queue_hint.is_empty() {
         0
     } else {
         display_width(&queue_hint) + 2
     };
-    let reserved = used + branch_width + queue_width;
+    let reserved = used + queue_width;
     let shortcuts = fit_shortcuts(&shortcuts, (area.width as usize).saturating_sub(reserved));
     status_spans.extend(chip_spans(shortcuts.as_str(), theme));
     if !queue_hint.is_empty() {
@@ -1214,81 +1195,40 @@ mod narrow_header_tests {
             .collect()
     }
 
-    /// Lote 135g — `[ui.bar] branch = true` paints the branch of the folder with
-    /// how far it is from its upstream, `⎇ main ↑2 ↓1`, on the status bar at the
-    /// bottom; the top bar keeps the path and nothing else. Both still paint
-    /// only what the loop last read: this test runs inside a git checkout, and
-    /// nothing may appear without `branch = true` AND a name.
+    /// The branch left the status bar when it moved under the composer (13-12,
+    /// «rama abajo»): neither bar paints it, however much it was asked for and
+    /// however much has been read. The mode line is the one place now, and it
+    /// has its own tests (`render::mode_line_branch_tests`).
     #[test]
-    fn the_branch_paints_in_the_status_bar_with_its_figures_only_when_asked() {
+    fn the_bars_paint_no_branch_even_when_asked_for() {
         let mut app = App::default();
         app.project_label = "~/proyectos/blazer".to_string();
-        assert!(
-            !status_bar(&mut app, 120).contains('⎇'),
-            "the frame reads no repository: nothing has been read yet"
-        );
-
         app.bar.prefs.branch = true;
-        assert!(
-            !status_bar(&mut app, 120).contains('⎇'),
-            "asked for, but the read has not answered"
-        );
-
         app.bar.branch = Some("fix/lote135g".to_string());
         app.bar.deltas = BranchDeltas {
             ahead: 2,
             behind: 1,
         };
-        let painted = status_bar(&mut app, 120);
-        assert!(painted.contains("⎇ fix/lote135g ↑2 ↓1"), "{painted}");
 
-        // The top bar went back to the bar of before 135e: the branch is not
-        // there any more, however much it was asked for.
+        let bottom = status_bar(&mut app, 120);
+        assert!(!bottom.contains('⎇'), "the status bar still paints it: {bottom}");
         let top = screen(&mut app, 120);
-        assert!(!top.contains('⎇'), "{top}");
+        assert!(!top.contains('⎇'), "the top bar still paints it: {top}");
         assert!(!top.contains("fix/lote135g"), "{top}");
-
-        // Off means off, even with a name already in hand.
-        app.bar.prefs.branch = false;
-        let off = status_bar(&mut app, 120);
-        assert!(!off.contains("fix/lote135g"), "{off}");
     }
 
-    /// Lote 135g — the status bar is short. When it runs out, the legend on the
-    /// right is what gives way, and it gives way whole: the branch keeps every
-    /// column it needs to be read, and a key that no longer fits is not painted
-    /// half a word.
+    /// Lote 135g — the status bar is short and the legend on the right gives
+    /// way whole: a key that no longer fits is not painted half a word.
     #[test]
-    fn the_shortcuts_go_before_the_branch_when_the_room_runs_out() {
+    fn the_shortcuts_go_whole_when_the_room_runs_out() {
         let mut app = App::default();
         app.project_label = "~/proyectos/blazer".to_string();
-        app.bar.prefs.branch = true;
-        app.bar.branch = Some("fix/lote135g".to_string());
-        app.bar.deltas = BranchDeltas {
-            ahead: 2,
-            behind: 1,
-        };
 
         let wide = status_bar(&mut app, 120);
-        assert!(wide.contains("⎇ fix/lote135g ↑2 ↓1"), "{wide}");
-        assert!(wide.contains("/help"), "there is room for both: {wide}");
+        assert!(wide.contains("/help"), "there is room for the legend: {wide}");
 
-        // The mode and the agent's state hold nineteen columns and the branch
-        // twenty-two with its figures, so 45 is the width where the branch is
-        // painted whole and the legend is gone.
-        let narrow = status_bar(&mut app, 45);
-        assert!(narrow.contains("⎇ fix/lote135g ↑2 ↓1"), "{narrow}");
+        let narrow = status_bar(&mut app, 20);
         assert!(!narrow.contains("/help"), "the legend gave way: {narrow}");
-
-        // Narrower still: the figures are what leaves first, never half a name.
-        let tighter = status_bar(&mut app, 38);
-        assert!(tighter.contains("⎇ fix/lote135g"), "{tighter}");
-        assert!(!tighter.contains('↑'), "the figures went first: {tighter}");
-
-        // And when not even the whole name fits, nothing at all: `⎇ fix/lo…`
-        // would read as a branch that does not exist.
-        let too_narrow = status_bar(&mut app, 30);
-        assert!(!too_narrow.contains('⎇'), "{too_narrow}");
     }
 
     /// Lote 135e — `[ui.bar] spend = false` takes the money out of the bar, and

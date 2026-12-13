@@ -90,8 +90,10 @@
   <div class="card-label">{copy.permissionsTab}</div>
 
   <!-- The chat's own mode: what the server applies to this conversation's next
-       turns. It had no home in the interface — only `/mode` — so that order now
-       opens here, where the mode can be seen and changed (decided 02-12). -->
+       turns. This is the Settings view of it; the chat itself picks the mode
+       from the chip above the composer, and `/mode` opens that picker now
+       (13-12, tanda A6) — the block stays so the mode is also reachable from
+       Settings. -->
   <div class="cm-block">
     <div class="cm-head">
       <span class="cm-title">{copy.chatModeTitle}</span>

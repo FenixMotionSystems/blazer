@@ -2973,6 +2973,20 @@ impl BackendManager {
                     let mut models = runtime.config.models.clone();
                     if !models.iter().any(|value| value == model_name) {
                         models.insert(0, model_name.to_string());
+                        // An id the list did not know arrived by hand — the
+                        // custom-model field is the only road here. Remember
+                        // it, so a cloud refresh keeps it even the day the
+                        // provider stops publishing it (13-12: «lo manual se
+                        // queda»). A pick from the known list is not marked:
+                        // the provider published that one.
+                        if !runtime
+                            .config
+                            .manual_models
+                            .iter()
+                            .any(|value| value == model_name)
+                        {
+                            runtime.config.manual_models.push(model_name.to_string());
+                        }
                     }
                     runtime.config.models = dedupe_models(models);
                     // Explicitly choosing a model un-deletes it.
@@ -3057,8 +3071,11 @@ impl BackendManager {
             // Remember the deletion so refresh_models does not merge the model
             // back in from the live /v1/models list ("deleted models reappear").
             if !runtime.config.removed_models.iter().any(|m| m == &model) {
-                runtime.config.removed_models.push(model);
+                runtime.config.removed_models.push(model.clone());
             }
+            // The manual mark goes with the id: a hand-written model the person
+            // threw away must not be pinned back by the next cloud refresh.
+            runtime.config.manual_models.retain(|m| m != &model);
             runtime.config.clone()
         };
 
@@ -3508,6 +3525,7 @@ impl BackendManager {
                 models: model_name.iter().cloned().collect(),
                 model_name: model_name.clone(),
                 removed_models: Vec::new(),
+                manual_models: Vec::new(),
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
@@ -3573,6 +3591,7 @@ impl BackendManager {
                 model_name: Some(preset.default_model.to_string()),
                 models: vec![],
                 removed_models: Vec::new(),
+                manual_models: Vec::new(),
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
@@ -4290,6 +4309,7 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         // every file had before the switch existed.
         enabled: (!config.is_enabled()).then_some(false),
         removed_models: config.removed_models.clone(),
+        manual_models: config.manual_models.clone(),
         api_key_env: config.api_key_env.clone(),
         api_key: None,
         provider: Some(config.provider.clone()),
@@ -4413,11 +4433,13 @@ fn same_model(a: &str, b: &str) -> bool {
 /// for ever, because the merge only ever added — and since the refresh now
 /// persists, no number of refreshes dropped it.
 ///
-/// Two things do survive the answer: a model the person gave metadata by hand
-/// (an explicit "this one matters") and nothing at all from `removed_models`.
-/// The model the provider is on is not kept either — `advertised_models` puts
-/// it back at the head of the view, and the file is better without an id the
-/// endpoint no longer serves.
+/// Three things do survive the answer: a model the person gave metadata by
+/// hand (an explicit "this one matters"), a model the person typed into the
+/// custom-model field (13-12: «lo manual se queda», recorded in
+/// `manual_models` when `update_backend` learns an id the list did not know),
+/// and nothing at all from `removed_models`. The model the provider is on is
+/// not kept either — `advertised_models` puts it back at the head of the
+/// view, and the file is better without an id the endpoint no longer serves.
 ///
 /// A local runtime is the case the additive merge was written for: llama.cpp
 /// answers with whatever is loaded right now, so a narrow answer must not
@@ -4465,7 +4487,16 @@ fn models_after_refresh(config: &LlmConfig, fetched: Vec<String>) -> Vec<String>
         .into_iter()
         .filter(|model| !config.removed_models.iter().any(|gone| same_model(model, gone)))
         .collect();
-    for pinned in config.model_overrides.keys() {
+    // What the person put here by hand survives the provider's answer: the
+    // custom-model field is the person saying "this id is mine", and a cloud
+    // refresh may only take what the provider stopped publishing and nobody
+    // wrote (13-12, lote 34's ficha reversed). Metadata pinned by hand counts
+    // for the same reason it always did.
+    for pinned in config
+        .model_overrides
+        .keys()
+        .chain(config.manual_models.iter())
+    {
         if !models.iter().any(|model| same_model(model, pinned)) {
             models.push(pinned.clone());
         }
@@ -5701,6 +5732,146 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(routes_path);
     }
 
+    /// The whole road of the manual mark (13-12): typed in the custom-model
+    /// field → recorded on the provider → persisted → kept by a cloud refresh
+    /// that does not publish it → still there after a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_typed_by_hand_survives_a_cloud_refresh_and_a_restart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The provider publishes one id; the person typed another.
+        let body = r#"{"object":"list","data":[{"id":"qwen4-max","object":"model"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                let reply = if asked.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-manual-model.json");
+        let auth_path = unique_temp_path("auth-manual-model.json");
+        let routes_path = unique_temp_path("routes-manual-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("qwencloud".into());
+        let mut cloud = local_provider("Qwen Cloud", "qwen4-max");
+        cloud.source = ProviderSource::Cloud;
+        cloud.base_url = format!("http://{addr}/v1");
+        config.providers.insert("qwencloud".into(), cloud);
+
+        let manager = BackendManager::new(&config).unwrap();
+        // The custom-model field of the routing screen: an id the provider
+        // never published.
+        manager
+            .update_backend(UpdateBackendRequest {
+                provider_id: "qwencloud".into(),
+                provider: None,
+                base_url: None,
+                model_name: Some("my-own-route".into()),
+                api_key: None,
+                api_key_env: None,
+            })
+            .await
+            .unwrap();
+        // Back to the published one, so the refresh is not holding the
+        // custom id up by being the active model.
+        manager
+            .update_backend(UpdateBackendRequest {
+                provider_id: "qwencloud".into(),
+                provider: None,
+                base_url: None,
+                model_name: Some("qwen4-max".into()),
+                api_key: None,
+                api_key_env: None,
+            })
+            .await
+            .unwrap();
+
+        let entry = || {
+            blazer_common::providers_store::load_at(&providers_path)
+                .into_iter()
+                .find(|e| e.id == "qwencloud")
+                .expect("the provider is in the file")
+        };
+        assert!(
+            entry().manual_models.iter().any(|m| m == "my-own-route"),
+            "the mark is written to providers.json: {:?}",
+            entry().manual_models
+        );
+
+        manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "qwencloud".into(),
+            })
+            .await
+            .unwrap();
+        let refreshed = entry();
+        assert!(
+            refreshed.models.iter().any(|m| m == "my-own-route"),
+            "the hand-written id survives the refresh: {:?}",
+            refreshed.models
+        );
+        assert!(
+            refreshed.models.iter().any(|m| m == "qwen4-max"),
+            "the published id is there: {:?}",
+            refreshed.models
+        );
+
+        // A restart reads providers.json: the mark and the id both survive it.
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+        let models = &view
+            .providers
+            .iter()
+            .find(|p| p.id == "qwencloud")
+            .unwrap()
+            .models;
+        assert!(
+            models.iter().any(|m| m == "my-own-route"),
+            "the restart still knows the hand-written id: {models:?}"
+        );
+
+        // And deleting it afterwards still works: the mark goes with the id.
+        restarted
+            .remove_model(RemoveModelRequest {
+                provider_id: "qwencloud".into(),
+                model: "my-own-route".into(),
+            })
+            .await
+            .unwrap();
+        let deleted = entry();
+        assert!(
+            !deleted.models.iter().any(|m| m == "my-own-route"),
+            "the id is out of the list: {:?}",
+            deleted.models
+        );
+        assert!(
+            !deleted.manual_models.iter().any(|m| m == "my-own-route"),
+            "and so is the mark: {:?}",
+            deleted.manual_models
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn a_refresh_keeps_the_prices_the_provider_publishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6752,6 +6923,53 @@ pub(crate) mod tests {
                 "pinned-by-hand".to_string()
             ]
         );
+    }
+
+    /// 13-12 (tanda A6, lote 34's ficha reversed): «Refrescar» borra solo lo
+    /// que el proveedor ya no publica **y** no se añadió a mano. An id the
+    /// person typed into the custom-model field is theirs — the provider not
+    /// publishing it is no reason to take it away.
+    #[test]
+    fn a_cloud_refresh_keeps_a_model_written_by_hand() {
+        let mut cloud = local_provider("Qwen Cloud", "qwen4-max");
+        cloud.source = ProviderSource::Cloud;
+        cloud.models = vec![
+            "qwen4-max-preview".into(),
+            "qwen4-max".into(),
+            "my-own-route".into(),
+        ];
+        cloud.manual_models = vec!["my-own-route".into()];
+
+        let models = models_after_refresh(&cloud, vec!["qwen4-max".into()]);
+
+        assert!(
+            models.contains(&"my-own-route".to_string()),
+            "the hand-written id survives the provider's answer: {models:?}"
+        );
+        assert!(
+            !models.contains(&"qwen4-max-preview".to_string()),
+            "what the provider stopped publishing and nobody wrote by hand still goes: {models:?}"
+        );
+    }
+
+    /// `remove_model` clears the manual mark with the id: without this, the pin
+    /// above would resurrect a model the person explicitly threw away.
+    #[test]
+    fn a_manual_model_the_person_later_deleted_stays_deleted() {
+        let mut cloud = local_provider("Qwen Cloud", "qwen4-max");
+        cloud.source = ProviderSource::Cloud;
+        cloud.manual_models = vec!["my-own-route".into()];
+        // What `remove_model` leaves behind: the id out of the list and both
+        // marks remembering it.
+        cloud.models = vec!["qwen4-max".into()];
+        cloud.removed_models = vec!["my-own-route".into()];
+        cloud.manual_models.retain(|m| m != "my-own-route");
+
+        let models = models_after_refresh(
+            &cloud,
+            vec!["qwen4-max".into(), "my-own-route".into()],
+        );
+        assert_eq!(models, vec!["qwen4-max".to_string()], "{models:?}");
     }
 
     #[test]

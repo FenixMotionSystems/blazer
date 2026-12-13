@@ -1279,6 +1279,16 @@ pub struct DirectProviderCatalogEntry {
     /// refresh. Explicitly re-adding a model clears it from here.
     #[serde(default)]
     pub removed_models: Vec<String>,
+    /// Model ids the person added to this provider by hand — typed in the
+    /// custom-model field, not read from the provider's own `/v1/models`.
+    ///
+    /// A cloud refresh replaces the list with what the provider publishes, and
+    /// an id written by hand is the person saying "this one is mine even if
+    /// the provider does not publish it" (a preview, a route name). The refresh
+    /// keeps these; only what the provider no longer publishes **and** was
+    /// never written by hand goes (13-12, lote 34's ficha reversed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_models: Vec<String>,
     #[serde(default)]
     pub context_size: Option<u32>,
     /// Human label per model id, from models.dev's `name`. The served id is
@@ -2010,6 +2020,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             base_url: preset.base_url.to_string(),
             default_model: Some(preset.default_model.to_string()),
             models: vec![preset.default_model.to_string()],
+            manual_models: Vec::new(),
             enabled: None,
             removed_models: Vec::new(),
             api_key_env: preset.api_key_env.map(|s| s.to_string()),

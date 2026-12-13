@@ -1112,6 +1112,9 @@ pub async fn run_app<B: Backend + std::io::Write>(
     // The input dump header records it: a key that never arrives as CSI-u is
     // usually explained by this being false.
     keyboard_enhancement_enabled: bool,
+    // The doors `blazer --browser` and `--computer-use` asked for (lote 222):
+    // the sessions this process starts open with them.
+    startup_tools: blazer_core::tools::SessionTools,
 ) -> Result<Option<String>>
 where
     B::Error: Send + Sync + 'static,
@@ -1143,6 +1146,9 @@ where
     app.terminal_profile = terminal_profile;
     // The box explains Ctrl+Enter only where that chord can arrive.
     app.keyboard_enhanced = keyboard_enhancement_enabled;
+    // The doors the command line asked for (lote 222): applied to the session
+    // that starts, remembered for the ones this process opens later.
+    app.open_startup_tools(startup_tools);
     let mut paste_burst = PasteBurst::default();
     // The clipboard reads this loop has asked for, the keys that arrived while
     // one was in flight, and the ones due back at the front of the queue (lote

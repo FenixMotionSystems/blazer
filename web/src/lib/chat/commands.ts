@@ -35,8 +35,15 @@ export type SlashResult =
    *  selector the person came for: the model list, the provider column or the
    *  reasoning-effort menu. */
   | { kind: 'open-model'; focus: ModelFocus }
-  /** `/mode`: a chat's permission mode has its home in Settings → Permissions. */
-  | { kind: 'open-settings'; section: 'permissions' }
+  /** `/mode`: the chat's permission mode has its picker right above the
+   *  composer — the chip's own menu, the current mode marked (13-12, lote 39).
+   *  Settings keeps its block; the order no longer travels there. */
+  | { kind: 'open-mode-menu' }
+  /** A near miss of a real order (lote 222, punto 8): the suggestion answers,
+   *  nothing is sent, and the same line submitted again goes to the model as
+   *  typed. `name` is what the composer has to remember to tell the insisted
+   *  line apart from a fresh one. */
+  | { kind: 'near-miss'; name: string; text: string }
   /** `/btw`: open the margin on this chat, with the question when the order
    *  came with one. Nothing enters the conversation, which is the point. */
   | { kind: 'aside'; question: string }
@@ -135,6 +142,7 @@ const T = {
     chatModeDirect: 'En modo directo no hay modos de permiso: los aplica el servidor.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
+    nearMiss: (c: string, s: string) => `«${c}» no es una orden. ¿Querías «${s}»? Nada se ha enviado; si vuelves a pulsar Enter con esa línea, se envía tal cual.`,
   },
   en: {
     help: [
@@ -180,6 +188,7 @@ const T = {
     chatModeDirect: 'Direct mode has no permission modes: the server applies them.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
+    nearMiss: (c: string, s: string) => `«${c}» is not a command. Did you mean «${s}»? Nothing was sent; press Enter again with that line and it goes as you typed it.`,
   },
 } as const;
 
@@ -195,6 +204,74 @@ export const SLASH_ALIASES: Record<string, string> = {
   '/h': '/help',
   '/?': '/help',
 };
+
+/** Every name a person can actually order here, spellings and aliases too:
+ *  what the near-miss suggestion is measured against (lote 222, punto 8). */
+const KNOWN_SLASH_NAMES: string[] = [
+  '/help',
+  '/model',
+  '/effort',
+  '/provider',
+  '/status',
+  '/cost',
+  '/compact',
+  '/rename',
+  '/recap',
+  '/btw',
+  '/mode',
+  '/server',
+  '/direct',
+  '/new',
+  '/clear',
+  ...Object.keys(SLASH_ALIASES),
+];
+
+/** Damerau–Levenshtein (optimal string alignment), counting an adjacent
+ *  transposition as one edit — the measure the TUI's suggestion uses, so
+ *  `/mdoe` is one letter away from `/mode` on both surfaces. */
+function editDistance(a: string, b: string): number {
+  const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) =>
+    Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)),
+  );
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return d[a.length][b.length];
+}
+
+/** The order a near miss looks like, or `null` when nothing is close enough —
+ *  the same rule the TUI applies: one edit for short words, two for the rest,
+ *  and a tie suggests nothing rather than the wrong order. */
+export function suggestSlashCommand(name: string): string | null {
+  if (KNOWN_SLASH_NAMES.includes(name)) return null;
+  const word = name.replace(/^\//, '').toLowerCase();
+  if (!word || word.includes('/') || word.includes('.')) return null;
+  const max = word.length <= 4 ? 1 : 2;
+  let best: { distance: number; name: string } | null = null;
+  let tied = false;
+  for (const known of KNOWN_SLASH_NAMES) {
+    // An alias suggests the order it reaches, never the alias itself — the
+    // same name the TUI's suggestion answers with.
+    const target = SLASH_ALIASES[known] ?? known;
+    const targetWord = target.replace(/^\//, '');
+    if (Math.abs(word.length - targetWord.length) > max) continue;
+    const distance = editDistance(word, targetWord);
+    if (distance === 0 || distance > max) continue;
+    if (!best || distance < best.distance) {
+      best = { distance, name: target };
+      tied = false;
+    } else if (distance === best.distance && best.name !== target) {
+      tied = true;
+    }
+  }
+  return tied ? null : (best?.name ?? null);
+}
 
 // The whole ladder models publish (Inkling's template takes all seven). Which
 // of them a given model honours is the provider's business; refusing `max` or
@@ -320,9 +397,10 @@ export async function runSlash(
       // server's, so there is nothing to choose there.
       if (!deps.isServerMode()) return answer(t.chatModeDirect);
       const requested = parsed.arg.split(/\s+/)[0].toLowerCase();
-      // Without an argument the mode's home is opened, not described: the chat
-      // is not where a permission mode is chosen from a paragraph.
-      if (!requested) return { kind: 'open-settings', section: 'permissions' };
+      // Without an argument the picker opens on the spot, like the TUI's: a
+      // small menu above the composer with the mode in force marked. It is
+      // not Settings and it is not a paragraph (13-12, tanda A6).
+      if (!requested) return { kind: 'open-mode-menu' };
       if (!isChatMode(requested)) return answer(t.chatModeUnknown(parsed.arg));
       deps.setChatMode(requested);
       return answer(whenBusy(t.chatModeOk(requested)));
@@ -342,7 +420,20 @@ export async function runSlash(
       deps.newChat();
       return answer(t.newChat);
 
-    default:
+    default: {
+      // Lote 222, punto 8: a typo that looks like an order suggests the order;
+      // the composer remembers the line, and insisting (a second Enter with
+      // the same line) sends it as chat. Anything that resembles no order
+      // keeps the plain refusal.
+      const suggestion = suggestSlashCommand(parsed.name);
+      if (suggestion) {
+        return {
+          kind: 'near-miss',
+          name: parsed.name,
+          text: t.nearMiss(parsed.name, suggestion),
+        };
+      }
       return answer(t.unknown(parsed.name));
+    }
   }
 }

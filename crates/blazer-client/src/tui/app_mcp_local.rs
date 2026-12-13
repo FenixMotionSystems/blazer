@@ -553,3 +553,111 @@ mod sign_in_enter_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod near_miss_tests {
+    use super::*;
+
+    /// Lote 222, punto 8: a near miss of an order answers with the suggestion
+    /// and sends nothing; the SAME line submitted again goes to the model as
+    /// typed. Queued while the agent is busy — the observable "it went out"
+    /// without a provider.
+    #[tokio::test]
+    async fn a_near_miss_suggests_once_and_a_second_enter_sends_the_line() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.active_session_mut().unwrap().is_agent_running = true;
+
+        // First Enter: the suggestion, nothing sent, the line stays to be
+        // edited or insisted on.
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "/mdoe auto".into();
+            session.input_cursor = session.input.len();
+        }
+        app.handle_submit().await;
+        let session = app.active_session().unwrap();
+        assert!(
+            session
+                .messages
+                .iter()
+                .any(|message| message.content.contains("¿Querías `/mode`?")),
+            "the suggestion is the answer: {:?}",
+            session
+                .messages
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(session.input, "/mdoe auto", "the line stays in the composer");
+        assert!(
+            app.command_queue().drain().is_empty(),
+            "nothing went to the model on the first Enter"
+        );
+
+        // Second Enter, same line: it is a turn now, as typed.
+        app.handle_submit().await;
+        let sent = app
+            .command_queue()
+            .drain()
+            .iter()
+            .any(|command| match command {
+                blazer_core::command_queue::QueuedCommand::UserMessage(text)
+                | blazer_core::command_queue::QueuedCommand::UserTurn { text, .. } => {
+                    text == "/mdoe auto"
+                }
+                _ => false,
+            });
+        assert!(sent, "the second Enter sends the line as is");
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "",
+            "and the composer is empty, like any sent turn"
+        );
+    }
+
+    /// A different line between the two Enters starts over: the near miss
+    /// suggests again instead of going out unasked.
+    #[tokio::test]
+    async fn anything_else_between_the_two_enters_forgets_the_near_miss() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.active_session_mut().unwrap().is_agent_running = true;
+
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "/mdoe auto".into();
+            session.input_cursor = session.input.len();
+        }
+        app.handle_submit().await;
+        assert!(
+            app.command_queue().drain().is_empty(),
+            "the first Enter answers, it does not send"
+        );
+
+        // A plain message in between: it queues (a real turn), and the next
+        // `/mdoe` is a fresh near miss, not an insisted one.
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "hola".into();
+            session.input_cursor = session.input.len();
+        }
+        app.handle_submit().await;
+        let _ = app.command_queue().drain();
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "/mdoe auto".into();
+            session.input_cursor = session.input.len();
+        }
+        app.handle_submit().await;
+        assert!(
+            app.command_queue().drain().is_empty(),
+            "a near miss typed again after another message suggests again — it must not go out unasked"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "/mdoe auto",
+            "the line is back in the composer, waiting"
+        );
+    }
+}

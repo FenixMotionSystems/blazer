@@ -16,9 +16,16 @@
   import { onMount } from 'svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import SecretInput from './SecretInput.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { fetchBackendState, serverFetch } from '$lib/stores/connection.svelte';
+  import {
+    conn,
+    fetchBackendState,
+    serverFetch,
+    updateBackendRoutes,
+  } from '$lib/stores/connection.svelte';
+  import { selectableProviders } from '$lib/providerEnabled';
   import { fetchGenerationModels } from '$lib/stores/settingsData.svelte';
   import {
     approveTool,
@@ -210,6 +217,67 @@
   function sendOpener(text: string): void {
     sendConfigChatMessage(text);
   }
+
+  // ── Who answers (lote 222, punto 3) ────────────────────────────────────────
+  //
+  // The choice stays the server's (`designer_provider_handle`: the route, else
+  // the local model, else the active provider). The panel says which pair that
+  // resolved to — a local model could answer without the person knowing which
+  // one — and the two fields move the route without a trip to Settings.
+  let routeProviderDraft = $state('');
+  let routeModelDraft = $state('');
+  let routeBusy = $state(false);
+  let routeMsg = $state<string | null>(null);
+  let routeMsgKind = $state<'ok' | 'error'>('ok');
+
+  /** The pair the server resolved. Not always what the file says: a route that
+   *  is unset falls back to the local model, else the active provider, and the
+   *  person has to see THAT pair. */
+  const routeNow = $derived(conn.backend?.routes?.designer ?? null);
+  const routeProviders = $derived(
+    selectableProviders(conn.backend?.providers).filter(
+      (provider) =>
+        provider.configured !== false || provider.id === conn.backend?.activeProviderId,
+    ),
+  );
+  const routeProvider = $derived(
+    routeProviders.find((provider) => provider.id === routeProviderDraft) ?? null,
+  );
+  const routeModels = $derived(routeProvider?.models ?? []);
+
+  // The drafts start from what routes.json says, like the Routing section's: a
+  // change begins at the stored route, not at the fallback that happens to be
+  // answering. `updateBackendRoutes` refreshes `conn.backend`, so a save lands
+  // here and the fields follow the new route.
+  $effect(() => {
+    routeProviderDraft = conn.backend?.configuredDesignerProviderId ?? '';
+    routeModelDraft = conn.backend?.configuredDesignerModel ?? '';
+  });
+
+  function routeProviderPicked(id: string): void {
+    routeProviderDraft = id;
+    routeMsg = null;
+    // A different provider makes the old model id point nowhere.
+    routeModelDraft = routeProviders.find((provider) => provider.id === id)?.activeModel ?? '';
+  }
+
+  async function applyRoute(): Promise<void> {
+    routeBusy = true;
+    routeMsg = null;
+    try {
+      await updateBackendRoutes({
+        designerProviderId: routeProviderDraft,
+        designerModel: routeProviderDraft ? routeModelDraft : '',
+      });
+      routeMsg = copy.configDesignerRouteSaved;
+      routeMsgKind = 'ok';
+    } catch (e) {
+      routeMsg = copy.configDesignerRouteFailed.replace('{error}', String(e));
+      routeMsgKind = 'error';
+    } finally {
+      routeBusy = false;
+    }
+  }
 </script>
 
 <svelte:window
@@ -243,6 +311,56 @@
         {copy.configDesignerClose}
       </button>
     </header>
+
+    <!-- Who answers this panel (lote 222): the designer's route as the server
+         resolved it, and the two fields that move it without leaving. -->
+    {#if routeNow}
+      <div class="designer-route">
+        <div class="route-now">
+          <span class="route-k">{copy.configDesignerAnswersWith}</span>
+          <span class="route-v">{routeNow.providerLabel} · {routeNow.model}</span>
+        </div>
+        <div class="route-edit">
+          <div class="route-field" data-route-provider>
+            <Dropdown
+              options={[
+                { value: '', label: copy.configDesignerRouteAuto },
+                ...routeProviders.map((provider) => ({
+                  value: provider.id,
+                  label: provider.label,
+                })),
+              ]}
+              value={routeProviderDraft}
+              onchange={routeProviderPicked}
+            />
+          </div>
+          {#if routeProviderDraft}
+            <div class="route-field" data-route-model>
+              <Dropdown
+                options={routeModels.map((model) => ({ value: model, label: model }))}
+                value={routeModelDraft}
+                onchange={(value) => {
+                  routeModelDraft = value;
+                  routeMsg = null;
+                }}
+              />
+            </div>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-sm"
+            data-route-apply
+            onclick={() => void applyRoute()}
+            disabled={routeBusy}
+          >
+            {copy.configDesignerRouteApply}
+          </button>
+          {#if routeMsg}
+            <span class="route-msg" class:is-err={routeMsgKind === 'error'}>{routeMsg}</span>
+          {/if}
+        </div>
+      </div>
+    {/if}
 
     {#if openError}
       <div class="designer-broken">{openError}</div>
@@ -442,6 +560,44 @@
     line-height: 1.45;
     color: var(--muted, #98a2b3);
     max-width: 78ch;
+  }
+  /* Who answers (lote 222): one strip under the head — the resolved pair in
+     prose, the two fields that move it, the button that saves. */
+  .designer-route {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding: 10px 20px;
+    border-bottom: 1px solid var(--border, #2a2f3a);
+    font-size: 12.5px;
+  }
+  .route-now {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .route-k {
+    color: var(--muted, #98a2b3);
+  }
+  .route-v {
+    font-weight: 600;
+  }
+  .route-edit {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+  .route-field {
+    min-width: 180px;
+  }
+  .route-msg {
+    color: var(--ok, #66bb6a);
+  }
+  .route-msg.is-err {
+    color: var(--danger, #ef5350);
   }
   .designer-broken {
     padding: 24px;

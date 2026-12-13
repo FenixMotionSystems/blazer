@@ -1533,3 +1533,133 @@ mod mode_line_tests {
         );
     }
 }
+
+/// The branch of the folder rides the mode line, under the composer (13-12:
+/// «rama abajo, que hay hueco ahí»). It is on as the TUI is installed, the
+/// switch is still `[ui.bar] branch`, and when the row runs out of columns
+/// the branch is the one that gives way — never the mode.
+#[cfg(test)]
+mod mode_line_branch_tests {
+    use super::*;
+    use crate::tui::app_bar::BranchDeltas;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// A session whose folder has read a branch two ahead and one behind, and
+    /// the default preferences: `branch` on, `spend` on.
+    fn app_with_branch(name: &str) -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app.lang = crate::tui::i18n::lang_es();
+        app.set_active_session_mode("ask");
+        app.bar.branch = Some(name.to_string());
+        app.bar.deltas = BranchDeltas {
+            ahead: 2,
+            behind: 1,
+        };
+        app
+    }
+
+    fn rows_of(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// What the row painted after the `⎇`: the whole label, the name alone, or
+    /// nothing. A branch painted in part reads as another branch.
+    fn painted_branch(row: &str) -> Option<String> {
+        let at = row.find('⎇')?;
+        Some(row[at..].trim_end().to_string())
+    }
+
+    /// The branch is on the line under the composer the moment the loop has
+    /// read a name, without anybody writing `[ui.bar]` — and the bars keep
+    /// nothing of it: it left the status bar when it moved here.
+    #[test]
+    fn the_branch_rides_the_mode_line_by_default_and_leaves_the_bars_alone() {
+        let mut app = app_with_branch("fix/lote222");
+        let rows = rows_of(&mut app, 120, 30);
+        let line = rows
+            .iter()
+            .find(|row| row.contains("Shift+Tab para cambiar"))
+            .expect("the mode line is on screen");
+        assert_eq!(
+            painted_branch(line).as_deref(),
+            Some("⎇ fix/lote222 ↑2 ↓1"),
+            "the mode line does not carry the whole branch: {line:?}"
+        );
+
+        // The bars: neither the status bar at the bottom nor the top one.
+        let status = rows.last().expect("the status bar row");
+        assert!(!status.contains('⎇'), "the status bar still paints it: {status:?}");
+        let top: String = rows.iter().take(2).cloned().collect::<Vec<_>>().join("");
+        assert!(!top.contains('⎇'), "the top bar paints it: {top:?}");
+    }
+
+    /// A narrow window is the mode's: the branch loses its figures, then the
+    /// whole name, and never takes a column of the mode's own text — if the
+    /// row carries a branch, it carries the whole mode line. (Below the width
+    /// where the mode itself no longer fits the row, the terminal clips the
+    /// hint; that clipping is the mode's, not the branch's.)
+    #[test]
+    fn the_branch_gives_way_before_the_mode_when_the_room_runs_out() {
+        let whole = "⎇ fix/lote222 ↑2 ↓1";
+        let name_alone = "⎇ fix/lote222";
+        let mut saw_whole = false;
+        let mut saw_name_alone = false;
+        let mut saw_none = false;
+        for width in [120u16, 90, 70, 64, 62, 60, 58, 56, 54, 52, 50, 48, 44, 40, 36, 32] {
+            let mut app = app_with_branch("fix/lote222");
+            let rows = rows_of(&mut app, width, 30);
+            let line = rows
+                .iter()
+                .find(|row| row.contains("Shift+Tab"))
+                .unwrap_or_else(|| panic!("the mode line lost its hint at {width} columns"));
+            match painted_branch(line) {
+                Some(text) if text == whole => {
+                    saw_whole = true;
+                    assert!(
+                        line.contains("Shift+Tab para cambiar"),
+                        "the mode gave up columns to the branch at {width}: {line:?}"
+                    );
+                }
+                Some(text) if text == name_alone => {
+                    saw_name_alone = true;
+                    assert!(
+                        line.contains("Shift+Tab para cambiar"),
+                        "the mode gave up columns to the branch at {width}: {line:?}"
+                    );
+                }
+                Some(other) => panic!("a branch painted in part at {width}: {other:?}"),
+                None => saw_none = true,
+            }
+        }
+        assert!(saw_whole, "no width painted the whole label");
+        assert!(
+            saw_name_alone,
+            "no width painted the name without its figures"
+        );
+        assert!(saw_none, "no width gave the whole row to the mode");
+    }
+
+    /// The switch still rules: `branch = false` takes it off the line, however
+    /// much has been read.
+    #[test]
+    fn the_file_switch_takes_the_branch_off_the_line() {
+        let mut app = app_with_branch("fix/lote222");
+        app.bar.prefs.branch = false;
+        let rows = rows_of(&mut app, 120, 30);
+        let line = rows
+            .iter()
+            .find(|row| row.contains("Shift+Tab para cambiar"))
+            .expect("the mode line is on screen");
+        assert!(painted_branch(line).is_none(), "off is off: {line:?}");
+    }
+}

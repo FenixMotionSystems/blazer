@@ -873,15 +873,18 @@ impl App {
         // and typing its key does.
         if direct {
             let mut entry = save.entry.clone();
-            // A re-save replaces the whole entry. Keep the provider's image
-            // ceiling (which this form does not expose) instead of silently
-            // dropping it back to the default.
+            // A re-save replaces the whole entry. Keep the fields this form
+            // does not expose instead of silently dropping them back to the
+            // default: the provider's image ceiling, and the ids the person
+            // typed by hand elsewhere — a cloud refresh reads that mark to
+            // decide what stays (13-12).
             if let Some(path) = blazer_common::llm::writable_providers_path() {
                 if let Some(existing) = blazer_common::providers_store::load_at(&path)
                     .into_iter()
                     .find(|existing| existing.id == entry.id)
                 {
                     entry.max_request_image_bytes = existing.max_request_image_bytes;
+                    entry.manual_models = existing.manual_models;
                 }
             }
             let saved = blazer_common::llm::writable_providers_path()

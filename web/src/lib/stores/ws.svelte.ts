@@ -3313,13 +3313,17 @@ export function sendConfigChatMessage(content: string): void {
   const messageId = crypto.randomUUID();
   // The person's own message is painted with any key-shaped text taken out,
   // by the same shapes the server uses before the model reads it: what reaches
-  // the screen and what reaches the model agree (decided 03-12). The server
-  // gets the words as typed and does its own filtering; a list that drifts is
-  // caught by `configDesigner.test.ts`.
+  // the screen and what reaches the model agree. The bubble shows `••••` where
+  // the key was and a button that teaches it (lote 222), so the raw text stays
+  // with the message — in this browser only; the server keeps the session log
+  // with the key out either way. The server gets the words as typed and does
+  // its own filtering; a list that drifts is caught by `configDesigner.test.ts`.
+  const masked = maskKeyShapes(content);
   ws.configMessages.push({
     id: messageId,
     role: 'user',
-    content: maskKeyShapes(content).text,
+    content: masked.text,
+    unmasked: masked.holes > 0 ? content : undefined,
     timestamp: now(),
   });
 

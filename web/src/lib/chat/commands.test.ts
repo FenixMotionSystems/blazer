@@ -62,6 +62,25 @@ describe('runSlash', () => {
     expect(d.calls).toEqual([]);
   });
 
+  // Lote 222, punto 8: a near miss suggests the order it looks like, and the
+  // same line submitted again goes to the model as typed. The note says so;
+  // the insisting is ChatInput's to remember.
+  test('a near miss of an order suggests it instead of just refusing', async () => {
+    const d = deps();
+    const r = await runSlash('/mdoe auto', d);
+    expect(r.kind).toBe('near-miss');
+    expect((r as { name: string }).name).toBe('/mdoe');
+    expect((r as { text: string }).text).toContain('/mode');
+    expect((r as { text: string }).text).toContain('Enter');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('a command that resembles nothing stays a plain unknown', async () => {
+    const d = deps();
+    const r = await runSlash('/shrug', d);
+    expect(r.kind).toBe('answer');
+  });
+
   test('a path at the start of a message goes to the model as chat', async () => {
     const d = deps();
     for (const msg of ['/etc/hosts no resuelve, ¿por qué?', '/home/user/x.txt', '/etc/hosts?']) {
@@ -281,12 +300,12 @@ describe('runSlash /compact', () => {
 });
 
 describe('runSlash /mode', () => {
-  test('mode with no argument opens the settings section instead of answering', async () => {
-    // Decided 02-12: an order that configures opens the configuration it
-    // changes; it does not answer with a paragraph in the chat.
+  test('mode with no argument opens the picker above the composer instead of the settings', async () => {
+    // Decided 13-12 (lote 39, tanda A6): like the TUI — a small selector on
+    // the spot, the current mode marked, never Settings and never a paragraph.
     const d = deps({ currentChatMode: () => 'chat' });
     const r = await runSlash('/mode', d);
-    expect(r).toEqual({ kind: 'open-settings', section: 'permissions' });
+    expect(r).toEqual({ kind: 'open-mode-menu' });
     expect(d.calls).toEqual([]);
   });
 

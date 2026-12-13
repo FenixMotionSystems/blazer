@@ -170,35 +170,37 @@ never of the conversation it is in.
 
 ## `[ui.bar]`: what the bars show
 
-The bar at the top says what this conversation has spent; the status bar at the
-bottom can say the git branch of the folder it is working on, with how far it is
-from the branch it tracks:
+The bar at the top says what this conversation has spent; the line under the
+composer, beside the permission mode, says the git branch of the folder it is
+working on, with how far it is from the branch it tracks. Both are on as they
+come — this is what they look like when you want one of them out:
 
 ```toml
 [ui.bar]
 spend = false
-branch = true
+branch = false
 ```
 
 - `spend = false` takes the money out of the top bar (the subscription windows
   are their own thing and stay). The columns it was holding go back to the title
   and the folder, so a narrow terminal gains the room.
-- `branch = true` paints `⎇ <branch>` on the status bar, after the permission
-  mode and the agent's state: `⎇ main ↑2 ↓1`. The figures are the commits to
-  send and the commits to bring against the upstream, as
+- `branch = false` takes `⎇ <branch>` off the line under the composer:
+  `✍ edit  (Shift+Tab para cambiar)  ⎇ main ↑2 ↓1`. The figures are the commits
+  to send and the commits to bring against the upstream, as
   `git rev-list --left-right --count HEAD...@{upstream}` reports them — no
   `fetch`, so nothing goes to the network and nothing moves. Without an upstream,
   or level with it, the name is painted alone; a zero is never painted.
-- When the status bar runs out of room the figures go first, then the whole
-  branch; the key legend on the right is cut before either. A branch name is
-  never painted in part: half a name reads as another branch. A trimmed path
-  still points at the right folder, so the top bar keeps shortening the folder.
+- When the line runs out of room the branch is the one that gives way, never the
+  mode: the figures go first, then the whole branch, and the mode keeps every
+  column it needs. A branch name is never painted in part: half a name reads as
+  another branch.
 - It is read in a background task every two seconds — the frame never runs
   `git` — so a `git checkout` shows up within a couple of seconds and an idle bar
   costs nothing. A folder that is not a repository, a detached `HEAD`, or a
   machine without git paints nothing.
-- Absent is the bar that has always been here: `spend` on, `branch` off. Neither
-  switch needs a restart; both apply on the first redraw after the two seconds.
+- Absent leaves both on: the money on the top bar, the branch under the
+  composer. Neither switch needs a restart; both apply on the first redraw after
+  the two seconds.
 
 ## `[ui] theme` and `[ui] lang`: the two that follow the file
 
