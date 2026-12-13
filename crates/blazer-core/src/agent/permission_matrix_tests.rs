@@ -514,7 +514,8 @@ fn person_rows() -> Vec<Row> {
                 from: None,
                 to: Some(Outside),
             },
-            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            // Lote 227: like `write_file` outside — what it does, not where.
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
         row(
