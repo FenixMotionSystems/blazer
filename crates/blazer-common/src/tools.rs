@@ -4907,7 +4907,7 @@ impl ToolType {
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
-            Self::AskUser => "questions: [{header: str, question: str, options: [{label: str, description?: str, preview?: {type: str, content: str}}], multiple?: bool}] (1..4), or question: str + options?: [str] + allow_freeform?: bool (the old single question; typed input is always available)",
+            Self::AskUser => "questions: [{header, question, options: [{label, description?, preview?: {type, content}}], multiple?}] (1..4), or question: str + options?: [str], allow_freeform?: bool (the old single question)",
             Self::ProposePlan => "summary: str (one line naming what the plan investigates), plan_file?: str",
             Self::OracleCall => {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
