@@ -15,7 +15,6 @@ pub mod handshake;
 pub mod hooks;
 pub mod host;
 pub mod lsp;
-pub mod notices;
 pub mod protocol;
 pub mod recap;
 pub mod review;

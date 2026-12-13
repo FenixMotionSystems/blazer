@@ -152,6 +152,16 @@ It has no configuration file: these are its settings.
 | `BLAZER_RUNNER_OOM_SHARE` | `16` | the victim must be using more than 1/16 of the free memory | `blazer-runner/src/watchdog.rs` |
 | `BLAZER_RUNNER_OOM_POLL_SECS` | `2` | how often it looks | `blazer-runner/src/watchdog.rs` |
 
+**The watchdog lives in the runner and nowhere else.** It is the jail's own
+guard: the server's commands (`workspace_exec`, a coder job's `bash`) run
+through `blazer-runner`, and the runner watches the machine's memory while they
+do. A command it kills comes back to the turn as an error saying so, and that is
+the whole of it — nobody is paged for it (decision of 13-12-2026, which took the
+inbox line of 11-12 away). The TUI's own shell has no watchdog, because it is
+not in that jail: it runs in the person's session, where the person is the one
+watching, and an agent's command there is stopped by the person or by its own
+timeout.
+
 ## Connectors and their tools
 
 | Variable | Default | What it does | Read in |

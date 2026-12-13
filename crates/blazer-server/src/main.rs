@@ -2270,23 +2270,10 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(state);
     spawn_ephemeral_session_sweep(Arc::clone(&state));
-    // A command the executor's memory watchdog kills is already an error in the
-    // chat; the person also gets it in the inbox their phone and desktop read,
-    // so it is not only in a turn they may have closed (decision 2026-12-11,
-    // 18.4). Subscribed once, for the whole process.
-    {
-        let store = Arc::clone(&state.events);
-        let mut notices = blazer_core::notices::subscribe();
-        tokio::spawn(async move {
-            while let Some(notice) = notices.recv().await {
-                match notice {
-                    blazer_core::notices::PersonNotice::CommandKilledByMemory { tool } => {
-                        store.append(events::command_killed_by_memory_event(&tool));
-                    }
-                }
-            }
-        });
-    }
+    // A command the executor's memory watchdog kills is an error in the turn
+    // that ran it and nothing else (decision of 13-12-2026, undoing the inbox
+    // line of 11-12): the guard is about the machine's memory, the person reads
+    // it where the work is, and `runner.command_killed` no longer exists.
     // Every piece is asked from the first second and then every fifteen, off
     // the request path and off the startup path: a piece that is slow costs a
     // state in `/api/capabilities`, never a hung request or a missed deploy.
