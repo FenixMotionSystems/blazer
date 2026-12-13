@@ -33,6 +33,9 @@ mk = { git = "https://github.com/FenixMotionSystems/mk", branch = "master", opti
 
 # Browser automation optional deps
 chromiumoxide = { version = "0.9", optional = true }
+# The BiDi transport speaks the W3C protocol over its WebSocket, and creates the
+# driver session over HTTP. Same workspace crates the rest of Blazer uses.
+tokio-tungstenite = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 which = "8"
 futures = { workspace = true }
@@ -78,7 +81,7 @@ default = ["extras"]
 extras = ["dep:blazer-extras"]
 mock = []  # Enable mock agent for testing
 computer-use = ["mk", "image"]
-browser = ["chromiumoxide", "image"]
+browser = ["chromiumoxide", "image", "tokio-tungstenite"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

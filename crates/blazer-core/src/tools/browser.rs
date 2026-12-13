@@ -1,11 +1,6 @@
 use serde::Deserialize;
 use std::sync::Arc;
 
-// The browser session's `closing` flag is the only user, and the session
-// itself is feature-gated.
-#[cfg(feature = "browser")]
-use std::sync::atomic::Ordering;
-
 #[cfg(feature = "browser")]
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 #[cfg(feature = "browser")]
@@ -116,20 +111,35 @@ pub use detect::BrowserProtocol;
 pub use detect::DetectedBrowser;
 pub use detect::{detect_browsers, detect_browsers_with, normalize_browser_id};
 
-/// The executable the CDP-only paths of this file launch when nobody has
-/// chosen a browser yet: Chromium when it is there, then Chrome, then any
-/// other Chromium-family browser. The selector and the engines choose by
-/// `DetectedBrowser`; this is the door for the code that predates them.
+// The one engine the tools speak to, and the two transports behind it.
+mod engine;
+
 #[cfg(feature = "browser")]
-pub(crate) fn find_chromium_binary() -> Option<std::path::PathBuf> {
-    let cdp = detect_browsers()
+mod cdp;
+#[cfg(feature = "browser")]
+mod bidi;
+
+pub use engine::{ClickTarget, ConsoleMessage, Engine, PageInfo};
+
+/// Every browser Blazer can drive, as the selector shows them and as the
+/// tools report them back.
+pub fn detected_browser_rows() -> Vec<DetectedBrowser> {
+    detect_browsers()
+}
+
+/// The Chromium-family rows detection found, Chromium first: what the CDP-only
+/// paths (the rendered fetch) can launch. Rendering reads a page with nobody
+/// logged in, on its own throwaway profile, so a machine with only Firefox
+/// installed cannot render — the fetch says so instead of pretending.
+#[cfg(feature = "browser")]
+fn chromiums() -> impl Iterator<Item = DetectedBrowser> {
+    let mut cdp = detect_browsers()
         .into_iter()
         .filter(|browser| browser.protocol == BrowserProtocol::Cdp)
         .collect::<Vec<_>>();
-    cdp.iter()
-        .find(|browser| browser.id == "chromium")
-        .or_else(|| cdp.first())
-        .and_then(|browser| browser.executable.clone())
+    // Chromium before the rest: it is the one a headless render wants.
+    cdp.sort_by_key(|browser| browser.id != "chromium");
+    cdp.into_iter()
 }
 
 /// Whether this machine can drive a browser at all: what `web_fetch` with
@@ -137,6 +147,15 @@ pub(crate) fn find_chromium_binary() -> Option<std::path::PathBuf> {
 /// the caller, but the question itself is one place.
 pub fn any_usable_browser() -> bool {
     detect_browsers().iter().any(|browser| browser.usable())
+}
+
+/// The transport's name as a person reads it: the line `browser_open` answers
+/// with says which one is driving the window.
+pub fn transport_label(protocol: BrowserProtocol) -> &'static str {
+    match protocol {
+        BrowserProtocol::Cdp => "CDP",
+        BrowserProtocol::Bidi => "WebDriver BiDi",
+    }
 }
 
 #[cfg(feature = "browser")]
@@ -649,6 +668,296 @@ mod tests {
         let (w, h) = resolve_viewport(&args);
         assert_eq!((w, h), (768, 1024));
     }
+
+    // ─── The tools, over a fake transport of each protocol ───────────────────
+    //
+    // The point of the engine lot: the tool names and their answers do not
+    // depend on which browser is underneath. These run the real tool functions
+    // against a transport that records what it was asked, once as CDP and once
+    // as WebDriver BiDi.
+
+    #[cfg(feature = "browser")]
+    mod transports {
+        use super::*;
+        use async_trait::async_trait;
+        use std::sync::Mutex as StdMutex;
+
+        /// A transport that answers from canned data and writes down every call,
+        /// so a test can check both the answer and that the tool went through
+        /// the engine (and not around it).
+        struct FakeEngine {
+            protocol: BrowserProtocol,
+            calls: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl FakeEngine {
+            async fn install(
+                slot: &Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
+                protocol: BrowserProtocol,
+            ) -> Arc<StdMutex<Vec<String>>> {
+                let calls = Arc::new(StdMutex::new(Vec::new()));
+                let engine = FakeEngine {
+                    protocol,
+                    calls: Arc::clone(&calls),
+                };
+                slot.lock().await.session = Some(Box::new(engine));
+                calls
+            }
+
+            fn record(&self, call: &str) {
+                self.calls.lock().unwrap().push(call.to_string());
+            }
+        }
+
+        #[async_trait]
+        impl Engine for FakeEngine {
+            fn protocol(&self) -> BrowserProtocol {
+                self.protocol
+            }
+
+            fn browser_name(&self) -> &'static str {
+                match self.protocol {
+                    BrowserProtocol::Cdp => "Chromium",
+                    BrowserProtocol::Bidi => "Firefox",
+                }
+            }
+
+            async fn navigate(&mut self, url: &str) -> anyhow::Result<PageInfo> {
+                self.record(&format!("navigate:{url}"));
+                Ok(PageInfo {
+                    title: "Página de prueba".into(),
+                    url: url.into(),
+                })
+            }
+
+            async fn info(&mut self) -> anyhow::Result<PageInfo> {
+                self.record("info");
+                Ok(PageInfo {
+                    title: "Página de prueba".into(),
+                    url: "https://example.com/".into(),
+                })
+            }
+
+            async fn screenshot(
+                &mut self,
+                full_page: bool,
+                selector: Option<&str>,
+            ) -> anyhow::Result<Vec<u8>> {
+                self.record(&format!("screenshot:{full_page}:{selector:?}"));
+                Ok(vec![0x89, b'P', b'N', b'G'])
+            }
+
+            async fn click(&mut self, target: ClickTarget) -> anyhow::Result<String> {
+                match target {
+                    ClickTarget::Selector(selector) => {
+                        self.record(&format!("click:{selector}"));
+                        Ok(format!("Clicked element: {selector}"))
+                    }
+                    ClickTarget::Point { x, y } => {
+                        self.record(&format!("click_point:{x},{y}"));
+                        Ok(format!("Clicked at ({x}, {y})"))
+                    }
+                }
+            }
+
+            async fn type_text(
+                &mut self,
+                selector: Option<&str>,
+                text: &str,
+            ) -> anyhow::Result<String> {
+                self.record(&format!("type:{selector:?}:{text}"));
+                Ok(format!("Typed {} chars", text.len()))
+            }
+
+            async fn evaluate(&mut self, script: &str) -> anyhow::Result<serde_json::Value> {
+                self.record(&format!("evaluate:{script}"));
+                Ok(serde_json::json!("respuesta"))
+            }
+
+            async fn html(&mut self) -> anyhow::Result<String> {
+                self.record("html");
+                Ok("<html><body>hola</body></html>".into())
+            }
+
+            async fn resize(
+                &mut self,
+                width: u32,
+                height: u32,
+                mobile: bool,
+            ) -> anyhow::Result<String> {
+                self.record(&format!("resize:{width}x{height}:{mobile}"));
+                Ok(format!("Viewport set to {width}×{height}"))
+            }
+
+            async fn console(&mut self, level: &str) -> Vec<ConsoleMessage> {
+                self.record(&format!("console:{level}"));
+                vec![ConsoleMessage {
+                    level: "error".into(),
+                    text: "boom".into(),
+                }]
+            }
+
+            async fn accessibility_snapshot(&mut self) -> anyhow::Result<String> {
+                self.record("accessibility_snapshot");
+                match self.protocol {
+                    BrowserProtocol::Cdp => Ok("[ref=1] button \"Enviar\"\n".into()),
+                    BrowserProtocol::Bidi => Err(engine::unsupported(
+                        "browser_snapshot",
+                        BrowserProtocol::Bidi,
+                        "Usa browser_content o browser_evaluate.",
+                    )),
+                }
+            }
+
+            async fn click_ax(&mut self, ref_id: i64) -> anyhow::Result<String> {
+                self.record(&format!("click_ax:{ref_id}"));
+                match self.protocol {
+                    BrowserProtocol::Cdp => Ok(format!("Clicked element ref={ref_id}")),
+                    BrowserProtocol::Bidi => Err(engine::unsupported(
+                        "browser_click_ax",
+                        BrowserProtocol::Bidi,
+                        "Usa browser_click con un selector.",
+                    )),
+                }
+            }
+
+            async fn wait_for_navigation(&mut self) -> anyhow::Result<()> {
+                self.record("wait_for_navigation");
+                Ok(())
+            }
+
+            async fn close(&mut self) -> anyhow::Result<()> {
+                self.record("close");
+                Ok(())
+            }
+        }
+
+        async fn slot_with(
+            protocol: BrowserProtocol,
+        ) -> (
+            Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
+            Arc<StdMutex<Vec<String>>>,
+        ) {
+            let slot = Arc::new(tokio::sync::Mutex::new(
+                session::BrowserSlotState::default(),
+            ));
+            let calls = FakeEngine::install(&slot, protocol).await;
+            (slot, calls)
+        }
+
+        /// The same tool call, over both transports, answers the same thing:
+        /// this is what "the model does not know which browser" means.
+        #[tokio::test]
+        async fn the_same_tools_answer_the_same_over_both_transports() {
+            for protocol in [BrowserProtocol::Cdp, BrowserProtocol::Bidi] {
+                let (slot, calls) = slot_with(protocol).await;
+                let out = browser_navigate(
+                    serde_json::json!({ "url": "https://example.com/x" }),
+                    Arc::clone(&slot),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "Navigated.\nTitle: Página de prueba\nURL: https://example.com/x");
+                assert!(calls.lock().unwrap().contains(&"navigate:https://example.com/x".to_string()));
+
+                let out = browser_click(
+                    serde_json::json!({ "selector": "#enviar" }),
+                    Arc::clone(&slot),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "Clicked element: #enviar");
+
+                let out = browser_click(serde_json::json!({ "x": 10, "y": 20 }), Arc::clone(&slot))
+                    .await
+                    .unwrap();
+                assert_eq!(out, "Clicked at (10, 20)");
+
+                let out = browser_type(
+                    serde_json::json!({ "selector": "input", "text": "hola" }),
+                    Arc::clone(&slot),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "Typed 4 chars");
+
+                let out = browser_evaluate(
+                    serde_json::json!({ "script": "1 + 1" }),
+                    Arc::clone(&slot),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "\"respuesta\"");
+
+                let out = browser_console(serde_json::json!({}), Arc::clone(&slot))
+                    .await
+                    .unwrap();
+                assert_eq!(out, "[error] boom");
+
+                let out = browser_resize(
+                    serde_json::json!({ "width": 800, "height": 600 }),
+                    Arc::clone(&slot),
+                )
+                .await
+                .unwrap();
+                assert_eq!(out, "Viewport set to 800×600");
+
+                // The slot is emptied, and the transport was told to close.
+                browser_close(Arc::clone(&slot)).await.unwrap();
+                assert!(slot.lock().await.session.is_none());
+                assert!(calls.lock().unwrap().contains(&"close".to_string()));
+            }
+        }
+
+        /// The accessibility tree is a CDP read. Over BiDi the tool says which
+        /// action, which transport and what to use instead — and the session
+        /// stays open, because a refused read is not a broken page.
+        #[tokio::test]
+        async fn the_accessibility_tree_says_what_bidi_cannot_do() {
+            let (slot, _) = slot_with(BrowserProtocol::Bidi).await;
+            let error = browser_snapshot(serde_json::json!({}), Arc::clone(&slot))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("browser_snapshot"), "{error}");
+            assert!(error.contains("WebDriver BiDi"), "{error}");
+            assert!(error.contains("browser_content"), "{error}");
+            assert!(
+                slot.lock().await.session.is_some(),
+                "a refused tool must not close the browser"
+            );
+
+            let error = browser_click_ax(serde_json::json!({ "ref": 7 }), Arc::clone(&slot))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("browser_click_ax"), "{error}");
+            assert!(error.contains("browser_click"), "the way out: {error}");
+        }
+
+        /// The same two tools work over CDP, so the refusal above is about the
+        /// transport and not about the tool being a stub.
+        #[tokio::test]
+        async fn the_accessibility_tree_and_refs_work_over_cdp() {
+            let (slot, _) = slot_with(BrowserProtocol::Cdp).await;
+            let out = browser_snapshot(serde_json::json!({}), Arc::clone(&slot))
+                .await
+                .unwrap();
+            assert_eq!(out, "[ref=1] button \"Enviar\"\n");
+            let out = browser_click_ax(serde_json::json!({ "ref": 1 }), Arc::clone(&slot))
+                .await
+                .unwrap();
+            assert_eq!(out, "Clicked element ref=1");
+        }
+
+        /// `browser_open` reports the transport in force, so the person can
+        /// tell a Firefox window from a Chromium one in the answer.
+        #[test]
+        fn the_transport_is_named_in_the_open_answer() {
+            assert_eq!(transport_label(BrowserProtocol::Cdp), "CDP");
+            assert_eq!(transport_label(BrowserProtocol::Bidi), "WebDriver BiDi");
+        }
+    }
 }
 
 // ─── Full implementation (requires `browser` feature) ─────────────────────────
@@ -662,12 +971,6 @@ pub mod session {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tokio::sync::Mutex;
-
-    #[derive(Debug)]
-    pub struct ConsoleMessage {
-        pub level: String,
-        pub text: String,
-    }
 
     /// Pure decision: is there a URL worth retrying a reconnect against?
     /// Extracted out of BrowserSlotState::reconnect_url so it's unit-testable
@@ -721,6 +1024,9 @@ pub mod session {
         pub closing: Arc<std::sync::atomic::AtomicBool>,
         /// True when attached to an existing Chrome (do NOT kill on drop).
         pub connected: bool,
+        /// What the selector called this browser, for the lines the tools
+        /// answer with.
+        pub browser_name: &'static str,
         _handler_task: tokio::task::JoinHandle<()>,
         _console_task: tokio::task::JoinHandle<()>,
     }
@@ -735,13 +1041,18 @@ pub mod session {
     /// what it was asked, same window/tab, no explicit action needed.
     #[derive(Default)]
     pub struct BrowserSlotState {
-        pub session: Option<BrowserSession>,
+        /// The transport driving the window: CDP for the Chromium family,
+        /// WebDriver BiDi for the rest. The tools never care which.
+        pub session: Option<Box<dyn Engine>>,
         pub last_connect_url: Option<String>,
         pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         /// The Chromium profile this slot launches into (see
         /// [`super::new_profile_dir`]): its own, kept for the life of the slot
         /// so a reopened browser finds its logins again.
         pub profile_dir: Option<std::path::PathBuf>,
+        /// The browser this slot is driving, when one was chosen, so a
+        /// reopened window keeps the same one and the messages can name it.
+        pub chosen: Option<String>,
     }
 
     impl BrowserSlotState {
@@ -759,13 +1070,17 @@ pub mod session {
 
     impl BrowserSession {
         pub async fn launch(
+            chosen: &DetectedBrowser,
             url: Option<&str>,
             injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
             session_slot: Arc<Mutex<BrowserSlotState>>,
             headless: bool,
             profile_dir: &std::path::Path,
         ) -> anyhow::Result<BrowserSession> {
-            let chrome_path = find_chromium_binary().ok_or_else(|| {
+            // The row the selector (or the only installed browser) produced:
+            // its executable is the one that starts, so choosing Brave no
+            // longer means Chromium opens.
+            let chrome_path = chosen.executable.clone().ok_or_else(|| {
                 anyhow::anyhow!(
                     "Chromium/Chrome not found. Install chromium or google-chrome and ensure it is in PATH."
                 )
@@ -876,6 +1191,7 @@ pub mod session {
                 console_log,
                 closing,
                 connected: false,
+                browser_name: chosen.display_name,
                 _handler_task: handler_task,
                 _console_task: console_task,
             })
@@ -969,6 +1285,7 @@ pub mod session {
                 console_log,
                 closing,
                 connected: true,
+                browser_name: "Chrome",
                 _handler_task: handler_task,
                 _console_task: console_task,
             })
@@ -1017,7 +1334,7 @@ pub mod session {
                 })?;
 
         let mut slot = slot_arc.lock().await;
-        slot.session = Some(new_session);
+        slot.session = Some(Box::new(new_session));
         drop(slot);
         if let Some(tx) = &injection_tx {
             let _ = tx.send(
@@ -1091,48 +1408,58 @@ pub async fn browser_open(
     let args: BrowserOpenArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
 
-    // `connect_url` is explicitly a Chrome/CDP URL supplied by the user. For a
-    // new browser, resolve the user's environment preference or autodetect a
-    // single usable browser before launching anything. The model never selects
-    // a protocol through tool arguments.
-    if args.connect_url.is_none() {
-        let selected = select_browser(preference)?;
-        if selected.protocol == BrowserProtocol::Bidi {
-            return Err(anyhow::anyhow!(
-                "Se ha seleccionado {} con {} y su driver está disponible, pero esta sesión solo puede abrir actualmente navegadores CDP. La detección y la guía BiDi están activas; configura BLAZER_BROWSER=chromium o habilita el backend BiDi antes de reintentarlo.",
-                selected.display_name,
-                browser_driver_name(selected.id),
-            ));
-        }
-    }
-
-    let sess = if let Some(ref connect_url) = args.connect_url {
-        // Connect to an existing Chrome instance
-        session::BrowserSession::connect(
-            connect_url,
-            injection_tx.clone(),
-            Arc::clone(&session_arc),
-        )
-        .await?
-    } else {
-        // Launch a new browser instance
-        session::BrowserSession::launch(
-            args.url.as_deref(),
-            injection_tx.clone(),
-            Arc::clone(&session_arc),
-            args.headless.unwrap_or(false),
-            &profile_dir,
-        )
-        .await?
+    // `connect_url` is explicitly a Chrome/CDP URL supplied by the person. For
+    // a new browser, the selector's memory (or the env var, or the only one
+    // installed) decides which browser and therefore which transport. The
+    // model never picks a protocol through tool arguments.
+    let selected = match args.connect_url {
+        Some(_) => None,
+        None => Some(select_browser(preference)?),
     };
 
-    let title = sess.page.get_title().await?.unwrap_or_default();
-    let url = sess.page.url().await?.unwrap_or_default();
+    let mut sess: Box<dyn Engine> = match (&args.connect_url, &selected) {
+        (Some(connect_url), _) => {
+            // Attach to a Chrome the person already has open: always CDP.
+            Box::new(
+                session::BrowserSession::connect(
+                    connect_url,
+                    injection_tx.clone(),
+                    Arc::clone(&session_arc),
+                )
+                .await?,
+            )
+        }
+        (None, Some(chosen)) if chosen.protocol == BrowserProtocol::Bidi => {
+            Box::new(
+                bidi::BidiSession::launch(
+                    chosen,
+                    args.url.as_deref(),
+                    args.headless.unwrap_or(false),
+                )
+                .await?,
+            )
+        }
+        (None, Some(chosen)) => Box::new(
+            session::BrowserSession::launch(
+                chosen,
+                args.url.as_deref(),
+                injection_tx.clone(),
+                Arc::clone(&session_arc),
+                args.headless.unwrap_or(false),
+                &profile_dir,
+            )
+            .await?,
+        ),
+        (None, None) => unreachable!("a new browser always has a chosen row"),
+    };
+
+    let page = sess.info().await?;
     let mode = if args.connect_url.is_some() {
         "Connected to"
     } else {
         "Opened"
     };
+    let transport = transport_label(sess.protocol());
     let mut slot = session_arc.lock().await;
     slot.session = Some(sess);
     // Remembered so ensure_connected() can silently reconnect later — only
@@ -1141,8 +1468,12 @@ pub async fn browser_open(
     // URL; launch() never had one).
     slot.last_connect_url = args.connect_url.clone();
     slot.injection_tx = injection_tx;
+    slot.chosen = selected.as_ref().map(|browser| browser.id.to_string());
     drop(slot);
-    Ok(format!("{} browser.\nTitle: {}\nURL: {}", mode, title, url))
+    Ok(format!(
+        "{} browser ({}).\nTitle: {}\nURL: {}",
+        mode, transport, page.title, page.url
+    ))
 }
 
 #[cfg(feature = "browser")]
@@ -1151,15 +1482,16 @@ pub async fn browser_navigate(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserNavigateArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_navigate args: {}", e))?;
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
 
-    sess.page.goto(&args.url).await?;
-    let title = sess.page.get_title().await?.unwrap_or_default();
-    let url = sess.page.url().await?.unwrap_or_default();
-    Ok(format!("Navigated.\nTitle: {}\nURL: {}", title, url))
+    let page = sess.navigate(&args.url).await?;
+    Ok(format!(
+        "Navigated.\nTitle: {}\nURL: {}",
+        page.title, page.url
+    ))
 }
 
 /// Write a capture under Blazer's tmp dir, downscaled to the vision pixel
@@ -1213,27 +1545,15 @@ pub async fn browser_screenshot(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
-    use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserScreenshotArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_screenshot args: {}", e))?;
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
 
-    let bytes = if let Some(selector) = &args.selector {
-        let el = sess
-            .page
-            .find_element(selector)
-            .await
-            .map_err(|_| anyhow::anyhow!("Element not found: {}", selector))?;
-        el.screenshot(CaptureScreenshotFormat::Png).await?
-    } else {
-        let params = ScreenshotParams::builder()
-            .format(CaptureScreenshotFormat::Png)
-            .full_page(args.full_page.unwrap_or(false))
-            .build();
-        sess.page.screenshot(params).await?
-    };
+    let bytes = sess
+        .screenshot(args.full_page.unwrap_or(false), args.selector.as_deref())
+        .await?;
 
     let (path, size_bytes, dimensions) =
         save_capture_for_model(&bytes, "blazer-browser-screenshot").await?;
@@ -1247,27 +1567,19 @@ pub async fn browser_click(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
-    use chromiumoxide::layout::Point;
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserClickArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_click args: {}", e))?;
-
-    if let Some(selector) = &args.selector {
-        sess.page
-            .find_element(selector)
-            .await
-            .map_err(|_| anyhow::anyhow!("Element not found: {}", selector))?
-            .click()
-            .await?;
-        return Ok(format!("Clicked element: {}", selector));
-    }
-
-    let x = args.x.unwrap_or(0) as f64;
-    let y = args.y.unwrap_or(0) as f64;
-    sess.page.click(Point::new(x, y)).await?;
-    Ok(format!("Clicked at ({}, {})", x, y))
+    let target = match &args.selector {
+        Some(selector) => ClickTarget::Selector(selector.clone()),
+        None => ClickTarget::Point {
+            x: args.x.unwrap_or(0) as f64,
+            y: args.y.unwrap_or(0) as f64,
+        },
+    };
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
+    sess.click(target).await
 }
 
 #[cfg(feature = "browser")]
@@ -1276,25 +1588,11 @@ pub async fn browser_type(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserTypeArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_type args: {}", e))?;
-
-    let el = if let Some(selector) = &args.selector {
-        sess.page.find_element(selector).await
-    } else {
-        sess.page.find_element(":focus").await
-    }
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "Target element not found (no selector specified and no element currently focused)."
-        )
-    })?;
-
-    el.type_str(&args.text).await?;
-
-    Ok(format!("Typed {} chars", args.text.len()))
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
+    sess.type_text(args.selector.as_deref(), &args.text).await
 }
 
 #[cfg(feature = "browser")]
@@ -1303,13 +1601,11 @@ pub async fn browser_evaluate(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserEvaluateArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_evaluate args: {}", e))?;
-
-    let result = sess.page.evaluate(args.script.as_str()).await?;
-    let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
+    let value = sess.evaluate(&args.script).await?;
     Ok(serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string()))
 }
 
@@ -1319,16 +1615,16 @@ pub async fn browser_content(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserContentArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_content args: {}", e))?;
     // Same cap+default convention as web_fetch (web.rs) — an uncapped page dump
     // was observed live blowing a single turn from ~4k to 46k+ prompt tokens on
     // an ordinary page, because raw HTML/stripped text has no natural size limit.
     let max_chars = args.max_chars.unwrap_or(10_000).clamp(512, 100_000);
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
 
-    let html = sess.page.content().await?;
+    let html = sess.html().await?;
     if args.format.as_deref() == Some("html") {
         return Ok(render_or_spill(html, max_chars, "content"));
     }
@@ -1356,45 +1652,13 @@ pub async fn browser_resize(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserResizeArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_resize args: {}", e))?;
-
     let (w, h) = resolve_viewport(&args);
-    let is_mobile = args.preset.as_deref() == Some("mobile");
-    let dsf = if is_mobile { 2.0 } else { 1.0 };
-
-    sess.page
-        .execute(
-            SetDeviceMetricsOverrideParams::builder()
-                .width(w as i64)
-                .height(h as i64)
-                .device_scale_factor(dsf)
-                .mobile(is_mobile)
-                .build()
-                .unwrap(),
-        )
-        .await?;
-
-    // Enable touch emulation for mobile presets
-    if is_mobile {
-        use chromiumoxide::cdp::browser_protocol::emulation::SetTouchEmulationEnabledParams;
-        sess.page
-            .execute(
-                SetTouchEmulationEnabledParams::builder()
-                    .enabled(true)
-                    .max_touch_points(5)
-                    .build()
-                    .unwrap(),
-            )
-            .await?;
-    }
-
-    Ok(format!(
-        "Viewport set to {}×{} (mobile={}, dsf={})",
-        w, h, is_mobile, dsf
-    ))
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
+    sess.resize(w, h, args.preset.as_deref() == Some("mobile"))
+        .await
 }
 
 #[cfg(feature = "browser")]
@@ -1403,20 +1667,20 @@ pub async fn browser_console(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserConsoleArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_console args: {}", e))?;
     // Same cap+default convention as web_fetch/browser_content — a chatty page
     // (e.g. a dev build with verbose logging) can accumulate thousands of
     // console lines with nothing else bounding this output.
     let max_chars = args.max_chars.unwrap_or(10_000).clamp(512, 100_000);
-
     let level_filter = args.level.as_deref().unwrap_or("all");
-    let log = sess.console_log.lock().await;
-    let messages: Vec<String> = log
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
+
+    let messages: Vec<String> = sess
+        .console(level_filter)
+        .await
         .iter()
-        .filter(|m| level_filter == "all" || m.level == level_filter)
         .map(|m| format!("[{}] {}", m.level, m.text))
         .collect();
 
@@ -1434,9 +1698,7 @@ pub async fn browser_close(
     session::ensure_connected(&session_arc).await?;
     let mut slot = session_arc.lock().await;
     let mut sess = slot.session.take().unwrap(); // ensure_connected guarantees Some or returns Err
-                                                 // Set closing flag before drop so handler task doesn't inject "user closed" message
-    sess.closing.store(true, Ordering::Relaxed);
-    sess.browser.close().await?;
+    sess.close().await?;
     drop(sess);
     Ok("Browser closed.".to_string())
 }
@@ -1448,123 +1710,30 @@ pub async fn browser_snapshot(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
-    use chromiumoxide::cdp::browser_protocol::accessibility::GetFullAxTreeParams;
-
     let args: BrowserSnapshotArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_snapshot args: {}", e))?;
     // Same cap+default convention as browser_content/browser_console — a complex
     // modern page's full accessibility tree can run to thousands of nodes; each
-    // node's own name is already truncated to 80 chars (extract_text below), but
-    // nothing bounded the tree's OVERALL size.
+    // node's own name is already truncated to 80 chars, but nothing bounded the
+    // tree's OVERALL size.
     let max_chars = args.max_chars.unwrap_or(10_000).clamp(512, 100_000);
 
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
 
-    let resp = sess
-        .page
-        .execute(GetFullAxTreeParams::builder().build())
-        .await?;
-
-    let nodes = &resp.result.nodes;
-
-    // Build a child map: parent_id -> list of child node_ids
-    let mut children_map: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let mut node_map: std::collections::HashMap<
-        String,
-        &chromiumoxide::cdp::browser_protocol::accessibility::AxNode,
-    > = std::collections::HashMap::new();
-    for node in nodes {
-        node_map.insert(node.node_id.inner().clone(), node);
-        if let Some(ref parent_id) = node.parent_id {
-            children_map
-                .entry(parent_id.inner().clone())
-                .or_default()
-                .push(node.node_id.inner().clone());
-        }
-    }
-
-    fn extract_text(
-        ax_val: Option<&chromiumoxide::cdp::browser_protocol::accessibility::AxValue>,
-    ) -> String {
-        ax_val
-            .and_then(|v| v.value.as_ref())
-            .map(|v| {
-                let s = v.to_string();
-                // Strip surrounding quotes if present
-                let s = s.trim_matches('"');
-                // Truncate long names
-                if s.len() > 80 {
-                    format!("{}…", crate::char_safe_prefix(s, 79))
-                } else {
-                    s.to_string()
-                }
-            })
-            .unwrap_or_default()
-    }
-
-    fn render_tree(
-        node_id: &str,
-        node_map: &std::collections::HashMap<
-            String,
-            &chromiumoxide::cdp::browser_protocol::accessibility::AxNode,
-        >,
-        children_map: &std::collections::HashMap<String, Vec<String>>,
-        depth: usize,
-        output: &mut String,
-    ) {
-        if let Some(node) = node_map.get(node_id) {
-            if node.ignored {
-                return;
-            }
-            let indent = "  ".repeat(depth);
-            let role = extract_text(node.role.as_ref());
-            let name = extract_text(node.name.as_ref());
-            let backend_id = node.backend_dom_node_id.map(|id| *id.inner()).unwrap_or(0);
-
-            if name.is_empty() {
-                output.push_str(&format!("{}[ref={}] {}\n", indent, backend_id, role));
-            } else {
-                output.push_str(&format!(
-                    "{}[ref={}] {} \"{}\"\n",
-                    indent, backend_id, role, name
-                ));
-            }
-
-            if let Some(child_ids) = children_map.get(node_id) {
-                for child_id in child_ids {
-                    render_tree(child_id, node_map, children_map, depth + 1, output);
-                }
-            }
-        }
-    }
-
-    // Find root nodes (no parent)
-    let mut roots: Vec<String> = nodes
-        .iter()
-        .filter(|n| n.parent_id.is_none() && !n.ignored)
-        .map(|n| n.node_id.inner().clone())
-        .collect();
-    // If all nodes have parents (shouldn't happen), just start from first non-ignored
-    if roots.is_empty() {
-        if let Some(first) = nodes.iter().find(|n| !n.ignored) {
-            roots.push(first.node_id.inner().clone());
-        }
-    }
-
-    let mut output = String::with_capacity(4096);
-    for root in &roots {
-        render_tree(root, &node_map, &children_map, 0, &mut output);
-    }
-
-    if output.is_empty() {
-        Ok("Accessibility tree is empty.".to_string())
+    // Over BiDi there is no accessibility tree: the transport answers with the
+    // reason and what to use instead.
+    let tree = sess.accessibility_snapshot().await?;
+    if tree == EMPTY_ACCESSIBILITY_TREE {
+        Ok(tree)
     } else {
-        Ok(render_or_spill(output, max_chars, "snapshot"))
+        Ok(render_or_spill(tree, max_chars, "snapshot"))
     }
 }
+
+/// What a page with no exposed nodes answers; not spilled, it is one line.
+pub(crate) const EMPTY_ACCESSIBILITY_TREE: &str = "Accessibility tree is empty.";
 
 // ─── Click by accessibility ref ──────────────────────────────────────────────
 
@@ -1579,44 +1748,12 @@ pub async fn browser_click_ax(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
-    use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
-    use chromiumoxide::cdp::browser_protocol::dom::ResolveNodeParams;
-    use chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnParams;
-
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserClickAxArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_click_ax args: {}", e))?;
-
-    // Resolve backend_dom_node_id → RemoteObject
-    let resolve_resp = sess
-        .page
-        .execute(
-            ResolveNodeParams::builder()
-                .backend_node_id(BackendNodeId::new(args.ref_id))
-                .build(),
-        )
-        .await?;
-
-    let object_id = resolve_resp
-        .result
-        .object
-        .object_id
-        .ok_or_else(|| anyhow::anyhow!("Could not resolve element ref={}", args.ref_id))?;
-
-    // Click via JS .click()
-    sess.page
-        .execute(
-            CallFunctionOnParams::builder()
-                .function_declaration("function() { this.click(); }".to_string())
-                .object_id(object_id)
-                .build()
-                .map_err(|e| anyhow::anyhow!("Failed to build call: {}", e))?,
-        )
-        .await?;
-
-    Ok(format!("Clicked element ref={}", args.ref_id))
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
+    sess.click_ax(args.ref_id).await
 }
 
 // ─── Wait for condition ──────────────────────────────────────────────────────
@@ -1639,8 +1776,8 @@ pub async fn browser_wait_for(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserWaitForArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_wait_for args: {}", e))?;
 
@@ -1649,7 +1786,7 @@ pub async fn browser_wait_for(
 
     if args.navigation.unwrap_or(false) {
         // Wait for navigation
-        tokio::time::timeout_at(deadline, sess.page.wait_for_navigation())
+        tokio::time::timeout_at(deadline, sess.wait_for_navigation())
             .await
             .map_err(|_| anyhow::anyhow!("Timed out waiting for navigation"))??;
         return Ok("Navigation completed.".to_string());
@@ -1676,7 +1813,7 @@ pub async fn browser_wait_for(
             selector.replace('\'', "\\'"),
             timeout
         );
-        let result = tokio::time::timeout_at(deadline, sess.page.evaluate(js.as_str())).await;
+        let result = tokio::time::timeout_at(deadline, sess.evaluate(js.as_str())).await;
         match result {
             Ok(Ok(_)) => return Ok(format!("Selector '{}' found.", selector)),
             Ok(Err(e)) => return Err(anyhow::anyhow!("Wait for selector failed: {}", e)),
@@ -1704,7 +1841,7 @@ pub async fn browser_wait_for(
                 setTimeout(check, 500);
             });
         })()"#;
-        let _ = tokio::time::timeout_at(deadline, sess.page.evaluate(js)).await;
+        let _ = tokio::time::timeout_at(deadline, sess.evaluate(js)).await;
         return Ok("Network idle (approximate).".to_string());
     }
 
@@ -1727,8 +1864,8 @@ pub async fn browser_network(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     session::ensure_connected(&session_arc).await?;
-    let slot = session_arc.lock().await;
-    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
+    let mut slot = session_arc.lock().await;
+    let sess = slot.session.as_mut().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserNetworkArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_network args: {}", e))?;
 
@@ -1747,8 +1884,15 @@ pub async fn browser_network(
         }));
     })()"#;
 
-    let result = sess.page.evaluate(js).await?;
-    let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
+    let result = sess.evaluate(js).await?;
+    // The script answers a JSON string (one round trip for the whole list);
+    // both transports hand it over as a string, so it is parsed here.
+    let value = match &result {
+        serde_json::Value::String(text) => {
+            serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
+        }
+        other => other.clone(),
+    };
 
     if let Some(arr) = value.as_array() {
         let mut lines: Vec<String> = Vec::new();
@@ -1995,8 +2139,16 @@ pub async fn render_pages(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> 
     let slot = Arc::new(tokio::sync::Mutex::new(session::BrowserSlotState::default()));
     // Headless and on its own profile: rendering is a reading tool, not a
     // session of the person's — it must work with nobody logged in anywhere.
+    // It reads with a Chromium-family browser because that is the CDP path a
+    // throwaway render was built on; a machine with only Firefox says so.
+    let row = chromiums().next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "No hay ningún navegador de la familia Chromium para renderizar la página. \
+             Instala Chromium o Chrome, o lee la página sin `render`."
+        )
+    })?;
     let sess =
-        session::BrowserSession::launch(None, None, Arc::clone(&slot), true, &profile).await?;
+        session::BrowserSession::launch(&row, None, None, Arc::clone(&slot), true, &profile).await?;
 
     // Desktop viewport, the same shape `browser_resize` sets: a phone-sized
     // layout would give a different page and a cramped capture. Failing here is
