@@ -662,6 +662,10 @@ export const I18N = {
     // ofrece mandar las mismas palabras sin él, o quitar los adjuntos uno a uno.
     retryWithoutAttachments: 'Reintentar sin adjuntos',
     retryWithoutAttachmentsHint: 'Ese mensaje solo llevaba adjuntos: sin ellos no queda nada que enviar. Escribe uno nuevo.',
+    // 222: la clave pegada en el chat del configurador, tapada en tu propia
+    // burbuja con puntos y un botón para verla un momento.
+    maskedKeyShow: 'Enseñar la clave',
+    maskedKeyHide: 'Ocultar la clave',
     skillLoaded: 'Skill cargada',
     toolCallLabel: 'Llamada',
     toolResultLabel: 'Resultado',
@@ -2067,6 +2071,10 @@ export const I18N = {
     retrySend: 'Retry',
     retryWithoutAttachments: 'Retry without attachments',
     retryWithoutAttachmentsHint: 'That message carried only attachments: without them there is nothing left to send. Write a new one.',
+    // 222: the key pasted into the designer's chat, masked in your own bubble
+    // with dots and a button to look at it for a moment.
+    maskedKeyShow: 'Show the key',
+    maskedKeyHide: 'Hide the key',
     skillLoaded: 'Skill loaded',
     toolCallLabel: 'Call',
     toolResultLabel: 'Result',

@@ -333,6 +333,12 @@ export interface ChatMessage {
    *  A card, not a paragraph: two labels in a row are read at a glance, the
    *  same two as prose are read twice. Never persisted and never sent. */
   card?: CommandCard;
+  /** The text this message had before the browser masked a key out of it (the
+   *  configuration designer's chat, lote 222). `content` paints `••••` where
+   *  the key was; this holds what the person actually typed, in memory only,
+   *  so the bubble's reveal button can show it. Absent on every message that
+   *  masked nothing — and on every other chat. */
+  unmasked?: string;
 }
 
 /** A row of a command card: what is being said, and its figure. */

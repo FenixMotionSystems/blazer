@@ -183,21 +183,24 @@ describe('los textos del panel', () => {
 describe('la clave pegada en el chat', () => {
   const KEY = 'sk-live-1234567890abcdef';
 
-  test('el propio mensaje se ve ya con la clave tapada', () => {
+  // Lote 222 (tanda A6): the bubble shows `••••` where the key was, not the
+  // long notice the model reads — and a button teaches it (MessageList's
+  // tests cover the button).
+  test('el propio mensaje se ve ya con la clave tapada de puntos', () => {
     const { text, holes } = maskKeyShapes(`mi clave es ${KEY}, ¿vale?`);
     expect(holes).toBe(1);
     expect(text).not.toContain(KEY);
-    expect(text).toContain(KEY_NOTICE);
+    expect(text).toContain('••••');
     expect(text.startsWith('mi clave es ')).toBe(true);
     expect(text.endsWith(', ¿vale?')).toBe(true);
   });
 
-  test('dos claves dejan dos avisos', () => {
+  test('dos claves dejan dos puntos, uno por clave', () => {
     const { text, holes } = maskKeyShapes(
       `una ${KEY} y otra ghp_${'a'.repeat(24)} y una cabecera Authorization: Bearer abcdefghijklmnop`,
     );
     expect(holes).toBe(3);
-    expect(text.split(KEY_NOTICE).length - 1).toBe(3);
+    expect(text.split('••••').length - 1).toBe(3);
   });
 
   test('un texto sin claves vuelve tal cual, sin aviso', () => {
@@ -230,5 +233,15 @@ describe('el chat del panel', () => {
     expect(start).toBeGreaterThan(-1);
     const body = ws.slice(start, start + 1200);
     expect(body).toContain('maskKeyShapes(');
+  });
+
+  test('el mensaje tapado guarda el original, para el botón que la enseña', () => {
+    // The bubble's reveal button needs what the person typed: `••••` is a
+    // mask, not a replacement, and the raw text stays in the browser only
+    // (the server keeps it out of the session log either way).
+    const ws = readFileSync(new URL('./stores/ws.svelte.ts', import.meta.url), 'utf8');
+    const start = ws.indexOf('export function sendConfigChatMessage');
+    const body = ws.slice(start, start + 1400);
+    expect(body).toContain('unmasked');
   });
 });
