@@ -35,8 +35,10 @@ export type SlashResult =
    *  selector the person came for: the model list, the provider column or the
    *  reasoning-effort menu. */
   | { kind: 'open-model'; focus: ModelFocus }
-  /** `/mode`: a chat's permission mode has its home in Settings → Permissions. */
-  | { kind: 'open-settings'; section: 'permissions' }
+  /** `/mode`: the chat's permission mode has its picker right above the
+   *  composer — the chip's own menu, the current mode marked (13-12, lote 39).
+   *  Settings keeps its block; the order no longer travels there. */
+  | { kind: 'open-mode-menu' }
   /** `/btw`: open the margin on this chat, with the question when the order
    *  came with one. Nothing enters the conversation, which is the point. */
   | { kind: 'aside'; question: string }
@@ -320,9 +322,10 @@ export async function runSlash(
       // server's, so there is nothing to choose there.
       if (!deps.isServerMode()) return answer(t.chatModeDirect);
       const requested = parsed.arg.split(/\s+/)[0].toLowerCase();
-      // Without an argument the mode's home is opened, not described: the chat
-      // is not where a permission mode is chosen from a paragraph.
-      if (!requested) return { kind: 'open-settings', section: 'permissions' };
+      // Without an argument the picker opens on the spot, like the TUI's: a
+      // small menu above the composer with the mode in force marked. It is
+      // not Settings and it is not a paragraph (13-12, tanda A6).
+      if (!requested) return { kind: 'open-mode-menu' };
       if (!isChatMode(requested)) return answer(t.chatModeUnknown(parsed.arg));
       deps.setChatMode(requested);
       return answer(whenBusy(t.chatModeOk(requested)));

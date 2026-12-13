@@ -108,8 +108,8 @@ export const SLASH_COMMANDS: SlashCommandEntry[] = [
 		name: '/mode',
 		args: { es: '<modo>', en: '<mode>' },
 		description: {
-			es: 'Modo de permisos del chat (chat, ask, edit, auto, plan); sin modo los lista',
-			en: 'Permission mode of the chat (chat, ask, edit, auto, plan); with no mode it lists them',
+			es: 'Modo de permisos del chat (chat, ask, edit, auto, plan); sin modo abre el selector',
+			en: 'Permission mode of the chat (chat, ask, edit, auto, plan); with no mode it opens the picker',
 		},
 	},
 	{

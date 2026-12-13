@@ -790,10 +790,11 @@
           // The margin opens beside the chat and never inside it: nothing of
           // what is asked there reaches this transcript.
           onaside?.(result.question);
-        } else {
-          // `/mode`: the chat's permission mode lives in Settings, so that is
-          // what opens — never a paragraph in the conversation.
-          app.modal = { type: 'settings', section: result.section };
+        } else if (result.kind === 'open-mode-menu') {
+          // `/mode`: the picker is the chip's own menu, right above the box,
+          // with the mode in force marked (13-12, like the TUI). Settings keeps
+          // its block; the order stopped travelling there.
+          modeMenuOpen = true;
         }
         // Only the command text goes: attachments waiting in the composer stay.
         text = '';
