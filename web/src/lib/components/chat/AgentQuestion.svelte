@@ -32,19 +32,22 @@
 
   // The option under the pointer or the keyboard: its drawing is the one on
   // show, so the person compares without unlocking their eyes from the list.
+  // It starts on the first option that has one, so a question whose drawing
+  // matters opens showing it.
+  const firstDrawing = $derived(
+    question ? question.options.findIndex((option) => option.preview) : -1,
+  );
   let marked = $state(0);
   let ticked = $state<number[]>([]);
 
-  // A new question starts from its first row, with nothing ticked.
+  // A new question starts from its first drawing row, with nothing ticked.
   $effect(() => {
     question?.id;
-    marked = 0;
+    marked = firstDrawing >= 0 ? firstDrawing : 0;
     ticked = [];
   });
 
-  const drawing = $derived<AgentPreview | undefined>(
-    question?.options[marked]?.preview ?? question?.options[0]?.preview,
-  );
+  const drawing = $derived<AgentPreview | undefined>(question?.options[marked]?.preview);
   const place = $derived(
     question?.place
       ? copy.askPlace
