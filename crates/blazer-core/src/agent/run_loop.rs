@@ -21981,17 +21981,21 @@ mod subagent_policy_tests {
 
     /// Lote 87, tarea 4 — what the brief does not cover is refused, and the
     /// reviewer's reason is what the child reads: it names the brief.
+    ///
+    /// Lote 227 — the action is a delete outside the work folder, the thing
+    /// that is still `High` there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reviewer_that_says_no_stops_the_action_and_tells_the_child_why() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         let outside = tempfile::tempdir_in(home_dir()).unwrap();
         let marker = outside.path().join("fuera-del-encargo.txt");
+        std::fs::write(&marker, "no me borres").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo no > {}", marker.display()) }),
+                serde_json::json!({ "command": format!("rm {}", marker.display()) }),
             ),
             vec![
                 StreamEvent::Token {
@@ -22025,7 +22029,7 @@ mod subagent_policy_tests {
             .await
             .expect("the turn completes");
 
-        assert!(!marker.exists(), "what the reviewer refused does not run");
+        assert!(marker.exists(), "what the reviewer refused does not run");
         assert_eq!(
             questions.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -22099,6 +22103,11 @@ mod subagent_policy_tests {
     /// Lote 87, tarea 4 — a child with no reviewer has nobody to vouch for what
     /// is off its list, and it still cannot ask the person: refused, with the
     /// reason that names the reviewer.
+    ///
+    /// Lote 227 — the off-list action is a **delete** outside the work folder: a
+    /// small write there is `Medium` now, so it is on the child's list (its
+    /// commands are «non-destructive»), and the delete is what still needs
+    /// somebody's word.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_without_a_reviewer_refuses_what_is_off_its_list() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
@@ -22108,11 +22117,12 @@ mod subagent_policy_tests {
         // be what the test says they are: outside the work folder.
         let outside = tempfile::tempdir_in(home_dir()).unwrap();
         let marker = outside.path().join("marker.txt");
+        std::fs::write(&marker, "no me borres").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo fuera > {}", marker.display()) }),
+                serde_json::json!({ "command": format!("rm {}", marker.display()) }),
             ),
             vec![
                 StreamEvent::Token {
@@ -22143,8 +22153,8 @@ mod subagent_policy_tests {
             .expect("the turn completes");
 
         assert!(
-            !marker.exists(),
-            "a child outside auto does not write outside its work folder"
+            marker.exists(),
+            "a child outside auto does not delete outside its work folder"
         );
         assert_eq!(
             questions.load(std::sync::atomic::Ordering::SeqCst),
@@ -22232,6 +22242,9 @@ mod subagent_policy_tests {
     /// Lote 75, tarea 4 — in `auto` the child goes through the same reviewer the
     /// main thread does. What it approves runs; what it refuses comes back as
     /// the tool's result, and nobody is asked.
+    ///
+    /// Lote 227 — the off-list action is a delete outside the work folder, which
+    /// is still `High` there; a small write is on the child's list now.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_in_auto_is_judged_by_the_inherited_reviewer() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
@@ -22241,11 +22254,12 @@ mod subagent_policy_tests {
         // be what the test says they are: outside the work folder.
         let outside = tempfile::tempdir_in(home_dir()).unwrap();
         let marker = outside.path().join("marker.txt");
+        std::fs::write(&marker, "no me borres").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo fuera > {}", marker.display()) }),
+                serde_json::json!({ "command": format!("rm {}", marker.display()) }),
             ),
             vec![
                 StreamEvent::Token {
@@ -22277,7 +22291,7 @@ mod subagent_policy_tests {
             .await
             .expect("the turn completes");
 
-        assert!(!marker.exists(), "what the reviewer refuses does not run");
+        assert!(marker.exists(), "what the reviewer refuses does not run");
         assert_eq!(
             questions.load(std::sync::atomic::Ordering::SeqCst),
             0,

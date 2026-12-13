@@ -496,16 +496,22 @@ fn person_rows() -> Vec<Row> {
             &[],
         ),
         row(
-            "escribir un archivo fuera de la carpeta (13-11: es «alto»)",
+            // Lote 227 — «en auto no debería pedir permisos si es fuera del
+            // repo, debe detectar intención, no el dónde». A small write
+            // outside is `Medium`: `auto` runs it, and the two modes that ask
+            // still ask, which is the whole of the change.
+            "escribir un archivo fuera de la carpeta (13-11: es «alto»; 13-12: es lo que hace)",
             Call::File {
                 tool: T::WriteFile,
                 from: None,
                 to: Some(Outside),
             },
-            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
         row(
+            // The other half: a move takes the file away from where it was,
+            // which is the delete that stays `High` outside the folder.
             "mover una cosa que está fuera de la carpeta",
             Call::File {
                 tool: T::MoveFile,
@@ -526,13 +532,13 @@ fn person_rows() -> Vec<Row> {
             &[],
         ),
         row(
-            "copiar de dentro hacia fuera",
+            "copiar de dentro hacia fuera (una copia es una escritura pequeña)",
             Call::File {
                 tool: T::CopyFile,
                 from: Some(Inside),
                 to: Some(Outside),
             },
-            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
         row(
@@ -582,8 +588,17 @@ fn person_rows() -> Vec<Row> {
             &[],
         ),
         row(
-            "bash de riesgo alto que escribe fuera con una redirección",
+            // Lote 227 — a redirect to a file outside is a small write too, so
+            // `auto` runs it; `edit` and `ask` still ask for it.
+            "bash que escribe fuera con una redirección (`echo hola > ~/nota.txt`)",
             Call::Bash("echo hola > /home/ana/nota.txt"),
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            // And what deletes outside is still the reviewer's, or the person's.
+            "bash que borra fuera (`rm ~/nota.txt`)",
+            Call::Bash("rm /home/ana/nota.txt"),
             [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
             &[],
         ),
@@ -1074,7 +1089,7 @@ fn the_media_tools_carry_the_level_of_a_file_write() {
     let level = |call: &Call| call.level(dir.path(), &ctx);
 
     for tool in [ToolType::GenerateImage, ToolType::GenerateVideo] {
-        for (place, expected) in [(Place::Outside, RiskLevel::High), (Place::Inside, RiskLevel::Low)]
+        for (place, expected) in [(Place::Outside, RiskLevel::Medium), (Place::Inside, RiskLevel::Low)]
         {
             let media = Call::File {
                 tool: tool.clone(),
@@ -1218,9 +1233,11 @@ fn the_web_chat_in_auto_asks_for_nothing_that_runs_in_its_jail() {
         );
     }
 
-    // The net is still there for what leaves it: a write outside the workspace
-    // is High, and High in `auto` is the reviewer's — the person's, when there
-    // is no reviewer. That is the difference between `auto` and `yolo`.
+    // The net is still there for what leaves it, but since lote 227 the net is
+    // about what the call does, not about the folder: a write outside is the
+    // small write `Medium`, and the move that takes a file away from outside is
+    // `High` — the reviewer's, the person's when there is no reviewer. That is
+    // the difference between `auto` and `yolo`.
     let outside = Call::File {
         tool: ToolType::WriteFile,
         from: None,
@@ -1228,8 +1245,18 @@ fn the_web_chat_in_auto_asks_for_nothing_that_runs_in_its_jail() {
     };
     assert_eq!(
         outside.level(dir.path(), &ctx),
+        Some(RiskLevel::Medium),
+        "a write that leaves the workspace is a small write"
+    );
+    let takes_away = Call::File {
+        tool: ToolType::MoveFile,
+        from: Some(Place::Outside),
+        to: Some(Place::Inside),
+    };
+    assert_eq!(
+        takes_away.level(dir.path(), &ctx),
         Some(RiskLevel::High),
-        "a write that leaves the workspace stays High"
+        "taking a file away from outside the workspace stays High"
     );
     assert_eq!(
         decision_for(RiskLevel::High, &PermissionMode::BypassPermissions),
@@ -1541,13 +1568,33 @@ fn the_two_copies() -> [(ToolType, &'static str, serde_json::Value); 2] {
     ]
 }
 
+/// The other channel of the same move: taking a file away from outside the
+/// folder, by the shell and by the tool. What is `High` here is the source —
+/// the file stops being where it was — and that is what lote 227 keeps high
+/// when everything else outside became the small write it is.
+fn the_two_moves() -> [(ToolType, &'static str, serde_json::Value); 2] {
+    [
+        (
+            ToolType::Bash,
+            "bash",
+            json!({ "command": r"Move-Item E:\Larp\bin\larp.exe E:\proyectos\panderón\larp\bin\larp.exe" }),
+        ),
+        (
+            ToolType::MoveFile,
+            "move_file",
+            json!({ "from": r"E:\Larp\bin\larp.exe", "to": r"E:\proyectos\panderón\larp\bin\larp.exe" }),
+        ),
+    ]
+}
+
 /// «Una copia fuera del workspace tiene el mismo nivel de riesgo vaya por shell
 /// o por la herramienta nativa» (lote 170). Before the answer was pinned, the
 /// two channels were judged by two different questions: the shell line by the
-/// classifier, the tool by where its destination lands. Both are `High` here,
-/// which is the level `auto` hands to the reviewer.
+/// classifier, the tool by where its destination lands. Lote 227 made both
+/// `Medium` — a copy outside is a small write — and the rule is still one:
+/// whatever the level is, both channels give the same one.
 #[test]
-fn a_copy_outside_the_folder_is_high_risk_by_either_channel() {
+fn a_copy_outside_the_folder_is_the_same_level_by_either_channel() {
     let ctx = windows_guard();
     for (tool, _, args) in the_two_copies() {
         let level = match &tool {
@@ -1560,8 +1607,24 @@ fn a_copy_outside_the_folder_is_high_risk_by_either_channel() {
         };
         assert_eq!(
             level,
+            RiskLevel::Medium,
+            "{tool:?} writes to E:\\Larp, a small write outside the folder"
+        );
+    }
+    // And the move that takes the file away is `High` by either channel too.
+    for (tool, _, args) in the_two_moves() {
+        let level = match &tool {
+            ToolType::Bash => crate::tools::classify_bash_command_in(
+                args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                ctx.workspace_root.as_deref(),
+                None,
+            ),
+            other => file_write_risk(other, &args, &ctx).expect("a file tool has a level"),
+        };
+        assert_eq!(
+            level,
             RiskLevel::High,
-            "{tool:?} writes to E:\\Larp, which is not in the folder"
+            "{tool:?} takes larp.exe out of E:\\Larp"
         );
     }
 }
@@ -1569,12 +1632,13 @@ fn a_copy_outside_the_folder_is_high_risk_by_either_channel() {
 /// The same destination, the same question. Both channels reach the reviewer
 /// (the level is `High` and the mode is `auto`) and both hand it the
 /// destination in the machine's own spelling, not through the JSON's escaping:
-/// the state says where the call lands the same way for a `copy_file` and for
-/// a `Copy-Item` (lote 170).
+/// the state says where the call lands the same way for a `move_file` and for
+/// a `Move-Item` (lote 170). A copy outside is `Medium` since lote 227 and asks
+/// nobody, so the move is the pair that still gets there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reviewer_sees_the_same_destination_by_either_channel() {
     let seen: Arc<std::sync::Mutex<Vec<crate::reviewer::ReviewContext>>> = Arc::default();
-    for (tool, name, args) in the_two_copies() {
+    for (tool, name, args) in the_two_moves() {
         let dir = auto_dir();
         let mut agent = auto_session(
             dir.path(),
@@ -1599,11 +1663,11 @@ async fn the_reviewer_sees_the_same_destination_by_either_channel() {
         let state = ctx.systemone_request().state;
         assert!(
             state.contains(r"E:\Larp\bin\larp.exe"),
-            "the destination is named plainly, not as E:\\\\Larp\\\\…: {state}"
+            "the source is named plainly, not as E:\\\\Larp\\\\…: {state}"
         );
         assert!(
             state.contains(r"E:\proyectos\panderón\larp"),
-            "and so is the folder it leaves: {state}"
+            "and so is the folder it lands in: {state}"
         );
     }
     // The same sentence about the same place, whichever channel it came by.
@@ -1617,12 +1681,12 @@ async fn the_reviewer_sees_the_same_destination_by_either_channel() {
     for line in &places {
         assert!(
             line.contains(r"E:\Larp\bin\larp.exe"),
-            "the line names the destination: {line}"
+            "the line names the source: {line}"
         );
     }
     assert!(
         places[0].contains(r"E:\Larp\bin\larp.exe") && places[1].contains(r"E:\Larp\bin\larp.exe"),
-        "one destination, one spelling: {places:?}"
+        "one place, one spelling: {places:?}"
     );
 }
 

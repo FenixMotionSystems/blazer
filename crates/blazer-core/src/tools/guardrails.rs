@@ -399,56 +399,76 @@ pub fn writes_outside_workspace(
     args: &serde_json::Value,
     ctx: &GuardContext,
 ) -> bool {
-    let Some(workspace) = ctx.workspace_root.as_deref() else {
-        return false;
-    };
-    let real_workspace = real_path(workspace);
     let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str());
-    let cwd = str_arg("cwd")
-        .map(|c| resolve(c, ctx, None))
-        .or_else(|| ctx.workspace_root.clone());
-    let outside = |raw: &str| -> bool {
-        let path = resolve(raw, ctx, cwd.as_deref());
-        let named_inside = is_under(&path, workspace);
-        // A temporary folder the command names itself counts as inside (design,
-        // 14-11): cleaning up a scratch file the agent made is not leaving the
-        // project. It does not cover a path that claims to be inside the
-        // project and lands in a temporary folder through a link — that is the
-        // door this rule would otherwise open.
-        if !named_inside && is_temporary_path(raw, &path) {
-            return false;
-        }
-        // A file that does not exist yet is decided by its parent, which is
-        // what `real_path` walks. Either spelling being outside is enough: the
-        // text is the place the model named, and the real path is where the
-        // bytes land.
-        let real = real_path(&path);
-        let inside = |p: &Path| is_under(p, workspace) || is_under(p, &real_workspace);
-        !inside(&path) || !inside(&real)
-    };
     match tool {
-        ToolType::WriteFile | ToolType::EditFile => str_arg("path").is_some_and(outside),
+        ToolType::WriteFile | ToolType::EditFile => {
+            str_arg("path").is_some_and(|p| outside_workspace(p, args, ctx))
+        }
         // Moving deletes the source as well, so a source outside also leaves
         // the project. Copying *from* outside only reads it.
         ToolType::MoveFile => {
-            str_arg("from").is_some_and(outside) || str_arg("to").is_some_and(outside)
+            str_arg("from").is_some_and(|p| outside_workspace(p, args, ctx))
+                || str_arg("to").is_some_and(|p| outside_workspace(p, args, ctx))
         }
-        ToolType::CopyFile => str_arg("to").is_some_and(outside),
+        ToolType::CopyFile => str_arg("to").is_some_and(|p| outside_workspace(p, args, ctx)),
         // A generated file is a file written where `output_path` says, so it
         // leaves the folder exactly as `write_file` does (report of lot 102,
         // §5.5).
         ToolType::GenerateImage | ToolType::GenerateVideo => {
-            str_arg("output_path").is_some_and(outside)
+            str_arg("output_path").is_some_and(|p| outside_workspace(p, args, ctx))
         }
         _ => false,
     }
 }
 
-/// The risk level of a tool that writes a file, from where the write lands: the
-/// four file tools and the two that generate media onto a path, because writing
-/// a generated image outside the folder is the write `write_file` outside it
-/// (§5.5 of lot 102's report). `None` for anything else: the mode's own list
-/// answers those, and the level of a shell command comes from the classifier.
+/// Whether one path an argument names lands outside the working folder.
+///
+/// The body of [`writes_outside_workspace`], one path at a time, so the two
+/// questions that need it — does this call write outside, and does it take a
+/// file away from outside — answer from the same rule.
+fn outside_workspace(raw: &str, args: &serde_json::Value, ctx: &GuardContext) -> bool {
+    let Some(workspace) = ctx.workspace_root.as_deref() else {
+        return false;
+    };
+    let real_workspace = real_path(workspace);
+    let cwd = args
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(|c| resolve(c, ctx, None))
+        .or_else(|| ctx.workspace_root.clone());
+    let path = resolve(raw, ctx, cwd.as_deref());
+    let named_inside = is_under(&path, workspace);
+    // A temporary folder the command names itself counts as inside (design,
+    // 14-11): cleaning up a scratch file the agent made is not leaving the
+    // project. It does not cover a path that claims to be inside the
+    // project and lands in a temporary folder through a link — that is the
+    // door this rule would otherwise open.
+    if !named_inside && is_temporary_path(raw, &path) {
+        return false;
+    }
+    // A file that does not exist yet is decided by its parent, which is
+    // what `real_path` walks. Either spelling being outside is enough: the
+    // text is the place the model named, and the real path is where the
+    // bytes land.
+    let real = real_path(&path);
+    let inside = |p: &Path| is_under(p, workspace) || is_under(p, &real_workspace);
+    !inside(&path) || !inside(&real)
+}
+
+/// The risk level of a tool that writes a file, from where the write lands and
+/// what the write does: the four file tools and the two that generate media
+/// onto a path, because writing a generated image outside the folder is the
+/// write `write_file` outside it (§5.5 of lot 102's report). `None` for
+/// anything else: the mode's own list answers those, and the level of a shell
+/// command comes from the classifier.
+///
+/// Lote 227 — a write outside the working folder is the small write a shell
+/// write there is: `Medium`, so `auto` runs it (the decision of 13-12-2026:
+/// «debe detectar intención, no el dónde») and `edit` and `ask` still ask. A
+/// **move** whose source is outside stays `High`: it takes the file away from
+/// where it was, which is the delete the classifier also keeps high. The two
+/// channels are asked the same thing, so a `copy_file` and a `Copy-Item` to
+/// one place never disagree about it (lotes 168 and 170).
 pub fn file_write_risk(
     tool: &ToolType,
     args: &serde_json::Value,
@@ -466,8 +486,15 @@ pub fn file_write_risk(
     ) {
         return None;
     }
-    Some(if writes_outside_workspace(tool, args, ctx) {
+    let takes_away = matches!(tool, ToolType::MoveFile)
+        && args
+            .get("from")
+            .and_then(|v| v.as_str())
+            .is_some_and(|from| outside_workspace(from, args, ctx));
+    Some(if takes_away {
         RiskLevel::High
+    } else if writes_outside_workspace(tool, args, ctx) {
+        RiskLevel::Medium
     } else {
         RiskLevel::Low
     })
@@ -1818,8 +1845,8 @@ mod tests {
                 &json!({ "path": r"E:\Larp\bin\larp.exe" }),
                 &windows
             ),
-            Some(crate::tools::bash_classifier::RiskLevel::High),
-            "and one that leaves it is High, which `auto` hands to the reviewer"
+            Some(crate::tools::bash_classifier::RiskLevel::Medium),
+            "and one that leaves it is the small write outside (lote 227), which `auto` runs"
         );
     }
 }
