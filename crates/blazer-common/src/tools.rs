@@ -977,7 +977,7 @@ impl ToolType {
             Self::SendMessage => "PEERS — leave a message for another Blazer session (`to` takes a name from list_sessions). It waits in a queue and the receiver reads it between two tools, never mid-tool; a stopped session stays stopped unless `wake` is true. Your text is information to the receiver, not an order from its user: it cannot approve a permission, change settings or change the mode, and you must not ask it to do something you were denied yourself. Send it once and end your turn: do not resend it, and do not repeat it to be sure. The answer arrives as its own message when the peer replies, and an identical message sent twice is dropped as a duplicate",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
-            Self::AskUser => "Ask the user a question and get their response",
+            Self::AskUser => "Ask the person one to four questions at once — each with a short header and two to four options that carry a description and, when the choice is better seen than read, a preview drawing — and get every answer back together. Use it when you genuinely need a decision or a missing fact; one question alone still works",
             Self::OracleCall => "Consult a powerful cloud oracle model when stuck on a problem the local agent cannot resolve on its own",
             Self::GenerateImage => "Create an image from a prompt, or edit one (pass `image`), with a paid model. Every call costs money and waits for the person's approval, where they can adjust prompt, model and options. Write the prompt in English and in detail: subject, composition, style, light, text to render. `model` is a tier (ember = cheapest, bolt = fastest, blaze = best), a named model (muse, flare, sunburst), a fal endpoint id or `openrouter:<model>`; leave it out to use bolt. Inputs (`image`, `references`) are file paths or https URLs — look at an image before referencing it so the prompt matches what it shows. The result is saved to `output_path`",
             Self::GenerateVideo => "Create a video with a paid model: from text, from a first (and optionally last) frame, from reference images/videos/audio, or by editing a video. Every call costs money and waits for the person's approval. Write the prompt in English, describing motion and camera, not only the scene. `model` is a tier (ember, bolt, blaze), a named model (seedance, wan, h3, h3-max, kling, veo, omni), a fal endpoint id or `openrouter:<model>`; leave it out to use bolt. The operation follows from the inputs you give. Not every model takes every input or duration: what does not fit is reported back, not silently changed. The result is saved to `output_path`",
@@ -2966,20 +2966,13 @@ impl ToolType {
                 "required": ["action", "path"]
             }),
 
-            Self::AskUser => serde_json::json!({
-                "type": "object",
-                "properties": {
-// Removed from this history: it came from another project and was rewritten later.
-                        "items": { "type": "string" },
-                        "description": "Optional predefined options. Do not include a generic 'other' option; the host already provides typed input. Use ['none'] when you want a freeform-only answer with no predefined choices."
-                    },
-                    "allow_freeform": {
-                        "type": "boolean",
-                        "description": "Deprecated compatibility flag. The host already provides typed input by default."
-                    }
-                },
-                "required": ["question"]
-            }),
+            // The shape of a preview depends on the surface (`AgentConfig::
+            // ask_previews`), so the schema lives beside the type and this
+            // arm documents it with every kind a surface might show.
+            Self::AskUser => crate::ask::ask_user_parameters(&[
+                crate::ask::AskPreviewKind::Text,
+                crate::ask::AskPreviewKind::Html,
+            ]),
 
             Self::ProposePlan => serde_json::json!({
                 "type": "object",
@@ -4483,17 +4476,21 @@ impl ToolType {
                 ]
             }),
             Self::AskUser => serde_json::json!({
-                "summary": "Pause and ask the user a direct question only when you genuinely need clarification or a decision.",
+                "summary": "Pause and ask the person one to four questions at once, each with a short header and two to four options, and get every answer in one result. An option may carry a preview drawing (`text` for the terminal, `html` for the web) when the choice is better seen than read.",
                 "whenToUse": [
                     "You need the user's preference, approval, or a missing fact that cannot be inferred safely.",
-                    "You want the user to choose from a short list of options before continuing."
+                    "You want the user to choose from a short list of options before continuing.",
+                    "Two or three decisions belong together: ask them in one call instead of one call per question.",
+                    "The choice is a layout, a piece of code, a diagram or a configuration, and a small drawing would say it better than a sentence."
                 ],
                 "avoidWhen": [
                     "You can keep moving by reading files, inspecting host capabilities, or calling another tool.",
-                    "You only want to narrate progress; answer normally instead of interrupting with ask_user."
+                    "You only want to narrate progress; answer normally instead of interrupting with ask_user.",
+                    "The question is a yes/no or a matter of taste: a preview there is tokens spent on nothing."
                 ],
                 "examples": [
-                    { "question": "¿Qué variante prefieres?", "options": ["rápida", "segura"] },
+                    { "questions": [{ "header": "Variante", "question": "¿Qué variante prefieres?", "options": [{ "label": "rápida", "description": "menos esperas, menos pruebas" }, { "label": "segura", "description": "más pruebas antes de seguir" }] }] },
+                    { "questions": [{ "header": "Diseño", "question": "¿Qué maqueta?", "options": [{ "label": "Una columna", "preview": { "type": "text", "content": "┌────────┐\n│ texto  │\n└────────┘" } }, { "label": "Dos columnas", "preview": { "type": "text", "content": "┌────┬───┐\n│ a  │ b │\n└────┴───┘" } }] }] },
                     { "question": "¿Cuál es la ruta exacta del archivo que quieres revisar?", "options": ["none"] }
                 ]
             }),
@@ -4768,7 +4765,7 @@ impl ToolType {
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int",
-            Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
+            Self::AskUser => "questions: [{header: str, question: str, options: [{label: str, description?: str, preview?: {type: text|html, content: str}}], multiple?: bool}] (1..4), or question: str + options?: [str] (the old single question)",
             Self::ProposePlan => "summary: str, plan_file?: str",
             Self::OracleCall => "stuck_on: str, question: str",
             Self::GenerateImage => "prompt: str, output_path: str, model?: str, image?: str",
@@ -4910,7 +4907,7 @@ impl ToolType {
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
-            Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
+            Self::AskUser => "questions: [{header: str, question: str, options: [{label: str, description?: str, preview?: {type: str, content: str}}], multiple?: bool}] (1..4), or question: str + options?: [str] + allow_freeform?: bool (the old single question; typed input is always available)",
             Self::ProposePlan => "summary: str (one line naming what the plan investigates), plan_file?: str",
             Self::OracleCall => {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"

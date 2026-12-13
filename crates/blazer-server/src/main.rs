@@ -5986,6 +5986,13 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
+                // The web tab paints both shapes: a text drawing in a
+                // fixed-width column and an HTML page inside an isolated
+                // frame (decision 10.3).
+                .with_ask_previews(vec![
+                    blazer_common::ask::AskPreviewKind::Text,
+                    blazer_common::ask::AskPreviewKind::Html,
+                ])
                 .search_keys(
                     state.backend.resolve_search_keys(
                         &state.config.tools,

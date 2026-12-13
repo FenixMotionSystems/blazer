@@ -543,6 +543,15 @@ impl AgentBuilder {
         self
     }
 
+    /// What this surface can paint of an option's preview (decision 10.3). The
+    /// terminal shows text drawings; the web shows text and HTML inside an
+    /// isolated frame. It is said once, when the agent is built — the client's
+    /// word to the model about which kind to write.
+    pub fn with_ask_previews(mut self, kinds: Vec<blazer_common::ask::AskPreviewKind>) -> Self {
+        self.config.ask_previews = kinds;
+        self
+    }
+
     pub fn oracle_escalation_threshold(mut self, threshold: u32) -> Self {
         self.config.oracle_escalation_threshold = threshold;
         self
@@ -2230,11 +2239,56 @@ mod tests {
         );
     }
 
+    /// Decision 10.3: the client says at the start which preview shapes it can
+    /// paint, and that word reaches the model — in the tool's own description
+    /// when the provider carries schemas, and beside the tool list when the
+    /// prompt is the only place the model reads them.
+    #[test]
+    fn the_surface_says_which_previews_it_can_paint_and_the_prompt_says_it_back() {
+        use blazer_common::ask::AskPreviewKind;
+
+        let store = tempfile::TempDir::new().unwrap();
+        let build = |kinds: Vec<AskPreviewKind>, id: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id(id.into())
+                .with_ask_previews(kinds)
+                .build(event_tx)
+                .expect("agent builds")
+        };
+
+        let terminal = build(vec![AskPreviewKind::Text], "ask-previews-terminal");
+        let prompt = terminal.combined_system_prompt();
+        assert!(
+            prompt.contains("never for a yes/no"),
+            "the rule of use must reach the model: {prompt}"
+        );
+        assert!(
+            prompt.contains("character drawing") && !prompt.contains("self-contained page"),
+            "a terminal is told about text alone: {prompt}"
+        );
+
+        let web = build(
+            vec![AskPreviewKind::Text, AskPreviewKind::Html],
+            "ask-previews-web",
+        );
+        let prompt = web.combined_system_prompt();
+        assert!(prompt.contains("isolated frame"), "{prompt}");
+
+        // Nobody said anything: no previews are promised.
+        let silent = build(Vec::new(), "ask-previews-none");
+        let prompt = silent.combined_system_prompt();
+        assert!(prompt.contains("cannot show previews"), "{prompt}");
+    }
+
     /// ...and an agent that asks for one still gets it: `max_steps` is the
     /// person's promise, not something the default takes away.
     #[test]
-    fn an_agent_that_asks_for_a_ceiling_gets_it() {
-        let store = tempfile::TempDir::new().unwrap();
+    fn an_agent_that_asks_for_a_ceiling_gets_it() {        let store = tempfile::TempDir::new().unwrap();
         let (event_tx, _event_rx) = mpsc::channel(8);
         let agent = AgentBuilder::new()
             .main_provider(Arc::new(FakeLlmProvider {

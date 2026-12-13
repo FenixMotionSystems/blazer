@@ -114,6 +114,27 @@ the ear that is chosen and `blazer doctor` says what is missing, by name.
 | `1` … `9` | A question with options: answer with that option's number |
 | `↑` `↓` | Move the highlight of the question or of the approval |
 | `Enter` | Answer with the highlighted option, or send the denial's reason |
+| `Space` | A question that takes several answers: tick or untick the highlighted option |
+
+### Questions with a drawing
+
+`ask_user` asks one to four questions in a single call — each with a short
+header, two to four options and its own sentence saying what each option means.
+When the call asked several, the card says which one you are on («2 de 3») and
+the answers travel to the model together, once you have answered them all.
+
+An option may carry a **preview**: a character drawing that explains it (a
+layout mockup, a piece of code, a diagram, a configuration). The drawing of the
+option under the keyboard is painted to the right of the list when the terminal
+is at least 90 columns wide, and below the options when it is narrower. The two
+columns are measured in cells, not in characters, so a wide letter or an emoji
+does not push the drawing out of line.
+
+The terminal paints **text** previews only, and it says so to the model when the
+agent starts, so no tokens are spent on a page this screen cannot show. If an
+HTML preview arrives anyway, the card says in one line that the web shows it
+instead of dumping markup. A question that takes several answers never carries
+a preview, the same rule Claude Code uses.
 
 ## The turn, the queue and the panes
 

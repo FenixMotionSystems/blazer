@@ -3125,6 +3125,9 @@ impl App {
             .system_prompt(system_prompt)
             .memory_prompt(memory_prompt)
             .host_capabilities_manifest(local_host_manifest)
+            // Characters, not pages: the terminal paints a drawing as it is
+            // and has nowhere to run an HTML one (decision 10.3).
+            .with_ask_previews(vec![blazer_common::ask::AskPreviewKind::Text])
             .session_id(session_id.clone())
             // The same box the web uses: a reminder waits in it, editable and
             // withdrawable, until the model can read it mid-turn.

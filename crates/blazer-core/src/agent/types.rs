@@ -144,6 +144,13 @@ pub struct AgentConfig {
     pub tool_timeout_seconds: u64,
     pub auto_approve_read_only: bool,
     pub ask_user_tool_enabled: bool,
+    /// The preview shapes the surface in front of the person can paint
+    /// (decision 10.3): the terminal says `text`, a web tab says `text` and
+    /// `html`. It travels into the tool's own description, so the model writes
+    /// the kind that will actually be shown and never spends tokens on a page
+    /// nobody can see. Empty — a surface that did not say — means "no
+    /// previews".
+    pub ask_previews: Vec<blazer_common::ask::AskPreviewKind>,
     pub permission_mode: PermissionMode,
     /// Number of oracle consultations after which an escalation prompt is generated.
     /// 0 = never escalate automatically.
@@ -177,6 +184,9 @@ impl Default for AgentConfig {
             tool_timeout_seconds: 30,
             auto_approve_read_only: true,
             ask_user_tool_enabled: true,
+            // A surface says what it can paint; one that says nothing is
+            // promised nothing.
+            ask_previews: Vec::new(),
             permission_mode: PermissionMode::Default,
             oracle_escalation_threshold: 3,
             skills_enabled: true,

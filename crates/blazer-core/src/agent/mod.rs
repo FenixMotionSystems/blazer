@@ -2463,9 +2463,23 @@ impl Agent {
             .as_deref()
             .map(|hint| format!("\n\n{}", hint))
             .unwrap_or_default();
+        // Which preview shapes this screen can paint. Native mode carries it in
+        // the tool's own description (the schema is what the API sends);
+        // text mode has no schema on the wire, so the sentence rides the
+        // prompt beside the tool list (decision 10.3).
+        let ask_block = if self.tool_mode != blazer_common::llm::ToolMode::Native
+            && self.prompt_tools.contains(&crate::tools::ToolType::AskUser)
+        {
+            format!(
+                "\n\n{}",
+                blazer_common::ask::preview_guidance(&self.config.ask_previews)
+            )
+        } else {
+            String::new()
+        };
         // Who you are and how to work first, then the tools. The reverse made
         // the model read ~170 lines of tool list before its own identity.
-        format!("{}\n\n{}{}", self.system_prompt, tool_block, mcp_block)
+        format!("{}\n\n{}{}{}", self.system_prompt, tool_block, ask_block, mcp_block)
     }
 
     fn estimated_context_tokens_now(&self, next_user_input: Option<&str>) -> usize {
@@ -4944,7 +4958,9 @@ impl Agent {
             tools: native.then(|| {
                 self.prompt_tools
                     .iter()
-                    .map(blazer_common::llm::NativeToolDef::from_tool_type)
+                    .map(|tool| {
+                        blazer_common::llm::NativeToolDef::for_surface(tool, &self.config.ask_previews)
+                    })
                     .collect()
             }),
             // Left as the turn sends it. `"none"` made PrimaLabs (vLLM) drop

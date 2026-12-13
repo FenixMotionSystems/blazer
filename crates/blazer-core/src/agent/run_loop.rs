@@ -1229,7 +1229,12 @@ impl Agent {
                         Some(
                             self.prompt_tools
                                 .iter()
-                                .map(blazer_common::llm::NativeToolDef::from_tool_type)
+                                .map(|tool| {
+                                    blazer_common::llm::NativeToolDef::for_surface(
+                                        tool,
+                                        &self.config.ask_previews,
+                                    )
+                                })
                                 .collect(),
                         )
                     } else {

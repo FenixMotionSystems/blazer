@@ -196,6 +196,27 @@ For real files, a real shell and git on your own machine there is the terminal,
 and for autonomous coding there is a coder job. Both are described in
 [`connection-modes.md`](connection-modes.md).
 
+### Questions with a drawing
+
+When the agent needs a decision it asks with `ask_user`: one to four questions in
+one call, each with a short header, two to four options and a line saying what
+each one means. The card says where the question sits in the call («2 de 3»),
+and the answers reach the model together once you have answered them all. A
+question that takes several answers draws checkboxes and a **Send** button; any
+other is answered with one click, and what you type in the composer is an answer
+too.
+
+An option may carry a **preview** of what it means — a layout, a piece of code, a
+diagram, real colours and type — and the drawing of the option under the pointer
+is the one on the right of the list (below it on a phone). A text drawing is
+shown as it was written, in a fixed-width column. An HTML drawing is a **page of
+its own**, in a frame with `sandbox=""`: no scripts, no forms, no access to this
+page or its storage, and a document that carries its own CSP (`default-src
+'none'`), so it can reach neither the network nor an image on a server. It is
+capped at 32 000 characters and at 24 lines of height. The web tab is what
+tells the model it can paint HTML; the terminal tells it text only, so nothing
+is spent on a drawing that nobody would see.
+
 ## Dictation by the server
 
 A TUI in server mode can dictate **through the server**, with the server's own
