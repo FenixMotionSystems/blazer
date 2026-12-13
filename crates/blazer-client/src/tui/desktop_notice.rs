@@ -1515,6 +1515,8 @@ mod tests {
                 question: "¿Borro la rama vieja?".into(),
                 options: vec!["sí".into(), "no".into()],
                 allow_freeform: false,
+                rich: None,
+                position: None,
             },
         );
     }

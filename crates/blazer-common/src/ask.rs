@@ -86,6 +86,24 @@ impl AskQuestion {
     }
 }
 
+/// Where one question sits in a call that asked several: «2 de 3». The
+/// surfaces say it above the question, so the person knows how much is left
+/// and does not look for a way to skip ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskPosition {
+    /// Zero-based index into the call's questions.
+    pub index: usize,
+    /// How many questions the call asked, 1 to [`MAX_ASK_QUESTIONS`].
+    pub total: usize,
+}
+
+impl AskPosition {
+    /// The one-based number shown to the person.
+    pub fn number(&self) -> usize {
+        self.index + 1
+    }
+}
+
 /// The answer to one question of the call. The host sends one per question,
 /// together: the person answers everything and the model hears it all at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

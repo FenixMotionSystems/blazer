@@ -361,6 +361,11 @@ pub enum ClientMessage {
         session_id: String,
         id: String,
         answer: String,
+        /// The options the person ticked, zero-based, when the question
+        /// offered them (decision 10.3). Empty for a typed answer, which is
+        /// what every client sent before this field existed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected: Vec<usize>,
     },
 
     /// Client-executed tool result — sent when the client runs a tool locally
@@ -749,6 +754,14 @@ pub enum ServerMessage {
         question: String,
         options: Vec<String>,
         allow_freeform: bool,
+        /// The question in the multi-question form (decision 10.3), with each
+        /// option's description and preview. `None` for the legacy question,
+        /// whose text and bare labels are the fields above.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rich: Option<crate::ask::AskQuestion>,
+        /// Which question of the call this is, when it asked more than one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<crate::ask::AskPosition>,
     },
 
     /// Deep Research run status (spec §B5): the compact card in the chat flow

@@ -636,25 +636,53 @@ impl App {
             if question.freeform_active {
                 return false;
             }
-            let freeform_idx = question.options.len();
-            let total = freeform_idx + usize::from(question.allow_freeform);
-            if question.options.is_empty() && question.allow_freeform {
-                question.selected_option = Some(freeform_idx);
-                Typed::StartsAnswer
-            } else {
-                let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
-                    // The options own the keyboard in this view, but a stray
-                    // letter is not text for an answer that is not open.
+            // A question that takes several answers ticks and unticks: the
+            // digit or the spacebar marks the row under the keyboard and the
+            // question waits for Enter, instead of answering with one row.
+            if question.takes_several() {
+                let freeform_idx = question.options.len();
+                let total = freeform_idx + usize::from(question.allow_freeform);
+                let index = if c == ' ' {
+                    question.selected_option
+                } else {
+                    c.to_digit(10)
+                        .map(|n| n as usize)
+                        .filter(|digit| (1..=total).contains(digit))
+                        .map(|digit| digit - 1)
+                };
+                let Some(index) = index else {
+                    // A letter is not a choice: the question still owns it.
                     return true;
                 };
-                if digit < 1 || digit > total {
-                    return true;
-                }
-                question.selected_option = Some(digit - 1);
-                if question.allow_freeform && digit - 1 == freeform_idx {
+                if question.allow_freeform && index == freeform_idx {
+                    question.selected_option = Some(index);
                     Typed::OpensAnswer
                 } else {
-                    Typed::Answers
+                    question.selected_option = Some(index);
+                    question.toggle_option(index);
+                    return true;
+                }
+            } else {
+                let freeform_idx = question.options.len();
+                let total = freeform_idx + usize::from(question.allow_freeform);
+                if question.options.is_empty() && question.allow_freeform {
+                    question.selected_option = Some(freeform_idx);
+                    Typed::StartsAnswer
+                } else {
+                    let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
+                        // The options own the keyboard in this view, but a stray
+                        // letter is not text for an answer that is not open.
+                        return true;
+                    };
+                    if digit < 1 || digit > total {
+                        return true;
+                    }
+                    question.selected_option = Some(digit - 1);
+                    if question.allow_freeform && digit - 1 == freeform_idx {
+                        Typed::OpensAnswer
+                    } else {
+                        Typed::Answers
+                    }
                 }
             }
         };
@@ -744,9 +772,10 @@ impl App {
 
     /// Choosing an option with the pointer selects it and answers with it, the
     /// same as pressing its number. The free-form row hands the composer over
-    /// to the answer instead of sending anything yet.
+    /// to the answer instead of sending anything yet, and a question that
+    /// takes several answers only ticks the row under the pointer.
     pub(super) fn select_user_question_option(&mut self, index: usize) {
-        let freeform = {
+        let (freeform, toggles) = {
             let Some(question) = self
                 .active_session_mut()
                 .and_then(|s| s.pending_user_question.as_mut())
@@ -754,10 +783,19 @@ impl App {
                 return;
             };
             question.selected_option = Some(index);
-            question.allow_freeform && index == question.options.len()
+            let freeform = question.allow_freeform && index == question.options.len();
+            let toggles = question.takes_several() && !freeform;
+            if toggles {
+                question.toggle_option(index);
+            }
+            (freeform, toggles)
         };
         if freeform {
             self.enter_pending_question_freeform();
+            return;
+        }
+        if toggles {
+            // Enter (or Send) is what closes a question of several answers.
             return;
         }
         if let Some(question) = self
@@ -789,16 +827,31 @@ impl App {
             self.enter_pending_question_freeform();
             return;
         }
-        // While the answer is open the composer IS the answer. After Esc it is
-        // empty and the text kept in the question is the answer.
-        let answer = if question.freeform_active {
-            session.input.trim().to_string()
+        // A question that takes several answers sends the ones ticked; every
+        // other question sends the one row the person stands on.
+        let multiple = question.rich.as_ref().is_some_and(|ask| ask.multiple);
+        // Only a question of the multi-question form carries the ticked
+        // choices: the legacy one is answered with its text, as it always was.
+        let rich_answer = question.rich.is_some();
+        let (answer, selected): (String, Vec<usize>) = if question.freeform_active {
+            (session.input.trim().to_string(), Vec::new())
         } else if is_freeform_selected {
-            question.freeform_answer.trim().to_string()
+            (question.freeform_answer.trim().to_string(), Vec::new())
+        } else if multiple {
+            let picked = PendingUserQuestion::ticked_options(question);
+            let labels = picked
+                .iter()
+                .filter_map(|index| question.options.get(*index).cloned())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (labels, picked)
         } else if let Some(index) = question.selected_option {
-            question.options.get(index).cloned().unwrap_or_default()
+            (
+                question.options.get(index).cloned().unwrap_or_default(),
+                vec![index],
+            )
         } else {
-            String::new()
+            (String::new(), Vec::new())
         };
 
         if answer.trim().is_empty() {
@@ -815,7 +868,15 @@ impl App {
 
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {
-                let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
+                let message = if rich_answer {
+                    HostMessage::UserInputSelection {
+                        selected: selected.clone(),
+                        text: answer.clone(),
+                    }
+                } else {
+                    HostMessage::UserInputResponse(answer.clone())
+                };
+                let _ = tx.send(message);
             }
         }
         if let Some(ws_tx) = &self.server_ws_tx {
@@ -823,6 +884,7 @@ impl App {
                 session_id: server_session_id,
                 id: String::new(),
                 answer: answer.clone(),
+                selected,
             }) {
                 let _ = ws_tx.send(WsMessage::Text(json.into()));
             }
@@ -953,6 +1015,9 @@ mod prompt_answer_tests {
             parked_input: None,
             parked_input_cursor: 0,
             parked_images: vec![],
+            rich: None,
+            position: None,
+            toggled: vec![],
         });
         app
     }
@@ -978,6 +1043,8 @@ mod prompt_answer_tests {
                 question: "¿Sigo?".into(),
                 options: vec!["sí".into()],
                 allow_freeform: true,
+                rich: None,
+                position: None,
             },
         );
 

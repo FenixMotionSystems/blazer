@@ -207,6 +207,8 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             question,
             options,
             allow_freeform,
+            rich,
+            position,
         } => ServerMessage::AskUserQuestion {
             session_id: sid,
             id: ctx
@@ -216,6 +218,8 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             question,
             options: ctx.ask_options.clone().unwrap_or(options),
             allow_freeform,
+            rich,
+            position,
         },
         AgentMessage::Error { message } => ServerMessage::Error {
             message,
@@ -338,6 +342,8 @@ mod tests {
                 question: "¿?".into(),
                 options: vec!["a".into(), "b".into()],
                 allow_freeform: false,
+                rich: None,
+                position: None,
             },
             AgentMessage::ResponseComplete {
                 tokens_used: 100,
@@ -490,6 +496,8 @@ mod tests {
             question: "¿plan?".into(),
             options: vec!["si".into(), "no".into()],
             allow_freeform: true,
+            rich: None,
+            position: None,
         };
         let mut context = ctx(false, Some("q-2"));
         context.ask_options = Some(vec!["Aprobar".into(), "Rechazar".into()]);
@@ -510,6 +518,8 @@ mod tests {
             question: "¿?".into(),
             options: vec![],
             allow_freeform: true,
+            rich: None,
+            position: None,
         };
         let first = match translate_agent_message(&ctx(false, None), ask()).remove(0) {
             ServerMessage::AskUserQuestion { id, .. } => id,

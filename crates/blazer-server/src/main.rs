@@ -4638,12 +4638,22 @@ async fn handle_client_message(
             session_id,
             id: _id,
             answer,
+            selected,
         } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(ref tx) = handle.host_tx {
-                    if let Err(e) = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
-                        answer,
-                    )) {
+                    // The choices travel when the question offered them: a
+                    // question of the multi-question form is answered with
+                    // what the person ticked, the way the TUI sends it.
+                    let message = if selected.is_empty() {
+                        blazer_core::protocol::HostMessage::UserInputResponse(answer)
+                    } else {
+                        blazer_core::protocol::HostMessage::UserInputSelection {
+                            selected,
+                            text: answer,
+                        }
+                    };
+                    if let Err(e) = tx.send(message) {
                         warn!("Failed to send user answer to agent: {}", e);
                     }
                 }

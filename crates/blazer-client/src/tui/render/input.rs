@@ -1296,6 +1296,9 @@ mod input_render_tests {
                 parked_input: Some(String::new()),
                 parked_input_cursor: 0,
                 parked_images: vec![],
+                rich: None,
+                position: None,
+                toggled: vec![],
             });
         let expected = crate::tui::i18n::t_simple(&app.lang, "input-title-answer").into_owned();
 

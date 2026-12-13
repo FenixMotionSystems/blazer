@@ -1666,6 +1666,7 @@ mod tests {
             session_id: "s1".into(),
             id: id.into(),
             answer: text.into(),
+            selected: vec![],
         };
         assert_eq!(
             registry.order("s1", answer("q1", "si")),

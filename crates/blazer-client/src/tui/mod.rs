@@ -5158,6 +5158,9 @@ mod swarm_panel_visibility_tests {
             parked_input: None,
             parked_input_cursor: 0,
             parked_images: vec![],
+            rich: None,
+            position: None,
+            toggled: vec![],
         });
         assert!(sub_agent_panel_is_live(&s));
     }
