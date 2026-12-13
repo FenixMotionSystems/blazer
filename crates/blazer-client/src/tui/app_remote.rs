@@ -2779,8 +2779,30 @@ mod tests {
             parked_input: None,
             parked_input_cursor: 0,
             parked_images: Vec::new(),
-            rich: None,
-            position: None,
+            // A question of the form: the card that comes back after a reload
+            // has to carry its header, its place in the call and its drawings,
+            // or the page would show a bare question (decision 10.3).
+            rich: Some(blazer_common::ask::AskQuestion {
+                header: "Refactor".into(),
+                question: "¿Sigo con el refactor?".into(),
+                options: vec![
+                    blazer_common::ask::AskOption {
+                        label: "Sí".into(),
+                        description: Some("hasta el final".into()),
+                        preview: None,
+                    },
+                    blazer_common::ask::AskOption {
+                        label: "No".into(),
+                        description: None,
+                        preview: Some(blazer_common::ask::AskPreview {
+                            kind: blazer_common::ask::AskPreviewKind::Text,
+                            content: "┌──┐\n│  │\n└──┘".into(),
+                        }),
+                    },
+                ],
+                multiple: false,
+            }),
+            position: Some(blazer_common::ask::AskPosition { index: 1, total: 3 }),
             toggled: vec![],
         });
 
@@ -2807,6 +2829,13 @@ mod tests {
             .expect("the question is in the step");
         assert_eq!(asked["question"], "¿Sigo con el refactor?");
         assert_eq!(asked["options"][1], "No");
+        // With everything: the header, the place in the call and the drawing
+        // of the option, so the reloaded page is the card it was.
+        assert_eq!(asked["rich"]["header"], "Refactor");
+        assert_eq!(asked["rich"]["options"][0]["description"], "hasta el final");
+        assert_eq!(asked["rich"]["options"][1]["preview"]["content"], "┌──┐\n│  │\n└──┘");
+        assert_eq!(asked["position"]["index"], 1);
+        assert_eq!(asked["position"]["total"], 3);
         let id = asked["id"].as_str().expect("an id the answer can name");
 
         // And it is answerable: the order the web sends closes this question
