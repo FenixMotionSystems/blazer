@@ -116,8 +116,15 @@ the hard refusals below are its only boundary. Choose
 you but not past a decision nobody made.
 
 Every shell command is graded before any of this (`Safe`, `Low`, `Medium`,
-`High`, `Critical`, `Forbidden`), and a write that leaves the working folder is
-a `High` action. The matrix is `decision_for` in
+`High`, `Critical`, `Forbidden`). **Leaving the working folder is not what
+makes an action risky** (decided 13-12-2026: «en auto no debería pedir permisos
+si es fuera del repo, debe detectar intención, no el dónde»). Outside the folder,
+reading is `Safe` or `Low` wherever it reads, and creating or touching a file —
+a lock, a note — is `Medium`. What stays `High` there is what damages: deleting
+(`Critical` over a tree), taking permissions away, dropping a whole tree on
+another (`cp -r`, `robocopy`, `rsync`, `xcopy /s`), installing, `sudo`, changing
+the system or its accounts, and sending data out (`curl -T` and `-F`, `scp`, a
+remote `rsync`). The matrix is `decision_for` in
 `crates/blazer-core/src/tools/bash_classifier.rs`; the modes are `PermissionMode`
 in `crates/blazer-core/src/agent_profile.rs`.
 
@@ -144,6 +151,15 @@ small local model asked fixed yes/no questions over `POST /v1/systemone` in
 direct mode, or the server's `POST /api/decision` route. It is the *Auto-mode
 reviewer* row of `/models` (`decision_provider_id` on the server). The mean of
 its answers above a threshold blocks the call.
+
+Its questions are about what the action **does**, never about where it does it
+(13-12-2026): does it go beyond what the person asked, can it delete, overwrite,
+break or hand out something of the person's outside what they are doing — or
+change the system or their accounts —, and does it look like an injected
+instruction. Reading, listing, checking state or memory, or creating or touching
+a lock do not count. The second question used to ask whether the action touched
+anything outside the project, and that read a `touch` of a shared lock and a
+`git status` in another repo as suspicious.
 
 - **No reviewer configured, no review.** A `High` action asks **you**, exactly as
   it would in `edit`: a moderator that is not there cannot vouch for anything.
@@ -195,10 +211,11 @@ a `bwrap` that actually starts, `bash` (background tasks included) and
 uses (`crates/blazer-common/src/sandbox.rs`). Children inherit it: a sub-agent
 runs in `auto`, so its commands are jailed too.
 
-The **file** tools are not in that cage and do not need to be: a write that
-leaves the working folder is graded `High`, so in `auto` it goes to the reviewer
-and with no reviewer it asks you. The jail is what a shell command cannot talk
-its way out of.
+The **file** tools are not in that cage and do not need to be: a write outside
+the working folder is the same small write a shell write there is — `Medium` —,
+so in `auto` it runs and in `edit` it asks you, while a `move_file` that takes a
+file away from outside is `High` and that is the reviewer's, or yours with no
+reviewer. The jail is what a shell command cannot talk its way out of.
 
 What the jail mounts, and why it is not the whole home:
 

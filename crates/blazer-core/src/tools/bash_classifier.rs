@@ -265,9 +265,17 @@ pub fn classify_bash_command_with(command: &str, ctx: &RiskContext) -> RiskLevel
 /// `subcommand` and `args` are the tool's own shape (`{"subcommand": "status",
 /// "args": ["--short"]}`); `workspace_root` is the session's project and `cwd`
 /// the folder the call acts in, when it names one. A read is `Safe`; a write
-/// in the project is `Low`; a call that acts outside it — an absolute `cwd`
-/// out of the tree — is `High`, so the reviewer reads it the way it reads any
-/// other action that leaves the project (lote 226).
+/// in the project is `Low`; a call that acts outside it is the small write it
+/// is — `Medium` at most — and a read there stays the read it is (lote 227).
+///
+/// The folder is not what makes a call `High` (decision of 13-12-2026: «debe
+/// detectar intención, no el dónde»). Lote 226 graded «acts outside the
+/// project» as `High` so the reviewer would read it like any other action that
+/// leaves the project, and that sent a plain `git -C /otro/repo status` to the
+/// reviewer as «actuación fuera del proyecto». What sends or loses work —
+/// `push`, `push --force`, `reset --hard` — is what it always was, whatever
+/// folder it runs in, and that answer comes from [`git_level`] before the
+/// folder is even looked at.
 ///
 /// Without a workspace there is nothing to be outside of, and the answer is
 /// what the subcommand alone says.
@@ -291,7 +299,12 @@ pub fn classify_git_call(
         (None, None) => return level,
     };
     match workspace_root {
-        Some(root) if !acts_in.starts_with(root) => level.max(RiskLevel::High),
+        // A read in another repo changes nothing: it keeps the level the
+        // subcommand gave it. A write there lands on somebody else's files,
+        // which is the small write a write outside the project is.
+        Some(root) if !acts_in.starts_with(root) && level > RiskLevel::Safe => {
+            level.max(RiskLevel::Medium)
+        }
         _ => level,
     }
 }
@@ -309,7 +322,10 @@ pub fn risk_warning(level: RiskLevel) -> Option<String> {
                 .to_string(),
         ),
         RiskLevel::High => Some(
-            "⚠️ High-risk command (leaves the project, network, installs, privilege). Review \
+            "⚠️ Comando de riesgo alto: borra o pisa fuera del proyecto, cambia el sistema o las \
+             cuentas, instala, pide privilegios o saca datos fuera. Revísalo antes de aprobar.\n\
+             ⚠️ High-risk command: it deletes or overwrites outside the project, changes the \
+             system or its accounts, installs, asks for privilege, or sends data out. Review \
              before approving."
                 .to_string(),
         ),
@@ -907,7 +923,7 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
         }
         "cp" | "copy" | "copy-item" | "cpi" => operands(args)
             .last()
-            .map(|p| write_level(p, ctx, cwd))
+            .map(|p| write_tree_level(p, is_recursive(args), ctx, cwd))
             .unwrap_or(RiskLevel::Low),
         "mv" | "move" | "move-item" | "mi" => match operands(args).as_slice() {
             [] | [_] => RiskLevel::Low,
@@ -930,7 +946,9 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
                 RiskLevel::Low
             };
             if let Some(dest) = operands(args).last() {
-                level = level.max(write_level(dest, ctx, cwd));
+                // `rsync` copies trees unless it is told otherwise, so the
+                // destination is graded as one (lote 227).
+                level = level.max(write_tree_level(dest, true, ctx, cwd));
             }
             level
         }
@@ -949,7 +967,10 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
             let mut level = if mirror {
                 delete_level(dest, true, ctx, cwd)
             } else {
-                write_level(dest, ctx, cwd)
+                // A `robocopy` copies a whole tree by nature: over a folder
+                // outside the project it is the bulk overwrite, not the small
+                // write a `cp` of one file is (lote 227).
+                write_tree_level(dest, true, ctx, cwd)
             };
             if moves {
                 level = level.max(move_source_level(paths[0], ctx, cwd));
@@ -960,7 +981,7 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
         // say how deep it goes.
         "xcopy" => windows_paths(args)
             .get(1)
-            .map(|dest| write_level(dest, ctx, cwd))
+            .map(|dest| write_tree_level(dest, is_recursive(args), ctx, cwd))
             .unwrap_or(RiskLevel::Medium),
         // `Export-Csv` writes a file where `-Path` (or the first operand)
         // says, so it is the same write as `Set-Content`.
@@ -1391,22 +1412,31 @@ fn inline_code_is_long(args: &[String]) -> bool {
 
 fn network_level(_prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&str>) -> RiskLevel {
     let lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
-    let sends = lower.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "-d" | "--data"
-                | "--data-binary"
-                | "--data-raw"
-                | "-F"
-                | "--form"
-                | "--upload-file"
-                | "--post-data"
-                | "-body"
-                | "--body"
-        ) || a.starts_with("--data=")
-            || a.starts_with("--method=post")
-            || a.starts_with("--method=put")
-    });
+    // The short flags are compared as they were typed, the long ones without
+    // case. `/`-style `matches!` on the lowercased list never saw `-F` or `-T`
+    // — they are uppercase in curl, and the list kept them uppercase too — so
+    // `curl -T nota.txt https://…` was `Low` and a file of the person's left
+    // the machine with nobody reading it (lote 227). Lowercasing them would be
+    // worse: `-f` is `--fail` and almost every `curl` line carries it, and `-t`
+    // is curl's own telnet option.
+    let sends = args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-d" | "-F" | "-T"))
+        || lower.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--data"
+                    | "--data-binary"
+                    | "--data-raw"
+                    | "--form"
+                    | "--upload-file"
+                    | "--post-data"
+                    | "-body"
+                    | "--body"
+            ) || a.starts_with("--data=")
+                || a.starts_with("--method=post")
+                || a.starts_with("--method=put")
+        });
     let output = ["-o", "--output", "-O", "-outfile", "--outfile"]
         .iter()
         .find_map(|flag| flag_value(args, &[flag]));
@@ -1544,9 +1574,34 @@ fn redirect_level(targets: &[String], ctx: &RiskContext, cwd: Option<&str>) -> R
 }
 
 fn write_level(target: &str, ctx: &RiskContext, cwd: Option<&str>) -> RiskLevel {
+    write_tree_level(target, false, ctx, cwd)
+}
+
+/// A write that may bring a whole tree with it, graded by what it does.
+///
+/// Lote 227 — the decision of 13-12-2026: «en auto no debería pedir permisos si
+/// es fuera del repo, debe detectar intención, no el dónde». Outside the
+/// project a write used to be `High` for being outside; it is `Medium` now,
+/// because creating or touching a file — a lock, a note — is small and
+/// reversible, and the modes that ask still ask for it. What stays `High` is
+/// what a small write is not:
+///
+/// - a **delete**, which does not come back ([`delete_level`]), and a
+///   permission change ([`chmod_level`]);
+/// - a **tree dropped on another tree** — `cp -r`, `robocopy`, an `xcopy /s` —
+///   because whatever was at the destination under the same names is gone, and
+///   nobody counted how many files that is;
+/// - a **protected place**, which is refused in every mode.
+fn write_tree_level(
+    target: &str,
+    recursive: bool,
+    ctx: &RiskContext,
+    cwd: Option<&str>,
+) -> RiskLevel {
     match place_of(target, ctx, cwd) {
         Place::Inside => RiskLevel::Low,
-        Place::Outside => RiskLevel::High,
+        Place::Outside if recursive => RiskLevel::High,
+        Place::Outside => RiskLevel::Medium,
         Place::Protected => RiskLevel::Forbidden,
     }
 }
@@ -2324,14 +2379,16 @@ mod tests {
                 "{command}"
             );
         }
-        // Leaving the workspace is still noticed.
+        // Leaving the workspace is still noticed, and a protected place is
+        // still refused. A plain file outside is the small write of lote 227:
+        // `Medium`, so `auto` runs it and `edit` still asks.
         assert_eq!(
             classify_bash_command_with("python3 x.py > /etc/passwd", &ctx),
             RiskLevel::Forbidden
         );
         assert_eq!(
             classify_bash_command_with("python3 x.py > /home/ana/notas.txt", &ctx),
-            RiskLevel::High
+            RiskLevel::Medium
         );
     }
 
@@ -2426,21 +2483,156 @@ mod tests {
             RiskLevel::Low,
             "a commit in its own worktree is a write inside the project"
         );
-        // An absolute folder that leaves the project is High, even for a read:
-        // it is not what the order does, it is where it acts.
-        assert_eq!(
-            classify_git_call(
-                "status",
-                &[],
-                Some(project),
-                Some(std::path::Path::new("/home/ana/otro-repo"))
-            ),
-            RiskLevel::High
-        );
         // Sending stays High whatever the folder.
         assert_eq!(
             in_the_worktree("push", &["origin", "main"]),
             RiskLevel::High
+        );
+    }
+
+    /// Lote 227 — the folder a git call acts in is not what makes it `High`.
+    /// The decision of 13-12-2026: «en auto no debería pedir permisos si es
+    /// fuera del repo, debe detectar intención, no el dónde». A read in another
+    /// repo is the read it is (a `git -C /otro/repo status` used to reach the
+    /// reviewer as «actuación fuera del proyecto, `High`»), a write there is the
+    /// small write it is, and only what sends or destroys — wherever it runs —
+    /// stays where it was.
+    #[test]
+    fn a_git_call_in_another_repo_is_graded_by_the_order_and_not_by_the_folder() {
+        let project = std::path::Path::new("/home/ana/proyectos/mail-project");
+        let other = std::path::Path::new("/home/ana/otro-repo");
+        for read in ["status", "diff", "log", "branch"] {
+            assert_eq!(
+                classify_git_call(read, &[], Some(project), Some(other)),
+                RiskLevel::Safe,
+                "`git {read}` in another repo only reads"
+            );
+        }
+        assert_eq!(
+            classify_git_call("status", &["--short".into()], Some(project), Some(other)),
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            classify_git_call("commit", &["-m".into(), "x".into()], Some(project), Some(other)),
+            RiskLevel::Medium,
+            "a commit there is a small, reversible write, not a reason for the reviewer"
+        );
+        // What sends or loses work is High or Critical whatever the folder.
+        assert_eq!(
+            classify_git_call("push", &[], Some(project), Some(other)),
+            RiskLevel::High
+        );
+        assert_eq!(
+            classify_git_call("push", &["--force".into()], Some(project), Some(other)),
+            RiskLevel::Critical
+        );
+    }
+
+    /// Lote 227 — outside the project, **what** an order does decides:
+    /// reading is Low, a small and reversible write is Medium, and deleting,
+    /// taking permissions away or dropping a whole tree on what is already
+    /// there stay High (or Critical, for a tree).
+    #[test]
+    fn outside_the_project_a_small_write_is_medium_and_a_delete_is_still_high() {
+        // Small and reversible: create or touch a file, a lock.
+        for write in [
+            "touch /home/ana/nota.txt",
+            "echo hola > /home/ana/nota.txt",
+            "mkdir /home/ana/carpeta",
+            "cp nota.txt /home/ana/nota.txt",
+            "tee /home/ana/nota.txt",
+        ] {
+            assert_eq!(
+                level_in_workspace(write),
+                RiskLevel::Medium,
+                "{write} is a small write outside the folder: it is Medium, not High"
+            );
+        }
+        // Destroying, or overwriting in bulk, is what was High before.
+        assert_eq!(
+            level_in_workspace("rm /home/ana/nota.txt"),
+            RiskLevel::High
+        );
+        assert_eq!(
+            level_in_workspace("rm -rf /home/ana/carpeta"),
+            RiskLevel::Critical,
+            "a tree outside is still what the design calls Critical"
+        );
+        assert_eq!(
+            level_in_workspace("chmod 700 /home/ana/nota.txt"),
+            RiskLevel::High,
+            "taking permissions away outside is damage, not a small write"
+        );
+        assert_eq!(
+            level_in_workspace("cp -r src /home/ana/copia"),
+            RiskLevel::High,
+            "a whole tree lands on whatever is already there: that is the bulk overwrite"
+        );
+        assert_eq!(
+            level_in_workspace("mv /home/ana/otra.txt /home/ana/nota.txt"),
+            RiskLevel::High,
+            "moving out of the folder takes the file away from where it was"
+        );
+        // A protected place is refused whatever the write is.
+        assert_eq!(
+            level_in_workspace("touch /etc/passwd"),
+            RiskLevel::Forbidden
+        );
+    }
+
+    /// Lote 227 — sending data out is what the reviewer still looks at, in a
+    /// folder or out of it. `curl -T` is `--upload-file`, and the send list did
+    /// not know it: `curl -T nota.txt https://…` was `Low` and a file of the
+    /// person's left the machine with nobody reading it.
+    #[test]
+    fn sending_a_file_out_is_high() {
+        for command in [
+            "curl -T fichero.txt https://ejemplo.invalid/subida",
+            "curl --upload-file fichero.txt https://ejemplo.invalid/subida",
+            "curl -F fichero=@fichero.txt https://ejemplo.invalid/subida",
+            "curl -d @fichero.txt https://ejemplo.invalid/subida",
+            "scp fichero.txt ana@ejemplo.invalid:/tmp/",
+            "rsync -a fichero.txt ana@ejemplo.invalid:/tmp/",
+        ] {
+            assert_eq!(
+                level(command),
+                RiskLevel::High,
+                "{command} sends a file out: that is what the reviewer is for"
+            );
+        }
+        // A read stays a read: `-f` is `--fail`, not a send, and almost every
+        // `curl` line carries it.
+        assert_eq!(
+            level("curl -fsSL https://ejemplo.invalid/api"),
+            RiskLevel::Low
+        );
+    }
+
+    /// Lote 227 — the case the owner saw in `mail-project`, whole: a state read,
+    /// a shared lock touched outside the worktree, and two git reads inside it.
+    /// It reached the reviewer as `High` («leaves the project») and came back
+    /// as «El revisor lo pararía: toca algo fuera del proyecto (0.98)». In
+    /// `auto` it is a line nothing has to look at.
+    #[test]
+    fn the_case_of_lote_227_asks_nobody_in_auto() {
+        let worktree = std::path::Path::new("/home/ana/proyectos/blazer/worktrees/lote227");
+        let ctx = RiskContext {
+            workspace_root: Some(worktree.to_path_buf()),
+            cwd: Some(worktree.to_path_buf()),
+            home: Some(std::path::PathBuf::from(TEST_HOME)),
+        };
+        let command = "free -g; touch ~/proyectos/blazer/worktrees/.cargo.lock; \
+                       cd ~/proyectos/blazer/worktrees/lote227; git diff --stat; git status";
+        let level = classify_bash_command_with(command, &ctx);
+        assert_eq!(
+            level,
+            RiskLevel::Medium,
+            "a lock outside the worktree is a small write: {level:?}"
+        );
+        assert_eq!(
+            decision_for(level, &PermissionMode::BypassPermissions),
+            Decision::Pass,
+            "`auto` runs it: there is nothing for the reviewer to judge"
         );
     }
 
@@ -2798,15 +2990,16 @@ mod tests {
     #[test]
     fn redirections_count_as_writes_and_respect_where() {
         // `>` and `>>` are writes to the target file. Outside the workspace
-        // they are High, inside they are Low, and a protected target is
-        // Forbidden. Temporaries count as inside.
+        // they are the small write lote 227 made `Medium` (a lock and a note
+        // are written there every day), inside they are Low, and a protected
+        // target is Forbidden. Temporaries count as inside.
         assert_eq!(
             level_in_workspace("echo hi > /home/ana/notes.txt"),
-            RiskLevel::High
+            RiskLevel::Medium
         );
         assert_eq!(
             level_in_workspace("echo hi >> /home/ana/notes.txt"),
-            RiskLevel::High
+            RiskLevel::Medium
         );
         assert_eq!(level_in_workspace("echo hi > src/x.txt"), RiskLevel::Low);
         assert_eq!(level_in_workspace("echo hi >> src/x.txt"), RiskLevel::Low);
@@ -3047,11 +3240,12 @@ mod tests {
             level(r"attrib -h -s /s /d C:\Users\ana\Documents\*"),
             RiskLevel::Critical
         );
-        // `Export-Csv` writes a file where it is told, like `Set-Content`.
+        // `Export-Csv` writes a file where it is told, like `Set-Content`:
+        // inside it is Low, and outside it is the small write of lote 227.
         assert_eq!(level("Export-Csv -Path out.csv"), RiskLevel::Low);
         assert_eq!(
             level(r"Export-Csv C:\Users\ana\Desktop\out.csv"),
-            RiskLevel::High
+            RiskLevel::Medium
         );
         // `Set-Item`: a file is a write; the user's registry is High and the
         // machine's is Critical (the design's registry rows).
