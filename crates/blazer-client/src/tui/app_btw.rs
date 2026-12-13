@@ -12,8 +12,9 @@
 //! system prompt (`btw_policy`), one paragraph per language, so no message of
 //! the transcript carries the instruction and the person cannot delete it by
 //! accident. Read-only tools work; anything that changes files waits for the
-//! person to ask for it in the margin, and the session's permission mode is the
-//! session's own — the margin is not a second set of rules.
+//! person to ask for it in the margin. The permission mode is not inherited
+//! either: a margin is a conversation that begins here, so it begins in `auto`
+//! like every other one (decision 10.1).
 //!
 //! With a local model the margin rides in the main conversation's slot: the
 //! request names the parent session (see `app_slots::btw_provider`), so
@@ -163,7 +164,6 @@ impl App {
             return Err("btw-needs-conversation");
         }
         let messages = parent.messages.clone();
-        let mode = parent.mode.clone();
         let model = parent.model.clone();
         let provider_id = parent.provider_id.clone();
         let show_thinking = parent.show_thinking;
@@ -203,7 +203,9 @@ impl App {
         let mut state = session_state::TuiSessionState::new(id.clone());
         state.store_dir = Some(dir);
         state.workspace_dir = workspace_dir;
-        state.mode = mode;
+        // The margin begins here, so it begins in `auto` like every other
+        // conversation (decision 10.1): the transcript is inherited, the
+        // permission mode is not.
         state.model = model.clone();
         state.provider_id = provider_id.clone();
         state.model_pair_pending = false;
@@ -446,9 +448,13 @@ mod tests {
             inherited.contains(&format!("\"session_id\":\"{id}\"")),
             "the copy starts with its own id"
         );
+        // The transcript comes along; the permission mode does not. A margin is
+        // a conversation of its own and every conversation is born in `auto`
+        // (decision 10.1), whatever the one it was taken from was set to.
         assert_eq!(
-            margin.mode, "edit",
-            "the permission mode is the session's, not a second set of rules"
+            margin.mode,
+            blazer_core::DEFAULT_SESSION_MODE,
+            "a margin is a conversation of its own: born in auto"
         );
     }
 

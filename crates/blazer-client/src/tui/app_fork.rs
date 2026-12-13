@@ -32,11 +32,10 @@ impl App {
         let Some(source_id) = self.active_disk_session_id() else {
             return i18n::t_simple(&self.lang, "no-active-session").to_string();
         };
-        let (messages, mode, model, provider_id, show_thinking, title, preview, project_dir) =
+        let (messages, model, provider_id, show_thinking, title, preview, project_dir) =
             match self.active_session() {
                 Some(session) => (
                     session.messages.clone(),
-                    session.mode.clone(),
                     session.model.clone(),
                     session.provider_id.clone(),
                     session.show_thinking,
@@ -97,7 +96,10 @@ impl App {
         // The copy's turns go where its transcript was written, not where this
         // process was launched.
         state.store_dir = Some(sessions_dir.to_path_buf());
-        state.mode = mode;
+        // The mode is the new conversation's own and starts at the factory one
+        // (`TuiSessionState::new`), never the copied session's: `/fork` is a
+        // conversation that begins here, so it begins in `auto` like any other
+        // (decision 10.1, «siempre auto, no se hereda nada»).
         state.model = model.clone();
         state.provider_id = provider_id.clone();
         state.model_pair_pending = false;
@@ -315,7 +317,12 @@ mod tests {
         assert_ne!(active_id, "vieja", "the copy is a new session");
         assert_eq!(copy.messages.len(), 2);
         assert_eq!(copy.messages[0].content, "hola");
-        assert_eq!(copy.mode, "edit");
+        // The conversation, the model and the rest of the settings come along;
+        // the permission mode does not. A fork is a conversation of its own and
+        // every conversation is born in `auto` (decision 10.1): a copy of a
+        // `yolo` session that kept `yolo` would be a second place where tools
+        // run unwatched without anybody saying so.
+        assert_eq!(copy.mode, blazer_core::DEFAULT_SESSION_MODE);
         assert_eq!(copy.model.as_deref(), Some("modelo-x"));
         assert_eq!(copy.provider_id.as_deref(), Some("proveedor-y"));
         assert!(!copy.show_thinking, "the settings come along");
