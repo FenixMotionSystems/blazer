@@ -757,8 +757,8 @@ fn build_message_lines(
                     }
                 }
             } else if !is_collapsed {
-                if tool.tool_name == "edit_file" {
-                    // EditFile: compact inline diff
+                if matches!(tool.tool_name.as_str(), "edit_file" | "notebook_edit") {
+                    // EditFile / NotebookEdit: compact inline diff
                     if let Some(result) = &tool.result {
                         if result.success {
                             // Real compact diff parsed from the tool result
@@ -2403,9 +2403,7 @@ pub fn render_subagent_cards(
         let agent_fallback = tr!(app, "agent-fallback");
         let subagent_fallback = tr!(app, "subagent-type-fallback");
         let name = s
-            .sub_agent_name
-            .as_deref()
-            .map(blazer_core::subagent_name::display_name)
+            .member_title()
             .unwrap_or_else(|| agent_fallback.to_string());
         let agent_type = s
             .agent_type_name

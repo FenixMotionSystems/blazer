@@ -1,11 +1,16 @@
 //! `blazer agents …` and `blazer reply`: the controls over the headless host.
 
+use std::io::IsTerminal;
+
 use anyhow::{anyhow, Result};
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
+use unic_langid::LanguageIdentifier;
 
 use crate::agents_proto::{AgentSummary, Request, Response, StopEvent, StopKind, TraceRecord};
 use crate::cli::{AgentsCommand, ReplyOptions};
 use crate::host::{self, RuntimePaths};
+use crate::tui::i18n::{self, t, t_simple};
 
 pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
     let paths = RuntimePaths::default_runtime();
@@ -67,60 +72,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
             jsonl,
             events,
             once,
-        } => {
-            let mut stream = host::stream_request(
-                &paths,
-                &Request::Watch {
-                    names: names.clone(),
-                    events,
-                    ack: true,
-                    states: false,
-                },
-            )
-            .await?;
-            while let Some(response) = host::next_response(&mut *stream).await? {
-                match response {
-                    Response::Event { event } => {
-                        let line = if jsonl {
-                            serde_json::to_string(&event)?
-                        } else {
-                            human_stop(&event)
-                        };
-                        // Nobody reads us any more (`| head` closed the pipe):
-                        // leave quietly, and leave the stop queued for whoever
-                        // asks next instead of counting it as seen.
-                        if !print_line(&line) {
-                            return Ok(0);
-                        }
-                        host::send_line(
-                            &mut *stream,
-                            &paths,
-                            &Request::AckStop {
-                                name: event.agent.clone(),
-                                seq: event.seq,
-                            },
-                        )
-                        .await?;
-                        if once {
-                            return Ok(0);
-                        }
-                    }
-                    Response::Trace { record } => {
-                        let line = if jsonl {
-                            serde_json::to_string(&record)?
-                        } else {
-                            human_trace(&record)
-                        };
-                        if !print_line(&line) {
-                            return Ok(0);
-                        }
-                    }
-                    Response::Error { message, .. } => eprintln!("{message}"),
-                    _ => {}
-                }
-            }
-            Ok(0)
-        }
+        } => watch_cli(names, jsonl, events, once).await,
         AgentsCommand::Send { name, message } => {
             one_ack(&paths, Request::Send { name, message }).await
         }
@@ -135,6 +87,414 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                 other => Err(anyhow!("respuesta inesperada: {other:?}")),
             }
         }
+    }
+}
+
+/// `blazer agents watch`: follow the agents and say what is happening.
+///
+/// A watch only paints what arrives from the moment it opens, and nothing
+/// arrives while the model writes a long answer: `blazer agents watch
+/// muse-mail-e2` sat on a blank screen with the agent working (13-12, lote
+/// 229). For a person — not `--jsonl`, not `--once` — it now opens with the
+/// agent's header and the last steps of its run, goes on live, and moves one
+/// line that says what the agent is doing and for how long instead of leaving
+/// the screen empty.
+///
+/// The two machine shapes do not change, because the MCP and Claude Code read
+/// them: `--jsonl` keeps its one object per line and nothing in front, and
+/// `--once` still ends at the first stop.
+async fn watch_cli(names: Vec<String>, jsonl: bool, events: bool, once: bool) -> Result<i32> {
+    let paths = RuntimePaths::default_runtime();
+    let mut screen = (!jsonl && !once).then(|| WatchScreen::new(i18n::resolve_lang(), &names));
+
+    // The head start: who the agent is, what it is doing, and the steps it
+    // already took — and the last step of each, where the live watch has to
+    // pick up so nothing is said twice. One per agent: `seq` counts for the
+    // whole host, and a long run of one must not swallow the lines of another.
+    let mut last_seq: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut something_to_follow = names.is_empty();
+    if let Some(screen) = screen.as_mut() {
+        for name in &names {
+            let answer = host::request(
+                &paths,
+                &Request::Show {
+                    name: name.clone(),
+                    since: None,
+                },
+            )
+            .await?;
+            match answer {
+                Response::Agent {
+                    agent,
+                    events: past,
+                } => {
+                    if let Some(last) = past.iter().map(|record| record.seq).max() {
+                        last_seq.insert(agent.name.clone(), last);
+                    }
+                    let (lines, open) = screen.opening(&agent, &past);
+                    for line in lines {
+                        if !print_line(&line) {
+                            return Ok(0);
+                        }
+                    }
+                    something_to_follow |= open;
+                }
+                Response::Error { message, .. } => return Err(anyhow!(message)),
+                other => return Err(anyhow!("respuesta inesperada: {other:?}")),
+            }
+        }
+        // Every agent asked for had already ended, and the header said so:
+        // there is no stream to wait on.
+        if !something_to_follow {
+            return Ok(0);
+        }
+    }
+
+    let mut stream = host::stream_request(
+        &paths,
+        &Request::Watch {
+            names: names.clone(),
+            // A screen follows every step as it happens; a machine asked for
+            // them (or not) with its own flag.
+            events: events || screen.is_some(),
+            ack: true,
+            // A screen wants to know what the agent is doing while it does it.
+            // The lines a machine reads stay the ones it always got.
+            states: screen.is_some(),
+        },
+    )
+    .await?;
+
+    let mut incoming: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    // `next_response` reads a whole line and is not cancel-safe, so the wait is
+    // this loop's own: `read` is, and the beat that moves the live line can
+    // interrupt it without losing a byte.
+    let mut beat = tokio::time::interval(std::time::Duration::from_secs(1));
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    beat.tick().await;
+    loop {
+        let read = tokio::select! {
+            read = stream.read(&mut chunk) => read?,
+            _ = beat.tick() => {
+                if let Some(screen) = screen.as_mut() {
+                    screen.beat();
+                }
+                continue;
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        incoming.extend_from_slice(&chunk[..read]);
+        while let Some(end) = incoming.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = incoming.drain(..=end).collect();
+            let Ok(response) = serde_json::from_slice::<Response>(&line) else {
+                continue;
+            };
+            match response {
+                Response::Event { event } => {
+                    let line = if jsonl {
+                        serde_json::to_string(&event)?
+                    } else {
+                        human_stop(&event)
+                    };
+                    // Nobody reads us any more (`| head` closed the pipe):
+                    // leave quietly, and leave the stop queued for whoever asks
+                    // next instead of counting it as seen.
+                    if !say(screen.as_mut(), &line) {
+                        return Ok(0);
+                    }
+                    host::send_line(
+                        &mut *stream,
+                        &paths,
+                        &Request::AckStop {
+                            name: event.agent.clone(),
+                            seq: event.seq,
+                        },
+                    )
+                    .await?;
+                    if once {
+                        return Ok(0);
+                    }
+                }
+                Response::Trace { record } => {
+                    // The steps the header already showed are not said again.
+                    let seen = last_seq.get(&record.agent).copied().unwrap_or_default();
+                    if record.seq <= seen {
+                        continue;
+                    }
+                    last_seq.insert(record.agent.clone(), record.seq);
+                    let line = if jsonl {
+                        serde_json::to_string(&record)?
+                    } else {
+                        human_trace(&record)
+                    };
+                    if !say(screen.as_mut(), &line) {
+                        return Ok(0);
+                    }
+                }
+                Response::State { agent } => {
+                    if let Some(screen) = screen.as_mut() {
+                        screen.state(&agent);
+                    }
+                }
+                Response::Error { message, .. } => eprintln!("{message}"),
+                _ => {}
+            }
+        }
+    }
+    if let Some(screen) = screen.as_mut() {
+        screen.stop();
+    }
+    Ok(0)
+}
+
+/// How many steps of the run a watch shows before it goes on live.
+const RECENT_STEPS: usize = 10;
+
+/// The header a person reads when a watch opens, and the one line that moves
+/// while nothing arrives. Everything it says is interface text, so it follows
+/// the language of the screen.
+struct WatchScreen {
+    lang: LanguageIdentifier,
+    /// The one agent this watch follows, when there is exactly one: the live
+    /// line can then say what it is doing.
+    one: Option<String>,
+    /// What it is doing, and since when: the live line counts from here.
+    live: Option<(String, std::time::Instant)>,
+    /// How many characters the painted live line takes, to erase it.
+    painted: usize,
+    /// A line that updates itself needs a terminal. Into a file or a pipe it
+    /// would be one line per second of noise.
+    animate: bool,
+}
+
+impl WatchScreen {
+    fn new(lang: LanguageIdentifier, names: &[String]) -> Self {
+        Self {
+            lang,
+            one: (names.len() == 1).then(|| names[0].clone()),
+            live: None,
+            painted: 0,
+            animate: std::io::stdout().is_terminal(),
+        }
+    }
+
+    /// The lines a watch opens with for one agent — its header, the last steps
+    /// of its run — and whether there is anything left to follow. An agent
+    /// that had already ended is said, so the watch is not left waiting for a
+    /// stream nobody will feed.
+    fn opening(&mut self, agent: &AgentSummary, past: &[TraceRecord]) -> (Vec<String>, bool) {
+        let mut lines = self.header(agent);
+        let recent: Vec<&TraceRecord> = past.iter().rev().take(RECENT_STEPS).rev().collect();
+        if !recent.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                t(
+                    &self.lang,
+                    "agents-watch-recent",
+                    &[("count", &recent.len())],
+                )
+                .into_owned(),
+            );
+            lines.extend(recent.into_iter().map(human_trace));
+        }
+        let live = host::status_is_live(&agent.status);
+        if live {
+            if self.one.as_deref() == Some(agent.name.as_str()) {
+                self.live = Some((
+                    live_word(&self.lang, agent),
+                    std::time::Instant::now(),
+                ));
+            }
+        } else {
+            lines.push(String::new());
+            lines.push(
+                t(
+                    &self.lang,
+                    "agents-watch-finished",
+                    &[
+                        ("name", &agent.name),
+                        (
+                            "state",
+                            &state_word(&self.lang, &agent.status, agent.queued),
+                        ),
+                    ],
+                )
+                .into_owned(),
+            );
+        }
+        lines.push(String::new());
+        (lines, live)
+    }
+
+    /// The agent's own header: name, state, model, folder, context, spend, and
+    /// what it is doing now.
+    fn header(&self, agent: &AgentSummary) -> Vec<String> {
+        let field = |key: &str, value: String| {
+            format!("{:<12}{}", format!("{}:", t_simple(&self.lang, key)), value)
+        };
+        let model = match (&agent.model, &agent.provider) {
+            (Some(model), Some(provider)) => format!("{model} · {provider}"),
+            (Some(model), None) => model.clone(),
+            (None, Some(provider)) => format!("- · {provider}"),
+            (None, None) => "-".into(),
+        };
+        let context = match agent.context_window.filter(|window| *window > 0) {
+            Some(window) => {
+                let percent = agent.context_tokens.saturating_mul(100) / window;
+                t(
+                    &self.lang,
+                    "agents-watch-context-window",
+                    &[
+                        ("used", &agent.context_tokens),
+                        ("window", &window),
+                        ("percent", &percent),
+                    ],
+                )
+                .into_owned()
+            }
+            None => t(
+                &self.lang,
+                "agents-watch-context-count",
+                &[("used", &agent.context_tokens)],
+            )
+            .into_owned(),
+        };
+        let spend = agent
+            .cost_usd
+            .map(|cost| format!("${cost:.4}"))
+            .unwrap_or_else(|| "-".into());
+        let now = match agent.current.as_deref() {
+            Some(current) if !current.trim().is_empty() => current.to_string(),
+            _ => "-".into(),
+        };
+        vec![
+            field("agents-watch-name", agent.name.clone()),
+            field(
+                "agents-watch-state",
+                state_word(&self.lang, &agent.status, agent.queued),
+            ),
+            field("agents-watch-model", model),
+            field("agents-watch-folder", agent.cwd.clone()),
+            field("agents-watch-context", context),
+            field("agents-watch-spend", spend),
+            field("agents-watch-now", now),
+        ]
+    }
+
+    /// The live line at a given second: what the agent is doing and for how
+    /// long. `None` while there is nothing to count.
+    fn live_text(&self, seconds: u64) -> Option<String> {
+        let word = match &self.live {
+            Some((word, _)) => word.clone(),
+            None => t_simple(&self.lang, "agents-watch-nothing-new").into_owned(),
+        };
+        Some(
+            t(
+                &self.lang,
+                "agents-watch-live",
+                &[("word", &word), ("seconds", &seconds)],
+            )
+            .into_owned(),
+        )
+    }
+
+    /// A `state` line: the same agent, with what it is doing now. A new
+    /// activity restarts the count; the same one leaves it running.
+    fn state(&mut self, agent: &AgentSummary) {
+        if self.one.as_deref() != Some(agent.name.as_str()) {
+            return;
+        }
+        let word = live_word(&self.lang, agent);
+        match self.live.as_mut() {
+            Some((current, since)) if *current != word => {
+                *current = word;
+                *since = std::time::Instant::now();
+            }
+            Some(_) => {}
+            None => self.live = Some((word, std::time::Instant::now())),
+        }
+    }
+
+    /// Repaint the live line where it stands, without a newline.
+    fn beat(&mut self) {
+        if !self.animate {
+            return;
+        }
+        let seconds = match &self.live {
+            Some((_, since)) => since.elapsed().as_secs(),
+            None => 0,
+        };
+        // The first second says nothing the header has not said already.
+        if seconds == 0 {
+            return;
+        }
+        let Some(line) = self.live_text(seconds) else {
+            return;
+        };
+        let width = self.painted.max(line.chars().count());
+        print!("\r{line:<width$}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        self.painted = line.chars().count();
+    }
+
+    /// Take the live line off the screen, so a real line gets the row whole.
+    fn erase(&mut self) {
+        if self.painted == 0 {
+            return;
+        }
+        print!("\r{}\r", " ".repeat(self.painted));
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        self.painted = 0;
+    }
+
+    fn stop(&mut self) {
+        self.erase();
+        self.live = None;
+    }
+}
+
+/// One real line of the watch: the live one is erased first, so the two never
+/// share a row.
+fn say(screen: Option<&mut WatchScreen>, line: &str) -> bool {
+    if let Some(screen) = screen {
+        screen.erase();
+    }
+    print_line(line)
+}
+
+/// How the state of an agent is said, in the language of the screen.
+fn state_word(lang: &LanguageIdentifier, status: &str, queued: bool) -> String {
+    let key = if queued {
+        "agents-watch-state-queued"
+    } else {
+        match status {
+            "running" => "agents-watch-state-running",
+            "waiting_permission" => "agents-watch-state-permission",
+            "waiting_question" => "agents-watch-state-question",
+            "finished" => "agents-watch-state-finished",
+            "context_full" => "agents-watch-state-context",
+            "budget" => "agents-watch-state-budget",
+            "error" => "agents-watch-state-error",
+            "stopped" => "agents-watch-state-stopped",
+            "crashed" => "agents-watch-state-crashed",
+            other => return other.to_string(),
+        }
+    };
+    t_simple(lang, key).into_owned()
+}
+
+/// What the agent is doing, in the words it already uses (`current` comes from
+/// the host: «respondiendo», «herramienta edit_file»), and its state when it
+/// says nothing.
+fn live_word(lang: &LanguageIdentifier, agent: &AgentSummary) -> String {
+    match agent.current.as_deref() {
+        Some(current) if !current.trim().is_empty() => current.to_string(),
+        _ => state_word(lang, &agent.status, agent.queued),
     }
 }
 
@@ -447,6 +807,185 @@ fn truncate(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::agents_proto::RunReport;
+    use crate::tui::i18n::{lang_en, lang_es};
+
+    /// An agent of the report: running, with a model, a folder, a context and
+    /// a spend, and saying what it is doing.
+    fn a_running_agent() -> AgentSummary {
+        AgentSummary {
+            name: "muse-mail-e2".into(),
+            session_id: "908f78ca".into(),
+            status: "running".into(),
+            model: Some("mistral-large".into()),
+            provider: Some("mistral".into()),
+            cwd: "/home/persona/proyectos/mail-project/worktrees/e-confirmacion".into(),
+            mode: "auto".into(),
+            origin: "cli".into(),
+            started_at: "t".into(),
+            updated_at: "t".into(),
+            current: Some("respondiendo".into()),
+            cost_usd: Some(0.25),
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 12_000,
+            context_window: Some(128_000),
+            profile: None,
+            connection: None,
+            queued: false,
+            pending: None,
+            report: None,
+            children: Vec::new(),
+            focused: false,
+            ext: None,
+            quota_remaining: None,
+            quota_resets_at: None,
+            title: None,
+        }
+    }
+
+    fn steps(count: u64) -> Vec<TraceRecord> {
+        (1..=count)
+            .map(|seq| TraceRecord {
+                agent: "muse-mail-e2".into(),
+                seq,
+                ts: "t".into(),
+                kind: "text".into(),
+                tool: None,
+                text: format!("paso {seq}"),
+            })
+            .collect()
+    }
+
+    fn watch_screen(lang: unic_langid::LanguageIdentifier, names: &[&str]) -> WatchScreen {
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        WatchScreen::new(lang, &names)
+    }
+
+    /// 13-12 (lote 229, point 1). `blazer agents watch muse-mail-e2` stayed
+    /// blank while the model wrote a long answer: the watch only painted what
+    /// arrived from that moment. It opens with the agent's own header — name,
+    /// state, model, folder, context, spend, what it is doing — and the last
+    /// steps of the run.
+    #[test]
+    fn the_watch_opens_with_the_header_and_the_last_steps() {
+        let mut screen = watch_screen(lang_es(), &["muse-mail-e2"]);
+        let (lines, opened) = screen.opening(&a_running_agent(), &steps(25));
+        let text = lines.join("\n");
+
+        assert!(opened, "a running agent is something to follow");
+        for expected in [
+            "muse-mail-e2",
+            "trabajando",
+            "mistral-large",
+            "e-confirmacion",
+            "12000",
+            "128000",
+            "$0.2500",
+            "respondiendo",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the header must say «{expected}»: {text}"
+            );
+        }
+        assert!(
+            text.contains("últimos 10 pasos"),
+            "the steps are announced: {text}"
+        );
+        assert!(
+            text.contains("paso 25") && text.contains("paso 16"),
+            "the last ten steps are all there: {text}"
+        );
+        assert!(
+            !text.contains("paso 15") && !text.contains("paso 1\n"),
+            "the older steps are not: {text}"
+        );
+    }
+
+    /// The other half of the same silence: an agent that had already ended.
+    /// The watch says so instead of opening a stream nobody will feed.
+    #[test]
+    fn a_finished_agent_is_said_and_there_is_nothing_to_follow() {
+        let mut agent = a_running_agent();
+        agent.status = "finished".into();
+        agent.current = None;
+        let mut screen = watch_screen(lang_es(), &["muse-mail-e2"]);
+        let (lines, opened) = screen.opening(&agent, &steps(3));
+        let text = lines.join("\n");
+
+        assert!(!opened, "a finished agent is not something to follow");
+        assert!(
+            text.contains("terminado") && text.contains("ya terminó"),
+            "the watch says it already ended: {text}"
+        );
+    }
+
+    /// While nothing arrives, one line that moves: how long the agent has been
+    /// at what it is doing. `respondiendo` is what the host already calls it.
+    #[test]
+    fn the_live_line_says_what_it_is_doing_and_for_how_long() {
+        let mut screen = watch_screen(lang_es(), &["muse-mail-e2"]);
+        let _ = screen.opening(&a_running_agent(), &steps(2));
+        assert_eq!(screen.live_text(40).as_deref(), Some("respondiendo… 40 s"));
+
+        // With no `current`, the state is said in the language of the screen.
+        let mut quiet = a_running_agent();
+        quiet.current = None;
+        let mut spanish = watch_screen(lang_es(), &["muse-mail-e2"]);
+        let _ = spanish.opening(&quiet, &steps(0));
+        assert_eq!(spanish.live_text(3).as_deref(), Some("trabajando… 3 s"));
+        let mut english = watch_screen(lang_en(), &["muse-mail-e2"]);
+        let _ = english.opening(&quiet, &steps(0));
+        assert_eq!(english.live_text(3).as_deref(), Some("working… 3 s"));
+    }
+
+    /// A state line moves the live line to what the agent is doing now, so the
+    /// line never lies about a step that was left behind.
+    #[test]
+    fn a_state_line_moves_the_live_line() {
+        let mut screen = watch_screen(lang_es(), &["muse-mail-e2"]);
+        let _ = screen.opening(&a_running_agent(), &steps(1));
+        let mut agent = a_running_agent();
+        agent.current = Some("herramienta edit_file".into());
+        screen.state(&agent);
+        assert_eq!(
+            screen.live_text(5).as_deref(),
+            Some("herramienta edit_file… 5 s")
+        );
+        // Another agent's state says nothing about the one on screen.
+        agent.name = "otro".into();
+        agent.current = Some("herramienta bash".into());
+        screen.state(&agent);
+        assert_eq!(
+            screen.live_text(6).as_deref(),
+            Some("herramienta edit_file… 6 s")
+        );
+    }
+
+    /// The header is interface text: it speaks the language the person reads,
+    /// and no key is missing.
+    #[test]
+    fn the_watch_header_speaks_the_language_it_was_given() {
+        let mut agent = a_running_agent();
+        agent.current = None;
+        let mut english = watch_screen(lang_en(), &["muse-mail-e2"]);
+        let (lines, _) = english.opening(&agent, &steps(1));
+        let text = lines.join("\n");
+        for expected in ["name:", "state:", "working", "folder:", "context:", "spend:"] {
+            assert!(
+                text.contains(expected),
+                "the English header must say «{expected}»: {text}"
+            );
+        }
+        assert!(
+            !text.contains("missing"),
+            "every key of the header resolves: {text}"
+        );
+        assert!(
+            !text.contains("trabajando"),
+            "the state is not left in Spanish: {text}"
+        );
+    }
 
     #[test]
     fn a_finished_line_names_the_agent_and_the_kind() {

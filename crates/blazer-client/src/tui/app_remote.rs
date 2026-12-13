@@ -1981,10 +1981,10 @@ impl App {
                 self.abandon_active_turn();
             }
             ClientMessage::ApproveToolExecution { id, payload } => {
-                self.remote_decide_tool(&key, &id, true, payload);
+                self.remote_decide_tool(&key, &id, true, payload, None);
             }
-            ClientMessage::RejectToolExecution { id } => {
-                self.remote_decide_tool(&key, &id, false, None);
+            ClientMessage::RejectToolExecution { id, reason } => {
+                self.remote_decide_tool(&key, &id, false, None, reason);
             }
             ClientMessage::AnswerUserQuestion { id, answer, .. } => {
                 if self.remote.last_ask.get(&key) == Some(&id) {
@@ -2088,6 +2088,7 @@ impl App {
         tool_id: &str,
         approve: bool,
         payload: Option<serde_json::Value>,
+        deny_reason: Option<String>,
     ) {
         let Some(session) = self.sessions.get_mut(key) else {
             return;
@@ -2112,7 +2113,7 @@ impl App {
                 self.approve_pending_tool();
             }
         } else {
-            self.remote_deny_tool();
+            self.remote_deny_tool(deny_reason.as_deref());
         }
     }
 
@@ -2135,7 +2136,7 @@ impl App {
 
     /// `deny_pending_tool` runs detached from the borrow of what it just read,
     /// and it is async for no reason this path needs: it sends one message.
-    fn remote_deny_tool(&mut self) {
+    fn remote_deny_tool(&mut self, reason: Option<&str>) {
         let Some(session) = self.active_session_mut() else {
             return;
         };
@@ -2143,9 +2144,14 @@ impl App {
             return;
         };
         session.pending_approvals.remove(0);
+        let reason = reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_string);
         if let Some(tx) = &session.agent_host_tx {
             let _ = tx.send(HostMessage::RejectTool {
                 tool_id: approval.id.clone(),
+                reason: reason.clone(),
             });
         }
         session.denied_tool_ids.insert(approval.id.clone());
@@ -2156,6 +2162,14 @@ impl App {
                 .find(|tool| tool.id == approval.id)
             {
                 tool.status = ToolStatus::Rejected;
+                if let Some(reason) = &reason {
+                    tool.result = Some(ToolExecutionResult {
+                        success: false,
+                        output: reason.clone(),
+                        error: None,
+                        metadata: ToolMetadata::default(),
+                    });
+                }
             }
         }
         if session.pending_approvals.is_empty() {
@@ -3308,11 +3322,19 @@ mod tests {
             &key,
             ClientMessage::RejectToolExecution {
                 id: "t1".into(),
+                reason: Some("no lo toques".into()),
             },
         )
         .await;
         match host.try_recv() {
-            Ok(HostMessage::RejectTool { tool_id }) => assert_eq!(tool_id, "t1"),
+            Ok(HostMessage::RejectTool { tool_id, reason }) => {
+                assert_eq!(tool_id, "t1");
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("no lo toques"),
+                    "the web's reason travels with the rejection"
+                );
+            }
             other => panic!("{other:?}"),
         }
         assert!(app.sessions[&key]

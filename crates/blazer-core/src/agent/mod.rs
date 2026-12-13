@@ -69,8 +69,8 @@ use helpers::{
     canonical_text_response, elapsed_ms_u64, filter_native_calls_detailed, fold_subagent_result,
     is_model_internal_only_response, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
-    repair_native_pairs, split_mcp_tool_reference, string_field, strip_model_internal_blocks,
-    text_protocol_view, tool_name_field, wait_for_a_blocking_child,
+    repair_native_pairs, report_of_a_finished_turn, split_mcp_tool_reference, string_field,
+    strip_model_internal_blocks, text_protocol_view, tool_name_field, wait_for_a_blocking_child,
 };
 pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
@@ -763,6 +763,7 @@ fn allows_tool_without_host_approval_for(
                 | ToolType::SkillProposals
                 | ToolType::WriteFile
                 | ToolType::EditFile
+                | ToolType::NotebookEdit
                 | ToolType::MoveFile
                 | ToolType::CopyFile
                 | ToolType::HostCapabilities
@@ -1475,6 +1476,9 @@ fn spawn_member_monitor(
 ) {
     let _ = tokio::task::spawn(async move {
         let mut last_msg = String::new();
+        // Lote 226 — what the child wrote before its last tool call, in case
+        // the turn ended there: the report used to arrive empty.
+        let mut said_before_the_last_tool = String::new();
         let mut sequence: u64 = 1;
         // Did this child ever say how a turn ended? A channel that closes with
         // nothing in it is a child that died without a word — the shape a `?`
@@ -1487,7 +1491,10 @@ fn spawn_member_monitor(
             let completion: Option<(String, MemberOutcome)> = match &msg {
                 // A turn finished: deliver the accumulated final answer.
                 AgentMessage::ResponseComplete { .. } => {
-                    let answer = std::mem::take(&mut last_msg);
+                    let answer = report_of_a_finished_turn(
+                        &mut last_msg,
+                        &mut said_before_the_last_tool,
+                    );
                     if answer.trim().is_empty() {
                         // Nothing came back. The parent used to be told
                         // "completed", so a child that died quietly looked
@@ -1499,10 +1506,15 @@ fn spawn_member_monitor(
                 }
                 AgentMessage::Error { message } => {
                     let outcome = MemberOutcome::from_error_text(message);
-                    fold_subagent_result(&mut last_msg, &msg).map(|report| (report, outcome))
+                    fold_subagent_result(&mut last_msg, &mut said_before_the_last_tool, &msg)
+                        .map(|report| (report, outcome))
                 }
                 _ => {
-                    let _ = fold_subagent_result(&mut last_msg, &msg);
+                    let _ = fold_subagent_result(
+                        &mut last_msg,
+                        &mut said_before_the_last_tool,
+                        &msg,
+                    );
                     None
                 }
             };
@@ -1791,6 +1803,7 @@ fn write_subagent_meta_sidecar(
     agent_type: &str,
     objective: &str,
     name: &str,
+    label: Option<&str>,
     launch: Option<&crate::swarm_store::AgentLaunchSpec>,
 ) {
     let dir = subagent_dir.join(session_id);
@@ -1800,6 +1813,11 @@ fn write_subagent_meta_sidecar(
     });
     if !name.is_empty() {
         meta["name"] = serde_json::Value::String(name.to_string());
+    }
+    // La etiqueta del encargo: las palabras del coordinador, al lado del
+    // nombre. No es una dirección y nada la compara (lote 226).
+    if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
+        meta["label"] = serde_json::Value::String(label.to_string());
     }
     if let Some(launch) = launch {
         meta["launch"] = serde_json::to_value(launch).unwrap_or(serde_json::Value::Null);
@@ -2540,7 +2558,7 @@ impl Agent {
             // reaches the model as a tool result, changing the context it is
             // looping on, and the work it already did survives.
             if doom_loop {
-                return Ok(ToolApprovalDecision::Rejected);
+                return Ok(ToolApprovalDecision::Rejected { reason: None });
             }
             self.say_it_was_approved_with_nobody(tool_name, NOBODY_IS_A_CHILD)
                 .await;
@@ -2591,8 +2609,9 @@ impl Agent {
                         }
                         Some(HostMessage::RejectTool {
                             tool_id: rejected_id,
+                            reason,
                         }) if rejected_id == tool_id => {
-                            break Ok(ToolApprovalDecision::Rejected);
+                            break Ok(ToolApprovalDecision::Rejected { reason });
                         }
                         Some(HostMessage::Cancel) => {
                             self.cancel.cancel();
@@ -6218,12 +6237,21 @@ impl Agent {
             &session_id,
             args.get("name").and_then(|value| value.as_str()),
         );
+        let label = crate::subagent_name::assign_label(
+            &subagent_dir,
+            &session_id,
+            args.get("name").and_then(|value| value.as_str()),
+        );
+        // El nombre y, si el encargo tenía etiqueta, la etiqueta al lado: es
+        // como el coordinador y la persona hablan de este miembro.
+        let title = crate::subagent_name::member_title(&name, label.as_deref());
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             agent_type,
             &task,
             &name,
+            label.as_deref(),
             Some(&launch),
         );
 
@@ -6328,6 +6356,7 @@ impl Agent {
                 agent_type: agent_type.to_string(),
                 objective: task.clone(),
                 name: Some(name.clone()),
+                label: label.clone(),
             })
             .await;
 
@@ -6353,7 +6382,8 @@ impl Agent {
                         Some(member_host_tx),
                     )
                 }
-                .with_name(name.clone());
+                .with_name(name.clone())
+                .with_label(label.clone());
                 let token = handle.spawn_token.clone();
                 self.running_subagents.insert(handle);
                 token
@@ -6452,20 +6482,29 @@ impl Agent {
                 // The child was told too: its own token ends its turn, so no
                 // thread is left writing into a session nobody reads.
                 return format!(
-                    "[{name}]\nThe sub-agent was stopped with the turn. Ask again when you \
+                    "[{title}]\nThe sub-agent was stopped with the turn. Ask again when you \
                      want its answer."
                 );
             }
             let _ = runner.await;
-            if last_msg.trim().is_empty() {
-                // Nothing came back. The parent used to read "(completed with no
-                // output)" and treat the task as done.
+            let said_nothing = last_msg.trim().is_empty();
+            if said_nothing {
+                // Lote 226 — nothing came back, and the card used to read as a
+                // success: the coordinator asked again about a report nobody
+                // had written.
                 last_msg = EMPTY_TURN_REPORT.to_string();
             }
             // The coordinator talks about this agent by name; the result is
-            // where it learns it.
+            // where it learns it. An empty reply or a turn that died is a
+            // FAILED call, not a card with a tick: `tool_result_failed` reads
+            // this prefix.
+            let prefix = if said_nothing || last_msg.starts_with("sub_agent error") {
+                "Error: "
+            } else {
+                ""
+            };
             format!(
-                "[{name}]\n{last_msg}\n\n{}",
+                "{prefix}[{title}]\n{last_msg}\n\n{}",
                 subagent_policy::parent_instructions(self.plan_children_folder())
             )
         }
@@ -6863,12 +6902,15 @@ impl Agent {
             launch.api_format = api_format.to_string();
         }
         let name = self.assign_subagent_name(&subagent_dir, &session_id, None);
+        // Un reanudado conserva la etiqueta que ya tenía escrita.
+        let label = crate::subagent_name::assign_label(&subagent_dir, &session_id, None);
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             &agent_type,
             &task,
             &name,
+            label.as_deref(),
             Some(&launch),
         );
 
@@ -7006,6 +7048,7 @@ impl Agent {
                 agent_type: agent_type.to_string(),
                 objective: task.clone(),
                 name: Some(name.clone()),
+                label: label.clone(),
             })
             .await;
 
@@ -7032,7 +7075,8 @@ impl Agent {
                     Some(member_host_tx),
                 )
             }
-            .with_name(name.clone());
+            .with_name(name.clone())
+            .with_label(label.clone());
             let token = handle.spawn_token.clone();
             self.running_subagents.insert(handle);
             token
@@ -7094,7 +7138,13 @@ impl Agent {
                 }
             });
         }));
-        serde_json::json!({"session_id": session_id, "name": name, "resumed": true}).to_string()
+        serde_json::json!({
+            "session_id": session_id,
+            "name": name,
+            "label": label,
+            "resumed": true
+        })
+        .to_string()
     }
 
     // -------------------------------------------------------------------------
@@ -8033,12 +8083,20 @@ impl Agent {
             swarm_id.clone(),
         );
         let name = self.assign_subagent_name(&subagent_dir, &session_id, member.name.as_deref());
+        // La etiqueta del encargo viene ya decidida en el plan (es la palabra
+        // que propuso el coordinador); un miembro reanudado conserva la suya.
+        let label = crate::subagent_name::assign_label(
+            &subagent_dir,
+            &session_id,
+            member.label.as_deref(),
+        );
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             agent_type,
             &member.objective,
             &name,
+            label.as_deref(),
             Some(&launch),
         );
 
@@ -8136,7 +8194,8 @@ impl Agent {
                     child.cancellation_token(),
                     Some(member_host_tx),
                 ))
-                .with_name(name.clone());
+                .with_name(name.clone())
+                .with_label(label.clone());
             let token = handle.spawn_token.clone();
             let run_ended = handle.run_ended.clone();
             self.running_subagents.insert(handle);
@@ -8160,6 +8219,7 @@ impl Agent {
                 agent_type: agent_type.to_string(),
                 objective: member.objective.clone(),
                 name: Some(name.clone()),
+                label: label.clone(),
             })
             .await;
 
@@ -8314,13 +8374,21 @@ impl Agent {
         let mut plan: Vec<(String, blazer_common::tools::SwarmSpawnMember)> = Vec::new();
         for mut member in approved {
             let session_id = uuid::Uuid::new_v4().to_string();
+            // Lo que propone el coordinador es la etiqueta del encargo; el
+            // nombre que se lleva el miembro es siempre una estrella (lote 226).
+            let proposed = member.name.take();
             let name = crate::subagent_name::assign_name(
                 &subagent_dir,
                 &session_id,
-                member.name.as_deref(),
+                proposed.as_deref(),
                 |name| taken_names.contains(name),
             );
             taken_names.insert(name.to_lowercase());
+            member.label = crate::subagent_name::assign_label(
+                &subagent_dir,
+                &session_id,
+                proposed.as_deref(),
+            );
             member.name = Some(name);
             plan.push((session_id, member));
         }
@@ -8376,7 +8444,10 @@ impl Agent {
                 "session_id": session_id,
                 "agent_type": member.agent_type.as_deref().unwrap_or("execute"),
                 "objective": member.objective,
+                // El nombre y, al lado, la etiqueta del encargo: es como el
+                // coordinador llama al miembro cuando habla con él (lote 226).
                 "name": member.name,
+                "label": member.label,
                 // Lote 75 — where it runs is part of the answer: the
                 // coordinator asked for this model and can tell the person.
                 "provider": run.provider,
@@ -9765,10 +9836,18 @@ impl Agent {
                     &subagent_dir,
                     member.session_id.as_str(),
                 ) {
-                    Some(name) => format!(
-                        "{} ({short_id})",
-                        crate::subagent_name::display_name(&name)
-                    ),
+                    // El nombre y, al lado, la etiqueta del encargo: es como el
+                    // coordinador reconoce a este miembro en la lista (lote 226).
+                    Some(name) => {
+                        let label = crate::subagent_name::read_label(
+                            &subagent_dir,
+                            member.session_id.as_str(),
+                        );
+                        format!(
+                            "{} ({short_id})",
+                            crate::subagent_name::member_title(&name, label.as_deref())
+                        )
+                    }
                     None => short_id.to_string(),
                 };
                 out.push_str(&format!(
@@ -11670,8 +11749,9 @@ mod subagent_result_tests {
             AgentMessage::ResponseChunk(".".into()),
         ];
         let mut acc = String::new();
+        let mut said_before_the_last_tool = String::new();
         for m in &msgs {
-            assert!(fold_subagent_result(&mut acc, m).is_none());
+            assert!(fold_subagent_result(&mut acc, &mut said_before_the_last_tool, m).is_none());
         }
         // The old bug returned just "."; now we get the full answer.
         assert_eq!(acc, "The files are: a.txt, b.txt.");
@@ -11693,8 +11773,9 @@ mod subagent_result_tests {
             AgentMessage::ResponseChunk("Found 2 files: a.txt, b.txt.".into()),
         ];
         let mut acc = String::new();
+        let mut said_before_the_last_tool = String::new();
         for m in &msgs {
-            fold_subagent_result(&mut acc, m);
+            fold_subagent_result(&mut acc, &mut said_before_the_last_tool, m);
         }
         assert_eq!(acc, "Found 2 files: a.txt, b.txt.");
     }
@@ -11704,11 +11785,57 @@ mod subagent_result_tests {
         let mut acc = String::new();
         let r = fold_subagent_result(
             &mut acc,
+            &mut String::new(),
             &AgentMessage::Error {
                 message: "boom".into(),
             },
         );
         assert_eq!(r, Some("sub_agent error: boom".to_string()));
+    }
+
+    /// Reported 2026-12-06: a sub-agent's card came back empty with a tick on
+    /// it. The child had written its whole report, then asked for one more tool
+    /// and the turn ended there: the reset on the tool call threw the report
+    /// away, so the coordinator was handed nothing and read it as a success.
+    #[test]
+    fn a_turn_that_ends_on_a_tool_call_keeps_the_report_it_wrote() {
+        let mut report = String::new();
+        let mut said_before_the_last_tool = String::new();
+        for message in [
+            AgentMessage::ResponseChunk("Informe: 3 ficheros, 2 fallos.".into()),
+            AgentMessage::ToolRequest {
+                tool_id: "9".into(),
+                tool_name: "read_file".into(),
+                args: serde_json::json!({}),
+                requires_approval: false,
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            },
+        ] {
+            fold_subagent_result(&mut report, &mut said_before_the_last_tool, &message);
+        }
+        assert!(
+            report.trim().is_empty(),
+            "the reset itself is right: {report}"
+        );
+        let delivered = report_of_a_finished_turn(&mut report, &mut said_before_the_last_tool);
+        assert!(
+            delivered.contains("Informe: 3 ficheros, 2 fallos."),
+            "the coordinator must be handed the report the child wrote: {delivered}"
+        );
+        assert!(
+            delivered.contains(super::helpers::REPORT_BEFORE_THE_LAST_TOOL),
+            "and it must say where the text came from: {delivered}"
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_with_a_final_answer_is_delivered_unmarked() {
+        let mut report = String::from("Todo listo.");
+        let mut said_before_the_last_tool = String::from("voy a mirar");
+        let delivered = report_of_a_finished_turn(&mut report, &mut said_before_the_last_tool);
+        assert_eq!(delivered, "Todo listo.");
     }
 
     /// Reported live 2026-09-16: three members of an audit swarm were shown as
@@ -11721,6 +11848,7 @@ mod subagent_result_tests {
         let mut acc = String::new();
         let report = fold_subagent_result(
             &mut acc,
+            &mut String::new(),
             &AgentMessage::Error {
                 message: turn_paused_notice(244_800, 272_000),
             },
@@ -13019,7 +13147,7 @@ mod swarm_message_to_coordinator_tests {
             "provider refused the call: 400 model_not_found"
         ));
         let mut report = String::from("reasoning before the failure");
-        let terminal = fold_subagent_result(&mut report, &message)
+        let terminal = fold_subagent_result(&mut report, &mut String::new(), &message)
             .expect("an error ends the child's turn");
         assert!(
             terminal.contains("sub_agent error"),
@@ -13259,7 +13387,7 @@ mod swarm_message_to_coordinator_tests {
                     .wait_for_tool_approval("tool-1", "swarm_message", true)
                     .await
                     .unwrap(),
-                ToolApprovalDecision::Rejected
+                ToolApprovalDecision::Rejected { .. }
             ),
             "auto-approve must not swallow the loop guard — that is what made \
              a stuck member repeat a failing tool until swarm_close"
@@ -15437,6 +15565,60 @@ mod spawn_model_tests {
             !process_cwd.join(WRITTEN).exists(),
             "the child wrote in the folder the process runs in ({}), which belongs to no agent",
             process_cwd.display()
+        );
+    }
+
+    /// Reportado 2026-12-13: una llamada `sub_agent` bloqueante volvió como una
+    /// tarjeta con un tick y nada escrito. El hijo no tenía nada que decir —el
+    /// proveedor le contestó vacío tres veces— y la cadena vacía se entregó como
+    /// trabajo terminado. Nada dicho es un FALLO (lote 226).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocking_child_that_never_says_anything_comes_back_as_a_failure() {
+        use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
+        use blazer_common::llm::StreamEvent;
+
+        let sessions = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        // Tres respuestas vacías: el reintento del hijo y la tercera, creída.
+        let empty = || {
+            vec![StreamEvent::Done {
+                tokens_predicted: 0,
+                tokens_evaluated: 0,
+                duration_ms: 0,
+                finish_reason: None,
+            }]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![empty(), empty(), empty()]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let parent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(project.path().to_path_buf())
+            .provider_id("openai".into())
+            .model_name("gpt-5.6-sol".into())
+            .provider_catalog(catalog())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("the parent builds");
+
+        let answer = parent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "di algo",
+                "mode": "blocking",
+            }))
+            .await;
+
+        assert!(
+            answer.starts_with("Error: "),
+            "an empty report is a failed call, not a card with a tick: {answer}"
+        );
+        assert!(
+            answer.contains("without an answer"),
+            "and the coordinator has to be told what went wrong: {answer}"
         );
     }
 

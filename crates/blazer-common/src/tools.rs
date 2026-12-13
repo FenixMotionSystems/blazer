@@ -68,6 +68,10 @@ pub enum ToolType {
     /// Safer than WriteFile: only changes what's specified.
     EditFile,
 
+    /// Replace, insert or delete one cell of a Jupyter notebook (`.ipynb`)
+    /// without rewriting the JSON around it. A file write, in every mode.
+    NotebookEdit,
+
     /// List directory contents with name, size, modified date, and file/dir type.
     /// Read-only, safe to auto-execute.
     ListDir,
@@ -546,6 +550,7 @@ impl ToolType {
             Self::ReadFile => "read_file",
             Self::WriteFile => "write_file",
             Self::EditFile => "edit_file",
+            Self::NotebookEdit => "notebook_edit",
             Self::ListDir => "list_dir",
             Self::MoveFile => "move_file",
             Self::CopyFile => "copy_file",
@@ -686,6 +691,7 @@ impl ToolType {
             "read_file" | "read" | "Read" | "ReadFile" => Some(Self::ReadFile),
             "write_file" | "write" | "Write" | "WriteFile" => Some(Self::WriteFile),
             "edit_file" | "edit" | "Edit" | "EditFile" => Some(Self::EditFile),
+            "notebook_edit" | "NotebookEdit" | "notebook" => Some(Self::NotebookEdit),
             "list_dir" | "ls" | "ListDir" | "ListDirectory" => Some(Self::ListDir),
             "move_file" | "mv" | "rename" | "MoveFile" => Some(Self::MoveFile),
             "copy_file" | "cp" | "CopyFile" => Some(Self::CopyFile),
@@ -856,6 +862,9 @@ impl ToolType {
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => {
                 "Edit a file by replacing old_string with new_string (old_string must match exactly one place — add surrounding context to disambiguate, or replace_all)"
+            }
+            Self::NotebookEdit => {
+                "Change one cell of a Jupyter notebook (.ipynb): replace its source, insert a cell after it, or delete it. Use this and never edit_file or write_file for anything inside a .ipynb — a string replacement breaks the notebook's JSON. read_file shows a notebook cell by cell with the id of each cell, and cell_id is that id (or cell-1, cell-2… in a notebook from before nbformat 4.5). Replacing the source of a code cell empties its outputs and its execution count, which no longer describe it. Everything else in the file — the other cells, their outputs, the metadata, the formatting — is left exactly as it was."
             }
             Self::ListDir => "List directory contents with name, size, modified date, and type",
             Self::MoveFile => "Move or rename a file or directory (src → dst)",
@@ -1059,6 +1068,7 @@ impl ToolType {
             Self::ReadFile => "📄",
             Self::WriteFile => "📃",
             Self::EditFile => "📝",
+            Self::NotebookEdit => "📓",
             Self::ListDir => "📂",
             Self::MoveFile => "📦",
             Self::CopyFile => "📋",
@@ -1264,6 +1274,7 @@ impl ToolType {
             self,
             Self::WriteFile
                 | Self::EditFile
+                | Self::NotebookEdit
                 | Self::MoveFile
                 | Self::CopyFile
                 | Self::StorageWrite
@@ -1437,6 +1448,7 @@ impl ToolType {
             Self::ReadFile,
             Self::WriteFile,
             Self::EditFile,
+            Self::NotebookEdit,
             Self::ListDir,
             Self::MoveFile,
             Self::CopyFile,
@@ -1634,6 +1646,36 @@ impl ToolType {
                     }
                 },
                 "required": ["path", "old_string", "new_string"]
+            }),
+
+            Self::NotebookEdit => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the .ipynb notebook"
+                    },
+                    "cell_id": {
+                        "type": "string",
+                        "description": "The cell to act on: its id as read_file printed it, or cell-1, cell-2… (the position) in a notebook from before nbformat 4.5. Required for replace and delete; in insert, the new cell goes after this one, and leaving it out inserts at the beginning."
+                    },
+                    "new_source": {
+                        "type": "string",
+                        "description": "The cell's new source, verbatim (no line numbers, no escaping). Required for replace and insert; ignored by delete."
+                    },
+                    "cell_type": {
+                        "type": "string",
+                        "enum": ["code", "markdown"],
+                        "description": "The type of the cell to insert. Required by insert and only for it."
+                    },
+                    "edit_mode": {
+                        "type": "string",
+                        "enum": ["replace", "insert", "delete"],
+                        "description": "replace (default) changes the source of cell_id, insert adds a new cell after it, delete removes it.",
+                        "default": "replace"
+                    }
+                },
+                "required": ["path"]
             }),
 
             Self::Grep | Self::Search => serde_json::json!({
@@ -4186,6 +4228,23 @@ impl ToolType {
                     { "path": "src/main.rs", "old_string": "    let x = 1;\n    return x;", "new_string": "    let x = 2;\n    return x;" }
                 ]
             }),
+            Self::NotebookEdit => serde_json::json!({
+                "summary": "Change one cell of a Jupyter notebook without touching the rest of the file.",
+                "whenToUse": [
+                    "Any change to a .ipynb: a line of code, a markdown cell, a new cell a step further, a cell that has to go.",
+                    "You have read the notebook with read_file and know the id of the cell."
+                ],
+                "avoidWhen": [
+                    "The file is not a notebook; use edit_file or write_file.",
+                    "You are authoring a notebook from nothing; write_file takes the whole file."
+                ],
+                "disambiguation": "A code cell whose source is replaced loses its outputs and its execution count: they described the code that is gone. The other cells, their outputs and the notebook's formatting are left byte for byte as they were.",
+                "examples": [
+                    { "path": "ensayo.ipynb", "cell_id": "entrena", "new_source": "train(model, epochs=5)" },
+                    { "path": "ensayo.ipynb", "cell_id": "entrena", "cell_type": "code", "new_source": "print(loss)", "edit_mode": "insert" },
+                    { "path": "ensayo.ipynb", "cell_id": "cell-3", "edit_mode": "delete" }
+                ]
+            }),
             Self::ListDir => serde_json::json!({
                 "summary": "Inspect directory contents before editing or generating files.",
                 "whenToUse": [
@@ -4672,6 +4731,7 @@ impl ToolType {
             Self::ReadFile => "path: str, offset?: int, limit?: int",
             Self::WriteFile => "path: str, content: str",
             Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool",
+            Self::NotebookEdit => "path: str, cell_id?: str, new_source?: str, cell_type?: code|markdown, edit_mode?: replace|insert|delete",
             Self::Grep | Self::Search => "pattern: str, path?: str, glob?: str",
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
@@ -4811,6 +4871,7 @@ impl ToolType {
             Self::ReadFile => "path: str, offset?: int, limit?: int=250",
             Self::WriteFile => "path: str, content: str",
             Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool",
+            Self::NotebookEdit => "path: str, cell_id?: str, new_source?: str, cell_type?: code|markdown, edit_mode?: replace|insert|delete",
             Self::Grep | Self::Search => {
                 "pattern: str, path?: str, glob?: str, case_sensitive?: bool"
             }
@@ -4967,6 +5028,7 @@ impl ToolType {
             Self::ReadFile
                 | Self::WriteFile
                 | Self::EditFile
+                | Self::NotebookEdit
                 | Self::ListDir
                 | Self::MoveFile
                 | Self::CopyFile
@@ -5330,6 +5392,10 @@ pub struct SwarmSpawnMember {
     /// (or assigns one) and persists it, so every surface calls the agent the
     /// same thing.
     pub name: Option<String>,
+    /// Las palabras con las que el coordinador encargó este trabajo. El nombre
+    /// del miembro es siempre una estrella del fichero; esto se lee al lado —
+    /// «Vega · persistencia» (lote 226).
+    pub label: Option<String>,
     pub workspace: Option<String>,
     pub agent_type: Option<String>,
     pub profile: Option<String>,
@@ -5372,6 +5438,7 @@ pub fn parse_swarm_spawn_members(
         Ok(SwarmSpawnMember {
             objective,
             name: string_field("name"),
+            label: None,
             workspace: string_field("workspace"),
             agent_type: string_field("agent_type"),
             profile: string_field("profile"),
@@ -5509,6 +5576,7 @@ pub const AGENT_TOOL_FAMILIES: &[AgentToolFamily] = &[
             ToolType::ReadFile,
             ToolType::WriteFile,
             ToolType::EditFile,
+            ToolType::NotebookEdit,
             ToolType::ListDir,
             ToolType::Grep,
             ToolType::Glob,

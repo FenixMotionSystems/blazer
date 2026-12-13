@@ -202,13 +202,19 @@ impl Agent {
                         .await;
                     return outcome;
                 }
-                Ok(ToolApprovalDecision::Rejected) => {
+                Ok(ToolApprovalDecision::Rejected { reason: person_reason }) => {
                     // Lote 168 — when the card was the reviewer's block, a «no»
-                    // answers with the reviewer's own words.
-                    let reason = gate
-                        .review_refusal
-                        .clone()
-                        .unwrap_or_else(|| "the person rejected this call".to_string());
+                    // answers with the reviewer's own words. Lote 226 — a «no»
+                    // with the person's own reason answers with that reason,
+                    // inside the call's result.
+                    let reason = gate.review_refusal.clone().unwrap_or_else(|| {
+                        match person_reason.filter(|reason| !reason.trim().is_empty()) {
+                            Some(reason) => {
+                                format!("Rejected by the person: {}", reason.trim())
+                            }
+                            None => "the person rejected this call".to_string(),
+                        }
+                    });
                     self.announce_script_call(script_tool_id, tool_id, &call.name, &Err(reason.clone()))
                         .await;
                     return Err(reason);

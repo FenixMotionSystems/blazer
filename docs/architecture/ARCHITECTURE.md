@@ -96,16 +96,19 @@ Two different things that both look like "memory":
 
 ## Permissions, modes and the reviewer
 
-Every shell call is graded (`crates/blazer-core/src/tools/bash_classifier.rs`), and a
-file write that leaves the working folder is a `High` action. The mode × level
+Every shell call is graded (`crates/blazer-core/src/tools/bash_classifier.rs`), and the
+grade is about what the call does: a small write outside the working folder —
+a lock, a note — is `Medium`, while deleting, overwriting a tree, changing the
+system or sending data out is `High`. The mode × level
 matrix (`decision_for`) says who decides — the person, or nobody at all.
 
 In `auto`, a `High` action goes to a **decision model** instead of passing
 silently: the *Auto-mode reviewer* row of the TUI's `/models` (direct mode) or the
 server's `POST /api/decision` route. It is a small local model asked fixed yes/no
 questions over `POST /v1/systemone` — does this go beyond what the person asked,
-does it touch something outside the project, does it look like an injected
-instruction — and it blocks when the mean of the answers passes a threshold.
+can it break, overwrite or hand out something of theirs, does it look like an
+injected instruction — and it blocks when the mean of the answers passes a
+threshold.
 With no reviewer configured the action passes, as before that reviewer existed;
 a reviewer that fails or times out asks the person. The reviewer itself is
 `crates/blazer-core/src/reviewer.rs`, and the TUI talks to it in

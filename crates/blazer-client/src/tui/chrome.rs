@@ -820,7 +820,7 @@ fn tool_status_label(tool_name: &str, app: &App) -> String {
         // Filesystem
         "read_file" => "tool-reading",
         "write_file" => "tool-writing",
-        "edit_file" => "tool-editing",
+        "edit_file" | "notebook_edit" => "tool-editing",
         "list_dir" => "tool-listing",
         "copy_file" | "move_file" => "tool-moving",
         // Search
@@ -1588,6 +1588,84 @@ mod narrow_header_tests {
             .collect();
         assert!(screen.contains("$0.0086"), "{screen}");
         assert!(!screen.contains("5h"), "another account's window: {screen}");
+    }
+
+    /// A child on another provider announces its own account's windows, and the
+    /// bar used to paint them beside the pair on screen because the child's
+    /// panel has no provider of its own: on 13-12 a ChatGPT sub-agent's
+    /// `5h 67%` appeared next to a Muse Ember turn on OpenRouter (lote 226).
+    /// The account a child spends is not the account of the pair on screen.
+    #[test]
+    fn a_subagents_windows_do_not_speak_for_the_pair_on_screen() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.active_session_mut().unwrap().provider_id = Some("openrouter".into());
+        app.active_session_mut().unwrap().model = Some("muse-ember-1.1:free".into());
+        let parent = app.active_session_id.clone().unwrap();
+        let mut child = crate::tui::session_state::TuiSessionState::new("child-1".into());
+        child.is_subagent = true;
+        child.parent_session_id = Some(parent);
+        app.sessions.insert("child-1".into(), child);
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0,
+            calls: 3,
+            ..Default::default()
+        });
+
+        // The child answers for a ChatGPT account: its 5h window is not the
+        // meter of an OpenRouter turn.
+        app.handle_session_agent_message(
+            "child-1",
+            blazer_core::AgentMessage::UsageWindows(vec![blazer_common::usage::UsageWindow {
+                label: "5h".to_string(),
+                used_percent: 67.0,
+                window_minutes: 300,
+                resets_at_unix: None,
+            }]),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(140, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            !screen.contains("5h"),
+            "a child's account is not the pair on screen: {screen}"
+        );
+
+        // The pair on screen announcing its own windows: those are the figure.
+        let parent = app.active_session_id.clone().unwrap();
+        app.handle_session_agent_message(
+            &parent,
+            blazer_core::AgentMessage::UsageWindows(vec![blazer_common::usage::UsageWindow {
+                label: "5h".to_string(),
+                used_percent: 67.0,
+                window_minutes: 300,
+                resets_at_unix: None,
+            }]),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(140, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("5h"),
+            "the pair's own windows are still painted: {screen}"
+        );
     }
 
     /// A metered provider keeps its price: two instruments, two currencies.

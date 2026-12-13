@@ -163,9 +163,12 @@ A conversation starts in **`auto`**, the mode the terminal calls by that name
 ([`permissions.md`](permissions.md)), and it starts there every time: a new chat
 takes nothing from the one that was open before (11-12). The chat's tools run
 inside the runner's jail, so a write there does not ask — the sandbox is the
-containment — while a write that leaves the session's workspace is a `High`
-action and still goes to the reviewer, or to you when the server has none. The
-chip in the composer shows the mode and changes it; `/mode` does the same from
+containment — and since 13-12-2026 a small write that leaves the session's
+workspace does not ask either, because the grade is about what the call does and
+not about the folder (`Medium`). What still does: a delete, a move that takes a
+file away from outside, and anything else `High`, which goes to the reviewer —
+or to you when the server has none.
+The chip in the composer shows the mode and changes it; `/mode` does the same from
 the keyboard, and Settings → Permissions repeats it. What you pick is saved with
 that conversation, so reopening it brings its own mode back. A mode saved in a
 project's agent file is only the default for a turn that names none: what you
@@ -178,7 +181,9 @@ The web chat is a **chatbot with a sandbox**, not a coding agent. It runs in
 `workload = chat` (`available_host_tools_json` in `host_capabilities.rs`):
 
 - **Files** only inside its own session workspace: `repo/`, `artifacts/`,
-  `scratch/` and `logs/`, enforced by `HostPathPolicy`.
+  `scratch/` and `logs/`, enforced by `HostPathPolicy`. A Jupyter notebook
+  (`.ipynb`) is read cell by cell and changed only with `notebook_edit`; its
+  card shows the cell and its code as a diff.
 - **Commands** only through `workspace_exec`, which runs in `blazer-runner`'s
   bubblewrap jail. There is no `Bash` and no `Git` in the list.
 - **The server's integrations**: web search and fetch, YouTube, storage,

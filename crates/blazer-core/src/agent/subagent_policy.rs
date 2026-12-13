@@ -307,8 +307,14 @@ pub fn allowed_without_asking(
         ToolType::Bash => level
             .map(|level| *level <= RiskLevel::Medium)
             .unwrap_or(true),
+        // Lote 226 — a git order is graded like the shell command it is (read
+        // = Safe, a write in its own folder = Low, anything leaving the
+        // project = High), so a child can look at its own worktree without a
+        // reviewer reading «git status» as an action outside its brief.
+        ToolType::Git => level.is_some_and(|level| *level <= RiskLevel::Medium),
         ToolType::WriteFile
         | ToolType::EditFile
+        | ToolType::NotebookEdit
         | ToolType::MoveFile
         | ToolType::CopyFile => !writes_outside_workspace,
         other => ALLOWANCES.iter().any(|row| row.tools.contains(other)),
@@ -534,7 +540,11 @@ pub fn outside_the_plans_folder(plans_dir: &Path) -> String {
 /// where they write (`execute_plan_tool`).
 pub fn writes(tool_type: &ToolType, bash_level: Option<&RiskLevel>) -> bool {
     match tool_type {
-        ToolType::WriteFile | ToolType::EditFile | ToolType::MoveFile | ToolType::CopyFile => true,
+        ToolType::WriteFile
+        | ToolType::EditFile
+        | ToolType::NotebookEdit
+        | ToolType::MoveFile
+        | ToolType::CopyFile => true,
         // Only the `Safe` row of the classifier looks without writing.
         ToolType::Bash => !matches!(bash_level, Some(RiskLevel::Safe)),
         _ => false,
@@ -701,6 +711,59 @@ mod tests {
             false,
         );
         assert_eq!(critical, Verdict::Refuse(Refusal::Critical));
+    }
+
+    /// Lote 226 — what a child's `git` tool is judged by. The tool carries no
+    /// risk level of its own, so every call — `git status --short` included —
+    /// went to the reviewer as an off-the-list action, and on 13-12 the
+    /// reviewer blocked a plain `git status` inside a worktree: the child had
+    /// no way to look at its own branch, and its report said so. A git order
+    /// that only reads is `Safe` and a commit in its own work folder is the
+    /// same `Low` write as any other, which is what the grade now says.
+    #[test]
+    fn a_git_order_that_only_reads_is_on_the_childs_list() {
+        let reading = verdict(
+            &ToolType::Git,
+            Some(&RiskLevel::Safe),
+            false,
+            Some(&PermissionMode::BypassPermissions),
+            false,
+        );
+        assert_eq!(
+            reading,
+            Verdict::Pass,
+            "reading git never goes to the reviewer"
+        );
+        let committing = verdict(
+            &ToolType::Git,
+            Some(&RiskLevel::Low),
+            false,
+            Some(&PermissionMode::BypassPermissions),
+            false,
+        );
+        assert_eq!(
+            committing,
+            Verdict::Pass,
+            "a commit inside the child's own worktree is a write inside the project"
+        );
+        // A git order that leaves the project is still the reviewer's, and one
+        // nobody graded keeps the answer it had.
+        let outside = verdict(
+            &ToolType::Git,
+            Some(&RiskLevel::High),
+            false,
+            Some(&PermissionMode::BypassPermissions),
+            false,
+        );
+        assert_eq!(outside, Verdict::Review);
+        let ungraded = verdict(
+            &ToolType::Git,
+            None,
+            false,
+            Some(&PermissionMode::Ask),
+            false,
+        );
+        assert_eq!(ungraded, Verdict::Review);
     }
 
     /// Lote 75, tarea 4 — a `plan` parent keeps its own answer: the plan

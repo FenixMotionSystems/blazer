@@ -49,6 +49,9 @@ pub struct MemberHandle {
     /// Chosen at birth and persisted in its `agent.json`; empty only for a
     /// handle built without one (tests, or a pre-name resume).
     pub name: String,
+    /// Las palabras con las que el coordinador encargó el trabajo, para leerlas
+    /// al lado del nombre. No es una dirección (lote 226).
+    pub label: String,
     pub agent_type: String,
     pub objective: String,
     pub status: MemberStatus,
@@ -94,6 +97,7 @@ impl MemberHandle {
         Self {
             session_id: session_id.to_string(),
             name: String::new(),
+            label: String::new(),
             agent_type: agent_type.to_string(),
             objective: objective.to_string(),
             status: MemberStatus::Running,
@@ -111,6 +115,13 @@ impl MemberHandle {
     /// Give the handle the name its agent was born with.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// Give the handle the label of the job it was given, so panels and tool
+    /// results can read «Vega · persistencia».
+    pub fn with_label(mut self, label: Option<impl Into<String>>) -> Self {
+        self.label = label.map(Into::into).unwrap_or_default();
         self
     }
 
@@ -470,6 +481,30 @@ impl SwarmRegistry {
             }
             _ => {}
         }
+        // Then the label of the job, which is how the coordinator named the
+        // work it gave out («persistencia»). Two members may share it — it is a
+        // description, not an address — so only an unambiguous one resolves.
+        let by_label: Vec<&str> = members
+            .values()
+            .filter(|member| !member.label.is_empty() && member.label.eq_ignore_ascii_case(id))
+            .map(|member| member.session_id.as_str())
+            .collect();
+        match by_label.len() {
+            1 => return Ok(by_label[0].to_string()),
+            n if n > 1 => {
+                return Err(format!(
+                    "ambiguous label '{id}' — {} members carry it: {}",
+                    n,
+                    by_label
+                        .iter()
+                        .take(10)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+            _ => {}
+        }
         // Unique prefix: collect all members whose id starts with the input.
         let matches: Vec<&str> = members
             .keys()
@@ -745,6 +780,44 @@ mod tests {
         );
         // The uuid and its prefix keep working.
         assert_eq!(reg.resolve_member_id("n1").unwrap(), "n1");
+    }
+
+    /// La etiqueta del encargo encuentra al miembro mientras no sea ambigua:
+    /// es lo que el coordinador escribió al encargar el trabajo, y las
+    /// herramientas que toman un nombre tienen que aceptarlo (lote 226).
+    #[test]
+    fn a_label_finds_the_member_but_an_ambiguous_one_does_not() {
+        let reg = SwarmRegistry::new();
+        for (id, name, label) in [
+            ("n1", "vega", Some("persistencia")),
+            ("n2", "rigel", Some("correo")),
+            ("n3", "atlas", Some("correo")),
+        ] {
+            reg.insert(
+                MemberHandle::new_subagent(
+                    id,
+                    "execute",
+                    "task",
+                    dummy_tx(),
+                    CancellationToken::new(),
+                    None,
+                )
+                .with_name(name)
+                .with_label(label),
+            );
+        }
+        assert_eq!(
+            reg.resolve_member_id("persistencia")
+                .expect("the label resolves"),
+            "n1"
+        );
+        let refused = reg
+            .resolve_member_id("correo")
+            .expect_err("two members carry that label");
+        assert!(refused.contains("ambiguous label"), "{refused}");
+        assert!(refused.contains("n2") && refused.contains("n3"), "{refused}");
+        // El nombre sigue mandando sobre la etiqueta de otro.
+        assert_eq!(reg.resolve_member_id("rigel").unwrap(), "n2");
     }
 
     #[test]

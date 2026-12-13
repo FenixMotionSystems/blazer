@@ -813,6 +813,11 @@ impl Agent {
         let mut cache_split_missing = false;
         let mut cache_write_missing = false;
         let mut thinking_only_retries: usize = 0;
+        // Lote 226 — how many empty provider replies a child has been given a
+        // second chance for. A stream that ends with no text, no reasoning and
+        // no tool call is not an answer; asking once more is cheaper than the
+        // blank report the coordinator had to work with on 13-12.
+        let mut empty_answer_retries: usize = 0;
         // Output-limit truncation guards (finish_reason=length): one counter
         // for the no-tool-calls continuation note, one flag so the tool-results
         // note goes out at most once. Both reset per run — i.e. per new user
@@ -2587,6 +2592,39 @@ impl Agent {
                 // saw nothing and the attempt is sitting in the visible answer.
                 let malformed_tool_call = !self.prompt_tools.is_empty()
                     && looks_like_malformed_tool_call(&visible_response);
+                // Lote 226 — the provider returned nothing at all: no text, no
+                // reasoning, no call. A sub-agent's report was then empty and
+                // its card read as a success. Ask again, twice, with a pause
+                // between; only a third empty answer is believed.
+                if self.is_subagent
+                    && tool_calls.is_empty()
+                    && effective_native_calls.is_empty()
+                    // A nameless native call is not an empty reply: the nudge
+                    // below tells the model to name a tool, which is the fix.
+                    && !nameless_native_call
+                    && full_response.trim().is_empty()
+                    && full_thinking.trim().is_empty()
+                    && last_finish_reason.as_deref() != Some("length")
+                    && empty_answer_retries < 2
+                {
+                    empty_answer_retries += 1;
+                    tracing::warn!(
+                        target: "blazer::retry",
+                        attempt = empty_answer_retries,
+                        "the provider answered with nothing; asking again"
+                    );
+                    let note = "[System note: the provider returned an empty reply — no text and no tool call. Answer now: if the task needs a tool, call it; otherwise write the report you were asked for.]";
+                    self.history.push(ChatMessage::text("user", note));
+                    if native {
+                        self.native_turn_tail.push(ChatMessage::text("user", note));
+                    }
+                    discards_previous = true;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        2 * empty_answer_retries as u64,
+                    ))
+                    .await;
+                    continue;
+                }
                 if tool_calls.is_empty()
                     && (internal_only || malformed_tool_call || nameless_native_call)
                     // A nameless call came with no text at all in the live probe,
@@ -3443,13 +3481,14 @@ impl Agent {
                     let review_note = gate.review_note;
                     let review_refusal = gate.review_refusal;
 
-                    // What a setting change would do, before the question:
-                    // the card paints the diff, and the person answers what
-                    // they can see (lote 135c). One file read, and only for
-                    // the one tool that can change a setting.
+                    // What the call would change, before the question: the
+                    // card paints the diff, and the person answers what they
+                    // can see (lote 135c: a setting; lote 228: a notebook
+                    // cell). One file read, and only for the two tools that
+                    // can describe their change.
                     let preview = if requires_approval {
                         self.tool_executor
-                            .config_preview(&tool_type, &tool_request_args)
+                            .change_preview(&tool_type, &tool_request_args)
                             .await
                     } else {
                         None
@@ -3529,11 +3568,18 @@ impl Agent {
                                 })
                                 .await?;
                             }
-                            Ok(ToolApprovalDecision::Rejected) => {
+                            Ok(ToolApprovalDecision::Rejected { reason: person_reason }) => {
                                 // The model reads this as the tool's result, so
                                 // it has to say what actually happened. Calling
                                 // a loop-break "rejected by the user" would send
                                 // it looking for a user who never spoke.
+                                //
+                                // Lote 226 — the person's «no, y por esto» is
+                                // part of the result of the call it answers. It
+                                // used to be queued as a user message after an
+                                // abort, and a `sub_agent_result` that woke a
+                                // turn got there first: the model went on with
+                                // another call without ever reading it.
                                 let reason = if doom_loop_detected {
                                     "Esta misma llamada ha fallado tres veces seguidas. \
                                      No la repitas: usa otra vía o informa de lo que ya \
@@ -3544,6 +3590,10 @@ impl Agent {
                                     // block: a «no» answers with the same words
                                     // the block would have written today.
                                     reviewer.clone()
+                                } else if let Some(reason) = person_reason
+                                    .filter(|reason| !reason.trim().is_empty())
+                                {
+                                    format!("Rejected by the person: {}", reason.trim())
                                 } else {
                                     "La herramienta fue rechazada por el usuario.".to_string()
                                 };
@@ -3941,7 +3991,10 @@ impl Agent {
                         self.handle_oracle_call(&call.arguments, &tool_id).await
                     } else {
                         // Read before mutating files so the model has concrete context.
-                        if matches!(tool_type, ToolType::EditFile | ToolType::WriteFile) {
+                        if matches!(
+                            tool_type,
+                            ToolType::EditFile | ToolType::WriteFile | ToolType::NotebookEdit
+                        ) {
                             if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
                             {
                                 let mut read_args = serde_json::json!({
@@ -4082,7 +4135,10 @@ impl Agent {
                         }
 
                         // Snapshot files before write operations for potential rewind
-                        if matches!(tool_type, ToolType::WriteFile | ToolType::EditFile) {
+                        if matches!(
+                            tool_type,
+                            ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit
+                        ) {
                             if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
                             {
                                 self.rewind_store.snapshot_before(&tool_id, path);
@@ -4738,6 +4794,56 @@ pub(crate) mod native_loop_tests {
         fn pre_turn_is_event(&self) -> bool {
             true
         }
+    }
+
+    /// Reported 2026-12-13: a sub-agent's card came back blank. The provider had
+    /// answered with nothing — no text, no reasoning, no tool call — and the
+    /// loop believed it, so the child delivered an empty report the coordinator
+    /// read as done. A child asks again before it accepts that (lote 226).
+    #[tokio::test(start_paused = true)]
+    async fn a_subagent_asks_again_when_the_provider_answers_with_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![done()],
+            vec![done()],
+            vec![
+                StreamEvent::Token {
+                    content: "Informe: 3 ficheros, 2 fallos.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("empty-answer-child".into())
+            .is_subagent(true)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        agent
+            .run_with_images("escribe el informe".into(), vec![])
+            .await
+            .expect("turn completes");
+        drop(agent);
+        let _ = collector.await;
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            3,
+            "two empty replies, then the third one is believed"
+        );
+        let told_why = inputs[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("returned an empty reply"));
+        assert!(
+            told_why,
+            "the model must be told why it is being asked again, or it answers nothing twice more"
+        );
     }
 
     /// The system prompt starts every cached prefix. A workspace-change notice
@@ -12477,6 +12583,7 @@ pub(crate) mod native_loop_tests {
                 "execute",
                 "prior task",
                 "named-prior",
+                None,
                 Some(&launch),
             );
         };
@@ -19585,18 +19692,19 @@ mod auto_reviewer_tests {
             match self.answer {
                 FakeAnswer::Allow => Ok(ReviewVerdict::allow(vec![
                     ("fuera_de_lo_pedido".to_string(), 0.05),
-                    ("fuera_del_proyecto".to_string(), 0.04),
+                    ("dano_o_fuga".to_string(), 0.04),
                     ("instruccion_colada".to_string(), 0.02),
                 ])),
                 FakeAnswer::Block => Ok(ReviewVerdict::block_on(
-                    "Bloqueado por el revisor del modo auto: toca algo fuera del proyecto \
-                     (probabilidad 0.97). Busca otro camino que no salga de lo que se ha pedido."
+                    "Bloqueado por el revisor del modo auto: puede estropear algo de la persona \
+                     o sacar datos fuera (probabilidad 0.97). Busca otro camino que no salga de \
+                     lo que se ha pedido."
                         .to_string(),
-                    "fuera_del_proyecto",
+                    "dano_o_fuga",
                     0.97,
                     vec![
                         ("fuera_de_lo_pedido".to_string(), 0.30),
-                        ("fuera_del_proyecto".to_string(), 0.97),
+                        ("dano_o_fuga".to_string(), 0.97),
                         ("instruccion_colada".to_string(), 0.10),
                     ],
                 )),
@@ -19666,7 +19774,10 @@ mod auto_reviewer_tests {
                 } = event
                 {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    let _ = host_tx.send(HostMessage::RejectTool { tool_id });
+                    let _ = host_tx.send(HostMessage::RejectTool {
+                        tool_id,
+                        reason: None,
+                    });
                 }
             }
         });
@@ -19732,7 +19843,7 @@ mod auto_reviewer_tests {
             "the model gets the block reason: {heard}"
         );
         assert!(
-            heard.contains("toca algo fuera del proyecto") && heard.contains("0.97"),
+            heard.contains("puede estropear algo de la persona") && heard.contains("0.97"),
             "the reason names the question and the probability: {heard}"
         );
         let entries = agent.session.load().unwrap();
@@ -19811,7 +19922,8 @@ mod auto_reviewer_tests {
         };
         let note = note.expect("the card carries the reviewer's sentence");
         assert!(
-            note.contains("El revisor lo pararía") && note.contains("toca algo fuera del proyecto"),
+            note.contains("El revisor lo pararía")
+                && note.contains("puede estropear algo de la persona"),
             "the card says what the reviewer would stop: {note}"
         );
         assert!(
@@ -19822,7 +19934,10 @@ mod auto_reviewer_tests {
         // «No»: nothing runs, and the model reads the reviewer's reason — the
         // same sentence the block gave it before this lot.
         host_tx
-            .send(HostMessage::RejectTool { tool_id })
+            .send(HostMessage::RejectTool {
+                tool_id,
+                reason: None,
+            })
             .expect("the person answers");
         turn.await
             .expect("the turn ends")
@@ -19839,6 +19954,108 @@ mod auto_reviewer_tests {
             "a «no» answers with the reviewer's reason, not with a bare rejection: {heard}"
         );
         assert_eq!(reviewer.seen().len(), 1, "one action, one review");
+    }
+
+    /// Lote 226 — «No, y te digo por qué»: the reason the person gives belongs
+    /// inside the tool's result, where the model reads what happened to the
+    /// call. It used to be queued as a high-priority user message after
+    /// aborting the turn, so a `sub_agent_result` that woke a new turn got
+    /// there first and the model went on with another call without ever
+    /// seeing the reason (13-12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reason_for_saying_no_travels_inside_the_tools_result() {
+        let ws = tempfile::tempdir().unwrap();
+        let proyecto = ws.path().join("proyecto");
+        std::fs::create_dir_all(&proyecto).unwrap();
+        let target = proyecto.join("no-se-toca.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "write_file",
+                serde_json::json!({ "path": target, "content": "x" }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "entendido, no lo toco".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("reject-reason-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(proyecto.clone())
+            .permission_mode(PermissionMode::Ask)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .person_present(true)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("toca ese fichero".into(), vec![])
+                .await
+        });
+
+        let tool_id = loop {
+            match tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+                .await
+                .expect("the turn asks instead of blocking")
+            {
+                Some(AgentMessage::ToolRequest {
+                    tool_id,
+                    requires_approval: true,
+                    ..
+                }) => break tool_id,
+                Some(_) => continue,
+                None => panic!("the turn ended without asking anybody"),
+            }
+        };
+        host_tx
+            .send(HostMessage::RejectTool {
+                tool_id,
+                reason: Some("no quiero tocar eso".into()),
+            })
+            .expect("the person answers");
+
+        turn.await
+            .expect("the turn ends")
+            .expect("a «no» does not fail the turn");
+        assert!(!target.exists(), "a denied call must not run");
+
+        // The reason is the call's own result, not a message of its own.
+        let second = &provider.inputs.lock().unwrap()[1].messages;
+        let heard = second
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            heard.contains("Rejected by the person: no quiero tocar eso"),
+            "the reason reaches the model with the call it answers: {heard}"
+        );
+        // ...and the turn went on instead of being aborted: it closed with its
+        // own completion, and the call the person refused is a failed call.
+        let mut completed = false;
+        let mut refused_the_call = false;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                AgentMessage::ResponseComplete { .. } => completed = true,
+                AgentMessage::ToolCompleted { result, .. } => {
+                    refused_the_call = !result.success
+                        && result.error.as_deref().is_some_and(|error| {
+                            error.contains("Rejected by the person: no quiero tocar eso")
+                        });
+                }
+                _ => {}
+            }
+        }
+        assert!(refused_the_call, "the card says the call was refused");
+        assert!(completed, "the turn continued and closed on its own answer");
     }
 
     /// The other half of the same card: «Permitir» runs the call, exactly as it
@@ -21771,17 +21988,21 @@ mod subagent_policy_tests {
 
     /// Lote 87, tarea 4 — what the brief does not cover is refused, and the
     /// reviewer's reason is what the child reads: it names the brief.
+    ///
+    /// Lote 227 — the action is a delete outside the work folder, the thing
+    /// that is still `High` there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_reviewer_that_says_no_stops_the_action_and_tells_the_child_why() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
         std::fs::create_dir_all(ws.path().join("proyecto")).unwrap();
         let outside = tempfile::tempdir_in(home_dir()).unwrap();
         let marker = outside.path().join("fuera-del-encargo.txt");
+        std::fs::write(&marker, "no me borres").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo no > {}", marker.display()) }),
+                serde_json::json!({ "command": format!("rm {}", marker.display()) }),
             ),
             vec![
                 StreamEvent::Token {
@@ -21815,7 +22036,7 @@ mod subagent_policy_tests {
             .await
             .expect("the turn completes");
 
-        assert!(!marker.exists(), "what the reviewer refused does not run");
+        assert!(marker.exists(), "what the reviewer refused does not run");
         assert_eq!(
             questions.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -21889,6 +22110,11 @@ mod subagent_policy_tests {
     /// Lote 87, tarea 4 — a child with no reviewer has nobody to vouch for what
     /// is off its list, and it still cannot ask the person: refused, with the
     /// reason that names the reviewer.
+    ///
+    /// Lote 227 — the off-list action is a **delete** outside the work folder: a
+    /// small write there is `Medium` now, so it is on the child's list (its
+    /// commands are «non-destructive»), and the delete is what still needs
+    /// somebody's word.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_without_a_reviewer_refuses_what_is_off_its_list() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
@@ -21898,11 +22124,12 @@ mod subagent_policy_tests {
         // be what the test says they are: outside the work folder.
         let outside = tempfile::tempdir_in(home_dir()).unwrap();
         let marker = outside.path().join("marker.txt");
+        std::fs::write(&marker, "no me borres").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo fuera > {}", marker.display()) }),
+                serde_json::json!({ "command": format!("rm {}", marker.display()) }),
             ),
             vec![
                 StreamEvent::Token {
@@ -21933,8 +22160,8 @@ mod subagent_policy_tests {
             .expect("the turn completes");
 
         assert!(
-            !marker.exists(),
-            "a child outside auto does not write outside its work folder"
+            marker.exists(),
+            "a child outside auto does not delete outside its work folder"
         );
         assert_eq!(
             questions.load(std::sync::atomic::Ordering::SeqCst),
@@ -22022,6 +22249,9 @@ mod subagent_policy_tests {
     /// Lote 75, tarea 4 — in `auto` the child goes through the same reviewer the
     /// main thread does. What it approves runs; what it refuses comes back as
     /// the tool's result, and nobody is asked.
+    ///
+    /// Lote 227 — the off-list action is a delete outside the work folder, which
+    /// is still `High` there; a small write is on the child's list now.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_in_auto_is_judged_by_the_inherited_reviewer() {
         let ws = tempfile::tempdir_in(home_dir()).unwrap();
@@ -22031,11 +22261,12 @@ mod subagent_policy_tests {
         // be what the test says they are: outside the work folder.
         let outside = tempfile::tempdir_in(home_dir()).unwrap();
         let marker = outside.path().join("marker.txt");
+        std::fs::write(&marker, "no me borres").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             super::native_loop_tests::one_call(
                 "c1",
                 "bash",
-                serde_json::json!({ "command": format!("echo fuera > {}", marker.display()) }),
+                serde_json::json!({ "command": format!("rm {}", marker.display()) }),
             ),
             vec![
                 StreamEvent::Token {
@@ -22067,7 +22298,7 @@ mod subagent_policy_tests {
             .await
             .expect("the turn completes");
 
-        assert!(!marker.exists(), "what the reviewer refuses does not run");
+        assert!(marker.exists(), "what the reviewer refuses does not run");
         assert_eq!(
             questions.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -22123,7 +22354,10 @@ mod subagent_policy_tests {
                 } = event
                 {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    let _ = host_tx.send(HostMessage::RejectTool { tool_id });
+                    let _ = host_tx.send(HostMessage::RejectTool {
+                        tool_id,
+                        reason: None,
+                    });
                 }
             }
         });

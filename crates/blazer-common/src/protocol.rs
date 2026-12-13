@@ -257,6 +257,10 @@ pub enum ClientMessage {
     },
     RejectToolExecution {
         id: String,
+        /// The person's own words when they said no with a reason: it travels
+        /// to the agent and becomes part of the tool's result (lote 226).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 
     // Coder job lifecycle

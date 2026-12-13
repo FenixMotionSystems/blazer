@@ -208,6 +208,7 @@ mod tests {
                 agent_type: "explore".into(),
                 objective: "do the thing".into(),
                 name: None,
+                label: None,
             },
         );
         app.active_session_id = Some(child.to_string());

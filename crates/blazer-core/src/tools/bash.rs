@@ -599,12 +599,40 @@ async fn run_bash_with_log(
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(args.timeout_ms);
     let output =
         run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel, jail).await?;
+    // A write the cage refused has to say it was the cage, and how it opens
+    // (lote 226): the person read «Read-only file system» as a broken machine
+    // while the answer was one line in their own config.
+    let output = match jail_read_only_note(&output, jail.is_some()) {
+        Some(note) => format!("{output}\n\n{note}"),
+        None => output,
+    };
     // A read of a file through the shell is the same read, one round trip and
     // no line numbers later. Say so once, at the moment it happens.
     Ok(match file_read_nudge(&args.command) {
         Some(note) => format!("{output}\n\n{note}"),
         None => output,
     })
+}
+
+/// The one note a command gets when the cage refused a write.
+///
+/// `auto` mounts the project and the toolchain caches read-write and the rest
+/// of the home read-only; a shared lock or a cache somewhere else fails with
+/// EROFS and nothing said whose rule it was. Model-facing, in English like the
+/// other notes here, and it names the two places the person opens a path:
+/// `[sandbox] writable_paths` in their client config, or the server's for a
+/// job (lote 226).
+pub(crate) fn jail_read_only_note(output: &str, in_jail: bool) -> Option<&'static str> {
+    if !in_jail || !output.contains("Read-only file system") {
+        return None;
+    }
+    Some(
+        "Note: that path is read-only inside the sandbox this mode runs commands in. \
+         The cage mounts the project and the toolchain caches writable; anything else \
+         needs the person to list it under `[sandbox] writable_paths` in their \
+         blazer-client.toml (or in the server's `[sandbox] writable_paths` for a job), \
+         and the next turn mounts it read-write.",
+    )
 }
 
 /// The one-line nudge appended to a `bash` result that was really a file read
@@ -1334,6 +1362,26 @@ impl PersistentShell {
 mod tests {
     use super::*;
     use blazer_common::tools::{BashConfig, BashPermission};
+
+    /// Lote 226 — a write the cage refused says it was the cage, and where the
+    /// door is. `cargo-safe`'s lock failed with EROFS and the person read it
+    /// as a broken machine.
+    #[test]
+    fn a_read_only_failure_inside_the_cage_says_it_is_the_cage() {
+        let output = "bash: line 1: /home/ana/proyectos/blazer/worktrees/.cargo.lock: \
+                      Read-only file system";
+        let note = jail_read_only_note(output, true).expect("the cage explains itself");
+        assert!(note.contains("sandbox"), "{note}");
+        assert!(note.contains("writable_paths"), "{note}");
+        assert!(
+            note.contains("blazer-client.toml"),
+            "and it says where the list is: {note}"
+        );
+        // Outside the cage the message is the command's own business, and a
+        // failure that is not about a read-only path gets no lecture.
+        assert!(jail_read_only_note(output, false).is_none());
+        assert!(jail_read_only_note("bash: nope: command not found", true).is_none());
+    }
 
     /// A command whose output went to a log only shows its last lines, and it
     /// used to load the whole file to find them: a runaway command that printed
