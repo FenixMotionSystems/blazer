@@ -17,7 +17,7 @@ const ChatGptLinkSection = (await import('./ChatGptLinkSection.svelte')).default
 const NEEDS_PUSH = { state: 'needs_push' };
 
 async function render(locale: 'es' | 'en' = 'es'): Promise<void> {
-  conn.config.serverUrl = 'http://aura.example';
+  conn.config.serverUrl = 'http://casa:8080';
   app.locale = locale;
   mount(ChatGptLinkSection, { target: target(), props: {} });
   // The status fetch lands a microtask after mount.
@@ -49,7 +49,7 @@ describe('la orden del push-login', () => {
     await render();
     const html = document.body.innerHTML;
     expect(html).toContain('blazer chatgpt push-login');
-    expect(html).toContain('http://aura.example');
+    expect(html).toContain('http://casa:8080');
     expect(copyButton()).toBeDefined();
     // The order itself is not the button anymore: one affordance, on screen.
     expect(html).not.toContain(I18N.es.chatgptClickToCopy);
