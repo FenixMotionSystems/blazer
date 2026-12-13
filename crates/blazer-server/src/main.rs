@@ -3660,6 +3660,23 @@ fn permission_mode_for_client_mode(mode: &str) -> PermissionMode {
     }
 }
 
+/// The mode an agent file's `permission_mode` forces on a turn, when it names
+/// one.
+///
+/// Decided 13-12-2026 (tanda A4): «perfil siempre overridea, si escribes reglas
+/// custom, siempre mandan por encima… hay una jerarquía de mando». The mode
+/// saved in the agent wins over the chat's selector, and the selector paints
+/// the profile's — a chip that says `auto` while the turn asks would be lying.
+/// `default` in the file is not a mode but the absence of one: then the
+/// person's selector answers, and with nothing chosen, `auto` as before.
+pub(crate) fn profile_overrides_turn_mode(
+    profile: Option<&blazer_core::AgentDefinition>,
+) -> Option<PermissionMode> {
+    profile
+        .map(|agent| agent.permission_mode.clone())
+        .filter(|mode| *mode != PermissionMode::Default)
+}
+
 /// What a chat message asks the server for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChatOrder {
@@ -4990,10 +5007,11 @@ async fn handle_client_message(
             };
             // Whether the person named a mode for this turn (the composer's
             // chip, `/mode`, or the tab's remembered choice) rather than the
-            // frame merely arriving without one. It decides whether the agent's
-            // profile may speak over them: a mode saved in an agent file is a
-            // default, never an override of the person's own answer to "how
-            // much do you want to be asked here".
+            // frame merely arriving without one. It is what the conversation
+            // records, so another device reads back the mode the person chose;
+            // it does not decide who wins — that is the profile's, when the
+            // agent file names one (decided 13-12-2026, see
+            // `profile_overrides_turn_mode`).
             let client_named_mode = mode
                 .as_deref()
                 .map(str::trim)
@@ -5807,13 +5825,15 @@ async fn handle_client_message(
                 _ => builder,
             };
             if let Some(ref agent) = project_agent {
-                // The agent's own mode is a default for a turn that names none.
-                // With the chat's chip sending one, the person already answered
-                // the question the profile was answering — and a profile saved
-                // as `edit` used to make the chip look broken: every write asked
-                // in `auto` because this line put the profile back on top.
-                if !client_named_mode && agent.permission_mode != PermissionMode::Default {
-                    builder = builder.permission_mode(agent.permission_mode.clone());
+                // The agent's own mode is the last word (decided 13-12-2026,
+                // tanda A4): «perfil siempre overridea… hay una jerarquía de
+                // mando». The chat's chip speaks before the factory default and
+                // after the profile, so this line comes after the mode the
+                // client named and after the builtin agent that matched it. A
+                // profile that names no mode (`default`) leaves the chip in
+                // charge, which is what `auto` means when nobody has chosen.
+                if let Some(mode) = crate::profile_overrides_turn_mode(Some(agent)) {
+                    builder = builder.permission_mode(mode);
                 }
                 builder = builder.profile_generation_override(agent.generation.clone());
                 // P12: «Máx. pasos» was saved and never applied. The agent's own
@@ -7101,6 +7121,48 @@ mod client_mode_tests {
         assert_eq!(normalize_client_mode(Some("plan")), "plan");
         assert_eq!(normalize_client_mode(Some(" QUESTION ")), "chat");
         assert_eq!(normalize_client_mode(Some("yol")), "chat");
+    }
+
+    /// Decided 13-12-2026 (tanda A4): «perfil siempre overridea… hay una
+    /// jerarquía de mando». A profile that names a mode wins over the chip —
+    /// which is what the chip then paints — and a profile that names none
+    /// (`default`) leaves the chip in charge, `auto` when nobody chose.
+    #[test]
+    fn the_profiles_mode_wins_over_the_persons_selector() {
+        use super::profile_overrides_turn_mode;
+        use blazer_core::agent_profile::AgentDefinition;
+        use blazer_core::GenerationConfig;
+
+        let profile = |mode: PermissionMode| AgentDefinition {
+            name: "revisor".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            permission_mode: mode,
+            max_iterations: None,
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+
+        // The chip says `auto`; the file says `ask`. The file runs the turn.
+        assert_eq!(
+            profile_overrides_turn_mode(Some(&profile(PermissionMode::Ask))),
+            Some(PermissionMode::Ask)
+        );
+        assert_eq!(
+            profile_overrides_turn_mode(Some(&profile(PermissionMode::Plan))),
+            Some(PermissionMode::Plan)
+        );
+        // No mode in the file: nothing to override, the chip is the answer.
+        assert_eq!(
+            profile_overrides_turn_mode(Some(&profile(PermissionMode::Default))),
+            None
+        );
+        // And a turn with no agent at all is the chip's, as it always was.
+        assert_eq!(profile_overrides_turn_mode(None), None);
     }
 }
 

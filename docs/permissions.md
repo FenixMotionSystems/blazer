@@ -78,9 +78,31 @@ behind it — the reviewer judges what is `High`, and on Linux the shell is jail
 The mode is saved with the conversation, so a conversation that is reopened
 keeps the mode it was left in. A new one never does. In the web, the chip beside
 the composer shows the mode and changes it and `/mode` does the same from the
-keyboard; nothing is remembered for the next conversation. The mode in a
-project's agent file is a default for a turn that names none — the
-conversation's own choice wins over it.
+keyboard; nothing is remembered for the next conversation.
+
+### The order of command
+
+Three things can name a mode, and they answer in this order (decided 13-12-2026,
+tanda A4: «perfil siempre overridea, si escribes reglas custom, siempre mandan
+por encima… hay una jerarquía de mando»):
+
+1. **Your own rules** (`~/.blazer/permissions.json`, and the project's). They
+   come first and they are the only layer a mode cannot overrule: a `deny` is
+   refused in every mode, an `ask` asks in every mode, YOLO included, and an
+   `allow` skips the question — never a tool that always asks, never a level the
+   mode refuses outright.
+2. **The mode of the chat's agent profile**, when its file names one. The web
+   chat's chip paints it instead of the person's choice, and the profile runs
+   the turn: the profile of a *conversation* is the last word on how much that
+   conversation asks.
+3. **The selector of the chat** (the web's chip, `/mode`), and with nothing
+   chosen, **`auto`** — the factory mode on every surface.
+
+A profile whose `permission_mode` is `default` names no mode, so the next layer
+answers. And a sub-agent is a fourth voice that cannot speak for itself: it runs
+at `auto` as a ceiling, whatever its profile asked for, and what needs a person
+is refused there instead of being asked (see
+[`guides/subagents.md`](guides/subagents.md)).
 
 `swarm` is not a `/mode` choice: a session enters it when it becomes the
 coordinator of a team, and leaves it with the team.

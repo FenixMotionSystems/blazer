@@ -71,3 +71,38 @@ export function chatModeLines(locale: 'es' | 'en'): string[] {
     return `${mode} — ${description[locale] ?? description.es}`;
   });
 }
+
+/**
+ * The mode an agent file's `permission_mode` names, as the chip paints it, or
+ * `null` when the file names none.
+ *
+ * Decided 13-12-2026 (tanda A4): «perfil siempre overridea, si escribes reglas
+ * custom, siempre mandan por encima… hay una jerarquía de mando». The profile's
+ * mode is what the server runs the turn with, so it is what the chip shows:
+ * `default` is not a mode but the absence of one, and the two names that differ
+ * between the wire and the picker (`accept_edits`, `bypass_permissions`) are
+ * translated here. A profile may name `yolo` or `swarm`, which the picker never
+ * offers — the server would fold those names into `chat` — so the answer is a
+ * plain string, not a [`ChatMode`].
+ */
+export function profileChatMode(permissionMode: string | null | undefined): string | null {
+  const mode = (permissionMode ?? '').trim();
+  if (!mode || mode === 'default') return null;
+  if (mode === 'accept_edits') return 'edit';
+  if (mode === 'bypass_permissions') return 'auto';
+  return mode;
+}
+
+/** The mode the agent of this chat decides, if the listing carries one.
+ *
+ *  The project's agents arrive with `permissionMode` (the `AgentSummary` the
+ *  server serializes), and a chat with no agent — or with one whose file names
+ *  no mode — has nothing to say: the person's chip answers. */
+export function agentProfileChatMode(
+  agents: { slug: string; permissionMode?: string | null }[] | null | undefined,
+  agentSlug: string | null | undefined,
+): string | null {
+  if (!agents || !agentSlug) return null;
+  const agent = agents.find((entry) => entry.slug === agentSlug);
+  return profileChatMode(agent?.permissionMode);
+}
