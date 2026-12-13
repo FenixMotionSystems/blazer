@@ -499,40 +499,6 @@ fn load(path: &std::path::Path) -> Vec<Arc<Event>> {
     events
 }
 
-/// The notice a command killed by the executor's memory watchdog leaves in the
-/// inbox (decision 2026-12-11, 18.4). The turn already carries the error in the
-/// chat; this is what reaches a phone that is not looking at that chat, in both
-/// languages every screen of Blazer speaks. `title` stays the English sentence,
-/// which is what a client that knows no better shows.
-pub(crate) fn command_killed_by_memory_event(tool: &str) -> Event {
-    let title_es = format!("El vigilante de memoria paró una orden ({tool})");
-    let title_en = format!("The memory watchdog stopped a command ({tool})");
-    Event {
-        id: String::new(),
-        ts: String::new(),
-        source: "blazer-server".to_string(),
-        module: "runner".to_string(),
-        event_type: "runner.command_killed".to_string(),
-        severity: "warning".to_string(),
-        title: title_en.clone(),
-        summary: Some(
-            "The machine was short of memory, so the biggest command in the jail was killed to \
-             keep it alive. Nothing else was touched; the same command can be run again once \
-             there is room."
-                .to_string(),
-        ),
-        entity: Some(EventEntity {
-            kind: "tool".to_string(),
-            id: tool.to_string(),
-        }),
-        payload: serde_json::json!({
-            "tool": tool,
-            "reason": "out_of_memory",
-            "title": { "es": title_es, "en": title_en },
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,32 +1145,17 @@ mod tests {
         assert_eq!(frames[0], ": heartbeat\n\n");
     }
 
-    /// A command the watchdog killed says so in the inbox: what happened, which
-    /// tool, and the sentence in both languages, out of the chat it already
-    /// appeared in.
+    /// And in the other direction: the event type went with the notice it
+    /// carried (decision of 13-12-2026). Nothing writes it any more, so a
+    /// client that still knew it never receives it.
     #[test]
-    fn a_command_the_watchdog_killed_says_so_in_the_person_s_language() {
-        let event = command_killed_by_memory_event("workspace_exec");
-        assert_eq!(event.event_type, "runner.command_killed");
-        assert_eq!(event.severity, "warning");
-        assert_eq!(event.module, "runner");
-        assert_eq!(event.entity.as_ref().map(|e| e.id.as_str()), Some("workspace_exec"));
-        assert_eq!(event.payload["tool"], serde_json::json!("workspace_exec"));
-        assert_eq!(event.payload["reason"], serde_json::json!("out_of_memory"));
-        assert_eq!(
-            event.payload["title"]["es"],
-            serde_json::json!("El vigilante de memoria paró una orden (workspace_exec)")
+    fn no_event_announces_a_command_the_watchdog_killed() {
+        let source = include_str!("events.rs");
+        // Assembled so this assertion does not match itself.
+        let event_type = concat!("runner.", "command_killed");
+        assert!(
+            !source.contains(event_type),
+            "the watchdog's kill is an error in the turn, not an inbox line"
         );
-        assert_eq!(
-            event.title,
-            "The memory watchdog stopped a command (workspace_exec)"
-        );
-        // It is a real envelope: the store stamps the id and the time, so an
-        // event built here goes straight in.
-        let dir = tempfile::tempdir().unwrap();
-        let store = EventStore::open(dir.path().join("events.jsonl"));
-        let saved = store.append(event);
-        assert!(saved.id.starts_with("evt_"), "{}", saved.id);
-        assert!(!saved.ts.is_empty());
     }
 }

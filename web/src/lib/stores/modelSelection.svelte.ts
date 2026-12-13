@@ -3,10 +3,11 @@ import { noteModelUsed } from '$lib/stores/modelFavorites.svelte';
 import { modelRefFor } from '$lib/modelSelection';
 import { pickSessionModelToApply, type SessionModelRef } from '$lib/sessionModel';
 import { DEFAULT_CHAT_MODE } from '$lib/chat/chatModes';
+import { agentProfileChatMode } from '$lib/chat/chatModes';
 import { modeFromPrefs, pairFromPrefs } from '$lib/sessionPrefs';
 import { agentModelToApply } from '$lib/agentModel';
 import { isProviderEnabled, selectableProviders } from '$lib/providerEnabled';
-import { app, setChatMode } from '$lib/stores/app.svelte';
+import { app, setAgentChatMode, setChatMode } from '$lib/stores/app.svelte';
 import { fetchSessionPrefs, saveSessionPrefs } from '$lib/stores/sessionPrefs.svelte';
 import {
   clearSelectedPair,
@@ -143,6 +144,32 @@ export async function restoreSessionPrefs(sessionId: string): Promise<void> {
   await restoreSessionModel(sessionId, prefs ? pairFromPrefs(prefs) : undefined);
   const mode = prefs ? (modeFromPrefs(prefs) ?? DEFAULT_CHAT_MODE) : null;
   if (mode) setChatMode(mode);
+  // Decided 13-12-2026: the chat's agent, when its file names a mode, is what
+  // the turn runs with and what the chip paints. The person's own mode stays
+  // underneath — saved with the conversation — waiting for a chat with no
+  // agent, or for an agent file that names no mode.
+  setAgentChatMode(agentModeFor(sessionId));
+}
+
+/**
+ * El modo que manda en esta conversación cuando su agente lo trae.
+ *
+ * El agente de la conversación sale del propio chat (`agentSlug`, que pone el
+ * servidor) y, si aún no hay conversación, del que la persona acaba de elegir
+ * en la barra. El proyecto es el activo o el del chat. `null` cuando no hay
+ * agente, cuando su fichero no nombra modo, o cuando el listado todavía no ha
+ * llegado: entonces manda el chip, como siempre.
+ */
+function agentModeFor(sessionId: string | null | undefined): string | null {
+  const session = sessionId
+    ? app.chatSessions.find((entry) => entry.id === sessionId)
+    : undefined;
+  const agentSlug = session ? session.agentSlug : app.pendingAgentSlug;
+  // The chat's own project first: an agent slug is only meaningful inside it,
+  // and the tab's active project may be another one by the time this runs.
+  const projectSlug = session?.projectSlug ?? app.activeProjectSlug ?? null;
+  const project = app.projects.find((entry) => entry.slug === projectSlug);
+  return agentProfileChatMode(project?.agents, agentSlug);
 }
 
 /**

@@ -701,6 +701,12 @@ pub struct AgentSummary {
     /// (design P14): the empty chat of that agent's conversation now offers
     /// them as buttons, and it gets them from this listing.
     pub conversation_starters: Vec<String>,
+    /// The permission mode the agent's file names, as the wire spells it
+    /// (`accept_edits`, `bypass_permissions`…), or `default` when it names
+    /// none. The chat's selector paints it, because the profile's mode is what
+    /// the turn runs with (decided 13-12-2026): the chip cannot show a mode the
+    /// server is not going to use.
+    pub permission_mode: String,
 }
 
 pub fn agents_dir(project_dir: &Path) -> PathBuf {
@@ -720,6 +726,7 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
             description: def.description,
             recommended_model: def.recommended_model,
             conversation_starters: def.conversation_starters,
+            permission_mode: def.permission_mode.as_str().to_string(),
         });
     }
     if let Ok(entries) = std::fs::read_dir(agents_dir(project_dir)) {
@@ -739,6 +746,7 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
                         description: def.description,
                         recommended_model: def.recommended_model,
                         conversation_starters: def.conversation_starters,
+                        permission_mode: def.permission_mode.as_str().to_string(),
                     });
                 }
             }

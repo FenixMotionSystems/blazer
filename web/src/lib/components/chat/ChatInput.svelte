@@ -1016,13 +1016,19 @@
         <!-- The permission mode of this conversation (`/mode`), where the TUI
              keeps it: a chip that says what the next turn runs as. `auto` by
              default, because the tools run in the runner's jail and asking for
-             each write in a sandbox bought nothing (06-12). -->
+             each write in a sandbox bought nothing (06-12).
+
+             When the chat's agent file names a mode, that is what the turn
+             runs with (decided 13-12-2026), so that is what the chip paints
+             and the picker steps aside rather than offering buttons that
+             would not change anything. -->
         <div class="mode-picker desktop-tool">
           <button
             type="button"
             class="canvas-btn mode-chip"
-            class:mode-loud={app.chatMode !== 'auto'}
-            title={copy.chatModeChipTitle}
+            class:mode-loud={(app.agentChatMode ?? app.chatMode) !== 'auto'}
+            class:mode-profile={app.agentChatMode !== null}
+            title={app.agentChatMode ? copy.chatModeByProfile : copy.chatModeChipTitle}
             aria-haspopup="listbox"
             aria-expanded={modeMenuOpen}
             onclick={(event) => { event.stopPropagation(); modeMenuOpen = !modeMenuOpen; }}
@@ -1030,9 +1036,17 @@
             <svg viewBox="0 0 16 16" fill="currentColor">
               <path d="M8 1a3 3 0 0 0-3 3v3H4.5A1.5 1.5 0 0 0 3 8.5v5A1.5 1.5 0 0 0 4.5 15h7a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 11.5 7H11V4a3 3 0 0 0-3-3zm-1.5 3a1.5 1.5 0 1 1 3 0v3h-3z"/>
             </svg>
-            {app.chatMode}
+            {app.agentChatMode ?? app.chatMode}
           </button>
           {#if modeMenuOpen}
+            {#if app.agentChatMode}
+              <div class="mode-menu" role="listbox" aria-label={copy.chatModeTitle}>
+                <div class="mode-row is-on" role="option" aria-selected="true">
+                  <span class="mode-name">{app.agentChatMode}</span>
+                  <span class="mode-desc">{copy.chatModeByProfile}</span>
+                </div>
+              </div>
+            {:else}
             <div class="mode-menu" role="listbox" aria-label={copy.chatModeTitle}>
               {#each CHAT_MODES as mode (mode)}
                 <button
@@ -1052,6 +1066,7 @@
                 </button>
               {/each}
             </div>
+            {/if}
           {/if}
         </div>
 
@@ -1345,6 +1360,11 @@
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--accent);
+}
+/* The chat's agent file decides this one (13-12-2026): the chip says so with a
+   dashed edge, so it does not read as a choice this window can change. */
+.mode-chip.mode-profile {
+  border-style: dashed;
 }
 /* Opens upward, like the phone's tools: the composer sits at the bottom edge. */
 .mode-menu {

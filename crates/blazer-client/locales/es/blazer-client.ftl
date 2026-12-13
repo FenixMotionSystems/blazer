@@ -1260,7 +1260,7 @@ settings-watch-lang = { $file } cambia el idioma a { $lang }.
 # en `blazer-common/src/config_keys.rs`.
 config-note-spends = Cuesta una llamada al modelo cada vez que vuelves a una sesión que estaba cerrada.
 config-note-notices = Sin avisos del escritorio, las preguntas del agente se quedan sólo en la TUI.
-config-note-skills = Sin skills el agente no sabe que existen; no es un filtro, es el interruptor.
+config-note-skills = Sin skills el índice no va en el prompt y la herramienta de cargarlas contesta que las tienes apagadas; al encenderlas funcionan al momento. No es un filtro, es el interruptor.
 config-preview-title = Cambio en { $file }
 config-applied = { $key } = { $value } · guardado en { $file }
 config-applied-removed = { $key } borrado de { $file }: vuelve el valor por defecto
@@ -1805,7 +1805,7 @@ help-cmd-help-detail =
 
 help-cmd-sk-title = /sk
 help-cmd-sk-summary = Activar o desactivar las skills del agente (solo /sk; sin argumento: estado actual).
-help-cmd-sk-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. `/skills pending` lista las propuestas de esta sesión (también `/skill`); este interruptor es `/sk`, o `/skills on` y `/skills off`.
+help-cmd-sk-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita: el agente no ve el índice ni recibe skills nuevas, y la herramienta de cargarlas, que sigue en su lista, contesta que las tienes apagadas — así que no es un filtro que promete silencio, es un «no» dicho en voz alta, con el motivo. Al encenderlas otra vez funcionan al momento en esa misma conversación, sin reescribir el prompt; el índice entra en la siguiente. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. `/skills pending` lista las propuestas de esta sesión (también `/skill`); este interruptor es `/sk`, o `/skills on` y `/skills off`.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Gestionar la API key de Exa (set, clear, status).
 help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la key), status (muestra la key enmascarada). Exa se usa para búsqueda y recuperación web.

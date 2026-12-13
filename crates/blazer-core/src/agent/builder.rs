@@ -1436,29 +1436,22 @@ impl AgentBuilder {
 
         // Whether skills are part of THIS conversation's prompt is decided once,
         // at its first build, and never again (decided 11-12-2026): the index
-        // and the skill tools are part of the prefix the provider caches, so
-        // flipping them under a running conversation would throw that prefix
-        // away for a decision about the person's wish, not about the work. What
-        // they want now reaches the model as a note at the tail, and a load is
-        // refused while they have them off.
+        // is part of the prefix the provider caches, so flipping it under a
+        // running conversation would throw that prefix away for a decision
+        // about the person's wish, not about the work. What they want now
+        // reaches the model as a note at the tail, and a load is refused while
+        // they have them off.
+        //
+        // The tool is NOT part of that freeze (decided 13-12-2026, tanda A2):
+        // it is offered whether the person has skills on or off, so switching
+        // them on under a running conversation works then and there — the tool
+        // was already in the cached list — and so the list itself never changes
+        // because of the switch. Off, `Agent::skills_refusal` answers the model
+        // that the person has them off, with the reason.
         let skills_switch_file =
             crate::session::session_state_dir(&base_dir, &sid).join("skills_switch");
         let (skills_in_prompt, skills_switch_moved) =
             session_skills_switch(&skills_switch_file, config.skills_enabled);
-
-        if !skills_in_prompt {
-            prompt_tools.retain(|t| {
-                !matches!(
-                    t,
-                    ToolType::SkillIndex
-                        | ToolType::SkillRead
-                        | ToolType::SkillWrite
-                        | ToolType::SkillRefine
-                        | ToolType::SkillDelete
-                        | ToolType::SkillProposals
-                )
-            });
-        }
 
         if is_subagent {
             prompt_tools.retain(|t| {
@@ -2048,17 +2041,19 @@ fn push_native_tool_result(
 pub(crate) const SKILLS_SWITCHED_OFF: &str = "The person has switched skills off for this conversation: do not use a skill, do not load one, and do not propose or change one. Anything that tries is refused with this same reason. Carry on without them.";
 
 /// And when they switch them back on: what is there to use.
-pub(crate) const SKILLS_SWITCHED_ON: &str = "The person has switched skills back on for this conversation: use them when a task matches one. This conversation's prompt was built without the index, so it is not in there; a new conversation is where the tools that read them arrive.";
+pub(crate) const SKILLS_SWITCHED_ON: &str = "The person has switched skills back on for this conversation: use them when a task matches one. The tool that reads them is in your list, and it works now; this conversation's prompt was built without the index, so the listing above is what there is.";
 
 /// Whether this conversation's prompt carries the skills index — frozen at its
 /// first build — and, when the switch has moved since the model was last told,
 /// which way it moved.
 ///
-/// The index and the skill tools are part of the prefix the provider caches, so
-/// flipping them under a conversation would throw that prefix away to carry out
-/// a decision about the person's wish, not about the work. What they want now
-/// travels to the model as a note at the tail instead (decided 11-12-2026), and
-/// `Agent::skills_refusal` refuses a load while they have them off.
+/// The index is part of the prefix the provider caches, so flipping it under a
+/// conversation would throw that prefix away to carry out a decision about the
+/// person's wish, not about the work. What they want now travels to the model
+/// as a note at the tail instead (decided 11-12-2026), and
+/// `Agent::skills_refusal` refuses a load while they have them off. The tool
+/// itself does not freeze: it is offered either way (decided 13-12-2026), so
+/// switching them on gives them in the turn that follows.
 ///
 /// The file holds both answers — `prompt=` (what the conversation was built
 /// with) and `told=` (the last switch the model heard) — so a conversation
@@ -3420,6 +3415,87 @@ mod tests {
         assert!(
             prompt.contains("Existing plans"),
             "the listing must survive for ordinary agents: {prompt}"
+        );
+    }
+
+    /// Decision of 13-12-2026 (tanda A2): the tool that loads a skill is in the
+    /// list whatever the switch says. Off, it answers the model that the person
+    /// has them off (`Agent::skills_refusal`); it does not vanish from the
+    /// list, because the tool list is part of the cached prefix and a
+    /// conversation that changes it pays for the whole prompt again.
+    #[test]
+    fn the_skill_tools_are_offered_with_the_switch_off_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("skills-off-tools".into())
+            .skills_enabled(false)
+            .skills_allowed(false)
+            .build(event_tx)
+            .expect("agent builds");
+
+        for tool in [
+            ToolType::SkillIndex,
+            ToolType::SkillRead,
+            ToolType::SkillWrite,
+            ToolType::SkillRefine,
+            ToolType::SkillDelete,
+            ToolType::SkillProposals,
+        ] {
+            assert!(
+                agent.prompt_tools.contains(&tool),
+                "{tool:?} must be in the list with the switch off: {:?}",
+                agent.prompt_tools
+            );
+        }
+    }
+
+    /// And switching them on under a running conversation gives them **then**:
+    /// the next turn's list carries them and the model is told, while the
+    /// system prompt — the head of the provider's cache — is not rewritten.
+    #[test]
+    fn switching_skills_on_under_a_conversation_offers_them_without_rewriting_the_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let build = |skills: bool, session: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(session.to_string())
+                .skills_enabled(skills)
+                .skills_allowed(skills)
+                .build(event_tx)
+                .expect("agent builds")
+        };
+
+        // The conversation begins with them off: that is what its prompt and
+        // its switch file say from now on.
+        let off = build(false, "skills-mid-conversation");
+        let prefix = off.system_prompt.clone();
+
+        // The person switches them on. Same conversation, next turn.
+        let on = build(true, "skills-mid-conversation");
+        assert!(
+            on.prompt_tools.contains(&ToolType::SkillRead),
+            "the load works now, not in the next conversation: {:?}",
+            on.prompt_tools
+        );
+        assert_eq!(
+            on.system_prompt, prefix,
+            "the prefix the provider cached is not rewritten for a switch"
+        );
+        assert!(
+            on.pending_system_reminders
+                .iter()
+                .any(|note| note.contains("switched skills back on")),
+            "the model is told at the tail: {:?}",
+            on.pending_system_reminders
         );
     }
 

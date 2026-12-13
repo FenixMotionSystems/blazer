@@ -542,6 +542,35 @@ pub async fn execute_bash_with_log_and_notify(
     cancel: Option<CancellationToken>,
     jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
+    // The recovery point the `git` tool saves, for a git line that comes
+    // through the shell instead (lote 220, decision of 13-12-2026). What used
+    // to justify refusing these lines outright is now what makes them safe to
+    // run. It is saved before the line starts, background tasks included, and
+    // its note rides in the result so the model and the person know where the
+    // work they are about to lose can be found.
+    let backup_note =
+        crate::tools::git_backup::backup_before_shell(&args.command, args.cwd.as_deref()).await;
+    let result = run_bash_with_log(args, injection_tx, cancel, jail).await;
+    match result {
+        Ok(output) => Ok(match backup_note {
+            Some(note) => format!("{note}\n\n{output}"),
+            None => output,
+        }),
+        // A line can fail half-way, which is when a recovery point matters
+        // most: where it is travels with the error too.
+        Err(error) => Err(match backup_note {
+            Some(note) => anyhow::anyhow!("{note}\n\n{error}"),
+            None => error,
+        }),
+    }
+}
+
+async fn run_bash_with_log(
+    args: &BashArgs,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
+    jail: Option<&blazer_common::sandbox::AgentJail>,
+) -> anyhow::Result<String> {
     // Reject empty/whitespace-only commands up front. Wrapping an empty command
     // as `( )` produces a bash syntax error ("...cerca del elemento inesperado
     // `)'") that spams the session and can't be recovered from cleanly. This

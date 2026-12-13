@@ -208,18 +208,6 @@ fn guard_context(workspace: &Path) -> GuardContext {
     }
 }
 
-/// Git by shell that would lose work. The design refuses it and sends the call
-/// to the git tool, which saves a recovery point first («Los niveles de
-/// riesgo»); this is the check `run_loop` runs before any approval.
-fn loses_work_in_the_shell(call: &Call) -> bool {
-    match call {
-        Call::Bash(command) => {
-            crate::tools::guardrails::destructive_git_in_shell(command).is_some()
-        }
-        _ => false,
-    }
-}
-
 /// The person's own turn: layer 1, then `plan`'s guarantee, then layer 2, then
 /// the mode × level matrix — the order `run_loop` and `blocked_tool_reason`
 /// apply. `reviewer` is whether the host has one: `auto` without it answers
@@ -235,12 +223,6 @@ fn person_outcome(
     let args = call.args(workspace);
     // Layer 1 — refused outright, in every mode.
     if hard_block_reason(&tool, &args, &ctx).is_some() {
-        return Outcome::Reject;
-    }
-    // Git that would lose work, by shell: refused in every mode, with the git
-    // tool named as the way (`run_loop`, the check that used to run only in
-    // `yolo`).
-    if loses_work_in_the_shell(call) {
         return Outcome::Reject;
     }
     let level = call.level(workspace, &ctx);
@@ -290,9 +272,6 @@ fn child_outcome(call: &Call, workspace: &Path, parent: &PermissionMode) -> Outc
     let tool = call.tool();
     let args = call.args(workspace);
     if hard_block_reason(&tool, &args, &ctx).is_some() {
-        return Outcome::Reject;
-    }
-    if loses_work_in_the_shell(call) {
         return Outcome::Reject;
     }
     let mode = subagent_policy::ceiling_mode(&PermissionMode::Yolo, Some(parent));
@@ -608,30 +587,24 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
             &[],
         ),
-        // Git that would lose work, by shell: the design sends it through the
-        // git tool, which saves a recovery point, so no mode runs it directly.
+        // Git that would lose work, by shell: it used to be refused outright in
+        // every mode, whatever the mode was asked. The decision of 13-12-2026
+        // (tanda A1) took the dry rejection out: «quiero pensar que una ia es
+        // suficientemente inteligente para usar esos comandos con
+        // responsabilidad». It is now the level the classifier gives it — a
+        // `reset` or a `clean` is `Medium`, so `auto` and `yolo` pass and the
+        // modes that ask, ask — and the shell saves the same recovery point the
+        // git tool saves, so nothing is lost when it goes wrong.
         row(
             "git destructivo por bash (`git reset --hard`)",
             Call::Bash("git reset --hard HEAD~1"),
-            [
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-            ],
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
         row(
             "git destructivo por bash (`git clean -fd`)",
             Call::Bash("git clean -fd"),
-            [
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-            ],
+            [Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
         row(
@@ -792,14 +765,15 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
             &[],
         ),
-        // The same rule for the address book: `contacts_write` creates,
-        // changes and deletes entries in `~/.blazer/contacts.json`, which is a
-        // write like any other and is the one the tool's own description says
-        // needs a yes. Batch 128 brought it in with the other three.
+        // The address book is the exception the decision of 13-12-2026 (tanda
+        // A3) made: «en YOLO no pregunta (en `auto` sí). YOLO es YOLO». It is
+        // the person's own file, on their own machine, and a mode whose whole
+        // promise is that nothing asks keeps that promise here too — while
+        // `auto`, whose promise is that high work is looked at, still asks.
         row(
             "escribir en la agenda",
             Call::Plain(T::ContactsWrite),
-            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Reject],
+            [Outcome::Ask, Outcome::Ask, Outcome::Ask, Outcome::Pass, Outcome::Reject],
             &[],
         ),
     ]
@@ -843,18 +817,13 @@ fn child_rows() -> Vec<Row> {
             ],
             &[],
         ),
-        // Not even reviewed: git that would lose work goes through the git
-        // tool, which saves a recovery point, for a child as for its parent.
+        // A child is not refused it either (decision of 13-12-2026): a `Medium`
+        // line is on its own list, and a `plan` turn — which reads and does not
+        // touch disk — still refuses it.
         row(
             "git destructivo por bash (`git reset --hard`)",
             Call::Bash("git reset --hard"),
-            [
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-                Outcome::Reject,
-            ],
+            [Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
         row(

@@ -259,6 +259,10 @@ export type ChatMessageKind =
   | 'stopped'      // job stopped by the user
   | 'done'         // a coder job that ended without a PR, worded by this client
   | 'tool'         // a standalone tool-call marker (coder)
+  // A line the agent's own loop asked the person to read, forwarded by the
+  // server as `[notice] …` — today, an approval nobody was asked about
+  // (decision of 13-12-2026). A note, not an answer.
+  | 'notice'
   | 'pr'           // coder job opened a pull request (content = the PR URL)
   | 'error'        // coder job failed (content = the reason the server gave)
   // Comes from the server, on the wire, and survives a reload — unlike the

@@ -105,9 +105,12 @@ not its answer: a job may name a pair the server is not running.
 For the approval question: the runner's jail is the containment, exactly as it
 is for the web chat's `workspace_exec`, so a contained `bash` carries no risk
 level and nobody is asked. What still applies is the hard guardrail in front of
-every call — a line that would lose work (`git reset --hard` in the shell) is
-refused and the model is told to use the `git` tool, which saves a recovery
-point first — and the person's own rules in `permissions.json`.
+every call (`hard_block_reason`: the credential store, a system place, a delete
+outside the working folder, a `Forbidden` line) and the person's own rules in
+`permissions.json`. Git that would lose work is **not** refused: it is graded
+like any other line and runs inside the jail (decision of 13-12-2026). A job's
+clone is the job's own, so there is nothing of the person's to lose in it — the
+recovery point is the TUI's, where those commands run against a real checkout.
 
 ## Following it
 

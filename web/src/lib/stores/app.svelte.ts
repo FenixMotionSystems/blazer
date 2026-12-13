@@ -52,6 +52,10 @@ export interface Project {
     description: string;
     recommendedModel?: string | null;
     conversationStarters?: string[] | null;
+    /** The mode the agent's file names (`ask`, `accept_edits`…), `default`
+     *  when it names none. The chip paints it, because it is what the turn
+     *  runs with (decided 13-12-2026). */
+    permissionMode?: string | null;
   }[];
   sessions: ProjectSession[];
 }
@@ -247,6 +251,18 @@ export const app = $state({
   // back; the tab remembers none (11-12). The server reads it from each message
   // and builds the turn's permissions from it.
   chatMode:      DEFAULT_CHAT_MODE as ChatMode,
+  /**
+   * The mode the chat's agent profile names, when it names one — what the chip
+   * paints instead of `chatMode`, because it is what the server runs the turn
+   * with (decided 13-12-2026: the profile speaks over the selector). `null`
+   * when the chat has no agent, or its file names no mode: then the person's
+   * own choice is the answer.
+   *
+   * A plain string, not a `ChatMode`: a profile may name `yolo` or `swarm`,
+   * which the picker never offers and does not need to — the chip only has to
+   * show the mode that is really running.
+   */
+  agentChatMode: null as string | null,
   // Deep Research: per-chat toggle, localStorage-persisted, rides on every
   // message while on (spec §B1). Toggling off mid-run does not kill the run.
   deepResearch:  loadDeepResearch(),
@@ -456,6 +472,23 @@ export function toggleDeepResearch(): void {
  */
 export function setChatMode(mode: ChatMode): void {
   app.chatMode = mode;
+}
+
+/**
+ * The mode the chat's agent profile decides, or `null` when it decides none.
+ *
+ * Not the same value as `chatMode`: the profile's mode is the one the server
+ * runs the turn with, so the chip paints it and the person's choice waits
+ * underneath. It is set when a conversation is opened (`openConversation`),
+ * from the project's own agent listing.
+ */
+export function setAgentChatMode(mode: string | null): void {
+  app.agentChatMode = mode;
+}
+
+/** What the composer's chip paints: the profile's mode when there is one. */
+export function displayedChatMode(): string {
+  return app.agentChatMode ?? app.chatMode;
 }
 
 // ---- Deep Research card + canvas (spec §B5) ----
@@ -1146,6 +1179,9 @@ export function startNewChat(): void {
   // not at those of the chat that was open before (design 2026-11-14, step 7;
   // mode, 11-12).
   app.chatMode = DEFAULT_CHAT_MODE;
+  // And with no agent picked there is no profile speaking either; the chip
+  // picks the mode up again when the person chooses one (`openConversation`).
+  app.agentChatMode = null;
   clearSelectedPair();
   persistActiveChatId();
 }

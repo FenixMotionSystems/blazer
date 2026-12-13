@@ -1114,8 +1114,8 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
     let mut builder = AgentBuilder::new()
         // A coder job is an agent like any other, so the user's skills switch
         // governs it too. Left unset it defaulted to `true`, which made the
-        // settings copy ("the agent does not know skills exist") untrue for
-        // this one surface.
+        // settings copy ("every load answers that you have them off") untrue
+        // for this one surface.
         .skills_enabled(*state.skills_enabled.read().await)
         .skills_allowed(*state.skills_enabled.read().await)
         // A job starts in the factory mode of every conversation (decided
@@ -1377,6 +1377,16 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
                     "[compacted:{}:{}:{}]",
                     rung, tokens_before, tokens_after
                 ));
+            }
+            // A line the agent's loop wants the person to read: an approval
+            // nobody was asked about (decision of 13-12-2026) is the first of
+            // them. It goes into the job's transcript as `[notice]`, which the
+            // panel paints as a note, so a job that approved something unseen
+            // says so where the work is read.
+            blazer_core::AgentMessage::SkillNotice { text } => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                let _ = progress_tx.send(format!("[notice] {text}"));
             }
             _ => {}
         }
@@ -3337,13 +3347,14 @@ mod agent_tools_tests {
         );
     }
 
-    /// ...and the gate is still in front of it. A line that would lose work is
-    /// refused by the guardrails, so the jail never sees it and the model reads
-    /// why: the runner is the containment, not a way around the rules.
+    /// ...and the gate is still in front of it. A line that would lose work
+    /// used to be refused by the guardrails before the jail saw it; since the
+    /// decision of 13-12-2026 it is the jail that contains it, like any other
+    /// command, and the model is not sent looking for the git tool.
     #[tokio::test]
-    async fn a_coder_jobs_bash_still_answers_to_the_guardrails() {
+    async fn a_coder_jobs_bash_runs_destructive_git_inside_the_jail() {
         let store = tempfile::tempdir().expect("a temp dir");
-        let (base, seen) = mock_runner(r#"{"stdout":"should not run","stderr":"","exit_code":0}"#).await;
+        let (base, seen) = mock_runner(r#"{"stdout":"should run","stderr":"","exit_code":0}"#).await;
         let provider = Arc::new(ShellProvider::running(
             "bash",
             serde_json::json!({ "command": "git reset --hard" }),
@@ -3361,12 +3372,12 @@ mod agent_tools_tests {
             .await
             .expect("the turn runs");
 
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "a command that loses work must not reach the jail"
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the jail is the containment: the command reaches the runner"
         );
         let inputs = provider.asked.lock().unwrap();
-        assert_eq!(inputs.len(), 2, "the model is told and answers again");
         let told = inputs[1]
             .messages
             .iter()
@@ -3374,8 +3385,8 @@ mod agent_tools_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            told.contains("git tool"),
-            "the refusal names the way that saves a recovery point first: {told}"
+            !told.contains("must go through the git tool"),
+            "the dry rejection is gone: {told}"
         );
     }
 }

@@ -200,3 +200,60 @@ describe('el modelo y el modo de cada conversación, en el servidor', () => {
     expect(String(app.chatMode)).toBe('auto');
   });
 });
+
+/* Decisión del 13-12 (tanda A4): «perfil siempre overridea… hay una jerarquía
+   de mando». Lo que la conversación guardó sigue siendo suyo, pero el modo del
+   perfil del agente es con el que el servidor corre el turno — así que es el
+   que el chip enseña. */
+describe('el modo del perfil del agente manda sobre el que guardó el chat', () => {
+  test('el chip enseña el del perfil, no el guardado', async () => {
+    app.chatMode = 'auto';
+    app.chatSessions = [
+      { id: 'chat-agente', title: 'x', preview: '', lastAt: '', mode: 'auto', projectSlug: 'larp', agentSlug: 'revisor' } as never,
+    ];
+    app.projects = [
+      {
+        slug: 'larp',
+        name: 'Larp',
+        hasAgent: true,
+        agentName: 'revisor',
+        agentCount: 1,
+        agents: [{ slug: 'revisor', name: 'revisor', description: '', permissionMode: 'ask' }],
+        sessions: [],
+      } as never,
+    ];
+    app.activeProjectSlug = 'larp';
+    serverAnswers({ mode: 'plan' });
+
+    await restoreSessionPrefs('chat-agente');
+
+    // Lo guardado con el chat sigue ahí…
+    expect(String(app.chatMode)).toBe('plan');
+    // …y lo que manda, y el chip pinta, es el perfil.
+    expect(app.agentChatMode).toBe('ask');
+  });
+
+  test('sin modo en el perfil, el chip vuelve a ser de la persona', async () => {
+    app.chatSessions = [
+      { id: 'chat-libre', title: 'x', preview: '', lastAt: '', mode: 'auto', projectSlug: 'larp', agentSlug: 'constructor' } as never,
+    ];
+    app.projects = [
+      {
+        slug: 'larp',
+        name: 'Larp',
+        hasAgent: true,
+        agentName: 'constructor',
+        agentCount: 1,
+        agents: [{ slug: 'constructor', name: 'constructor', description: '', permissionMode: 'default' }],
+        sessions: [],
+      } as never,
+    ];
+    app.activeProjectSlug = 'larp';
+    serverAnswers({ mode: 'auto' });
+
+    await restoreSessionPrefs('chat-libre');
+
+    expect(app.agentChatMode).toBeNull();
+    expect(String(app.chatMode)).toBe('auto');
+  });
+});

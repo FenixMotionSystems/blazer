@@ -259,6 +259,28 @@ pub(crate) async fn backup_before(
     )))
 }
 
+/// The recovery point for a destructive git call that comes through a shell
+/// instead of the `git` tool, whose line is what it is.
+///
+/// `None` when there is nothing to save. `Some(note)` is what the tool's result
+/// carries: where the recovery point is, or — when it could not be saved — that
+/// it was not. A shell line is not refused for a backup that failed, which is
+/// the whole point of the decision of 13-12-2026 (the dry rejection is gone);
+/// saying it is what keeps «se guarda un punto de recuperación» from being a
+/// promise nobody kept. The `git` tool is stricter on purpose: there the call
+/// does not run without its net.
+pub(crate) async fn backup_before_shell(command: &str, cwd: Option<&Path>) -> Option<String> {
+    let call = crate::tools::guardrails::destructive_git_in_shell_call(command, cwd)?;
+    let dir = call.cwd.as_deref().or(cwd);
+    match backup_before(&call.subcommand, &call.args, dir).await {
+        Ok(note) => note,
+        Err(error) => Some(format!(
+            "Blazer could not save a recovery point before `git {}` ({error}). The command runs anyway: check the line before you trust what it left behind.",
+            call.subcommand
+        )),
+    }
+}
+
 /// Copy what `clean` is about to delete (non-ignored untracked files only).
 async fn backup_untracked(
     args: &[String],

@@ -1260,7 +1260,7 @@ settings-watch-lang = { $file } switches the language to { $lang }.
 # `blazer-common/src/config_keys.rs`.
 config-note-spends = It spends a model call every time you come back to a session that was closed.
 config-note-notices = With desktop notices off, the agent's questions stay in the TUI only.
-config-note-skills = Without skills the agent does not know they exist; this is the switch, not a filter.
+config-note-skills = With skills off the index is not in the prompt and the tool that loads them answers that you have them off; switching them on works at once. This is the switch, not a filter.
 config-preview-title = Change in { $file }
 config-applied = { $key } = { $value } · saved to { $file }
 config-applied-removed = { $key } removed from { $file }: the default value is back
@@ -1805,7 +1805,7 @@ help-cmd-help-detail =
 
 help-cmd-sk-title = /sk
 help-cmd-sk-summary = Turn the agent's skills on or off (only /sk; no argument: current state).
-help-cmd-sk-detail = /sk on injects the skills index back into the system prompt. /sk off removes it entirely: the agent never sees the index, so it does not know skills exist and cannot invoke them — this is not a filter, it is total blindness. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart. `/skills pending` lists this session's proposals (also `/skill`); this switch is `/sk`, or `/skills on` and `/skills off`.
+help-cmd-sk-detail = /sk on injects the skills index into the system prompt again. /sk off removes it: the agent does not see the index and gets no new skills, and the tool that loads them — still in its list — answers that you have them off. It is not a filter that promises silence; it is a «no» said out loud, with the reason. Switching them back on works at once in that same conversation, without rewriting the prompt; the index arrives in the next one. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart. `/skills pending` lists this session's proposals (also `/skill`); this switch is `/sk`, or `/skills on` and `/skills off`.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Manage Exa API key (set, clear, status).
 help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), status (shows masked key). Exa is used for web search and retrieval.

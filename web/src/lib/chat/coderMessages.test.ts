@@ -369,3 +369,25 @@ describe('coderMessagesToChat — a thought only turns while its turn is alive',
     expect(thought?.thinkingContent).toContain('leo el repo');
   });
 });
+
+// Decision of 13-12-2026 (tanda A2): where nobody can be asked — a coder job —
+// the approval is still granted, and the agent's loop leaves one line saying
+// so. The server forwards it as `[notice] <sentence>` (coder.rs, the SkillNotice
+// arm), and it is a note in the transcript, not an answer from the model.
+describe('coderMessagesToChat — notices the agent loop asked for', () => {
+  test('[notice] becomes a system note with the sentence, not assistant text', () => {
+    const line =
+      '[notice] Se aprobó sin preguntar (no había a quién): `bash` — esta ejecución no tiene canal para preguntar. It was approved without asking (there was nobody to ask): `bash` — this run has no channel to ask on';
+    const [message] = coderMessagesToChat([line]);
+    expect(message.role).toBe('system');
+    expect(message.kind).toBe('notice');
+    expect(message.content).toContain('Se aprobó sin preguntar');
+    expect(message.content).toContain('bash');
+    expect(message.content).not.toContain('[notice]');
+  });
+
+  test('a job that never needed one has no notice in it', () => {
+    const messages = coderMessagesToChat(['[tool:bash] {"command":"ls"}']);
+    expect(messages.some((message) => message.kind === 'notice')).toBe(false);
+  });
+});

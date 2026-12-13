@@ -218,7 +218,7 @@ pub const KEYS: &[ConfigKey] = &[
         applies: Applies::NextTurn,
         gate: Gate::Asks,
         note: Some("config-note-skills"),
-        doc: "Whether the skills subsystem runs at all: off, the agent does not know skills exist.",
+        doc: "Whether the skills subsystem runs at all: off, the index is not in the prompt and the tool that loads a skill answers that the person has them off.",
     },
     ConfigKey {
         key: "ui.claude_code_skills_enabled",

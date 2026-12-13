@@ -319,18 +319,14 @@ pub(crate) async fn execute_via_runner(
     }
     // The runner's OOM watchdog killed the command because the machine was
     // short of memory. It is not a cap the command hit, and a bare SIGKILL
-    // would read as a crash, so it gets its own words (lote 80). The person
-    // hears about it out of band too: the error is in the chat, and the notice
-    // goes to the inbox their phone and desktop read (decision 2026-12-11,
-    // 18.4).
+    // would read as a crash, so it gets its own words (lote 80) — the model
+    // reads them and the conversation keeps them. Nobody else is told: the
+    // inbox line this used to publish went with the decision of 13-12-2026.
     if payload
         .get("killed_by_watchdog")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        crate::notices::publish(crate::notices::PersonNotice::CommandKilledByMemory {
-            tool: tool.to_string(),
-        });
         bail!(
             "{}",
             blazer_common::tools::oom_watchdog_error_message(tool)
@@ -1476,12 +1472,14 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A command the watchdog killed is an error for the model and, out of band,
-    /// a notice for the person: the turn it happened in may be closed by the
-    /// time they look, and the inbox is where their phone reads it (decision
-    /// 2026-12-11, 18.4).
+    /// A command the watchdog killed is an error for the model and **nothing
+    /// else**: the person is not told through the inbox any more (decision of
+    /// 13-12-2026, which undid the notice of 11-12). The watchdog is the
+    /// executor's own guard, and what the person needs is in the conversation
+    /// the turn already carries; a phone buzzing for a command the machine
+    /// chose to kill was noise.
     #[tokio::test]
-    async fn a_command_the_watchdog_killed_is_also_a_notice_for_the_person() {
+    async fn a_command_the_watchdog_killed_is_an_error_and_not_a_notice() {
         let base = pretend_runner(vec![(
             "/exec",
             r#"{"stdout":"","stderr":"","exit_code":null,"killed_by_watchdog":true}"#,
@@ -1494,7 +1492,6 @@ mod tests {
         })
         .to_string();
         let runner = parse_runner(Some(&manifest)).expect("a runner block");
-        let mut notices = crate::notices::subscribe();
 
         let error = execute_via_runner(
             &runner,
@@ -1507,17 +1504,25 @@ mod tests {
         .await
         .expect_err("a watchdog kill is an error");
         assert!(error.to_string().contains("watchdog"), "{error}");
+    }
 
-        let mine = crate::notices::PersonNotice::CommandKilledByMemory {
-            tool: "workspace_exec".into(),
-        };
-        let mut seen = Vec::new();
-        while let Ok(notice) = notices.try_recv() {
-            seen.push(notice);
-        }
+    /// The decision at the source, because the notice's absence leaves no
+    /// behaviour to assert: nothing here publishes a `PersonNotice` any more,
+    /// and the bus it published on is gone with it (13-12-2026 undid the inbox
+    /// line of 11-12).
+    #[test]
+    fn the_watchdog_does_not_reach_the_person_s_inbox() {
+        let source = include_str!("workspace.rs");
+        // Assembled so this assertion does not match itself.
+        let publish = concat!("notices", "::publish");
         assert!(
-            seen.contains(&mine),
-            "the person is not told: {seen:?}"
+            !source.contains(publish),
+            "a command the executor killed is an error in the conversation, \
+             not a notice in the person's inbox"
+        );
+        assert!(
+            !std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/notices.rs")).exists(),
+            "the notice bus existed for that one notice; with the notice gone it goes too"
         );
     }
 
