@@ -231,9 +231,84 @@ pub enum PeerSend {
     /// what the server said.
     Outbound { message: PeerMessage },
     /// Nothing was delivered, and why.
-    Refused { reason: String },
+    Refused { reason: PeerRefusal },
     /// Dropped on purpose: a repeat, or a queue already full.
     Suppressed { reason: String },
+}
+
+/// Why a peer message did not enter, as the facts rather than as a sentence.
+///
+/// Two readers want it in two languages: the sender's model reads
+/// [`PeerRefusal::model_text`] (English, like every tool result) and the person
+/// in front of the TUI reads a line the client words from its own catalogue,
+/// one key per reason (lote 219). A `String` here could only be one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerRefusal {
+    /// The message carried no text.
+    Empty,
+    /// No session answers to that address.
+    NoLiveSession { target: String },
+    /// `machine/name` names more than one of them.
+    AmbiguousTarget { target: String },
+    /// A bare name, and the only session with it lives on another machine.
+    NoLocalSession { target: String },
+    /// Several of this instance's sessions are called that.
+    SeveralWithThatName { target: String },
+    /// A session writing to itself would be a loop.
+    Itself,
+    Disconnected { address: String },
+    /// This instance takes no messages from other machines.
+    RemoteOff,
+    /// The target's queue is full and it has not read what is in it.
+    QueueFull { address: String, max: usize },
+    /// The session the message was for is gone.
+    Gone,
+    /// Too many messages from other machines are already waiting for a yes.
+    HeldFull { max: usize },
+}
+
+impl PeerRefusal {
+    /// The English sentence the sender's model reads. Not for a screen.
+    pub fn model_text(&self) -> String {
+        match self {
+            PeerRefusal::Empty => "the message is empty".to_string(),
+            PeerRefusal::NoLiveSession { target } => {
+                format!("there is no live session \"{target}\"")
+            }
+            PeerRefusal::AmbiguousTarget { target } => format!(
+                "\"{target}\" does not name a single session: use its id"
+            ),
+            PeerRefusal::NoLocalSession { target } => format!(
+                "there is no session \"{target}\" in this instance. Another machine's is named \
+                 \"machine/{target}\"; `list_sessions` says what each one is called"
+            ),
+            PeerRefusal::SeveralWithThatName { target } => {
+                format!("more than one session is called \"{target}\": use its id")
+            }
+            PeerRefusal::Itself => {
+                "a session does not write to itself: that would be a loop".to_string()
+            }
+            PeerRefusal::Disconnected { address } => format!("\"{address}\" is disconnected"),
+            PeerRefusal::RemoteOff => {
+                "this instance does not take messages from other machines (peers.remote = off)"
+                    .to_string()
+            }
+            PeerRefusal::QueueFull { address, max } => format!(
+                "\"{address}\" has {max} unread messages: no more are taken until it reads them"
+            ),
+            PeerRefusal::Gone => "the session it was for is gone".to_string(),
+            PeerRefusal::HeldFull { max } => format!(
+                "{max} messages from other machines are waiting for a yes: no more are taken \
+                 until they are read"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for PeerRefusal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}", self.model_text())
+    }
 }
 
 impl PeerSend {
@@ -692,10 +767,12 @@ impl PeerSessions {
     /// Resolve what a sender typed. A bare name only ever means a session of
     /// this instance: another window's session needs `machine/name`, so two
     /// habits of naming a session can never silently pick the wrong one.
-    pub fn lookup(&self, target: &str) -> Result<PeerSession, String> {
+    pub fn lookup(&self, target: &str) -> Result<PeerSession, PeerRefusal> {
         let target = target.trim();
         if target.is_empty() {
-            return Err("missing the name of the session to write to".to_string());
+            return Err(PeerRefusal::NoLiveSession {
+                target: String::new(),
+            });
         }
         let inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.peers.get(target) {
@@ -709,10 +786,12 @@ impl PeerSessions {
                 .collect();
             return match matches.as_slice() {
                 [entry] => Ok(entry.info.clone()),
-                [] => Err(format!("there is no live session \"{target}\"")),
-                _ => Err(format!(
-                    "\"{target}\" does not name a single session: use its id"
-                )),
+                [] => Err(PeerRefusal::NoLiveSession {
+                    target: target.to_string(),
+                }),
+                _ => Err(PeerRefusal::AmbiguousTarget {
+                    target: target.to_string(),
+                }),
             };
         }
         let local: Vec<&Entry> = inner
@@ -722,11 +801,12 @@ impl PeerSessions {
             .collect();
         match local.as_slice() {
             [entry] => Ok(entry.info.clone()),
-            [] => Err(format!(
-                "there is no session \"{target}\" in this instance. Another machine's is named \
-                 \"machine/{target}\"; `list_sessions` says what each one is called"
-            )),
-            _ => Err(format!("more than one session is called \"{target}\": use its id")),
+            [] => Err(PeerRefusal::NoLocalSession {
+                target: target.to_string(),
+            }),
+            _ => Err(PeerRefusal::SeveralWithThatName {
+                target: target.to_string(),
+            }),
         }
     }
 
@@ -742,7 +822,7 @@ impl PeerSessions {
         let text = text.trim();
         if text.is_empty() {
             return PeerSend::Refused {
-                reason: "the message is empty".to_string(),
+                reason: PeerRefusal::Empty,
             };
         }
         let to = match self.lookup(target) {
@@ -751,12 +831,14 @@ impl PeerSessions {
         };
         if to.id == from_id {
             return PeerSend::Refused {
-                reason: "a session does not write to itself: that would be a loop".to_string(),
+                reason: PeerRefusal::Itself,
             };
         }
         if to.state == PeerState::Offline {
             return PeerSend::Refused {
-                reason: format!("\"{}\" is disconnected", to.address()),
+                reason: PeerRefusal::Disconnected {
+                    address: to.address(),
+                },
             };
         }
         // A message that leaves the instance names its sender with the machine
@@ -808,9 +890,7 @@ impl PeerSessions {
             match self.remote_policy() {
                 RemoteInbound::Off => {
                     return PeerSend::Refused {
-                        reason: "this instance does not take messages from other machines \
-                                 (peers.remote = off)"
-                            .to_string(),
+                        reason: PeerRefusal::RemoteOff,
                     }
                 }
                 RemoteInbound::Ask => {
@@ -840,18 +920,22 @@ impl PeerSessions {
     pub fn receive_remote(&self, to_id: &str, message: RemotePeerMessage) -> PeerSend {
         let Some(to) = self.get(to_id) else {
             return PeerSend::Refused {
-                reason: format!("there is no live session \"{to_id}\""),
+                reason: PeerRefusal::NoLiveSession {
+                    target: to_id.to_string(),
+                },
             };
         };
         if to.state == PeerState::Offline {
             return PeerSend::Refused {
-                reason: format!("\"{}\" is disconnected", to.address()),
+                reason: PeerRefusal::Disconnected {
+                    address: to.address(),
+                },
             };
         }
         let text = message.text.trim();
         if text.is_empty() {
             return PeerSend::Refused {
-                reason: "the message is empty".to_string(),
+                reason: PeerRefusal::Empty,
             };
         }
         // Read once, before the inner lock: the policy is a lock of its own,
@@ -859,9 +943,7 @@ impl PeerSessions {
         let policy = self.remote_policy();
         if policy == RemoteInbound::Off {
             return PeerSend::Refused {
-                reason: "this instance does not take messages from other machines \
-                         (peers.remote = off)"
-                    .to_string(),
+                reason: PeerRefusal::RemoteOff,
             };
         }
         let message = PeerMessage {
@@ -887,10 +969,7 @@ impl PeerSessions {
         if policy == RemoteInbound::Ask {
             if inner.held.len() >= MAX_QUEUED {
                 return PeerSend::Refused {
-                    reason: format!(
-                        "{MAX_QUEUED} messages from other machines are waiting for a yes: \
-                         no more are taken until they are read"
-                    ),
+                    reason: PeerRefusal::HeldFull { max: MAX_QUEUED },
                 };
             }
             let id = message.id.clone();
@@ -954,7 +1033,7 @@ impl PeerSessions {
             deliver(&mut inner, &to_id, message)
         } else {
             PeerSend::Refused {
-                reason: "the session it was for is gone".to_string(),
+                reason: PeerRefusal::Gone,
             }
         };
         drop(inner);
@@ -1017,7 +1096,7 @@ fn is_duplicate(inner: &mut Inner, message: &PeerMessage) -> bool {
 fn deliver(inner: &mut Inner, to_id: &str, message: PeerMessage) -> PeerSend {
     let Some(entry) = inner.peers.get_mut(to_id) else {
         return PeerSend::Refused {
-            reason: "the session it was for is gone".to_string(),
+            reason: PeerRefusal::Gone,
         };
     };
     if let Some(live) = &entry.live {
@@ -1028,10 +1107,10 @@ fn deliver(inner: &mut Inner, to_id: &str, message: PeerMessage) -> PeerSend {
     }
     if entry.queue.len() >= MAX_QUEUED {
         return PeerSend::Refused {
-            reason: format!(
-                "\"{}\" has {MAX_QUEUED} unread messages: no more are taken until it reads them",
-                entry.info.address()
-            ),
+            reason: PeerRefusal::QueueFull {
+                address: entry.info.address(),
+                max: MAX_QUEUED,
+            },
         };
     }
     let id = message.id.clone();
@@ -1102,7 +1181,7 @@ mod tests {
                 "Held (m4): \"fix-build\" is on another machine",
             ),
             (
-                PeerSend::Refused { reason: "the message is empty".into() },
+                PeerSend::Refused { reason: PeerRefusal::Empty },
                 "Not delivered: the message is empty",
             ),
             (
@@ -1188,8 +1267,10 @@ mod tests {
             registry.send("a", "nadie", "hola", false, None),
             registry.send("a", "nadie/otra", "hola", false, None),
         ] {
-            if let PeerSend::Refused { reason } | PeerSend::Suppressed { reason } = outcome {
-                reasons.push(reason);
+            match outcome {
+                PeerSend::Refused { reason } => reasons.push(reason.model_text()),
+                PeerSend::Suppressed { reason } => reasons.push(reason),
+                _ => {}
             }
         }
         assert!(reasons.len() >= 4, "{reasons:?}");
@@ -1306,7 +1387,10 @@ mod tests {
         });
 
         let error = registry.lookup("fix-build").unwrap_err();
-        assert!(error.contains("machine/fix-build"), "{error}");
+        assert!(
+            error.model_text().contains("machine/fix-build"),
+            "{error:?}"
+        );
         assert_eq!(registry.lookup("casa/fix-build").unwrap().id, "b");
     }
 

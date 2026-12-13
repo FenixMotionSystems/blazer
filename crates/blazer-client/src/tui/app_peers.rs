@@ -21,9 +21,54 @@ use crate::tui::modals::AppModal;
 use crate::tui::theme::Theme;
 use blazer_common::remote_session::RemotePeerMessage;
 use blazer_core::peer_sessions::{
-    PeerHome, PeerMessage, PeerRegistration, PeerSend, PeerState, RemoteInbound,
+    PeerHome, PeerMessage, PeerRefusal, PeerRegistration, PeerSend, PeerState, RemoteInbound,
 };
 use ratatui::Frame;
+
+/// The screen's sentence for a refusal, one catalogue key per reason.
+///
+/// The core hands the facts and the English its model reads; the person reads
+/// this, in the language of the interface (lote 219). A reason nobody has a
+/// sentence for says what the core says instead of nothing: a refusal with no
+/// words is exactly what this is here to avoid.
+pub(crate) fn refusal_text(
+    lang: &unic_langid::LanguageIdentifier,
+    reason: &PeerRefusal,
+) -> String {
+    use PeerRefusal::*;
+    let say = |key: &str| i18n::t_simple(lang, key).to_string();
+    match reason {
+        Empty => say("peer-refused-empty"),
+        NoLiveSession { target } => i18n::t(lang, "peer-refused-no-live-session", &[("target", target)]).to_string(),
+        AmbiguousTarget { target } => {
+            i18n::t(lang, "peer-refused-ambiguous", &[("target", target)]).to_string()
+        }
+        NoLocalSession { target } => {
+            i18n::t(lang, "peer-refused-no-local-session", &[("target", target)]).to_string()
+        }
+        SeveralWithThatName { target } => {
+            i18n::t(lang, "peer-refused-several", &[("target", target)]).to_string()
+        }
+        Itself => say("peer-refused-itself"),
+        Disconnected { address } => {
+            i18n::t(lang, "peer-refused-disconnected", &[("address", address)]).to_string()
+        }
+        RemoteOff => say("peer-refused-remote-off"),
+        QueueFull { address, max } => i18n::t(
+            lang,
+            "peer-refused-queue-full",
+            &[("address", address), ("max", &max.to_string())],
+        )
+        .to_string(),
+        Gone => say("peer-refused-gone"),
+        HeldFull { max } => i18n::t(
+            lang,
+            "peer-refused-held-full",
+            &[("max", &max.to_string())],
+        )
+        .to_string(),
+    }
+}
 
 /// How often the sessions other machines offer are asked for. They appear and
 /// go with their owners' links, so a handful of seconds is enough and it never
@@ -196,7 +241,7 @@ impl App {
                 target: "blazer::peers",
                 session = %session_id,
                 %from,
-                %reason,
+                reason = ?reason,
                 "a peer message from another machine did not enter"
             ),
             _ => {}
@@ -411,7 +456,8 @@ impl App {
                 crate::tr!(self, "peer-held-accepted-woken", session = session).to_string()
             }
             Some(PeerSend::Refused { reason }) => {
-                crate::tr!(self, "peer-held-refused", reason = reason).to_string()
+                let said = refusal_text(&self.lang, &reason);
+                crate::tr!(self, "peer-held-refused", reason = said).to_string()
             }
             Some(_) | None => crate::tr!(self, "peer-held-gone").to_string(),
         };
@@ -1356,6 +1402,81 @@ mod tests {
         let modal = held_modal(&app);
         assert_eq!(modal.from, "casa/fix-build", "the oldest one first");
         assert_eq!(modal.waiting, 1);
+    }
+
+    /// Lote 219: a refusal is read by the person, so it is said in the language
+    /// of the screen. The core hands over the facts and the English the model
+    /// reads; nothing English reaches the line.
+    #[test]
+    fn a_refusal_is_said_in_the_language_of_the_screen() {
+        let (mut app, id) = held_app();
+        // The session the message was for went away while it waited.
+        app.session_peers.unregister(&id);
+
+        let answer = app.accept_held_peer("m-1");
+
+        assert!(answer.starts_with("No ha entrado:"), "{answer}");
+        assert!(
+            !answer.contains("gone") && !answer.contains("session it was for"),
+            "no English on the screen: {answer}"
+        );
+        assert!(
+            answer.contains("ya no está"),
+            "the reason is the same one, in Spanish: {answer}"
+        );
+
+        // And the same refusal in the other language, for the person reading
+        // English.
+        let (mut app, id) = held_app();
+        app.lang = i18n::lang_en();
+        app.session_peers.unregister(&id);
+        let answer = app.accept_held_peer("m-1");
+        assert!(answer.contains("It did not enter:"), "{answer}");
+        assert!(!answer.contains("no está"), "no Spanish: {answer}");
+    }
+
+    /// Every reason the core can refuse with has its own sentence: a fact with
+    /// a name in it is worth saying with the name.
+    #[test]
+    fn every_reason_has_a_sentence_and_none_of_them_is_the_cores_english() {
+        use blazer_core::peer_sessions::PeerRefusal;
+        let reasons = [
+            PeerRefusal::Empty,
+            PeerRefusal::NoLiveSession {
+                target: "fix-build".into(),
+            },
+            PeerRefusal::AmbiguousTarget {
+                target: "fix-build".into(),
+            },
+            PeerRefusal::NoLocalSession {
+                target: "fix-build".into(),
+            },
+            PeerRefusal::SeveralWithThatName {
+                target: "fix-build".into(),
+            },
+            PeerRefusal::Itself,
+            PeerRefusal::Disconnected {
+                address: "casa/fix-build".into(),
+            },
+            PeerRefusal::RemoteOff,
+            PeerRefusal::QueueFull {
+                address: "casa/fix-build".into(),
+                max: 20,
+            },
+            PeerRefusal::Gone,
+            PeerRefusal::HeldFull { max: 20 },
+        ];
+        for reason in reasons {
+            let es = refusal_text(&i18n::lang_es(), &reason);
+            let en = refusal_text(&i18n::lang_en(), &reason);
+            assert!(!es.is_empty() && !en.is_empty(), "{reason:?}");
+            assert_ne!(es, en, "each one is worded twice: {reason:?}");
+            assert_ne!(
+                es,
+                reason.model_text(),
+                "the screen never shows the core's English: {reason:?}"
+            );
+        }
     }
 
     /// The card is not decoration: it goes away when there is nothing left to

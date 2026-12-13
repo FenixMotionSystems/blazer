@@ -1189,6 +1189,19 @@ peer-held-keys-more = ↑↓ choose · Enter confirm · PgUp/PgDn read · Esc cl
 peer-held-accepted = Handed to «{ $session }»: it will read it between two tools.
 peer-held-accepted-woken = Handed to «{ $session }», which was stopped: a turn starts.
 peer-held-refused = It did not enter: { $reason }
+# Why a message was refused, one key per reason: the core hands over the facts
+# (and the English the model reads), and the sentence on screen is built here.
+peer-refused-empty = the message was empty
+peer-refused-no-live-session = no live session is called «{ $target }»
+peer-refused-ambiguous = «{ $target }» does not name a single session: use its id
+peer-refused-no-local-session = no session of this instance is called «{ $target }»; another machine's carries its machine in front, and `list_sessions` says what each one is called
+peer-refused-several = more than one session is called «{ $target }»: use its id
+peer-refused-itself = a session does not write to itself: that would be a loop
+peer-refused-disconnected = «{ $address }» is disconnected
+peer-refused-remote-off = this instance does not take messages from other machines (peers.remote = off)
+peer-refused-queue-full = «{ $address }» has { $max } unread messages: no more are taken until it reads them
+peer-refused-gone = the session it was for is gone
+peer-refused-held-full = { $max } messages from other machines are waiting for a yes: no more are taken until they are read
 peer-held-gone = That message was no longer waiting.
 peer-held-rejected = Rejected. Telling { $from } it did not enter.
 peer-held-reply = I rejected your message for «{ $session }»: nothing enters here without the person saying yes. Do not send it again.
