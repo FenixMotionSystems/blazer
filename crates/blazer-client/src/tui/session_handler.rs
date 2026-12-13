@@ -51,11 +51,31 @@ impl App {
                 // Whose windows these are: the provider the session that spent
                 // them is on. Kept beside them, because the bar is describing
                 // whatever session is on screen by then.
-                self.usage_windows_provider = self
+                //
+                // A child's panel carries no provider of its own, and falling
+                // back to the pair on screen stamped a ChatGPT child's windows
+                // with the coordinator's provider: on 13-12 `5h 67%` was
+                // painted beside Muse Ember on OpenRouter, from a sub-agent
+                // that was talking to another account (lote 226). A child that
+                // cannot say whose account it spent does not speak for the pair
+                // on screen at all.
+                let own_provider = self
                     .sessions
                     .get(session_id)
-                    .and_then(|session| session.provider_id.clone())
-                    .or_else(|| self.active_turn_model_pair().1);
+                    .and_then(|session| session.provider_id.clone());
+                let from_a_child = self
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|session| session.is_subagent);
+                if from_a_child && own_provider.is_none() {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "usage windows from a child with no provider of its own: not the pair on screen"
+                    );
+                    return;
+                }
+                self.usage_windows_provider =
+                    own_provider.or_else(|| self.active_turn_model_pair().1);
                 self.usage_windows = windows;
             }
             AgentMessage::LlmCallUsage {
@@ -229,12 +249,8 @@ impl App {
                         // The card says WHO is doing it: three agents in the
                         // same grid all «reading session-registry.ts» told the
                         // person nothing.
-                        s.current_tool_activity = Some(match s.sub_agent_name.as_deref() {
-                            Some(name) if !name.is_empty() => format!(
-                                "{} · {}",
-                                blazer_core::subagent_name::display_name(name),
-                                activity
-                            ),
+                        s.current_tool_activity = Some(match s.member_title() {
+                            Some(title) if !title.is_empty() => format!("{} · {}", title, activity),
                             _ => activity,
                         });
                     }
@@ -746,10 +762,12 @@ impl App {
                 }
                 let effective_success = success;
                 let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
+                // El nombre y, cuando el encargo traía etiqueta, la etiqueta al
+                // lado: la tarjeta dice de quién es el trabajo (lote 226).
                 let agent_name = self
                     .sessions
                     .get(&child_session_id)
-                    .and_then(|child| child.sub_agent_name.clone());
+                    .and_then(|child| child.member_title());
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     let tool = ToolExecution {
                         id: tool_id.clone(),
@@ -1651,6 +1669,7 @@ impl App {
                 agent_type,
                 objective,
                 name,
+                label,
             } => {
                 if !self.sessions.contains_key(&child_session_id) {
                     let launched_in = self.sessions.get(session_id).and_then(|parent| {
@@ -1684,6 +1703,17 @@ impl App {
                             format!("agente-{}", child_session_id.chars().take(8).collect::<String>())
                         });
                     child_state.sub_agent_name = Some(name.clone());
+                    // La etiqueta del encargo viaja en el aviso; una superficie
+                    // vieja la deja en el sidecar, que es de donde se lee al
+                    // reabrir la sesión (lote 226).
+                    child_state.sub_agent_label = label
+                        .filter(|label| !label.trim().is_empty())
+                        .or_else(|| {
+                            blazer_core::subagent_name::read_label(
+                                &subagent_dir,
+                                &child_session_id,
+                            )
+                        });
                     child_state.spawned_at = Some(std::time::Instant::now());
                     child_state.agent_type_name = Some(agent_type.clone());
                     // A freshly spawned member is starting its first turn right
@@ -1693,14 +1723,15 @@ impl App {
                     child_state.swarm_lifecycle = Some(blazer_core::AgentLifecycleStatus::Spawning);
                     let now = chrono::Utc::now().to_rfc3339();
                     let obj_short: String = objective.chars().take(40).collect();
+                    // El nombre y, si el encargo traía etiqueta, la etiqueta al
+                    // lado: «Vega · persistencia — persistencia del índice».
+                    let title_name = blazer_core::subagent_name::member_title(
+                        &name,
+                        child_state.sub_agent_label.as_deref(),
+                    );
                     child_state.session = Some(SessionIndexEntry {
                         id: child_session_id.clone(),
-                        title: Some(format!(
-                            "{} · {} — {}",
-                            blazer_core::subagent_name::display_name(&name),
-                            agent_type,
-                            obj_short
-                        )),
+                        title: Some(format!("{title_name} — {obj_short}")),
                         preview: None,
                         project_dir: None,
                         agent_slug: None,
@@ -2434,6 +2465,7 @@ mod swarm_member_transcript_tests {
                 agent_type: "explore".into(),
                 objective: "Investiga el módulo de scroll y reporta hallazgos".into(),
                 name: None,
+                label: None,
             },
         );
 
@@ -2462,6 +2494,7 @@ mod swarm_panel_lifecycle_tests {
                 agent_type: "explore".into(),
                 objective: "do the thing".into(),
                 name: None,
+                label: None,
             },
         );
     }
@@ -2683,6 +2716,7 @@ mod swarm_panel_lifecycle_tests {
                 agent_type: "explore".into(),
                 objective: "Revisa el gestor de correo y reporta".into(),
                 name: Some("mote".into()),
+                label: Some("persistencia".into()),
             },
         );
 
@@ -2694,7 +2728,13 @@ mod swarm_panel_lifecycle_tests {
         );
         assert_eq!(
             child.session.as_ref().and_then(|s| s.title.as_deref()),
-            Some("Mote · explore — Revisa el gestor de correo y reporta")
+            Some("Mote · persistencia — Revisa el gestor de correo y reporta"),
+            "el nombre y la etiqueta del encargo, al lado y en ese orden"
+        );
+        assert_eq!(
+            child.agent_type_name.as_deref(),
+            Some("explore"),
+            "y el tipo de agente no se pierde por enseñar la etiqueta"
         );
     }
 
@@ -3091,6 +3131,44 @@ mod swarm_panel_lifecycle_tests {
         assert_eq!(
             summary,
             "Resultado de un sub-agente asíncrono · Fenix · child-1"
+        );
+    }
+
+    // Y el dueño quiere la etiqueta del encargo al lado del nombre: «Fenix ·
+    // persistencia» (lote 226).
+    #[test]
+    fn a_members_label_reads_beside_its_name_in_the_result_row() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        note_tool_use(&mut app, "child-1");
+        {
+            let child = app.sessions.get_mut("child-1").unwrap();
+            child.sub_agent_name = Some("Fenix".into());
+            child.sub_agent_label = Some("persistencia".into());
+        }
+
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "done".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        let tool = app.sessions[&coord]
+            .messages
+            .last()
+            .and_then(|m| m.tools.first())
+            .expect("the result row")
+            .clone();
+        let summary = crate::tui::render::utils::tool_card_summary(&tool.tool_name, &tool.args);
+        assert_eq!(
+            summary,
+            "Resultado de un sub-agente asíncrono · Fenix · persistencia · child-1",
+            "el nombre, la etiqueta del encargo y de quién es la sesión"
         );
     }
 

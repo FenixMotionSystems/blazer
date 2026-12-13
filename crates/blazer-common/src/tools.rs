@@ -5330,6 +5330,10 @@ pub struct SwarmSpawnMember {
     /// (or assigns one) and persists it, so every surface calls the agent the
     /// same thing.
     pub name: Option<String>,
+    /// Las palabras con las que el coordinador encargó este trabajo. El nombre
+    /// del miembro es siempre una estrella del fichero; esto se lee al lado —
+    /// «Vega · persistencia» (lote 226).
+    pub label: Option<String>,
     pub workspace: Option<String>,
     pub agent_type: Option<String>,
     pub profile: Option<String>,
@@ -5372,6 +5376,7 @@ pub fn parse_swarm_spawn_members(
         Ok(SwarmSpawnMember {
             objective,
             name: string_field("name"),
+            label: None,
             workspace: string_field("workspace"),
             agent_type: string_field("agent_type"),
             profile: string_field("profile"),

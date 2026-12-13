@@ -332,6 +332,26 @@ fn bare_model_id(id: &str) -> &str {
     id.rsplit_once('/').map(|(_, tail)| tail).unwrap_or(id)
 }
 
+/// The price an OpenRouter `:free` variant carries by its own name: zero.
+///
+/// The id is the provider's statement of the offer, the way `plan: true` on a
+/// provider entry is a hand-set statement — not a guess from a model family.
+/// It is read only after the price book, the hand-set entry and the catalogue
+/// have answered, so a published or pinned price always wins; and it only
+/// applies to the variant, never to the paid id it hangs from.
+pub fn free_variant_cost(model: &str) -> Option<ModelCost> {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .ends_with(":free")
+        .then_some(ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: None,
+            cache_write: None,
+        })
+}
+
 /// The price for `(provider, model)`, hand-set config beating the catalogue.
 ///
 /// `None` means unpriced — a local endpoint, or a model models.dev carries no
@@ -371,6 +391,15 @@ pub fn cost_for_model_using(
     let priced = resolve_cost(manual, catalog_cost(provider, model));
     if priced.is_some() {
         return priced;
+    }
+    // An OpenRouter `:free` variant is a price of zero the provider itself
+    // states in the id (decision of 13-12, lote 226). The catalogue usually
+    // lists the paid id and not the variant, so a lookup that only reads the
+    // catalogue answered `None` and every call on it counted as unpriced —
+    // the bar said `$0.00+` for a model that costs nothing. Read after the
+    // book and the catalogue, so a hand-set or published price still wins.
+    if let Some(free) = free_variant_cost(model) {
+        return Some(free);
     }
     // Last resort: the pair did not resolve, usually because the provider
     // reached the ledger as "unknown" (a call path that never set one). Price
@@ -425,7 +454,8 @@ pub fn costs_for_models_using(
                         manual_entry.as_ref().and_then(|e| cost_in_entry(e, model)),
                         catalog_entry.and_then(|e| cost_in_entry(e, model)),
                     )
-                })?;
+                })
+                .or_else(|| free_variant_cost(model))?;
             Some((model.clone(), cost))
         })
         .collect()
@@ -675,6 +705,39 @@ mod tests {
             cache_write: None,
         };
         assert!(!named_free_but_paid.is_free());
+    }
+
+    /// Lote 226 — an OpenRouter `:free` variant costs nothing and that is a
+    /// price, not a hole: `$0.00+` means "some call could not be priced", and
+    /// a variant the relay names `:free` is priced at zero by the provider
+    /// itself. The catalogue usually lists the paid id and not the variant, so
+    /// a lookup that only reads the catalogue answered `None` and the bar said
+    /// the total was a floor.
+    #[test]
+    fn a_free_variant_is_a_known_zero_and_never_an_unpriced_call() {
+        let free = ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        // A variant no catalogue has ever listed.
+        assert_eq!(
+            cost_for_model_using(None, "openrouter", "totally-new-model-9:free", None),
+            Some(free)
+        );
+        // The ledger prices that call as 0, known — the difference between
+        // `$0.00` and `$0.00+`.
+        let (cost, source) = crate::ledger::price_call_in(
+            None,
+            "openrouter",
+            "totally-new-model-9:free",
+            &TokenUsage::from_totals(1_000, 500),
+        );
+        assert_eq!(cost, Some(0.0));
+        assert_eq!(source, crate::ledger::CostSource::Computed);
+        // A paid model whose name happens to end in nothing like it stays paid.
+        assert!(cost_for_model_using(None, "openrouter", "sonnet", None) != Some(free));
     }
 
     #[test]

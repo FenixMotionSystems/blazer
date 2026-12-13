@@ -20,8 +20,12 @@ pub(crate) enum ToolApprovalDecision {
         is_error: bool,
         approval_origin: Option<String>,
     },
-    /// User rejected the tool.
-    Rejected,
+    /// User rejected the tool, and said why when they did.
+    ///
+    /// The reason is the person's own words and belongs in the tool's result
+    /// (lote 226): queued as a message of its own it arrived after whatever
+    /// woke the next turn, and the model went on without it.
+    Rejected { reason: Option<String> },
     /// The person stopped the turn while the question was up: a cancel, the
     /// web's «send now», or a steer. Nothing ran and nothing failed — the card
     /// left because the turn did, and the turn closes saying so (21.2).

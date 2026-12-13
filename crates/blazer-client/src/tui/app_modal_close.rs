@@ -49,7 +49,10 @@ impl App {
             self.modal = None;
             if let Some(s) = self.sessions.get(&session_id) {
                 if let Some(tx) = &s.agent_host_tx {
-                    let _ = tx.send(HostMessage::RejectTool { tool_id });
+                    let _ = tx.send(HostMessage::RejectTool {
+                        tool_id,
+                        reason: None,
+                    });
                 }
             }
         } else if self.agent_delete_cancel() {

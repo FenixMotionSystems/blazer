@@ -457,6 +457,93 @@ pub fn valid_env_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// A place the person may open to the jail read-write, beyond the workspace.
+///
+/// Lote 226 — the shared lock `cargo-safe` takes lives outside the project, and
+/// inside the cage `~` is read-only, so `flock` failed and nothing compiled.
+/// The list is the person's, written in `[sandbox] writable_paths`; this is the
+/// one rule its entries are read through, and it is deliberately narrow:
+///
+/// - an absolute path, never `~` or `~/…` (a home-relative spelling would open
+///   the whole home by accident), never `/`, never one with `..`;
+/// - never a key store or a key: `.ssh`, `.gnupg`, `.password-store`, the
+///   credential `auth.json`s, a private key or a certificate bundle.
+///
+/// `None` means "not a path this list may name", and the caller drops it.
+pub fn valid_jail_writable_path(raw: &str) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let text = raw.trim();
+    if text.is_empty() || text.starts_with('~') {
+        return None;
+    }
+    let path = std::path::PathBuf::from(text);
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    if components.next().is_none() {
+        // `/` itself.
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    if looks_like_a_key(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Whether this path is, or is inside, something the jail must keep shut.
+///
+/// The names are matched by component and by file name, never by substring: a
+/// project folder called `keysmith` is not a key store.
+fn looks_like_a_key(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut names: Vec<String> = Vec::new();
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            names.push(name.to_string_lossy().to_ascii_lowercase());
+        }
+    }
+    let Some(file_name) = names.last() else {
+        return true;
+    };
+    if names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            ".ssh" | ".gnupg" | ".password-store" | ".aws" | ".kube" | ".docker"
+        )
+    }) {
+        return true;
+    }
+    // `~/.blazer/auth.json`, `~/.codex/auth.json`: a credential, whatever the
+    // folder around it is called.
+    if file_name == "auth.json" {
+        return true;
+    }
+    if file_name == "id_rsa"
+        || file_name == "id_ed25519"
+        || file_name == "id_ecdsa"
+        || file_name == "id_dsa"
+        || file_name == ".netrc"
+        || file_name == ".pgpass"
+    {
+        return true;
+    }
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(extension.as_str(), "pem" | "key" | "p12" | "pfx" | "kdbx")
+}
+
 /// The `pass_env` list of a jail, as the `(name, value)` pairs bwrap wants.
 ///
 /// Pure on purpose: the value is looked up through `lookup`, so a test pins
@@ -670,7 +757,10 @@ pub fn build_agent_jail(
     let workspace = jail.workspace.to_string_lossy().into_owned();
     args.extend(["--bind", &workspace, &workspace].map(str::to_string));
     for path in &jail.extra_rw {
-        if path.is_dir() {
+        // A folder a call starts in, and a file the person opened (a shared
+        // lock is a file): both are mounted the same way, and `-try` leaves a
+        // path that is gone to bwrap instead of taking the jail down.
+        if path.exists() {
             let path = path.to_string_lossy().into_owned();
             args.extend(["--bind-try", &path, &path].map(str::to_string));
         }

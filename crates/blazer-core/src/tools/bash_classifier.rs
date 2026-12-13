@@ -260,6 +260,42 @@ pub fn classify_bash_command_with(command: &str, ctx: &RiskContext) -> RiskLevel
     level
 }
 
+/// The risk of one call to the `git` tool, graded like the shell line it is.
+///
+/// `subcommand` and `args` are the tool's own shape (`{"subcommand": "status",
+/// "args": ["--short"]}`); `workspace_root` is the session's project and `cwd`
+/// the folder the call acts in, when it names one. A read is `Safe`; a write
+/// in the project is `Low`; a call that acts outside it — an absolute `cwd`
+/// out of the tree — is `High`, so the reviewer reads it the way it reads any
+/// other action that leaves the project (lote 226).
+///
+/// Without a workspace there is nothing to be outside of, and the answer is
+/// what the subcommand alone says.
+pub fn classify_git_call(
+    subcommand: &str,
+    args: &[String],
+    workspace_root: Option<&Path>,
+    cwd: Option<&Path>,
+) -> RiskLevel {
+    let mut words = Vec::with_capacity(args.len() + 1);
+    words.push(subcommand.trim().to_string());
+    words.extend(args.iter().cloned());
+    let level = git_level(&words);
+    if level >= RiskLevel::High {
+        return level;
+    }
+    let acts_in = match (cwd, workspace_root) {
+        (Some(cwd), Some(root)) if cwd.is_relative() => root.join(cwd),
+        (Some(cwd), _) => cwd.to_path_buf(),
+        (None, Some(root)) => root.to_path_buf(),
+        (None, None) => return level,
+    };
+    match workspace_root {
+        Some(root) if !acts_in.starts_with(root) => level.max(RiskLevel::High),
+        _ => level,
+    }
+}
+
 pub fn risk_warning(level: RiskLevel) -> Option<String> {
     match level {
         RiskLevel::Forbidden => Some(
@@ -2360,6 +2396,52 @@ mod tests {
         // still the worst thing git can do without asking.
         assert_eq!(level("git push origin main"), RiskLevel::High);
         assert_eq!(level("git push --force"), RiskLevel::Critical);
+    }
+
+    /// Lote 226 — the `git` tool is graded like the shell line it is. A read
+    /// is `Safe` wherever in the project it runs — its own worktree included,
+    /// whose `.git` file points at the project's common repo — a commit in
+    /// that folder is the `Low` write it is, and a call acting outside the
+    /// project is `High`, the same answer a write there gets.
+    #[test]
+    fn a_git_tool_call_is_graded_by_what_it_does_and_where() {
+        let project = std::path::Path::new("/home/ana/proyectos/mail-project");
+        let worktree = project.join("main/worktrees/a-persistencia");
+        let in_the_worktree = |sub: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            classify_git_call(sub, &args, Some(project), Some(&worktree))
+        };
+        assert_eq!(
+            in_the_worktree("status", &["--short"]),
+            RiskLevel::Safe,
+            "reading git is Safe in the child's own worktree"
+        );
+        assert_eq!(
+            in_the_worktree("log", &["--oneline", "-3"]),
+            RiskLevel::Safe
+        );
+        assert_eq!(in_the_worktree("branch", &["--show-current"]), RiskLevel::Safe);
+        assert_eq!(
+            in_the_worktree("commit", &["-m", "x"]),
+            RiskLevel::Low,
+            "a commit in its own worktree is a write inside the project"
+        );
+        // An absolute folder that leaves the project is High, even for a read:
+        // it is not what the order does, it is where it acts.
+        assert_eq!(
+            classify_git_call(
+                "status",
+                &[],
+                Some(project),
+                Some(std::path::Path::new("/home/ana/otro-repo"))
+            ),
+            RiskLevel::High
+        );
+        // Sending stays High whatever the folder.
+        assert_eq!(
+            in_the_worktree("push", &["origin", "main"]),
+            RiskLevel::High
+        );
     }
 
     /// `gh`: only what **sends** is High (decision of 13-12, tanda A5). The

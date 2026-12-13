@@ -674,6 +674,7 @@ impl App {
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::RejectTool {
                     tool_id: modal.tool_id.clone(),
+                    reason: None,
                 });
             }
             s.denied_tool_ids.insert(modal.tool_id.clone());
@@ -690,6 +691,7 @@ impl App {
         if let Some(ws_tx) = &self.server_ws_tx {
             if let Ok(json) = serde_json::to_string(&ClientMessage::RejectToolExecution {
                 id: modal.tool_id.clone(),
+                reason: None,
             }) {
                 let _ = ws_tx.send(WsMessage::Text(json.into()));
             }

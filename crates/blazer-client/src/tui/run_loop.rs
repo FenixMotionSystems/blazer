@@ -2711,25 +2711,22 @@ where
                                             .map_or(false, |s| !s.pending_approvals.is_empty())
                                         {
                                             if app.deny_input.is_some() {
-                                                // Submit deny with optional reason
-                                                let reason = app.deny_input.take().unwrap_or_default();
+                                                // «No, y te digo por qué»: the
+                                                // reason travels with the
+                                                // rejection and becomes part of
+                                                // the tool's result (lote 226).
+                                                // It is not queued as a user
+                                                // message and the turn is not
+                                                // aborted: a `sub_agent_result`
+                                                // that woke a new turn used to
+                                                // get there first, and the
+                                                // model went on without ever
+                                                // reading the reason.
+                                                let reason =
+                                                    app.deny_input.take().unwrap_or_default();
                                                 app.deny_input_cursor = 0;
-                                                app.deny_pending_tool().await;
-                                                if !reason.is_empty() {
-                                                    app.command_queue().push(
-                                                        QueuedCommand::UserMessage(
-                                                            i18n::t(&app.lang, "tool-rejected", &[("reason", &reason)]).to_string(),
-                                                        ),
-                                                        CommandPriority::High,
-                                                    );
-                                                }
-
-                                                // Abort current generation immediately so the
-                                                // queued rejection takes effect. Shared with
-                                                // steering — see `abandon_active_turn`, which
-                                                // exists because these two had drifted apart.
-                                                app.abandon_active_turn();
-                                                app.push_system_message(tr!(app, "tool-rejected-stop"));
+                                                app.deny_pending_tool_with_reason(Some(&reason))
+                                                    .await;
                                             } else {
                                                 // An `env_request` card answers
                                                 // about one variable (lote 223):

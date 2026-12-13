@@ -176,6 +176,9 @@ pub struct TuiSessionState {
     /// to their parent so they don't bleed into other/new sessions.
     pub parent_session_id: Option<String>,
     pub sub_agent_name: Option<String>,
+    /// Las palabras con las que el coordinador encargó el trabajo, para leerlas
+    /// al lado del nombre — «Vega · persistencia» (lote 226).
+    pub sub_agent_label: Option<String>,
     pub spawned_at: Option<std::time::Instant>,
     /// Set once when the sub-agent finishes, so the card's elapsed time freezes
     /// instead of ticking forever (V1b). `None` while still running.
@@ -248,6 +251,17 @@ pub struct StashedDraft {
 }
 
 impl TuiSessionState {
+    /// Cómo se llama a este miembro en un panel, un título o una tarjeta: el
+    /// nombre y, cuando el encargo traía etiqueta, la etiqueta al lado —
+    /// «Vega · persistencia» (lote 226).
+    pub fn member_title(&self) -> Option<String> {
+        let name = self.sub_agent_name.as_deref()?;
+        Some(blazer_core::subagent_name::member_title(
+            name,
+            self.sub_agent_label.as_deref(),
+        ))
+    }
+
     pub fn new(id: String) -> Self {
         Self {
             id,
@@ -316,6 +330,7 @@ impl TuiSessionState {
             is_subagent: false,
             parent_session_id: None,
             sub_agent_name: None,
+            sub_agent_label: None,
             spawned_at: None,
             completed_at: None,
             current_tool_activity: None,
