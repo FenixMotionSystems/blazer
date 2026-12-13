@@ -210,6 +210,7 @@ fn should_expose_in_prompt(
                     | ToolType::ReadFile
                     | ToolType::WriteFile
                     | ToolType::EditFile
+                    | ToolType::NotebookEdit
                     | ToolType::ListDir
                     | ToolType::Grep
                     | ToolType::Glob
@@ -270,6 +271,7 @@ fn should_expose_in_prompt(
                 | ToolType::ReadFile
                 | ToolType::WriteFile
                 | ToolType::EditFile
+                | ToolType::NotebookEdit
                 | ToolType::ListDir
                 | ToolType::Grep
                 | ToolType::Glob
@@ -304,6 +306,7 @@ fn should_expose_in_prompt(
         ToolType::ReadFile
             | ToolType::WriteFile
             | ToolType::EditFile
+            | ToolType::NotebookEdit
             | ToolType::ListDir
             | ToolType::MoveFile
             | ToolType::CopyFile
@@ -942,6 +945,7 @@ Tools available here:
 ## Using tools
 - Give every call a `description` argument: one short sentence saying what this call does and why ({{"command": "cargo build", "description": "Build to check the change compiles"}}). It is the only part of the call the person sees in the interface, so write it for them.
 - Look narrowly before reading broadly: `list_dir`, `glob` and `grep` to find the spot, then `read_file` with `offset`/`limit` for the part you need. `read_file` returns a window by default; ask for the next window rather than the whole of a large file.
+- A Jupyter notebook (`.ipynb`) is read through `read_file` cell by cell, each cell with the id it answers to, and it is changed only with `notebook_edit` — never with `edit_file`, which would break its JSON. Changing a code cell's source empties that cell's outputs, which no longer describe it.
 - When you have the cause and the plan, carry it out: do not reopen questions you have already settled.
 - Identifiers (task ids, shell ids, session ids, file ids) come only from tool results or from the person. Never invent or edit one; if one fails, look it up again.
 {discovery_rules}{host_capabilities_rules}- Credentials are not yours to read. Never open the credential store (`~/.blazer/auth.json`) or print keys from the environment: whatever you print is sent to the model provider and kept in the logs. If a key is missing, tell the person which environment variable to set, or to run `/gen key <service>` (for example `/gen key fal`) in Blazer, which opens a private field; never ask them to paste a key into the chat.

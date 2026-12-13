@@ -172,6 +172,7 @@ pub mod jail;
 pub(crate) mod local_capabilities;
 pub(crate) mod mcp_job;
 pub mod memory;
+pub mod notebook;
 pub mod parser;
 pub mod propose_plan;
 pub mod process_tree;
@@ -981,7 +982,7 @@ fn resolve_local_args(
         root.map(|root| serde_json::Value::String(root.display().to_string()))
     };
     match tool {
-        ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile => {
+        ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit => {
             if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
                 if let Some(resolved) = resolve(path) {
                     sanitized["path"] = resolved;
@@ -1058,7 +1059,9 @@ fn path_that_needs_a_folder(tool: &ToolType, args: &serde_json::Value) -> Option
             .then(|| NeedsAFolder::Path(raw.to_string()))
     };
     match tool {
-        ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile => relative("path"),
+        ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit => {
+            relative("path")
+        }
         ToolType::ListDir | ToolType::Grep | ToolType::Search | ToolType::Glob => {
             match args.get("path").and_then(|value| value.as_str()) {
                 Some(raw) if !raw.trim().is_empty() => relative("path"),
@@ -1163,7 +1166,7 @@ fn sanitize_args_for_host_policy(
             let resolved = ensure_policy_path(&path, &read_roots, &policy)?;
             sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
         }
-        ToolType::WriteFile | ToolType::EditFile => {
+        ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit => {
             if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
                 let resolved = ensure_policy_path(path, &write_roots, &policy)?;
                 sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
@@ -1763,22 +1766,23 @@ impl ToolExecutor {
         self.config_keys_desk.lock().unwrap().clone()
     }
 
-    /// What a `set_config` call would change, for the card that asks.
+    /// What a call would change, for the card that asks: the diff of a setting
+    /// (`set_config`) and the diff of a notebook cell (`notebook_edit`).
     ///
     /// The run loop asks *before* the question, so the person sees the lines
     /// that differ instead of the call's JSON. `None` for every other tool, and
-    /// for a `set_config` the registry refuses: there is nothing to paint and
-    /// nothing to approve, and the refusal itself is delivered when the tool
-    /// runs.
-    pub(crate) async fn config_preview(
+    /// for a call the tool itself would refuse: there is nothing to paint and
+    /// nothing to approve, and the refusal is delivered when the tool runs.
+    pub(crate) async fn change_preview(
         &self,
         tool: &ToolType,
         args: &serde_json::Value,
     ) -> Option<blazer_common::config_change::Preview> {
-        if *tool != ToolType::SetConfig {
-            return None;
+        match tool {
+            ToolType::SetConfig => config::preview(self.config_keys_desk(), args).await,
+            ToolType::NotebookEdit => notebook::change_preview(args).await,
+            _ => None,
         }
-        config::preview(self.config_keys_desk(), args).await
     }
 
     fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
@@ -2354,6 +2358,7 @@ impl ToolExecutor {
             ToolType::ReadFile => file::read_file(&args).await,
             ToolType::WriteFile => file::write_file(&args).await,
             ToolType::EditFile => file::edit_file(&args).await,
+            ToolType::NotebookEdit => notebook::notebook_edit(&args).await,
             ToolType::ListDir => file::list_dir(&args).await,
             ToolType::MoveFile => file::move_file(&args).await,
             ToolType::CopyFile => file::copy_file(&args).await,

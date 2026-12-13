@@ -495,6 +495,28 @@ fn person_rows() -> Vec<Row> {
             [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
             &[],
         ),
+        // Lote 228 — una celda de un cuaderno es una escritura de fichero como
+        // `edit_file`: mismo nivel, mismo sitio, misma respuesta en cada modo.
+        row(
+            "editar una celda de un cuaderno dentro de la carpeta (`notebook_edit`)",
+            Call::File {
+                tool: T::NotebookEdit,
+                from: None,
+                to: Some(Inside),
+            },
+            [Outcome::Ask, Outcome::Pass, Outcome::Pass, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
+        row(
+            "editar una celda de un cuaderno fuera de la carpeta",
+            Call::File {
+                tool: T::NotebookEdit,
+                from: None,
+                to: Some(Outside),
+            },
+            [Outcome::Ask, Outcome::Ask, Outcome::Review, Outcome::Pass, Outcome::Reject],
+            &[],
+        ),
         row(
             "escribir un archivo fuera de la carpeta (13-11: es «alto»)",
             Call::File {

@@ -20,6 +20,8 @@ const MUTATING_TOOLS: &[&str] = &[
     "edit",
     "Edit",
     "EditFile",
+    "notebook_edit",
+    "NotebookEdit",
     "move_file",
     "MoveFile",
     "copy_file",

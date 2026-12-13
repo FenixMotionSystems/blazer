@@ -154,6 +154,8 @@ impl WorkspaceChangeHook {
                 | "edit"
                 | "Edit"
                 | "EditFile"
+                | "notebook_edit"
+                | "NotebookEdit"
                 | "move_file"
                 | "mv"
                 | "rename"

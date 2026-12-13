@@ -5594,7 +5594,12 @@ fn notice_line(message: &AgentMessage) -> Option<String> {
 fn note_touched_paths(slot: &mut AgentSlot, tool: &str, args: &Value) {
     let writes = matches!(
         tool,
-        "write_file" | "edit_file" | "move_file" | "copy_file" | "apply_patch"
+        "write_file"
+            | "edit_file"
+            | "notebook_edit"
+            | "move_file"
+            | "copy_file"
+            | "apply_patch"
     );
     for key in [
         "path",
