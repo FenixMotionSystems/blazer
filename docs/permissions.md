@@ -222,9 +222,13 @@ there — a build in another checkout is a real thing — and nothing else is.
 `git push`, `git pull`, `git fetch`, `git ls-remote`, a `clone` of a remote URL
 and any `gh …` need your credentials, and those live behind your desktop
 keyring, which the jail does not mount. So when such an order is **the whole
-line**, it runs outside the jail, in your own session, and goes through the
-reviewer like any other `High` action (`crates/blazer-core/src/tools/bash_classifier.rs`
-grades it). A line that mixes it with something else — `git push && cargo test`
+line**, it runs outside the jail, in your own session. What it **sends** is
+graded High and goes through the reviewer like any other High action; what it
+only **reads** — `git fetch`, `git pull`, `git ls-remote`, a `clone`, and the
+query half of `gh` (`list`, `view`, `status`, `diff`, `checks`, `api` without a
+method that writes) — is Low again, like any other read
+(`crates/blazer-core/src/tools/bash_classifier.rs` grades it). A line that
+mixes it with something else — `git push && cargo test`
 — stays inside, because what follows the first segment is what a wrapper would
 hide; the tool's result then tells the model to run the remote order alone. A
 `clone` of a local folder is not a remote: it stays in.

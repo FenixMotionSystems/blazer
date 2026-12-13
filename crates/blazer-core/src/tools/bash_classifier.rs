@@ -1197,10 +1197,12 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
             }
         }
         "git" => git_level(args),
-        // Every `gh` order is an order to GitHub with the person's token on
-        // it, and in `auto` it runs outside the jail, in their session, where
-        // the keyring is (lote 105c). The reviewer sees it, like any High.
-        "gh" => RiskLevel::High,
+        // `gh`: only what **sends** is High (decision of 13-12, tanda A5). The
+        // query verbs read and are Low; everything else — creating, closing,
+        // commenting, merging, releasing, an `api` that writes, and anything
+        // the rule does not recognise — stays High, because the token still
+        // leaves with it and the person did not name it.
+        "gh" => gh_level(args),
         _ => RiskLevel::Medium,
     }
 }
@@ -1208,6 +1210,131 @@ fn classify_table(prog: &str, args: &[String], ctx: &RiskContext, cwd: Option<&s
 // ---------------------------------------------------------------------------
 // Program-specific helpers
 // ---------------------------------------------------------------------------
+
+/// The `gh` verbs that only read (decision of 13-12, tanda A5): the person's
+/// own list. They appear after the object word — `gh pr view`, `gh issue
+/// list` — so the rule reads them where `gh` puts them.
+const GH_QUERY_WORDS: &[&str] = &["list", "view", "status", "diff", "checks"];
+
+/// The objects `gh`'s query verbs hang from (`gh pr view`, `gh run list`).
+/// Recognised on purpose: an object the rule does not know is an order the
+/// rule cannot read, and what it cannot read it grades High.
+const GH_OBJECT_WORDS: &[&str] = &[
+    "pr",
+    "issue",
+    "run",
+    "repo",
+    "release",
+    "gist",
+    "workflow",
+    "label",
+    "milestone",
+    "org",
+    "project",
+    "secret",
+    "auth",
+    "variable",
+    "ssh-key",
+    "cache",
+    "extension",
+];
+
+/// The HTTP methods that make `gh api` send something: anything with one of
+/// them writes to GitHub, whatever the endpoint is. `GET` (and the odd
+/// `HEAD`/`OPTIONS`) keeps reading.
+const GH_API_WRITING_METHODS: &[&str] = &["post", "patch", "put", "delete"];
+
+/// The flags that put a body in the request: with one of them `gh api` sends,
+/// even without `-X` (gh itself turns them into a POST).
+const GH_API_BODY_FLAGS: &[&str] = &["-f", "--field", "-F", "--raw-field", "--input"];
+
+/// The level of one `gh` order: only what **sends** is High.
+///
+/// The order is `gh [<object>] <verb> …`: `pr view 12`, `issue list`. The verb
+/// is the first non-flag word after the object, or the first word of all when
+/// there is no object (`gh status`). A query verb reads and is Low; `api`
+/// reads unless `-X`/`--method` names a method that writes or a flag puts a
+/// body in; every other verb — and any object the rule does not know — is
+/// High, because the person's token still leaves with an order they did not
+/// name. Values after the verb are not judged: `12` and `repos/owner/repo`
+/// say nothing about what the order does.
+fn gh_level(args: &[String]) -> RiskLevel {
+    let mut method: Option<String> = None;
+    let mut body = false;
+    let mut words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_ascii_lowercase();
+        // `-XPOST` and `-X POST` both spell the method; `--method=POST` too.
+        if arg == "-x" || arg == "--method" {
+            method = args.get(i + 1).map(|value| {
+                value
+                    .trim()
+                    .trim_start_matches('-')
+                    .to_ascii_lowercase()
+            });
+            i += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--method=") {
+            method = Some(value.trim().to_ascii_lowercase());
+            i += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-x") {
+            method = Some(value.trim().to_ascii_lowercase());
+            i += 1;
+            continue;
+        }
+        if GH_API_BODY_FLAGS.contains(&arg.as_str()) {
+            body = true;
+            // These take a value (`-f key=value`, `--input file`); it is not a
+            // word of the order, so it is skipped.
+            if arg != "--input" {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        words.push(args[i].as_str());
+        i += 1;
+    }
+    if method
+        .as_deref()
+        .is_some_and(|value| GH_API_WRITING_METHODS.contains(&value))
+    {
+        return RiskLevel::High;
+    }
+    if words.is_empty() {
+        // `gh` on its own, or only flags: nothing the rule can read.
+        return RiskLevel::High;
+    }
+    let mut verb = words[0];
+    if GH_OBJECT_WORDS.contains(&verb) {
+        match words.get(1) {
+            Some(next) => verb = next,
+            // An object with no verb (`gh pr`) is not an order the rule can
+            // read either.
+            None => return RiskLevel::High,
+        }
+    }
+    if verb == "api" {
+        // A body flag makes it send even with no method named.
+        return if body {
+            RiskLevel::High
+        } else {
+            RiskLevel::Low
+        };
+    }
+    if GH_QUERY_WORDS.contains(&verb) {
+        return RiskLevel::Low;
+    }
+    RiskLevel::High
+}
 
 fn subcommand(args: &[String]) -> Option<&str> {
     args.iter()
@@ -1319,18 +1446,13 @@ fn git_level(args: &[String]) -> RiskLevel {
                 RiskLevel::High
             }
         }
-        // What leaves the machine is High, and `auto` hands it to the reviewer
-        // (lote 105c, task `git-remoto`): `pull`, `fetch`, `ls-remote` and a
-        // clone of a remote all need the person's credentials. A clone of a
-        // folder is a copy inside the disk and stays Low.
-        "pull" | "fetch" | "ls-remote" => RiskLevel::High,
-        "clone" => {
-            if git_subcommand_talks_with_a_remote(Some("clone"), rest) {
-                RiskLevel::High
-            } else {
-                RiskLevel::Low
-            }
-        }
+        // What only **reads** is Low again (decision of 13-12, tanda A5):
+        // `pull`, `fetch`, `ls-remote` and a clone — of a remote or of a
+        // folder — change nothing on the remote, so asking for them in `edit`
+        // was a question about reading. They still leave the jail in `auto`
+        // (`remote_talk`), with the person's credentials — only the level
+        // moved.
+        "pull" | "fetch" | "ls-remote" | "clone" => RiskLevel::Low,
         "reset" | "clean" => RiskLevel::Medium,
         "branch" => {
             if rest
@@ -2196,14 +2318,15 @@ mod tests {
         );
     }
 
-    /// Lote 105c (task `git-remoto`): what talks with a remote is High, so in
-    /// `auto` the reviewer sees it and in `edit` the person does. `git commit`,
-    /// `status`, `diff`, `log` do not leave the machine and stay Low.
+    /// Lote 105c made every remote order High; the decision of 13-12 (tanda A5,
+    /// lote 105c again) put reading back where it was: what only **reads** over
+    /// the network is Low again, because in `edit` and `ask` a `git fetch`
+    /// went back to asking for something that changes nothing on the remote.
+    /// What it still does is leave the jail in `auto` (`remote_talk`, below) —
+    /// only the level changed, not where it runs.
     #[test]
-    fn a_git_order_that_talks_with_a_remote_is_high() {
+    fn a_git_order_that_only_reads_is_low_again() {
         for command in [
-            "git push",
-            "git push origin main",
             "git pull",
             "git fetch",
             "git fetch --all --prune",
@@ -2213,8 +2336,8 @@ mod tests {
         ] {
             assert_eq!(
                 level(command),
-                RiskLevel::High,
-                "{command} speaks with a remote: it goes to the reviewer in auto"
+                RiskLevel::Low,
+                "{command} only reads: it goes through like any other read"
             );
         }
         // A clone of a folder is not a remote, and neither is the rest of git.
@@ -2233,16 +2356,63 @@ mod tests {
                 level(command)
             );
         }
-        // A force push is still the worst thing git can do without asking.
+        // Sending is still the high thing it always was, and a force push is
+        // still the worst thing git can do without asking.
+        assert_eq!(level("git push origin main"), RiskLevel::High);
         assert_eq!(level("git push --force"), RiskLevel::Critical);
     }
 
-    /// `gh` is an order to GitHub: every one of them needs the token, so every
-    /// one of them is High and goes through the reviewer in `auto`.
+    /// `gh`: only what **sends** is High (decision of 13-12, tanda A5). The
+    /// query verbs (`list`, `view`, `status`, `diff`, `checks`, `api` without
+    /// a writing method) read and stay Low; creating, closing, commenting,
+    /// merging, releasing and an `api` that writes stay High, and so does
+    /// anything the rule does not recognise.
     #[test]
-    fn a_gh_order_is_high() {
-        for command in ["gh pr list", "gh api user", "gh release create v1", "gh"] {
-            assert_eq!(level(command), RiskLevel::High, "{command} needs the token");
+    fn only_a_gh_order_that_sends_is_high() {
+        for command in [
+            "gh pr list",
+            "gh pr view 12",
+            "gh pr checks 12",
+            "gh pr diff 12",
+            "gh issue list",
+            "gh issue view 3",
+            "gh run list",
+            "gh status",
+            "gh api user",
+            "gh api repos/FenixMotionSystems/blazer",
+            "gh api -X GET user",
+            "gh api --method GET repos/x",
+        ] {
+            assert_eq!(
+                level(command),
+                RiskLevel::Low,
+                "{command} only reads: it goes through like any other read"
+            );
+        }
+        for command in [
+            "gh pr create --fill",
+            "gh pr merge 12",
+            "gh pr close 12",
+            "gh pr comment 12 --body hola",
+            "gh release create v1",
+            "gh issue create --title x",
+            "gh issue close 3",
+            "gh issue comment 3 --body hola",
+            "gh api -X POST repos/x/hooks",
+            "gh api --method PATCH user",
+            "gh api -X DELETE repos/x",
+            "gh api -X PUT repos/x",
+            // Not a query verb: the rule does not recognise it, and what it
+            // does not recognise stays High.
+            "gh auth login",
+            "gh secret set MI_CLAVE",
+            "gh",
+        ] {
+            assert_eq!(
+                level(command),
+                RiskLevel::High,
+                "{command} sends, or the rule does not know it: High"
+            );
         }
     }
 
