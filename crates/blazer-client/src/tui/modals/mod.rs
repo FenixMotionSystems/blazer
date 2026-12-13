@@ -55,6 +55,24 @@ pub enum AppModal {
     PeerHeld(crate::tui::app_peers::PeerHeldModal),
 }
 
+impl AppModal {
+    /// Whether this screen covers the conversation (decision of 13-12, tanda
+    /// A9): the three the owner named — model, sessions, provider — and the
+    /// two that paint over the whole terminal, a tool's card and an image.
+    /// The small menus (effort, theme, the MCP pickers) let the person still
+    /// read the box they are dictating into, so they do not count.
+    pub fn covers_the_conversation(&self) -> bool {
+        matches!(
+            self,
+            AppModal::ModelPicker(_)
+                | AppModal::SessionPicker(_)
+                | AppModal::ProviderPicker(_)
+                | AppModal::Tool(_)
+                | AppModal::ImagePreview(_)
+        )
+    }
+}
+
 /// P13 — theme picker with live preview. Themes themselves live in
 /// `app.available_themes` (this only tracks list state); the picker
 /// previews the theme under the cursor as you move, persists on Enter,

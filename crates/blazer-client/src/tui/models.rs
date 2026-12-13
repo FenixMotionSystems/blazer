@@ -162,6 +162,10 @@ pub struct BlazerClientToml {
     /// they chose (lote 156). Absent is today's prompt: no heading, no tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<blazer_common::personalization::Personalization>,
+    /// `[sandbox]` — what the jail the agent runs in starts with. Absent
+    /// means the jail keeps every variable it owns shut (lote 223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<BlazerClientTomlSandbox>,
 }
 
 /// `[chatgpt] signin = "codex" | "official"`.
@@ -203,6 +207,21 @@ pub struct BlazerClientTomlRecap {
     /// The model that writes it. Omit it and the session's own model answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+/// `[sandbox] pass_env = [...]` — the variables the agent's jail lets through
+/// before anybody asks (lote 223).
+///
+/// Written only by the «Siempre» answer on an `env_request` card; a name that
+/// is already there is not repeated. Absent means the list is empty, which is
+/// every config written before this feature — the jail keeps every door shut
+/// unless the person opens it here or answers a card in the conversation.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlazerClientTomlSandbox {
+    /// The names the jail copies from the person's environment into the
+    /// agent's. Order is kept as written; duplicates are dropped on save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
 }
 
 /// `[notify]` — the one switch that silences the desktop notices, and what it

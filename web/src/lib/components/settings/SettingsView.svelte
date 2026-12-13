@@ -77,6 +77,10 @@
   let memoryBusy = $state(false);
   let memoryMsg = $state<string | null>(null);
   let memoryConfirmDelete = $state(false);
+  /** De dónde salió la última nota movida (decisión del 13-12, tanda A9):
+   *  mientras el aviso de «Movida» está a la vista, un «Deshacer» la devuelve.
+   *  Se gasta al usarlo y se va al cerrar la nota o abrir otra. */
+  let memoryMovedFrom = $state<{ scope: string; name: string } | null>(null);
   /** La nota que se está creando (lote 206, decisión Memoria 7: «Nueva nota» y
    *  «Mover a…»): dónde nace y con qué nombre. */
   let memoryNewOpen = $state(false);
@@ -247,7 +251,10 @@
     if (outcome.ok) {
       enterMemoryScope(target);
       await openMemoryFile(target, name);
-      memoryMsg = copy.memoryMoved;
+      // A move is one click, so its notice carries the way back (decision of
+      // 13-12): the person sees where it went and can undo it right there.
+      memoryMovedFrom = { scope, name };
+      memoryMsg = copy.memoryMovedTo.replace('{scope}', scopeLabel(target));
       return;
     }
     if (outcome.reason === 'exists') {
@@ -257,6 +264,39 @@
     if (outcome.reason === 'delete') {
       // It is in both places. The list on screen has to show that, or the person
       // will believe the move was complete and edit the wrong copy.
+      await fetchMemoryIndex();
+      memoryMsg = copy.memoryMovePartial.replace('{error}', outcome.detail ?? '');
+      return;
+    }
+    memoryMsg = copy.memoryMoveFailed.replace(
+      '{error}',
+      outcome.reason === 'read' ? copy.memoryReadFailed : (outcome.detail ?? outcome.reason),
+    );
+  }
+
+  /** «Deshacer» the last move: back to the scope it came from. The undo is
+   *  spent — the notice that follows says the note is back, and moving it
+   *  again starts a new one. */
+  async function undoMemoryMove() {
+    if (!memoryOpen || !memoryMovedFrom || memoryBusy) return;
+    if (memoryMovedFrom.name !== memoryOpen.name) return;
+    const { scope, name } = memoryOpen;
+    const back = memoryMovedFrom.scope;
+    memoryBusy = true;
+    const outcome = await moveMemoryFile(scope, name, back);
+    memoryBusy = false;
+    memoryMovedFrom = null;
+    if (outcome.ok) {
+      enterMemoryScope(back);
+      await openMemoryFile(back, name);
+      memoryMsg = copy.memoryMovedBack;
+      return;
+    }
+    if (outcome.reason === 'exists') {
+      memoryMsg = copy.memoryMoveExists;
+      return;
+    }
+    if (outcome.reason === 'delete') {
       await fetchMemoryIndex();
       memoryMsg = copy.memoryMovePartial.replace('{error}', outcome.detail ?? '');
       return;
@@ -282,6 +322,7 @@
     memoryMsg = null;
     memoryLoadFailed = false;
     memoryConfirmDelete = false;
+    memoryMovedFrom = null;
   }
 
   async function saveOpenMemoryFile() {
@@ -754,7 +795,18 @@
                 {/each}
               </div>
             {/if}
-            {#if memoryMsg}<div class="conn-status">{memoryMsg}</div>{/if}
+            {#if memoryMsg}
+              <div class="conn-status">
+                {memoryMsg}
+                {#if memoryMovedFrom && memoryOpen && memoryMovedFrom.name === memoryOpen.name}
+                  <!-- «Movida» con su manera de volver: mover es un clic, y el
+                       aviso breve trae el «Deshacer» al lado. -->
+                  <button class="preset-btn" type="button" onclick={undoMemoryMove} disabled={memoryBusy}>
+                    {copy.memoryUndo}
+                  </button>
+                {/if}
+              </div>
+            {/if}
           </div>
         {/if}
       </section>

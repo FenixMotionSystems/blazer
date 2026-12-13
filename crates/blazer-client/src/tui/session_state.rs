@@ -109,6 +109,13 @@ pub struct TuiSessionState {
     /// other line — a real order, a message, anything — forgets it. Runtime
     /// only: a reopened session suggests from scratch.
     pub near_miss_answered: Option<String>,
+    /// Environment variables this conversation has already let the agent
+    /// borrow through the jail: an `env_request` card answered «Sí», or
+    /// «Siempre» (which also writes the name to the client config, so the
+    /// next conversation starts with that door open). Per session like
+    /// `session_tools`: one process runs several conversations and a grant
+    /// belongs to the one that asked.
+    pub jail_env_pass: std::collections::BTreeSet<String>,
     /// This conversation's browser window, if it ever opened one. Kept here —
     /// not in the agent, which is built per message — so a browsing task
     /// survives from one message to the next; it ends when the agent closes the
@@ -282,6 +289,7 @@ impl TuiSessionState {
             coauthor: true,
             session_tools: blazer_core::tools::SessionTools::CLOSED,
             near_miss_answered: None,
+            jail_env_pass: std::collections::BTreeSet::new(),
             browser_session: Default::default(),
             pending_approvals: vec![],
             pending_user_question: None,

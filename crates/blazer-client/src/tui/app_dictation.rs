@@ -493,6 +493,25 @@ impl App {
         true
     }
 
+    /// A screen that covers the conversation opened (decision of 13-12, tanda
+    /// A9): the person is reading a picker instead of the box, and a phrase
+    /// landing under a cover is a phrase nobody sees. The small menus stay
+    /// out of it — looking at `/effort` for a second is not leaving the box.
+    pub(super) fn stop_dictation_if_a_big_modal_is_open(&mut self) -> bool {
+        if !self.dictation.is_on() {
+            return false;
+        }
+        if !self
+            .modal
+            .as_ref()
+            .is_some_and(AppModal::covers_the_conversation)
+        {
+            return false;
+        }
+        self.stop_dictation_for(StopReason::ModalOpened);
+        true
+    }
+
     /// What the composer paints in grey while a streaming ear is still talking:
     /// the phrase so far, with the space it will get when it lands. `None` while
     /// there is nothing to preview, which is every state but transcribing.
@@ -1079,6 +1098,7 @@ pub(crate) fn reason_text(lang: &LanguageIdentifier, reason: &StopReason) -> Str
         StopReason::TooLong => t("dictation-stopped-long"),
         StopReason::SessionChanged => t("dictation-stopped-session"),
         StopReason::Unfocused => t("dictation-stopped-unfocused"),
+        StopReason::ModalOpened => t("dictation-stopped-modal"),
         StopReason::SourceEnded => t("dictation-source-ended"),
         StopReason::Ear(error) => match error {
             EarError::MissingBinary { path } => {
@@ -1385,6 +1405,126 @@ mod tests {
             !app.stop_dictation_on_focus_lost(),
             "nothing left to stop: no second closing line"
         );
+    }
+
+    /// Decision of 13-12 (tanda A9, lote 185): the big screens stop the
+    /// microphone — the model picker, the sessions picker, the provider picker
+    /// and anything that paints over the whole terminal. The person is looking
+    /// somewhere else, and dictating into a box under a cover is dictating
+    /// into nowhere. A small menu (the effort picker, the theme) keeps it on.
+    #[test]
+    fn a_big_modal_stops_the_microphone_and_a_small_menu_does_not() {
+        let session = || {
+            let mut app = app_with_draft("");
+            app.dictation.phase = Phase::Listening;
+            app.dictation.owner = app.active_session_id.clone();
+            app
+        };
+        let model_picker = AppModal::ModelPicker(crate::tui::modals::ModelPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            all_models: Vec::new(),
+            model_labels: Vec::new(),
+            model_capabilities: Vec::new(),
+            kind: blazer_common::llm::ModelKind::Chat,
+            model_kinds: Vec::new(),
+            show_all: false,
+            filtered_indices: Vec::new(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            target: crate::tui::modals::PickerTarget::Active,
+            effort: None,
+        });
+        let session_picker = AppModal::SessionPicker(crate::tui::modals::SessionPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            entries: Vec::new(),
+            filtered_indices: Vec::new(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            pending_delete: None,
+            held_elsewhere: Default::default(),
+            renaming: None,
+        });
+        let provider_picker =
+            AppModal::ProviderPicker(crate::tui::modals::ProviderPickerModal {
+                title: String::new(),
+                subtitle: String::new(),
+                entries: Vec::new(),
+                filtered_indices: Vec::new(),
+                filter: String::new(),
+                regex_error: None,
+                selected: 0,
+                scroll: 0,
+                api_key_step: None,
+                target: crate::tui::modals::PickerTarget::Active,
+                disabled: Vec::new(),
+            });
+        let tool_modal = AppModal::Tool(crate::tui::tools_ui::ToolModal {
+            tool_name: String::new(),
+            tool_icon: String::new(),
+            file_path: String::new(),
+            status: String::new(),
+            duration: String::new(),
+            diff_lines: Vec::new(),
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            output_lines: Vec::new(),
+            output_markdown: false,
+            is_diff: false,
+            is_creation: false,
+        });
+        for big in [
+            model_picker,
+            session_picker,
+            provider_picker,
+            tool_modal,
+            AppModal::ImagePreview("/tmp/imagen.png".to_string()),
+        ] {
+            let mut app = session();
+            app.modal = Some(big);
+            assert!(
+                app.stop_dictation_if_a_big_modal_is_open(),
+                "a big screen covers the conversation: the microphone stops"
+            );
+            assert!(!app.dictation.is_on());
+            assert_eq!(app.dictation.reason(), Some(&StopReason::ModalOpened));
+        }
+        let effort_picker = AppModal::EffortPicker(crate::tui::modals::EffortPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            options: Vec::new(),
+            filtered_indices: Vec::new(),
+            filter: String::new(),
+            selected: 0,
+            kind: crate::tui::modals::EffortPickerKind::Effort,
+        });
+        let theme_picker = AppModal::ThemePicker(crate::tui::modals::ThemePickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            filtered_indices: Vec::new(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            original_theme_name: String::new(),
+        });
+        for small in [effort_picker, theme_picker] {
+            let mut app = session();
+            app.modal = Some(small);
+            assert!(
+                !app.stop_dictation_if_a_big_modal_is_open(),
+                "a small menu does not cover the conversation"
+            );
+            assert!(app.dictation.is_on(), "it keeps hearing");
+        }
+        // Nothing open: nothing to stop.
+        let mut app = session();
+        assert!(!app.stop_dictation_if_a_big_modal_is_open());
+        assert!(app.dictation.is_on());
     }
 
     /// After the notice window the footer says nothing: no stale line.

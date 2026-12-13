@@ -94,6 +94,52 @@ impl App {
         Ok(path.display().to_string())
     }
 
+    /// `[sandbox].pass_env` from a parsed config, sorted and without
+    /// repeats — the jail treats the list as a set, and a hand-edited file
+    /// may well have both. Split out from the reader below so the shape is
+    /// testable without a real config file on disk.
+    pub(super) fn sandbox_pass_env_in(config: &BlazerClientToml) -> Vec<String> {
+        let mut names: Vec<String> = config
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.pass_env.clone())
+            .unwrap_or_default();
+        names.retain(|name| blazer_common::sandbox::valid_env_name(name));
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// `[sandbox] pass_env` from blazer-client.toml, read fresh on every call
+    /// like `skills_enabled()`: the agent is rebuilt per turn, so the file the
+    /// «Siempre» answer just wrote lands on the very next one.
+    pub(super) fn sandbox_pass_env() -> Vec<String> {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .map(|config| Self::sandbox_pass_env_in(&config))
+            .unwrap_or_default()
+    }
+
+    /// Add one name to `[sandbox] pass_env` — the «Siempre» answer on an
+    /// `env_request` card. Duplicates are collapsed, so answering «Siempre»
+    /// twice about the same variable writes it once. Returns the config path
+    /// written, like `set_skills_enabled`: a promise that failed to save would
+    /// be broken on the next run, and the person must be told.
+    pub(super) fn set_sandbox_pass_env(name: &str) -> std::result::Result<String, String> {
+        let (path, mut config) = Self::load_client_toml_for_write()?;
+        let mut names = Self::sandbox_pass_env_in(&config);
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+        config
+            .sandbox
+            .get_or_insert_with(Default::default)
+            .pass_env = Some(names);
+        Self::save_client_toml(&path, &config)?;
+        Ok(path.display().to_string())
+    }
+
     /// `[remote] all` from a parsed config. Split out from the reader below so
     /// "absent means off" is testable without a real file on disk.
     pub(super) fn remote_all_in(config: &BlazerClientToml) -> bool {
@@ -212,6 +258,9 @@ impl App {
                 // Absent: a person who has not written their instructions gets
                 // the prompt every installation had before lote 156.
                 person: None,
+                // Absent: a brand-new file has granted the jail nothing —
+                // every door starts shut (lote 223).
+                sandbox: None,
             }
         };
         Ok((path.to_path_buf(), config))

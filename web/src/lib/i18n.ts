@@ -950,6 +950,9 @@ export const I18N = {
     memoryNameInvalid: 'El nombre tiene que acabar en .md, sin barras y sin empezar por punto.',
     memoryMoveTo: 'Mover a…',
     memoryMoved: 'Movida',
+    memoryMovedTo: 'Movida a {scope}',
+    memoryMovedBack: 'Devuelta a su sitio',
+    memoryUndo: 'Deshacer',
     memoryMoveExists: 'Ya hay una nota con ese nombre donde la quieres llevar. No se ha tocado nada.',
     memoryMoveFailed: 'No se pudo mover: {error}',
     memoryMovePartial:
@@ -2352,6 +2355,9 @@ export const I18N = {
     memoryNameInvalid: 'The name must end in .md, take no slashes and not start with a dot.',
     memoryMoveTo: 'Move to…',
     memoryMoved: 'Moved',
+    memoryMovedTo: 'Moved to {scope}',
+    memoryMovedBack: 'Put back where it was',
+    memoryUndo: 'Undo',
     memoryMoveExists: 'A note by that name is already where you want to take it. Nothing was touched.',
     memoryMoveFailed: 'The note could not be moved: {error}',
     memoryMovePartial:

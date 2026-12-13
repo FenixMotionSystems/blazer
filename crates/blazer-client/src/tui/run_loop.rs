@@ -1303,6 +1303,13 @@ where
         if app.stop_dictation_if_the_session_changed() {
             needs_redraw = true;
         }
+        // A screen that covers the conversation stops it too (decision of
+        // 13-12, tanda A9): the same rule as another session in front, and it
+        // is read here rather than at every place a modal opens, so the click
+        // and the remote paths are covered with the rest.
+        if app.stop_dictation_if_a_big_modal_is_open() {
+            needs_redraw = true;
+        }
         if paste_desk.in_flight() {
             let now = Instant::now();
             // Past 300 ms silence reads as a key that did nothing.
@@ -1481,7 +1488,21 @@ where
         }
         if let Some(opt) = app.pending_approval_click.take() {
             app.approval_selected = opt;
+            // The click answers the card it was aimed at: an `env_request`
+            // card grants a variable, never "the tool for the session"
+            // (lote 223).
+            let clicked_env_request = app
+                .active_session()
+                .and_then(|s| s.pending_approvals.first())
+                .map(|a| a.tool_name == "env_request")
+                .unwrap_or(false);
             match opt {
+                0 if clicked_env_request => {
+                    app.approve_env_request(false);
+                }
+                1 if clicked_env_request => {
+                    app.approve_env_request(true);
+                }
                 0 => {
                     app.approve_pending_tool();
                 }
@@ -2710,7 +2731,26 @@ where
                                                 app.abandon_active_turn();
                                                 app.push_system_message(tr!(app, "tool-rejected-stop"));
                                             } else {
+                                                // An `env_request` card answers
+                                                // about one variable (lote 223):
+                                                // the grants are recorded on the
+                                                // session — plus the config,
+                                                // on «Siempre» — and the generic
+                                                // "remember this tool" of option
+                                                // 2 is not taken.
+                                                let is_env_request = app
+                                                    .active_session()
+                                                    .and_then(|s| {
+                                                        s.pending_approvals.first()
+                                                    })
+                                                    .map(|a| a.tool_name == "env_request")
+                                                    .unwrap_or(false);
                                                 match app.approval_selected {
+                                                    0 | 1 if is_env_request => {
+                                                        app.approve_env_request(
+                                                            app.approval_selected == 1,
+                                                        );
+                                                    }
                                                     0 => {
                                                         app.approve_pending_tool();
                                                     }
@@ -3014,7 +3054,16 @@ where
                                             match c {
                                                 '1' => {
                                                     app.approval_selected = 0;
-                                                    app.approve_pending_tool();
+                                                    if app
+                                                        .active_session()
+                                                        .and_then(|s| s.pending_approvals.first())
+                                                        .map(|a| a.tool_name == "env_request")
+                                                        .unwrap_or(false)
+                                                    {
+                                                        app.approve_env_request(false);
+                                                    } else {
+                                                        app.approve_pending_tool();
+                                                    }
                                                 }
                                                 '2' => {
                                                     app.approval_selected = 1;
@@ -3023,12 +3072,22 @@ where
                                                             .first()
                                                             .map(|a| a.tool_name.clone())
                                                     });
-                                                    if let Some(tn) = tool_name {
-                                                        if let Some(sess) = app.active_session_mut() {
-                                                            sess.session_approved.insert(tn);
+                                                    match tool_name.as_deref() {
+                                                        Some("env_request") => {
+                                                            // One variable, not the
+                                                            // tool (lote 223): no
+                                                            // `session_approved`
+                                                            // entry is made.
+                                                            app.approve_env_request(true);
                                                         }
+                                                        Some(tn) => {
+                                                            if let Some(sess) = app.active_session_mut() {
+                                                                sess.session_approved.insert(tn.to_string());
+                                                            }
+                                                            app.approve_pending_tool();
+                                                        }
+                                                        None => {}
                                                     }
-                                                    app.approve_pending_tool();
                                                 }
                                                 '3' => {
                                                     app.approval_selected = 2;

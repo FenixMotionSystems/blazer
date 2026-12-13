@@ -57,6 +57,10 @@ pub struct AgentBuilder {
     memory_prompt: Option<String>,
     tool_runtime_hint: Option<String>,
     workspace_dir: Option<PathBuf>,
+    /// The variables the `auto` jail lets through beside its own: the
+    /// person's list plus this session's grants (decision of 13-12, tanda
+    /// A5). Names only; the values are read where the jail is built.
+    jail_pass_env: Vec<String>,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<crate::tools::image::ImageAnalysisRuntime>,
     session_id: Option<String>,
@@ -181,6 +185,7 @@ impl AgentBuilder {
             memory_prompt: None,
             tool_runtime_hint: None,
             workspace_dir: None,
+            jail_pass_env: Vec::new(),
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             session_id: None,
@@ -376,6 +381,15 @@ impl AgentBuilder {
 
     pub fn workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.workspace_dir = Some(dir.into());
+        self
+    }
+
+    /// The environment variables the `auto` jail lets through, beside the ones
+    /// every jail has: the person's own list plus what this session has
+    /// already granted (decision of 13-12, tanda A5). Names only — the values
+    /// are read where the jail is built, and never sit in a card or a record.
+    pub fn jail_pass_env(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.jail_pass_env = names.into_iter().collect();
         self
     }
 
@@ -851,6 +865,7 @@ impl AgentBuilder {
             memory_prompt,
             tool_runtime_hint,
             workspace_dir,
+            jail_pass_env,
             host_capabilities_manifest,
             image_analysis_runtime,
             session_id,
@@ -1770,6 +1785,11 @@ impl AgentBuilder {
                 te.set_probe_mode(probe_mode);
                 te.set_mcp_tools(mcp_tools);
                 te.set_mcp_live(mcp_executor.clone());
+                // The jail's own extra environment: the person's list plus
+                // what this session has already granted. Replaced every turn
+                // (the surface reads both fresh), and grown by a yes to
+                // `env_request` while the turn runs.
+                te.set_jail_pass_env(jail_pass_env.clone());
                 te
             },
             mcp_executor,

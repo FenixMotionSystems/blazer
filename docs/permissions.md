@@ -213,7 +213,7 @@ What the jail mounts, and why it is not the whole home:
 | `/tmp` | its own, a tmpfs of 512 MB by default | what a command writes there dies with it |
 | `/proc`, `/dev` | the jail's own | almost every program asks for them |
 | the network | **open** | `auto` installs dependencies |
-| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are *not* passed: a key agent or a window to type into has nothing to do inside a cage. **No `BLAZER_*` variable crosses the door at all** — not the caller's token, and not one naming the workspace folders either: a command finds its folder as its working directory. What the jail does set is `PATH`, `HOME` (the copy the jail owns), `TMPDIR`/`TMP`/`TEMP`, the locale and `TERM`/`USER`/`LOGNAME`/`SHELL`, plus `CARGO_HOME`, `RUSTUP_HOME` and `GOMODCACHE` when they point at something the jail mounts, and `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS`/`SSH_ASKPASS=/bin/false`, a `DBUS_SESSION_BUS_ADDRESS` that does not exist and `GH_PROMPT_DISABLED=1` so a remote order fails at once instead of waiting for a prompt nobody will answer (`crates/blazer-common/src/sandbox.rs`) |
+| the environment | **cleared**, then rebuilt from a short list | `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` are *not* passed: a key agent or a window to type into has nothing to do inside a cage. **No `BLAZER_*` variable crosses the door at all** — not the caller's token, and not one naming the workspace folders either: a command finds its folder as its working directory. What the jail does set is `PATH`, `HOME` (the copy the jail owns), `TMPDIR`/`TMP`/`TEMP`, the locale and `TERM`/`USER`/`LOGNAME`/`SHELL`, plus `CARGO_HOME`, `RUSTUP_HOME` and `GOMODCACHE` when they point at something the jail mounts, and `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS`/`SSH_ASKPASS=/bin/false`, a `DBUS_SESSION_BUS_ADDRESS` that does not exist and `GH_PROMPT_DISABLED=1` so a remote order fails at once instead of waiting for a prompt nobody will answer (`crates/blazer-common/src/sandbox.rs`). On top of the list, `[sandbox] pass_env` in `client.toml` names variables of yours the jail copies in, and the agent can ask for one by name with its reason (`env_request`): a card asks you, «Sí» passes it for the conversation and «Siempre» writes it to that list. The four above stay out however they are asked for, and so do the variables the jail itself sets; the value never reaches the card, the notes or the transcript |
 
 A `cwd` outside the working folder is writable too when a call asks to start
 there — a build in another checkout is a real thing — and nothing else is.
@@ -222,9 +222,13 @@ there — a build in another checkout is a real thing — and nothing else is.
 `git push`, `git pull`, `git fetch`, `git ls-remote`, a `clone` of a remote URL
 and any `gh …` need your credentials, and those live behind your desktop
 keyring, which the jail does not mount. So when such an order is **the whole
-line**, it runs outside the jail, in your own session, and goes through the
-reviewer like any other `High` action (`crates/blazer-core/src/tools/bash_classifier.rs`
-grades it). A line that mixes it with something else — `git push && cargo test`
+line**, it runs outside the jail, in your own session. What it **sends** is
+graded High and goes through the reviewer like any other High action; what it
+only **reads** — `git fetch`, `git pull`, `git ls-remote`, a `clone`, and the
+query half of `gh` (`list`, `view`, `status`, `diff`, `checks`, `api` without a
+method that writes) — is Low again, like any other read
+(`crates/blazer-core/src/tools/bash_classifier.rs` grades it). A line that
+mixes it with something else — `git push && cargo test`
 — stays inside, because what follows the first segment is what a wrapper would
 hide; the tool's result then tells the model to run the remote order alone. A
 `clone` of a local folder is not a remote: it stays in.

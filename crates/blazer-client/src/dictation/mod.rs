@@ -220,6 +220,10 @@ pub(crate) enum StopReason {
     /// The terminal lost the focus: a microphone nobody is typing near is a
     /// microphone left open (lote 185).
     Unfocused,
+    /// A screen that covers the conversation opened: the model picker, the
+    /// sessions, the provider — anything the person is looking at instead of
+    /// the box the words land in (decision of 13-12, tanda A9).
+    ModalOpened,
     /// The source ran out of audio: a WAV in the tests, or a device that closed
     /// cleanly.
     SourceEnded,

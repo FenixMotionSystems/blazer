@@ -162,6 +162,7 @@ pub mod computer_use;
 /// The desk `read_config` reads, and the answer it prints (lote 135b).
 pub mod config;
 pub mod control_tokens;
+pub mod env_request;
 pub mod file;
 pub mod generate;
 pub(crate) mod git_backup;
@@ -435,6 +436,12 @@ pub struct ToolExecutor {
     /// The home the jail mounts read-only. `None` is the person's own (`$HOME`);
     /// tests point it at a fixture so nothing they run can touch the real one.
     jail_home: std::sync::Mutex<Option<PathBuf>>,
+    /// The environment the jail lets through, beside the variables every jail
+    /// has: the person's own list plus the ones the agent asked for and was
+    /// given (decision of 13-12, tanda A5). Set at every turn by the surface,
+    /// added to while the turn runs; the values are read where the jail is
+    /// built, so a value never sits in a card or a record.
+    jail_pass_env: std::sync::Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1544,6 +1551,7 @@ impl ToolExecutor {
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
             permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
             jail_home: std::sync::Mutex::new(None),
+            jail_pass_env: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1585,6 +1593,7 @@ impl ToolExecutor {
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
             permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
             jail_home: std::sync::Mutex::new(None),
+            jail_pass_env: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1808,6 +1817,44 @@ impl ToolExecutor {
         *self.jail_home.lock().unwrap_or_else(|e| e.into_inner()) = home;
     }
 
+    /// The list of variables the jail lets through, replacing whatever was
+    /// there. The surface calls it at every turn with the person's own list
+    /// plus what this session has already granted (decision of 13-12, tanda
+    /// A5). Only names travel here: the values are read when the jail is
+    /// built, and never sit in a card or a record.
+    pub fn set_jail_pass_env(&self, names: impl IntoIterator<Item = String>) {
+        let mut list: Vec<String> = Vec::new();
+        for name in names {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !list.contains(&name) {
+                list.push(name);
+            }
+        }
+        *self.jail_pass_env.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    /// One more variable the jail lets through, added while the turn runs:
+    /// the person said yes to the agent's request for it, and every command
+    /// from here on in this session finds it.
+    pub fn add_jail_pass_env(&self, name: &str) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut list = self.jail_pass_env.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.contains(&name) {
+            list.push(name);
+        }
+    }
+
+    /// The list as it stands, in the order it was given.
+    pub fn jail_pass_env(&self) -> Vec<String> {
+        self.jail_pass_env
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// The jail this call runs in, if any (P5, lotes 105 and 105c).
     ///
     /// `None` in every mode but `auto`, off Linux, when there is no working
@@ -1841,7 +1888,11 @@ impl ToolExecutor {
         let home = self.jail_home_path();
         let linux = cfg!(target_os = "linux");
         let status = crate::tools::jail::status();
-        match command {
+        // The environment the jail lets through travels with the jail: the
+        // person's list plus this session's grants, whatever they are when
+        // this call looks (decision of 13-12, tanda A5).
+        let pass_env = self.jail_pass_env();
+        let mut plan = match command {
             Some(command) => crate::tools::jail::plan_command(
                 &mode,
                 &status,
@@ -1862,7 +1913,11 @@ impl ToolExecutor {
                 ),
                 mixed_remote: false,
             },
+        };
+        if let Some(jail) = plan.jail.as_mut() {
+            jail.pass_env = pass_env;
         }
+        plan
     }
 
     /// The home the jail mounts: the person's own unless a test pointed it
@@ -3394,6 +3449,11 @@ impl ToolExecutor {
             // Lote 135c. The writing half: the registry decides what may be
             // touched, the desk writes it and re-reads what it wrote.
             ToolType::SetConfig => config::set(self.config_keys_desk(), &args).await,
+            // The card has already been answered by the time this runs: a
+            // request with nothing to ask never cards, and a denied card
+            // never runs the tool. The grant lands on the executor, so every
+            // command from here on in this session finds the variable.
+            ToolType::EnvRequest => Ok(self.env_request(&args)),
         };
 
         let elapsed = start.elapsed();

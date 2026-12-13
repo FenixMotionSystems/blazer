@@ -280,6 +280,9 @@ pub fn plan(
         workspace: workspace.to_path_buf(),
         hidden: crate::tools::guardrails::unmounted_in_jail(home),
         extra_rw,
+        // The person's list is not `plan`'s to know: the executor stamps it on
+        // the jail it gets back, so the list can change while a turn runs.
+        pass_env: Vec::new(),
     })
 }
 
@@ -555,6 +558,47 @@ mod tests {
         assert!(switch_says_off(Some("OFF")));
         assert!(switch_says_off(Some("0")));
         assert!(switch_says_off(Some("false")));
+    }
+
+    /// Decision of 13-12 (tanda A5, lote 105): the jail `auto` builds carries
+    /// the person's list of variables (and the ones the agent asked for and
+    /// was given), so a command inside finds them. The list lives on the
+    /// executor, set at every turn and added to while the turn runs.
+    #[test]
+    fn the_jail_carries_the_env_list_the_executor_holds() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let mut executor = ToolExecutor::new();
+        executor.set_workspace_dir(Some(home.join("proyecto")));
+        executor.set_permission_mode(PermissionMode::BypassPermissions);
+        executor.set_jail_home(Some(home.to_path_buf()));
+        executor.add_jail_pass_env("GH_TOKEN");
+        executor.add_jail_pass_env("GH_TOKEN");
+        executor.set_jail_pass_env(["MY_API_KEY".to_string()]);
+
+        let jail = executor
+            .call_plan(None, Some(&home.join("proyecto")), Some("ls"))
+            .jail
+            .expect("auto on Linux with a working bwrap is jailed");
+        assert_eq!(
+            jail.pass_env,
+            vec!["MY_API_KEY".to_string()],
+            "the list is the last one set, once per name"
+        );
+
+        // A grant that arrives while the turn runs joins the list the next
+        // command reads.
+        executor.add_jail_pass_env("GH_TOKEN");
+        let jail = executor
+            .call_plan(None, Some(&home.join("proyecto")), Some("ls"))
+            .jail
+            .expect("still jailed");
+        assert_eq!(
+            jail.pass_env,
+            vec!["MY_API_KEY".to_string(), "GH_TOKEN".to_string()]
+        );
     }
 
     // --- The jail through the tool the agent actually calls -------------- //

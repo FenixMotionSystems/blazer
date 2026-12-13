@@ -158,7 +158,7 @@ impl App {
             .as_ref()
             .map(|entry| entry.id.clone())
             .unwrap_or_else(|| parent.id.clone());
-        let parent_dir = Self::store_dir_of(Some(parent));
+        let parent_dir = self.store_dir_of(Some(parent));
         let has_transcript = blazer_core::session_file_path(&parent_dir, &parent_disk_id).exists();
         if parent.messages.is_empty() && !has_transcript {
             return Err("btw-needs-conversation");

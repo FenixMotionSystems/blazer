@@ -323,6 +323,12 @@ detecting-tool = Detectando herramienta…
 allow-once = Permitir una vez
 allow-session = Permitir en esta sesión
 no-explain = No, y te digo por qué
+# La tarjeta de `env_request` (lote 223): el permiso es una variable y no una
+# herramienta, así que las opciones hablan de ella.
+env-allow-yes = Sí
+env-allow-always = Siempre
+env-allowed-always = «{ $name }» pasará al agente en cada conversación desde ahora. Guardado en { $path }
+env-allow-save-failed = «{ $name }» pasa en esta conversación, pero no se pudo guardar para siempre: { $error }
 your-response = Tu respuesta
 other-response = Otra respuesta
 pending = Pendiente
@@ -2723,6 +2729,7 @@ dictation-stopped-silence = se paró: 60 s sin oírte
 dictation-stopped-long = se paró al llegar a 10 minutos
 dictation-stopped-session = se paró al cambiar de sesión o de pantalla
 dictation-stopped-unfocused = se paró al perder el foco la terminal
+dictation-stopped-modal = se paró al abrirse una pantalla grande
 dictation-source-ended = el audio se acabó
 dictation-missing-binary = el dictado local no está listo: falta el binario speech ({ $file })
 dictation-missing-model = el dictado local no está listo: falta el modelo ({ $file })

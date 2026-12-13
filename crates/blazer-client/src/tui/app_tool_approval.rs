@@ -49,6 +49,24 @@ impl App {
                 .map(|session| session.session_tools)
                 .unwrap_or(blazer_core::tools::SessionTools::CLOSED),
         );
+        // The jail's open doors, the same union the turn was built with
+        // (lote 223): the `[sandbox] pass_env` list plus this session's
+        // grants. This executor is the window's, so the grant has to be
+        // stamped here for an `env_request` answered in server mode to find
+        // the same doors the agent's own executor has in direct mode.
+        let mut pass_env = Self::sandbox_pass_env();
+        pass_env.extend(
+            self.state_holding_disk_id(&session_id)
+                .map(|session| {
+                    session
+                        .jail_env_pass
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        );
+        self.tool_executor.set_jail_pass_env(pass_env);
         let executor = Arc::clone(&self.tool_executor);
         tokio::spawn(async move {
             tracing::debug!(tool = %tool_name, id = %tool_id, "local tool execution starting");
@@ -404,6 +422,58 @@ impl App {
             self.status = AppStatus::Generating;
         }
         self.save_history();
+    }
+
+    /// «Sí» / «Siempre» on an `env_request` card (lote 223). Both answers
+    /// grant the variable to THIS conversation — recorded on the session
+    /// before the approval is sent, because the next turn is built from that
+    /// set — and «Siempre» also writes it to `[sandbox] pass_env`, so a
+    /// conversation that has not started yet is born with the door open.
+    ///
+    /// Only the NAME on the card is read: the value never crosses to this
+    /// side of the jail. The running turn is granted by the executor itself
+    /// when the approval reaches it; the generic approval flow below is
+    /// what carries that yes. `session_approved` is deliberately not touched:
+    /// "always allow env_request" would promise every variable the agent
+    /// names later, and no card can promise what it has not been shown.
+    pub(super) fn approve_env_request(&mut self, always: bool) {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        let name = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.pending_approvals.first())
+            .and_then(|approval| approval.args.get("name"))
+            .and_then(|value| value.as_str())
+            .filter(|name| blazer_common::sandbox::valid_env_name(name))
+            .map(str::to_string);
+        if let Some(name) = name {
+            if let Some(s) = self.sessions.get_mut(&session_id) {
+                s.jail_env_pass.insert(name.clone());
+            }
+            if always {
+                match Self::set_sandbox_pass_env(&name) {
+                    Ok(path) => {
+                        self.push_system_message(crate::tr!(
+                            self,
+                            "env-allowed-always",
+                            name = name.as_str(),
+                            path = path.as_str()
+                        ));
+                    }
+                    Err(error) => {
+                        self.push_system_message(crate::tr!(
+                            self,
+                            "env-allow-save-failed",
+                            name = name.as_str(),
+                            error = error.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        self.approve_pending_tool_in(&session_id);
     }
 
     pub(super) async fn deny_pending_tool(&mut self) {
@@ -1329,5 +1399,101 @@ mod server_mode_tool_tests {
             "the refusal has to say the folder is missing: {answer}"
         );
         assert!(!std::path::Path::new("nadie.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod env_request_approval_tests {
+    use super::*;
+
+    fn app_with_env_request_card(name: &str) -> (App, tokio::sync::mpsc::UnboundedReceiver<HostMessage>) {
+        let mut app = App::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let session = app.active_session_mut().unwrap();
+            session.agent_host_tx = Some(tx);
+            session.pending_approvals.push(crate::tui::models::PendingApproval {
+                id: "tool-env-1".into(),
+                tool_name: "env_request".into(),
+                args: serde_json::json!({
+                    "name": name,
+                    "reason": "the CI needs it for uploads"
+                }),
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            });
+        }
+        (app, rx)
+    }
+
+    /// «Sí» on an `env_request` card (lote 223): the variable is granted to
+    /// this conversation, the approval reaches the agent, and — unlike the
+    /// generic option 2 — nothing is remembered about the TOOL, because
+    /// "always allow env_request" would promise every variable the agent
+    /// cares to name later.
+    #[test]
+    fn a_yes_grants_the_variable_to_this_conversation_and_not_to_the_tool() {
+        let (mut app, mut rx) = app_with_env_request_card("GH_TOKEN");
+
+        app.approve_env_request(false);
+
+        let session = app.active_session().unwrap();
+        assert!(
+            session.pending_approvals.is_empty(),
+            "the card is answered and gone"
+        );
+        assert!(
+            session.jail_env_pass.contains("GH_TOKEN"),
+            "the next turn is built with this grant: {:?}",
+            session.jail_env_pass
+        );
+        assert!(
+            !session.session_approved.contains("env_request"),
+            "the tool itself is never remembered as always allowed"
+        );
+        match rx.try_recv() {
+            Ok(HostMessage::ApproveTool { tool_id }) => {
+                assert_eq!(tool_id, "tool-env-1", "the agent got its yes");
+            }
+            other => panic!("the approval never reached the agent: {other:?}"),
+        }
+    }
+
+    /// «Siempre» writes the same grant to `[sandbox] pass_env`, so a
+    /// conversation that has not started yet is born with the door open.
+    /// The file is this test's own: the config path override is thread-local
+    /// on purpose (see `config_paths::test_override`).
+    #[test]
+    fn an_always_grant_writes_the_config_for_every_conversation() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("blazer-client.toml");
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+        let (mut app, _rx) = app_with_env_request_card("GH_TOKEN");
+
+        app.approve_env_request(true);
+
+        let session = app.active_session().unwrap();
+        assert!(session.jail_env_pass.contains("GH_TOKEN"));
+
+        // What the file itself says, read as the next start would read it —
+        // without going through the struct this lot added the field to.
+        let text = std::fs::read_to_string(&path).expect("the config was written");
+        let parsed: toml::Value = toml::from_str(&text).expect("and it is still toml");
+        let stored = parsed
+            .get("sandbox")
+            .and_then(|sandbox| sandbox.get("pass_env"))
+            .and_then(|list| list.as_array())
+            .expect("the [sandbox] table carries the list");
+        assert!(
+            stored
+                .iter()
+                .any(|value| value.as_str() == Some("GH_TOKEN")),
+            "the file holds the grant: {text}"
+        );
+
+        // And the fresh per-turn read sees it, the way the next turn will.
+        assert!(App::sandbox_pass_env().contains(&"GH_TOKEN".to_string()));
     }
 }

@@ -79,6 +79,7 @@ modal even though the server is what reads it.
 | `ui.claude_code_skills_enabled` | bool | `client.toml` | `next turn` | Whether the skills under `~/.claude` are imported, read-only. |
 | `ui.bar.spend` | bool | `client.toml` | `now` | Whether the top bar paints what this conversation has spent. |
 | `ui.bar.branch` | bool | `client.toml` | `now` | Whether the status bar paints the git branch and its distance to the upstream. |
+| `sandbox.pass_env` | list of variable names | `client.toml` | `next turn` | Variables the agent's jail copies from your environment into the agent's before anybody asks. Written by the «Siempre» answer on an `env_request` card; a hand-edited list works the same. The names the jail itself sets, and the display/session ones, are never passed however they are listed. |
 | `notify.desktop` | bool | `client.toml` | `now` | Whether a notice may go to the desktop when a turn ends or a question waits. |
 | `person.instructions` | text | `client.toml` | `next turn` | Free text that reaches the prompt verbatim, in its own block. |
 | `person.nickname` | text | `client.toml` | `next turn` | How the agent addresses you. Not a login. |
