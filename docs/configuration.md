@@ -75,7 +75,7 @@ modal even though the server is what reads it.
 |---|---|---|---|---|
 | `ui.theme` | a theme name | `client.toml` | `now` | The colours of the interface: any name `/theme` lists. |
 | `ui.lang` | `es` or `en` | `client.toml` | `now` | The language of the interface. Absent, the system's language decides. |
-| `ui.skills_enabled` | bool | `client.toml` | `next turn` | The switch for skills, not a filter: a conversation that starts with it off does not know they exist. One already running keeps the prompt it was built with — the switch reaches it as a note, and a load is refused (11-12). |
+| `ui.skills_enabled` | bool | `client.toml` | `next turn` | The switch for skills, not a filter: with it off the skills index is not in the prompt and the tool that loads one stays in the list, answering that the person has them off. Switching it on works in the turn that follows, without rewriting the prompt — the index itself arrives with the next conversation (11-12, 13-12). |
 | `ui.claude_code_skills_enabled` | bool | `client.toml` | `next turn` | Whether the skills under `~/.claude` are imported, read-only. |
 | `ui.bar.spend` | bool | `client.toml` | `now` | Whether the top bar paints what this conversation has spent. |
 | `ui.bar.branch` | bool | `client.toml` | `now` | Whether the status bar paints the git branch and its distance to the upstream. |

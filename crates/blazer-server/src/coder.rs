@@ -1114,8 +1114,8 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
     let mut builder = AgentBuilder::new()
         // A coder job is an agent like any other, so the user's skills switch
         // governs it too. Left unset it defaulted to `true`, which made the
-        // settings copy ("the agent does not know skills exist") untrue for
-        // this one surface.
+        // settings copy ("every load answers that you have them off") untrue
+        // for this one surface.
         .skills_enabled(*state.skills_enabled.read().await)
         .skills_allowed(*state.skills_enabled.read().await)
         // A job starts in the factory mode of every conversation (decided

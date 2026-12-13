@@ -504,7 +504,9 @@ pub struct AppState {
     pub search_tiers: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, String>>>,
     /// Live `[agent] skills_enabled` (server.toml default overlaid with the
     /// writable skills store). OFF is not a filter: the skills index never
-    /// enters the system prompt, so the agent does not know skills exist.
+    /// enters the system prompt and a load is refused with the reason, while
+    /// the tool that loads one stays in the list (decided 13-12-2026), so
+    /// switching them on works in the turn that follows.
     /// Read at agent-build time, which happens per turn — a toggle from the
     /// settings modal lands on the next turn, no restart.
     pub skills_enabled: Arc<tokio::sync::RwLock<bool>>,
