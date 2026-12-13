@@ -1142,12 +1142,6 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         .injection_receiver(injection_rx)
         .host_message_receiver(host_rx)
         .with_ask_user_tool_enabled(true)
-        // The coder's question is a card in the web, so both shapes are
-        // paintable; its answer box is text, which is what it always was.
-        .with_ask_previews(vec![
-            blazer_common::ask::AskPreviewKind::Text,
-            blazer_common::ask::AskPreviewKind::Html,
-        ])
         .use_builtin_agent("build")
         .session_id(session_id.clone())
         // The places this server opens to the cage its jobs run in (lote
