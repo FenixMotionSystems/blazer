@@ -7440,10 +7440,7 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             lines.push(Line::from(t("chatgpt-needs-push")));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                format!(
-                    "   blazer chatgpt push-login {}",
-                    App::resolved_server_url()
-                ),
+                format!("   {}", super::app_chatgpt_modal::chatgpt_push_command()),
                 Style::default()
                     .fg(theme.primary)
                     .add_modifier(Modifier::BOLD),
@@ -7480,6 +7477,7 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let hint_key = match modal.link {
         ChatGptLink::Linked => "chatgpt-keys-linked",
         ChatGptLink::Pending { .. } => "chatgpt-keys-pending",
+        ChatGptLink::NeedsPush => "chatgpt-keys-needs-push",
         _ => "chatgpt-keys-unlinked",
     };
     lines.push(Line::from(Span::styled(

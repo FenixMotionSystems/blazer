@@ -520,6 +520,9 @@ export const I18N = {
     chatgptNeedsPush:
         'Este servidor no tiene credenciales de la vía oficial, y el inicio de sesión solo puede terminar en el navegador de tu portátil. Inícialo allí y cópiala aquí con una orden:',
     chatgptPushCommand: 'En el portátil:',
+    // 222: the copy affordance beside the push-login order, on screen instead
+    // of hidden in a click on the order itself.
+    chatgptCopyCommand: 'Copiar',
     chatgptPushHint:
         'El servidor pone su propio identificador de máquina antes de guardarla, y renueva la sesión por su cuenta desde ahí.',
     chatgptPathHint:
@@ -1945,6 +1948,9 @@ export const I18N = {
     chatgptNeedsPush:
         'This server has no official-path credential, and a sign-in can only finish in your laptop\'s browser. Start it there and copy it here with one command:',
     chatgptPushCommand: 'On the laptop:',
+    // 222: the copy affordance beside the push-login order, on screen instead
+    // of hidden in a click on the order itself.
+    chatgptCopyCommand: 'Copy',
     chatgptPushHint:
         'The server stamps its own machine id before storing it, and renews the session on its own from then on.',
     chatgptPathHint:

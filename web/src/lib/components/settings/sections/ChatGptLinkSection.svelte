@@ -162,10 +162,13 @@
     <div class="pending">
       <p class="hint">{copy.chatgptNeedsPush}</p>
       <p class="hint">{copy.chatgptPushCommand}</p>
-      <button class="command" onclick={copyPush} title={copy.chatgptClickToCopy}>
-        {pushCommand}
-      </button>
-      <p class="hint">{copied ? copy.copied : copy.chatgptClickToCopy}</p>
+      <!-- The order is text; «Copiar» is the button beside it. The order used
+           to be the button itself, which nobody tries without being told (13-12,
+           lote 86's ficha, option 3: «un botón que copie la orden»). -->
+      <div class="push-row">
+        <code class="command">{pushCommand}</code>
+        <button onclick={copyPush}>{copied ? copy.copied : copy.chatgptCopyCommand}</button>
+      </div>
       <p class="hint">{copy.chatgptPushHint}</p>
     </div>
   {:else}
@@ -190,8 +193,9 @@
   /* Big and monospaced: this is a code a human copies by eye onto another
      device, which is the whole reason the device flow exists. */
   .code { font-family:var(--mono, monospace); font-size:1.6rem; letter-spacing:.25em; padding:.5rem 1rem; border:1px dashed var(--border); border-radius:8px; background:transparent; color:inherit; cursor:pointer; }
-  /* A shell command, copied verbatim: same monospace, no letter-spacing. */
-  .command { font-family:var(--mono, monospace); font-size:.8rem; padding:.5rem .75rem; border:1px dashed var(--border); border-radius:8px; background:transparent; color:inherit; cursor:pointer; word-break:break-all; text-align:left; }
+  /* A shell order, read and copied through the button beside it. */
+  .push-row { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; justify-content:center; }
+  .command { font-family:var(--mono, monospace); font-size:.8rem; padding:.5rem .75rem; border:1px dashed var(--border); border-radius:8px; background:transparent; color:inherit; word-break:break-all; text-align:left; }
   .ok { color:var(--ok, #4ade80); font-size:.85rem; }
   .warn { color:var(--warn, #fbbf24); font-size:.85rem; }
   .err { color:var(--err, #f87171); font-size:.85rem; margin:0; }
