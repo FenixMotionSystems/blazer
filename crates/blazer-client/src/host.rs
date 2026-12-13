@@ -5309,7 +5309,7 @@ fn listed(summary: &AgentSummary, undelivered_stop: bool, now: chrono::DateTime<
 
 /// Whether this status belongs to an agent that is still working. Everything
 /// else is a stop, and a stopped agent's name is free for new work.
-fn status_is_live(status: &str) -> bool {
+pub(crate) fn status_is_live(status: &str) -> bool {
     matches!(
         status,
         "running" | "queued" | "waiting_permission" | "waiting_question"

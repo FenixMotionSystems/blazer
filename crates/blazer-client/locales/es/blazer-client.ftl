@@ -2767,3 +2767,29 @@ model-capability-audio = Audio
 model-capability-video = Vídeo
 model-capability-tools = Herramientas
 model-capability-reasoning = Razonamiento
+
+# Lo que `blazer agents watch` pinta al empezar (la cabecera del agente y los
+# últimos pasos) y la línea que se mueve mientras no llega nada.
+agents-watch-name = nombre
+agents-watch-state = estado
+agents-watch-model = modelo
+agents-watch-folder = carpeta
+agents-watch-context = contexto
+agents-watch-context-window = { $used } de { $window } tokens ({ $percent } %)
+agents-watch-context-count = { $used } tokens
+agents-watch-spend = gasto
+agents-watch-now = ahora
+agents-watch-recent = últimos { $count } pasos
+agents-watch-finished = «{ $name }» ya terminó ({ $state }); no queda nada que seguir.
+agents-watch-live = { $word }… { $seconds } s
+agents-watch-nothing-new = sin novedades
+agents-watch-state-queued = en cola
+agents-watch-state-running = trabajando
+agents-watch-state-permission = esperando permiso
+agents-watch-state-question = esperando respuesta
+agents-watch-state-finished = terminado
+agents-watch-state-context = contexto lleno
+agents-watch-state-budget = tope alcanzado
+agents-watch-state-error = error
+agents-watch-state-stopped = parado
+agents-watch-state-crashed = caído

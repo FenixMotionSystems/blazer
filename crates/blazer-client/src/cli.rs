@@ -966,7 +966,7 @@ pub fn command_help(topic: &str) -> String {
         ),
         "agents watch" => (
             "blazer agents watch [nombres…] [opciones]",
-            "Sigue a los agentes y cuenta lo que les pasa.",
+            "Sigue a los agentes: abre con la cabecera y los últimos pasos de cada uno, y sigue en vivo.",
             "OPCIONES",
             &[
                 (
@@ -974,7 +974,10 @@ pub fn command_help(topic: &str) -> String {
                     "A quién sigue. Sin nombres, a todos.",
                 ),
                 ("--jsonl", "Una línea JSON por evento, para leerlo con un programa."),
-                ("--events", "Cuenta también cada paso, no solo los cambios de estado."),
+                (
+                    "--events",
+                    "Con --jsonl, cuenta también cada paso, no solo las paradas.",
+                ),
                 ("--once", "Termina en la primera parada. Para esperar en segundo plano."),
                 ("-h, --help", "Esta ayuda."),
             ],

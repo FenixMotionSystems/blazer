@@ -5554,6 +5554,129 @@ mod agent_folder_tests {
         }
     }
 
+    /// A repo with one commit, and a worktree of it beside: what the owner was
+    /// working in on 13-12 (`mail-project/worktrees/e-confirmacion`). A
+    /// worktree's `.git` is a file, not a folder, and its files are not in the
+    /// main checkout.
+    fn a_repo_and_its_worktree(root: &std::path::Path) -> std::path::PathBuf {
+        let run = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git is available");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let repo = root.join("main");
+        git_init(&repo);
+        run(&repo, &["config", "user.name", "Prueba"]);
+        run(&repo, &["config", "user.email", "prueba@example.com"]);
+        std::fs::write(repo.join("README.md"), "# repo\n").unwrap();
+        run(&repo, &["add", "README.md"]);
+        run(&repo, &["commit", "-q", "-m", "base"]);
+        let worktree = root.join("e-confirmacion");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "rama",
+                &worktree.display().to_string(),
+            ],
+        );
+        worktree
+    }
+
+    /// 13-12 (lote 229, point 2). In a git worktree the owner ran `glob
+    /// src/**/*` and got «No files matching» over a `src/` with a dozen `.rs`,
+    /// while `list_dir .` and `read_file` saw the very same folder.
+    ///
+    /// A local runtime hands the tool the agent's folder as an absolute path
+    /// (`resolve_local_args`), and `glob` matched the pattern against that
+    /// absolute path — `/…/e-confirmacion/src/main.rs` — so a pattern written
+    /// from the folder could never match. `**` and the worktree have nothing to
+    /// do with it.
+    #[tokio::test]
+    async fn glob_matches_its_pattern_inside_the_agents_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = a_repo_and_its_worktree(tmp.path());
+        assert!(
+            std::fs::metadata(worktree.join(".git"))
+                .unwrap()
+                .is_file(),
+            "a worktree's `.git` is a file: that is the folder of the report"
+        );
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(worktree.join("tests")).unwrap();
+        std::fs::write(worktree.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(worktree.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(worktree.join("tests/it.rs"), "fn it() {}\n").unwrap();
+        let agent = host_agent(&worktree);
+
+        let glob = agent
+            .execute(
+                ToolType::Glob,
+                serde_json::json!({"pattern": "src/**/*"}),
+            )
+            .await
+            .expect("glob");
+        assert!(
+            glob.output.contains("main.rs") && glob.output.contains("lib.rs"),
+            "`glob src/**/*` must find the files of the agent's `src/`: {}",
+            glob.output
+        );
+
+        let tests = agent
+            .execute(
+                ToolType::Glob,
+                serde_json::json!({"pattern": "tests/**/*"}),
+            )
+            .await
+            .expect("glob");
+        assert!(
+            tests.output.contains("it.rs"),
+            "`glob tests/**/*` must find the files of the agent's `tests/`: {}",
+            tests.output
+        );
+
+        // The patterns the tool's own description offers keep working, both
+        // the one that walks every depth and the one that is only a name.
+        for pattern in ["**/*.rs", "*.rs"] {
+            let found = agent
+                .execute(ToolType::Glob, serde_json::json!({"pattern": pattern}))
+                .await
+                .expect("glob");
+            assert!(
+                found.output.contains("main.rs") && found.output.contains("it.rs"),
+                "`glob {pattern}` must still find every `.rs`: {}",
+                found.output
+            );
+        }
+
+        // `grep` takes its glob to ripgrep, which already matches it against
+        // the searched folder: the same pattern there does find the file. If
+        // this ever fails, both tools are broken together.
+        let grep = agent
+            .execute(
+                ToolType::Grep,
+                serde_json::json!({"pattern": "fn main", "glob": "src/**/*"}),
+            )
+            .await
+            .expect("grep");
+        assert!(
+            grep.output.contains("main.rs"),
+            "`grep` with a glob relative to the folder must find it: {}",
+            grep.output
+        );
+    }
+
     /// A name a red run would leave in the crate it ran from.
     struct Litter(&'static str);
 
