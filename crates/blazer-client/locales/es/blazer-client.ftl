@@ -790,6 +790,12 @@ compacting-label = compactando
 # ==============================================================================
 turn-failed-title = No se ha podido completar el turno
 
+# Las dos marcas de un turno cortado. El transcript las guarda en inglés porque
+# el modelo las lee al volver a la conversación; la fila del mensaje lleva su
+# `kind` y aquí se dice en el idioma de la pantalla.
+turn-cut-provider = _[Turno cortado: el proveedor falló.]_
+turn-cut-output-limit = _[Turno cortado: se agotó la salida.]_
+
 # ==============================================================================
 # Errores del proveedor, en el idioma de la pantalla (lote 205, 17.1)
 # ==============================================================================

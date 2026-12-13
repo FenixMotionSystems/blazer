@@ -52,11 +52,129 @@ pub fn schemas_dir(models_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("generation-schemas"))
 }
 
+/// Why an import did not happen, in a form that can be said in either
+/// language.
+///
+/// The reader is a person — the TUI's `/model generation`, the web's Ajustes —
+/// and the interface has a language; one crate below them there is nobody to
+/// ask. So the facts travel and [`FalImportError::text`] words them in the
+/// language the surface hands it, the same way `provider_error` labels and the
+/// peer refusals do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FalImportError {
+    /// There is no home folder to keep `generation-models.json` in.
+    NoHome,
+    MissingId,
+    IdHasSpaces { input: String },
+    IdWithoutOwner { model: String },
+    /// A downloaded schema could not be written beside the JSON.
+    SchemaNotSaved { endpoint: String, error: String },
+    /// fal could not be asked about an endpoint.
+    Unreachable { endpoint: String, error: String },
+    Unreadable { endpoint: String, error: String },
+    NoParameters { endpoint: String },
+    UnknownOperation { endpoint: String },
+    NothingPublished { model: String, tried: Vec<String> },
+    CannotDescribe { model: String, problem: String },
+    /// The catalog file itself refused the write (unparseable, not writable).
+    Catalog { error: String },
+}
+
+impl FalImportError {
+    /// The same refusal, in the language of the surface reading it. Anything
+    /// that is not English reads Spanish, which is the interface's own default.
+    pub fn text(&self, lang: &str) -> String {
+        let english = lang.trim().to_ascii_lowercase().starts_with("en");
+        match self {
+            FalImportError::NoHome if english => {
+                "there is no home folder to keep generation-models.json in".to_string()
+            }
+            FalImportError::NoHome => {
+                "no hay carpeta de inicio donde guardar generation-models.json".to_string()
+            }
+            FalImportError::MissingId if english => "the fal model's id is missing".to_string(),
+            FalImportError::MissingId => "falta el id del modelo de fal".to_string(),
+            FalImportError::IdHasSpaces { input } if english => {
+                format!("«{input}» is not a fal id: an id carries no spaces")
+            }
+            FalImportError::IdHasSpaces { input } => {
+                format!("«{input}» no es un id de fal: un id no lleva espacios")
+            }
+            FalImportError::IdWithoutOwner { model } if english => format!(
+                "«{model}» is not a fal id: it carries the vendor part, like \
+                 «microsoft/mai-image-2.7»"
+            ),
+            FalImportError::IdWithoutOwner { model } => format!(
+                "«{model}» no es un id de fal: lleva la parte del proveedor, como \
+                 «microsoft/mai-image-2.7»"
+            ),
+            FalImportError::SchemaNotSaved { endpoint, error } if english => format!(
+                "the schema of «{endpoint}» could not be saved beside the JSON: {error}"
+            ),
+            FalImportError::SchemaNotSaved { endpoint, error } => format!(
+                "no se pudo guardar el esquema de «{endpoint}» junto al JSON: {error}"
+            ),
+            FalImportError::Unreachable { endpoint, error } if english => {
+                format!("fal could not be asked about «{endpoint}»: {error}")
+            }
+            FalImportError::Unreachable { endpoint, error } => {
+                format!("no se pudo preguntar a fal por «{endpoint}»: {error}")
+            }
+            FalImportError::Unreadable { endpoint, error } if english => {
+                format!("the schema of «{endpoint}» cannot be read: {error}")
+            }
+            FalImportError::Unreadable { endpoint, error } => {
+                format!("no se entiende el esquema de «{endpoint}»: {error}")
+            }
+            FalImportError::NoParameters { endpoint } if english => format!(
+                "the schema of «{endpoint}» cannot be read: it carries no list of parameters"
+            ),
+            FalImportError::NoParameters { endpoint } => format!(
+                "no se entiende el esquema de «{endpoint}»: no trae la lista de parámetros"
+            ),
+            FalImportError::UnknownOperation { endpoint } if english => {
+                format!("«{endpoint}» is not an operation Blazer knows how to use")
+            }
+            FalImportError::UnknownOperation { endpoint } => {
+                format!("«{endpoint}» no es una operación que Blazer sepa usar")
+            }
+            FalImportError::NothingPublished { model, tried } if english => format!(
+                "fal publishes no endpoint for «{model}». Looked for: {}. If the model exists \
+                 under other endpoint names, paste the whole endpoint.",
+                tried.join(", ")
+            ),
+            FalImportError::NothingPublished { model, tried } => format!(
+                "fal no publica ningún endpoint para «{model}». Busqué: {}. Si el modelo existe \
+                 con otros nombres de endpoint, pega el endpoint entero.",
+                tried.join(", ")
+            ),
+            FalImportError::CannotDescribe { model, problem } if english => {
+                format!("the model «{model}» could not be described: {problem}")
+            }
+            FalImportError::CannotDescribe { model, problem } => {
+                format!("el modelo «{model}» no se pudo describir: {problem}")
+            }
+            FalImportError::Catalog { error } if english => {
+                format!("the catalog file could not be written: {error}")
+            }
+            FalImportError::Catalog { error } => {
+                format!("no se pudo escribir el catálogo: {error}")
+            }
+        }
+    }
+}
+
+/// The Spanish, for a caller with no interface in front of it (a log, a test).
+impl std::fmt::Display for FalImportError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}", self.text("es"))
+    }
+}
+
 /// Add the model `model_id` to the catalog file the rest of Blazer reads.
-pub async fn add_fal_model(model_id: &str) -> Result<ModelFamily, String> {
-    let path = super::catalog::GenerationCatalog::home_path().ok_or_else(|| {
-        "no hay carpeta de inicio donde guardar generation-models.json".to_string()
-    })?;
+pub async fn add_fal_model(model_id: &str) -> Result<ModelFamily, FalImportError> {
+    let path = super::catalog::GenerationCatalog::home_path()
+        .ok_or(FalImportError::NoHome)?;
     add_fal_model_at(&openapi_base(), &path, model_id).await
 }
 
@@ -140,15 +258,19 @@ pub async fn add_fal_model_at(
     base: &str,
     models_path: &Path,
     model_id: &str,
-) -> Result<ModelFamily, String> {
+) -> Result<ModelFamily, FalImportError> {
     let described = describe_fal_model_at(base, models_path, model_id).await?;
     let reader = FalSchemaReader::new(schemas_dir(models_path)).with_base_url(base);
     for (endpoint, text) in &described.schemas {
-        reader.save_to_cache(endpoint, text).map_err(|error| {
-            format!("no se pudo guardar el esquema de «{endpoint}» junto al JSON: {error}")
-        })?;
+        reader
+            .save_to_cache(endpoint, text)
+            .map_err(|error| FalImportError::SchemaNotSaved {
+                endpoint: endpoint.clone(),
+                error: error.to_string(),
+            })?;
     }
-    save_family(models_path, &described.family)?;
+    save_family(models_path, &described.family)
+        .map_err(|error| FalImportError::Catalog { error })?;
     // Importing an id the catalog already has is how a model is «refrescado»:
     // fal's schemas come down again and the file is rewritten. The rates come
     // from a cache of six hours (`pricing::TTL`), so without this the card keeps
@@ -180,20 +302,18 @@ pub async fn describe_fal_model_at(
     base: &str,
     models_path: &Path,
     model_id: &str,
-) -> Result<DescribedFalModel, String> {
+) -> Result<DescribedFalModel, FalImportError> {
     let model = model_id_of(model_id);
     if model.is_empty() {
-        return Err("falta el id del modelo de fal".to_string());
+        return Err(FalImportError::MissingId);
     }
     if model.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "«{model_id}» no es un id de fal: un id no lleva espacios"
-        ));
+        return Err(FalImportError::IdHasSpaces {
+            input: model_id.to_string(),
+        });
     }
     if !model.contains('/') {
-        return Err(format!(
-            "«{model}» no es un id de fal: lleva la parte del proveedor, como «microsoft/mai-image-2.7»"
-        ));
+        return Err(FalImportError::IdWithoutOwner { model });
     }
 
     let reader = FalSchemaReader::new(schemas_dir(models_path)).with_base_url(base);
@@ -209,21 +329,29 @@ pub async fn describe_fal_model_at(
             match reader.cached_text(&endpoint) {
                 Some(text) => (text, false),
                 None => match reader.published_text(&endpoint).await.map_err(|error| {
-                    format!("no se pudo preguntar a fal por «{endpoint}»: {error}")
+                    FalImportError::Unreachable {
+                        endpoint: endpoint.clone(),
+                        error: error.to_string(),
+                    }
                 })? {
                     Some(text) => (text, true),
                     None => continue,
                 },
             };
-        let schema = FalSchemaReader::parse_schema_str(&text)
-            .map_err(|error| format!("no se entiende el esquema de «{endpoint}»: {error}"))?;
+        let schema = FalSchemaReader::parse_schema_str(&text).map_err(|error| {
+            FalImportError::Unreadable {
+                endpoint: endpoint.clone(),
+                error: error.to_string(),
+            }
+        })?;
         if schema.properties.is_empty() {
-            return Err(format!(
-                "no se entiende el esquema de «{endpoint}»: no trae la lista de parámetros"
-            ));
+            return Err(FalImportError::NoParameters { endpoint });
         }
-        let operation = operation_of(suffix, &schema)
-            .ok_or_else(|| format!("«{endpoint}» no es una operación que Blazer sepa usar"))?;
+        let operation = operation_of(suffix, &schema).ok_or_else(|| {
+            FalImportError::UnknownOperation {
+                endpoint: endpoint.clone(),
+            }
+        })?;
         if from_network {
             downloaded.push((endpoint.clone(), text));
         }
@@ -231,10 +359,7 @@ pub async fn describe_fal_model_at(
     }
 
     if found.is_empty() {
-        return Err(format!(
-            "fal no publica ningún endpoint para «{model}». Busqué: {}. Si el modelo existe con otros nombres de endpoint, pega el endpoint entero.",
-            tried.join(", ")
-        ));
+        return Err(FalImportError::NothingPublished { model, tried });
     }
 
     // A model is one kind. If fal publishes both, the one with more endpoints
@@ -265,9 +390,7 @@ pub async fn describe_fal_model_at(
         price_by_quality: BTreeMap::new(),
     };
     if let Some(problem) = family.problem() {
-        return Err(format!(
-            "el modelo «{model}» no se pudo describir: {problem}"
-        ));
+        return Err(FalImportError::CannotDescribe { model, problem });
     }
 
     Ok(DescribedFalModel {
@@ -522,6 +645,36 @@ mod tests {
         );
     }
 
+    /// Lote 219: the refusals of an import are read by a person — the TUI's
+    /// `/model generation`, the web's Ajustes — so each one is said in the
+    /// language of the interface it is being read in, and never in one only.
+    #[tokio::test]
+    async fn a_refusal_is_said_in_the_language_of_the_interface() {
+        let base = fake_fal(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = a_catalog_file(dir.path());
+
+        let error = add_fal_model_at(&base, &path, "microsoft/mai-image-9.9")
+            .await
+            .expect_err("fal publishes no endpoint for that id");
+        let es = error.text("es");
+        let en = error.text("en");
+        assert!(es.contains("no publica ningún endpoint"), "{es}");
+        assert!(en.contains("publishes no endpoint"), "{en}");
+        assert!(en.contains("microsoft/mai-image-9.9"), "{en}");
+        assert!(
+            en.contains("text-to-image"),
+            "the English one says what it looked for too: {en}"
+        );
+
+        // The id's own checks travel the same way.
+        let bad = super::describe_fal_model_at(&base, &path, "mai-image-2.7")
+            .await
+            .expect_err("an id without its vendor part is refused");
+        assert!(bad.text("es").contains("lleva la parte del proveedor"), "{bad:?}");
+        assert!(bad.text("en").contains("vendor part"), "{bad:?}");
+    }
+
     #[tokio::test]
     async fn an_id_fal_does_not_publish_says_so_and_leaves_the_json_alone() {
         let base = fake_fal(vec![]).await;
@@ -533,10 +686,11 @@ mod tests {
             .await
             .expect_err("fal publishes no endpoint for that id");
 
-        assert!(error.contains("microsoft/mai-image-9.9"), "{error}");
+        let said = error.text("es");
+        assert!(said.contains("microsoft/mai-image-9.9"), "{said}");
         assert!(
-            error.contains("text-to-image"),
-            "the message says what it looked for: {error}"
+            said.contains("text-to-image"),
+            "the message says what it looked for: {said}"
         );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -557,9 +711,10 @@ mod tests {
                 .await
                 .expect_err("an unreadable schema is not silently skipped");
 
+            let said = error.text("es");
             assert!(
-                error.contains("microsoft/broken/edit"),
-                "the message names the endpoint: {error}"
+                said.contains("microsoft/broken/edit"),
+                "the message names the endpoint: {said}"
             );
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),

@@ -64,6 +64,7 @@ import {
   mapWireMessages,
   type WireChatMessage,
 } from '$lib/chat/wireMessages';
+import type { CutMarks } from '$lib/chat/cutMarks';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
@@ -503,6 +504,13 @@ function formatClock(timestamp: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+/// The two sentences a stored cut turn is worded with here: the transcript
+/// keeps them in English because the model reads them back (lote 219).
+function cutMarks(): CutMarks {
+  const copy = copyFor(app.locale);
+  return { provider: copy.turnCutProvider, outputLimit: copy.turnCutOutputLimit };
 }
 
 function mapWireSession(session: WireSession) {
@@ -2419,7 +2427,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       _reloadGate.loaded(session.id, session.message_count);
       hydrateServerChatSession(
         mapWireSession(session),
-        placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock)),
+        placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock, cutMarks())),
       );
       // A turn that was being written when this tab opened: the snapshot has no
       // reply in it (the transcript is saved when the turn ends), so the words

@@ -20,12 +20,16 @@ pub(crate) const STOPPED_TURN_MARKER: &str = "[La persona paró la respuesta aqu
 /// The turn ends with an error on screen and — until this mark — nothing in the
 /// session: reopening it showed a user message with no answer and no sign that
 /// an answer had begun (PENDIENTES 21-11).
-pub(crate) const PROVIDER_CUT_MARK: &str = "_[Turno cortado: el proveedor falló.]_";
+///
+/// English, because the model reads this turn back as its own. The person does
+/// not: the entry carries [`crate::session::TURN_CUT_PROVIDER_KIND`] and each
+/// surface words the mark in the language it is being read in.
+pub(crate) const PROVIDER_CUT_MARK: &str = crate::session::TURN_CUT_PROVIDER_MARK;
 
 /// What a turn that spent all of its output thinking ends with. It used to
 /// leave an EMPTY assistant message on disk, which reads as a turn that said
 /// nothing rather than one that was cut.
-pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
+pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = crate::session::TURN_CUT_OUTPUT_LIMIT_MARK;
 
 /// What a turn stopped before the model said anything ends with.
 ///
@@ -589,6 +593,7 @@ impl Agent {
         said: &str,
         thinking: &str,
         mark: &str,
+        kind: &'static str,
         input_tokens: u64,
         output_tokens: u64,
     ) {
@@ -612,7 +617,7 @@ impl Agent {
             output_tokens: (output_tokens > 0).then_some(output_tokens),
             model: self.model_name.clone(),
             provider: self.provider_id.clone(),
-            kind: None,
+            kind: Some(kind.to_string()),
         });
         let mut said = ChatMessage::text("assistant", content);
         said.thinking = thinking_opt;
@@ -2156,6 +2161,7 @@ impl Agent {
                                 &full_response,
                                 &full_thinking,
                                 PROVIDER_CUT_MARK,
+                                crate::session::TURN_CUT_PROVIDER_KIND,
                                 last_call_input_tokens,
                                 last_call_output_tokens,
                             );
@@ -2680,9 +2686,9 @@ impl Agent {
                 // and could not tell this from a turn that said nothing. The
                 // mark goes in the transcript only — the history keeps exactly
                 // what the model wrote, which is what a continuation needs.
-                let transcript_response = if canonical_response.trim().is_empty()
-                    && last_finish_reason.as_deref() == Some("length")
-                {
+                let output_limit_cut = canonical_response.trim().is_empty()
+                    && last_finish_reason.as_deref() == Some("length");
+                let transcript_response = if output_limit_cut {
                     OUTPUT_LIMIT_CUT_MARK.to_string()
                 } else {
                     canonical_response.clone()
@@ -2696,12 +2702,19 @@ impl Agent {
                     model: self.model_name.clone(),
                     provider: self.provider_id.clone(),
                     // A research run writes one of these per batch of tool
-                    // calls; only the toolless last one is the report.
-                    kind: assistant_message_kind(
-                        self.is_research_turn(),
-                        !tool_calls.is_empty(),
-                        will_continue_after_truncation,
-                    ),
+                    // calls; only the toolless last one is the report. The
+                    // output-limit stub keeps a kind of its own so each surface
+                    // can word it, instead of showing the English the model
+                    // needs.
+                    kind: if output_limit_cut {
+                        Some(crate::session::TURN_CUT_OUTPUT_LIMIT_KIND.to_string())
+                    } else {
+                        assistant_message_kind(
+                            self.is_research_turn(),
+                            !tool_calls.is_empty(),
+                            will_continue_after_truncation,
+                        )
+                    },
                 });
                 let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
@@ -22993,15 +23006,28 @@ mod failed_turn_tests {
     use blazer_common::llm::{LlmHealth, StreamEvent};
 
     /// Written out here as the transcript has it, not taken from the constant,
-    /// which would test itself.
-    const PROVIDER_MARK: &str = "_[Turno cortado: el proveedor falló.]_";
-    const OUTPUT_LIMIT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
+    /// which would test itself. English: the model reads it, and the screen
+    /// says it in the language of the interface (`ChatMessage::kind`).
+    const PROVIDER_MARK: &str = "_[Turn cut: the provider failed.]_";
+    const OUTPUT_LIMIT_MARK: &str = "_[Turn cut: it ran out of output.]_";
 
     fn assistant_contents(entries: &[SessionEntry]) -> Vec<String> {
         entries
             .iter()
             .filter_map(|entry| match entry {
                 SessionEntry::Assistant { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `kind` of every assistant turn, in order, so a test can say which
+    /// cut it was without reading the sentence.
+    fn assistant_kinds(entries: &[SessionEntry]) -> Vec<Option<String>> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Assistant { kind, .. } => Some(kind.clone()),
                 _ => None,
             })
             .collect()
@@ -23059,6 +23085,12 @@ mod failed_turn_tests {
         assert!(
             last.trim_end().ends_with(PROVIDER_MARK),
             "and the turn says why it stopped there: {last:?}"
+        );
+        let kinds = assistant_kinds(&agent.session.load().expect("session loads"));
+        assert_eq!(
+            kinds.last(),
+            Some(&Some(crate::session::TURN_CUT_PROVIDER_KIND.to_string())),
+            "the cut is marked, so each surface words it in its own language: {kinds:?}"
         );
     }
 
@@ -23519,6 +23551,12 @@ mod failed_turn_tests {
             persisted.first().map(|content| content.trim()),
             Some(OUTPUT_LIMIT_MARK),
             "the cut stub is what the transcript shows: {persisted:?}"
+        );
+        let kinds = assistant_kinds(&agent.session.load().expect("session loads"));
+        assert_eq!(
+            kinds.first(),
+            Some(&Some(crate::session::TURN_CUT_OUTPUT_LIMIT_KIND.to_string())),
+            "and it says which cut it was, whatever the language of the screen: {kinds:?}"
         );
     }
 

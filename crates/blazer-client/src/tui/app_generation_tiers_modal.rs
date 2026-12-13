@@ -517,8 +517,11 @@ impl App {
                 )
                 .to_string()),
                 Err(error) => {
+                    // What went wrong comes typed, so the sentence on screen is
+                    // in the language of the screen (lote 219).
+                    let said = error.text(i18n::code(&lang));
                     Err(
-                        i18n::t(&lang, "generation-model-add-failed", &[("error", &error)])
+                        i18n::t(&lang, "generation-model-add-failed", &[("error", &said)])
                             .to_string(),
                     )
                 }

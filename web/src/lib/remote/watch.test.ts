@@ -25,6 +25,8 @@ const ctx: RemoteContext = {
     orderRejected: 'Ya contestado desde otro sitio',
     modeChangedTo: 'Modo cambiado a:',
     ownerGone: 'El equipo ya no está conectado',
+    turnCutProvider: '_[Turno cortado: el proveedor falló.]_',
+    turnCutOutputLimit: '_[Turno cortado: se agotó la salida.]_',
   },
   clock: () => '10:04',
   newId: (() => {

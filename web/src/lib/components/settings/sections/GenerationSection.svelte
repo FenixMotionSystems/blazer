@@ -45,7 +45,7 @@
       return;
     }
     problem = null;
-    const added = await addGenerationModel(falId);
+    const added = await addGenerationModel(falId, app.locale);
     if (added) falId = '';
   }
 

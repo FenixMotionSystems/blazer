@@ -629,7 +629,7 @@ export async function fetchGenerationModels(): Promise<void> {
 /** POST /api/generation/models — the server downloads the model's fal schemas,
  *  reads its operations and writes them into generation-models.json. Answered
  *  with the server's own reason, so a refused id explains itself. */
-export async function addGenerationModel(falId: string): Promise<boolean> {
+export async function addGenerationModel(falId: string, locale: string): Promise<boolean> {
   settingsData.generationBusy = true;
   settingsData.generationAddError = null;
   settingsData.generationAdded = null;
@@ -637,7 +637,9 @@ export async function addGenerationModel(falId: string): Promise<boolean> {
     const res = await serverFetch('/api/generation/models', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ falId }),
+      // The refusal comes back worded by the server; it needs to know which
+      // language this page is being read in (lote 219).
+      body: JSON.stringify({ falId, locale }),
     });
     const body: unknown = await res.json().catch(() => null);
     if (!res.ok) {

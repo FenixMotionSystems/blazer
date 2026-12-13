@@ -8,6 +8,7 @@
 
 import type { Attachment, ChatMessage, ChatMessageKind } from '$lib/types';
 import { parseLegacyCompactionContent } from '$lib/chat/compactionMarker';
+import { cutMarkInTheScreenLanguage, type CutMarks } from '$lib/chat/cutMarks';
 
 export type WireToolStatus =
   | 'pending'
@@ -98,10 +99,12 @@ export function mapWireAttachmentKind(kind?: string | null, mimeType?: string | 
 }
 
 /** The stored conversation as chat bubbles. `clock` turns a stored timestamp
- *  into the short label the bubble shows (the caller owns the language). */
+ *  into the short label the bubble shows (the caller owns the language), and
+ *  `cut` are the two sentences a cut turn is worded with in that language. */
 export function mapWireMessages(
   messages: WireChatMessage[],
   clock: (timestamp: string) => string,
+  cut: CutMarks,
 ): ChatMessage[] {
   const mapped: ChatMessage[] = [];
   // A reload's `SessionEntry::Compaction` marker is role System (see
@@ -163,7 +166,7 @@ export function mapWireMessages(
     mapped.push({
       id: message.id,
       role: message.role,
-      content: message.content,
+      content: cutMarkInTheScreenLanguage(message.content, message.kind, cut),
       kind: mapWireMessageKind(message.kind),
       timestamp: clock(message.timestamp),
       thinkingContent: message.thinking ?? undefined,

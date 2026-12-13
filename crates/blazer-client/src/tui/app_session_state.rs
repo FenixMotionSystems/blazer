@@ -1441,6 +1441,46 @@ impl App {
         format!("{}\n{body}", i18n::t_simple(lang, "turn-failed-title"))
     }
 
+    /// The two cut marks are stored in English because the model reads the
+    /// transcript back; the screen says them in the language of the interface.
+    ///
+    /// The `kind` the entry carries says which of the two it is, so nothing is
+    /// guessed from the text: the stored mark — the very constant the core
+    /// wrote — is taken out and the same sentence goes in its place.
+    pub(super) fn show_cut_marks_in_the_screen_language(
+        lang: &unic_langid::LanguageIdentifier,
+        messages: &mut [ChatMessage],
+    ) {
+        for message in messages {
+            let Some((key, stored)) = (match message.kind.as_deref() {
+                Some(blazer_core::TURN_CUT_PROVIDER_KIND) => {
+                    Some(("turn-cut-provider", blazer_core::TURN_CUT_PROVIDER_MARK))
+                }
+                Some(blazer_core::TURN_CUT_OUTPUT_LIMIT_KIND) => {
+                    Some(("turn-cut-output-limit", blazer_core::TURN_CUT_OUTPUT_LIMIT_MARK))
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            let cut = i18n::t_simple(lang, key).to_string();
+            message.content = match message.content.trim_end().strip_suffix(stored) {
+                Some(said) => {
+                    let said = said.trim_end();
+                    if said.is_empty() {
+                        cut
+                    } else {
+                        format!("{said}\n\n{cut}")
+                    }
+                }
+                // A mark the core did not write: the turn keeps whatever it
+                // says rather than losing a line to a rule that did not apply.
+                None => message.content.clone(),
+            };
+            message.kind = None;
+        }
+    }
+
     /// The shared loader hands a failed turn over as an assistant message with a
     /// kind, because the web folds it onto the question. Here it is a notice of
     /// its own: under Blazer's name it read as something Blazer had said.
@@ -2835,6 +2875,62 @@ provider is rate-limiting: wait 30 s, or switch model with /model.";
         let es = App::turn_failed_notice(&lang_es(), "connection refused");
         assert!(es.contains("connection refused"), "{es}");
         assert!(es.contains("No se ha podido completar el turno"), "{es}");
+    }
+}
+
+#[cfg(test)]
+mod cut_mark_tests {
+    use super::App;
+    use crate::tui::i18n::{lang_en, lang_es};
+    use blazer_common::{ChatMessage, MessageRole};
+
+    fn cut(kind: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: "m1".to_string(),
+            role: MessageRole::Assistant,
+            content: content.to_string(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: Some(kind.to_string()),
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    /// Lote 219: the transcript keeps the mark in English because the model
+    /// reads it back; the screen says it in the language the person reads,
+    /// which is what the `kind` the entry carries is for.
+    #[test]
+    fn a_cut_turn_is_said_in_the_language_of_the_screen() {
+        let mut es = vec![cut(
+            blazer_core::TURN_CUT_PROVIDER_KIND,
+            &format!("El plan era revisar la caché.\n\n{}", blazer_core::TURN_CUT_PROVIDER_MARK),
+        )];
+        App::show_cut_marks_in_the_screen_language(&lang_es(), &mut es);
+        assert!(
+            es[0].content.trim_end().ends_with("_[Turno cortado: el proveedor falló.]_"),
+            "{:?}",
+            es[0].content
+        );
+        assert!(es[0].content.contains("El plan era revisar la caché."), "{:?}", es[0].content);
+        assert!(!es[0].content.contains("Turn cut:"), "no English on the screen: {:?}", es[0].content);
+        assert_eq!(es[0].kind, None, "the row is ordinary prose once it is worded");
+
+        let mut en = vec![cut(
+            blazer_core::TURN_CUT_OUTPUT_LIMIT_KIND,
+            blazer_core::TURN_CUT_OUTPUT_LIMIT_MARK,
+        )];
+        App::show_cut_marks_in_the_screen_language(&lang_en(), &mut en);
+        assert_eq!(en[0].content.trim(), "_[Turn cut: it ran out of output.]_");
+    }
+
+    /// A turn that was not cut is left exactly as it was: no kind, no rewording.
+    #[test]
+    fn an_ordinary_turn_is_left_alone() {
+        let mut messages = vec![cut("", "La respuesta es 42.")];
+        messages[0].kind = None;
+        App::show_cut_marks_in_the_screen_language(&lang_es(), &mut messages);
+        assert_eq!(messages[0].content, "La respuesta es 42.");
     }
 }
 

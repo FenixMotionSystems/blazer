@@ -7,6 +7,12 @@ import { mapWireMessages, type WireChatMessage } from './wireMessages';
 // kind; the reloaded chat paints the same card, on the message that asked.
 const TURN_FAILED = 'turn_failed';
 
+/// The two sentences a cut turn is worded with here (`$lib/chat/cutMarks`).
+const CUT = {
+  provider: '_[Turno cortado: el proveedor falló.]_',
+  outputLimit: '_[Turno cortado: se agotó la salida.]_',
+};
+
 function clock(timestamp: string): string {
   return timestamp.slice(11, 16);
 }
@@ -36,6 +42,7 @@ describe('a failed turn the server kept in the transcript', () => {
         }),
       ],
       clock,
+      CUT,
     );
 
     expect(messages).toHaveLength(1);
@@ -54,6 +61,7 @@ describe('a failed turn the server kept in the transcript', () => {
         wire({ role: 'assistant', content: 'the provider closed the stream', kind: TURN_FAILED }),
       ],
       clock,
+      CUT,
     );
 
     expect(messages).toHaveLength(2);
@@ -66,6 +74,7 @@ describe('a failed turn the server kept in the transcript', () => {
     const messages = mapWireMessages(
       [wire({ role: 'assistant', content: 'the turn died before it started', kind: TURN_FAILED })],
       clock,
+      CUT,
     );
 
     expect(messages).toHaveLength(1);
@@ -81,6 +90,7 @@ describe('a failed turn the server kept in the transcript', () => {
         wire({ id: 'f2', role: 'assistant', content: 'tampoco cabía', kind: TURN_FAILED }),
       ],
       clock,
+      CUT,
     );
 
     expect(messages).toHaveLength(2);

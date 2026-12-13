@@ -23,6 +23,25 @@ pub const SESSION_METADATA_REFRESH_EVERY_MESSAGES: usize = 6;
 /// answer. The string travels on the wire as `ChatMessage::kind`.
 pub const TURN_FAILED_KIND: &str = "turn_failed";
 
+/// `kind` of the assistant turn the provider cut mid-answer, and of the one
+/// whose output ran out before it said anything.
+///
+/// The stored text is English because one of its two readers is the model, and
+/// the model's language is the conversation's own. The other reader is the
+/// screen, which has no business showing English to somebody reading Spanish:
+/// it words the mark itself from these two `kind`s, the same way a failed turn
+/// is worded from [`TURN_FAILED_KIND`].
+pub const TURN_CUT_PROVIDER_KIND: &str = "turn_cut_provider";
+pub const TURN_CUT_OUTPUT_LIMIT_KIND: &str = "turn_cut_output_limit";
+
+/// The two marks as they are stored, in English.
+///
+/// Public because a surface takes the stored mark out and puts the same
+/// sentence in the language of the screen. One definition, so the text a
+/// surface strips can never drift from the text the core writes.
+pub const TURN_CUT_PROVIDER_MARK: &str = "_[Turn cut: the provider failed.]_";
+pub const TURN_CUT_OUTPUT_LIMIT_MARK: &str = "_[Turn cut: it ran out of output.]_";
+
 /// The session belongs to another process, and this one will not write it.
 ///
 /// The facts travel here — which session, which process, since when — because

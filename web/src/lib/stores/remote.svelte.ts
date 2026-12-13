@@ -88,6 +88,8 @@ function context(): RemoteContext {
       orderRejected: copy.remoteOrderRejected,
       modeChangedTo: copy.modeChangedTo,
       ownerGone: copy.remoteOwnerGone,
+      turnCutProvider: copy.turnCutProvider,
+      turnCutOutputLimit: copy.turnCutOutputLimit,
     },
     clock: clockLabel,
     newId: () => crypto.randomUUID(),

@@ -556,7 +556,9 @@ impl Desk {
                 self.settle(draft, Vec::new())
             }
             Err(error) => {
-                problems.push(error);
+                // The designer's problems are read by the model, so they are
+                // said in English (lote 219).
+                problems.push(error.text("en"));
                 self.settle(
                     Draft {
                         kind: Some(Kind::GenerationModel),
@@ -633,7 +635,7 @@ impl Desk {
                         &family.id,
                     )
                     .await
-                    .map_err(|error| vec![error])?;
+                    .map_err(|error| vec![error.text("en")])?;
                 } else {
                     blazer_common::generation::import::save_family(
                         &self.generation_path,

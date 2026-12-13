@@ -64,6 +64,11 @@ pub async fn models_handler() -> impl IntoResponse {
 pub struct AddModelRequest {
     /// The fal model (`microsoft/mai-image-2.7`) or one of its endpoints.
     pub fal_id: String,
+    /// The language the person is reading the page in. The refusal is worded
+    /// here, where the facts are, and this is the only thing the server cannot
+    /// know by itself (lote 219); absent means the interface's own default.
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 /// POST /api/generation/models — add a model by its fal id. The schemas are
@@ -76,7 +81,10 @@ pub async fn add_model_handler(Json(body): Json<AddModelRequest>) -> Response {
             Json(json!({ "family": family_json(&family) })),
         )
             .into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+        Err(error) => {
+            let said = error.text(body.locale.as_deref().unwrap_or("es"));
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": said }))).into_response()
+        }
     }
 }
 
@@ -123,6 +131,7 @@ mod tests {
 
         let response = add_model_handler(Json(AddModelRequest {
             fal_id: "microsoft/mai-image-2.7".into(),
+            locale: None,
         }))
         .await;
 
@@ -141,6 +150,36 @@ mod tests {
             before,
             "a refused add does not touch the JSON"
         );
+    }
+
+    /// The same refusal, worded for the page that asked: the server knows the
+    /// facts and the page knows its language, so the body says which one and
+    /// the answer comes in it (lote 219).
+    #[tokio::test]
+    async fn a_refusal_is_worded_in_the_language_the_page_asked_for() {
+        use std::io::Write;
+        let _guard = crate::test_env::env_lock().lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("generation-models.json");
+        std::fs::File::create(&file)
+            .unwrap()
+            .write_all(r#"{"families": []}"#.as_bytes())
+            .unwrap();
+        let _file_env = EnvVar::set("BLAZER_GENERATION_MODELS_FILE", file.to_str().unwrap());
+        let _base_env = EnvVar::set("BLAZER_FAL_OPENAPI_BASE", "http://127.0.0.1:9");
+
+        let response = add_model_handler(Json(AddModelRequest {
+            fal_id: "microsoft/mai-image-2.7".into(),
+            locale: Some("en".into()),
+        }))
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let said = value["error"].as_str().unwrap_or_default();
+        assert!(said.contains("could not be asked"), "{said}");
+        assert!(!said.contains("no se pudo"), "no Spanish: {said}");
     }
 
     /// Sets a process env var for one test and puts back whatever was there.

@@ -791,6 +791,12 @@ compacting-label = compacting
 # ==============================================================================
 turn-failed-title = The turn could not be completed
 
+# The two marks of a cut turn. The transcript keeps them in English because the
+# model reads them when the conversation comes back; the message row carries its
+# `kind` and this is what the screen says.
+turn-cut-provider = _[Turn cut: the provider failed.]_
+turn-cut-output-limit = _[Turn cut: it ran out of output.]_
+
 # ==============================================================================
 # Provider errors, in the language of the screen (lot 205, 17.1)
 # ==============================================================================

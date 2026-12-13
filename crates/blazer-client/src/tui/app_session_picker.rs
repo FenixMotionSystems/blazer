@@ -621,6 +621,9 @@ impl App {
             }
         }
         Self::show_failures_as_notices(&self.lang, &mut messages);
+        // The two cut marks are stored in English (the model reads them back);
+        // their rows carry the kind that says the screen words them.
+        Self::show_cut_marks_in_the_screen_language(&self.lang, &mut messages);
 
         // Persist the CURRENT active session before leaving it — but only if it's
         // a *different* session (re-selecting the same one is a no-op). The away

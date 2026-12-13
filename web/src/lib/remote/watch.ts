@@ -46,6 +46,9 @@ export interface RemoteLabels {
   orderRejected: string;
   modeChangedTo: string;
   ownerGone: string;
+  /** The two sentences a stored cut turn is worded with (lote 219). */
+  turnCutProvider: string;
+  turnCutOutputLimit: string;
 }
 
 export interface RemoteContext {
@@ -249,7 +252,10 @@ export function reduceRemoteFrame(
     case 'session_loaded': {
       const session = (frame.session ?? {}) as Record<string, unknown>;
       const messages = Array.isArray(frame.messages)
-        ? mapWireMessages(frame.messages as WireChatMessage[], ctx.clock)
+        ? mapWireMessages(frame.messages as WireChatMessage[], ctx.clock, {
+            provider: ctx.labels.turnCutProvider,
+            outputLimit: ctx.labels.turnCutOutputLimit,
+          })
         : [];
       return {
         ...view,

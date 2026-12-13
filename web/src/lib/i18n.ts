@@ -199,6 +199,10 @@ export const I18N = {
     notifyPermission: 'espera tu permiso',
     notifyAnswer: 'espera tu respuesta',
     notifyDone: 'ha terminado',
+    // Un turno cortado: el transcript lo guarda en inglés porque lo lee el
+    // modelo, y la página lo dice así (`$lib/chat/cutMarks.ts`).
+    turnCutProvider: '_[Turno cortado: el proveedor falló.]_',
+    turnCutOutputLimit: '_[Turno cortado: se agotó la salida.]_',
     searchChats: 'Buscar sesiones…',
     searchButton: 'Buscar',
     newChat: 'Nuevo chat',
@@ -1610,6 +1614,10 @@ export const I18N = {
     notifyPermission: 'is waiting for your permission',
     notifyAnswer: 'is waiting for your answer',
     notifyDone: 'has finished',
+    // A cut turn: the transcript keeps these in English because the model reads
+    // them back, and the page words them here (`$lib/chat/cutMarks.ts`).
+    turnCutProvider: '_[Turn cut: the provider failed.]_',
+    turnCutOutputLimit: '_[Turn cut: it ran out of output.]_',
     searchChats: 'Search sessions…',
     searchButton: 'Search',
     newChat: 'New chat',
