@@ -165,7 +165,9 @@ function agentModeFor(sessionId: string | null | undefined): string | null {
     ? app.chatSessions.find((entry) => entry.id === sessionId)
     : undefined;
   const agentSlug = session ? session.agentSlug : app.pendingAgentSlug;
-  const projectSlug = app.activeProjectSlug ?? session?.projectSlug ?? null;
+  // The chat's own project first: an agent slug is only meaningful inside it,
+  // and the tab's active project may be another one by the time this runs.
+  const projectSlug = session?.projectSlug ?? app.activeProjectSlug ?? null;
   const project = app.projects.find((entry) => entry.slug === projectSlug);
   return agentProfileChatMode(project?.agents, agentSlug);
 }
