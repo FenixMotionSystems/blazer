@@ -761,6 +761,34 @@ pub(super) fn build_spawn_provider_listing(
 // Injection parsing helpers
 // =============================================================================
 
+/// The line that says where a report came from when the turn ended on a tool
+/// call: the text the child wrote just before it is then the only thing it ever
+/// said, and delivering it marked is better than an empty card (lote 226).
+pub(super) const REPORT_BEFORE_THE_LAST_TOOL: &str =
+    "[the sub-agent ended on a tool call; this is the text it wrote just before it]";
+
+/// The report a child that finished leaves behind.
+///
+/// Its final answer, or — when the turn ended on a tool call and there is no
+/// final answer — the text it wrote just before that call, marked so the
+/// coordinator knows it is not quite the closing word. An empty card with a
+/// tick on it is not a report (lote 226).
+pub(super) fn report_of_a_finished_turn(
+    last_msg: &mut String,
+    said_before_the_last_tool: &mut String,
+) -> String {
+    let answer = std::mem::take(last_msg);
+    if !answer.trim().is_empty() {
+        return answer;
+    }
+    let said = std::mem::take(said_before_the_last_tool);
+    if said.trim().is_empty() {
+        answer
+    } else {
+        format!("{REPORT_BEFORE_THE_LAST_TOOL}\n{said}")
+    }
+}
+
 /// Fold one sub-agent event into the running result accumulator.
 ///
 /// Streamed `ResponseChunk`s are ACCUMULATED. The previous code did
@@ -768,8 +796,14 @@ pub(super) fn build_spawn_provider_listing(
 /// token — usually the final "." — which is why blocking/async/swarm sub-agents
 /// all came back as ".". A tool call resets the accumulator, so the captured
 /// result is the sub-agent's final answer (the text after its last tool), not the
-/// whole transcript. Returns `Some(err)` when the caller should stop.
-pub(super) fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Option<String> {
+/// whole transcript — and what it had written is kept in `before_the_last_tool`,
+/// because a turn can end ON that tool call with nothing else said (lote 226).
+/// Returns `Some(err)` when the caller should stop.
+pub(super) fn fold_subagent_result(
+    acc: &mut String,
+    before_the_last_tool: &mut String,
+    msg: &AgentMessage,
+) -> Option<String> {
     match msg {
         AgentMessage::ResponseChunk(text) => {
             acc.push_str(text);
@@ -777,8 +811,14 @@ pub(super) fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Opti
         }
         AgentMessage::ToolRequest { .. } => {
             // Text before a tool call is interim reasoning; the final answer is
-            // whatever the agent says after its last tool. Reset to keep that.
+            // whatever the agent says after its last tool. Reset to keep that,
+            // keeping the block in case this call is the last thing the turn
+            // does.
+            let said = acc.trim().to_string();
             acc.clear();
+            if !said.is_empty() {
+                *before_the_last_tool = said;
+            }
             None
         }
         // A turn that stopped because the context is nearly full is a pause,
@@ -808,6 +848,9 @@ pub(super) async fn wait_for_a_blocking_child(
     child: &tokio_util::sync::CancellationToken,
     last_msg: &mut String,
 ) -> bool {
+    // Lote 226 — what the child wrote before its last tool call, in case the
+    // turn ends there: an empty card is not a report.
+    let mut said_before_the_last_tool = String::new();
     loop {
         tokio::select! {
             // The person's stop comes first: an answer that landed at the same
@@ -824,9 +867,15 @@ pub(super) async fn wait_for_a_blocking_child(
                 if let Some(tx) = bridge_tx {
                     let _ = tx.send((session_id.to_string(), message.clone()));
                 }
-                if let Some(failure) = fold_subagent_result(last_msg, &message) {
+                if let Some(failure) =
+                    fold_subagent_result(last_msg, &mut said_before_the_last_tool, &message)
+                {
                     *last_msg = failure;
                     return false;
+                }
+                if matches!(message, AgentMessage::ResponseComplete { .. }) {
+                    *last_msg =
+                        report_of_a_finished_turn(last_msg, &mut said_before_the_last_tool);
                 }
             }
         }

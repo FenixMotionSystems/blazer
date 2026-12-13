@@ -813,6 +813,11 @@ impl Agent {
         let mut cache_split_missing = false;
         let mut cache_write_missing = false;
         let mut thinking_only_retries: usize = 0;
+        // Lote 226 — how many empty provider replies a child has been given a
+        // second chance for. A stream that ends with no text, no reasoning and
+        // no tool call is not an answer; asking once more is cheaper than the
+        // blank report the coordinator had to work with on 13-12.
+        let mut empty_answer_retries: usize = 0;
         // Output-limit truncation guards (finish_reason=length): one counter
         // for the no-tool-calls continuation note, one flag so the tool-results
         // note goes out at most once. Both reset per run — i.e. per new user
@@ -2587,6 +2592,39 @@ impl Agent {
                 // saw nothing and the attempt is sitting in the visible answer.
                 let malformed_tool_call = !self.prompt_tools.is_empty()
                     && looks_like_malformed_tool_call(&visible_response);
+                // Lote 226 — the provider returned nothing at all: no text, no
+                // reasoning, no call. A sub-agent's report was then empty and
+                // its card read as a success. Ask again, twice, with a pause
+                // between; only a third empty answer is believed.
+                if self.is_subagent
+                    && tool_calls.is_empty()
+                    && effective_native_calls.is_empty()
+                    // A nameless native call is not an empty reply: the nudge
+                    // below tells the model to name a tool, which is the fix.
+                    && !nameless_native_call
+                    && full_response.trim().is_empty()
+                    && full_thinking.trim().is_empty()
+                    && last_finish_reason.as_deref() != Some("length")
+                    && empty_answer_retries < 2
+                {
+                    empty_answer_retries += 1;
+                    tracing::warn!(
+                        target: "blazer::retry",
+                        attempt = empty_answer_retries,
+                        "the provider answered with nothing; asking again"
+                    );
+                    let note = "[System note: the provider returned an empty reply — no text and no tool call. Answer now: if the task needs a tool, call it; otherwise write the report you were asked for.]";
+                    self.history.push(ChatMessage::text("user", note));
+                    if native {
+                        self.native_turn_tail.push(ChatMessage::text("user", note));
+                    }
+                    discards_previous = true;
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        2 * empty_answer_retries as u64,
+                    ))
+                    .await;
+                    continue;
+                }
                 if tool_calls.is_empty()
                     && (internal_only || malformed_tool_call || nameless_native_call)
                     // A nameless call came with no text at all in the live probe,
@@ -4749,6 +4787,56 @@ pub(crate) mod native_loop_tests {
         fn pre_turn_is_event(&self) -> bool {
             true
         }
+    }
+
+    /// Reported 2026-12-13: a sub-agent's card came back blank. The provider had
+    /// answered with nothing — no text, no reasoning, no tool call — and the
+    /// loop believed it, so the child delivered an empty report the coordinator
+    /// read as done. A child asks again before it accepts that (lote 226).
+    #[tokio::test(start_paused = true)]
+    async fn a_subagent_asks_again_when_the_provider_answers_with_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![done()],
+            vec![done()],
+            vec![
+                StreamEvent::Token {
+                    content: "Informe: 3 ficheros, 2 fallos.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("empty-answer-child".into())
+            .is_subagent(true)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        agent
+            .run_with_images("escribe el informe".into(), vec![])
+            .await
+            .expect("turn completes");
+        drop(agent);
+        let _ = collector.await;
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            3,
+            "two empty replies, then the third one is believed"
+        );
+        let told_why = inputs[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("returned an empty reply"));
+        assert!(
+            told_why,
+            "the model must be told why it is being asked again, or it answers nothing twice more"
+        );
     }
 
     /// The system prompt starts every cached prefix. A workspace-change notice
