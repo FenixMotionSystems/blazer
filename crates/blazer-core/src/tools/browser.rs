@@ -147,9 +147,86 @@ fn selected_browser_preference() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Which browser to drive, given the rows detection found and the choices
+/// in force. Pure, so the policy is testable without touching the machine:
+/// the selector's memory wins, then `BLAZER_BROWSER` (the escape hatch for a
+/// surface with no selector), then the only browser installed is used
+/// without asking. Several installed and no choice is an error that tells
+/// the person where to pick, not a silent default that opens a window they
+/// did not expect.
+pub fn select_from(
+    browsers: &[DetectedBrowser],
+    preference: Option<&str>,
+    env_preference: Option<&str>,
+) -> anyhow::Result<DetectedBrowser> {
+    let installed = browsers
+        .iter()
+        .map(|browser| browser.id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The selector's memory first, the env var second: a BLAZER_BROWSER
+    // left over from before the selector existed must not silently
+    // override the pick the person made in the UI.
+    for choice in [preference, env_preference] {
+        let Some(choice) = choice
+            .map(normalize_browser_id)
+            .filter(|choice| !choice.is_empty())
+        else {
+            continue;
+        };
+        let Some(browser) = browsers.iter().find(|browser| browser.id == choice) else {
+            return Err(anyhow::anyhow!(
+                "La elección de navegador «{choice}» no coincide con ningún navegador \
+                 instalado (instalados: {installed}). Elígela otra vez con «/tools browser \
+                 choose» en la TUI, con Ajustes en la web, o fija BLAZER_BROWSER a uno de \
+                 ellos.\nThe saved browser choice «{choice}» matches none of the installed \
+                 browsers ({installed})."
+            ));
+        };
+        if !browser.usable() {
+            return Err(anyhow::anyhow!(missing_driver_message(browser)));
+        }
+        return Ok(browser.clone());
+    }
+
+    match browsers {
+        [] => Err(anyhow::anyhow!(
+            "No se ha detectado ningún navegador que Blazer pueda manejar. Instala uno \
+             compatible (Chrome, Chromium, Edge, Brave, Firefox…) y vuelve a intentarlo. \
+             Guía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md"
+        )),
+        // One installed browser is used without asking, whatever
+        // transport it needs; one whose driver is missing explains that
+        // instead of pretending to start.
+        [browser] if browser.usable() => Ok(browser.clone()),
+        [browser] => Err(anyhow::anyhow!(missing_driver_message(browser))),
+        // Installed browsers are deliberately ambiguous even when one of
+        // them is missing its driver: only the person can decide whether
+        // to use the other one or to install the missing driver.
+        many => Err(anyhow::anyhow!(
+            "Hay varios navegadores instalados: {}. Elige uno y Blazer lo recuerda: \
+             «/tools browser choose» en la TUI, Ajustes en la web, o fija \
+             BLAZER_BROWSER=<id> y vuelve a intentarlo.\nSeveral browsers are installed; \
+             pick one and Blazer remembers it.",
+            many.iter()
+                .map(|browser| {
+                    format!(
+                        "{} ({})",
+                        browser.id,
+                        if browser.usable() { "listo" } else { "falta el driver" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 fn browser_driver_url(id: &str) -> &'static str {
     match id {
-        "firefox" => "https://firefox-source-docs.mozilla.org/testing/geckodriver/",
+        "firefox" | "firefox-esr" | "librewolf" => {
+            "https://firefox-source-docs.mozilla.org/testing/geckodriver/"
+        }
         "edge" => "https://learn.microsoft.com/microsoft-edge/webdriver/",
         "safari" => "https://developer.apple.com/documentation/webkit/about_webdriver_for_safari",
         _ => "https://developer.chrome.com/docs/chromedriver/",
@@ -158,19 +235,26 @@ fn browser_driver_url(id: &str) -> &'static str {
 
 fn browser_driver_name(id: &str) -> &'static str {
     match id {
-        "firefox" => "geckodriver",
+        "firefox" | "firefox-esr" | "librewolf" => "geckodriver",
         "edge" => "msedgedriver",
         "safari" => "safaridriver",
+        // Chrome, Chromium and Brave drive over CDP: no driver at all.
         _ => "ningún driver adicional (CDP)",
     }
 }
 
 fn browser_install_hint(id: &str) -> &'static str {
     match id {
-        "firefox" => "Instala geckodriver con tu gestor de paquetes o desde la documentación oficial y añade el binario a PATH.",
-        "edge" => "Instala msedgedriver desde la documentación oficial, usando una versión compatible con Edge, y añade el binario a PATH.",
-        "safari" => "Activa Allow Remote Automation en Safari > Develop y usa el safaridriver incluido en macOS.",
-        _ => "Instala Chrome o Chromium y deja su ejecutable disponible en PATH.",
+        "firefox" | "firefox-esr" | "librewolf" => {
+            "Instala geckodriver con tu gestor de paquetes o desde la documentación oficial y añade el binario a PATH."
+        }
+        "edge" => {
+            "Instala msedgedriver desde la documentación oficial, usando una versión compatible con Edge, y añade el binario a PATH."
+        }
+        "safari" => {
+            "Activa Allow Remote Automation en Safari > Develop y usa el safaridriver incluido en macOS."
+        }
+        _ => "Instala Chrome, Chromium o Brave y deja su ejecutable disponible en PATH.",
     }
 }
 
@@ -189,55 +273,15 @@ pub fn missing_driver_message(browser: &DetectedBrowser) -> String {
     )
 }
 
+/// The choice in force on this machine: the selector's memory first, then
+/// the env var.
 #[cfg(feature = "browser")]
-fn selection_error(browsers: &[DetectedBrowser]) -> anyhow::Error {
-    let options = browsers
-        .iter()
-        .map(|browser| {
-            format!(
-                "{} ({})",
-                browser.id,
-                if browser.usable() {
-                    "usable"
-                } else {
-                    "falta driver"
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    anyhow::anyhow!(
-        "Se detectaron varios navegadores: {options}. Elige explícitamente uno configurando BLAZER_BROWSER=chromium|firefox|edge|safari y vuelve a intentarlo. Blazer selecciona el protocolo correspondiente; el modelo no puede elegirlo."
+pub fn select_browser(preference: Option<&str>) -> anyhow::Result<DetectedBrowser> {
+    select_from(
+        &detect_browsers(),
+        preference.map(normalize_browser_id).as_deref(),
+        selected_browser_preference().as_deref(),
     )
-}
-
-#[cfg(feature = "browser")]
-fn select_browser() -> anyhow::Result<DetectedBrowser> {
-    let browsers = detect_browsers();
-    if let Some(preference) = selected_browser_preference() {
-        let Some(browser) = browsers.iter().find(|browser| browser.id == preference) else {
-            return Err(anyhow::anyhow!(
-                "BLAZER_BROWSER={preference} no coincide con ningún navegador detectado. Opciones detectadas: {}",
-                browsers.iter().map(|browser| browser.id).collect::<Vec<_>>().join(", ")
-            ));
-        };
-        if !browser.usable() {
-            return Err(anyhow::anyhow!(missing_driver_message(browser)));
-        }
-        return Ok(browser.clone());
-    }
-
-    match browsers.as_slice() {
-        [browser] if browser.usable() => Ok(browser.clone()),
-        [browser] => Err(anyhow::anyhow!(missing_driver_message(browser))),
-        [] => Err(anyhow::anyhow!(
-            "No se ha detectado Chrome/Chromium ni un navegador BiDi. Instala un navegador compatible y vuelve a intentarlo. Guía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md"
-        )),
-        // Installed browsers are deliberately ambiguous even when one of them
-        // is missing its driver: the user must choose whether to use CDP or to
-        // install/fix the selected browser's BiDi driver.
-        _ => Err(selection_error(&browsers)),
-    }
 }
 
 // ─── Profile directory (one per browser slot) ────────────────────────────────
@@ -415,6 +459,118 @@ mod tests {
             driver: None,
         };
         assert!(browser.usable());
+    }
+
+    /// Two installed rows for the selection tests: a Chromium the CDP path
+    /// can drive right away, and a Firefox with its geckodriver, so choosing
+    /// it is a choice and not a missing-driver report.
+    fn selection_fixture() -> (DetectedBrowser, DetectedBrowser) {
+        (
+            DetectedBrowser {
+                id: "chromium",
+                display_name: "Chromium",
+                protocol: BrowserProtocol::Cdp,
+                executable: Some("/usr/bin/chromium".into()),
+                driver: None,
+            },
+            DetectedBrowser {
+                id: "firefox",
+                display_name: "Firefox",
+                protocol: BrowserProtocol::Bidi,
+                executable: Some("/usr/bin/firefox".into()),
+                driver: Some("/usr/bin/geckodriver".into()),
+            },
+        )
+    }
+
+    /// The selector's memory decides, even with several browsers installed,
+    /// and it wins over the env var: a stale BLAZER_BROWSER from before the
+    /// selector existed must not silently override the person's pick.
+    #[test]
+    fn the_remembered_choice_wins_and_env_var_comes_second() {
+        let (chromium, firefox) = selection_fixture();
+        let both = vec![chromium.clone(), firefox.clone()];
+        assert_eq!(
+            select_from(&both, Some("firefox"), Some("chromium"))
+                .unwrap()
+                .id,
+            "firefox"
+        );
+        assert_eq!(
+            select_from(&both, Some(" Chromium "), None)
+                .map(|browser| browser.id)
+                .unwrap_or_default(),
+            "chromium",
+            "the saved choice is normalized before matching"
+        );
+        assert_eq!(
+            select_from(&both, None, Some("chromium")).unwrap().id,
+            "chromium"
+        );
+    }
+
+    /// A saved choice that no longer matches anything on the machine (the
+    /// browser was uninstalled) is an error that says what is installed,
+    /// not a silent fall back to another browser.
+    #[test]
+    fn a_stale_choice_is_an_error_not_a_fallback() {
+        let (chromium, firefox) = selection_fixture();
+        let both = vec![chromium, firefox];
+        let error = select_from(&both, Some("edge"), None).unwrap_err().to_string();
+        assert!(
+            error.contains("edge") && error.contains("chromium") && error.contains("firefox"),
+            "the error names the choice and the installed rows: {error}"
+        );
+    }
+
+    /// One installed browser is used without asking, whatever transport it
+    /// needs; one that cannot start yet explains the driver instead.
+    #[test]
+    fn a_single_browser_needs_no_choice() {
+        let (chromium, firefox) = selection_fixture();
+        assert_eq!(
+            select_from(&[chromium.clone()], None, None).unwrap().id,
+            "chromium"
+        );
+        assert_eq!(
+            select_from(&[firefox.clone()], Some("firefox"), None)
+                .unwrap()
+                .id,
+            "firefox"
+        );
+        // The same browser with its driver gone: the mismatch is explained
+        // before a window is launched.
+        let mut driverless = firefox;
+        driverless.driver = None;
+        let error = select_from(&[driverless], None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("geckodriver"), "the driver is named: {error}");
+    }
+
+    /// Several browsers and no choice is not a default: the error points at
+    /// the selector, and it is the same door on every surface.
+    #[test]
+    fn several_browsers_without_a_choice_ask_for_one() {
+        let (chromium, firefox) = selection_fixture();
+        let error = select_from(&[chromium, firefox], None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("/tools browser choose"),
+            "the TUI door is named: {error}"
+        );
+        assert!(
+            error.contains("BLAZER_BROWSER"),
+            "the env door is named: {error}"
+        );
+    }
+
+    /// Nothing installed says so and keeps pointing at the guide.
+    #[test]
+    fn nothing_installed_names_the_guide() {
+        let error = select_from(&[], None, None).unwrap_err().to_string();
+        assert!(error.contains("browser-drivers.md"), "the guide: {error}");
     }
 
     #[cfg(feature = "browser")]
@@ -921,6 +1077,7 @@ pub async fn browser_open(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    preference: Option<&str>,
 ) -> anyhow::Result<String> {
     let profile_dir = {
         let mut slot = session_arc.lock().await;
@@ -939,7 +1096,7 @@ pub async fn browser_open(
     // single usable browser before launching anything. The model never selects
     // a protocol through tool arguments.
     if args.connect_url.is_none() {
-        let selected = select_browser()?;
+        let selected = select_browser(preference)?;
         if selected.protocol == BrowserProtocol::Bidi {
             return Err(anyhow::anyhow!(
                 "Se ha seleccionado {} con {} y su driver está disponible, pero esta sesión solo puede abrir actualmente navegadores CDP. La detección y la guía BiDi están activas; configura BLAZER_BROWSER=chromium o habilita el backend BiDi antes de reintentarlo.",
@@ -1950,6 +2107,7 @@ pub async fn browser_open(
     _args: serde_json::Value,
     _session: Arc<tokio::sync::Mutex<Option<()>>>,
     _tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    _preference: Option<&str>,
 ) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
         "browser feature not enabled. Rebuild blazer-core with --features browser"

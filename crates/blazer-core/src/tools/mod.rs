@@ -427,6 +427,13 @@ pub struct ToolExecutor {
     /// owns the session (the TUI), and inherited by a child at birth.
     session_tools: std::sync::Mutex<SessionTools>,
     pub browser_session: BrowserSlot,
+    /// The browser the person picked in the selector, when a surface with a
+    /// selector (the TUI, the web's settings) has remembered one. Read by
+    /// the browser tools at open time; `None` means "nobody has chosen",
+    /// which falls back to the env var and then to the only installed
+    /// browser. The agent cannot set it: a tool argument is not the
+    /// person's choice.
+    browser_preference: std::sync::Mutex<Option<String>>,
     /// The permission mode of the turn that is running. Only the YOLO jail
     /// reads it (P5): `bash` and `supershell_spawn` are wrapped in bubblewrap
     /// when the mode is `yolo` on Linux, and run as outside everywhere else.
@@ -1463,6 +1470,14 @@ impl ToolExecutor {
         self.session_tools().browser
     }
 
+    /// The remembered browser choice of the surface that owns this
+    /// executor. Read fresh from disk by the caller (a config file, a
+    /// settings store) and stamped per turn, the way the session switches
+    /// are.
+    pub fn set_browser_preference(&self, preferred: Option<String>) {
+        *self.browser_preference.lock().unwrap() = preferred;
+    }
+
     pub fn set_computer_use_enabled(&self, on: bool) {
         self.session_tools.lock().unwrap().computer_use = on;
     }
@@ -1549,6 +1564,7 @@ impl ToolExecutor {
             mcp_live: None,
             session_tools: std::sync::Mutex::new(SessionTools::CLOSED),
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            browser_preference: std::sync::Mutex::new(None),
             permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
             jail_home: std::sync::Mutex::new(None),
             jail_pass_env: std::sync::Mutex::new(Vec::new()),
@@ -1591,6 +1607,7 @@ impl ToolExecutor {
             mcp_live: None,
             session_tools: std::sync::Mutex::new(SessionTools::CLOSED),
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            browser_preference: std::sync::Mutex::new(None),
             permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
             jail_home: std::sync::Mutex::new(None),
             jail_pass_env: std::sync::Mutex::new(Vec::new()),
@@ -3235,8 +3252,12 @@ impl ToolExecutor {
                 {
                     let session = std::sync::Arc::clone(&self.browser_session);
                     let tx = self.injection_tx.clone();
+                    let preference =
+                        self.browser_preference.lock().unwrap().clone();
                     match tool {
-                        ToolType::BrowserOpen => browser::browser_open(args, session, tx).await,
+                        ToolType::BrowserOpen => {
+                            browser::browser_open(args, session, tx, preference.as_deref()).await
+                        }
                         ToolType::BrowserNavigate => browser::browser_navigate(args, session).await,
                         ToolType::BrowserScreenshot => {
                             browser::browser_screenshot(args, session).await
