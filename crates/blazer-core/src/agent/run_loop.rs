@@ -1229,7 +1229,12 @@ impl Agent {
                         Some(
                             self.prompt_tools
                                 .iter()
-                                .map(blazer_common::llm::NativeToolDef::from_tool_type)
+                                .map(|tool| {
+                                    blazer_common::llm::NativeToolDef::for_surface(
+                                        tool,
+                                        &self.config.ask_previews,
+                                    )
+                                })
                                 .collect(),
                         )
                     } else {
@@ -3812,33 +3817,44 @@ impl Agent {
                                             tool_name: Some(call.name.clone()),
                                         })
                                         .await;
-                                    match self
-                                        .wait_for_user_input(
-                                            &request.question,
-                                            &request.options,
-                                            request.allow_freeform,
-                                        )
-                                        .await
-                                    {
-                                        Ok(response) => {
-                                            // Answering an ask approves
-                                            // nothing: `ask_user` is for
-                                            // clarifications. The plan gate is
-                                            // `propose_plan`, below.
-                                            match crate::tools::normalize_ask_user_response(
-                                                &request, &response,
-                                            ) {
-                                                Ok((answer, selected_option)) => {
-                                                    crate::tools::render_ask_user_response(
-                                                        &request,
-                                                        &answer,
-                                                        selected_option,
-                                                    )
-                                                }
-                                                Err(error) => format!("Error: {}", error),
-                                            }
+                                    if !request.questions.is_empty() {
+                                        // The multi-question form (decision
+                                        // 10.3): the person answers every
+                                        // question and the model reads them
+                                        // all in one result.
+                                        match self.ask_every_question(&request).await {
+                                            Ok(record) => record,
+                                            Err(error) => format!("Error: {}", error),
                                         }
-                                        Err(error) => format!("Error: {}", error),
+                                    } else {
+                                        match self
+                                            .wait_for_user_input(
+                                                &request.question,
+                                                &request.options,
+                                                request.allow_freeform,
+                                            )
+                                            .await
+                                        {
+                                            Ok(response) => {
+                                                // Answering an ask approves
+                                                // nothing: `ask_user` is for
+                                                // clarifications. The plan gate
+                                                // is `propose_plan`, below.
+                                                match crate::tools::normalize_ask_user_response(
+                                                    &request, &response,
+                                                ) {
+                                                    Ok((answer, selected_option)) => {
+                                                        crate::tools::render_ask_user_response(
+                                                            &request,
+                                                            &answer,
+                                                            selected_option,
+                                                        )
+                                                    }
+                                                    Err(error) => format!("Error: {}", error),
+                                                }
+                                            }
+                                            Err(error) => format!("Error: {}", error),
+                                        }
                                     }
                                 }
                                 Err(error) => format!("Error: {}", error),
@@ -23876,6 +23892,230 @@ mod failed_turn_tests {
                 .map(|message| message.role.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Decision 10.3: one call asks up to four questions, the person answers
+    /// them one after another, and the model reads every answer in the ONE
+    /// result of the call — not one call per question, not one answer at a
+    /// time. The questions keep their order, their header and their options,
+    /// and a question answered by ticking rows says which rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_with_three_questions_asks_them_all_and_answers_them_together() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "ask_user",
+                            "arguments": {
+                                "questions": [
+                                    {
+                                        "header": "Diseño",
+                                        "question": "¿Qué maqueta prefieres?",
+                                        "options": [
+                                            { "label": "Una columna" },
+                                            { "label": "Dos columnas", "preview": {
+                                                "type": "text",
+                                                "content": "┌────┬────┐"
+                                            }}
+                                        ]
+                                    },
+                                    {
+                                        "header": "Rama",
+                                        "question": "¿Dónde lo dejo?",
+                                        "options": [
+                                            { "label": "main" },
+                                            { "label": "rama nueva" }
+                                        ]
+                                    },
+                                    {
+                                        "header": "Extras",
+                                        "question": "¿Qué más quieres?",
+                                        "multiple": true,
+                                        "options": [
+                                            { "label": "pruebas" },
+                                            { "label": "docs" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        })
+                    ),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("multi-question".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("decide dos cosas".into(), vec![])
+                .await
+        });
+
+        let mut asked = Vec::new();
+        while let Some(message) = event_rx.recv().await {
+            match message {
+                AgentMessage::AskUserQuestion {
+                    question,
+                    options,
+                    rich,
+                    position,
+                    ..
+                } => {
+                    let rich = rich.expect("the multi-question form travels with its question");
+                    asked.push((question, options.clone(), rich.clone(), position));
+                    let answer = match position.map(|position| position.index) {
+                        Some(0) => HostMessage::UserInputSelection {
+                            selected: vec![1],
+                            text: String::new(),
+                        },
+                        Some(1) => HostMessage::UserInputResponse("rama nueva".into()),
+                        _ => HostMessage::UserInputSelection {
+                            selected: vec![0, 1],
+                            text: String::new(),
+                        },
+                    };
+                    host_tx.send(answer).expect("the host answers");
+                }
+                AgentMessage::ResponseComplete { .. } => break,
+                _ => {}
+            }
+        }
+        turn.await.expect("the turn ends").expect("the turn is fine");
+
+        let positions = asked
+            .iter()
+            .map(|(_, _, _, position)| *position)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            positions,
+            vec![
+                Some(blazer_common::ask::AskPosition { index: 0, total: 3 }),
+                Some(blazer_common::ask::AskPosition { index: 1, total: 3 }),
+                Some(blazer_common::ask::AskPosition { index: 2, total: 3 }),
+            ],
+            "three questions, each knowing where it sits"
+        );
+        assert_eq!(asked[0].2.header, "Diseño");
+        assert_eq!(asked[0].2.options[1].label, "Dos columnas");
+        assert!(
+            asked[0].2.options[1].preview.is_some(),
+            "the drawing travels with the option"
+        );
+        assert_eq!(asked[1].1, vec!["main".to_string(), "rama nueva".to_string()]);
+
+        // One result, every answer in it, in the order the person answered.
+        let inputs = provider.inputs.lock().unwrap();
+        let second = inputs.get(1).expect("the model was asked again");
+        let joined = second
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Question 1: ¿Qué maqueta prefieres?",
+            "Answer 1: Dos columnas",
+            "Question 2: ¿Dónde lo dejo?",
+            "Answer 2: rama nueva",
+            "Question 3: ¿Qué más quieres?",
+            "Answer 3: pruebas, docs",
+        ] {
+            assert!(joined.contains(expected), "missing {expected:?} in {joined}");
+        }
+        assert!(
+            !joined.contains("Answer 3: (sin respuesta)"),
+            "every question was answered: {joined}"
+        );
+    }
+
+    /// The single question of today still takes the old path: one message,
+    /// one text answer, and the record the transcript already knows how to
+    /// read back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_legacy_single_question_still_asks_once_and_records_its_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "ask_user",
+                            "arguments": { "question": "¿Sigo?", "options": ["sí", "no"] }
+                        })
+                    ),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "sigo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("legacy-question".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move { agent.run_with_images("pregunta".into(), vec![]).await });
+        let mut asked = 0;
+        while let Some(message) = event_rx.recv().await {
+            match message {
+                AgentMessage::AskUserQuestion {
+                    rich, position, ..
+                } => {
+                    asked += 1;
+                    assert!(rich.is_none(), "the legacy question carries no form");
+                    assert!(position.is_none(), "nor a place in one");
+                    host_tx
+                        .send(HostMessage::UserInputResponse("sí".into()))
+                        .expect("the host answers");
+                }
+                AgentMessage::ResponseComplete { .. } => break,
+                _ => {}
+            }
+        }
+        turn.await.expect("the turn ends").expect("the turn is fine");
+        assert_eq!(asked, 1);
+
+        let inputs = provider.inputs.lock().unwrap();
+        let joined = inputs[1]
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Question: ¿Sigo?"), "{joined}");
+        assert!(joined.contains("Answer: sí"), "{joined}");
     }
 }
 

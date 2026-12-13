@@ -462,15 +462,24 @@ pub fn is_question_tool(tool_name: &str) -> bool {
     ToolType::from_name(tool_name) == Some(ToolType::AskUser)
 }
 
-/// An answered `ask_user`, read back from the call itself: what was asked, the
-/// choices offered, and what the person answered.
+/// One answered `ask_user` question, read back from the call itself: what was
+/// asked, the choices offered, and what the person answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuestionCard {
+pub struct AnsweredQuestion {
     pub question: String,
     pub options: Vec<String>,
     pub answer: String,
-    /// Which of `options` the answer picked, when it picked one.
-    pub selected: Option<usize>,
+    /// Which of `options` the answer picked (zero-based). Several for a
+    /// question that takes several answers; empty for a typed one.
+    pub picked: Vec<usize>,
+}
+
+/// An answered `ask_user` as transcript rows: one entry per question of the
+/// call — one to four (decision 10.3) — so a reopened session shows the whole
+/// form, with the answers, exactly as the turn asked it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionCard {
+    pub questions: Vec<AnsweredQuestion>,
 }
 
 /// How a tool call is drawn in the transcript.
@@ -509,12 +518,38 @@ pub fn tool_row(tool: &ToolExecution) -> ToolRow {
     let Ok(request) = blazer_core::tools::parse_ask_user_request(&tool.args) else {
         return ToolRow::Normal;
     };
+    if !request.questions.is_empty() {
+        // The multi-question form records every question and its answer in
+        // one block; the card is read from that block, and the options it
+        // marks come from the call.
+        let Some(records) = blazer_core::tools::parse_ask_user_answers(&result.output) else {
+            return ToolRow::Normal;
+        };
+        let questions = request
+            .questions
+            .iter()
+            .zip(records)
+            .map(|(question, record)| AnsweredQuestion {
+                question: record.question,
+                options: question.labels(),
+                answer: record.answer,
+                picked: record.selected,
+            })
+            .collect::<Vec<_>>();
+        return if questions.is_empty() {
+            ToolRow::Normal
+        } else {
+            ToolRow::Question(QuestionCard { questions })
+        };
+    }
     match blazer_core::tools::parse_ask_user_answer(&request.question, &result.output) {
         Some((answer, selected)) => ToolRow::Question(QuestionCard {
-            question: request.question,
-            options: request.options,
-            answer,
-            selected,
+            questions: vec![AnsweredQuestion {
+                question: request.question,
+                options: request.options,
+                answer,
+                picked: selected.into_iter().collect(),
+            }],
         }),
         None => ToolRow::Normal,
     }
@@ -1100,5 +1135,67 @@ mod session_row_summary_tests {
         });
         let summary = tool_card_summary("swarm_message", &args);
         assert_eq!(summary.matches("Pasa el informe").count(), 1, "{summary}");
+    }
+
+    /// Decision 10.3: a call asked three questions and the session kept the
+    /// call. Reopening it now shows every question with its answer, not the
+    /// plain tool row a build from before the form would have drawn.
+    #[test]
+    fn a_finished_call_with_three_questions_reads_back_with_every_answer() {
+        let args = serde_json::json!({
+            "questions": [
+                { "header": "Diseño", "question": "¿Qué maqueta?",
+                  "options": [{ "label": "Una" }, { "label": "Dos" }] },
+                { "header": "Rama", "question": "¿Dónde?",
+                  "options": [{ "label": "main" }, { "label": "rama" }] },
+                { "header": "Extras", "question": "¿Qué más?", "multiple": true,
+                  "options": [{ "label": "pruebas" }, { "label": "docs" }] }
+            ]
+        });
+        let request = blazer_core::tools::parse_ask_user_request(&args).expect("the call parses");
+        let record = blazer_core::tools::render_ask_user_answers(
+            &request,
+            &[
+                blazer_common::ask::AskAnswer {
+                    question: 0,
+                    selected: vec![1],
+                    text: "Dos".into(),
+                },
+                blazer_common::ask::AskAnswer {
+                    question: 1,
+                    selected: vec![],
+                    text: "la de siempre".into(),
+                },
+                blazer_common::ask::AskAnswer {
+                    question: 2,
+                    selected: vec![0, 1],
+                    text: "pruebas, docs".into(),
+                },
+            ],
+        );
+        let tool = ToolExecution {
+            id: "t1".into(),
+            tool_name: "ask_user".into(),
+            args,
+            status: ToolStatus::Success { duration_ms: 3 },
+            result: Some(blazer_common::protocol::ToolExecutionResult {
+                success: true,
+                output: record,
+                error: None,
+                metadata: Default::default(),
+            }),
+        };
+
+        match tool_row(&tool) {
+            ToolRow::Question(card) => {
+                assert_eq!(card.questions.len(), 3);
+                assert_eq!(card.questions[0].question, "¿Qué maqueta?");
+                assert_eq!(card.questions[0].picked, vec![1]);
+                assert_eq!(card.questions[1].answer, "la de siempre");
+                assert!(card.questions[1].picked.is_empty());
+                assert_eq!(card.questions[2].picked, vec![0, 1]);
+            }
+            other => panic!("the whole form must be drawn, got {other:?}"),
+        }
     }
 }

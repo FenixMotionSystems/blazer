@@ -693,7 +693,13 @@ mod tests {
     /// Pieces that come in droves: one line is cheap, forty lines are not. 37
     /// lines weigh 1.518 tokens on the fixture; the rest of the tools travel
     /// behind `tool_search` now.
-    const GROUP_CEILINGS_TOKENS: &[(&str, usize)] = &[("herramienta ", 1_700)];
+    ///
+    /// Raised to 1.850 by lote 225: `ask_user` now writes the parameters of the
+    /// multi-question form — the questions, each with its header, its options
+    /// with description and preview, and `multiple` — because the shape is
+    /// useless unless the model can see what fits in it (decision 10.3). The
+    /// old single question is still named beside it. Today's weight is 1.787.
+    const GROUP_CEILINGS_TOKENS: &[(&str, usize)] = &[("herramienta ", 1_850)];
 
     /// 6.931 tokens on 2026-12-06 over the fixture, with room for the date.
     ///
@@ -702,7 +708,12 @@ mod tests {
     /// cost every daily tool pays — plus the one line the files paragraph
     /// needed so a model does not reach for `edit_file` on a `.ipynb`. Today's
     /// weight is 7.488.
-    const TOTAL_CEILING_TOKENS: usize = 7_600;
+    ///
+    /// 7.700 since lote 225: `ask_user` carries the parameters of the
+    /// multi-question form, and the sentence that says which preview shapes
+    /// this screen can paint — a text-protocol model has no schema to read it
+    /// from (decision 10.3). Today's weight is 7.590.
+    const TOTAL_CEILING_TOKENS: usize = 7_700;
 
     /// The provider's own tokenizer counts every piece and the whole, so a
     /// machine with a llama.cpp server can publish real figures instead of the

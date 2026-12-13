@@ -788,6 +788,7 @@ mod tests {
             question: question.to_string(),
             options: options.iter().map(|o| o.to_string()).collect(),
             allow_freeform: true,
+            questions: Vec::new(),
         };
         SessionEntry::ToolCall {
             name: name.to_string(),

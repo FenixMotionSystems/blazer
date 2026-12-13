@@ -4508,6 +4508,7 @@ impl Host {
                 question,
                 options,
                 allow_freeform,
+                ..
             } => {
                 self.trace(name, "question", None, question.clone());
                 let wait_replies = self

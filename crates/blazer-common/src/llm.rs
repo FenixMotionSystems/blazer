@@ -367,6 +367,29 @@ impl NativeToolDef {
             parameters: wire_parameters(tool.parameters_schema()),
         }
     }
+
+    /// The same definition, for a surface that can paint these preview shapes.
+    ///
+    /// `ask_user` is the one tool whose description and schema depend on where
+    /// the person is looking: an option's `preview` may be text or HTML, and a
+    /// model told to write HTML for a terminal spends tokens on a drawing
+    /// nobody will see (decision 10.3). Every other tool is what it always was.
+    pub fn for_surface(
+        tool: &crate::tools::ToolType,
+        ask_previews: &[crate::ask::AskPreviewKind],
+    ) -> Self {
+        let mut def = Self::from_tool_type(tool);
+        if *tool == crate::tools::ToolType::AskUser {
+            def.description = format!(
+                "{} {}",
+                def.description,
+                crate::ask::preview_guidance(ask_previews)
+            );
+            def.parameters =
+                wire_parameters(crate::ask::ask_user_parameters(ask_previews));
+        }
+        def
+    }
 }
 
 /// A tool's parameters as they go out on the wire.
@@ -8745,6 +8768,69 @@ mod native_tool_tests {
         assert!(!def.description.is_empty());
         assert_eq!(def.parameters["type"], "object");
         assert!(def.parameters["properties"].get("path").is_some());
+    }
+
+    /// Decision 10.3: the client says at the start what it can paint, and the
+    /// description of `ask_user` is what tells the model which kind to write.
+    /// A terminal is offered text alone; a web tab is offered both.
+    #[test]
+    fn ask_user_is_described_with_the_previews_this_surface_can_paint() {
+        use crate::ask::AskPreviewKind;
+
+        let terminal = NativeToolDef::for_surface(
+            &crate::tools::ToolType::AskUser,
+            &[AskPreviewKind::Text],
+        );
+        let kinds = &terminal.parameters["properties"]["questions"]["items"]["properties"]
+            ["options"]["items"]["properties"]["preview"]["properties"]["type"]["enum"];
+        assert_eq!(kinds, &serde_json::json!(["text"]));
+        assert!(
+            terminal.description.contains("never for a yes/no"),
+            "the rule of use travels with the tool: {}",
+            terminal.description
+        );
+
+        let web = NativeToolDef::for_surface(
+            &crate::tools::ToolType::AskUser,
+            &[AskPreviewKind::Text, AskPreviewKind::Html],
+        );
+        let kinds = &web.parameters["properties"]["questions"]["items"]["properties"]["options"]
+            ["items"]["properties"]["preview"]["properties"]["type"]["enum"];
+        assert_eq!(kinds, &serde_json::json!(["text", "html"]));
+        assert!(web.description.contains("isolated frame"), "{}", web.description);
+
+        // A surface that declared nothing is promised nothing: no previews at
+        // all, and the model is told so.
+        let silent = NativeToolDef::for_surface(&crate::tools::ToolType::AskUser, &[]);
+        assert!(
+            silent.description.contains("cannot show previews"),
+            "{}",
+            silent.description
+        );
+
+        // Every other tool is what it always was.
+        let read = NativeToolDef::for_surface(&crate::tools::ToolType::ReadFile, &[]);
+        assert_eq!(
+            read,
+            NativeToolDef::from_tool_type(&crate::tools::ToolType::ReadFile)
+        );
+    }
+
+    /// The four questions of a call are in the schema the model reads, so it
+    /// can see how many fit and what each option carries.
+    #[test]
+    fn the_ask_user_schema_documents_the_questions_of_a_call() {
+        let schema = crate::ask::ask_user_parameters(&[crate::ask::AskPreviewKind::Text]);
+        let questions = &schema["properties"]["questions"];
+        assert_eq!(questions["type"], "array");
+        let properties = &questions["items"]["properties"];
+        for field in ["header", "question", "options", "multiple"] {
+            assert!(properties.get(field).is_some(), "missing {field}: {schema}");
+        }
+        assert_eq!(properties["options"]["items"]["properties"]["label"]["type"], "string");
+        // The old shape is still documented, so a model from a session in
+        // progress can keep answering the way it learned.
+        assert!(schema["properties"].get("question").is_some());
     }
 
     #[test]

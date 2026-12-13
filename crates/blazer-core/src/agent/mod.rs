@@ -141,6 +141,13 @@ struct PendingUserReminder {
     received_while: &'static str,
 }
 
+/// What the host answered a question with: the text of a legacy answer, or
+/// the choices a surface collected from a question that offered them.
+enum HostAnswer {
+    Text(String),
+    Selection { selected: Vec<usize>, text: String },
+}
+
 /// The real-tokens baseline for the compaction decision (design point 2):
 /// what the provider reported for the last LLM call, and how many
 /// `self.history` messages existed at that moment.
@@ -2456,9 +2463,23 @@ impl Agent {
             .as_deref()
             .map(|hint| format!("\n\n{}", hint))
             .unwrap_or_default();
+        // Which preview shapes this screen can paint. Native mode carries it in
+        // the tool's own description (the schema is what the API sends);
+        // text mode has no schema on the wire, so the sentence rides the
+        // prompt beside the tool list (decision 10.3).
+        let ask_block = if self.tool_mode != blazer_common::llm::ToolMode::Native
+            && self.prompt_tools.contains(&crate::tools::ToolType::AskUser)
+        {
+            format!(
+                "\n\n{}",
+                blazer_common::ask::preview_guidance(&self.config.ask_previews)
+            )
+        } else {
+            String::new()
+        };
         // Who you are and how to work first, then the tools. The reverse made
         // the model read ~170 lines of tool list before its own identity.
-        format!("{}\n\n{}{}", self.system_prompt, tool_block, mcp_block)
+        format!("{}\n\n{}{}{}", self.system_prompt, tool_block, ask_block, mcp_block)
     }
 
     fn estimated_context_tokens_now(&self, next_user_input: Option<&str>) -> usize {
@@ -2664,6 +2685,90 @@ impl Agent {
         options: &[String],
         allow_freeform: bool,
     ) -> anyhow::Result<String> {
+        match self
+            .wait_for_host_answer(question, options, allow_freeform, None, None)
+            .await?
+        {
+            HostAnswer::Text(text) => Ok(text),
+            // A surface that collects the selection of the question's options
+            // sends it whole; its text is the same answer, so a caller that
+            // only reads text (the plan gate) reads it as it always did.
+            HostAnswer::Selection { selected, text } => Ok(if text.trim().is_empty() {
+                selected
+                    .iter()
+                    .filter_map(|index| options.get(*index).cloned())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                text
+            }),
+        }
+    }
+
+    /// One question of a multi-question `ask_user` call: the rich question
+    /// reaches the surface with its header, its options and anything they
+    /// carry, and the answer comes back with the choices that were ticked.
+    async fn wait_for_ask(
+        &mut self,
+        ask: &blazer_common::ask::AskQuestion,
+        position: blazer_common::ask::AskPosition,
+    ) -> anyhow::Result<blazer_common::ask::AskAnswer> {
+        let labels = ask.labels();
+        let answer = self
+            .wait_for_host_answer(
+                &ask.question,
+                &labels,
+                true,
+                Some(ask.clone()),
+                // «1 de 1» is noise: a call that asked one question says
+                // nothing about where it sits.
+                (position.total > 1).then_some(position),
+            )
+            .await?;
+        let (selected, text) = match answer {
+            HostAnswer::Selection { selected, text } => (selected, text),
+            HostAnswer::Text(text) => (Vec::new(), text),
+        };
+        Ok(blazer_common::ask::AskAnswer {
+            question: position.index,
+            selected,
+            text,
+        })
+    }
+
+    /// Ask the person every question of a multi-question call, one after
+    /// another, and put all the answers in the one result the model reads
+    /// (decision 10.3). One at a time keeps every surface's card as simple as
+    /// it was — one question, its options, its drawing — while the model
+    /// hears the whole form at once.
+    pub(crate) async fn ask_every_question(
+        &mut self,
+        request: &crate::tools::AskUserRequest,
+    ) -> anyhow::Result<String> {
+        let total = request.questions.len();
+        let mut answers = Vec::with_capacity(total);
+        for (index, question) in request.questions.iter().enumerate() {
+            let position = blazer_common::ask::AskPosition { index, total };
+            answers.push(self.wait_for_ask(question, position).await?);
+        }
+        // A bare selection arrives without text: the labels it picked are the
+        // answer, and the record the model reads names them.
+        let answers = crate::tools::normalize_ask_answers(request, &answers);
+        Ok(crate::tools::render_ask_user_answers(request, &answers))
+    }
+
+    /// The one place a question leaves for the host and an answer comes back.
+    /// The legacy single question (`rich` empty) and a question of the
+    /// multi-question form travel together; what differs is how much the
+    /// surface knows about the options.
+    async fn wait_for_host_answer(
+        &mut self,
+        question: &str,
+        options: &[String],
+        allow_freeform: bool,
+        rich: Option<blazer_common::ask::AskQuestion>,
+        position: Option<blazer_common::ask::AskPosition>,
+    ) -> anyhow::Result<HostAnswer> {
         // Members' host channel carries steer/cancel only — no user answers.
         if self.is_subagent {
             return Err(anyhow::anyhow!(
@@ -2683,12 +2788,14 @@ impl Agent {
                 question: question.to_string(),
                 options: options.to_vec(),
                 allow_freeform,
+                rich,
+                position,
             })
             .await;
 
         let response = loop {
             if let Some(pending) = self.pending_user_response.take() {
-                break Ok(pending);
+                break Ok(HostAnswer::Text(pending));
             }
 
             tokio::select! {
@@ -2697,7 +2804,12 @@ impl Agent {
                 }
                 msg = host_rx.recv() => {
                     match msg {
-                        Some(HostMessage::UserInputResponse(response)) => break Ok(response),
+                        Some(HostMessage::UserInputResponse(response)) => {
+                            break Ok(HostAnswer::Text(response))
+                        }
+                        Some(HostMessage::UserInputSelection { selected, text }) => {
+                            break Ok(HostAnswer::Selection { selected, text })
+                        }
                         Some(HostMessage::SetPermissionMode { mode }) => {
                             self.apply_host_permission_mode(mode);
                         }
@@ -4848,7 +4960,9 @@ impl Agent {
             tools: native.then(|| {
                 self.prompt_tools
                     .iter()
-                    .map(blazer_common::llm::NativeToolDef::from_tool_type)
+                    .map(|tool| {
+                        blazer_common::llm::NativeToolDef::for_surface(tool, &self.config.ask_previews)
+                    })
                     .collect()
             }),
             // Left as the turn sends it. `"none"` made PrimaLabs (vLLM) drop

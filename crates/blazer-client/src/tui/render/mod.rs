@@ -1143,6 +1143,9 @@ mod ask_user_screen_tests {
             parked_input: None,
             parked_input_cursor: 0,
             parked_images: vec![],
+            rich: None,
+            position: None,
+            toggled: vec![],
         });
     }
 

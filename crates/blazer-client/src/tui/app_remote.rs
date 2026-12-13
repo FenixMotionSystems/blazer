@@ -1586,6 +1586,8 @@ impl App {
                 question.question.clone(),
                 question.options.clone(),
                 question.allow_freeform,
+                question.rich.clone(),
+                question.position,
             )
         });
         let mut steps = Vec::new();
@@ -1608,7 +1610,7 @@ impl App {
                 },
             ));
         }
-        if let Some((question, options, allow_freeform)) = question {
+        if let Some((question, options, allow_freeform, rich, position)) = question {
             // The same id the live step used, so an answer arriving after the
             // reload closes the question it belongs to.
             let ask_id = self
@@ -1628,6 +1630,8 @@ impl App {
                     question,
                     options,
                     allow_freeform,
+                    rich,
+                    position,
                 },
             ));
         }
@@ -1986,10 +1990,15 @@ impl App {
             ClientMessage::RejectToolExecution { id, reason } => {
                 self.remote_decide_tool(&key, &id, false, None, reason);
             }
-            ClientMessage::AnswerUserQuestion { id, answer, .. } => {
+            ClientMessage::AnswerUserQuestion {
+                id,
+                answer,
+                selected,
+                ..
+            } => {
                 if self.remote.last_ask.get(&key) == Some(&id) {
                     self.remote.last_ask.remove(&key);
-                    self.remote_answer_question(&key, answer);
+                    self.remote_answer_question(&key, answer, selected);
                 }
             }
             ClientMessage::SetPermissionMode { mode, .. } => {
@@ -2179,14 +2188,26 @@ impl App {
     }
 
     /// The answer to the question this session was asked, from the web.
-    fn remote_answer_question(&mut self, key: &str, answer: String) {
+    fn remote_answer_question(&mut self, key: &str, answer: String, selected: Vec<usize>) {
         let Some(session) = self.sessions.get_mut(key) else {
             return;
         };
         let Some(tx) = session.agent_host_tx.as_ref() else {
             return;
         };
-        if tx.send(HostMessage::UserInputResponse(answer)).is_err() {
+        // A question of the multi-question form is answered with what the
+        // remote side ticked, so the model gets the same record it would have
+        // got with the person on this screen. A legacy answer, with nothing
+        // ticked, travels as it always did.
+        let message = if selected.is_empty() {
+            HostMessage::UserInputResponse(answer)
+        } else {
+            HostMessage::UserInputSelection {
+                selected,
+                text: answer,
+            }
+        };
+        if tx.send(message).is_err() {
             return;
         }
         // The answer borrowed the composer on the way in; give back what the
@@ -2758,6 +2779,31 @@ mod tests {
             parked_input: None,
             parked_input_cursor: 0,
             parked_images: Vec::new(),
+            // A question of the form: the card that comes back after a reload
+            // has to carry its header, its place in the call and its drawings,
+            // or the page would show a bare question (decision 10.3).
+            rich: Some(blazer_common::ask::AskQuestion {
+                header: "Refactor".into(),
+                question: "¿Sigo con el refactor?".into(),
+                options: vec![
+                    blazer_common::ask::AskOption {
+                        label: "Sí".into(),
+                        description: Some("hasta el final".into()),
+                        preview: None,
+                    },
+                    blazer_common::ask::AskOption {
+                        label: "No".into(),
+                        description: None,
+                        preview: Some(blazer_common::ask::AskPreview {
+                            kind: blazer_common::ask::AskPreviewKind::Text,
+                            content: "┌──┐\n│  │\n└──┘".into(),
+                        }),
+                    },
+                ],
+                multiple: false,
+            }),
+            position: Some(blazer_common::ask::AskPosition { index: 1, total: 3 }),
+            toggled: vec![],
         });
 
         app.remote_answer_snapshot_request(&key);
@@ -2783,6 +2829,13 @@ mod tests {
             .expect("the question is in the step");
         assert_eq!(asked["question"], "¿Sigo con el refactor?");
         assert_eq!(asked["options"][1], "No");
+        // With everything: the header, the place in the call and the drawing
+        // of the option, so the reloaded page is the card it was.
+        assert_eq!(asked["rich"]["header"], "Refactor");
+        assert_eq!(asked["rich"]["options"][0]["description"], "hasta el final");
+        assert_eq!(asked["rich"]["options"][1]["preview"]["content"], "┌──┐\n│  │\n└──┘");
+        assert_eq!(asked["position"]["index"], 1);
+        assert_eq!(asked["position"]["total"], 3);
         let id = asked["id"].as_str().expect("an id the answer can name");
 
         // And it is answerable: the order the web sends closes this question
@@ -2793,6 +2846,7 @@ mod tests {
                 session_id: key.clone(),
                 id: id.to_string(),
                 answer: "Sí, adelante".into(),
+                selected: vec![],
             },
         )
         .await;
@@ -3055,6 +3109,9 @@ mod tests {
                     parked_input: None,
                     parked_input_cursor: 0,
                     parked_images: vec![],
+                    rich: None,
+                    position: None,
+                    toggled: vec![],
                 });
             }
         }
@@ -3151,6 +3208,8 @@ mod tests {
             question: "¿?".into(),
             options: vec![],
             allow_freeform: true,
+            rich: None,
+            position: None,
         }));
         assert!(App::remote_message_is_a_step(&AgentMessage::ToolCompleted {
             tool_id: "t1".into(),
@@ -3356,6 +3415,9 @@ mod tests {
                 parked_input: Some("lo que estaba escribiendo".into()),
                 parked_input_cursor: 0,
                 parked_images: vec![],
+                rich: None,
+                position: None,
+                toggled: vec![],
             });
         app.remote
             .last_ask
@@ -3367,6 +3429,7 @@ mod tests {
                 session_id: key.clone(),
                 id: "q-1".into(),
                 answer: "si".into(),
+                selected: vec![],
             },
         )
         .await;

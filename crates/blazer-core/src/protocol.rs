@@ -54,6 +54,17 @@ pub enum HostMessage {
     /// User responds to a question from the agent (AskUser tool)
     UserInputResponse(String),
 
+    /// The same answer, with the choices the person ticked when the question
+    /// was one of the multi-question form and offered them (decision 10.3).
+    /// `selected` holds zero-based option indices, empty for a typed answer;
+    /// `text` is the answer as the person reads it back — the labels they
+    /// ticked, or what they typed. A surface that only collects text keeps
+    /// sending `UserInputResponse`, and both reach the same place.
+    UserInputSelection {
+        selected: Vec<usize>,
+        text: String,
+    },
+
     /// User annotation — added to system prompt notes on the next agent turn.
     /// Does not interrupt current generation. Images use the same path-based
     /// representation as normal TUI turns and are copied into session assets
@@ -272,6 +283,16 @@ pub enum AgentMessage {
         question: String,
         options: Vec<String>,
         allow_freeform: bool,
+        /// The question in the multi-question form (decision 10.3): its
+        /// header, each option's description and preview, and whether it
+        /// takes several answers. `None` on the legacy single question, whose
+        /// text and bare labels are the fields above — a surface that knows
+        /// nothing of previews still draws it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rich: Option<blazer_common::ask::AskQuestion>,
+        /// Which question of the call this is, when it asked more than one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<blazer_common::ask::AskPosition>,
     },
 
     /// Tool execution completed

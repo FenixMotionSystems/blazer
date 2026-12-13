@@ -38,6 +38,15 @@ pub struct PendingUserQuestion {
     pub options: Vec<String>,
     pub allow_freeform: bool,
     pub selected_option: Option<usize>,
+    /// The question in the multi-question form (decision 10.3): its short
+    /// header, what each option means, the drawing that explains it and
+    /// whether several answers fit. `None` on the legacy single question.
+    pub rich: Option<blazer_common::ask::AskQuestion>,
+    /// Which question of the call this is, when it asked several: «2 de 3».
+    pub position: Option<blazer_common::ask::AskPosition>,
+    /// Zero-based options ticked so far on a question that takes several
+    /// answers. Enter sends them; a question of one answer never fills this.
+    pub toggled: Vec<usize>,
     /// True while the free-form answer is being written in the normal input
     /// box. There is no second text box: choosing «Otra respuesta» hands the
     /// composer over to the answer (2026-11-11).
@@ -54,6 +63,36 @@ pub struct PendingUserQuestion {
     pub parked_input: Option<String>,
     pub parked_input_cursor: usize,
     pub parked_images: Vec<blazer_common::llm::ImageAttachment>,
+}
+
+impl PendingUserQuestion {
+    /// Whether this question offers several answers at once (decision 10.3).
+    pub fn takes_several(&self) -> bool {
+        self.rich.as_ref().is_some_and(|ask| ask.multiple)
+    }
+
+    /// The ticked options, in the order they were offered, so the model reads
+    /// the same list the screen shows.
+    pub fn ticked_options(&self) -> Vec<usize> {
+        let mut picked = self.toggled.clone();
+        picked.sort_unstable();
+        picked.dedup();
+        picked.retain(|index| *index < self.options.len());
+        picked
+    }
+
+    /// Mark or unmark one option of a question that takes several. A question
+    /// of one answer keeps its single highlighted row untouched.
+    pub fn toggle_option(&mut self, index: usize) {
+        if !self.takes_several() || index >= self.options.len() {
+            return;
+        }
+        if let Some(at) = self.toggled.iter().position(|ticked| *ticked == index) {
+            self.toggled.remove(at);
+        } else {
+            self.toggled.push(index);
+        }
+    }
 }
 
 #[derive(Deserialize)]

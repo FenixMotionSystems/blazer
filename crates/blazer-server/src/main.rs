@@ -4638,12 +4638,22 @@ async fn handle_client_message(
             session_id,
             id: _id,
             answer,
+            selected,
         } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(ref tx) = handle.host_tx {
-                    if let Err(e) = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
-                        answer,
-                    )) {
+                    // The choices travel when the question offered them: a
+                    // question of the multi-question form is answered with
+                    // what the person ticked, the way the TUI sends it.
+                    let message = if selected.is_empty() {
+                        blazer_core::protocol::HostMessage::UserInputResponse(answer)
+                    } else {
+                        blazer_core::protocol::HostMessage::UserInputSelection {
+                            selected,
+                            text: answer,
+                        }
+                    };
+                    if let Err(e) = tx.send(message) {
                         warn!("Failed to send user answer to agent: {}", e);
                     }
                 }
@@ -5976,6 +5986,13 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
+                // The web tab paints both shapes: a text drawing in a
+                // fixed-width column and an HTML page inside an isolated
+                // frame (decision 10.3).
+                .with_ask_previews(vec![
+                    blazer_common::ask::AskPreviewKind::Text,
+                    blazer_common::ask::AskPreviewKind::Html,
+                ])
                 .search_keys(
                     state.backend.resolve_search_keys(
                         &state.config.tools,

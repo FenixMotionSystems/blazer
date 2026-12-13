@@ -636,25 +636,53 @@ impl App {
             if question.freeform_active {
                 return false;
             }
-            let freeform_idx = question.options.len();
-            let total = freeform_idx + usize::from(question.allow_freeform);
-            if question.options.is_empty() && question.allow_freeform {
-                question.selected_option = Some(freeform_idx);
-                Typed::StartsAnswer
-            } else {
-                let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
-                    // The options own the keyboard in this view, but a stray
-                    // letter is not text for an answer that is not open.
+            // A question that takes several answers ticks and unticks: the
+            // digit or the spacebar marks the row under the keyboard and the
+            // question waits for Enter, instead of answering with one row.
+            if question.takes_several() {
+                let freeform_idx = question.options.len();
+                let total = freeform_idx + usize::from(question.allow_freeform);
+                let index = if c == ' ' {
+                    question.selected_option
+                } else {
+                    c.to_digit(10)
+                        .map(|n| n as usize)
+                        .filter(|digit| (1..=total).contains(digit))
+                        .map(|digit| digit - 1)
+                };
+                let Some(index) = index else {
+                    // A letter is not a choice: the question still owns it.
                     return true;
                 };
-                if digit < 1 || digit > total {
-                    return true;
-                }
-                question.selected_option = Some(digit - 1);
-                if question.allow_freeform && digit - 1 == freeform_idx {
+                if question.allow_freeform && index == freeform_idx {
+                    question.selected_option = Some(index);
                     Typed::OpensAnswer
                 } else {
-                    Typed::Answers
+                    question.selected_option = Some(index);
+                    question.toggle_option(index);
+                    return true;
+                }
+            } else {
+                let freeform_idx = question.options.len();
+                let total = freeform_idx + usize::from(question.allow_freeform);
+                if question.options.is_empty() && question.allow_freeform {
+                    question.selected_option = Some(freeform_idx);
+                    Typed::StartsAnswer
+                } else {
+                    let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
+                        // The options own the keyboard in this view, but a stray
+                        // letter is not text for an answer that is not open.
+                        return true;
+                    };
+                    if digit < 1 || digit > total {
+                        return true;
+                    }
+                    question.selected_option = Some(digit - 1);
+                    if question.allow_freeform && digit - 1 == freeform_idx {
+                        Typed::OpensAnswer
+                    } else {
+                        Typed::Answers
+                    }
                 }
             }
         };
@@ -744,9 +772,10 @@ impl App {
 
     /// Choosing an option with the pointer selects it and answers with it, the
     /// same as pressing its number. The free-form row hands the composer over
-    /// to the answer instead of sending anything yet.
+    /// to the answer instead of sending anything yet, and a question that
+    /// takes several answers only ticks the row under the pointer.
     pub(super) fn select_user_question_option(&mut self, index: usize) {
-        let freeform = {
+        let (freeform, toggles) = {
             let Some(question) = self
                 .active_session_mut()
                 .and_then(|s| s.pending_user_question.as_mut())
@@ -754,10 +783,19 @@ impl App {
                 return;
             };
             question.selected_option = Some(index);
-            question.allow_freeform && index == question.options.len()
+            let freeform = question.allow_freeform && index == question.options.len();
+            let toggles = question.takes_several() && !freeform;
+            if toggles {
+                question.toggle_option(index);
+            }
+            (freeform, toggles)
         };
         if freeform {
             self.enter_pending_question_freeform();
+            return;
+        }
+        if toggles {
+            // Enter (or Send) is what closes a question of several answers.
             return;
         }
         if let Some(question) = self
@@ -789,16 +827,31 @@ impl App {
             self.enter_pending_question_freeform();
             return;
         }
-        // While the answer is open the composer IS the answer. After Esc it is
-        // empty and the text kept in the question is the answer.
-        let answer = if question.freeform_active {
-            session.input.trim().to_string()
+        // A question that takes several answers sends the ones ticked; every
+        // other question sends the one row the person stands on.
+        let multiple = question.rich.as_ref().is_some_and(|ask| ask.multiple);
+        // Only a question of the multi-question form carries the ticked
+        // choices: the legacy one is answered with its text, as it always was.
+        let rich_answer = question.rich.is_some();
+        let (answer, selected): (String, Vec<usize>) = if question.freeform_active {
+            (session.input.trim().to_string(), Vec::new())
         } else if is_freeform_selected {
-            question.freeform_answer.trim().to_string()
+            (question.freeform_answer.trim().to_string(), Vec::new())
+        } else if multiple {
+            let picked = PendingUserQuestion::ticked_options(question);
+            let labels = picked
+                .iter()
+                .filter_map(|index| question.options.get(*index).cloned())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (labels, picked)
         } else if let Some(index) = question.selected_option {
-            question.options.get(index).cloned().unwrap_or_default()
+            (
+                question.options.get(index).cloned().unwrap_or_default(),
+                vec![index],
+            )
         } else {
-            String::new()
+            (String::new(), Vec::new())
         };
 
         if answer.trim().is_empty() {
@@ -815,7 +868,15 @@ impl App {
 
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {
-                let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
+                let message = if rich_answer {
+                    HostMessage::UserInputSelection {
+                        selected: selected.clone(),
+                        text: answer.clone(),
+                    }
+                } else {
+                    HostMessage::UserInputResponse(answer.clone())
+                };
+                let _ = tx.send(message);
             }
         }
         if let Some(ws_tx) = &self.server_ws_tx {
@@ -823,6 +884,7 @@ impl App {
                 session_id: server_session_id,
                 id: String::new(),
                 answer: answer.clone(),
+                selected,
             }) {
                 let _ = ws_tx.send(WsMessage::Text(json.into()));
             }
@@ -953,6 +1015,9 @@ mod prompt_answer_tests {
             parked_input: None,
             parked_input_cursor: 0,
             parked_images: vec![],
+            rich: None,
+            position: None,
+            toggled: vec![],
         });
         app
     }
@@ -978,6 +1043,8 @@ mod prompt_answer_tests {
                 question: "¿Sigo?".into(),
                 options: vec!["sí".into()],
                 allow_freeform: true,
+                rich: None,
+                position: None,
             },
         );
 
@@ -1153,11 +1220,109 @@ mod prompt_answer_tests {
         assert_eq!(session.input_cursor, 8);
     }
 
+    /// Decision 10.3: a question that offers several answers sends the rows
+    /// that were ticked, in the order the question offered them, and the
+    /// labels as the text the person reads back. A question of one answer
+    /// sends the single row it stood on.
+    #[test]
+    fn a_question_of_several_answers_sends_the_rows_that_were_ticked() {
+        use blazer_common::ask::{AskOption, AskPosition, AskQuestion};
+
+        let mut app = app_with_question(&["pruebas", "docs", "informe"], true);
+        let mut rx = host_channel(&mut app);
+        {
+            let question = app
+                .active_session_mut()
+                .unwrap()
+                .pending_user_question
+                .as_mut()
+                .unwrap();
+            question.rich = Some(AskQuestion {
+                header: "Extras".into(),
+                question: "¿Qué más quieres?".into(),
+                options: ["pruebas", "docs", "informe"]
+                    .iter()
+                    .map(|label| AskOption {
+                        label: label.to_string(),
+                        description: None,
+                        preview: None,
+                    })
+                    .collect(),
+                multiple: true,
+            });
+            question.position = Some(AskPosition { index: 2, total: 3 });
+        }
+
+        // Enter on a row of a question of several answers ticks it; the row's
+        // number and the pointer do the same.
+        app.select_user_question_option(0);
+        app.select_user_question_option(2);
+        assert!(
+            rx.try_recv().is_err(),
+            "ticking is not answering: the question waits for Enter"
+        );
+        app.submit_pending_user_answer();
+
+        match rx.try_recv() {
+            Ok(HostMessage::UserInputSelection { selected, text }) => {
+                assert_eq!(selected, vec![0, 2]);
+                assert_eq!(text, "pruebas, informe");
+            }
+            other => panic!("the ticked rows must travel: {other:?}"),
+        }
+        assert!(app.active_session().unwrap().pending_user_question.is_none());
+    }
+
+    /// A single question of the form answers with the row it stood on, so the
+    /// model gets the index and not only the words.
+    #[test]
+    fn a_rich_question_of_one_answer_sends_its_row_and_a_legacy_one_does_not() {
+        use blazer_common::ask::{AskOption, AskQuestion};
+
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let mut rx = host_channel(&mut app);
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .rich = Some(AskQuestion {
+            header: "Forma".into(),
+            question: "¿Cómo sigo?".into(),
+            options: ["uno", "dos"]
+                .iter()
+                .map(|label| AskOption {
+                    label: label.to_string(),
+                    description: None,
+                    preview: None,
+                })
+                .collect(),
+            multiple: false,
+        });
+        app.select_user_question_option(1);
+        match rx.try_recv() {
+            Ok(HostMessage::UserInputSelection { selected, text }) => {
+                assert_eq!(selected, vec![1]);
+                assert_eq!(text, "dos");
+            }
+            other => panic!("a rich question carries its row: {other:?}"),
+        }
+
+        // The legacy question keeps the plain answer every surface has read
+        // since the tool existed.
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let mut rx = host_channel(&mut app);
+        app.select_user_question_option(0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostMessage::UserInputResponse(answer)) if answer == "uno"
+        ));
+    }
+
     /// Choosing a listed option after Esc answers with it and still returns
     /// the parked draft.
     #[test]
-    fn answering_an_option_after_esc_returns_the_parked_draft() {
-        let mut app = app_with_question(&["uno", "dos"], true);
+    fn answering_an_option_after_esc_returns_the_parked_draft() {        let mut app = app_with_question(&["uno", "dos"], true);
         let mut rx = host_channel(&mut app);
         app.active_session_mut().unwrap().input = "borrador".into();
         app.select_user_question_option(2);

@@ -137,7 +137,15 @@ describe('remote watch: the turn as it arrives', () => {
       question: '¿Rama nueva o main?', options: ['Rama nueva', 'main'], allow_freeform: true,
     });
     expect(asking.state).toBe('waiting_answer');
-    expect(asking.question).toEqual({ id: 'q1', text: '¿Rama nueva o main?', options: ['Rama nueva', 'main'], allowFreeform: true });
+    expect(asking.question).toEqual({
+      id: 'q1',
+      text: '¿Rama nueva o main?',
+      header: undefined,
+      place: undefined,
+      multiple: false,
+      options: [{ label: 'Rama nueva' }, { label: 'main' }],
+      allowFreeform: true,
+    });
 
     // The owner says it is working again: whoever answered it, it is answered.
     const answered = reduce(asking, { type: 'remote_state_changed', session_id: 'tui-1', state: 'working' });
@@ -296,7 +304,13 @@ describe('remote watch: a question that was already waiting', () => {
     expect(view.loading).toBe(false);
     expect(view.state).toBe('waiting_answer');
     expect(view.question).toEqual({
-      id: 'q-pending', text: '¿Sigo con el refactor?', options: ['Sí', 'No'], allowFreeform: true,
+      id: 'q-pending',
+      text: '¿Sigo con el refactor?',
+      header: undefined,
+      place: undefined,
+      multiple: false,
+      options: [{ label: 'Sí' }, { label: 'No' }],
+      allowFreeform: true,
     });
     // The conversation above it is the photo's, untouched by the card.
     expect(view.messages.map((m) => m.content)).toEqual(['arregla el build', 'Voy a mirar.']);

@@ -986,6 +986,8 @@ impl App {
                 question,
                 options,
                 allow_freeform,
+                rich,
+                position,
             } => {
                 let asked = super::desktop_notice::summary_line(&question, 160);
                 let notice = tr!(self, "notice-question", question = asked).into_owned();
@@ -997,14 +999,25 @@ impl App {
                     true,
                 );
                 if let Some(s) = self.sessions.get_mut(session_id) {
-                    let max_pred = if allow_freeform { 7 } else { 8 };
-                    let options: Vec<String> = options.into_iter().take(max_pred).collect();
+                    // The rich question already caps its options at the four a
+                    // person reads standing (decision 10.3); the legacy list
+                    // keeps the cap it always had.
+                    let options: Vec<String> = match &rich {
+                        Some(ask) => ask.labels(),
+                        None => {
+                            let max_pred = if allow_freeform { 7 } else { 8 };
+                            options.into_iter().take(max_pred).collect()
+                        }
+                    };
                     let initial_selected = Some(0);
                     s.pending_user_question = Some(PendingUserQuestion {
                         question,
                         selected_option: initial_selected,
                         options,
                         allow_freeform,
+                        rich,
+                        position,
+                        toggled: vec![],
                         freeform_active: false,
                         freeform_answer: String::new(),
                         freeform_answer_cursor: 0,

@@ -623,12 +623,24 @@ export function answerSkillProposal(sessionId: string, accept: boolean): void {
 }
 
 /** Answer the question the agent asked with ask_user, and take it off screen. */
-export function answerAgentQuestion(sessionId: string, answer: string): void {
+export function answerAgentQuestion(
+  sessionId: string,
+  answer: string,
+  selected: number[] = [],
+): void {
   const question = app.pendingQuestions[sessionId];
   if (!question || !answer.trim()) return;
   delete app.pendingQuestions[sessionId];
+  // The rows the person ticked travel with the words: a question of the form
+  // (decision 10.3) is recorded with which options were picked.
   sendSocketMessage(
-    { type: 'answer_user_question', session_id: sessionId, id: question.id, answer: answer.trim() },
+    {
+      type: 'answer_user_question',
+      session_id: sessionId,
+      id: question.id,
+      answer: answer.trim(),
+      ...(selected.length ? { selected } : {}),
+    },
     { queue: true },
   );
 }
