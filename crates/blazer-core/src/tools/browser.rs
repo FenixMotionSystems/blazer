@@ -197,8 +197,8 @@ pub fn select_from(
             return Err(anyhow::anyhow!(
                 "La elección de navegador «{choice}» no coincide con ningún navegador \
                  instalado (instalados: {installed}). Elígela otra vez con «/tools browser \
-                 choose» en la TUI, con Ajustes en la web, o fija BLAZER_BROWSER a uno de \
-                 ellos.\nThe saved browser choice «{choice}» matches none of the installed \
+                 choose» en la TUI o fija BLAZER_BROWSER a uno de ellos.\n\
+                 The saved browser choice «{choice}» matches none of the installed \
                  browsers ({installed})."
             ));
         };
@@ -224,9 +224,8 @@ pub fn select_from(
         // to use the other one or to install the missing driver.
         many => Err(anyhow::anyhow!(
             "Hay varios navegadores instalados: {}. Elige uno y Blazer lo recuerda: \
-             «/tools browser choose» en la TUI, Ajustes en la web, o fija \
-             BLAZER_BROWSER=<id> y vuelve a intentarlo.\nSeveral browsers are installed; \
-             pick one and Blazer remembers it.",
+             «/tools browser choose» en la TUI o fija BLAZER_BROWSER=<id> y vuelve a \
+             intentarlo.\nSeveral browsers are installed; pick one and Blazer remembers it.",
             many.iter()
                 .map(|browser| {
                     format!(

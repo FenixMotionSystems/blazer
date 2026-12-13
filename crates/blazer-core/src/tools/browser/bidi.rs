@@ -74,10 +74,7 @@ impl BidiSession {
         headless: bool,
     ) -> anyhow::Result<BidiSession> {
         let driver_path = browser.driver.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No hay driver WebDriver para {}.",
-                browser.display_name
-            )
+            anyhow::anyhow!("No hay driver WebDriver para {}.", browser.display_name)
         })?;
         let browser_path = browser.executable.clone().ok_or_else(|| {
             anyhow::anyhow!("No se encontró el ejecutable de {}.", browser.display_name)
@@ -209,7 +206,10 @@ impl BidiSession {
                         let answer = if frame.get("type").and_then(Value::as_str) == Some("error") {
                             Err(format!(
                                 "{}: {}",
-                                frame.get("error").and_then(Value::as_str).unwrap_or("error"),
+                                frame
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("error"),
                                 frame
                                     .get("message")
                                     .and_then(Value::as_str)
@@ -260,7 +260,9 @@ impl BidiSession {
             _reader_task: reader_task,
         };
 
-        session.subscribe(&["log.entryAdded", "browsingContext.load"]).await?;
+        session
+            .subscribe(&["log.entryAdded", "browsingContext.load"])
+            .await?;
         session.context = session.first_context().await?;
         if let Some(url) = url {
             session.navigate(url).await?;
@@ -465,7 +467,9 @@ impl Engine for BidiSession {
             // A clip is measured against the viewport.
             params["origin"] = json!("viewport");
         }
-        let result = self.command("browsingContext.captureScreenshot", params).await?;
+        let result = self
+            .command("browsingContext.captureScreenshot", params)
+            .await?;
         let data = result
             .get("data")
             .and_then(Value::as_str)
@@ -816,7 +820,8 @@ mod tests {
             }
         );
         // A driver that nests the entry is read too.
-        let line = console_line(&json!({ "entry": { "type": "warn", "text": "careful" } })).unwrap();
+        let line =
+            console_line(&json!({ "entry": { "type": "warn", "text": "careful" } })).unwrap();
         assert_eq!(line.level, "warn");
         assert_eq!(line.text, "careful");
     }
@@ -841,5 +846,55 @@ mod tests {
     fn a_selector_is_quoted_not_interpolated_raw() {
         assert_eq!(json_string(r#"a[href="x"]"#), r#""a[href=\"x\"]""#);
         assert_eq!(json_string("it's"), r#""it's""#);
+    }
+
+    /// The one test that drives a real browser. It is `#[ignore]` because it
+    /// needs a Firefox and a geckodriver installed, and it steps aside (rather
+    /// than fails) on a machine without them: run it with
+    /// `cargo test -p blazer-core --features browser -- --ignored real_firefox`.
+    #[tokio::test]
+    #[ignore = "needs a real Firefox and geckodriver on the machine"]
+    async fn a_real_firefox_is_driven_over_bidi() {
+        use super::super::detect_browsers;
+        let Some(firefox) = detect_browsers()
+            .into_iter()
+            .find(|browser| browser.id == "firefox" && browser.usable())
+        else {
+            eprintln!("no usable Firefox on this machine: nothing to drive");
+            return;
+        };
+        let mut session = BidiSession::launch(&firefox, Some("about:blank"), true)
+            .await
+            .expect("a BiDi session opens");
+        assert_eq!(session.protocol(), BrowserProtocol::Bidi);
+
+        let info = session
+            .navigate(
+                "data:text/html,<title>Hola</title><h1>Hola</h1><p>desde BiDi</p><button id='b'>Pulsa</button>",
+            )
+            .await
+            .expect("the page loads");
+        assert_eq!(info.title, "Hola");
+
+        let text = session
+            .evaluate("document.querySelector('h1').textContent")
+            .await
+            .expect("the page can be read");
+        assert_eq!(text.as_str(), Some("Hola"));
+
+        let shot = session
+            .screenshot(false, None)
+            .await
+            .expect("the viewport can be captured");
+        assert!(shot.starts_with(&[0x89, b'P', b'N', b'G']), "PNG bytes");
+
+        // A refusal over BiDi, on a real session: the page stays open.
+        let error = session
+            .accessibility_snapshot()
+            .await
+            .expect_err("BiDi has no accessibility tree");
+        assert!(error.to_string().contains("browser_snapshot"));
+
+        session.close().await.expect("the session closes");
     }
 }

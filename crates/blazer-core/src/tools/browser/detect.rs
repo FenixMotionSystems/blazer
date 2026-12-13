@@ -108,7 +108,8 @@ impl DetectEnv {
                 env.snap_dirs.push(PathBuf::from("/var/lib/snapd/snap/bin"));
                 if let Some(home) = std::env::var_os("HOME") {
                     let home = PathBuf::from(home);
-                    env.flatpak_dirs.push(home.join(".local/share/flatpak/exports/bin"));
+                    env.flatpak_dirs
+                        .push(home.join(".local/share/flatpak/exports/bin"));
                 }
                 env.flatpak_dirs
                     .push(PathBuf::from("/var/lib/flatpak/exports/bin"));
@@ -220,7 +221,9 @@ const BROWSERS: &[BrowserSpec] = &[
             Location::Bin("google-chrome-stable"),
             Location::Flatpak("com.google.Chrome"),
         ],
-        mac: &[Location::App("Google Chrome.app/Contents/MacOS/Google Chrome")],
+        mac: &[Location::App(
+            "Google Chrome.app/Contents/MacOS/Google Chrome",
+        )],
         windows: &[
             Location::Win("localappdata", r"Google\Chrome\Application\chrome.exe"),
             Location::Win("programfiles", r"Google\Chrome\Application\chrome.exe"),
@@ -263,10 +266,7 @@ const BROWSERS: &[BrowserSpec] = &[
             "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         )],
         windows: &[
-            Location::Win(
-                "programfilesx86",
-                r"Microsoft\Edge\Application\msedge.exe",
-            ),
+            Location::Win("programfilesx86", r"Microsoft\Edge\Application\msedge.exe"),
             Location::Win("programfiles", r"Microsoft\Edge\Application\msedge.exe"),
         ],
     },
@@ -431,8 +431,7 @@ pub fn detect_browsers_with(target: TargetOs, env: &DetectEnv) -> Vec<DetectedBr
         let Some(executable) = find_binary_in(spec, target, env) else {
             continue;
         };
-        let canonical =
-            std::fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone());
+        let canonical = std::fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone());
         if seen.iter().any(|path| path == &canonical) {
             continue;
         }
@@ -544,10 +543,11 @@ mod tests {
         let detected = detect_browsers_with(TargetOs::Linux, &machine.linux_env());
         let firefox = find(&detected, "firefox");
         assert_eq!(
-            firefox
-                .driver
-                .as_ref()
-                .map(|path| path.file_name().unwrap().to_string_lossy().to_string()),
+            firefox.driver.as_ref().map(|path| path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()),
             Some("geckodriver".to_string())
         );
         assert!(firefox.usable());
@@ -635,18 +635,14 @@ mod tests {
     fn mac_and_windows_layouts_are_data_driven() {
         let machine = FakeMachine::new();
         machine.install("Applications/Firefox.app/Contents/MacOS/firefox");
-        machine
-            .install("Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        machine.install("Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
         let env = DetectEnv {
             app_dirs: vec![machine.root.path().join("Applications")],
             ..DetectEnv::default()
         };
         let detected = detect_browsers_with(TargetOs::Mac, &env);
         assert_eq!(detected.len(), 2, "{detected:?}");
-        assert_eq!(
-            find(&detected, "firefox").protocol,
-            BrowserProtocol::Bidi
-        );
+        assert_eq!(find(&detected, "firefox").protocol, BrowserProtocol::Bidi);
         assert_eq!(find(&detected, "chrome").protocol, BrowserProtocol::Cdp);
 
         let machine = FakeMachine::new();

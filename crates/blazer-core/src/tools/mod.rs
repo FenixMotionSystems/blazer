@@ -3282,7 +3282,9 @@ impl ToolExecutor {
                     let session = std::sync::Arc::clone(&self.browser_session);
                     let tx = self.injection_tx.clone();
                     match tool {
-                        ToolType::BrowserOpen => browser::browser_open(args, session, tx).await,
+                        ToolType::BrowserOpen => {
+                            browser::browser_open(args, session, tx, None).await
+                        }
                         ToolType::BrowserNavigate => browser::browser_navigate(args, session).await,
                         ToolType::BrowserScreenshot => {
                             browser::browser_screenshot(args, session).await
