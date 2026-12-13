@@ -41,6 +41,29 @@ test('no description, falls back to a detail field', () => {
   expect(formatToolArgsSummary(args)).toBe('rust ownership');
 });
 
+// Lote 228: a notebook cell names the file AND the cell, like the TUI's row
+// and approval card do. The path alone does not say what changes in it.
+test('a notebook cell names the file and the cell', () => {
+  const args = JSON.stringify({
+    path: 'ensayo.ipynb',
+    cell_id: 'entrena',
+    new_source: 'train(model, epochs=5)',
+  });
+  expect(formatToolArgsSummary(args)).toBe('ensayo.ipynb · cell entrena');
+});
+
+test('a notebook cell with a description pairs the two', () => {
+  const args = JSON.stringify({
+    description: 'Subiendo las épocas',
+    path: 'ensayo.ipynb',
+    cell_id: 'entrena',
+    new_source: 'train(model, epochs=5)',
+  });
+  expect(formatToolArgsSummary(args)).toBe(
+    'Subiendo las épocas — ensayo.ipynb · cell entrena'
+  );
+});
+
 // Lote 166: a shell call is painted as the command alone — `$ cargo test …` —
 // like the TUI paints it, not as `<tool>{cwd, profile, timeout_ms…}`. Both the
 // web chat's `workspace_exec` and the coder's `bash` are that shell.

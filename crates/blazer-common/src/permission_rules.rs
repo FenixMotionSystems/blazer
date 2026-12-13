@@ -286,6 +286,7 @@ fn subject_kind(tool: &ToolType) -> SubjectKind {
         ToolType::ReadFile
         | ToolType::WriteFile
         | ToolType::EditFile
+        | ToolType::NotebookEdit
         | ToolType::ListDir
         | ToolType::Grep
         | ToolType::Glob

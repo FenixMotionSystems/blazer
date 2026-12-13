@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::fs;
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::notebook;
+
 pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
 
 /// Most characters one line may carry into a result.
@@ -49,7 +51,7 @@ fn path_lock_registry() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>
 /// raw path if canonicalization fails (e.g. the file doesn't exist yet, which
 /// is the normal case for `write_file`, so a path that does not exist is only
 /// spelled one way).
-async fn acquire_path_lock(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub(super) async fn acquire_path_lock(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let lock = {
         let mut registry = path_lock_registry().lock().unwrap();
@@ -83,7 +85,7 @@ fn temporary_sibling(path: &Path) -> Option<PathBuf> {
 /// truncated/corrupted — the rename either fully succeeds or the original
 /// stays intact. Falls back to a direct write only if the path has no
 /// parent (shouldn't happen for real files).
-async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
+pub(super) async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
     let p = Path::new(path);
     let Some(tmp) = temporary_sibling(p) else {
         fs::write(path, content).await?;
@@ -147,6 +149,22 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
         .or(Some(DEFAULT_READ_FILE_LINE_LIMIT));
+
+    // A notebook is read cell by cell: its JSON is noise to the model and its
+    // outputs (a base64 image among them) are not what it came for. A file with
+    // the extension that does not parse as a notebook falls through to the
+    // ordinary reading below, so a broken one can still be looked at.
+    if notebook::is_notebook_path(path) {
+        if let Some(rendered) = notebook::render_if_notebook(
+            path,
+            offset,
+            limit.unwrap_or(DEFAULT_READ_FILE_LINE_LIMIT),
+        )
+        .await?
+        {
+            return Ok(rendered);
+        }
+    }
 
     // An image comes back as the `path:` line that `extract_tool_result_images`
     // lifts into an image block, the way generate_image hands over its output.
@@ -263,7 +281,7 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
 /// One line, cut to [`MAX_LINE_CHARS`] when it is a line only in name. The note
 /// carries the real length so the model can decide to filter it with `bash`
 /// (`cut -c`, `grep -o`) instead of reading it again.
-fn cut_line(line: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn cut_line(line: &str) -> std::borrow::Cow<'_, str> {
     let mut chars = line.char_indices();
     let Some((cut_at, _)) = chars.nth(MAX_LINE_CHARS) else {
         return std::borrow::Cow::Borrowed(line);
@@ -576,6 +594,15 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
                 "Missing 'path' argument. Usage: edit_file(path, old_string, new_string, [replace_all])"
             )
         })?;
+
+    // A notebook is JSON, and a string replacement in it is how the JSON gets
+    // broken: one lost quote in a source list and the whole notebook stops
+    // opening. `notebook_edit` edits the cell, not the bytes.
+    if notebook::is_notebook_path(path) {
+        anyhow::bail!(
+            "'{path}' is a Jupyter notebook: edit_file would break its JSON. Use notebook_edit with the cell's id — read_file shows a notebook cell by cell, each with the id it answers to."
+        );
+    }
 
     // Held for the whole read-modify-write cycle below, so a concurrent
     // edit_file on the same path (another session, another swarm member)

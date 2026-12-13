@@ -352,6 +352,7 @@ impl App {
                                         | ToolType::TodoRead
                                         | ToolType::WriteFile
                                         | ToolType::EditFile
+                                        | ToolType::NotebookEdit
                                         | ToolType::MoveFile
                                         | ToolType::CopyFile
                                 )

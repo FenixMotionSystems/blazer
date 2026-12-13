@@ -679,6 +679,7 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::ReadFile,
         ToolType::WriteFile,
         ToolType::EditFile,
+        ToolType::NotebookEdit,
         ToolType::ListDir,
         ToolType::MoveFile,
         ToolType::CopyFile,

@@ -3481,13 +3481,14 @@ impl Agent {
                     let review_note = gate.review_note;
                     let review_refusal = gate.review_refusal;
 
-                    // What a setting change would do, before the question:
-                    // the card paints the diff, and the person answers what
-                    // they can see (lote 135c). One file read, and only for
-                    // the one tool that can change a setting.
+                    // What the call would change, before the question: the
+                    // card paints the diff, and the person answers what they
+                    // can see (lote 135c: a setting; lote 228: a notebook
+                    // cell). One file read, and only for the two tools that
+                    // can describe their change.
                     let preview = if requires_approval {
                         self.tool_executor
-                            .config_preview(&tool_type, &tool_request_args)
+                            .change_preview(&tool_type, &tool_request_args)
                             .await
                     } else {
                         None
@@ -3990,7 +3991,10 @@ impl Agent {
                         self.handle_oracle_call(&call.arguments, &tool_id).await
                     } else {
                         // Read before mutating files so the model has concrete context.
-                        if matches!(tool_type, ToolType::EditFile | ToolType::WriteFile) {
+                        if matches!(
+                            tool_type,
+                            ToolType::EditFile | ToolType::WriteFile | ToolType::NotebookEdit
+                        ) {
                             if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
                             {
                                 let mut read_args = serde_json::json!({
@@ -4131,7 +4135,10 @@ impl Agent {
                         }
 
                         // Snapshot files before write operations for potential rewind
-                        if matches!(tool_type, ToolType::WriteFile | ToolType::EditFile) {
+                        if matches!(
+                            tool_type,
+                            ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit
+                        ) {
                             if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
                             {
                                 self.rewind_store.snapshot_before(&tool_id, path);

@@ -763,6 +763,7 @@ fn allows_tool_without_host_approval_for(
                 | ToolType::SkillProposals
                 | ToolType::WriteFile
                 | ToolType::EditFile
+                | ToolType::NotebookEdit
                 | ToolType::MoveFile
                 | ToolType::CopyFile
                 | ToolType::HostCapabilities

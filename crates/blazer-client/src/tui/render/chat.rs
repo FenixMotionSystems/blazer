@@ -757,8 +757,8 @@ fn build_message_lines(
                     }
                 }
             } else if !is_collapsed {
-                if tool.tool_name == "edit_file" {
-                    // EditFile: compact inline diff
+                if matches!(tool.tool_name.as_str(), "edit_file" | "notebook_edit") {
+                    // EditFile / NotebookEdit: compact inline diff
                     if let Some(result) = &tool.result {
                         if result.success {
                             // Real compact diff parsed from the tool result

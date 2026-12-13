@@ -160,7 +160,7 @@ impl App {
 
         if let Some(result) = &tool.result {
             match tool.tool_name.as_str() {
-                "edit_file" => {
+                "edit_file" | "notebook_edit" => {
                     if result.success {
                         // Real diff parsed from the tool result (edit_file now
                         // returns a unified diff). No more mock.

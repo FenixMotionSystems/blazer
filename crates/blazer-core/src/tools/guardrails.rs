@@ -78,7 +78,7 @@ pub fn hard_block_reason(
         ToolType::ReadFile | ToolType::Grep => {
             str_arg("path").and_then(|p| credential_read_block(&resolve(p, ctx, cwd.as_deref())))
         }
-        ToolType::WriteFile | ToolType::EditFile => {
+        ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit => {
             str_arg("path").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
         }
         ToolType::MoveFile => {
@@ -427,7 +427,9 @@ pub fn writes_outside_workspace(
         !inside(&path) || !inside(&real)
     };
     match tool {
-        ToolType::WriteFile | ToolType::EditFile => str_arg("path").is_some_and(outside),
+        ToolType::WriteFile | ToolType::EditFile | ToolType::NotebookEdit => {
+            str_arg("path").is_some_and(outside)
+        }
         // Moving deletes the source as well, so a source outside also leaves
         // the project. Copying *from* outside only reads it.
         ToolType::MoveFile => {
@@ -459,6 +461,7 @@ pub fn file_write_risk(
         tool,
         ToolType::WriteFile
             | ToolType::EditFile
+            | ToolType::NotebookEdit
             | ToolType::MoveFile
             | ToolType::CopyFile
             | ToolType::GenerateImage

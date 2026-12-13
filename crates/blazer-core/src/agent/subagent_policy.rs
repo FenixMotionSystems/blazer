@@ -314,6 +314,7 @@ pub fn allowed_without_asking(
         ToolType::Git => level.is_some_and(|level| *level <= RiskLevel::Medium),
         ToolType::WriteFile
         | ToolType::EditFile
+        | ToolType::NotebookEdit
         | ToolType::MoveFile
         | ToolType::CopyFile => !writes_outside_workspace,
         other => ALLOWANCES.iter().any(|row| row.tools.contains(other)),
@@ -539,7 +540,11 @@ pub fn outside_the_plans_folder(plans_dir: &Path) -> String {
 /// where they write (`execute_plan_tool`).
 pub fn writes(tool_type: &ToolType, bash_level: Option<&RiskLevel>) -> bool {
     match tool_type {
-        ToolType::WriteFile | ToolType::EditFile | ToolType::MoveFile | ToolType::CopyFile => true,
+        ToolType::WriteFile
+        | ToolType::EditFile
+        | ToolType::NotebookEdit
+        | ToolType::MoveFile
+        | ToolType::CopyFile => true,
         // Only the `Safe` row of the classifier looks without writing.
         ToolType::Bash => !matches!(bash_level, Some(RiskLevel::Safe)),
         _ => false,
