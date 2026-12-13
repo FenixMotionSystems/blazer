@@ -51,11 +51,31 @@ impl App {
                 // Whose windows these are: the provider the session that spent
                 // them is on. Kept beside them, because the bar is describing
                 // whatever session is on screen by then.
-                self.usage_windows_provider = self
+                //
+                // A child's panel carries no provider of its own, and falling
+                // back to the pair on screen stamped a ChatGPT child's windows
+                // with the coordinator's provider: on 13-12 `5h 67%` was
+                // painted beside Muse Ember on OpenRouter, from a sub-agent
+                // that was talking to another account (lote 226). A child that
+                // cannot say whose account it spent does not speak for the pair
+                // on screen at all.
+                let own_provider = self
                     .sessions
                     .get(session_id)
-                    .and_then(|session| session.provider_id.clone())
-                    .or_else(|| self.active_turn_model_pair().1);
+                    .and_then(|session| session.provider_id.clone());
+                let from_a_child = self
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|session| session.is_subagent);
+                if from_a_child && own_provider.is_none() {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "usage windows from a child with no provider of its own: not the pair on screen"
+                    );
+                    return;
+                }
+                self.usage_windows_provider =
+                    own_provider.or_else(|| self.active_turn_model_pair().1);
                 self.usage_windows = windows;
             }
             AgentMessage::LlmCallUsage {
