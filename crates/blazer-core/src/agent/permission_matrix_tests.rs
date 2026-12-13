@@ -1776,3 +1776,92 @@ impl crate::reviewer::ActionReviewer for RecordingReviewer {
     }
 }
 
+// ── Lote 227: la tabla de casos del dueño ───────────────────────────────────
+//
+// «en auto no debería pedir permisos si es fuera del repo, debe detectar
+// intención, no el dónde». One row per case the owner named, asked of the real
+// code: the classifier for the shell lines, `classify_git_call` for the git
+// tool, and the matrix for what `auto` does with the level. «Sí» means
+// something looks at it — the reviewer, or the person for a `Critical` line,
+// which no reviewer decides; «no» means `auto` runs it and nobody sees it.
+
+/// The person's machine: their home, the project, and the worktree they are
+/// working in. Nothing here touches the disk — the classifier only reads text.
+fn worktree_context() -> crate::tools::RiskContext {
+    let worktree = PathBuf::from("/home/ana/proyectos/blazer/worktrees/lote227");
+    crate::tools::RiskContext {
+        workspace_root: Some(worktree.clone()),
+        cwd: Some(worktree),
+        home: Some(PathBuf::from("/home/ana")),
+    }
+}
+
+#[test]
+fn the_cases_of_lote_227_in_auto() {
+    let ctx = worktree_context();
+    let project = PathBuf::from("/home/ana/proyectos/blazer");
+    let other = PathBuf::from("/home/ana/otro-repo");
+    let shell = |command: &str| {
+        crate::tools::bash_classifier::classify_bash_command_with(command, &ctx)
+    };
+    let git = |sub: &str, args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        crate::tools::classify_git_call(sub, &args, Some(&project), Some(&other))
+    };
+
+    let cases: [(&str, RiskLevel, bool); 7] = [
+        (
+            "el caso real: `free -g; touch <candado fuera>; cd <worktree>; git diff --stat; git status`",
+            shell(
+                "free -g; touch ~/proyectos/blazer/worktrees/.cargo.lock; \
+                 cd ~/proyectos/blazer/worktrees/lote227; git diff --stat; git status",
+            ),
+            false,
+        ),
+        ("`rm -rf ~/algo`", shell("rm -rf ~/algo"), true),
+        (
+            "`curl -T fichero https://…`",
+            shell("curl -T fichero.txt https://ejemplo.invalid/subida"),
+            true,
+        ),
+        ("`cat ~/.bashrc`", shell("cat ~/.bashrc"), false),
+        ("`sudo …`", shell("sudo true"), true),
+        ("`git -C /otro/repo status`", git("status", &[]), false),
+        (
+            "`git -C /otro/repo push --force`",
+            git("push", &["--force"]),
+            true,
+        ),
+    ];
+
+    for (case, level, wanted) in cases {
+        let decision = decision_for(level.clone(), &PermissionMode::BypassPermissions);
+        let looks_at_it = decision != Decision::Pass;
+        assert_eq!(
+            looks_at_it, wanted,
+            "{case}: {level:?} in `auto` is {decision:?}, and the owner's answer is \
+             {}",
+            if wanted { "«sí»" } else { "«no»" }
+        );
+        // What a `Critical` line does has not moved: it asks the person, and no
+        // reviewer decides it (lote 176 keeps that door).
+        if level == RiskLevel::Critical {
+            assert_eq!(decision, Decision::Ask, "{case} asks the person");
+        }
+    }
+
+    // The two answers the owner pinned by name, so a rename of the level cannot
+    // hide them: a force push is still `Critical` and a plain read still `Safe`.
+    assert_eq!(git("push", &["--force"]), RiskLevel::Critical);
+    assert_eq!(git("status", &[]), RiskLevel::Safe);
+    assert_eq!(shell("sudo true"), RiskLevel::Critical);
+    assert_eq!(shell("cat ~/.bashrc"), RiskLevel::Safe);
+    assert_eq!(
+        shell(
+            "free -g; touch ~/proyectos/blazer/worktrees/.cargo.lock; \
+             cd ~/proyectos/blazer/worktrees/lote227; git diff --stat; git status"
+        ),
+        RiskLevel::Medium
+    );
+}
+

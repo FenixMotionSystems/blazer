@@ -96,8 +96,10 @@ Two different things that both look like "memory":
 
 ## Permissions, modes and the reviewer
 
-Every shell call is graded (`crates/blazer-core/src/tools/bash_classifier.rs`), and a
-file write that leaves the working folder is a `High` action. The mode × level
+Every shell call is graded (`crates/blazer-core/src/tools/bash_classifier.rs`), and the
+grade is about what the call does: a small write outside the working folder —
+a lock, a note — is `Medium`, while deleting, overwriting a tree, changing the
+system or sending data out is `High`. The mode × level
 matrix (`decision_for`) says who decides — the person, or nobody at all.
 
 In `auto`, a `High` action goes to a **decision model** instead of passing
