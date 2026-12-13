@@ -67,15 +67,35 @@ beforeEach(() => {
   settingsData.memoryLoading = false;
   settingsData.memoryFetched = true;
   settingsData.memoryError = null;
+  // The honest mock: a tiny store that remembers what the calls did, the way
+  // the server does — a note the move deletes stops being there, and the one
+  // it writes starts to be.
+  const store = new Map<string, string>([[`workspace/${NOTE}`, CONTENT]]);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const call = `${init?.method ?? 'GET'} ${String(input).replace('http://localhost:8097', '')}`;
     calls.push(call);
-    if (init?.method === 'PUT' || init?.method === 'DELETE') return ok();
     if (call === 'GET /api/memory') {
-      return ok({ entries: [{ scope: 'workspace', name: NOTE, title: 'Tomates' }] });
+      return ok({
+        entries: [...store.keys()].map((key) => {
+          const [scope, ...name] = key.split('/');
+          return { scope, name: name.join('/'), title: 'Tomates' };
+        }),
+      });
     }
-    if (call === `GET ${scopeUrl('workspace', NOTE)}`) return ok({ content: CONTENT });
-    // Anything in a project: not there yet.
+    const note = call.match(/^(GET|PUT|DELETE) \/api\/memory\/([^/]+)\/(.+)$/);
+    if (note) {
+      const key = `${decodeURIComponent(note[2])}/${decodeURIComponent(note[3])}`;
+      if (call.startsWith('GET')) {
+        if (!store.has(key)) return new Response('{}', { status: 404 });
+        return ok({ content: store.get(key) });
+      }
+      if (call.startsWith('PUT')) {
+        store.set(key, CONTENT);
+        return ok();
+      }
+      store.delete(key);
+      return ok();
+    }
     return new Response('{}', { status: 404 });
   }) as unknown as typeof fetch;
 });
@@ -143,11 +163,38 @@ describe('mover una nota', () => {
     expect(toProject).toBeDefined();
     toProject!.click();
     await settle(10);
-
     const written = calls.indexOf(`PUT ${scopeUrl('project:huerto', NOTE)}`);
     const removed = calls.indexOf(`DELETE ${scopeUrl('workspace', NOTE)}`);
     expect(written).toBeGreaterThanOrEqual(0);
     expect(removed).toBeGreaterThan(written);
     expect(document.body.textContent).toContain('Movida');
+  });
+
+  // Decisión del 13-12 (tanda A9): mover es un clic, así que el aviso trae
+  // el «Deshacer» al lado; deshacer la devuelve al sitio del que salió.
+  test('y el aviso trae un «Deshacer» que la devuelve a su sitio', async () => {
+    render();
+    document.querySelector<HTMLButtonElement>('.mem-main')?.click();
+    await settle();
+    document.querySelector<HTMLButtonElement>('.mem-main')?.click();
+    await settle();
+    const toProject = [
+      ...document.querySelector<HTMLElement>('.mem-move-row')!.querySelectorAll<HTMLButtonElement>('button'),
+    ].find((button) => (button.textContent ?? '').trim() === 'Proyecto · huerto')!;
+    toProject.click();
+    await settle(10);
+
+    const undo = buttonByText('Deshacer');
+    expect(undo).toBeDefined();
+    undo!.click();
+    await settle(10);
+
+    const back = calls.indexOf(`PUT ${scopeUrl('workspace', NOTE)}`);
+    const removed = calls.indexOf(`DELETE ${scopeUrl('project:huerto', NOTE)}`);
+    expect(back).toBeGreaterThanOrEqual(0);
+    expect(removed).toBeGreaterThan(back);
+    expect(document.body.textContent).toContain('Devuelta');
+    // The undo is spent: no second «Deshacer» for the undo itself.
+    expect(buttonByText('Deshacer')).toBeUndefined();
   });
 });
