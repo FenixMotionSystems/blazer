@@ -1054,6 +1054,30 @@ impl ChatMessage {
 mod tests {
     use super::*;
 
+    /// Decision 10.3: a question of the multi-question form answers with the
+    /// rows the person ticked. A client from before the field says nothing and
+    /// is read as a typed answer, which is what it is.
+    #[test]
+    fn an_answer_can_name_the_rows_that_were_ticked() {
+        let ticked: ClientMessage = serde_json::from_str(
+            r#"{"type":"answer_user_question","session_id":"s1","id":"q1","answer":"pruebas, docs","selected":[0,1]}"#,
+        )
+        .expect("an answer naming its rows");
+        assert!(matches!(
+            ticked,
+            ClientMessage::AnswerUserQuestion { ref selected, .. } if selected == &vec![0, 1]
+        ));
+
+        let typed: ClientMessage = serde_json::from_str(
+            r#"{"type":"answer_user_question","session_id":"s1","id":"q1","answer":"lo que sea"}"#,
+        )
+        .expect("an answer from before the rows existed");
+        assert!(matches!(
+            typed,
+            ClientMessage::AnswerUserQuestion { ref selected, .. } if selected.is_empty()
+        ));
+    }
+
     /// DA5, task 5: a coder job can run inside a project, and the form says
     /// which one. Older clients send nothing and keep the session's own scope.
     #[test]

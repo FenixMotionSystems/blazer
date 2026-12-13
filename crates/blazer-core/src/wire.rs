@@ -488,6 +488,60 @@ mod tests {
         );
     }
 
+    /// The question of the multi-question form reaches the surface whole: its
+    /// header, each option with its description and drawing, whether it takes
+    /// several answers, and where it sits in the call. A surface that knows
+    /// none of that keeps reading `question` and `options`, which are still
+    /// there (decision 10.3).
+    #[test]
+    fn a_rich_question_travels_with_its_header_drawings_and_place() {
+        let ask = blazer_common::ask::AskQuestion {
+            header: "Diseño".into(),
+            question: "¿Qué maqueta prefieres?".into(),
+            options: vec![
+                blazer_common::ask::AskOption {
+                    label: "Una columna".into(),
+                    description: Some("estrecha".into()),
+                    preview: None,
+                },
+                blazer_common::ask::AskOption {
+                    label: "Dos columnas".into(),
+                    description: None,
+                    preview: Some(blazer_common::ask::AskPreview {
+                        kind: blazer_common::ask::AskPreviewKind::Text,
+                        content: "┌────┬────┐".into(),
+                    }),
+                },
+            ],
+            multiple: false,
+        };
+        let step = translate_agent_message(
+            &ctx(false, Some("q-3")),
+            AgentMessage::AskUserQuestion {
+                question: ask.question.clone(),
+                options: ask.labels(),
+                allow_freeform: true,
+                rich: Some(ask),
+                position: Some(blazer_common::ask::AskPosition { index: 1, total: 3 }),
+            },
+        )
+        .remove(0);
+        let json = serde_json::to_value(&step).expect("a step always serialises");
+        assert_eq!(json["type"], "ask_user_question");
+        assert_eq!(json["rich"]["header"], "Diseño");
+        assert_eq!(json["rich"]["options"][0]["description"], "estrecha");
+        assert_eq!(
+            json["rich"]["options"][1]["preview"]["content"],
+            "┌────┬────┐"
+        );
+        assert_eq!(json["rich"]["options"][1]["preview"]["type"], "text");
+        assert_eq!(json["position"]["index"], 1);
+        assert_eq!(json["position"]["total"], 3);
+        // A surface that predates the form still draws it.
+        assert_eq!(json["question"], "¿Qué maqueta prefieres?");
+        assert_eq!(json["options"][1], "Dos columnas");
+    }
+
     /// The plan gate decides the options the person is offered; without it the
     /// agent's own travel untouched.
     #[test]
