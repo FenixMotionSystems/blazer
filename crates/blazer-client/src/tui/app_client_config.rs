@@ -199,6 +199,33 @@ impl App {
         Ok(path.display().to_string())
     }
 
+    /// `[browser] id` as it stands on disk: the browser the selector
+    /// remembered, when it remembered one (decision of 11-12, 27.1). The id a
+    /// browser was saved under is normalized the way detection spells it, so a
+    /// hand-written `Google-Chrome` still means Chrome.
+    pub(super) fn browser_choice() -> Option<String> {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .and_then(|config| config.browser)
+            .and_then(|browser| browser.id)
+            .map(|id| blazer_core::tools::browser::normalize_browser_id(&id))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Remember which browser the agent drives (`[browser] id`), or forget it
+    /// with `None`. Returns the file written: a choice that failed to save
+    /// would come back as "nobody chose" and the next open would ask again.
+    pub(super) fn set_browser_choice(id: Option<&str>) -> std::result::Result<String, String> {
+        let (path, mut config) = Self::load_client_toml_for_write()?;
+        let browser = config.browser.get_or_insert_with(Default::default);
+        browser.id = id
+            .map(|id| blazer_core::tools::browser::normalize_browser_id(id))
+            .filter(|id| !id.is_empty());
+        Self::save_client_toml(&path, &config)?;
+        Ok(path.display().to_string())
+    }
+
     pub(super) fn load_client_toml_for_write(
     ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let path = Self::client_config_path_for_write()?;
@@ -267,6 +294,9 @@ impl App {
                 // machines: the registry starts asking, and only a person
                 // writes the table.
                 peers: None,
+                // Absent: nobody has chosen a browser yet, and the first run
+                // with several installed is what asks.
+                browser: None,
                 deck: None,
                 agent_limits: None,
                 // A brand-new file says nothing about the automatic recap: it

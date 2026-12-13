@@ -174,8 +174,7 @@ impl App {
     /// This session's two doors, as the panel, the builder and the `/tools`
     /// subcommands read them. No session in front means both shut: there is
     /// nobody to open them for.
-    pub(super) fn session_tools_setting(&self) -> blazer_core::tools::SessionTools {
-        self.active_session()
+    pub(super) fn session_tools_setting(&self) -> blazer_core::tools::SessionTools {        self.active_session()
             .map(|session| session.session_tools)
             .unwrap_or(blazer_core::tools::SessionTools::CLOSED)
     }
@@ -233,6 +232,108 @@ impl App {
     pub(super) fn coauthor_setting(&self) -> Option<bool> {
         self.active_session().map(|session| session.coauthor)
     }
+
+    /// `/tools browser choose [id]`: the selector the decision of 11-12 (27.1)
+    /// asked for. With no id it lists what detection found and which one is
+    /// remembered; with an id it saves that choice in the client config, where
+    /// the next run finds it. A browser whose driver is missing can still be
+    /// chosen — the person may be about to install it — but the answer says
+    /// what is missing instead of promising a window.
+    pub(super) fn browser_selector_message(&self, wanted: Option<&str>) -> String {
+        let rows = blazer_core::tools::browser::detected_browser_rows();
+        let chosen = Self::browser_choice();
+        if rows.is_empty() {
+            return crate::tr!(self, "browser-choose-none").to_string();
+        }
+        match wanted {
+            None => {
+                let list = browser_rows_summary(&self.lang, &rows, chosen.as_deref());
+                if rows.len() == 1 {
+                    let only = crate::tr!(
+                        self,
+                        "browser-choose-one",
+                        name = rows[0].display_name
+                    )
+                    .to_string();
+                    return format!("{only}\n\n{list}");
+                }
+                crate::tr!(self, "browser-choose-list", list = list).to_string()
+            }
+            Some(wanted) => {
+                let id = blazer_core::tools::browser::normalize_browser_id(wanted);
+                let Some(row) = rows.iter().find(|row| row.id == id) else {
+                    let list = browser_rows_summary(&self.lang, &rows, chosen.as_deref());
+                    return crate::tr!(self, "browser-choose-unknown", id = id, list = list)
+                        .to_string();
+                };
+                match Self::set_browser_choice(Some(row.id)) {
+                    Ok(_) if row.usable() => crate::tr!(
+                        self,
+                        "browser-choose-saved",
+                        name = row.display_name,
+                        id = row.id
+                    )
+                    .to_string(),
+                    Ok(path) => {
+                        let driver = blazer_core::tools::browser::driver_name(row.id);
+                        crate::tr!(
+                            self,
+                            "browser-choose-saved-missing-driver",
+                            name = row.display_name,
+                            id = row.id,
+                            driver = driver,
+                            path = path
+                        )
+                        .to_string()
+                    }
+                    Err(error) => {
+                        crate::tr!(self, "browser-choose-save-failed", error = error).to_string()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One line per detected browser, as the selector lists them: the transport
+/// each one would use, and whether it is the remembered one or what it is
+/// missing. Pure on purpose — a test can hand it rows built by hand and read
+/// the text a person would.
+fn browser_rows_summary(
+    lang: &unic_langid::LanguageIdentifier,
+    rows: &[blazer_core::tools::browser::DetectedBrowser],
+    chosen: Option<&str>,
+) -> String {
+    use crate::tui::i18n::t;
+    rows.iter()
+        .map(|row| {
+            let transport = blazer_core::tools::browser::transport_label(row.protocol);
+            let key = if Some(row.id) == chosen {
+                if row.usable() {
+                    "browser-row-chosen"
+                } else {
+                    "browser-row-chosen-missing-driver"
+                }
+            } else if !row.usable() {
+                "browser-row-missing-driver"
+            } else {
+                "browser-row-ready"
+            };
+            let driver = blazer_core::tools::browser::driver_name(row.id);
+            t(
+                lang,
+                key,
+                &[
+                    ("name", &row.display_name),
+                    ("id", &row.id),
+                    ("transport", &transport),
+                    ("driver", &driver),
+                ],
+            )
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -474,5 +575,65 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(before, after, "the panel never reaches the model");
         assert!(last_message(&app).trim().is_empty() || after == before);
+    }
+
+    /// Two rows for the selector tests: a Chromium that can start right away
+    /// and a Firefox whose geckodriver is missing.
+    fn browser_rows_fixture() -> Vec<blazer_core::tools::browser::DetectedBrowser> {
+        vec![
+            blazer_core::tools::browser::DetectedBrowser {
+                id: "chromium",
+                display_name: "Chromium",
+                protocol: blazer_core::tools::browser::BrowserProtocol::Cdp,
+                executable: Some("/usr/bin/chromium".into()),
+                driver: None,
+            },
+            blazer_core::tools::browser::DetectedBrowser {
+                id: "firefox",
+                display_name: "Firefox",
+                protocol: blazer_core::tools::browser::BrowserProtocol::Bidi,
+                executable: Some("/usr/bin/firefox".into()),
+                driver: None,
+            },
+        ]
+    }
+
+    /// The selector's list says which one is remembered, which is ready and
+    /// what each one would drive with — the three things a person needs to
+    /// choose without guessing.
+    #[test]
+    fn the_selector_list_marks_the_choice_the_readiness_and_the_driver() {
+        let rows = browser_rows_fixture();
+        let summary = browser_rows_summary(&crate::tui::i18n::lang_es(), &rows, Some("firefox"));
+        assert!(summary.contains("Firefox (firefox)"), "{summary}");
+        assert!(summary.contains("elegido"), "{summary}");
+        assert!(summary.contains("WebDriver BiDi"), "{summary}");
+        assert!(summary.contains("falta geckodriver"), "{summary}");
+        assert!(summary.contains("Chromium (chromium)"), "{summary}");
+        assert!(summary.contains("CDP"), "{summary}");
+        assert!(!summary.contains("Chromium (chromium) — CDP · elegido"), "{summary}");
+
+        let summary = browser_rows_summary(&crate::tui::i18n::lang_en(), &rows, None);
+        assert!(summary.contains("ready"), "{summary}");
+        assert!(summary.contains("missing geckodriver"), "{summary}");
+    }
+
+    /// The choice is written where the next run reads it, and a hand-written
+    /// spelling of a browser still resolves to the row detection reports.
+    #[test]
+    fn the_browser_choice_round_trips_through_the_client_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "").expect("the fixture");
+        let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
+
+        assert_eq!(App::browser_choice(), None, "nobody has chosen yet");
+        let written = App::set_browser_choice(Some("Google-Chrome")).expect("saved");
+        assert!(written.ends_with("blazer-client.toml"), "{written}");
+        assert_eq!(
+            App::browser_choice().as_deref(),
+            Some("chrome"),
+            "the alias resolves to the row detection reports"
+        );
     }
 }

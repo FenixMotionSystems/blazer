@@ -85,6 +85,10 @@ pub struct AgentBuilder {
     /// and passes it here, so a browsing task survives from one message to the
     /// next and ends when the agent closes it or the conversation does.
     browser_session: Option<crate::tools::BrowserSlot>,
+    /// Which browser the agent drives, as the surface's selector remembered it
+    /// (decision of 11-12, 27.1). `None` means nobody chose: the executor then
+    /// falls back to `BLAZER_BROWSER` and to the only browser installed.
+    browser_preference: Option<String>,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn super::McpToolExecutor>>,
@@ -200,6 +204,7 @@ impl AgentBuilder {
             coauthor: None,
             session_tools: crate::tools::SessionTools::CLOSED,
             browser_session: None,
+            browser_preference: None,
             plans_scope: PlansScope::default(),
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
@@ -475,6 +480,14 @@ impl AgentBuilder {
     /// browser ends with the turn (decision of 11-12, question 24.4).
     pub fn browser_session(mut self, slot: crate::tools::BrowserSlot) -> Self {
         self.browser_session = Some(slot);
+        self
+    }
+
+    /// The browser the selector remembered on this surface. It travels to the
+    /// prompt with the tool list it filters: the model is never told a browser
+    /// it can then pick around (decision of 11-12, 27.1).
+    pub fn browser_preference(mut self, preferred: Option<String>) -> Self {
+        self.browser_preference = preferred;
         self
     }
 
@@ -890,6 +903,7 @@ impl AgentBuilder {
             coauthor,
             session_tools,
             browser_session,
+            browser_preference,
             plans_scope,
             compaction_config,
             hooks,
@@ -1769,6 +1783,7 @@ impl AgentBuilder {
                 if let Some(slot) = browser_session {
                     te.set_browser_session(slot);
                 }
+                te.set_browser_preference(browser_preference);
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
                 te.set_ledger_user(account.clone());

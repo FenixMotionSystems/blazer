@@ -29,39 +29,59 @@ Until the switch is on, a call to `browser_open` or to the computer-use tools is
 refused, and the refusal says where to turn it on. The model does not get to
 enable them by asking.
 
-## Selection
+## Selection: detection, the selector, and what is remembered
 
 Blazer keeps one `browser_*` tool interface. The model does not choose the
-protocol.
+protocol, and it does not choose the browser either.
 
-- Chrome and Chromium use CDP through `chromiumoxide`.
-- Firefox, Edge and Safari are detected as BiDi options and need their driver.
-- Selection and the BiDi diagnostic messages are ready, but the BiDi transport
-  is not enabled in the runtime that opens sessions yet; for now a BiDi choice
-  reports that limitation and does not fall back to opening the browser over CDP.
-- If only one usable browser is installed, Blazer can detect it by itself.
-- If several are installed, the person picks one in the browser selector, even
-  when one of them still needs its driver installed.
-- An explicit preference always wins over detection.
+Every browser that is installed is a row, and each row carries the transport it
+would use:
 
-In the local runtime the explicit preference is set with
-`BLAZER_BROWSER=chromium|firefox|edge|safari`. It is the person's configuration,
-not an argument the model can pick. When it is not set, Blazer uses the only
-usable browser; when there are several, it returns the options and asks for an
-explicit choice.
+| Browser | Transport | Needs |
+|---|---|---|
+| Chrome, Chromium, Brave | CDP (`chromiumoxide`) | nothing else |
+| Firefox, Firefox ESR, LibreWolf | WebDriver BiDi | `geckodriver` |
+| Edge | WebDriver BiDi | `msedgedriver` |
+| Safari | WebDriver BiDi | `safaridriver` (macOS) |
 
-Chrome/Chromium stays the default path because it needs no extra WebDriver.
+Detection looks where each system keeps them — `PATH` and the usual binary
+directories, Flatpak and Snap export folders on Linux, `/Applications` on macOS,
+`Program Files` on Windows — and an environment variable
+(`CHROME_PATH`, `FIREFOX_PATH`, `GECKODRIVER_PATH`…) pointing straight at a
+binary wins over every search.
 
-## What a driver is
+- **One browser installed: it is used without asking.**
+- **Several installed and nobody has chosen:** `browser_open` refuses and names
+  the selector. It never opens a window the person did not ask for.
+- **The selector:** `/tools browser choose` lists what was found, what each one
+  would drive with, and what it is missing. `/tools browser choose firefox`
+  saves that choice; a bare `/tools browser` keeps switching the session's
+  browser door on and off.
+- **It is remembered** in `[browser] id` in the client config, under the same
+  lock as every other setting of this client, so the next session starts on the
+  same browser. A saved browser that is no longer installed is reported when the
+  browser is opened, not silently swapped for another one.
+- **`BLAZER_BROWSER=chromium|firefox|edge|safari`** still works and is the fallback
+  for a surface with no selector. What the selector saved wins over it: the
+  environment is the older door.
 
-The BiDi backend talks to a small WebDriver process that bridges Blazer and the
-browser. Its name depends on the browser and the system:
+What the model sees does not change with the browser: same tool names, same
+arguments, same output shape.
 
-- Firefox: `geckodriver`;
-- Edge: `msedgedriver`;
-- Safari: `safaridriver`, shipped with macOS.
+### What WebDriver BiDi cannot do (yet)
 
-The driver has to be on `PATH` or in a location Blazer can be told about.
+Two reads are CDP's own, and over BiDi they answer with that instead of a made-up
+result:
+
+- `browser_snapshot` — the accessibility tree. Use `browser_content` or
+  `browser_evaluate` on Firefox; pick a Chromium-family browser when you need
+  the tree and the `[ref=…]` ids.
+- `browser_click_ax` — the refs come from the tree above, so they do not exist
+  over BiDi. Use `browser_click` with a selector.
+
+`browser_resize` with the `mobile` preset applies the size over BiDi but says
+that touch emulation is not available: it is a CDP emulation, and reporting it
+as applied would be a claim the page would contradict.
 
 ## When the driver is missing
 
@@ -86,7 +106,5 @@ If Chrome/Chromium works and Firefox or Edge does not:
 3. check that the driver is on `PATH`;
 4. restart Blazer's browser session after installing it.
 
-The BiDi abstraction is a backend decision. It does not change the names, the
-arguments or the output format of the tools the model sees. The BiDi transport
-can be added behind this same interface without turning the protocol into a
-decision for the model.
+The transport is a backend decision. It does not change the names, the
+arguments or the output format of the tools the model sees.

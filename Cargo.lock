@@ -907,6 +907,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-test",
+ "tokio-tungstenite",
  "tokio-util",
  "toml",
  "tracing",

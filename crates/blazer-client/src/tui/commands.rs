@@ -1638,10 +1638,21 @@ impl App {
                 self.push_system_message(message);
             }
             SyncCommand::Browser => {
-                let dir = self.session_store_dir();
-                let on = !self.session_tools_setting().browser;
-                let message = self.toggle_tool_switch_in(&dir, "browser", on);
-                self.push_system_message(message);
+                // `/tools browser choose` is the selector the decision of
+                // 11-12 asked for (27.1): the person picks one of the browsers
+                // detection found and Blazer remembers it. A bare `/browser`
+                // keeps flipping this session's door.
+                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                if let Some(index) = parts.iter().position(|part| *part == "choose") {
+                    let wanted = parts.get(index + 1).copied();
+                    let message = self.browser_selector_message(wanted);
+                    self.push_system_message(message);
+                } else {
+                    let dir = self.session_store_dir();
+                    let on = !self.session_tools_setting().browser;
+                    let message = self.toggle_tool_switch_in(&dir, "browser", on);
+                    self.push_system_message(message);
+                }
             }
             SyncCommand::Script => {
                 let dir = self.session_store_dir();

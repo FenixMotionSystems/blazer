@@ -2876,12 +2876,12 @@ setTimeout(function () {
     /// never a green test that proves nothing.
     #[cfg(feature = "browser")]
     fn chrome_available() -> bool {
-        if crate::tools::browser::find_chromium_binary().is_some() {
+        if crate::tools::browser::any_usable_browser() {
             return true;
         }
         eprintln!(
-            "SKIP: no Chrome/Chromium on this machine — the render tests need one \
-             (instala chromium/google-chrome y repite: cargo test -p blazer-core --lib \
+            "SKIP: no browser on this machine — the render tests need one \
+             (instala chromium/google-chrome/firefox+geckodriver y repite: cargo test -p blazer-core --lib \
              --features browser render_tests)"
         );
         false
