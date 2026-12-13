@@ -33,8 +33,17 @@ pub enum HostMessage {
         approval_origin: Option<String>,
     },
 
-    /// Reject a tool execution
-    RejectTool { tool_id: String },
+    /// Reject a tool execution.
+    ///
+    /// `reason` is the person's own words when they gave any: it travels here
+    /// so the model reads it INSIDE the tool's result, where it answers the
+    /// call that was refused (lote 226). A rejection with no reason leaves it
+    /// empty, and an older client that never sends it keeps working.
+    RejectTool {
+        tool_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 
     /// Cancel current operation
     Cancel,

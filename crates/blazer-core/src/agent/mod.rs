@@ -2540,7 +2540,7 @@ impl Agent {
             // reaches the model as a tool result, changing the context it is
             // looping on, and the work it already did survives.
             if doom_loop {
-                return Ok(ToolApprovalDecision::Rejected);
+                return Ok(ToolApprovalDecision::Rejected { reason: None });
             }
             self.say_it_was_approved_with_nobody(tool_name, NOBODY_IS_A_CHILD)
                 .await;
@@ -2591,8 +2591,9 @@ impl Agent {
                         }
                         Some(HostMessage::RejectTool {
                             tool_id: rejected_id,
+                            reason,
                         }) if rejected_id == tool_id => {
-                            break Ok(ToolApprovalDecision::Rejected);
+                            break Ok(ToolApprovalDecision::Rejected { reason });
                         }
                         Some(HostMessage::Cancel) => {
                             self.cancel.cancel();
@@ -13259,7 +13260,7 @@ mod swarm_message_to_coordinator_tests {
                     .wait_for_tool_approval("tool-1", "swarm_message", true)
                     .await
                     .unwrap(),
-                ToolApprovalDecision::Rejected
+                ToolApprovalDecision::Rejected { .. }
             ),
             "auto-approve must not swallow the loop guard — that is what made \
              a stuck member repeat a failing tool until swarm_close"

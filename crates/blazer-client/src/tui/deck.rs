@@ -698,15 +698,15 @@ impl App {
             "allow" | "deny" if pending_permission => {
                 // The same path a keypress takes: the answer goes to the
                 // session that asked, and the transcript says where it came
-                // from. The TUI's refusal carries no sentence to the agent —
-                // `RejectTool` is the whole of it — so `reason` is not passed.
-                let _ = reason;
+                // from. A «no, y por esto» carries its reason into the tool's
+                // result (lote 226), so the model reads it against the call
+                // it answers.
                 let approve = decision == "allow";
                 if approve {
-                    self.deck_decide_tool(session_id, id, true);
+                    self.deck_decide_tool(session_id, id, true, None);
                     self.deck_note(session_id, DeckNotice::Approved);
                 } else {
-                    self.deck_decide_tool(session_id, id, false);
+                    self.deck_decide_tool(session_id, id, false, reason.as_deref());
                     self.deck_note(session_id, DeckNotice::Denied);
                 }
                 DeckAnswer::ok()
@@ -750,7 +750,13 @@ impl App {
     /// Approve or deny one permission by id, without moving the screen: the
     /// head of the list is what the ordinary paths answer, so the one asked
     /// goes first.
-    fn deck_decide_tool(&mut self, session_id: &str, tool_id: &str, approve: bool) {
+    fn deck_decide_tool(
+        &mut self,
+        session_id: &str,
+        tool_id: &str,
+        approve: bool,
+        reason: Option<&str>,
+    ) {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
@@ -766,7 +772,7 @@ impl App {
         if approve {
             self.approve_pending_tool_in(session_id);
         } else {
-            self.deny_pending_tool_in(session_id);
+            self.deny_pending_tool_in_with_reason(session_id, reason);
         }
     }
 
@@ -1204,7 +1210,9 @@ mod tests {
         assert!(answer.ok, "{answer:?}");
         assert!(matches!(
             parent_rx.try_recv(),
-            Ok(HostMessage::RejectTool { tool_id }) if tool_id == "tool-1"
+            Ok(HostMessage::RejectTool { tool_id, reason })
+                if tool_id == "tool-1"
+                    && reason.as_deref() == Some("no toques eso")
         ));
         assert!(child_rx.try_recv().is_err());
         assert!(app.sessions["parent"]

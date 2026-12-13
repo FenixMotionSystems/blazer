@@ -476,16 +476,22 @@ impl App {
         self.approve_pending_tool_in(&session_id);
     }
 
-    pub(super) async fn deny_pending_tool(&mut self) {
+    /// «No, y te digo por qué»: the reason travels with the rejection, so the
+    /// model reads it inside the result of the call it answers (lote 226).
+    pub(super) async fn deny_pending_tool_with_reason(&mut self, reason: Option<&str>) {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
-        self.deny_pending_tool_in(&session_id);
+        self.deny_pending_tool_in_with_reason(&session_id, reason);
     }
 
     /// Reject the head of one session's approvals, the same way the keypress
     /// does, for the session that asked.
-    pub(super) fn deny_pending_tool_in(&mut self, session_id: &str) {
+    pub(super) fn deny_pending_tool_in_with_reason(
+        &mut self,
+        session_id: &str,
+        reason: Option<&str>,
+    ) {
         let focused = self.active_session_id.as_deref() == Some(session_id);
         let s = match self.sessions.get_mut(session_id) {
             Some(s) => s,
@@ -495,14 +501,20 @@ impl App {
             return;
         }
         let approval = s.pending_approvals.remove(0);
+        let reason = reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_string);
         if let Some(tx) = &s.agent_host_tx {
             let _ = tx.send(HostMessage::RejectTool {
                 tool_id: approval.id.clone(),
+                reason: reason.clone(),
             });
         }
         if let Some(ws_tx) = &self.server_ws_tx {
             if let Ok(json) = serde_json::to_string(&ClientMessage::RejectToolExecution {
                 id: approval.id.clone(),
+                reason: reason.clone(),
             }) {
                 let _ = ws_tx.send(WsMessage::Text(json.into()));
             }
@@ -511,6 +523,16 @@ impl App {
         if let Some(ref mut stream) = s.streaming_response {
             if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == approval.id) {
                 tool.status = ToolStatus::Rejected;
+                // The card says why, beside the call it happened to: the
+                // reason is no longer a message that lands somewhere else.
+                if let Some(reason) = &reason {
+                    tool.result = Some(ToolExecutionResult {
+                        success: false,
+                        output: reason.clone(),
+                        error: None,
+                        metadata: ToolMetadata::default(),
+                    });
+                }
             }
         }
         if s.pending_approvals.is_empty() && focused {
@@ -1495,5 +1517,77 @@ mod env_request_approval_tests {
 
         // And the fresh per-turn read sees it, the way the next turn will.
         assert!(App::sandbox_pass_env().contains(&"GH_TOKEN".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod deny_reason_tests {
+    use super::*;
+
+    /// Lote 226 — «No, y te digo por qué»: the reason rides the rejection, so
+    /// the model reads it as the result of the call it answers, and the card
+    /// shows it beside that call. It is not queued as a user message and the
+    /// turn is not abandoned — that is what let a `sub_agent_result` wake a
+    /// turn before the reason was ever read.
+    #[tokio::test]
+    async fn a_reason_said_no_travels_with_the_rejection_and_stays_on_the_card() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sid = app.active_session_id.clone().expect("a session");
+        {
+            let session = app.sessions.get_mut(&sid).unwrap();
+            session.agent_host_tx = Some(tx);
+            session.pending_approvals.push(crate::tui::models::PendingApproval {
+                id: "tool-1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({ "command": "git push" }),
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            });
+            let mut stream = crate::tui::models::StreamingResponse::new();
+            stream.tool_results.push(ToolExecution {
+                id: "tool-1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({ "command": "git push" }),
+                status: ToolStatus::AwaitingApproval,
+                result: None,
+            });
+            session.streaming_response = Some(stream);
+        }
+
+        app.deny_pending_tool_with_reason(Some("no quiero publicar nada"))
+            .await;
+
+        match rx.try_recv() {
+            Ok(HostMessage::RejectTool { tool_id, reason }) => {
+                assert_eq!(tool_id, "tool-1");
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("no quiero publicar nada"),
+                    "the reason goes to the agent with the rejection"
+                );
+            }
+            other => panic!("the rejection never reached the agent: {other:?}"),
+        }
+        let session = app.sessions.get(&sid).unwrap();
+        let tool = &session.streaming_response.as_ref().unwrap().tool_results[0];
+        assert!(matches!(tool.status, ToolStatus::Rejected));
+        assert_eq!(
+            tool.result.as_ref().map(|result| result.output.as_str()),
+            Some("no quiero publicar nada"),
+            "the card says why, on the call it happened to"
+        );
+        assert!(
+            app.command_queue().is_empty(),
+            "the reason is not a message of its own: {:?}",
+            app.command_queue().len()
+        );
+        assert_eq!(
+            app.status,
+            AppStatus::Generating,
+            "the turn goes on with the reason instead of being abandoned"
+        );
     }
 }

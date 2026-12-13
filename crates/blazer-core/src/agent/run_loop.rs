@@ -3529,11 +3529,18 @@ impl Agent {
                                 })
                                 .await?;
                             }
-                            Ok(ToolApprovalDecision::Rejected) => {
+                            Ok(ToolApprovalDecision::Rejected { reason: person_reason }) => {
                                 // The model reads this as the tool's result, so
                                 // it has to say what actually happened. Calling
                                 // a loop-break "rejected by the user" would send
                                 // it looking for a user who never spoke.
+                                //
+                                // Lote 226 — the person's «no, y por esto» is
+                                // part of the result of the call it answers. It
+                                // used to be queued as a user message after an
+                                // abort, and a `sub_agent_result` that woke a
+                                // turn got there first: the model went on with
+                                // another call without ever reading it.
                                 let reason = if doom_loop_detected {
                                     "Esta misma llamada ha fallado tres veces seguidas. \
                                      No la repitas: usa otra vía o informa de lo que ya \
@@ -3544,6 +3551,10 @@ impl Agent {
                                     // block: a «no» answers with the same words
                                     // the block would have written today.
                                     reviewer.clone()
+                                } else if let Some(reason) = person_reason
+                                    .filter(|reason| !reason.trim().is_empty())
+                                {
+                                    format!("Rejected by the person: {}", reason.trim())
                                 } else {
                                     "La herramienta fue rechazada por el usuario.".to_string()
                                 };
@@ -19666,7 +19677,10 @@ mod auto_reviewer_tests {
                 } = event
                 {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    let _ = host_tx.send(HostMessage::RejectTool { tool_id });
+                    let _ = host_tx.send(HostMessage::RejectTool {
+                        tool_id,
+                        reason: None,
+                    });
                 }
             }
         });
@@ -19822,7 +19836,10 @@ mod auto_reviewer_tests {
         // «No»: nothing runs, and the model reads the reviewer's reason — the
         // same sentence the block gave it before this lot.
         host_tx
-            .send(HostMessage::RejectTool { tool_id })
+            .send(HostMessage::RejectTool {
+                tool_id,
+                reason: None,
+            })
             .expect("the person answers");
         turn.await
             .expect("the turn ends")
@@ -19839,6 +19856,108 @@ mod auto_reviewer_tests {
             "a «no» answers with the reviewer's reason, not with a bare rejection: {heard}"
         );
         assert_eq!(reviewer.seen().len(), 1, "one action, one review");
+    }
+
+    /// Lote 226 — «No, y te digo por qué»: the reason the person gives belongs
+    /// inside the tool's result, where the model reads what happened to the
+    /// call. It used to be queued as a high-priority user message after
+    /// aborting the turn, so a `sub_agent_result` that woke a new turn got
+    /// there first and the model went on with another call without ever
+    /// seeing the reason (13-12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reason_for_saying_no_travels_inside_the_tools_result() {
+        let ws = tempfile::tempdir().unwrap();
+        let proyecto = ws.path().join("proyecto");
+        std::fs::create_dir_all(&proyecto).unwrap();
+        let target = proyecto.join("no-se-toca.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "write_file",
+                serde_json::json!({ "path": target, "content": "x" }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "entendido, no lo toco".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("reject-reason-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(proyecto.clone())
+            .permission_mode(PermissionMode::Ask)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .person_present(true)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("toca ese fichero".into(), vec![])
+                .await
+        });
+
+        let tool_id = loop {
+            match tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+                .await
+                .expect("the turn asks instead of blocking")
+            {
+                Some(AgentMessage::ToolRequest {
+                    tool_id,
+                    requires_approval: true,
+                    ..
+                }) => break tool_id,
+                Some(_) => continue,
+                None => panic!("the turn ended without asking anybody"),
+            }
+        };
+        host_tx
+            .send(HostMessage::RejectTool {
+                tool_id,
+                reason: Some("no quiero tocar eso".into()),
+            })
+            .expect("the person answers");
+
+        turn.await
+            .expect("the turn ends")
+            .expect("a «no» does not fail the turn");
+        assert!(!target.exists(), "a denied call must not run");
+
+        // The reason is the call's own result, not a message of its own.
+        let second = &provider.inputs.lock().unwrap()[1].messages;
+        let heard = second
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            heard.contains("Rejected by the person: no quiero tocar eso"),
+            "the reason reaches the model with the call it answers: {heard}"
+        );
+        // ...and the turn went on instead of being aborted: it closed with its
+        // own completion, and the call the person refused is a failed call.
+        let mut completed = false;
+        let mut refused_the_call = false;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                AgentMessage::ResponseComplete { .. } => completed = true,
+                AgentMessage::ToolCompleted { result, .. } => {
+                    refused_the_call = !result.success
+                        && result.error.as_deref().is_some_and(|error| {
+                            error.contains("Rejected by the person: no quiero tocar eso")
+                        });
+                }
+                _ => {}
+            }
+        }
+        assert!(refused_the_call, "the card says the call was refused");
+        assert!(completed, "the turn continued and closed on its own answer");
     }
 
     /// The other half of the same card: «Permitir» runs the call, exactly as it
@@ -22123,7 +22242,10 @@ mod subagent_policy_tests {
                 } = event
                 {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    let _ = host_tx.send(HostMessage::RejectTool { tool_id });
+                    let _ = host_tx.send(HostMessage::RejectTool {
+                        tool_id,
+                        reason: None,
+                    });
                 }
             }
         });

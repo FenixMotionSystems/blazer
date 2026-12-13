@@ -4674,13 +4674,14 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::RejectToolExecution { id } => {
+        ClientMessage::RejectToolExecution { id, reason } => {
             let active_ids = state.session_manager.active_ids().await;
             for session_id in active_ids {
                 if let Some(handle) = state.session_manager.get(&session_id).await {
                     if let Some(tx) = &handle.host_tx {
                         let _ = tx.send(blazer_core::protocol::HostMessage::RejectTool {
                             tool_id: id.clone(),
+                            reason: reason.clone(),
                         });
                     }
                 }

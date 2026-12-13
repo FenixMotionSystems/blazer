@@ -854,7 +854,7 @@ fn push_reason(
 fn answered_id(order: &ClientMessage) -> Option<String> {
     match order {
         ClientMessage::ApproveToolExecution { id, .. }
-        | ClientMessage::RejectToolExecution { id }
+        | ClientMessage::RejectToolExecution { id, .. }
         | ClientMessage::AnswerUserQuestion { id, .. } => Some(id.clone()),
         _ => None,
     }
