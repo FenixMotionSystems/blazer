@@ -953,6 +953,36 @@ mod tests {
         assert_ne!(question_label_en("dano_o_fuga"), "dano_o_fuga");
     }
 
+    /// Lote 227, punto 3 — a child's question is its brief's, and that did not
+    /// change: it names no folder and no project, so a child looking at its own
+    /// worktree is not «outside» anything. The three axes of a person's session
+    /// are not asked about a child either.
+    #[test]
+    fn a_childs_question_never_names_a_folder() {
+        let ctx = ReviewContext::for_child(
+            "bash",
+            serde_json::json!({ "command": "cargo test -p blazer-core" }),
+            "arregla la prueba roja y nada más",
+        );
+        let request = ctx.systemone_request();
+        let Some(SystemOneQuestion::Noul { instructions }) =
+            request.questions.get(CHILD_REVIEW_QUESTION_ID)
+        else {
+            panic!("a child is asked its one question");
+        };
+        assert_eq!(instructions, CHILD_REVIEW_QUESTION);
+        for word in ["proyecto", "carpeta", "fuera"] {
+            assert!(
+                !instructions.to_lowercase().contains(word),
+                "the child's question is about the brief, not about «{word}»: {instructions}"
+            );
+        }
+        assert!(
+            !request.questions.contains_key("dano_o_fuga"),
+            "the axes of a person's session are not asked about a child"
+        );
+    }
+
     /// Lote 168 — the state names the folder, spelled as this machine spells
     /// it, so a Windows path of the working folder is not read as another
     /// folder. A context that does not know it leaves the state exactly as it

@@ -1077,6 +1077,51 @@ fn the_modes_outside_the_design_say_what_they_do() {
     );
 }
 
+/// Lote 227, punto 3 — the modes that ask keep asking. The change is about
+/// `auto`, where nobody reads every card: `edit` and `ask` still ask for a
+/// write outside the working folder, by the shell and by the file tools, and
+/// `plan` still refuses it. If a later lot lowers the level again, this is
+/// what says that the three modes were not part of the deal.
+#[test]
+fn a_write_outside_still_asks_in_edit_and_ask() {
+    let dir = workspace();
+    let ctx = guard_context(dir.path());
+    let asks = |level: RiskLevel, mode: &PermissionMode| {
+        assert_eq!(
+            decision_for(level, mode),
+            Decision::Ask,
+            "{mode:?} must still ask for a write outside the folder"
+        );
+    };
+    let write = Call::File {
+        tool: ToolType::WriteFile,
+        from: None,
+        to: Some(Place::Outside),
+    };
+    let level = write.level(dir.path(), &ctx).expect("a file write has a level");
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Default,
+        PermissionMode::AcceptEdits,
+    ] {
+        asks(level.clone(), &mode);
+    }
+    let shell = Call::Bash("echo hola > /home/ana/nota.txt");
+    let level = shell.level(dir.path(), &ctx).expect("a shell line has a level");
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Default,
+        PermissionMode::AcceptEdits,
+    ] {
+        asks(level.clone(), &mode);
+    }
+    assert_eq!(
+        decision_for(level, &PermissionMode::Plan),
+        Decision::Reject,
+        "`plan` is read-only and refuses it, as it refused the same write before"
+    );
+}
+
 /// The media tools write a file where `output_path` says, so a file outside the
 /// folder is the same write — and the same level — as `write_file` outside it.
 /// Without a level, `auto` had nothing to hand the reviewer (§5.5 of lot 102's
