@@ -64,6 +64,35 @@ pub fn pick_name(in_use: impl Fn(&str) -> bool) -> String {
         .expect("every round hands out every name once, so some round has a free one")
 }
 
+/// La etiqueta del encargo: lo que el coordinador llamó a este miembro.
+///
+/// No es un identificador y no se usa como tal: es la frase que se lee al lado
+/// del nombre («Vega · persistencia»). Conserva mayúsculas, acentos y espacios
+/// —son palabras, no una dirección—, se recorta para que quepa en un título y
+/// se descarta si no queda nada que leer (lote 226).
+pub fn requested_label(raw: &str) -> Option<String> {
+    let words: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let label: String = words.chars().take(40).collect();
+    let label = label.trim_end().to_string();
+    (!label.is_empty()).then_some(label)
+}
+
+/// El título que leen las personas y el propio coordinador: el nombre y, cuando
+/// el encargo tiene etiqueta, la etiqueta al lado — «Vega · persistencia».
+pub fn member_title(name: &str, label: Option<&str>) -> String {
+    let name = display_name(name);
+    match label.map(str::trim).filter(|label| !label.is_empty()) {
+        Some(label) => format!("{name} · {label}"),
+        None => name,
+    }
+}
+
 /// The name the coordinator asked for, when it is usable: trimmed, lowercased,
 /// and only letters/digits/hyphens. A name with spaces or punctuation would
 /// become a second identifier everywhere it travels.
@@ -89,6 +118,29 @@ pub fn requested_name(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// La etiqueta del encargo escrita en `<sidecar_dir>/<session_id>/agent.json`.
+pub fn read_label(sidecar_dir: &Path, session_id: &str) -> Option<String> {
+    if session_id.is_empty() || session_id.contains(['/', '\\', '.']) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(sidecar_dir.join(session_id).join("agent.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("label")
+        .and_then(|label| label.as_str())
+        .and_then(requested_label)
+}
+
+/// La etiqueta que este miembro lleva para siempre: la que ya tenía escrita
+/// (un reanudado conserva la suya), o la que propone el coordinador ahora.
+pub fn assign_label(
+    sidecar_dir: &Path,
+    session_id: &str,
+    requested: Option<&str>,
+) -> Option<String> {
+    read_label(sidecar_dir, session_id).or_else(|| requested.and_then(requested_label))
+}
+
 /// The name already written in `<sidecar_dir>/<session_id>/agent.json`, as the
 /// identifier it is: a hand-edited capital must not make it a second name.
 pub fn read_name(sidecar_dir: &Path, session_id: &str) -> Option<String> {
@@ -107,14 +159,17 @@ pub fn read_name(sidecar_dir: &Path, session_id: &str) -> Option<String> {
 
 /// The name this agent is to be born with, and the one it keeps for life.
 ///
-/// A resumed agent already has one on disk. Otherwise the coordinator's
-/// proposal wins; with no proposal, the first free name is picked. `in_use`
-/// covers the names of agents alive right now, so two members of the same
-/// team are never handed the same one.
+/// A resumed agent already has one on disk; otherwise it is drawn from the
+/// list. The coordinator's proposal is NOT a name: it is the label of the job
+/// (see [`requested_label`]), because a team of «trabajador-a, trabajador-b,
+/// trabajador-c» is a team nobody can tell apart, and because a name is also an
+/// address that tools and panels compare (lote 226). `in_use` covers the names
+/// of agents alive right now, so two members of the same team are never handed
+/// the same one.
 pub fn assign_name(
     sidecar_dir: &Path,
     session_id: &str,
-    requested: Option<&str>,
+    _requested: Option<&str>,
     in_use: impl Fn(&str) -> bool,
 ) -> String {
     if let Some(existing) = read_name(sidecar_dir, session_id) {
@@ -124,17 +179,6 @@ pub fn assign_name(
     // form the screen shows (`Vega`). Both are asked about, so a set that
     // forgot to normalise cannot hand out a twin.
     let taken = |candidate: &str| in_use(candidate) || in_use(&display_name(candidate));
-    if let Some(name) = requested.and_then(requested_name) {
-        // Two live members answering to one name make every tool that takes a
-        // name refuse it as ambiguous; the second gets a number instead.
-        if !taken(&name) {
-            return name;
-        }
-        return (2..)
-            .map(|n| format!("{name}-{n}"))
-            .find(|candidate| !taken(candidate))
-            .expect("an unbounded range always yields a free name");
-    }
     pick_name(taken)
 }
 
@@ -198,6 +242,80 @@ mod tests {
         );
     }
 
+    /// La decisión del dueño (lote 226): el nombre es SIEMPRE una estrella del
+    /// fichero. Lo que proponga el coordinador —«trabajador-a», «explorer»— es
+    /// la etiqueta del encargo, y se enseña al lado del nombre.
+    #[test]
+    fn a_proposed_name_becomes_the_label_and_never_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = assign_name(dir.path(), "member-l", Some("trabajador-a"), |_| false);
+        assert!(
+            names().any(|star| star == name),
+            "«{name}» is not a star from the list: the coordinator's word is a label"
+        );
+    }
+
+    /// La etiqueta es para leerla: conserva mayúsculas y espacios, se recorta y
+    /// nunca queda vacía por un nombre que sólo tenía basura.
+    #[test]
+    fn the_label_is_the_coordinators_words_kept_readable() {
+        assert_eq!(
+            requested_label("  Trabajador-a ").as_deref(),
+            Some("Trabajador-a")
+        );
+        assert_eq!(
+            requested_label("persistencia del índice").as_deref(),
+            Some("persistencia del índice"),
+            "a label is prose, not an identifier: spaces stay"
+        );
+        assert_eq!(
+            requested_label("  ").as_deref(),
+            None,
+            "an empty proposal is no label at all"
+        );
+        assert_eq!(
+            requested_label("\u{7}").as_deref(),
+            None,
+            "control characters are not words"
+        );
+    }
+
+    /// El título que leen las personas y el coordinador: «Vega · persistencia».
+    #[test]
+    fn the_title_pairs_the_star_with_the_label() {
+        assert_eq!(member_title("vega", Some("persistencia")), "Vega · persistencia");
+        assert_eq!(member_title("vega", None), "Vega");
+        assert_eq!(member_title("vega", Some("   ")), "Vega");
+    }
+
+    /// La etiqueta viaja en el `agent.json` y se lee al reabrir la sesión; un
+    /// reanudado conserva la suya aunque el encargo nuevo proponga otra.
+    #[test]
+    fn the_label_survives_a_reload_and_a_resume_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("member-x");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("agent.json"),
+            serde_json::json!({ "name": "vega", "label": "  persistencia  " }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_label(dir.path(), "member-x").as_deref(),
+            Some("persistencia")
+        );
+        assert_eq!(
+            assign_label(dir.path(), "member-x", Some("otra cosa")).as_deref(),
+            Some("persistencia"),
+            "the label a member was born with is its own"
+        );
+        assert_eq!(
+            assign_label(dir.path(), "member-new", Some("correo")).as_deref(),
+            Some("correo")
+        );
+        assert_eq!(assign_label(dir.path(), "member-new", None), None);
+    }
+
     /// Born without a proposal, the name is picked and written down; asking
     /// again after a restart reads the same one back.
     #[test]
@@ -214,20 +332,6 @@ mod tests {
         );
     }
 
-    /// A name from the coordinator wins over the list.
-    #[test]
-    fn the_coordinators_name_wins() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            assign_name(dir.path(), "member-2", Some("Mote"), |_| false),
-            "mote"
-        );
-        assert_eq!(
-            assign_name(dir.path(), "member-3", Some("  ojo  "), |_| false),
-            "ojo"
-        );
-    }
-
     /// Members of one team are told apart.
     #[test]
     fn a_live_name_is_not_handed_out_twice() {
@@ -237,23 +341,18 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    /// A coordinator that proposes the same name twice («explorer» for two
-    /// explorers) must not leave two members answering to it: tools that take
-    /// a name would then refuse it as ambiguous.
+    /// El coordinador puede proponer la misma etiqueta dos veces («explorer»
+    /// para dos exploradores) sin que nadie tenga que desambiguar un nombre: la
+    /// etiqueta no es una dirección, el nombre es la estrella (lote 226).
     #[test]
-    fn a_proposed_name_already_in_use_gets_a_number() {
+    fn a_label_repeated_by_the_coordinator_is_not_a_collision() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            assign_name(dir.path(), "member-c", Some("explorer"), |name| name
-                == "explorer"),
-            "explorer-2"
-        );
-        assert_eq!(
-            assign_name(dir.path(), "member-d", Some("explorer"), |name| {
-                name == "explorer" || name == "explorer-2"
-            }),
-            "explorer-3"
-        );
+        let first = assign_name(dir.path(), "member-c", Some("explorer"), |_| false);
+        let second = assign_name(dir.path(), "member-d", Some("explorer"), |name| {
+            name == first
+        });
+        assert_ne!(first, second, "two members never share the star name");
+        assert!(names().any(|star| star == first) && names().any(|star| star == second));
     }
 
     /// `null` reads as "no value" wherever a name travels as JSON.
@@ -313,14 +412,18 @@ mod tests {
     #[test]
     fn a_name_is_compared_without_caring_about_case() {
         let dir = tempfile::tempdir().unwrap();
+        let all: Vec<&str> = names().collect();
+        let capitalised = all[0];
+        let free = all[1];
+        // Every name taken but one, and the other is on screen with a capital:
+        // that spelling is what is in use, and the two are one agent.
+        let picked = assign_name(dir.path(), "member-g", None, |name| {
+            name != capitalised && name != free && name != display_name(free)
+        });
         assert_eq!(
-            assign_name(dir.path(), "member-e", Some("VEGA"), |name| name == "vega"),
-            "vega-2"
-        );
-        // The screen spells it with a capital; that spelling is taken too.
-        assert_eq!(
-            assign_name(dir.path(), "member-g", Some("vega"), |name| name == "Vega"),
-            "vega-2"
+            picked, free,
+            "«{capitalised}» is on screen as «{}», so it is not free",
+            display_name(capitalised)
         );
         write_sidecar(dir.path(), "member-f", "Vega");
         assert_eq!(

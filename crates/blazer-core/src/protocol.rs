@@ -469,6 +469,12 @@ pub enum AgentMessage {
         /// surface old enough not to send it.
         #[serde(default)]
         name: Option<String>,
+        /// Las palabras con las que el coordinador encargó el trabajo, para
+        /// leerlas al lado del nombre — «Vega · persistencia». No es una
+        /// dirección: nada la compara ni la resuelve (lote 226). `None` cuando
+        /// el encargo no traía nombre propio.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
 
     /// Swarm mode has ended; TUI should return to normal view.

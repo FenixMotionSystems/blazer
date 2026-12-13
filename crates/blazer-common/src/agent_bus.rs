@@ -534,6 +534,10 @@ pub struct AgentSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChildSummary {
     pub name: String,
+    /// La etiqueta del encargo, cuando el coordinador puso nombre propio al
+    /// trabajo: se lee al lado de `name` — «Vega · persistencia» (lote 226).
+    #[serde(default)]
+    pub label: Option<String>,
     pub session_id: String,
     pub agent_type: String,
     #[serde(default)]

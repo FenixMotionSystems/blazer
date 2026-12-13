@@ -1802,6 +1802,7 @@ fn write_subagent_meta_sidecar(
     agent_type: &str,
     objective: &str,
     name: &str,
+    label: Option<&str>,
     launch: Option<&crate::swarm_store::AgentLaunchSpec>,
 ) {
     let dir = subagent_dir.join(session_id);
@@ -1811,6 +1812,11 @@ fn write_subagent_meta_sidecar(
     });
     if !name.is_empty() {
         meta["name"] = serde_json::Value::String(name.to_string());
+    }
+    // La etiqueta del encargo: las palabras del coordinador, al lado del
+    // nombre. No es una dirección y nada la compara (lote 226).
+    if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
+        meta["label"] = serde_json::Value::String(label.to_string());
     }
     if let Some(launch) = launch {
         meta["launch"] = serde_json::to_value(launch).unwrap_or(serde_json::Value::Null);
@@ -6230,12 +6236,21 @@ impl Agent {
             &session_id,
             args.get("name").and_then(|value| value.as_str()),
         );
+        let label = crate::subagent_name::assign_label(
+            &subagent_dir,
+            &session_id,
+            args.get("name").and_then(|value| value.as_str()),
+        );
+        // El nombre y, si el encargo tenía etiqueta, la etiqueta al lado: es
+        // como el coordinador y la persona hablan de este miembro.
+        let title = crate::subagent_name::member_title(&name, label.as_deref());
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             agent_type,
             &task,
             &name,
+            label.as_deref(),
             Some(&launch),
         );
 
@@ -6340,6 +6355,7 @@ impl Agent {
                 agent_type: agent_type.to_string(),
                 objective: task.clone(),
                 name: Some(name.clone()),
+                label: label.clone(),
             })
             .await;
 
@@ -6365,7 +6381,8 @@ impl Agent {
                         Some(member_host_tx),
                     )
                 }
-                .with_name(name.clone());
+                .with_name(name.clone())
+                .with_label(label.clone());
                 let token = handle.spawn_token.clone();
                 self.running_subagents.insert(handle);
                 token
@@ -6464,7 +6481,7 @@ impl Agent {
                 // The child was told too: its own token ends its turn, so no
                 // thread is left writing into a session nobody reads.
                 return format!(
-                    "[{name}]\nThe sub-agent was stopped with the turn. Ask again when you \
+                    "[{title}]\nThe sub-agent was stopped with the turn. Ask again when you \
                      want its answer."
                 );
             }
@@ -6486,7 +6503,7 @@ impl Agent {
                 ""
             };
             format!(
-                "{prefix}[{name}]\n{last_msg}\n\n{}",
+                "{prefix}[{title}]\n{last_msg}\n\n{}",
                 subagent_policy::parent_instructions(self.plan_children_folder())
             )
         }
@@ -6884,12 +6901,15 @@ impl Agent {
             launch.api_format = api_format.to_string();
         }
         let name = self.assign_subagent_name(&subagent_dir, &session_id, None);
+        // Un reanudado conserva la etiqueta que ya tenía escrita.
+        let label = crate::subagent_name::assign_label(&subagent_dir, &session_id, None);
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             &agent_type,
             &task,
             &name,
+            label.as_deref(),
             Some(&launch),
         );
 
@@ -7027,6 +7047,7 @@ impl Agent {
                 agent_type: agent_type.to_string(),
                 objective: task.clone(),
                 name: Some(name.clone()),
+                label: label.clone(),
             })
             .await;
 
@@ -7053,7 +7074,8 @@ impl Agent {
                     Some(member_host_tx),
                 )
             }
-            .with_name(name.clone());
+            .with_name(name.clone())
+            .with_label(label.clone());
             let token = handle.spawn_token.clone();
             self.running_subagents.insert(handle);
             token
@@ -7115,7 +7137,13 @@ impl Agent {
                 }
             });
         }));
-        serde_json::json!({"session_id": session_id, "name": name, "resumed": true}).to_string()
+        serde_json::json!({
+            "session_id": session_id,
+            "name": name,
+            "label": label,
+            "resumed": true
+        })
+        .to_string()
     }
 
     // -------------------------------------------------------------------------
@@ -8054,12 +8082,20 @@ impl Agent {
             swarm_id.clone(),
         );
         let name = self.assign_subagent_name(&subagent_dir, &session_id, member.name.as_deref());
+        // La etiqueta del encargo viene ya decidida en el plan (es la palabra
+        // que propuso el coordinador); un miembro reanudado conserva la suya.
+        let label = crate::subagent_name::assign_label(
+            &subagent_dir,
+            &session_id,
+            member.label.as_deref(),
+        );
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             agent_type,
             &member.objective,
             &name,
+            label.as_deref(),
             Some(&launch),
         );
 
@@ -8157,7 +8193,8 @@ impl Agent {
                     child.cancellation_token(),
                     Some(member_host_tx),
                 ))
-                .with_name(name.clone());
+                .with_name(name.clone())
+                .with_label(label.clone());
             let token = handle.spawn_token.clone();
             let run_ended = handle.run_ended.clone();
             self.running_subagents.insert(handle);
@@ -8181,6 +8218,7 @@ impl Agent {
                 agent_type: agent_type.to_string(),
                 objective: member.objective.clone(),
                 name: Some(name.clone()),
+                label: label.clone(),
             })
             .await;
 
@@ -8335,13 +8373,21 @@ impl Agent {
         let mut plan: Vec<(String, blazer_common::tools::SwarmSpawnMember)> = Vec::new();
         for mut member in approved {
             let session_id = uuid::Uuid::new_v4().to_string();
+            // Lo que propone el coordinador es la etiqueta del encargo; el
+            // nombre que se lleva el miembro es siempre una estrella (lote 226).
+            let proposed = member.name.take();
             let name = crate::subagent_name::assign_name(
                 &subagent_dir,
                 &session_id,
-                member.name.as_deref(),
+                proposed.as_deref(),
                 |name| taken_names.contains(name),
             );
             taken_names.insert(name.to_lowercase());
+            member.label = crate::subagent_name::assign_label(
+                &subagent_dir,
+                &session_id,
+                proposed.as_deref(),
+            );
             member.name = Some(name);
             plan.push((session_id, member));
         }
@@ -8397,7 +8443,10 @@ impl Agent {
                 "session_id": session_id,
                 "agent_type": member.agent_type.as_deref().unwrap_or("execute"),
                 "objective": member.objective,
+                // El nombre y, al lado, la etiqueta del encargo: es como el
+                // coordinador llama al miembro cuando habla con él (lote 226).
                 "name": member.name,
+                "label": member.label,
                 // Lote 75 — where it runs is part of the answer: the
                 // coordinator asked for this model and can tell the person.
                 "provider": run.provider,
@@ -9786,10 +9835,18 @@ impl Agent {
                     &subagent_dir,
                     member.session_id.as_str(),
                 ) {
-                    Some(name) => format!(
-                        "{} ({short_id})",
-                        crate::subagent_name::display_name(&name)
-                    ),
+                    // El nombre y, al lado, la etiqueta del encargo: es como el
+                    // coordinador reconoce a este miembro en la lista (lote 226).
+                    Some(name) => {
+                        let label = crate::subagent_name::read_label(
+                            &subagent_dir,
+                            member.session_id.as_str(),
+                        );
+                        format!(
+                            "{} ({short_id})",
+                            crate::subagent_name::member_title(&name, label.as_deref())
+                        )
+                    }
                     None => short_id.to_string(),
                 };
                 out.push_str(&format!(

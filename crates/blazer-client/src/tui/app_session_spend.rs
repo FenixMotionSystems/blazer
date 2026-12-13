@@ -491,7 +491,8 @@ mod tests {
             session_id: session_id.to_string(),
             agent_type: "coder".to_string(),
             objective: "algo".to_string(),
-                name: None,
+            name: None,
+            label: None,
         };
         app.handle_session_agent_message(&panel, added("old-child"));
         assert!(app

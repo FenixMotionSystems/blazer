@@ -12576,6 +12576,7 @@ pub(crate) mod native_loop_tests {
                 "execute",
                 "prior task",
                 "named-prior",
+                None,
                 Some(&launch),
             );
         };

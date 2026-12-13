@@ -3127,6 +3127,7 @@ impl Host {
             seen.insert(member.session_id.clone());
             summary.children.push(ChildSummary {
                 name: member.name.clone(),
+                label: (!member.label.is_empty()).then(|| member.label.clone()),
                 session_id: member.session_id.clone(),
                 agent_type: member.agent_type.clone(),
                 objective: member.objective.clone(),
@@ -3165,6 +3166,10 @@ impl Host {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                label: value
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 session_id,
                 agent_type: value
                     .get("agent_type")
@@ -10279,8 +10284,13 @@ mod tests {
         }
 
         let (summary, _) = host.show(&name, None).expect("the parent exists");
+        // El nombre del hijo es siempre una estrella; «hijo» es la etiqueta del
+        // encargo que propuso el coordinador, y es como se le reconoce (lote 226).
         assert!(
-            summary.children.iter().any(|child| child.name == "hijo"),
+            summary
+                .children
+                .iter()
+                .any(|child| child.label.as_deref() == Some("hijo")),
             "the child hangs under the parent: {:?}",
             summary.children
         );
