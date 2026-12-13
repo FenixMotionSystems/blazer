@@ -666,7 +666,12 @@ mod tests {
         ("## Keys, tokens and passwords", 230),
         ("## Look before you assert", 140),
         ("base: identidad y cómo trabajar", 95),
-        ("## Using tools", 640),
+        // Lote 228 raised this one from 640 to 700: the files paragraph names
+        // the notebook rule (`.ipynb` reads by cells and is edited only with
+        // `notebook_edit`), which the tool description says too and a model
+        // that never read it still has to be told before it reaches for
+        // `edit_file` on a notebook. Today's weight is 684.
+        ("## Using tools", 700),
         ("## Working on code", 650),
         ("## Surface: terminal", 500),
         ("## Delegation", 300),
@@ -691,7 +696,13 @@ mod tests {
     const GROUP_CEILINGS_TOKENS: &[(&str, usize)] = &[("herramienta ", 1_700)];
 
     /// 6.931 tokens on 2026-12-06 over the fixture, with room for the date.
-    const TOTAL_CEILING_TOKENS: usize = 7_400;
+    ///
+    /// 7.600 since lote 228: a daily tool is spelled out in the catalogue, and
+    /// `notebook_edit` arrives with its parameters and its sentence — the same
+    /// cost every daily tool pays — plus the one line the files paragraph
+    /// needed so a model does not reach for `edit_file` on a `.ipynb`. Today's
+    /// weight is 7.488.
+    const TOTAL_CEILING_TOKENS: usize = 7_600;
 
     /// The provider's own tokenizer counts every piece and the whole, so a
     /// machine with a llama.cpp server can publish real figures instead of the
