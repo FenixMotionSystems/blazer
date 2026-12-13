@@ -578,17 +578,15 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
             | ToolType::GenerateImage
             | ToolType::GenerateVideo
             // Connectors that act on the outside world: sending mail, writing
-            // to GitHub, changing files on the NAS, editing the address book.
-            // Nothing leaves without the person's yes, whatever the permission
-            // mode. `contacts_write` came in with batch 128: it deletes and
-            // rewrites entries in `~/.blazer/contacts.json`, its own
-            // description says it needs approval, and it was the only write
-            // connector missing from this list, so YOLO and the web's blanket
-            // allow ran it without asking.
+            // to GitHub, changing files on the NAS. Nothing leaves without the
+            // person's yes, whatever the permission mode. `contacts_write` left
+            // this list with the decision of 13-12-2026 (tanda A3): the address
+            // book is the person's own file on their own machine, and «en YOLO
+            // no pregunta» — it asks in `auto`, and `allows_tool_without_…`
+            // says exactly that below.
             | ToolType::MailWrite
             | ToolType::GithubWrite
             | ToolType::StorageWrite
-            | ToolType::ContactsWrite
             // Writing one of Blazer's own settings (lote 135c). It is the
             // person's own screen, model and reports: the design's §2.5 puts
             // it here so no `allow` rule and no mode can skip the question,
@@ -685,6 +683,16 @@ fn allows_tool_without_host_approval_for(
     // on that list, and a planning turn still has to be able to propose a goal.
     if matches!(tool_type, ToolType::ActivateGoal) {
         return false;
+    }
+    // The address book (decided 13-12-2026, tanda A3): «en YOLO no pregunta (en
+    // `auto` sí). YOLO es YOLO». It is the person's own `contacts.json` on their
+    // own machine, so the mode that asks nothing asks nothing here; `auto`
+    // keeps the question, because its promise is that high work is looked at
+    // before it runs. Every other mode asks too, `plan` refuses it as it
+    // refuses any write, and a child is refused in `subagent_policy` — nobody
+    // there can say yes.
+    if matches!(tool_type, ToolType::ContactsWrite) {
+        return matches!(permission_mode, PermissionMode::Yolo);
     }
     // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
     if matches!(tool_type, ToolType::SwitchMode) {

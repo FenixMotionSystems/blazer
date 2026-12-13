@@ -24,11 +24,17 @@ is that contract).
 The registry is `CONNECTORS` in `crates/blazer-common/src/connectors.rs`; a tool
 only ever sees the tools of the connectors that are on.
 
-**The four write tools ask a person every time.** `storage_write`,
-`contacts_write`, `github_write` and `mail_write` are on the always-ask list
+**Three of the four write tools ask a person every time.** `storage_write`,
+`github_write` and `mail_write` are on the always-ask list
 (`always_requires_approval` in `crates/blazer-core/src/agent/mod.rs`), which is
 checked before the permission mode: they ask in `chat`, in `auto` and in YOLO,
 on the TUI and on the web, and no `allow` rule skips the question.
+
+**`contacts_write` asks in `auto` and passes in YOLO** (decided 13-12-2026:
+«en YOLO no pregunta, en `auto` sí; YOLO es YOLO»). The address book is your own
+`contacts.json` on your own machine, so the mode that asks nothing asks nothing
+here either; the mode whose promise is that high work is looked at keeps the
+question, and a sub-agent is still refused it — nobody there can say yes.
 
 ## YouTube
 
@@ -200,11 +206,17 @@ read.
 
 ## Permissions
 
-Four of the write tools ask for your yes in **every** mode, YOLO and the web's
-blanket allow included: `storage_write`, `contacts_write`, `github_write` and
-`mail_write`. They change the outside world — a file on the NAS, the address
-book, a repository, somebody's inbox — and nothing leaves without the person
-saying so.
+Three of the write tools ask for your yes in **every** mode, YOLO and the web's
+blanket allow included: `storage_write`, `github_write` and `mail_write`. They
+change the outside world — a file on the NAS, a repository, somebody's inbox —
+and nothing leaves without the person saying so.
+
+**The address book is the fourth, with one exception** (decided 13-12-2026):
+`contacts_write` asks in `auto` — the mode whose promise is that high work is
+looked at — and passes in YOLO, the mode that asks nothing, because the file is
+the person's own `contacts.json` on their own machine. The other modes still
+ask, `plan` refuses the write, and a sub-agent is refused it because nobody
+there can say yes.
 
 The read tools are read-only tools, so the permission modes treat them as such:
 they pass in Plan, and they ask in Ask. Everything else follows

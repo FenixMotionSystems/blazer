@@ -166,6 +166,12 @@ pub fn refusal(tool_type: &ToolType, level: Option<&RiskLevel>) -> Option<Refusa
     if matches!(tool_type, ToolType::ActivateGoal) {
         return Some(Refusal::NeedsThePerson);
     }
+    // The address book left `always_requires_approval` with the decision of
+    // 13-12-2026 (YOLO passes it), but a child is not a mode: nobody there can
+    // say yes, so it keeps the same door it had.
+    if matches!(tool_type, ToolType::ContactsWrite) {
+        return Some(Refusal::NeedsThePerson);
+    }
     if matches!(
         tool_type,
         ToolType::SubAgent | ToolType::SubAgentResume | ToolType::SubAgentInject
