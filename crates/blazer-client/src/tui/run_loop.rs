@@ -1297,6 +1297,13 @@ where
         if app.stop_dictation_if_the_session_changed() {
             needs_redraw = true;
         }
+        // A screen that covers the conversation stops it too (decision of
+        // 13-12, tanda A9): the same rule as another session in front, and it
+        // is read here rather than at every place a modal opens, so the click
+        // and the remote paths are covered with the rest.
+        if app.stop_dictation_if_a_big_modal_is_open() {
+            needs_redraw = true;
+        }
         if paste_desk.in_flight() {
             let now = Instant::now();
             // Past 300 ms silence reads as a key that did nothing.

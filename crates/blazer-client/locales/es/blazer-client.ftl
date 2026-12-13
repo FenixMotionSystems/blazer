@@ -2720,6 +2720,7 @@ dictation-stopped-silence = se paró: 60 s sin oírte
 dictation-stopped-long = se paró al llegar a 10 minutos
 dictation-stopped-session = se paró al cambiar de sesión o de pantalla
 dictation-stopped-unfocused = se paró al perder el foco la terminal
+dictation-stopped-modal = se paró al abrirse una pantalla grande
 dictation-source-ended = el audio se acabó
 dictation-missing-binary = el dictado local no está listo: falta el binario speech ({ $file })
 dictation-missing-model = el dictado local no está listo: falta el modelo ({ $file })
