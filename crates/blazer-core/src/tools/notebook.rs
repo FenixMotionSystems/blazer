@@ -414,6 +414,19 @@ impl Notebook {
     fn has_ids(&self) -> bool {
         self.major == SUPPORTED_MAJOR && self.minor >= 5
     }
+
+    /// Whether the reading can show the notebook's own ids for every cell. A
+    /// 4.5 notebook written by a tool can have cells without one, and then the
+    /// reading says so instead of promising names that are positions.
+    fn every_cell_has_an_id(&self) -> bool {
+        let cells = self.cell_values();
+        !cells.is_empty()
+            && cells.iter().all(|cell| {
+                cell.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+            })
+    }
 }
 
 /// The source of a cell as one string: `source` is a list of lines in what
@@ -520,13 +533,16 @@ impl Notebook {
             "[Notebook: {path} — {total} cells, nbformat {}.{}{window}]",
             self.major, self.minor
         )];
-        blocks.push(if self.has_ids() {
-            "[Cell ids are the notebook's own: pass one to notebook_edit as cell_id.]".to_string()
-        } else {
-            format!(
-                "[No cell ids (nbformat before 4.5): a cell is addressed by its position, cell-1 to cell-{total}.]"
-            )
-        });
+        if total > 0 {
+            blocks.push(if self.every_cell_has_an_id() {
+                "[Cell ids are the notebook's own: pass one to notebook_edit as cell_id.]"
+                    .to_string()
+            } else {
+                format!(
+                    "[No cell ids (nbformat before 4.5): a cell is addressed by its position, cell-1 to cell-{total}.]"
+                )
+            });
+        }
 
         let mut attached = 0usize;
         for index in start..end {
@@ -1330,6 +1346,30 @@ mod tests {
         );
         assert!(
             out.contains("[cell cell-3 · code]\nprint(\"hola\")"),
+            "{out}"
+        );
+    }
+
+    /// A 4.5 notebook written by a tool can carry a cell without an `id`. The
+    /// reading then promises positions, which is what the cell answers to.
+    #[tokio::test]
+    async fn a_4_5_cell_without_an_id_is_named_by_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixto.ipynb");
+        std::fs::write(
+            &path,
+            "{\n \"cells\": [\n  {\n   \"cell_type\": \"markdown\",\n   \"id\": \"con-id\",\n   \"metadata\": {},\n   \"source\": [\n    \"uno\"\n   ]\n  },\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": null,\n   \"metadata\": {},\n   \"outputs\": [],\n   \"source\": [\n    \"dos\"\n   ]\n  }\n ],\n \"metadata\": {},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}",
+        )
+        .unwrap();
+
+        let out = read_notebook(path.to_str().unwrap(), 1, 250).await.unwrap();
+        assert!(out.contains("[cell con-id · markdown]"), "{out}");
+        assert!(
+            out.contains("[cell cell-2 · code]"),
+            "a cell with no id of its own answers to its position: {out}"
+        );
+        assert!(
+            out.contains("a cell is addressed by its position, cell-1 to cell-2"),
             "{out}"
         );
     }
