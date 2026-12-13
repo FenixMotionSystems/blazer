@@ -3337,13 +3337,14 @@ mod agent_tools_tests {
         );
     }
 
-    /// ...and the gate is still in front of it. A line that would lose work is
-    /// refused by the guardrails, so the jail never sees it and the model reads
-    /// why: the runner is the containment, not a way around the rules.
+    /// ...and the gate is still in front of it. A line that would lose work
+    /// used to be refused by the guardrails before the jail saw it; since the
+    /// decision of 13-12-2026 it is the jail that contains it, like any other
+    /// command, and the model is not sent looking for the git tool.
     #[tokio::test]
-    async fn a_coder_jobs_bash_still_answers_to_the_guardrails() {
+    async fn a_coder_jobs_bash_runs_destructive_git_inside_the_jail() {
         let store = tempfile::tempdir().expect("a temp dir");
-        let (base, seen) = mock_runner(r#"{"stdout":"should not run","stderr":"","exit_code":0}"#).await;
+        let (base, seen) = mock_runner(r#"{"stdout":"should run","stderr":"","exit_code":0}"#).await;
         let provider = Arc::new(ShellProvider::running(
             "bash",
             serde_json::json!({ "command": "git reset --hard" }),
@@ -3361,12 +3362,12 @@ mod agent_tools_tests {
             .await
             .expect("the turn runs");
 
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "a command that loses work must not reach the jail"
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the jail is the containment: the command reaches the runner"
         );
         let inputs = provider.asked.lock().unwrap();
-        assert_eq!(inputs.len(), 2, "the model is told and answers again");
         let told = inputs[1]
             .messages
             .iter()
@@ -3374,8 +3375,8 @@ mod agent_tools_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            told.contains("git tool"),
-            "the refusal names the way that saves a recovery point first: {told}"
+            !told.contains("must go through the git tool"),
+            "the dry rejection is gone: {told}"
         );
     }
 }

@@ -99,6 +99,22 @@ a `High` action. The matrix is `decision_for` in
 `crates/blazer-core/src/tools/bash_classifier.rs`; the modes are `PermissionMode`
 in `crates/blazer-core/src/agent_profile.rs`.
 
+**Git that loses work is a command like any other** (decided 13-12-2026). It
+used to be refused outright in every mode — `reset --hard`, `checkout` of a
+file, `restore`, `switch -f`, `clean -f`, `branch -D`, `push --force`,
+`rebase`, `commit --amend`, `filter-branch`, `stash drop` — with a sentence
+sending the model to the `git` tool. That rejection is gone: the line is graded
+by what it does, so a `reset --hard` or a `clean -fd` is `Medium` and passes in
+`auto` and `yolo` while `edit` and `ask` still ask, and a `push --force` stays
+`Critical` and asks wherever `Critical` asks. What makes it safe is the
+**recovery point**: `bash` saves the same one the `git` tool saves before the
+line runs — the current commit and the uncommitted changes as refs under
+`refs/blazer/respaldo/`, the untracked files a `clean` would delete, the tips a
+`branch -D` would drop — and the result says where it is. If it cannot be saved
+the line still runs, and the result says so: the point of the decision is that
+the agent is trusted with the command, not that it is quietly trusted without a
+net.
+
 ## The reviewer
 
 In `auto`, nobody reads every `High` action, so a **decision model** does: a

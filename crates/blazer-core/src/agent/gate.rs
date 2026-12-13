@@ -169,21 +169,14 @@ impl Agent {
     ) -> ToolGate {
         let guard_ctx =
             crate::tools::guardrails::GuardContext::for_workspace(self.workspace_dir.as_deref());
-        let guarded =
-            crate::tools::guardrails::hard_block_reason(tool_type, arguments, &guard_ctx).or_else(
-                || {
-                    // Git that would lose work never runs in the shell, in any
-                    // mode: the git tool saves a recovery point first, and the
-                    // shell does not. It used to be consulted only in YOLO, so
-                    // `auto` ran `git reset --hard` with no backup at all
-                    // (report of lot 102, §5.8).
-                    crate::tools::guardrails::loses_work_in_shell(tool_type, arguments).map(|sub| {
-                        format!(
-                            "`git {sub}` by shell must go through the git tool, which saves a recovery point first. Call the git tool with subcommand \"{sub}\" instead of running it in the shell."
-                        )
-                    })
-                },
-            );
+        // Git that would lose work is NOT refused here any more (decided
+        // 13-12-2026, tanda A1: «quiero pensar que una ia es suficientemente
+        // inteligente para usar esos comandos con responsabilidad»). It is an
+        // ordinary line for the mode: graded by what it does — a `reset`, a
+        // `clean` or a `branch -D` is `Medium`, so `auto` and `yolo` pass and
+        // the modes that ask, ask — and `bash` saves the same recovery point
+        // the git tool saves before it runs (`git_backup::backup_before_shell`).
+        let guarded = crate::tools::guardrails::hard_block_reason(tool_type, arguments, &guard_ctx);
         // The person's own rules (~/.blazer/permissions.json and the project's
         // .blazer/permissions.json). Read on every call so an edit takes effect
         // without restarting anything.

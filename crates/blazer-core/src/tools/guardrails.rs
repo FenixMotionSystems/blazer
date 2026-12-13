@@ -1023,42 +1023,66 @@ fn command_block(
     None
 }
 
-/// Git that would lose work, run through a shell instead of the `git` tool
-/// (which saves a recovery point first): the subcommand, when the call is a
-/// shell and the command is destructive.
-///
-/// Every mode consults this — it used to run only in `yolo`, and `auto` then
-/// ran `git reset --hard` with no recovery point at all (report of lot 102,
-/// §5.8). The design's sentence has no mode in it: `git reset --hard`,
-/// `git clean -fd` and `git push --force` go through the git tool.
-pub fn loses_work_in_shell(tool: &ToolType, args: &serde_json::Value) -> Option<String> {
-    let command = match tool {
-        ToolType::Bash | ToolType::WorkspaceExec => args.get("command"),
-        ToolType::SuperShellSpawn | ToolType::SuperShellWrite => args.get("text"),
-        _ => None,
-    }?;
-    destructive_git_in_shell(command.as_str()?)
+/// A destructive git invocation found in a shell line: the subcommand, its own
+/// arguments, and the folder it acts on when the line names one (`-C dir`, or a
+/// `cd dir` in front of it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellGitCall {
+    pub subcommand: String,
+    pub args: Vec<String>,
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 /// A git operation that can lose work, run through a shell instead of the
-/// `git` tool (which saves a recovery point first). Returns the subcommand.
+/// `git` tool. Returns the subcommand.
+///
+/// Nothing refuses these lines any more (decided 13-12-2026, tanda A1): they
+/// are graded like any other command, and what this finds is what the shell
+/// saves a recovery point for before it runs (see
+/// `git_backup::backup_before_shell`).
 pub fn destructive_git_in_shell(command: &str) -> Option<String> {
+    destructive_git_in_shell_call(command, None).map(|call| call.subcommand)
+}
+
+/// The same search, with what the recovery point needs: the subcommand's own
+/// arguments and the folder the call acts on. `cwd` is the folder the shell
+/// starts in, so `cd repo && git reset --hard` saves the point in `repo`.
+pub fn destructive_git_in_shell_call(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+) -> Option<ShellGitCall> {
+    let mut dir = cwd.map(std::path::Path::to_path_buf);
     for (words, _) in simple_commands(command) {
         let words = strip_prefixes(&words);
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
         let prog = program_name(first);
+        // `cd repo && git reset --hard`: the git that follows acts in `repo`.
+        if matches!(prog, "cd" | "pushd") {
+            if let Some(target) = rest.iter().find(|word| !word.starts_with('-')) {
+                let path = std::path::Path::new(target);
+                dir = Some(if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    dir.clone().unwrap_or_default().join(path)
+                });
+            }
+            continue;
+        }
         if matches!(prog, "bash" | "sh" | "zsh" | "dash" | "fish") {
             if let Some(pos) = rest.iter().position(|a| a == "-c" || a == "-lc") {
-                if let Some(found) = rest.get(pos + 1).and_then(|p| destructive_git_in_shell(p)) {
+                if let Some(found) = rest
+                    .get(pos + 1)
+                    .and_then(|p| destructive_git_in_shell_call(p, dir.as_deref()))
+                {
                     return Some(found);
                 }
             }
             continue;
         }
         if prog == "eval" {
-            if let Some(found) = destructive_git_in_shell(&rest.join(" ")) {
+            if let Some(found) = destructive_git_in_shell_call(&rest.join(" "), dir.as_deref()) {
                 return Some(found);
             }
             continue;
@@ -1068,15 +1092,26 @@ pub fn destructive_git_in_shell(command: &str) -> Option<String> {
         }
         // Skip git's global options (`-C dir`, `-c k=v`, `--no-pager`…).
         let mut i = 0;
+        let mut acts_in = dir.clone();
         while i < rest.len() && rest[i].starts_with('-') {
+            if rest[i] == "-C" {
+                if let Some(target) = rest.get(i + 1) {
+                    acts_in = Some(std::path::PathBuf::from(target));
+                }
+            }
             if matches!(rest[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
                 i += 1;
             }
             i += 1;
         }
         let Some(sub) = rest.get(i) else { continue };
-        if crate::tools::git_backup::destructive_kind(sub, &rest[i + 1..]).is_some() {
-            return Some(sub.clone());
+        let args = rest[i + 1..].to_vec();
+        if crate::tools::git_backup::destructive_kind(sub, &args).is_some() {
+            return Some(ShellGitCall {
+                subcommand: sub.clone(),
+                args,
+                cwd: acts_in,
+            });
         }
     }
     None
@@ -1112,6 +1147,28 @@ mod git_in_shell_tests {
         ] {
             assert!(d(cmd).is_none(), "{cmd}");
         }
+    }
+
+    /// The recovery point has to be saved in the folder the line acts on, so
+    /// the search carries the subcommand's own arguments and that folder: a
+    /// `-C dir`, or a `cd dir &&` in front of the git call.
+    #[test]
+    fn the_found_call_carries_its_arguments_and_folder() {
+        use super::destructive_git_in_shell_call as find;
+        let repo = std::path::Path::new("/home/ana/proyectos/app");
+
+        let call = find("git reset --hard HEAD~2", Some(repo)).expect("a destructive line");
+        assert_eq!(call.subcommand, "reset");
+        assert_eq!(call.args, vec!["--hard", "HEAD~2"]);
+        assert_eq!(call.cwd.as_deref(), Some(repo));
+
+        let call = find("cd proyecto && git clean -fdx", Some(repo)).expect("a destructive line");
+        assert_eq!(call.subcommand, "clean");
+        assert_eq!(call.cwd.as_deref(), Some(repo.join("proyecto").as_path()));
+
+        let call = find("git -C otro restore .", Some(repo)).expect("a destructive line");
+        assert_eq!(call.subcommand, "restore");
+        assert_eq!(call.cwd, Some(std::path::PathBuf::from("otro")));
     }
 }
 

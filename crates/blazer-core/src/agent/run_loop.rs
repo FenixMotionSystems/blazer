@@ -11489,10 +11489,11 @@ pub(crate) mod native_loop_tests {
         assert!(!target.exists());
     }
 
-    /// In YOLO nobody reviews commands, so destructive git through the shell
-    /// (no recovery point) is sent to the git tool instead.
+    /// In YOLO nobody reviews commands, and a destructive git line is not
+    /// refused any more (decision of 13-12-2026): it runs, and the shell saves
+    /// the same recovery point the git tool saves, so the reset can be undone.
     #[tokio::test]
-    async fn yolo_sends_destructive_shell_git_to_the_git_tool() {
+    async fn yolo_runs_destructive_shell_git_and_saves_a_recovery_point() {
         let dir = tempfile::TempDir::new().unwrap();
         let repo = dir.path();
         let git = |args: &[&str]| {
@@ -11548,30 +11549,35 @@ pub(crate) mod native_loop_tests {
 
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "unsaved work\n",
-            "the shell reset must not have run"
+            "v1\n",
+            "the shell reset ran: the line is not refused any more"
         );
-        let mut redirected = false;
+        let mut told_where_its_work_is = false;
         while let Ok(msg) = event_rx.try_recv() {
             if let AgentMessage::ToolCompleted { result, .. } = msg {
-                if result
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("git tool"))
-                {
-                    redirected = true;
+                if result.output.contains("refs/blazer/respaldo") {
+                    told_where_its_work_is = true;
                 }
             }
         }
-        assert!(redirected, "the model must be told to use the git tool");
+        assert!(
+            told_where_its_work_is,
+            "the result says where the recovery point is"
+        );
+        let refs = git(&["for-each-ref", "--format=%(refname)", "refs/blazer/respaldo"])
+            .expect("git runs");
+        let refs = String::from_utf8_lossy(&refs.stdout);
+        assert!(
+            refs.contains("refs/blazer/respaldo/"),
+            "the recovery point is a real ref: {refs}"
+        );
     }
 
-    /// The same in `auto`: the check that sends destructive shell git to the
-    /// git tool used to run only in `yolo`, so `auto` — «aprueba lo alto, lo
-    /// mira el revisor» — ran `git reset --hard` with no recovery point at all
-    /// (report of lot 102, §5.8). The design's sentence has no mode in it.
+    /// The same in `auto`: the daily mode is where `git reset --hard` and
+    /// `git checkout -- fichero` happen, so the line runs there too and the
+    /// recovery point is what makes it safe to run.
     #[tokio::test]
-    async fn auto_sends_destructive_shell_git_to_the_git_tool_too() {
+    async fn auto_runs_destructive_shell_git_and_saves_a_recovery_point() {
         let dir = tempfile::TempDir::new().unwrap();
         let repo = dir.path();
         let git = |args: &[&str]| {
@@ -11627,22 +11633,21 @@ pub(crate) mod native_loop_tests {
 
         assert_eq!(
             std::fs::read_to_string(repo.join("a.txt")).unwrap(),
-            "unsaved work\n",
-            "the shell reset must not have run in auto either"
+            "v1\n",
+            "the shell reset ran in auto: it is the daily mode and the line is not refused"
         );
-        let mut redirected = false;
+        let mut told_where_its_work_is = false;
         while let Ok(msg) = event_rx.try_recv() {
             if let AgentMessage::ToolCompleted { result, .. } = msg {
-                if result
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("git tool"))
-                {
-                    redirected = true;
+                if result.output.contains("refs/blazer/respaldo") {
+                    told_where_its_work_is = true;
                 }
             }
         }
-        assert!(redirected, "the model must be told to use the git tool");
+        assert!(
+            told_where_its_work_is,
+            "the result says where the recovery point is"
+        );
     }
 
     /// Subagents auto-approve what reaches them; the guardrails must stop the
