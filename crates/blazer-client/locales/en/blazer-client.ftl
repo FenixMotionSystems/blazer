@@ -1294,6 +1294,7 @@ browser-choose-saved-missing-driver = Browser chosen: { $name } ({ $id }), but {
 browser-choose-save-failed = Could not save the browser choice: { $error }
 browser-choose-unknown = No detected browser is «{ $id }».\n{ $list }
 browser-row-chosen =   · { $name } ({ $id }) — { $transport } · chosen
+browser-row-chosen-missing-driver =   · { $name } ({ $id }) — { $transport } · chosen · missing { $driver }
 browser-row-ready =   · { $name } ({ $id }) — { $transport } · ready
 browser-row-missing-driver =   · { $name } ({ $id }) — { $transport } · missing { $driver }
 

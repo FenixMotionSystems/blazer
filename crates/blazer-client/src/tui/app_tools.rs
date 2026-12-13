@@ -309,7 +309,11 @@ fn browser_rows_summary(
         .map(|row| {
             let transport = blazer_core::tools::browser::transport_label(row.protocol);
             let key = if Some(row.id) == chosen {
-                "browser-row-chosen"
+                if row.usable() {
+                    "browser-row-chosen"
+                } else {
+                    "browser-row-chosen-missing-driver"
+                }
             } else if !row.usable() {
                 "browser-row-missing-driver"
             } else {
