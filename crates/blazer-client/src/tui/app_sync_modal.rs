@@ -96,15 +96,9 @@ impl SyncModal {
     /// The fast form has no target, no diff and no category to show — the
     /// folder came with the command and the bundle is already in hand — so the
     /// modal holds only the pending pull and opens on its question screen.
-    pub fn asking(slug: String, bytes: Vec<u8>, collisions: Vec<String>) -> Self {
+    pub fn asking(pending: PendingPull) -> Self {
         let mut modal = Self::new_without_a_target();
-        modal.pending_pull = Some(PendingPull {
-            slug,
-            bytes,
-            collisions,
-            // The first row is «pisar», and nothing is written until Enter.
-            choice: 0,
-        });
+        modal.pending_pull = Some(pending);
         modal.screen = SyncScreen::Overwrite;
         modal
     }
@@ -490,26 +484,25 @@ impl super::App {
             self.finish_pull(slug, dir, &bytes, &[]);
             return;
         }
+        let pending = PendingPull {
+            slug: slug.to_string(),
+            bytes,
+            collisions,
+            // The first row is «pisar», and nothing is written until Enter.
+            choice: 0,
+        };
         // The question, in place. `/sync`'s own pull already has a modal on
         // screen and fills it; the fast form has none, and one opens just for
         // this — sending the person to `/sync` after the command had already
         // refused was the command not doing what it says (lote 221).
-        if !matches!(self.modal, Some(super::modals::AppModal::Sync(_))) {
-            self.modal = Some(super::modals::AppModal::Sync(SyncModal::asking(
-                slug.to_string(),
-                bytes.clone(),
-                collisions.clone(),
-            )));
-            return;
-        }
-        if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
-            modal.pending_pull = Some(PendingPull {
-                slug: slug.to_string(),
-                bytes,
-                collisions,
-                choice: 0,
-            });
-            modal.screen = SyncScreen::Overwrite;
+        match self.modal.as_mut() {
+            Some(super::modals::AppModal::Sync(modal)) => {
+                modal.pending_pull = Some(pending);
+                modal.screen = SyncScreen::Overwrite;
+            }
+            _ => {
+                self.modal = Some(super::modals::AppModal::Sync(SyncModal::asking(pending)));
+            }
         }
     }
 
@@ -1527,9 +1520,12 @@ mod tests {
     fn the_question_offers_the_three_answers_in_a_ring() {
         let mut app = super::super::App::default();
         app.modal = Some(super::super::modals::AppModal::Sync(SyncModal::asking(
-            "simracing".to_string(),
-            Vec::new(),
-            vec!["sess-a".to_string()],
+            PendingPull {
+                slug: "simracing".to_string(),
+                bytes: Vec::new(),
+                collisions: vec!["sess-a".to_string()],
+                choice: 0,
+            },
         )));
 
         let choice = |app: &super::super::App| match app.modal.as_ref() {
