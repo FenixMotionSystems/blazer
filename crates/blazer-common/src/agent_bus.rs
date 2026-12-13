@@ -536,7 +536,9 @@ pub struct ChildSummary {
     pub name: String,
     /// La etiqueta del encargo, cuando el coordinador puso nombre propio al
     /// trabajo: se lee al lado de `name` — «Vega · persistencia» (lote 226).
-    #[serde(default)]
+    /// Sólo viaja cuando la hay: la línea acordada con las otras superficies no
+    /// cambia por un miembro sin etiqueta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub session_id: String,
     pub agent_type: String,
