@@ -1257,8 +1257,8 @@ pub struct App {
     /// `/take` between two windows of this machine (D2): the request this
     /// window left, and the request it has to answer. See [`app_local_take`].
     pub(crate) local_take: app_local_take::LocalTake,
-    /// What the top bar paints — `[ui.bar] spend`, `branch` — and the branch the
-    /// background read last found. The header reads this and never a repository:
+    /// What the bars paint — `[ui.bar] spend`, `branch` — and the branch the
+    /// background read last found. The render reads this and never a repository:
     /// see [`app_bar`].
     pub(crate) bar: app_bar::Bar,
 }
@@ -1561,7 +1561,7 @@ impl App {
         if let Ok(path) = Self::client_config_path_for_write() {
             app.connection_snapshot = Self::connection_snapshot_at(&path);
         }
-        // Which figures the top bar paints (`[ui.bar]`). Read once here so the
+        // Which figures the screen paints (`[ui.bar]`). Read once here so the
         // very first frame is the bar the file asks for; the loop re-reads it
         // every two seconds after this.
         app.load_bar_prefs();

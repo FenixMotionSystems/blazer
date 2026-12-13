@@ -1,15 +1,14 @@
-//! `[ui.bar]` — what the bar paints, and the two figures on it that have to be
-//! asked for (lotes 135e and 135g).
-//!
-//! The bar already showed what a conversation has cost. This adds the branch of
-//! the folder on the status bar at the bottom, with how far it is from the one
-//! it tracks (`⎇ main ↑2 ↓1`), and one switch per figure, so somebody who does
-//! not want either on screen can say so:
+//! `[ui.bar]` — what the bar paints, and the two figures that have to be
+//! asked for (lotes 135e and 135g; the branch moved under the composer and
+//! turned on by default on 13-12). The top bar shows what a conversation has
+//! cost; the line under the composer shows the branch of the folder, with how
+//! far it is from the one it tracks (`⎇ main ↑2 ↓1`). One switch per figure, so
+//! somebody who does not want either on screen can say so:
 //!
 //! ```toml
 //! [ui.bar]
 //! spend = false
-//! branch = true
+//! branch = false
 //! ```
 //!
 //! Two rules shape the module:
@@ -20,10 +19,11 @@
 //!   and the render only ever prints what that task left in [`Bar`]. With no
 //!   runtime (a test, an embedder) nothing is read at all and the rest of the
 //!   bar is unaffected.
-//! - **Absent changes nothing.** A file that never mentions `[ui.bar]` gets the
-//!   bar this TUI already had — the money in, the branch out — and a file that
-//!   cannot be read or parsed keeps whatever the bar was showing, the way the
-//!   server keeps the last `providers.json` instead of falling back to defaults.
+//! - **Absent changes nothing.** A file that never mentions `[ui.bar]` gets
+//!   both figures — the money on the top bar, the branch under the composer —
+//!   and a file that cannot be read or parsed keeps whatever the bar was
+//!   showing, the way the server keeps the last `providers.json` instead of
+//!   falling back to defaults.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,8 +52,9 @@ pub(crate) struct BarPrefs {
     /// What this conversation has spent, in the header. On unless a file says
     /// otherwise: it is what the bar has always shown.
     pub spend: bool,
-    /// The git branch of the folder, beside its path. Off unless asked: it costs
-    /// a process and narrow terminals are narrow.
+    /// The git branch of the folder, under the composer. On unless a file says
+    /// otherwise: «rama abajo, que hay hueco ahí» (13-12). The line under the
+    /// box has the room, and the branch is where the person is typing.
     pub branch: bool,
 }
 
@@ -61,22 +62,22 @@ impl Default for BarPrefs {
     fn default() -> Self {
         Self {
             spend: true,
-            branch: false,
+            branch: true,
         }
     }
 }
 
 impl BarPrefs {
     /// What a parsed `client.toml` says. Absent table, absent key, or a value
-    /// this build does not understand: the bar of today, so installing this
-    /// version does not rearrange anybody's header.
+    /// this build does not understand: the bar of the factory, so installing
+    /// this version does not rearrange anybody's screen.
     pub(crate) fn of(config: &BlazerClientToml) -> Self {
         let Some(bar) = config.ui.as_ref().and_then(|ui| ui.bar.as_ref()) else {
             return Self::default();
         };
         Self {
             spend: bar.spend.unwrap_or(true),
-            branch: bar.branch.unwrap_or(false),
+            branch: bar.branch.unwrap_or(true),
         }
     }
 
@@ -141,7 +142,7 @@ pub(crate) fn parse_deltas(text: &str) -> Option<BranchDeltas> {
     Some(BranchDeltas { ahead, behind })
 }
 
-/// The label the status bar may paint in `room` columns: the branch with its
+/// The label the mode line may paint in `room` columns: the branch with its
 /// figures when the whole thing fits, the branch alone when only that does, and
 /// nothing when not even that. A trimmed branch name reads as another branch,
 /// which is worse than no branch at all.
@@ -173,7 +174,7 @@ pub(crate) struct Bar {
 }
 
 impl Bar {
-    /// The branch the status bar may paint, cut to `room` columns. One place, so
+    /// The branch the mode line may paint, cut to `room` columns. One place, so
     /// "off in the file" cannot be remembered by the render and forgotten by the
     /// next reader.
     pub(crate) fn branch_label(&self, room: usize) -> Option<String> {
@@ -306,23 +307,26 @@ mod tests {
     }
 
     /// The bar somebody already has, and the two switches that change it. A
-    /// file that says nothing must be the bar of today: this lot may not
-    /// rearrange anybody's header by being installed.
+    /// file that says nothing must show the branch: it moved under the composer
+    /// (13-12, «rama abajo, que hay hueco ahí»), and the money keeps its place.
     #[test]
     fn absent_means_the_bar_we_already_had() {
         let untouched = BarPrefs::of(&parsed("[connection]\nmode = \"direct\"\n"));
         assert!(untouched.spend, "the spend is on without a file saying so");
-        assert!(!untouched.branch, "and no branch without `branch = true`");
+        assert!(
+            untouched.branch,
+            "the branch is on without a file saying so: it rides the mode line now"
+        );
 
-        let asked = BarPrefs::of(&parsed("[ui.bar]\nspend = false\nbranch = true\n"));
+        let asked = BarPrefs::of(&parsed("[ui.bar]\nspend = false\nbranch = false\n"));
         assert!(!asked.spend, "`spend = false` takes the money out");
-        assert!(asked.branch, "`branch = true` asks for the branch");
+        assert!(!asked.branch, "`branch = false` takes the branch out");
 
         // One key alone leaves the other where it was: the table is not a pair
         // that has to be written whole.
-        let half = BarPrefs::of(&parsed("[ui.bar]\nbranch = true\n"));
+        let half = BarPrefs::of(&parsed("[ui.bar]\nbranch = false\n"));
         assert!(half.spend, "no `spend`, so the money stays");
-        assert!(half.branch);
+        assert!(!half.branch);
 
         // A key this build does not know is kept: `save_client_toml`
         // re-serialises the whole file whenever any other setting is saved, so
@@ -462,15 +466,20 @@ mod tests {
             "no room for the name: nothing, never `⎇ mai`"
         );
         // The switch is the file's, and it comes before the width: a bar that
-        // was never asked for a branch paints none, however much room it has.
+        // was told not to paint a branch paints none, however much room it has.
         let mut bar = Bar {
             branch: Some("main".to_string()),
             deltas,
             ..Default::default()
         };
-        assert_eq!(bar.branch_label(80), None, "`branch` is off by default");
+        assert_eq!(
+            bar.branch_label(80),
+            Some("⎇ main ↑2 ↓1".to_string()),
+            "on by default since the branch moved under the composer (13-12)"
+        );
+        bar.prefs.branch = false;
+        assert_eq!(bar.branch_label(80), None, "`branch = false` paints nothing");
         bar.prefs.branch = true;
-        assert_eq!(bar.branch_label(80).as_deref(), Some("⎇ main ↑2 ↓1"));
         bar.branch = None;
         assert_eq!(bar.branch_label(80), None, "nothing read, nothing painted");
     }
@@ -509,13 +518,13 @@ mod tests {
     fn the_tick_reads_the_resolved_file_and_spawns_nothing_without_a_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("blazer-client.toml");
-        std::fs::write(&path, "[ui.bar]\nbranch = true\n").expect("the fixture");
+        std::fs::write(&path, "[ui.bar]\nbranch = false\n").expect("the fixture");
         let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
 
         let mut app = App::default();
         assert!(app.tick_bar_task(), "the switch is news: ask for a repaint");
         assert!(
-            app.bar.prefs.branch,
+            !app.bar.prefs.branch,
             "read from the file the resolver named"
         );
         assert_eq!(

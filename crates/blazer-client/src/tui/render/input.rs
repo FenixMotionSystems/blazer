@@ -481,7 +481,10 @@ pub fn render_mode_line(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         area.width.saturating_sub(2),
         area.height.min(1),
     );
-    f.render_widget(Paragraph::new(mode_line(app, theme)), row);
+    f.render_widget(
+        Paragraph::new(mode_line(app, theme, row.width as usize)),
+        row,
+    );
 }
 
 /// The same line riding the composer's bottom border, for a terminal with no
@@ -497,13 +500,24 @@ pub fn render_mode_line_on_the_border(f: &mut Frame, input_area: Rect, app: &App
         input_area.width.saturating_sub(2),
         1,
     );
-    f.render_widget(Paragraph::new(mode_line(app, theme)), row);
+    f.render_widget(
+        Paragraph::new(mode_line(app, theme, row.width as usize)),
+        row,
+    );
 }
 
-/// `✍ edit  (Shift+Tab para cambiar)` — the mode in the colour the top bar gives
-/// it, and the key that changes it. One line, both halves, always together: a
-/// mode nobody knows how to change is a mode you are stuck in.
-fn mode_line(app: &App, theme: &Theme) -> Line<'static> {
+/// The columns the mode text and the branch keep between them, so the branch
+/// never lands flush against the hint however wide the terminal is.
+const BRANCH_GAP_COLUMNS: usize = 2;
+
+/// `✍ edit  (Shift+Tab para cambiar)  ·  ⎇ main ↑2 ↓1` — the mode in the colour
+/// the top bar gives it, the key that changes it, and the branch of the folder
+/// at the right end (13-12, «rama abajo, que hay hueco ahí»). One line, both
+/// halves, always together: a mode nobody knows how to change is a mode you are
+/// stuck in. When the row runs out the branch is the one that gives way —
+/// figures first, then the whole name — and the mode never gives up a column.
+fn mode_line(app: &App, theme: &Theme, width: usize) -> Line<'static> {
+    let mut spans: Vec<Span<'static>>;
     // Inside the margin the line says the one thing that matters there: that
     // this is a copy, and the key that goes back and throws it away. While it
     // answers, it also says who is waiting — with a local model the margin
@@ -517,24 +531,40 @@ fn mode_line(app: &App, theme: &Theme) -> Line<'static> {
         } else {
             "btw-mode-line"
         };
-        return Line::from(Span::styled(
+        spans = vec![Span::styled(
             crate::tui::i18n::t_simple(&app.lang, key).to_string(),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
-        ));
+        )];
+    } else {
+        let (label, colour) = crate::tui::chrome::mode_label_and_color(app, theme);
+        spans = vec![
+            Span::styled(
+                label.into_owned(),
+                Style::default().fg(colour).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}", tr!(app, "mode-line-hint")),
+                Style::default().fg(theme.fg_dim),
+            ),
+        ];
     }
-    let (label, colour) = crate::tui::chrome::mode_label_and_color(app, theme);
-    Line::from(vec![
-        Span::styled(
-            label.into_owned(),
-            Style::default().fg(colour).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {}", tr!(app, "mode-line-hint")),
-            Style::default().fg(theme.fg_dim),
-        ),
-    ])
+    // The branch takes the columns the mode leaves, never the other way round:
+    // it moved here because this line had the room (13-12).
+    let used = spans
+        .iter()
+        .map(|span| span.content.width())
+        .sum::<usize>();
+    let room = width.saturating_sub(used + BRANCH_GAP_COLUMNS);
+    if let Some(label) = app.bar.branch_label(room) {
+        let gap = width
+            .saturating_sub(used + label.width())
+            .max(BRANCH_GAP_COLUMNS);
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(label, Style::default().fg(theme.fg_dim)));
+    }
+    Line::from(spans)
 }
 
 /// Icon for an attachment chip, decided by MIME type: audio and video ride the

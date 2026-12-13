@@ -385,21 +385,22 @@ pub struct BlazerClientTomlUi {
     pub extra: BTreeMap<String, toml::Value>,
 }
 
-/// `[ui.bar]` — what the top bar paints (lote 135e).
+/// `[ui.bar]` — the two figures the screen paints (lote 135e; the branch moved
+/// under the composer and turned on by default on 13-12).
 ///
-/// The bar shows what a conversation has spent and, on request, the git branch
-/// of the folder it is working on:
+/// The top bar shows what a conversation has spent, and the line under the
+/// composer shows the git branch of the folder it is working on:
 ///
 /// ```toml
 /// [ui.bar]
 /// spend = false
-/// branch = true
+/// branch = false
 /// ```
 ///
 /// Both are taste about the person's own screen, so they live with the other
 /// `[ui]` preferences and nothing on the server reads them. Absent is not a
-/// third value: it is today's bar (`spend` on, `branch` off), so an upgrade
-/// never rearranges a header somebody already likes.
+/// third value: it is the bar of the factory (`spend` on, `branch` on), so an
+/// upgrade never rearranges a screen somebody already likes.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct BlazerClientTomlBar {
     /// `spend = false` takes what this conversation has cost out of the bar. The
