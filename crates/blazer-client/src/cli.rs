@@ -18,7 +18,13 @@ use crate::tui::utils::BLAZER_LOGO;
 pub enum Cli {
     /// Open the interactive interface. The default, and what every invocation
     /// that existed before this module still resolves to.
-    Tui,
+    Tui {
+        /// `blazer --browser`: the sessions this process starts open the
+        /// agent's browser, as `/tools browser` does inside (lote 222).
+        browser: bool,
+        /// `blazer --computer-use`: the same for the mouse-and-screen door.
+        computer_use: bool,
+    },
     Version,
     Help,
     /// `blazer <comando> --help`: the page for THAT command, not the general
@@ -158,7 +164,7 @@ pub struct ParseError {
 /// `wl-copy` and friends. None of those ever reach this function, which is why
 /// they are absent here and must stay absent: adding them would make
 /// `blazer --format json` look like a valid way to start the program.
-const TUI_FLAGS_WITHOUT_VALUE: &[&str] = &["--demo"];
+const TUI_FLAGS_WITHOUT_VALUE: &[&str] = &["--demo", "--browser", "--computer-use"];
 const TUI_FLAGS_WITH_VALUE: &[&str] = &["--resume", "--lang"];
 
 /// Read the command line.
@@ -241,7 +247,12 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
         index += 1;
     }
 
-    Ok(Cli::Tui)
+    // The two doors of lote 222: they open for the sessions this process
+    // starts, never for the ones that arrive by another road.
+    Ok(Cli::Tui {
+        browser: args.iter().any(|arg| *arg == "--browser"),
+        computer_use: args.iter().any(|arg| *arg == "--computer-use"),
+    })
 }
 
 /// Flags whose next token is their value, so `--cwd -h` names a folder called
@@ -298,6 +309,12 @@ fn take_value<'a>(args: &[&'a str], index: &mut usize, flag: &str) -> Result<&'a
     })
 }
 
+/// The tools `blazer run` can switch on for its agent, by the name `/tools`
+/// uses in the TUI. The same list the host accepts
+/// ([`crate::host::AGENT_OPENABLE_TOOLS`]); a list of its own is how the two
+/// surfaces drift into refusing what the other one opens.
+const OPENABLE_RUN_TOOLS: &[&str] = &["script", "browser", "computer-use"];
+
 fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
     let mut options = RunOptions {
         output: "text".into(),
@@ -341,13 +358,28 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
             }
             "--wait-replies" => options.wait_replies = true,
             "--no-coauthor" => options.no_coauthor = true,
+            "--browser" | "--computer-use" => {
+                // The two doors of lote 222, as their own flags: they travel
+                // the same `tools` list code mode does, which is the list the
+                // host opens.
+                let door = if args[index] == "--browser" {
+                    "browser"
+                } else {
+                    "computer-use"
+                };
+                if !options.tools.iter().any(|known| known == door) {
+                    options.tools.push(door.to_string());
+                }
+                index += 1;
+            }
             "--tools" => {
                 for tool in take_value(args, &mut index, "--tools")?.split(',') {
                     let tool = tool.trim();
-                    if tool != "script" {
+                    if !OPENABLE_RUN_TOOLS.contains(&tool) {
                         return Err(ParseError {
                             message: format!(
-                                "herramienta desconocida «{tool}»: `--tools` solo enciende `script`."
+                                "herramienta desconocida «{tool}»: `--tools` solo enciende {}.",
+                                OPENABLE_RUN_TOOLS.join(", ")
                             ),
                         });
                     }
@@ -822,6 +854,14 @@ pub fn help_text() -> String {
         ("--resume <id>", "Reabre una sesión guardada."),
         ("--lang <es|en>", "Fuerza el idioma."),
         ("--demo", "Modo demostración."),
+        (
+            "--browser",
+            "Las sesiones de esta arranque abren con el navegador del agente.",
+        ),
+        (
+            "--computer-use",
+            "Las sesiones de esta arranque abren con el ratón y la pantalla.",
+        ),
     ] {
         let _ = writeln!(out, "  {:<16} {}", paint.brand(flag), description);
     }
@@ -869,8 +909,16 @@ pub fn command_help(topic: &str) -> String {
                     "Sus commits no llevan la firma de Blazer como coautor.",
                 ),
                 (
-                    "--tools script",
-                    "Enciende code mode para este agente, como `/tools script` en la TUI.",
+                    "--browser",
+                    "Enciende el navegador del agente para este agente, como `/tools browser` en la TUI.",
+                ),
+                (
+                    "--computer-use",
+                    "Enciende el ratón y la pantalla, como `/tools computer-use` en la TUI.",
+                ),
+                (
+                    "--tools script|browser|computer-use",
+                    "Las enciende para este agente, como `/tools` en la TUI.",
                 ),
                 ("-h, --help", "Esta ayuda."),
             ],
@@ -1106,7 +1154,13 @@ mod tests {
 
     #[test]
     fn no_arguments_opens_the_interface() {
-        assert_eq!(parse::<&str>(&[]), Ok(Cli::Tui));
+        assert_eq!(
+            parse::<&str>(&[]),
+            Ok(Cli::Tui {
+                browser: false,
+                computer_use: false
+            })
+        );
     }
 
     #[test]
@@ -1155,6 +1209,73 @@ mod tests {
         let error = parse(&["run", "arregla", "--tools", "navegador"]).expect_err("refused");
         assert!(error.message.contains("«navegador»"), "{:?}", error);
         assert!(command_help("run").contains("--tools script"));
+    }
+
+    /// Lote 222, punto 7: `--browser` and `--computer-use` return, and they
+    /// open that door for the sessions this process starts — the TUI's and a
+    /// headless `run`'s, as `/tools` does inside.
+    #[test]
+    fn the_tui_flags_open_the_doors_of_the_sessions_it_starts() {
+        match parse(&["--browser"]) {
+            Ok(Cli::Tui {
+                browser,
+                computer_use,
+            }) => {
+                assert!(browser, "the flag says so");
+                assert!(!computer_use, "the other door stays shut");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&["--computer-use"]) {
+            Ok(Cli::Tui {
+                browser,
+                computer_use,
+            }) => {
+                assert!(computer_use);
+                assert!(!browser);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&["--browser", "--computer-use", "--lang", "en"]) {
+            Ok(Cli::Tui {
+                browser,
+                computer_use,
+            }) => {
+                assert!(browser && computer_use, "both doors, other flags intact");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(help_text().contains("--browser"), "the help lists the flag");
+        assert!(
+            help_text().contains("--computer-use"),
+            "the help lists the other flag"
+        );
+    }
+
+    /// `blazer run` gets the same two doors, as flags and by name in `--tools`.
+    #[test]
+    fn run_takes_the_two_doors_too() {
+        match parse(&["run", "arregla", "--browser"]) {
+            Ok(Cli::Run(options)) => {
+                assert_eq!(options.tools, vec!["browser".to_string()])
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&["run", "arregla", "--computer-use"]) {
+            Ok(Cli::Run(options)) => {
+                assert_eq!(options.tools, vec!["computer-use".to_string()])
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&["run", "arregla", "--tools", "browser,computer-use"]) {
+            Ok(Cli::Run(options)) => {
+                assert_eq!(
+                    options.tools,
+                    vec!["browser".to_string(), "computer-use".to_string()]
+                )
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     /// `--connection` says where the model call goes, and a value nobody knows
@@ -1299,17 +1420,27 @@ mod tests {
 
     #[test]
     fn the_flags_the_interface_takes_still_open_the_interface() {
-        assert_eq!(parse(&["--demo"]), Ok(Cli::Tui));
-        assert_eq!(parse(&["--resume", "abc-123"]), Ok(Cli::Tui));
-        assert_eq!(parse(&["--lang", "es"]), Ok(Cli::Tui));
-        assert_eq!(parse(&["--demo", "--resume", "x"]), Ok(Cli::Tui));
+        let closed = |browser, computer_use| Ok(Cli::Tui {
+            browser,
+            computer_use,
+        });
+        assert_eq!(parse(&["--demo"]), closed(false, false));
+        assert_eq!(parse(&["--resume", "abc-123"]), closed(false, false));
+        assert_eq!(parse(&["--lang", "es"]), closed(false, false));
+        assert_eq!(parse(&["--demo", "--resume", "x"]), closed(false, false));
     }
 
     #[test]
     fn a_flags_value_is_not_mistaken_for_a_command() {
         // `--resume version` must resume a session called "version", not print
         // the version and exit.
-        assert_eq!(parse(&["--resume", "version"]), Ok(Cli::Tui));
+        assert_eq!(
+            parse(&["--resume", "version"]),
+            Ok(Cli::Tui {
+                browser: false,
+                computer_use: false
+            })
+        );
     }
 
     #[test]

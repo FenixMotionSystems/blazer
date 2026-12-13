@@ -123,8 +123,18 @@ async fn main() -> Result<()> {
     // that far, failing with ENXIO instead. Everything below this block is the
     // interactive path and only the interactive path.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // The doors `blazer --browser` and `--computer-use` open for the sessions
+    // this process starts (lote 222). Only the TUI arm reads them; every other
+    // arm returns below.
+    let mut startup_tools = blazer_core::tools::SessionTools::CLOSED;
     match cli::parse(&argv) {
-        Ok(cli::Cli::Tui) => {}
+        Ok(cli::Cli::Tui {
+            browser,
+            computer_use,
+        }) => {
+            startup_tools.browser = browser;
+            startup_tools.computer_use = computer_use;
+        }
         Ok(cli::Cli::Version) => {
             print!("{}", cli::version_text());
             return Ok(());
@@ -357,6 +367,7 @@ async fn main() -> Result<()> {
             &mut terminal,
             resume_session_id,
             keyboard_enhancement_supported,
+            startup_tools,
         )
         .await
     };

@@ -1261,6 +1261,11 @@ pub struct App {
     /// background read last found. The render reads this and never a repository:
     /// see [`app_bar`].
     pub(crate) bar: app_bar::Bar,
+    /// The doors `blazer --browser` and `--computer-use` asked for (lote 222).
+    /// The sessions THIS process starts open with them; a session that arrives
+    /// by another road (a copy, a take) keeps what it was given. Inside, `/tools`
+    /// is still the one that flips a session's own switches.
+    pub(crate) startup_tools: blazer_core::tools::SessionTools,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -1363,6 +1368,10 @@ impl Default for App {
             // `[ui.bar]` sits in this repo. `App::new` reads it (see
             // `load_bar_prefs`), and the loop keeps it fresh every two seconds.
             bar: Default::default(),
+            // `blazer --browser` and friends: nothing asked, nothing open. The
+            // caller (`run_app`) applies what the command line said right
+            // after `App::new`, so the very first frame paints the doors.
+            startup_tools: blazer_core::tools::SessionTools::CLOSED,
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
             ledger_sync: Default::default(),
@@ -1782,9 +1791,24 @@ impl App {
             .unwrap_or_else(|| "Blazer".to_string())
     }
 
+    /// What `blazer --browser` and `blazer --computer-use` asked for (lote
+    /// 222): the sessions this process starts open with these doors. Called
+    /// once, right after `App::new`, before the first frame; the sessions that
+    /// exist by then are the ones this process started.
+    pub(crate) fn open_startup_tools(&mut self, tools: blazer_core::tools::SessionTools) {
+        self.startup_tools = tools;
+        for session in self.sessions.values_mut() {
+            session.session_tools = tools;
+        }
+    }
+
     pub(crate) fn new_session(&mut self) {
         let id = uuid::Uuid::new_v4().to_string();
         let mut state = session_state::TuiSessionState::new(id.clone());
+        // The doors the command line asked for follow into every conversation
+        // this process starts (lote 222); the mode and the pair above are the
+        // only things a new session inherits of its own.
+        state.session_tools = self.startup_tools;
         let default_pair = self.default_session_pair();
         let (focused_pair, focused_pending) = match self.active_session() {
             Some(session) => (
@@ -4397,6 +4421,42 @@ mod is_agent_busy_tests {
     /// The queue belongs to the session it was queued in: reading another
     /// session's queue says nothing about it, and switching back finds it
     /// waiting (03-12, the old app-wide queue that «se venía conmigo» is gone).
+    /// Lote 222, punto 7: `blazer --browser` (and `--computer-use`) open that
+    /// door for the sessions this process starts. The first one, the ones the
+    /// person opens later, and nobody else's — a taken or forked session keeps
+    /// the switches it was saved with.
+    #[test]
+    fn the_startup_flags_open_the_doors_of_the_sessions_it_starts() {
+        let mut app = App::default();
+        let mut startup = blazer_core::tools::SessionTools::CLOSED;
+        startup.browser = true;
+        startup.computer_use = true;
+        app.open_startup_tools(startup);
+
+        let first = app.active_session().expect("the session that starts");
+        assert!(
+            first.session_tools.browser && first.session_tools.computer_use,
+            "the starting session carries the doors the command line asked for"
+        );
+
+        // A new session of the same process starts with them too.
+        let before = app.active_session_id.clone();
+        app.new_session();
+        assert_ne!(app.active_session_id, before);
+        let fresh = app.active_session().expect("the new session");
+        assert!(fresh.session_tools.browser && fresh.session_tools.computer_use);
+
+        // A session that arrives by its own road (a copy, a take) does not
+        // inherit a process-level switch: it keeps what it was given.
+        let mut visitor =
+            crate::tui::session_state::TuiSessionState::new("visitante".to_string());
+        assert!(
+            !visitor.session_tools.browser && !visitor.session_tools.computer_use,
+            "a session nobody gave the flags to starts closed, as always"
+        );
+        let _ = visitor;
+    }
+
     #[test]
     fn the_queue_belongs_to_the_session_it_was_queued_in() {
         let mut app = App::default();

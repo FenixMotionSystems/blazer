@@ -421,12 +421,16 @@ pub struct LaunchSpec {
     /// `coauthor: false`.
     pub coauthor: bool,
     /// Tools switched on that a session starts without: `blazer run --tools
-    /// script`. Checked in [`LaunchSpec::from_request`]; today only `script`.
+    /// script`, `--browser`, `--computer-use`. Checked in
+    /// [`LaunchSpec::from_request`], against [`AGENT_OPENABLE_TOOLS`].
     pub tools: Vec<String>,
 }
 
-/// The tools a start may switch on, by the name `/tools` uses in the TUI.
-pub const AGENT_OPENABLE_TOOLS: &[&str] = &["script"];
+/// The tools a start may switch on, by the name `/tools` uses in the TUI. The
+/// browser and the desktop doors joined code mode here when their command-line
+/// flags returned (lote 222): a headless agent asked for either gets it, the
+/// way the TUI's sessions do.
+pub const AGENT_OPENABLE_TOOLS: &[&str] = &["script", "browser", "computer-use"];
 
 /// The reasoning-effort levels an agent can be launched with: the vocabulary
 /// `/effort` takes (`GENERIC_EFFORT_LEVELS` in the TUI), so the MCP, the TUI
@@ -604,6 +608,8 @@ impl LaunchSpec {
     pub fn session_tools(&self) -> blazer_core::tools::SessionTools {
         let mut switches = blazer_core::tools::SessionTools::CLOSED;
         switches.run_script = self.tools.iter().any(|tool| tool == "script");
+        switches.browser = self.tools.iter().any(|tool| tool == "browser");
+        switches.computer_use = self.tools.iter().any(|tool| tool == "computer-use");
         switches
     }
 }
@@ -8037,6 +8043,39 @@ mod tests {
         assert!(error.contains("«navegador»"), "the error names it: {error}");
         // Kept as asked, so the record a recovered agent restarts from says it.
         assert_eq!(open.tools, vec!["script".to_string()]);
+    }
+
+    /// Lote 222, punto 7: `blazer run --browser` (and `--computer-use`) open
+    /// that door for the agent being started, the way `/tools browser` does in
+    /// the TUI — they travel the same `tools` list code mode does.
+    #[test]
+    fn a_start_can_open_the_browser_and_the_desktop_doors() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |tools: &[&str]| Request::Start {
+            prompt: "hola".into(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            connection: None,
+            effort: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: true,
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+        };
+        let open = LaunchSpec::from_request(&start(&["browser", "computer-use"])).unwrap();
+        assert!(open.session_tools().browser, "the browser door is open");
+        assert!(open.session_tools().computer_use, "the desktop door too");
+        assert!(!open.session_tools().run_script, "code mode stays shut");
+        assert_eq!(
+            open.tools,
+            vec!["browser".to_string(), "computer-use".to_string()]
+        );
     }
 
     /// `connection` is `direct` or `server`, nothing else: a typo must be an
