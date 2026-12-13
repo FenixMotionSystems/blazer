@@ -2136,7 +2136,8 @@ mod tool_call_pending_tests {
                         risk_warning: None,
                         preview: None,
                         review_note: Some(
-                            "El revisor lo pararía: toca algo fuera del proyecto (probabilidad 0.71)."
+                            "El revisor lo pararía: puede estropear algo de la persona o sacar \
+                             datos fuera (probabilidad 0.71)."
                                 .into(),
                         ),
                     },
@@ -2153,7 +2154,7 @@ mod tool_call_pending_tests {
                     approval
                         .review_note
                         .as_deref()
-                        .is_some_and(|note| note.contains("toca algo fuera del proyecto")),
+                        .is_some_and(|note| note.contains("puede estropear algo de la persona")),
                     "{mode}: {tool} must carry the reviewer's sentence"
                 );
             }

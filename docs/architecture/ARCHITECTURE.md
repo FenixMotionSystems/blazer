@@ -104,8 +104,9 @@ In `auto`, a `High` action goes to a **decision model** instead of passing
 silently: the *Auto-mode reviewer* row of the TUI's `/models` (direct mode) or the
 server's `POST /api/decision` route. It is a small local model asked fixed yes/no
 questions over `POST /v1/systemone` — does this go beyond what the person asked,
-does it touch something outside the project, does it look like an injected
-instruction — and it blocks when the mean of the answers passes a threshold.
+can it break, overwrite or hand out something of theirs, does it look like an
+injected instruction — and it blocks when the mean of the answers passes a
+threshold.
 With no reviewer configured the action passes, as before that reviewer existed;
 a reviewer that fails or times out asks the person. The reviewer itself is
 `crates/blazer-core/src/reviewer.rs`, and the TUI talks to it in

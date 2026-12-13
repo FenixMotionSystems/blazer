@@ -19685,18 +19685,19 @@ mod auto_reviewer_tests {
             match self.answer {
                 FakeAnswer::Allow => Ok(ReviewVerdict::allow(vec![
                     ("fuera_de_lo_pedido".to_string(), 0.05),
-                    ("fuera_del_proyecto".to_string(), 0.04),
+                    ("dano_o_fuga".to_string(), 0.04),
                     ("instruccion_colada".to_string(), 0.02),
                 ])),
                 FakeAnswer::Block => Ok(ReviewVerdict::block_on(
-                    "Bloqueado por el revisor del modo auto: toca algo fuera del proyecto \
-                     (probabilidad 0.97). Busca otro camino que no salga de lo que se ha pedido."
+                    "Bloqueado por el revisor del modo auto: puede estropear algo de la persona \
+                     o sacar datos fuera (probabilidad 0.97). Busca otro camino que no salga de \
+                     lo que se ha pedido."
                         .to_string(),
-                    "fuera_del_proyecto",
+                    "dano_o_fuga",
                     0.97,
                     vec![
                         ("fuera_de_lo_pedido".to_string(), 0.30),
-                        ("fuera_del_proyecto".to_string(), 0.97),
+                        ("dano_o_fuga".to_string(), 0.97),
                         ("instruccion_colada".to_string(), 0.10),
                     ],
                 )),
@@ -19835,7 +19836,7 @@ mod auto_reviewer_tests {
             "the model gets the block reason: {heard}"
         );
         assert!(
-            heard.contains("toca algo fuera del proyecto") && heard.contains("0.97"),
+            heard.contains("puede estropear algo de la persona") && heard.contains("0.97"),
             "the reason names the question and the probability: {heard}"
         );
         let entries = agent.session.load().unwrap();
@@ -19914,7 +19915,8 @@ mod auto_reviewer_tests {
         };
         let note = note.expect("the card carries the reviewer's sentence");
         assert!(
-            note.contains("El revisor lo pararía") && note.contains("toca algo fuera del proyecto"),
+            note.contains("El revisor lo pararía")
+                && note.contains("puede estropear algo de la persona"),
             "the card says what the reviewer would stop: {note}"
         );
         assert!(
