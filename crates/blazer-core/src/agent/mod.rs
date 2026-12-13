@@ -118,6 +118,18 @@ use crate::tools::{
 use crate::GenerationConfig;
 use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 
+/// Why nobody answered a permission card, in the two languages the transcript
+/// speaks: a child has no one to ask, and a run with no host channel — a coder
+/// job, a headless agent, an MCP host — has no screen to ask on.
+const NOBODY_IS_A_CHILD: (&str, &str) = (
+    "un subagente no tiene a quién preguntar",
+    "a sub-agent has nobody to ask",
+);
+const NOBODY_HAS_A_CHANNEL: (&str, &str) = (
+    "esta ejecución no tiene canal para preguntar",
+    "this run has no channel to ask on",
+);
+
 // =============================================================================
 // Agent
 // =============================================================================
@@ -2462,9 +2474,32 @@ impl Agent {
         self.session_write_warned = self.event_tx.try_send(notice).is_ok();
     }
 
+    /// One line in the transcript, in the two languages the screen speaks, for
+    /// the approval nobody was asked about.
+    ///
+    /// A turn with no host channel — a coder job, a headless run, an MCP host —
+    /// or a child has nobody to answer a permission card, and it used to
+    /// approve in silence: a risk-high action ran and the transcript said
+    /// nothing about it (decision of 13-12-2026, tanda A2). The work still goes
+    /// on, because a question nobody can answer is a hang, but it is written
+    /// down where the person reads the turn.
+    async fn say_it_was_approved_with_nobody(&self, tool_name: &str, reason: (&str, &str)) {
+        let _ = self
+            .event_tx
+            .send(AgentMessage::SkillNotice {
+                text: format!(
+                    "Se aprobó sin preguntar (no había a quién): `{tool_name}` — {}. \
+                     It was approved without asking (there was nobody to ask): `{tool_name}` — {}",
+                    reason.0, reason.1,
+                ),
+            })
+            .await;
+    }
+
     async fn wait_for_tool_approval(
         &mut self,
         tool_id: &str,
+        tool_name: &str,
         doom_loop: bool,
     ) -> anyhow::Result<ToolApprovalDecision> {
         // Members carry a host channel for steer/cancel delivery, but nobody
@@ -2485,9 +2520,13 @@ impl Agent {
             if doom_loop {
                 return Ok(ToolApprovalDecision::Rejected);
             }
+            self.say_it_was_approved_with_nobody(tool_name, NOBODY_IS_A_CHILD)
+                .await;
             return Ok(ToolApprovalDecision::Approved);
         }
         let Some(mut host_rx) = self.host_rx.take() else {
+            self.say_it_was_approved_with_nobody(tool_name, NOBODY_HAS_A_CHANNEL)
+                .await;
             return Ok(ToolApprovalDecision::Approved);
         };
 
@@ -13142,7 +13181,7 @@ mod swarm_message_to_coordinator_tests {
             matches!(
                 harness
                     .agent
-                    .wait_for_tool_approval("tool-1", false)
+                    .wait_for_tool_approval("tool-1", "swarm_message", false)
                     .await
                     .unwrap(),
                 ToolApprovalDecision::Approved
@@ -13156,13 +13195,59 @@ mod swarm_message_to_coordinator_tests {
             matches!(
                 harness
                     .agent
-                    .wait_for_tool_approval("tool-1", true)
+                    .wait_for_tool_approval("tool-1", "swarm_message", true)
                     .await
                     .unwrap(),
                 ToolApprovalDecision::Rejected
             ),
             "auto-approve must not swallow the loop guard — that is what made \
              a stuck member repeat a failing tool until swarm_close"
+        );
+    }
+
+    /// Decision of 13-12-2026 (tanda A2): where nobody can be asked — a coder
+    /// job, a headless run, a child — the approval is still granted, because a
+    /// turn that hangs is not a decision, and it is written down: one line in
+    /// the transcript naming the tool and why nobody answered, in the two
+    /// languages the screen speaks.
+    #[tokio::test]
+    async fn an_approval_with_nobody_to_ask_is_granted_and_written_down() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("nobody-to-ask".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let decision = agent
+            .wait_for_tool_approval("tool-1", "bash", false)
+            .await
+            .expect("no question, no hang");
+        assert!(
+            matches!(decision, ToolApprovalDecision::Approved),
+            "the work goes on: an approval nobody answers is granted"
+        );
+
+        let mut said = None;
+        while let Ok(message) = event_rx.try_recv() {
+            if let AgentMessage::SkillNotice { text } = message {
+                said = Some(text);
+            }
+        }
+        let said = said.expect("the transcript carries the line");
+        assert!(
+            said.contains("Se aprobó sin preguntar (no había a quién)") && said.contains("bash"),
+            "the line names what was approved: {said}"
+        );
+        assert!(
+            said.contains("It was approved without asking (there was nobody to ask)")
+                && said.contains("no channel"),
+            "and it says it in English too, with the reason: {said}"
         );
     }
 

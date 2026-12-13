@@ -1378,6 +1378,16 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
                     rung, tokens_before, tokens_after
                 ));
             }
+            // A line the agent's loop wants the person to read: an approval
+            // nobody was asked about (decision of 13-12-2026) is the first of
+            // them. It goes into the job's transcript as `[notice]`, which the
+            // panel paints as a note, so a job that approved something unseen
+            // says so where the work is read.
+            blazer_core::AgentMessage::SkillNotice { text } => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                let _ = progress_tx.send(format!("[notice] {text}"));
+            }
             _ => {}
         }
     }

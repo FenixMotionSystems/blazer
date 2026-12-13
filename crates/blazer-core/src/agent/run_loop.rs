@@ -3475,7 +3475,7 @@ impl Agent {
 
                     if requires_approval {
                         match self
-                            .wait_for_tool_approval(&tool_id, doom_loop_detected)
+                            .wait_for_tool_approval(&tool_id, &call.name, doom_loop_detected)
                             .await
                         {
                             Ok(ToolApprovalDecision::Approved) => {

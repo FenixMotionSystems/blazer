@@ -188,7 +188,10 @@ impl Agent {
             })
             .await;
         if gate.requires_approval {
-            match self.wait_for_tool_approval(tool_id, false).await {
+            match self
+                .wait_for_tool_approval(tool_id, &call.name, false)
+                .await
+            {
                 Ok(ToolApprovalDecision::Approved) => {}
                 Ok(ToolApprovalDecision::ApprovedWithPayload { .. }) => {}
                 Ok(ToolApprovalDecision::ApprovedWithResult {

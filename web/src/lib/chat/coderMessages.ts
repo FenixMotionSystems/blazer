@@ -223,6 +223,12 @@ export function coderMessagesToChat(
         }
         const done = doneFromProgressLine(text, locale, copy);
         if (done !== null) return { id, role: 'system', content: done, kind: 'done' };
+        // "«[notice] <sentence>»: one line the agent's own loop asked for — an
+        // approval nobody was asked about, today (decision of 13-12-2026). A
+        // note, not an answer: the sentence is the server's, in the two
+        // languages the transcript speaks, like the reviewer's.
+        const notice = text.match(/^\[notice\]\s*([\s\S]*)$/);
+        if (notice) return { id, role: 'system', content: notice[1].trim(), kind: 'notice' };
         const think = text.match(/^<think>([\s\S]*)<\/think>$/);
         if (think) return { id, role: 'assistant', content: '', isThinking: true,
           thinkingContent: think[1].trim() };
