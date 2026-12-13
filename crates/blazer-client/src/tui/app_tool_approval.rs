@@ -1220,11 +1220,109 @@ mod prompt_answer_tests {
         assert_eq!(session.input_cursor, 8);
     }
 
+    /// Decision 10.3: a question that offers several answers sends the rows
+    /// that were ticked, in the order the question offered them, and the
+    /// labels as the text the person reads back. A question of one answer
+    /// sends the single row it stood on.
+    #[test]
+    fn a_question_of_several_answers_sends_the_rows_that_were_ticked() {
+        use blazer_common::ask::{AskOption, AskPosition, AskQuestion};
+
+        let mut app = app_with_question(&["pruebas", "docs", "informe"], true);
+        let mut rx = host_channel(&mut app);
+        {
+            let question = app
+                .active_session_mut()
+                .unwrap()
+                .pending_user_question
+                .as_mut()
+                .unwrap();
+            question.rich = Some(AskQuestion {
+                header: "Extras".into(),
+                question: "¿Qué más quieres?".into(),
+                options: ["pruebas", "docs", "informe"]
+                    .iter()
+                    .map(|label| AskOption {
+                        label: label.to_string(),
+                        description: None,
+                        preview: None,
+                    })
+                    .collect(),
+                multiple: true,
+            });
+            question.position = Some(AskPosition { index: 2, total: 3 });
+        }
+
+        // Enter on a row of a question of several answers ticks it; the row's
+        // number and the pointer do the same.
+        app.select_user_question_option(0);
+        app.select_user_question_option(2);
+        assert!(
+            rx.try_recv().is_err(),
+            "ticking is not answering: the question waits for Enter"
+        );
+        app.submit_pending_user_answer();
+
+        match rx.try_recv() {
+            Ok(HostMessage::UserInputSelection { selected, text }) => {
+                assert_eq!(selected, vec![0, 2]);
+                assert_eq!(text, "pruebas, informe");
+            }
+            other => panic!("the ticked rows must travel: {other:?}"),
+        }
+        assert!(app.active_session().unwrap().pending_user_question.is_none());
+    }
+
+    /// A single question of the form answers with the row it stood on, so the
+    /// model gets the index and not only the words.
+    #[test]
+    fn a_rich_question_of_one_answer_sends_its_row_and_a_legacy_one_does_not() {
+        use blazer_common::ask::{AskOption, AskQuestion};
+
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let mut rx = host_channel(&mut app);
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .rich = Some(AskQuestion {
+            header: "Forma".into(),
+            question: "¿Cómo sigo?".into(),
+            options: ["uno", "dos"]
+                .iter()
+                .map(|label| AskOption {
+                    label: label.to_string(),
+                    description: None,
+                    preview: None,
+                })
+                .collect(),
+            multiple: false,
+        });
+        app.select_user_question_option(1);
+        match rx.try_recv() {
+            Ok(HostMessage::UserInputSelection { selected, text }) => {
+                assert_eq!(selected, vec![1]);
+                assert_eq!(text, "dos");
+            }
+            other => panic!("a rich question carries its row: {other:?}"),
+        }
+
+        // The legacy question keeps the plain answer every surface has read
+        // since the tool existed.
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let mut rx = host_channel(&mut app);
+        app.select_user_question_option(0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostMessage::UserInputResponse(answer)) if answer == "uno"
+        ));
+    }
+
     /// Choosing a listed option after Esc answers with it and still returns
     /// the parked draft.
     #[test]
-    fn answering_an_option_after_esc_returns_the_parked_draft() {
-        let mut app = app_with_question(&["uno", "dos"], true);
+    fn answering_an_option_after_esc_returns_the_parked_draft() {        let mut app = app_with_question(&["uno", "dos"], true);
         let mut rx = host_channel(&mut app);
         app.active_session_mut().unwrap().input = "borrador".into();
         app.select_user_question_option(2);

@@ -1849,12 +1849,43 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         ));
         current_y += tail_line_rows(&divider, inner.width);
         lines.push(divider);
-        let heading = Line::from(vec![Span::styled(
-            format!("  {}", tr!(app, "input-required")),
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        )]);
+        let heading = Line::from(vec![
+            Span::styled(
+                format!("  {}", tr!(app, "input-required")),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            // Which question of how many, and its short header: the person
+            // knows how much is left before writing (decision 10.3).
+            Span::styled(
+                question
+                    .position
+                    .map(|position| {
+                        format!(
+                            "   {}",
+                            tr!(
+                                app,
+                                "user-question-place",
+                                number = position.number(),
+                                total = position.total
+                            )
+                        )
+                    })
+                    .unwrap_or_default(),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::styled(
+                question
+                    .rich
+                    .as_ref()
+                    .map(|ask| format!("  ·  {}", ask.header))
+                    .unwrap_or_default(),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
         current_y += tail_line_rows(&heading, inner.width);
         lines.push(heading);
 
@@ -1870,28 +1901,52 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             );
         }
 
-        // Predefined options
+        // Predefined options, with what each one means. The rows are built
+        // first so the drawing of the marked one can sit beside them.
+        let mut option_rows: Vec<(Line<'static>, String, usize, ClickAction)> = Vec::new();
         for (idx, option) in question.options.iter().enumerate() {
             let is_sel = question.selected_option == Some(idx);
-            let line = if is_sel {
-                Line::from(vec![Span::styled(
-                    format!("  ● {}  {}", idx + 1, option),
-                    Style::default().fg(theme.bg).bg(theme.success),
-                )])
-            } else {
-                Line::from(vec![Span::styled(
-                    format!("    {}  {}", idx + 1, option),
-                    Style::default().fg(theme.fg),
-                )])
+            let ticked = question.takes_several() && question.ticked_options().contains(&idx);
+            let mark = match (question.takes_several(), ticked) {
+                (false, _) => {
+                    if is_sel {
+                        "  ● "
+                    } else {
+                        "    "
+                    }
+                }
+                // A question of several answers says, for every row, whether
+                // it is one of the ones going in the answer.
+                (true, true) => "  ☑ ",
+                (true, false) => "  ☐ ",
             };
-            let rows = tail_line_rows(&line, inner.width);
-            pending_clickables.push(PendingClickable {
-                y_offset: tail_start_y + current_y,
-                height: rows,
-                action: ClickAction::SelectUserQuestionOption(idx),
-            });
-            lines.push(line);
-            current_y += rows;
+            let mut spans = vec![Span::styled(
+                format!("{mark}{}  {option}", idx + 1),
+                if is_sel {
+                    Style::default().fg(theme.bg).bg(theme.success)
+                } else {
+                    Style::default().fg(theme.fg)
+                },
+            )];
+            let mut plain = format!("{mark}{}  {option}", idx + 1);
+            if let Some(description) = question
+                .rich
+                .as_ref()
+                .and_then(|ask| ask.options.get(idx))
+                .and_then(|option| option.description.as_deref())
+            {
+                spans.push(Span::styled(
+                    format!(" — {description}"),
+                    Style::default().fg(theme.fg_dim),
+                ));
+                plain.push_str(&format!(" — {description}"));
+            }
+            option_rows.push((
+                Line::from(spans),
+                plain,
+                idx,
+                ClickAction::SelectUserQuestionOption(idx),
+            ));
         }
 
         // Freeform option — rendered as a numbered selectable entry (always last)
@@ -1915,14 +1970,12 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg),
                 )])
             };
-            let rows = tail_line_rows(&option_line, inner.width);
-            pending_clickables.push(PendingClickable {
-                y_offset: tail_start_y + current_y,
-                height: rows,
-                action: ClickAction::SelectUserQuestionOption(freeform_idx),
-            });
-            lines.push(option_line);
-            current_y += rows;
+            option_rows.push((
+                option_line,
+                format!("    {}  {}", freeform_idx + 1, label),
+                freeform_idx,
+                ClickAction::SelectUserQuestionOption(freeform_idx),
+            ));
 
             // There is no second text box: the answer is written in the normal
             // composer below. This line points there so it is obvious that
@@ -1939,11 +1992,120 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
         }
 
+        // The drawing of the option under the keyboard, beside the options
+        // when the terminal is wide enough, below them when it is not
+        // (decision 10.3). Only a text drawing can be painted here: the client
+        // told the model so, and an HTML one that arrives anyway is said out
+        // loud instead of dumped as markup.
+        let drawing = question
+            .selected_option
+            .filter(|index| *index < question.options.len())
+            .and_then(|index| {
+                question
+                    .rich
+                    .as_ref()
+                    .and_then(|ask| ask.options.get(index))
+                    .and_then(|option| option.preview.clone())
+            });
+        // `inner` is the frame's own width; 90 columns leave both columns room
+        // to be read (the narrow rule of the design).
+        let side_by_side = drawing.is_some() && inner.width >= 90;
+        match (drawing, side_by_side) {
+            (Some(drawing), true) => {
+                let total = inner.width as usize;
+                let left_width = (total * 42 / 100).clamp(30, 54);
+                let right_width = total.saturating_sub(left_width + 2).max(12);
+                let preview_lines = preview_rows(&drawing, right_width, theme, app);
+                let tallest = option_rows.len().max(preview_lines.len());
+                for row in 0..tallest {
+                    let (mut line, action, mut rows) = match option_rows.get(row) {
+                        Some((line, plain, index, action)) => {
+                            let mut painted = line.clone();
+                            let used = display_width(plain);
+                            if used < left_width {
+                                painted
+                                    .spans
+                                    .push(Span::styled(" ".repeat(left_width - used), {
+                                        // The highlight of a marked row covers
+                                        // its whole column, so the two columns
+                                        // do not read as a torn row.
+                                        match line.spans.first().map(|span| span.style) {
+                                            Some(style) if style.bg.is_some() => style,
+                                            _ => Style::default(),
+                                        }
+                                    }));
+                            }
+                            (
+                                painted,
+                                Some((*index, action.clone())),
+                                tail_line_rows(line, inner.width),
+                            )
+                        }
+                        // A row the options do not need: the drawing keeps
+                        // its column.
+                        None => (
+                            Line::from(Span::styled(" ".repeat(left_width), Style::default())),
+                            None,
+                            1,
+                        ),
+                    };
+                    line.spans.push(Span::styled("  ", Style::default()));
+                    match preview_lines.get(row) {
+                        Some(preview) => line.spans.extend(preview.spans.clone()),
+                        None => {}
+                    }
+                    if let Some((_, action)) = action {
+                        pending_clickables.push(PendingClickable {
+                            y_offset: tail_start_y + current_y,
+                            height: rows,
+                            action,
+                        });
+                        rows = 1;
+                    }
+                    lines.push(line);
+                    current_y += rows;
+                }
+            }
+            (Some(drawing), false) => {
+                for (line, plain, index, action) in &option_rows {
+                    let rows = tail_line_rows(line, inner.width);
+                    pending_clickables.push(PendingClickable {
+                        y_offset: tail_start_y + current_y,
+                        height: rows,
+                        action: action.clone(),
+                    });
+                    let _ = (plain, index);
+                    lines.push(line.clone());
+                    current_y += rows;
+                }
+                let width = (inner.width as usize).saturating_sub(4);
+                for line in preview_rows(&drawing, width, theme, app) {
+                    let rows = tail_line_rows(&line, inner.width);
+                    lines.push(line);
+                    current_y += rows;
+                }
+            }
+            (None, _) => {
+                for (line, _, _, action) in &option_rows {
+                    let rows = tail_line_rows(line, inner.width);
+                    pending_clickables.push(PendingClickable {
+                        y_offset: tail_start_y + current_y,
+                        height: rows,
+                        action: action.clone(),
+                    });
+                    lines.push(line.clone());
+                    current_y += rows;
+                }
+            }
+        }
+
         // The lone free-form row of an open question is not an option to pick:
         // typing starts the answer, and the hint says so.
         let has_options = !question.options.is_empty();
         let hint = if question.freeform_active {
             tr!(app, "user-question-hint-answering")
+        } else if question.takes_several() && has_options {
+            tr!(app, "user-question-hint-several")
         } else if has_options {
             tr!(app, "user-question-hint-options")
         } else {
@@ -2292,8 +2454,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 }
 
 /// An answered question as transcript rows: the question, the choices that were
-/// offered with the picked one marked, or the typed answer when none was picked.
-/// The answer is drawn once: as the marked choice or as its own row, never both.
+/// offered with the picked ones marked, or the typed answer when none was
+/// picked. The answer is drawn once: as the marked choice or as its own row,
+/// never both. A call that asked several questions draws every one of them, in
+/// the order they were asked, numbered (decision 10.3).
 fn question_card_lines(
     card: &QuestionCard,
     theme: &Theme,
@@ -2302,41 +2466,84 @@ fn question_card_lines(
     current_y: &mut u16,
 ) {
     let text_width = width.saturating_sub(4);
-    for (i, row) in crate::tui::messages::wrap_plain_text(&card.question, text_width)
-        .into_iter()
-        .enumerate()
-    {
-        let lead = if i == 0 { "  ? " } else { "    " };
-        lines.push(Line::from(vec![
-            Span::styled(lead, Style::default().fg(theme.warning)),
-            Span::styled(row, Style::default().fg(theme.fg)),
-        ]));
-        *current_y += 1;
-    }
-    for (index, option) in card.options.iter().enumerate() {
-        let picked = card.selected == Some(index);
-        let (mark, style) = if picked {
-            ("  ● ", Style::default().fg(theme.success))
+    for (number, asked) in card.questions.iter().enumerate() {
+        if number > 0 {
+            lines.push(Line::from(""));
+            *current_y += 1;
+        }
+        let lead = if card.questions.len() > 1 {
+            format!("  {}/{} ", number + 1, card.questions.len())
         } else {
-            ("    ", Style::default().fg(theme.fg_dim))
+            "  ? ".to_string()
         };
-        lines.push(Line::from(Span::styled(
-            format!("{mark}{}  {}", index + 1, option),
-            style,
-        )));
-        *current_y += 1;
-    }
-    let picked_an_option = card
-        .selected
-        .is_some_and(|index| index < card.options.len());
-    if !picked_an_option {
-        for row in crate::tui::messages::wrap_plain_text(&card.answer, text_width) {
+        let rest = " ".repeat(display_width(&lead));
+        for (i, row) in crate::tui::messages::wrap_plain_text(&asked.question, text_width)
+            .into_iter()
+            .enumerate()
+        {
             lines.push(Line::from(vec![
-                Span::styled("  ▶ ", Style::default().fg(theme.primary)),
+                Span::styled(
+                    if i == 0 { lead.clone() } else { rest.clone() },
+                    Style::default().fg(theme.warning),
+                ),
                 Span::styled(row, Style::default().fg(theme.fg)),
             ]));
             *current_y += 1;
         }
+        for (index, option) in asked.options.iter().enumerate() {
+            let picked = asked.picked.contains(&index);
+            let (mark, style) = if picked {
+                ("  ● ", Style::default().fg(theme.success))
+            } else {
+                ("    ", Style::default().fg(theme.fg_dim))
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{mark}{}  {}", index + 1, option),
+                style,
+            )));
+            *current_y += 1;
+        }
+        let picked_an_option = asked
+            .picked
+            .iter()
+            .any(|index| *index < asked.options.len());
+        if !picked_an_option {
+            for row in crate::tui::messages::wrap_plain_text(&asked.answer, text_width) {
+                lines.push(Line::from(vec![
+                    Span::styled("  ▶ ", Style::default().fg(theme.primary)),
+                    Span::styled(row, Style::default().fg(theme.fg)),
+                ]));
+                *current_y += 1;
+            }
+        }
+    }
+}
+
+/// The rows of one option's drawing, wrapped to `width`.
+///
+/// A `text` drawing is a character mockup and is painted as it is, column for
+/// column, so a box drawn with `│` and `─` keeps its shape. An `html` drawing
+/// is the web's: this screen cannot paint it, and it says so instead of
+/// showing markup (the client declares which kinds it can show, decision 10.3).
+fn preview_rows(
+    preview: &blazer_common::ask::AskPreview,
+    width: usize,
+    theme: &Theme,
+    app: &App,
+) -> Vec<Line<'static>> {
+    match preview.kind {
+        blazer_common::ask::AskPreviewKind::Text => {
+            crate::tui::messages::wrap_plain_text(&preview.content, width)
+                .into_iter()
+                .map(|row| Line::from(Span::styled(row, Style::default().fg(theme.fg))))
+                .collect()
+        }
+        blazer_common::ask::AskPreviewKind::Html => vec![Line::from(Span::styled(
+            tr!(app, "user-question-html-preview").into_owned(),
+            Style::default()
+                .fg(theme.fg_dim)
+                .add_modifier(Modifier::ITALIC),
+        ))],
     }
 }
 
@@ -4273,8 +4480,223 @@ mod prompt_option_geometry_tests {
         );
     }
 
-    fn approval_region(app: &App, index: usize) -> (u16, u16) {
-        app.clickable_regions
+    /// A question of the multi-question form says where it sits and what it is
+    /// about before the text: «2 de 3», and its short header.
+    #[test]
+    fn the_place_and_header_of_a_question_are_painted_above_it() {
+        let mut app = rich_question_app("Diseño", Some((1, 3)), &[("Una columna", None, None)]);
+        let terminal = render(&mut app, 100, 22);
+        let painted = rows(&terminal).join("\n");
+
+        assert!(
+            painted.contains("2 de 3"),
+            "the question must say where it sits in the call:\n{painted}"
+        );
+        assert!(
+            painted.contains("Diseño"),
+            "and which one it is, by its header:\n{painted}"
+        );
+    }
+
+    /// Each option carries one line saying what it means, in the dim half.
+    #[test]
+    fn an_option_is_painted_with_its_description() {
+        let mut app = rich_question_app(
+            "Forma",
+            None,
+            &[
+                ("Una columna", Some("estrecha"), None),
+                ("Dos columnas", Some("más ancha"), None),
+            ],
+        );
+        let terminal = render(&mut app, 100, 22);
+        let painted = rows(&terminal).join("\n");
+
+        assert!(painted.contains("Una columna — estrecha"), "{painted}");
+        assert!(painted.contains("Dos columnas — más ancha"), "{painted}");
+    }
+
+    /// The drawing of the option under the keyboard sits to the right of the
+    /// options when the terminal is wide: the person compares without leaving
+    /// the list (decision 10.3).
+    #[test]
+    fn the_drawing_of_the_marked_option_is_painted_beside_it_on_a_wide_screen() {
+        let mut app = rich_question_app(
+            "Maqueta",
+            None,
+            &[
+                ("Una columna", None, None),
+                ("Dos columnas", None, Some("┌───┬───┐\n│ a │ b │\n└───┴───┘")),
+            ],
+        );
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = Some(1);
+        let terminal = render(&mut app, 120, 22);
+        let painted = rows(&terminal);
+
+        // Both columns start together: the options keep the left one and the
+        // drawing takes the right one, from its first row.
+        let first_option = row_with(&painted, "Una columna");
+        assert!(
+            painted[first_option as usize].contains("┌───┬───┐"),
+            "the drawing shares the rows of the options:\n{}",
+            painted.join("\n")
+        );
+        assert!(
+            painted[first_option as usize].find("Una columna").unwrap()
+                < painted[first_option as usize].find("┌───┬───┐").unwrap(),
+            "the options stay on the left:\n{}",
+            painted.join("\n")
+        );
+        let all = painted.join("\n");
+        assert!(all.contains("└───┴───┘"), "{all}");
+    }
+
+    /// A narrow terminal paints the same drawing below the options instead of
+    /// squeezing both columns (the rule the design gives for the TUI).
+    #[test]
+    fn the_drawing_goes_below_the_options_on_a_narrow_screen() {
+        let mut app = rich_question_app(
+            "Maqueta",
+            None,
+            &[("Dos columnas", None, Some("┌───┬───┐"))],
+        );
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = Some(0);
+        let terminal = render(&mut app, 70, 24);
+        let painted = rows(&terminal);
+        let option_row = row_with(&painted, "Dos columnas");
+        assert!(
+            !painted[option_row as usize].contains('┌'),
+            "the drawing is not on the option's row:\n{}",
+            painted.join("\n")
+        );
+        assert!(
+            row_with(&painted, "┌───┬───┐") > option_row,
+            "it comes below the options:\n{}",
+            painted.join("\n")
+        );
+    }
+
+    /// The client told the model it paints text; an HTML drawing that arrives
+    /// anyway is said out loud, never dumped as markup over the screen.
+    #[test]
+    fn an_html_drawing_is_announced_not_painted() {
+        let mut app = rich_question_app("Web", None, &[("Una tarjeta", None, None)]);
+        {
+            let question = app
+                .active_session_mut()
+                .unwrap()
+                .pending_user_question
+                .as_mut()
+                .unwrap();
+            question.rich.as_mut().unwrap().options[0].preview =
+                Some(blazer_common::ask::AskPreview {
+                    kind: blazer_common::ask::AskPreviewKind::Html,
+                    content: "<div class=\"card\">hola</div>".into(),
+                });
+        }
+        let terminal = render(&mut app, 120, 22);
+        let painted = rows(&terminal).join("\n");
+
+        assert!(
+            painted.contains("Este dibujo es HTML"),
+            "the screen says it cannot paint it:\n{painted}"
+        );
+        assert!(
+            !painted.contains("<div class=\"card\">"),
+            "and shows no markup:\n{painted}"
+        );
+    }
+
+    /// A question of the multi-question form: its header, its place in the
+    /// call, and options that may carry a description and a `text` drawing.
+    fn rich_question_app(
+        header: &str,
+        position: Option<(usize, usize)>,
+        options: &[(&str, Option<&str>, Option<&str>)],
+    ) -> App {
+        use blazer_common::ask::{
+            AskOption, AskPosition, AskPreview, AskPreviewKind, AskQuestion,
+        };
+        let mut app = App::default();
+        app.lang = lang_es();
+        let rich = AskQuestion {
+            header: header.to_string(),
+            question: "¿Cómo sigo con esto?".into(),
+            options: options
+                .iter()
+                .map(|(label, description, preview)| AskOption {
+                    label: label.to_string(),
+                    description: description.map(str::to_string),
+                    preview: preview.map(|content| AskPreview {
+                        kind: AskPreviewKind::Text,
+                        content: content.to_string(),
+                    }),
+                })
+                .collect(),
+            multiple: false,
+        };
+        app.active_session_mut().unwrap().pending_user_question = Some(PendingUserQuestion {
+            question: rich.question.clone(),
+            options: rich.labels(),
+            allow_freeform: true,
+            selected_option: Some(0),
+            rich: Some(rich),
+            position: position.map(|(index, total)| AskPosition { index, total }),
+            toggled: vec![],
+            freeform_active: false,
+            freeform_answer: String::new(),
+            freeform_answer_cursor: 0,
+            freeform_answer_images: vec![],
+            parked_input: None,
+            parked_input_cursor: 0,
+            parked_images: vec![],
+        });
+        app
+    }
+
+    /// A question of the multi-question form about to be answered twice.
+    #[test]
+    fn a_question_that_takes_several_answers_marks_every_tick() {
+        let mut app = rich_question_app(
+            "Extras",
+            None,
+            &[("pruebas", None, None), ("docs", None, None)],
+        );
+        {
+            let question = app
+                .active_session_mut()
+                .unwrap()
+                .pending_user_question
+                .as_mut()
+                .unwrap();
+            question.rich.as_mut().unwrap().multiple = true;
+            question.toggle_option(0);
+        }
+        let terminal = render(&mut app, 100, 22);
+        let painted = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(painted.contains("☑"), "{painted}");
+        assert!(painted.contains("☐"), "{painted}");
+        assert!(painted.contains("espacio o el número para marcar"), "{painted}");
+    }
+
+    fn approval_region(app: &App, index: usize) -> (u16, u16) {        app.clickable_regions
             .iter()
             .find(|region| matches!(region.action, ClickAction::SelectApproval(i) if i == index))
             .map(|region| (region.rect.y, region.rect.height))
