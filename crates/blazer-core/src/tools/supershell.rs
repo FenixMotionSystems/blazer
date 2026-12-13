@@ -573,13 +573,41 @@ pub fn submitted_text(text: &str, submit: bool) -> std::borrow::Cow<'_, str> {
 /// A shell takes keystrokes, not commands. `super_shell_write` may type half a
 /// line and press Enter in a later call, so the line that will run is the one
 /// typed before it plus the one this write carries — and that whole line is
-/// what the classifier grades. `unclear` means a key moved the cursor or asked
-/// the shell to complete text SuperShell never wrote (an arrow, a Tab): the
-/// buffer is no longer the line, and the caller grades it as hidden.
+/// what the classifier grades.
+///
+/// The model keeps the cursor, so the keys that only move it (the arrows that
+/// edit, Home, End, Delete, Backspace) are followed exactly: the line edited
+/// with them is still the line that will run. Two keys cannot be followed
+/// because the text they produce was never written by anyone: a Tab (the
+/// shell completes the word) and the history arrows (the shell recalls a
+/// previous order). They leave a **gap** — `before_gap` is what was typed
+/// before them, `text` what was typed after — and `unclear` is reserved for
+/// the keys nobody can follow at all (a function key, a bare escape, any
+/// other control key: an open editor's keys land here, which is what keeps a
+/// `vi` session on the high side of the classifier).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypedLine {
+    /// The text before the first key that hid part of the line, kept exactly.
+    before_gap: String,
+    /// The text typed after the last such key, with the cursor inside it.
     text: String,
+    /// Where the cursor is inside `text`, a char boundary.
+    cursor: usize,
+    /// A key nobody can follow was used: the line is graded as hidden, and
+    /// the screen is not asked, because the screen cannot speak for a key
+    /// that never reached the shell's line editor.
     unclear: bool,
+    /// A Tab or a history arrow hid part of the line. The screen (the
+    /// shell's own echo) may still show it whole; see [`line_on_the_screen`].
+    hidden: bool,
+}
+
+/// The piece of a line no write carried: a Tab completion or a history recall
+/// put text between `before` and `after` that SuperShell never typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenGap {
+    before: String,
+    after: String,
 }
 
 /// What one write does to the shell: nothing runs yet, or the line (or lines)
@@ -590,6 +618,11 @@ pub enum WriteRuns {
     Runs {
         line: String,
         unclear: bool,
+        /// A Tab or a history recall hid part of the line, and no weirder key
+        /// was used: the shell's own echo may still show it whole
+        /// ([`line_on_the_screen`]). `None` for a line that is either fully
+        /// known or fully unreadable.
+        gap: Option<ScreenGap>,
     },
 }
 
@@ -603,13 +636,15 @@ impl TypedLine {
     /// password must not sit in a buffer the reviewer or the session record
     /// could read.
     pub fn after_write(&self, wire: &str, answering: bool) -> (WriteRuns, TypedLine) {
-        let mut line = if answering {
-            String::new()
+        // The state of the line being built. When the write starts by
+        // answering a question, the line begins empty (the answer is not
+        // command text); otherwise it begins where the last write left it.
+        let mut state = if answering {
+            TypedLine::default()
         } else {
-            self.text.clone()
+            self.clone()
         };
-        let mut line_unclear = !answering && self.unclear;
-        let mut runs: Vec<String> = Vec::new();
+        let mut runs: Vec<(String, TypedLine)> = Vec::new();
         let mut unclear = false;
         // Only the first line of a write can be the answer to a question.
         let mut first_line = true;
@@ -624,40 +659,108 @@ impl TypedLine {
             let this_line_is_an_answer = answering && first_line;
 
             if !this_line_is_an_answer {
-                // An escape sequence is a key of its own (an arrow, Home, a
-                // function key): it moved the cursor, so the line is not ours
-                // any more. The sequence's own bytes are not text.
-                if body.contains('\u{1b}') {
-                    line_unclear = true;
-                }
-                for ch in strip_ansi(body).chars() {
-                    match ch {
+                for key in keystrokes(body) {
+                    match key {
                         // Ctrl-C abandons what was half typed; Ctrl-D closes
                         // the shell. Neither runs anything.
-                        '\u{3}' | '\u{4}' => {
-                            line.clear();
-                            line_unclear = false;
+                        Key::Cancel => state = TypedLine::default(),
+                        // The cursor keys and the two deletes are followed
+                        // exactly: the line is still the line that will run.
+                        Key::Char(ch) => {
+                            let at = state
+                                .cursor
+                                .min(state.text.len());
+                            state.text.insert(at, ch);
+                            state.cursor = at + ch.len_utf8();
                         }
-                        // The one edit we can follow: one character back.
-                        '\u{7f}' | '\u{8}' => {
-                            line.pop();
+                        Key::Backspace => {
+                            let at = state
+                                .cursor
+                                .min(state.text.len());
+                            if at > 0 {
+                                let before = state.text[..at]
+                                    .char_indices()
+                                    .next_back()
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(0);
+                                state.text.replace_range(before..at, "");
+                                state.cursor = before;
+                            }
                         }
-                        // The shell completed text we never wrote.
-                        '\t' => line_unclear = true,
-                        ch if ch.is_control() => line_unclear = true,
-                        ch => line.push(ch),
+                        Key::Delete => {
+                            let at = state
+                                .cursor
+                                .min(state.text.len());
+                            if at < state.text.len() {
+                                let to = state.text[at..]
+                                    .char_indices()
+                                    .nth(1)
+                                    .map(|(idx, _)| at + idx)
+                                    .unwrap_or(state.text.len());
+                                state.text.replace_range(at..to, "");
+                            }
+                        }
+                        Key::Left => {
+                            state.cursor = state
+                                .cursor
+                                .min(state.text.len());
+                            if state.cursor > 0 {
+                                state.cursor = state.text[..state.cursor]
+                                    .char_indices()
+                                    .next_back()
+                                    .map(|(idx, _)| idx)
+                                    .unwrap_or(0);
+                            }
+                        }
+                        Key::Right => {
+                            state.cursor = state
+                                .cursor
+                                .min(state.text.len());
+                            state.cursor = state.text[state.cursor..]
+                                .char_indices()
+                                .nth(1)
+                                .map(|(idx, _)| state.cursor + idx)
+                                .unwrap_or(state.text.len());
+                        }
+                        Key::Home => state.cursor = 0,
+                        Key::End => state.cursor = state.text.len(),
+                        // A Tab completes text nobody wrote: the line keeps a
+                        // gap, and what was typed before it stays as the
+                        // anchor for reading the screen.
+                        Key::Tab => {
+                            state.before_gap.push_str(&state.text);
+                            state.text.clear();
+                            state.cursor = 0;
+                            state.hidden = true;
+                        }
+                        // A history arrow recalls an order that replaces the
+                        // line: nothing of the old one is left to anchor on,
+                        // and the screen read falls back to the orders the
+                        // shell already ran.
+                        Key::Recall => {
+                            state.before_gap.clear();
+                            state.text.clear();
+                            state.cursor = 0;
+                            state.hidden = true;
+                        }
+                        // Any other escape or control key — a function key, a
+                        // bare Esc, what an open editor takes: the line is
+                        // not readable, and the screen is not asked.
+                        Key::Weird => state.unclear = true,
                     }
                 }
             }
 
             if ends_the_line {
-                if !this_line_is_an_answer && (line_unclear || !line.trim().is_empty()) {
-                    runs.push(std::mem::take(&mut line));
-                    unclear |= line_unclear;
-                } else {
-                    line.clear();
+                if !this_line_is_an_answer
+                    && (state.unclear || state.hidden || !state.text.trim().is_empty())
+                {
+                    let mut line = state.before_gap.clone();
+                    line.push_str(&state.text);
+                    unclear |= state.unclear || state.hidden;
+                    runs.push((line, state.clone()));
                 }
-                line_unclear = false;
+                state = TypedLine::default();
                 first_line = false;
             }
         }
@@ -665,32 +768,137 @@ impl TypedLine {
         let runs = if runs.is_empty() {
             WriteRuns::Nothing
         } else {
+            // A gap can be read off the screen only when it is the one line
+            // this write runs and no weirder key is in it: with several lines
+            // the shell's echo cannot say which of them the gap belongs to,
+            // and any line with a weird key stays unreadable whatever the
+            // screen shows. Unresolved, a gap grades like any unreadable
+            // line (`WriteRuns::risk`).
+            let gap = (runs.len() == 1 && runs[0].1.hidden && !runs[0].1.unclear).then(|| {
+                ScreenGap {
+                    before: runs[0].1.before_gap.clone(),
+                    after: runs[0].1.text.clone(),
+                }
+            });
             WriteRuns::Runs {
-                line: runs.join("\n"),
+                line: runs
+                    .iter()
+                    .map(|(line, _)| line.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 unclear,
+                gap,
             }
         };
-        (
-            runs,
-            TypedLine {
-                text: line,
-                unclear: line_unclear,
-            },
-        )
+        (runs, state)
     }
+}
+
+/// One key of a write, as the line editor of a shell sees it. The escape
+/// sequences a terminal sends for the cursor keys are spelled out; anything
+/// else that is not plain text is [`Key::Weird`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Key {
+    Char(char),
+    Backspace,
+    Delete,
+    Tab,
+    Left,
+    Right,
+    /// The two history arrows: the line becomes an order the shell already
+    /// ran, and no write carried it.
+    Recall,
+    Home,
+    End,
+    /// Ctrl-C or Ctrl-D: abandon the line, run nothing.
+    Cancel,
+    /// An escape or control key the model cannot follow.
+    Weird,
+}
+
+/// The keys of a piece of a write, in the order they arrive. The wire is what
+/// goes to the terminal, so the sequences are the terminal's own spellings —
+/// `\u{1b}[D` for left, `\u{1b}OD` when the shell asked for application mode,
+/// `\u{1b}[3~` for Delete — plus the control characters that are keys and not
+/// text. Anything else that is not plain text is a key the model cannot
+/// follow.
+fn keystrokes(body: &str) -> Vec<Key> {
+    let mut keys = Vec::new();
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    let mut params = String::new();
+                    let final_byte = loop {
+                        match chars.next() {
+                            Some(c) if c.is_ascii_digit() || c == ';' => params.push(c),
+                            Some(c) => break Some(c),
+                            None => break None,
+                        }
+                    };
+                    // A modified key (`\u{1b}[1;5C` is Ctrl-Right) moves by
+                    // words, and following it as one step would leave the
+                    // cursor somewhere it is not: it is one of the weird
+                    // keys instead.
+                    if params.contains(';') {
+                        keys.push(Key::Weird);
+                        continue;
+                    }
+                    match final_byte {
+                        Some('A') | Some('B') => keys.push(Key::Recall),
+                        Some('C') => keys.push(Key::Right),
+                        Some('D') => keys.push(Key::Left),
+                        Some('H') => keys.push(Key::Home),
+                        Some('F') => keys.push(Key::End),
+                        Some('~') => match params.as_str() {
+                            "1" | "7" => keys.push(Key::Home),
+                            "3" => keys.push(Key::Delete),
+                            "4" | "8" => keys.push(Key::End),
+                            _ => keys.push(Key::Weird),
+                        },
+                        _ => keys.push(Key::Weird),
+                    }
+                }
+                Some('O') => {
+                    chars.next();
+                    match chars.next() {
+                        Some('A') | Some('B') => keys.push(Key::Recall),
+                        Some('C') => keys.push(Key::Right),
+                        Some('D') => keys.push(Key::Left),
+                        Some('H') => keys.push(Key::Home),
+                        Some('F') => keys.push(Key::End),
+                        _ => keys.push(Key::Weird),
+                    }
+                }
+                // A bare escape — vi's way of leaving insert mode — or a
+                // sequence nobody spells here.
+                _ => keys.push(Key::Weird),
+            },
+            '\u{3}' | '\u{4}' => keys.push(Key::Cancel),
+            '\u{7f}' | '\u{8}' => keys.push(Key::Backspace),
+            '\t' => keys.push(Key::Tab),
+            ch if ch.is_control() => keys.push(Key::Weird),
+            ch => keys.push(Key::Char(ch)),
+        }
+    }
+    keys
 }
 
 impl WriteRuns {
     /// The level of the line this write runs: the classifier's own, and at
     /// least `High` when the line could not be read. What hides itself is
     /// graded up — the design's own rule for `powershell -EncodedCommand` and
-    /// `base64 -d | sh`, and an arrow key is the same move: a command written
-    /// where the classifier cannot see it.
+    /// `base64 -d | sh`, and a key nobody can follow is the same move: a
+    /// command written where the classifier cannot see it. A line the screen
+    /// could not corroborate arrives here still `unclear` and grades the
+    /// same way.
     pub fn risk(&self, workspace_root: Option<&Path>) -> Option<crate::tools::RiskLevel> {
         use crate::tools::RiskLevel;
         match self {
             WriteRuns::Nothing => None,
-            WriteRuns::Runs { line, unclear } => {
+            WriteRuns::Runs { line, unclear, .. } => {
                 let level = crate::tools::classify_bash_command_in(line, workspace_root, None);
                 Some(if *unclear {
                     level.max(RiskLevel::High)
@@ -699,6 +907,121 @@ impl WriteRuns {
                 })
             }
         }
+    }
+}
+
+/// How much of the screen may be the prompt before an anchor stops being one.
+/// A prompt is a short thing (`$ `, `ana@casa:~/src$ `); anything longer is
+/// output the anchor landed inside, and a read that cannot tell them apart is
+/// not a read to trust.
+const SCREEN_PROMPT_LIMIT: usize = 80;
+
+/// How much the screen may add inside a gap. A completion or a recalled order
+/// is a word or a line; anything longer is a redraw the anchors cannot speak
+/// for.
+const SCREEN_GAP_LIMIT: usize = 400;
+
+/// Whether what sits in front of an anchor looks like a prompt: nothing, or a
+/// short line ending the way a prompt does (the shell's own characters, or
+/// the `>` family). The same vocabulary `looks_like_prompt` and the echo
+/// detector already speak.
+fn screen_prompt_is_short(prompt: &str) -> bool {
+    if prompt.chars().count() > SCREEN_PROMPT_LIMIT {
+        return false;
+    }
+    let trimmed = prompt.trim_end();
+    trimmed.is_empty()
+        || trimmed
+            .chars()
+            .last()
+            .is_some_and(|c| SHELL_PROMPT_ENDS.contains(&c) || c == '>')
+}
+
+/// The line the terminal is showing, when the screen can be trusted to be it
+/// (decision of 13-12, tanda A5).
+///
+/// A Tab and the history arrows put text on the line that no write carried,
+/// so the model cannot know it — but the shell echoes its own line, and the
+/// echo is in the log. `tail` is the log's content since the last line break,
+/// which is the prompt plus the line as displayed; the known text before and
+/// after the gap anchors the read, and the read is taken only when both ends
+/// corroborate:
+///
+/// - the text typed before the gap appears with a prompt in front of it, so
+///   the line starts where the person's screen says it does;
+/// - the display ends with what was typed after the gap (when something was);
+/// - what the screen added in between is plain text and short — a completion
+///   or a redraw, not a screenful;
+/// - a history recall, where nothing of the line is known, matches one of the
+///   orders this shell already ran, which is what a recall is.
+///
+/// Anything else is `None`, and the gap keeps the High of an unreadable line:
+/// reading the screen is only allowed to make a line *known*, never to guess.
+pub(crate) fn line_on_the_screen(
+    tail: &str,
+    runs: &WriteRuns,
+    executions: &[ExecEntry],
+) -> Option<String> {
+    let WriteRuns::Runs {
+        gap: Some(gap), ..
+    } = runs
+    else {
+        return None;
+    };
+    // The display as it stands: ANSI gone, and after the last `\r` — a
+    // redraw is `\r` plus a clear-to-end, and what follows it is the line.
+    let mut screen = strip_ansi(tail);
+    if let Some(at) = screen.rfind('\r') {
+        screen = screen[at + '\r'.len_utf8()..].to_string();
+    }
+    if !gap.before.is_empty() {
+        let at = screen.rfind(gap.before.as_str())?;
+        if !screen_prompt_is_short(&screen[..at]) {
+            return None;
+        }
+        if !gap.after.is_empty() && !screen.ends_with(gap.after.as_str()) {
+            return None;
+        }
+        let middle_end = screen.len().saturating_sub(gap.after.len());
+        let middle = &screen[at + gap.before.len()..middle_end];
+        if middle.chars().any(|c| c.is_control()) || middle.chars().count() > SCREEN_GAP_LIMIT {
+            return None;
+        }
+        return Some(screen[at..].to_string());
+    }
+    // A history recall: the line is one of the orders this shell already ran,
+    // newest first, plus whatever was typed after recalling it.
+    for execution in executions.iter().rev() {
+        let order = execution.command.lines().last().unwrap_or("").trim_end();
+        if order.is_empty() {
+            continue;
+        }
+        let mut expected = String::with_capacity(order.len() + gap.after.len());
+        expected.push_str(order);
+        expected.push_str(gap.after.as_str());
+        if !screen.ends_with(expected.as_str()) {
+            continue;
+        }
+        let prompt = &screen[..screen.len() - expected.len()];
+        if screen_prompt_is_short(prompt) {
+            return Some(expected);
+        }
+    }
+    None
+}
+
+/// The shell's screen: the log's content since the last line break, which is
+/// the prompt and the line under it. Read at the moment a write is about to
+/// run, so what the echo says is what the terminal shows **before** the Enter
+/// goes in — the completion of an earlier write is there, and the Enter's own
+/// echo is not, which is exactly the line that will run.
+async fn the_screen(handle: &SuperShellHandle) -> String {
+    let Ok(log) = tokio::fs::read_to_string(&handle.log_path).await else {
+        return String::new();
+    };
+    match log.rfind(['\n']) {
+        Some(at) => log[at + 1..].to_string(),
+        None => log,
     }
 }
 
@@ -765,6 +1088,26 @@ pub async fn write_risk(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let (runs, _) = typed.after_write(&wire, answering);
+    // A line the model could not follow (a Tab, a history arrow) is read off
+    // the terminal's own echo when that corroborates both ends: only then is
+    // it graded as itself, and otherwise it keeps the High of an unreadable
+    // line (decision of 13-12, tanda A5).
+    if let WriteRuns::Runs {
+        gap: Some(_), ..
+    } = runs
+    {
+        let screen = the_screen(&handle).await;
+        let executions = handle
+            .exec_index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(line) = line_on_the_screen(&screen, &runs, &executions) {
+            return Some(crate::tools::classify_bash_command_in(
+                &line, workspace_root, None,
+            ));
+        }
+    }
     runs.risk(workspace_root)
 }
 
@@ -2131,6 +2474,7 @@ mod tests {
             WriteRuns::Runs {
                 line: "echo hola".into(),
                 unclear: false,
+                gap: None,
             }
         );
         assert_eq!(
@@ -2154,6 +2498,7 @@ mod tests {
             WriteRuns::Runs {
                 line: "sudo rm -rf /".into(),
                 unclear: false,
+                gap: None,
             }
         );
     }
@@ -2169,6 +2514,7 @@ mod tests {
             WriteRuns::Runs {
                 line: "sudo rm -rf /".into(),
                 unclear: false,
+                gap: None,
             }
         );
     }
@@ -2189,30 +2535,212 @@ mod tests {
         assert_eq!(runs, WriteRuns::Nothing, "there is nothing left to run");
     }
 
-    /// An arrow recalls history and a Tab completes text we never wrote: the
-    /// line is no longer what SuperShell typed, and it says so.
+    /// Decision of 13-12 (tanda A5, lote 114): the cursor keys are followed,
+    /// because a line edited with them is still exactly the line that will
+    /// run. Left and right move inside what was typed, Home and End jump, and
+    /// Delete takes the character under the cursor — none of them hides text
+    /// the way a Tab completion or a history recall does.
+    #[test]
+    fn cursor_keys_are_followed_and_keep_the_line_readable() {
+        // Home, then a prefix typed at the front: `sudo ` lands before `rm`.
+        let (_, typed) = TypedLine::default().after_write("rm -rf /", false);
+        let (_, typed) = typed.after_write("\u{1b}[H", false);
+        let (runs, _) = typed.after_write("sudo \n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "sudo rm -rf /".into(),
+                unclear: false,
+                gap: None,
+            }
+        );
+
+        // Left arrows into the middle, then an insert at the cursor.
+        let (_, typed) = TypedLine::default().after_write("echo hola", false);
+        let (_, typed) = typed.after_write("\u{1b}[D\u{1b}[D\u{1b}[D\u{1b}[D", false);
+        let (runs, _) = typed.after_write("adios \n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "echo adios hola".into(),
+                unclear: false,
+                gap: None,
+            }
+        );
+
+        // End jumps back to the front of the line after moving in.
+        let (_, typed) = TypedLine::default().after_write("echo hola", false);
+        let (_, typed) = typed.after_write("\u{1b}[D\u{1b}[F", false);
+        let (runs, _) = typed.after_write(" muy bien\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "echo hola muy bien".into(),
+                unclear: false,
+                gap: None,
+            }
+        );
+
+        // Delete takes the character under the cursor, not the one before it:
+        // `sudpo` with the cursor on the `p`, Delete: the `p` is what goes.
+        let (_, typed) = TypedLine::default().after_write("sudpo", false);
+        let (_, typed) = typed.after_write("\u{1b}[D\u{1b}[D", false);
+        let (_, typed) = typed.after_write("\u{1b}[3~", false);
+        let (runs, _) = typed.after_write("\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "sudo".into(),
+                unclear: false,
+                gap: None,
+            }
+        );
+
+        // The application-mode spellings a terminal sends when the shell
+        // turns them on (`\u{1b}O…`) are the same four keys.
+        let (_, typed) = TypedLine::default().after_write("echo hola", false);
+        let (_, typed) = typed.after_write("\u{1b}OD\u{1b}OD", false);
+        let (runs, _) = typed.after_write("!\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "echo ho!la".into(),
+                unclear: false,
+                gap: None,
+            }
+        );
+
+        // Backspace is still the one-character edit it always was.
+        let (_, typed) = TypedLine::default().after_write("sudp", false);
+        let (_, typed) = typed.after_write("\u{7f}", false);
+        let (runs, _) = typed.after_write("o ls\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "sudo ls".into(),
+                unclear: false,
+                gap: None,
+            }
+        );
+    }
+
+    /// A Tab or a history recall hides text SuperShell never wrote, so the
+    /// line carries a gap; the screen (the shell's own echo) is what can fill
+    /// it, and these are the cases where it does and where it does not.
+    #[test]
+    fn a_gap_is_filled_from_the_screen_only_when_it_corroborates() {
+        let executions = vec![ExecEntry {
+            number: 1,
+            line: 0,
+            command: "echo hola".into(),
+            timestamp: Utc::now(),
+        }];
+
+        // Tab: the shell completed `git che` into `git check`, and the log's
+        // last line shows it. The known text before and after the gap anchors
+        // the read, and the line is graded as itself.
+        let (_, typed) = TypedLine::default().after_write("git che\t", false);
+        let (runs, _) = typed.after_write("\n", false);
+        let line = line_on_the_screen("$ git check", &runs, &executions);
+        assert_eq!(line.as_deref(), Some("git check"));
+
+        // More typed after the Tab, in an earlier write: the echo has it too.
+        let (_, typed) = TypedLine::default().after_write("rm -rf /ho\t", false);
+        let (runs, _) = typed.after_write("me\n", false);
+        let line = line_on_the_screen("$ rm -rf /home", &runs, &executions);
+        assert_eq!(line.as_deref(), Some("rm -rf /home"));
+
+        // A redraw in the tail (`\r` plus the clear-to-end sequence) leaves
+        // the current display after the last `\r`.
+        let (_, typed) = TypedLine::default().after_write("git che\t", false);
+        let (runs, _) = typed.after_write("\n", false);
+        let line = line_on_the_screen("$ git ch\r\x1b[K$ git check", &runs, &executions);
+        assert_eq!(line.as_deref(), Some("git check"));
+
+        // A history recall: nothing of the line is known, but the recalled
+        // order is one the shell already ran, and the echo matches it.
+        let (_, typed) = TypedLine::default().after_write("\u{1b}[A", false);
+        let (runs, _) = typed.after_write("\n", false);
+        let line = line_on_the_screen("$ echo hola", &runs, &executions);
+        assert_eq!(line.as_deref(), Some("echo hola"));
+
+        // Something typed after the recall rides the same anchor.
+        let (_, typed) = TypedLine::default().after_write("\u{1b}[A", false);
+        let (runs, _) = typed.after_write(" && ls\n", false);
+        let line = line_on_the_screen("$ echo hola && ls", &runs, &executions);
+        assert_eq!(line.as_deref(), Some("echo hola && ls"));
+
+        // Nothing corroborates: a prompt with no echo of the gap is not a
+        // line to grade, and the gap keeps its High.
+        let (_, typed) = TypedLine::default().after_write("git che\t", false);
+        let (runs, _) = typed.after_write("\n", false);
+        let line = line_on_the_screen("$ ", &runs, &executions);
+        assert_eq!(line, None);
+
+        // The tail that does not end with what was typed after the gap is
+        // not the line either, whatever else it contains.
+        let (_, typed) = TypedLine::default().after_write("git che\t", false);
+        let (runs, _) = typed.after_write("ck\n", false);
+        let line = line_on_the_screen("$ git check --all", &runs, &executions);
+        assert_eq!(line, None);
+
+        // A recall with nothing in the history to match stays unreadable.
+        let (_, typed) = TypedLine::default().after_write("\u{1b}[A", false);
+        let (runs, _) = typed.after_write("\n", false);
+        let line = line_on_the_screen("$ rm -rf /", &runs, &[]);
+        assert_eq!(line, None);
+    }
+
+    /// A history arrow and a Tab put text on the line that no write carried:
+    /// the line keeps a gap, and until the screen corroborates it the gap
+    /// grades like any unreadable line. The weirder keys do worse: no screen
+    /// is asked for them at all.
     #[test]
     fn an_edit_key_or_a_completion_makes_the_line_unreadable() {
         // Up arrow: a command from the shell's history, which we cannot see.
         let (runs, typed) = TypedLine::default().after_write("\u{1b}[A", false);
         assert_eq!(runs, WriteRuns::Nothing);
-        assert!(typed.unclear, "an arrow key leaves the line unreadable");
+        assert!(typed.hidden, "a history arrow hides the line");
         let (runs, _) = typed.after_write("\n", false);
         assert_eq!(
             runs,
             WriteRuns::Runs {
                 line: String::new(),
                 unclear: true,
+                gap: Some(ScreenGap {
+                    before: String::new(),
+                    after: String::new(),
+                }),
             }
         );
 
-        // Tab: the shell completes `rm -rf /ho` into something we did not write.
+        // Tab: the shell completes `rm -rf /ho` into something we did not
+        // write. The known text is kept — the anchor for reading the screen.
         let (runs, _) = TypedLine::default().after_write("rm -rf /ho\tme\n", false);
         assert_eq!(
             runs,
             WriteRuns::Runs {
                 line: "rm -rf /home".into(),
                 unclear: true,
+                gap: Some(ScreenGap {
+                    before: "rm -rf /ho".into(),
+                    after: "me".into(),
+                }),
+            }
+        );
+
+        // A weird key (a function key, a bare escape) is not a gap the screen
+        // can fill: the line is unreadable and stays that way.
+        let (runs, typed) = TypedLine::default().after_write("ls\u{1b}[15~", false);
+        assert_eq!(runs, WriteRuns::Nothing);
+        assert!(typed.unclear, "a weird key is not a gap to read");
+        let (runs, _) = typed.after_write("\n", false);
+        assert_eq!(
+            runs,
+            WriteRuns::Runs {
+                line: "ls".into(),
+                unclear: true,
+                gap: None,
             }
         );
     }
@@ -2230,6 +2758,7 @@ mod tests {
             WriteRuns::Runs {
                 line: "sudo ls".into(),
                 unclear: false,
+                gap: None,
             }
         );
     }
@@ -2260,6 +2789,7 @@ mod tests {
             WriteRuns::Runs {
                 line: "ls".into(),
                 unclear: false,
+                gap: None,
             }
         );
     }
@@ -2335,10 +2865,9 @@ mod tests {
             Some(crate::tools::RiskLevel::High),
             "a line we cannot read is at least High"
         );
-        // A line that is both hidden and dangerous keeps the worse level.
-        assert_eq!(
-            level("sudo \u{1b}[A\n", false),
-            Some(crate::tools::RiskLevel::Critical)
-        );
+        // A `sudo` half typed and then a history arrow: the arrow recalls an
+        // order that replaces the whole line, so the `sudo` is not what will
+        // run and the level is the unreadable line's, not the prefix's.
+        assert_eq!(level("sudo \u{1b}[A\n", false), Some(crate::tools::RiskLevel::High));
     }
 }
