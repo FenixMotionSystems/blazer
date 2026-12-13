@@ -14,6 +14,12 @@ Prefer `desktop_ui`: it is exact and costs far less than reading images.
 
 Use screenshots and coordinates when the app is not listed or draws its own interface, or to check how something looks. On Linux, an Electron or Chromium app is only listed if it was started with `ACCESSIBILITY_ENABLED=1 <app> --force-renderer-accessibility`; tell the person when that is what is missing. On Wayland, element positions are relative to the window, so never turn them into `mouse_click` coordinates.
 
+## Windows, Captures and the Clipboard
+
+- `window-focus`, `window-move`, `window-resize` and `window-close` act on a whole window, and always name it: the id from `windows`. None of them falls back to "the window in front", because that is whatever the person happened to be using a second ago.
+- `shot` captures one control to a file: name the control and where the image goes. It is for a detail a screenshot of the whole screen would lose. On Linux it answers that it is not available, since a control's position is relative to its window there; use `screenshot` instead.
+- `clipboard-get` reads what was copied last, raw. `clipboard-set` replaces it and does not paste; to paste, use `type` with `clipboard`. What is on the clipboard is often private: read it when the person asked about what they copied, and do not send it anywhere else.
+
 ## Operating Loop for Coordinates
 
 1. Observe first with `screenshot` unless the user has just given exact, current screen coordinates.

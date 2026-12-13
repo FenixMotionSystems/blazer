@@ -1008,7 +1008,7 @@ impl ToolType {
             Self::MouseClick => "Click the mouse at absolute screen coordinates via the mk backend",
             Self::KeyPress => "Press a keyboard key or combination via the mk backend (e.g. 'ctrl+c', 'Return', 'Escape')",
             Self::TypeText => "Type a string of text as keyboard input via the mk backend",
-            Self::DesktopUi => "Read and operate desktop apps by control name through the accessibility tree, without coordinates",
+            Self::DesktopUi => "Read and operate desktop apps by control name through the accessibility tree, without coordinates; move, resize, close and focus whole windows, capture one control, and read or write the clipboard",
             Self::BrowserOpen => "Open a headed Chromium browser, optionally loading an initial URL",
             Self::BrowserNavigate => "Navigate the open browser to a URL and return the page title",
             Self::BrowserScreenshot => "Capture a compact browser screenshot file path for a page or specific element",
@@ -3635,10 +3635,10 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["windows", "tree", "find", "value", "wait", "check", "click", "double-click", "right-click", "focus", "type", "set-value", "toggle", "expand", "menu", "drag"],
-                        "description": "windows: list windows. tree: list a window's controls. find: search every window. value: read a control's state. wait: wait for a control. check: test if acting is safe. click: press a control. double-click and right-click: press it twice or with the right button. focus: focus a control. type: enter text in a control, only if its window is active. set-value: write a value into a field or slider. toggle: switch a check box or a switch. expand: open a tree row or a combo box (collapse to close it). menu: open a control's context menu. drag: move one control onto another."
+                        "enum": ["windows", "tree", "find", "value", "wait", "check", "click", "double-click", "right-click", "focus", "type", "set-value", "toggle", "expand", "menu", "drag", "window-focus", "window-move", "window-resize", "window-close", "shot", "clipboard-get", "clipboard-set"],
+                        "description": "windows: list windows. tree: list a window's controls. find: search every window. value: read a control's state. wait: wait for a control. check: test if acting is safe. click: press a control. double-click and right-click: press it twice or with the right button. focus: focus a control. type: enter text in a control, only if its window is active. set-value: write a value into a field or slider. toggle: switch a check box or a switch. expand: open a tree row or a combo box (collapse to close it). menu: open a control's context menu. drag: move one control onto another. window-focus, window-move, window-resize and window-close: raise, move, resize or close a whole window, by id. shot: capture just one control to an image file. clipboard-get and clipboard-set: read or replace the system clipboard."
                     },
-                    "window": { "type": "string", "description": "Window id from the windows action. Default: the active window" },
+                    "window": { "type": "string", "description": "Window id from the windows action. Default: the active window, except in the window-* actions, which always name one" },
                     "name": { "type": "string", "description": "Control name, exact and case-insensitive. Required by find, value, wait, click, double-click, right-click, focus, type, set-value, toggle, expand, menu and drag unless id is set" },
                     "id": { "type": "string", "description": "Control automation id, used instead of name" },
                     "contains": { "type": "boolean", "description": "Treat name as a substring. For tree, filters by it" },
@@ -3653,7 +3653,12 @@ impl ToolType {
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60, "description": "wait only: seconds to wait, default 10" },
                     "min_idle_secs": { "type": "integer", "minimum": 0, "description": "check only: seconds without user input" },
                     "active_window": { "type": "string", "description": "check only: the active window's title must contain this" },
-                    "focused": { "type": "string", "description": "check only: the focused control's name must contain this" }
+                    "focused": { "type": "string", "description": "check only: the focused control's name must contain this" },
+                    "x": { "type": "integer", "description": "window-move only: X coordinate for the window's top-left corner" },
+                    "y": { "type": "integer", "description": "window-move only: Y coordinate for the window's top-left corner" },
+                    "width": { "type": "integer", "minimum": 1, "description": "window-resize only: the window's new width in pixels" },
+                    "height": { "type": "integer", "minimum": 1, "description": "window-resize only: the window's new height in pixels" },
+                    "out": { "type": "string", "description": "shot only: where to save the image, as a file path" }
                 },
                 "required": ["action"]
             }),
@@ -4723,7 +4728,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, value?: str, collapse?: bool, to_name?: str, to_id?: str, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
+            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, value?: str, collapse?: bool, to_name?: str, to_id?: str, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str, x?: int, y?: int, width?: int, height?: int, out?: str",
             Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
@@ -4869,7 +4874,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, value?: str, collapse?: bool, to_name?: str, to_id?: str, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
+            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, value?: str, collapse?: bool, to_name?: str, to_id?: str, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str, x?: int, y?: int, width?: int, height?: int, out?: str",
             Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
@@ -5950,6 +5955,43 @@ mod tests {
         assert!(schema["properties"]["value"].is_object(), "{schema}");
         assert!(schema["properties"]["to_name"].is_object(), "{schema}");
         assert!(schema["properties"]["collapse"].is_object(), "{schema}");
+    }
+
+    /// Lote 221: mk also moves, resizes, closes and focuses a window, captures
+    /// one control, and reads and writes the clipboard. The model reaches them
+    /// by name, so each one has to be in the action list with the arguments it
+    /// cannot work without.
+    #[test]
+    fn desktop_ui_offers_the_window_clipboard_and_capture_actions() {
+        let schema = ToolType::DesktopUi.parameters_schema();
+        let actions: Vec<&str> = schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("the action enum")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        for action in [
+            "window-focus",
+            "window-move",
+            "window-resize",
+            "window-close",
+            "shot",
+            "clipboard-get",
+            "clipboard-set",
+        ] {
+            assert!(
+                actions.contains(&action),
+                "the schema does not offer {action}: {actions:?}"
+            );
+        }
+        for argument in ["x", "y", "width", "height", "out"] {
+            assert!(
+                schema["properties"][argument].is_object(),
+                "the schema has no {argument}: {schema}"
+            );
+        }
+        // The clipboard's own text is `text`, which `type` already carries.
+        assert!(schema["properties"]["text"].is_object(), "{schema}");
     }
 
     #[test]

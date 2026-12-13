@@ -129,6 +129,15 @@ pub struct DesktopUiArgs {
     pub min_idle_secs: Option<u64>,
     pub active_window: Option<String>,
     pub focused: Option<String>,
+    /// `window-move`: where the window's top-left corner goes.
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    /// `window-resize`: how big the window becomes.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `shot`: the file the control's capture is saved to, like `mk ui shot
+    /// --out`.
+    pub out: Option<String>,
 }
 
 /// A whole Electron window runs to thousands of nodes, most of them unnamed
@@ -141,6 +150,12 @@ const DESKTOP_WAIT_DEFAULT_SECS: u64 = 10;
 const DESKTOP_WAIT_MAX_SECS: u64 = 60;
 #[cfg(feature = "computer-use")]
 const DESKTOP_WAIT_INTERVAL_MS: u64 = 250;
+/// `mk ui shot`'s own defaults: 8 px of padding around the control's bounds
+/// (tolerates shadows) and no zoom.
+#[cfg(feature = "computer-use")]
+const SHOT_PADDING: u32 = 8;
+#[cfg(feature = "computer-use")]
+const SHOT_ZOOM: u32 = 1;
 
 fn default_button() -> String {
     "left".to_string()
@@ -420,6 +435,116 @@ mod crosshair_tests {
         record_cursor(640, 480);
         assert_eq!(last_cursor(), Some((640, 480)));
     }
+
+    /// Lote 221: the last of mk's window and clipboard surface joins the tool.
+    /// Every one of these refusals has to land BEFORE the desktop is touched —
+    /// a move with no coordinates must not fall back to "the active window" and
+    /// shift whatever happened to be in front.
+    ///
+    /// The action table itself is behind the feature, so these three run with
+    /// `--features computer-use` like the rest of the desktop tests.
+    #[cfg(feature = "computer-use")]
+    #[test]
+    fn the_window_actions_ask_for_the_window_and_its_geometry_first() {
+        for action in ["window-focus", "window-move", "window-resize", "window-close"] {
+            let args = DesktopUiArgs {
+                action: action.into(),
+                ..Default::default()
+            };
+            let error = run_desktop_ui(&args).unwrap_err().to_string();
+            assert!(error.contains("needs window"), "{action}: {error}");
+        }
+
+        let no_geometry = DesktopUiArgs {
+            action: "window-move".into(),
+            window: Some("123".into()),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_geometry)
+            .unwrap_err()
+            .to_string()
+            .contains("needs x and y"));
+
+        let no_size = DesktopUiArgs {
+            action: "window-resize".into(),
+            window: Some("123".into()),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_size)
+            .unwrap_err()
+            .to_string()
+            .contains("needs width and height"));
+    }
+
+    /// `shot` is `mk ui shot`: one control, one file, named by the caller.
+    #[cfg(feature = "computer-use")]
+    #[test]
+    fn a_capture_names_its_file_and_the_control_it_wants() {
+        let no_out = DesktopUiArgs {
+            action: "shot".into(),
+            window: Some("123".into()),
+            name: Some("Play".into()),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_out)
+            .unwrap_err()
+            .to_string()
+            .contains("needs out"));
+
+        let no_control = DesktopUiArgs {
+            action: "shot".into(),
+            window: Some("123".into()),
+            out: Some("/tmp/play.png".into()),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_control)
+            .unwrap_err()
+            .to_string()
+            .contains("needs name or id"));
+    }
+
+    /// The clipboard is one of the machine's doors out of the process
+    /// (`machine_guard`). A test build reports the closed door instead of
+    /// reading what the person copied or replacing it.
+    #[cfg(feature = "computer-use")]
+    #[test]
+    fn the_clipboard_is_a_door_the_suite_does_not_open() {
+        blazer_common::machine_guard::forget_attempts();
+        let read = DesktopUiArgs {
+            action: "clipboard-get".into(),
+            ..Default::default()
+        };
+        let error = run_desktop_ui(&read).unwrap_err().to_string();
+        assert!(error.contains("test build"), "{error}");
+        assert!(
+            blazer_common::machine_guard::attempts()
+                .contains(&blazer_common::machine_guard::MachineExit::PasteFromClipboard),
+            "the closed door is recorded"
+        );
+
+        let no_text = DesktopUiArgs {
+            action: "clipboard-set".into(),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&no_text)
+            .unwrap_err()
+            .to_string()
+            .contains("needs text"));
+
+        blazer_common::machine_guard::forget_attempts();
+        let write = DesktopUiArgs {
+            action: "clipboard-set".into(),
+            text: Some("hola".into()),
+            ..Default::default()
+        };
+        let error = run_desktop_ui(&write).unwrap_err().to_string();
+        assert!(error.contains("test build"), "{error}");
+        assert!(
+            blazer_common::machine_guard::attempts()
+                .contains(&blazer_common::machine_guard::MachineExit::CopyToClipboard),
+            "the closed door is recorded"
+        );
+    }
 }
 
 // ─── Implementations (require `computer-use` feature) ─────────────────────
@@ -662,6 +787,124 @@ fn desktop_window(args: &DesktopUiArgs) -> anyhow::Result<String> {
         .map_err(|e| anyhow::anyhow!("No window given and no active window is known: {e}"))
 }
 
+/// The window a window action acts on: named, never guessed.
+///
+/// `desktop_window` falls back to the active one, which is right for reading a
+/// control and wrong for a move: the window in front is whatever the person was
+/// using a second ago. mk's own `window move`/`resize`/`close` take an id for
+/// the same reason.
+#[cfg(feature = "computer-use")]
+fn named_window(args: &DesktopUiArgs) -> anyhow::Result<String> {
+    args.window
+        .as_deref()
+        .map(str::trim)
+        .filter(|window| !window.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "desktop_ui {} needs window: the id from the windows action",
+                args.action
+            )
+        })
+}
+
+/// Whether this build must stay inside the process, clipboard included. The
+/// barrier lives in `blazer-common`; `cfg!(test)` here is this crate's own test
+/// build, which that function cannot see.
+#[cfg(feature = "computer-use")]
+fn barred_from_the_machine() -> bool {
+    cfg!(test) || blazer_common::machine_guard::active()
+}
+
+/// The clipboard, read. `mk::output::clipget::read_clipboard` is the same
+/// reader `mk clipboard get` prints from, raw and untrimmed.
+#[cfg(feature = "computer-use")]
+fn read_clipboard_text() -> anyhow::Result<String> {
+    if barred_from_the_machine() {
+        blazer_common::machine_guard::record(
+            blazer_common::machine_guard::MachineExit::PasteFromClipboard,
+        );
+        anyhow::bail!("the clipboard is not read from a test build");
+    }
+    mk::output::clipget::read_clipboard()
+        .map_err(|e| anyhow::anyhow!("Reading the clipboard failed: {e}"))
+}
+
+/// The clipboard, written. mk writes it on Windows (`clipset`, the half `mk
+/// paste` uses) and, on Linux and macOS, through the same tools it detects for
+/// `mk paste` — without the Ctrl+V that would make this a `type`.
+#[cfg(feature = "computer-use")]
+fn write_clipboard_text(text: &str) -> anyhow::Result<()> {
+    if barred_from_the_machine() {
+        blazer_common::machine_guard::record(
+            blazer_common::machine_guard::MachineExit::CopyToClipboard,
+        );
+        anyhow::bail!("the clipboard is not written from a test build");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        mk::output::clipset::set_clipboard_text(text)
+            .map_err(|e| anyhow::anyhow!("Writing the clipboard failed: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("pbcopy did not start: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            anyhow::bail!("pbcopy exited with {status}");
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use mk::output::clipboard::{detect_clipboard_tool, ClipboardTool};
+        use std::io::Write;
+        use std::process::Command;
+
+        let tool = detect_clipboard_tool(mk::input::detect_display_server());
+        let mut command = match tool {
+            ClipboardTool::WlCopy => Command::new("wl-copy"),
+            ClipboardTool::Xclip => {
+                let mut command = Command::new("xclip");
+                command.args(["-selection", "clipboard"]);
+                command
+            }
+            ClipboardTool::Xsel => {
+                let mut command = Command::new("xsel");
+                command.args(["--clipboard", "--input"]);
+                command
+            }
+            ClipboardTool::None => anyhow::bail!(
+                "No clipboard writer available. Install wl-clipboard (Wayland) or xclip/xsel (X11)."
+            ),
+        };
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("The clipboard writer did not start: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            anyhow::bail!("The clipboard writer exited with {status}");
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = text;
+        anyhow::bail!("Writing the clipboard is not implemented on this system")
+    }
+}
+
 #[cfg(feature = "computer-use")]
 fn run_desktop_ui(args: &DesktopUiArgs) -> anyhow::Result<String> {
     use mk::accessibility as ui;
@@ -787,6 +1030,85 @@ fn run_desktop_ui(args: &DesktopUiArgs) -> anyhow::Result<String> {
             let (query, mode) = desktop_target(args)?;
             json(&ui::ui_focus(&desktop_window(args)?, &query, &mode)?)
         }
+        // mk's window actions, under its own verbs: `window focus`, `move`,
+        // `resize`, `close`. Best-effort per system, and always by id.
+        "window-focus" => {
+            let window = named_window(args)?;
+            mk::windows::focus_window(&window)?;
+            json(&serde_json::json!({ "ok": true, "window": window }))
+        }
+        "window-move" => {
+            let window = named_window(args)?;
+            let (x, y) = match (args.x, args.y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "desktop_ui window-move needs x and y: where the window goes"
+                    ))
+                }
+            };
+            mk::windows::move_window(&window, x, y)?;
+            json(&serde_json::json!({ "ok": true, "window": window, "x": x, "y": y }))
+        }
+        "window-resize" => {
+            let window = named_window(args)?;
+            let (width, height) = match (args.width, args.height) {
+                (Some(width), Some(height)) => (width, height),
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "desktop_ui window-resize needs width and height: how big it becomes"
+                    ))
+                }
+            };
+            mk::windows::resize_window(&window, width, height)?;
+            json(&serde_json::json!({
+                "ok": true,
+                "window": window,
+                "width": width,
+                "height": height
+            }))
+        }
+        "window-close" => {
+            let window = named_window(args)?;
+            mk::windows::close_window(&window)?;
+            json(&serde_json::json!({ "ok": true, "window": window }))
+        }
+        // `mk ui shot`: the window's capture, cropped to the control's bounds,
+        // with mk's own defaults for the padding and the zoom.
+        "shot" => {
+            let (query, mode) = desktop_target(args)?;
+            let out = args
+                .out
+                .as_deref()
+                .map(str::trim)
+                .filter(|out| !out.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("desktop_ui shot needs out: where to save the image")
+                })?;
+            let control = ui::ui_shot(
+                &desktop_window(args)?,
+                &query,
+                &mode,
+                out,
+                SHOT_PADDING,
+                SHOT_ZOOM,
+            )?;
+            json(&serde_json::json!({ "path": out, "control": control }))
+        }
+        // `mk clipboard get` and the write half of `mk paste`.
+        "clipboard-get" => read_clipboard_text(),
+        "clipboard-set" => {
+            let text = args
+                .text
+                .as_deref()
+                .map(str::trim_end)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("desktop_ui clipboard-set needs text: what to put there")
+                })?;
+            write_clipboard_text(text)?;
+            json(&serde_json::json!({ "ok": true, "chars": text.chars().count() }))
+        }
         "type" => {
             let (query, mode) = desktop_target(args)?;
             let text = args
@@ -803,7 +1125,9 @@ fn run_desktop_ui(args: &DesktopUiArgs) -> anyhow::Result<String> {
         }
         other => Err(anyhow::anyhow!(
             "Unknown desktop_ui action '{other}'. Expected windows, tree, find, value, wait, check, \
-             click, double-click, right-click, focus, type, set-value, toggle, expand, menu or drag."
+             click, double-click, right-click, focus, type, set-value, toggle, expand, menu, drag, \
+             window-focus, window-move, window-resize, window-close, shot, clipboard-get or \
+             clipboard-set."
         )),
     }
 }
