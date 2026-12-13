@@ -34,6 +34,12 @@ pub struct Config {
     #[serde(default)]
     pub tools: ToolsConfig,
 
+    /// `[sandbox]` — the places this server opens to the cage its own agents
+    /// run commands in (lote 226). The web chat has no shell of its own; a
+    /// coder job does, and its build wrapper may need a lock outside the repo.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+
     /// Deep Research feature config (§B6 of the deep-research spec). All
     /// helper roles default to "session" — the session's own provider/model —
     /// so a local-model user configures nothing.
@@ -113,6 +119,18 @@ impl Default for PdfConfig {
             per_chunk_timeout_secs: Self::default_per_chunk_timeout_secs(),
         }
     }
+}
+
+/// `[sandbox]` on the server: what its own agent runs (a coder job's shell,
+/// which is the only one that has one) may write beyond its checkout.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct SandboxConfig {
+    /// The places the `auto` jail mounts read-write, besides the workspace and
+    /// the toolchain caches (lote 226). Absolute paths; `~`, `/` and every key
+    /// store are refused when the list is read
+    /// ([`blazer_common::sandbox::valid_jail_writable_path`]).
+    #[serde(default)]
+    pub writable_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -2391,6 +2409,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             agent: AgentConfig::default(),
             tools: ToolsConfig::default(),
+            sandbox: SandboxConfig::default(),
             research: ResearchConfig::default(),
             pdf: PdfConfig::default(),
             agents: BTreeMap::new(),

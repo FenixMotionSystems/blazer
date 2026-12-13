@@ -222,6 +222,13 @@ pub struct BlazerClientTomlSandbox {
     /// agent's. Order is kept as written; duplicates are dropped on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_env: Option<Vec<String>>,
+    /// The places the `auto` jail mounts read-write besides the project and
+    /// the toolchain caches (lote 226): the shared lock of a build wrapper
+    /// lives outside the project, and inside the cage it was read-only, so
+    /// `flock` failed and nothing compiled. Absolute paths only; `~`, `/` and
+    /// every key store are refused when the list is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_paths: Option<Vec<String>>,
 }
 
 /// `[notify]` — the one switch that silences the desktop notices, and what it

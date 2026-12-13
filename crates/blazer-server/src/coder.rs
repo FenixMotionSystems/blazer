@@ -1144,6 +1144,21 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         .with_ask_user_tool_enabled(true)
         .use_builtin_agent("build")
         .session_id(session_id.clone())
+        // The places this server opens to the cage its jobs run in (lote
+        // 226): a build wrapper's shared lock may live outside the checkout,
+        // and inside the cage it was read-only. Read from `[sandbox]
+        // writable_paths`, and only the entries the one rule accepts.
+        .jail_writable_paths(
+            state
+                .config
+                .sandbox
+                .writable_paths
+                .iter()
+                .filter_map(|raw| {
+                    blazer_common::sandbox::valid_jail_writable_path(raw)
+                })
+                .collect::<Vec<_>>(),
+        )
         .account(account.clone())
         .search_keys(
             state

@@ -3173,6 +3173,10 @@ impl App {
             // conversation's grants. The builder stamps it on the executor,
             // which stamps it on the jail the next command builds.
             .jail_pass_env(jail_pass_env)
+            // The places the person opened to the cage, read fresh like the
+            // doors (lote 226): a shared lock outside the project is what a
+            // build wrapper needs, and inside it was read-only.
+            .jail_writable_paths(Self::sandbox_writable_paths())
             // The browser is the conversation's window, not the turn's: the
             // same slot every message, so a tab opened in one is still there in
             // the next (decision of 11-12, question 24.4).

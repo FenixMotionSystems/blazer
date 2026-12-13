@@ -67,6 +67,11 @@ impl App {
                 .unwrap_or_default(),
         );
         self.tool_executor.set_jail_pass_env(pass_env);
+        // The places the person opened to the cage, read fresh like the doors
+        // (lote 226): a shared lock outside the project has to be writable for
+        // a build wrapper to run at all.
+        self.tool_executor
+            .set_jail_writable_paths(Self::sandbox_writable_paths());
         let executor = Arc::clone(&self.tool_executor);
         tokio::spawn(async move {
             tracing::debug!(tool = %tool_name, id = %tool_id, "local tool execution starting");

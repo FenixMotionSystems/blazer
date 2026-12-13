@@ -286,6 +286,34 @@ pub fn plan(
     })
 }
 
+/// Give an `auto` jail the places the person opened read-write (lote 226).
+///
+/// Only what is there is mounted — a lock whose folder is gone is a sentence
+/// from the command, not from bwrap — and nothing the jail keeps hidden is
+/// ever added, even if a hand-edited config names it. Deduplicated, because a
+/// path may be both a call's own `cwd` and the person's list.
+pub fn with_the_writable_paths(
+    mut jail: AgentJail,
+    paths: &[std::path::PathBuf],
+) -> AgentJail {
+    let hidden = crate::tools::guardrails::unmounted_in_jail(&jail.home);
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        if hidden
+            .iter()
+            .any(|key| path == key || path.starts_with(key))
+        {
+            continue;
+        }
+        if !jail.extra_rw.contains(path) {
+            jail.extra_rw.push(path.clone());
+        }
+    }
+    jail
+}
+
 /// What one call of `bash` gets: where it runs, and whether the model has to be
 /// told something about it.
 #[derive(Debug, Clone)]
@@ -744,6 +772,110 @@ mod tests {
             "the rest of the home must stay read-only: {}",
             result.output
         );
+    }
+
+    // --- Lote 226: the places the person opens to the cage --------------- //
+
+    /// A lock outside the project, the shape `cargo-safe` has: `~` is
+    /// read-only in `auto`, so `flock` failed and nothing compiled. The list
+    /// from `[sandbox] writable_paths` is mounted read-write — a file as well
+    /// as a folder — and everything else stays shut.
+    #[tokio::test]
+    async fn in_auto_a_listed_lock_outside_the_project_is_writable() {
+        if skips_without_bwrap() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let lock = home.join("compartido/.cargo.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let mut executor = executor(PermissionMode::BypassPermissions, &home);
+        executor.set_jail_writable_paths([lock.clone()]);
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": format!(
+                        "flock {} true && echo CANDADO\\n\\
+                         touch {} && echo ESCRITO",
+                        lock.display(),
+                        lock.display()
+                    )
+                }),
+            )
+            .await
+            .expect("bash runs");
+        assert!(
+            result.output.contains("CANDADO") && result.output.contains("ESCRITO"),
+            "a listed lock must be writable inside the cage: {}",
+            result.output
+        );
+    }
+
+    /// Lote 226 — the executor's list reaches the jail it builds, and a key
+    /// store a hand-edited config names still does not. Pure: no bwrap runs.
+    #[test]
+    fn the_persons_list_reaches_the_jail_and_a_key_never_does() {
+        let (_tmp, home) = fixture();
+        let lock = home.join("compartido/.cargo.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let jail = plan(
+            &PermissionMode::BypassPermissions,
+            &JailStatus::Ready,
+            true,
+            Some(&home.join("proyecto")),
+            None,
+            Some(&home),
+        )
+        .expect("auto is jailed");
+        let jail = with_the_writable_paths(
+            jail,
+            &[
+                lock.clone(),
+                home.join(".ssh"),
+                home.join("no-existe"),
+            ],
+        );
+        assert_eq!(
+            jail.extra_rw,
+            vec![lock],
+            "only what is there, and never a key store: {:?}",
+            jail.extra_rw
+        );
+    }
+
+    /// The rule on the list itself: never the home, never the root, never a
+    /// key store or a key.
+    #[test]
+    fn a_jail_writable_path_is_never_the_home_the_root_or_a_key() {        use blazer_common::sandbox::valid_jail_writable_path as valid;
+        assert_eq!(
+            valid("/home/ana/proyectos/blazer/worktrees/.cargo.lock"),
+            Some(std::path::PathBuf::from(
+                "/home/ana/proyectos/blazer/worktrees/.cargo.lock"
+            ))
+        );
+        for refused in [
+            "~",
+            "~/",
+            "~/.cargo",
+            "/",
+            "relative/path",
+            "/home/ana/../otro",
+            "/home/ana/.ssh",
+            "/home/ana/.ssh/id_rsa",
+            "/home/ana/.gnupg/private-keys-v1.d",
+            "/home/ana/.blazer/auth.json",
+            "/home/ana/.password-store",
+            "/home/ana/claves/id_ed25519",
+            "/home/ana/certs/servidor.pem",
+            "",
+        ] {
+            assert!(
+                valid(refused).is_none(),
+                "{refused:?} must not be opened to the jail"
+            );
+        }
     }
 
     // --- Task `ruta-que-ya-no-existe` (lote 132): what the jail does when a

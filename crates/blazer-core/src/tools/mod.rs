@@ -442,6 +442,13 @@ pub struct ToolExecutor {
     /// added to while the turn runs; the values are read where the jail is
     /// built, so a value never sits in a card or a record.
     jail_pass_env: std::sync::Mutex<Vec<String>>,
+    /// The places the person opened to the jail, read-write, beyond the
+    /// workspace and the toolchain caches (lote 226): a shared lock such as
+    /// `cargo-safe`'s lives outside the project, and inside the cage it was
+    /// read-only, so every build stopped at `flock`. The list is the one the
+    /// surface read from its config and already validated; the jail mounts
+    /// what still exists.
+    jail_writable_paths: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1552,6 +1559,7 @@ impl ToolExecutor {
             permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
             jail_home: std::sync::Mutex::new(None),
             jail_pass_env: std::sync::Mutex::new(Vec::new()),
+            jail_writable_paths: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1594,6 +1602,7 @@ impl ToolExecutor {
             permission_mode: std::sync::Mutex::new(crate::PermissionMode::Default),
             jail_home: std::sync::Mutex::new(None),
             jail_pass_env: std::sync::Mutex::new(Vec::new()),
+            jail_writable_paths: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1833,6 +1842,32 @@ impl ToolExecutor {
         *self.jail_pass_env.lock().unwrap_or_else(|e| e.into_inner()) = list;
     }
 
+    /// The places the person opened to the jail, read-write, beside the
+    /// workspace and the toolchain caches (lote 226): a shared lock such as
+    /// `cargo-safe`'s lives outside the project, and inside the cage it was
+    /// read-only, so every build stopped at `flock`. The surface reads its own
+    /// `[sandbox] writable_paths`, validates it and sets it here at every turn.
+    pub fn set_jail_writable_paths(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut list: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if !list.contains(&path) {
+                list.push(path);
+            }
+        }
+        *self
+            .jail_writable_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    /// The list as it stands, in the order it was given.
+    pub fn jail_writable_paths(&self) -> Vec<PathBuf> {
+        self.jail_writable_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// One more variable the jail lets through, added while the turn runs:
     /// the person said yes to the agent's request for it, and every command
     /// from here on in this session finds it.
@@ -1916,6 +1951,13 @@ impl ToolExecutor {
         };
         if let Some(jail) = plan.jail.as_mut() {
             jail.pass_env = pass_env;
+        }
+        // The places the person opened, on top of the workspace and the
+        // caches (lote 226): a lock outside the project is what a shared
+        // build needs, and inside the cage it was read-only.
+        if let Some(jail) = plan.jail.take() {
+            let writable = self.jail_writable_paths();
+            plan.jail = Some(crate::tools::jail::with_the_writable_paths(jail, &writable));
         }
         plan
     }

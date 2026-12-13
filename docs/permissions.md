@@ -218,6 +218,15 @@ What the jail mounts, and why it is not the whole home:
 A `cwd` outside the working folder is writable too when a call asks to start
 there — a build in another checkout is a real thing — and nothing else is.
 
+**A path the person lists** is the other way in: `[sandbox] writable_paths` in
+`client.toml` (or in `blazer-server.toml` for a coder job) mounts a folder or a
+file read-write, and the case it exists for is a build wrapper whose lock lives
+outside the repository — `cargo-safe` opens `worktrees/.cargo.lock`, and inside
+the cage it was read-only, so `flock` failed and nothing compiled. The rule is
+one and it is checked when the list is read: an absolute path, never `~` or `/`,
+never a key store or a key. A command that fails on a read-only path says so in
+its own result, naming the cage and this list.
+
 **Orders that talk to a remote are the exception, and they are the point.** A
 `git push`, `git pull`, `git fetch`, `git ls-remote`, a `clone` of a remote URL
 and any `gh …` need your credentials, and those live behind your desktop

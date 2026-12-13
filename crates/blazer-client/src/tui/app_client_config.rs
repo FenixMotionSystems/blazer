@@ -110,6 +110,35 @@ impl App {
         names
     }
 
+    /// `[sandbox].writable_paths` from a parsed config: the places the `auto`
+    /// jail mounts read-write, absolute and never a key store (lote 226).
+    /// Split out from the reader below so the rule is testable without a real
+    /// file on disk.
+    pub(super) fn sandbox_writable_paths_in(config: &BlazerClientToml) -> Vec<std::path::PathBuf> {
+        let mut paths: Vec<std::path::PathBuf> = config
+            .sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.writable_paths.clone())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|raw| blazer_common::sandbox::valid_jail_writable_path(raw))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// `[sandbox] writable_paths` from blazer-client.toml, read fresh on every
+    /// call like `sandbox_pass_env`: the agent is rebuilt per turn, so a line
+    /// the person just wrote lands on the very next one.
+    pub(super) fn sandbox_writable_paths() -> Vec<std::path::PathBuf> {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .map(|config| Self::sandbox_writable_paths_in(&config))
+            .unwrap_or_default()
+    }
+
     /// `[sandbox] pass_env` from blazer-client.toml, read fresh on every call
     /// like `skills_enabled()`: the agent is rebuilt per turn, so the file the
     /// «Siempre» answer just wrote lands on the very next one.
@@ -640,24 +669,66 @@ mod agent_limits_tests {
     }
 }
 
+#[cfg(test)]
+mod sandbox_writable_paths_tests {
+    use super::*;
+
+    /// Lote 226 — `[sandbox] writable_paths` is the person's list of places
+    /// the `auto` cage may write; the shared lock of `cargo-safe` is the case
+    /// it exists for. The rule is one: absolute, never `~` or `/`, never a key.
+    #[test]
+    fn only_absolute_paths_and_never_a_key_store() {
+        let config: BlazerClientToml = toml::from_str(
+            r#"
+            [sandbox]
+            writable_paths = [
+              "/home/ana/proyectos/blazer/worktrees/.cargo.lock",
+              "/home/ana/proyectos/blazer/worktrees",
+              "/home/ana/proyectos/blazer/worktrees",
+              "~",
+              "~/proyectos",
+              "/",
+              "relativo/ruta",
+              "/home/ana/.ssh",
+              "/home/ana/.blazer/auth.json",
+              "/home/ana/certs/servidor.pem",
+            ]
+            "#,
+        )
+        .expect("a valid client config");
+
+        let paths = App::sandbox_writable_paths_in(&config);
+        assert_eq!(
+            paths,
+            vec![
+                std::path::PathBuf::from("/home/ana/proyectos/blazer/worktrees"),
+                std::path::PathBuf::from(
+                    "/home/ana/proyectos/blazer/worktrees/.cargo.lock"
+                ),
+            ],
+            "the two real places are kept once each, and nothing else: {paths:?}"
+        );
+    }
+
+    /// A file with no `[sandbox]` table is the config every install had before
+    /// this lot: no places opened, and no complaint.
+    #[test]
+    fn a_config_without_the_table_opens_nothing() {
+        let config: BlazerClientToml = toml::from_str("").expect("an empty config");
+        assert!(App::sandbox_writable_paths_in(&config).is_empty());
+    }
+}
+
 /// "Omen alpha": two TUI processes in the same project shared one
 /// `blazer-client.toml`. Before `connection_snapshot`, every send re-read the
 /// file (`current_client_connection` -> `load_client_toml_for_write`), so
 /// process B switching mode/provider silently retargeted process A's NEXT
-/// send too — A was on a local model in server mode, B switched to
-/// direct/OpenAI, and A's next turn resolved against B's settings and failed
-/// at the provider ("`omen alpha` is not in the provider OpenAI").
-///
-/// These tests use `update_client_connection_at`/`connection_snapshot_at` —
-/// the explicit-path seams behind the real `update_client_connection` (what
-/// the mode/provider/model pickers call) and `App::new()`'s startup read —
-/// pointed at a `tempfile::TempDir`, never the real cwd or `~/.blazer`.
-/// Changing the process cwd instead would race every other test in this
-/// binary, which run in parallel.
+/// send too. These tests point at a `tempfile::TempDir`, never the real cwd
+/// or `~/.blazer`: changing the process cwd would race every other test in
+/// this binary, which run in parallel.
 #[cfg(test)]
 mod omen_alpha_tests {
     use super::*;
-
     fn write_connection_toml(path: &std::path::Path, body: &str) {
         std::fs::write(path, format!("[connection]\n{body}")).expect("write temp client.toml");
     }

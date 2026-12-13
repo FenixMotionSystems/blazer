@@ -61,6 +61,10 @@ pub struct AgentBuilder {
     /// person's list plus this session's grants (decision of 13-12, tanda
     /// A5). Names only; the values are read where the jail is built.
     jail_pass_env: Vec<String>,
+    /// The places the person opened to the `auto` jail read-write, beyond the
+    /// workspace and the toolchain caches (lote 226). Already validated by the
+    /// surface; the jail mounts what still exists.
+    jail_writable_paths: Vec<PathBuf>,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<crate::tools::image::ImageAnalysisRuntime>,
     session_id: Option<String>,
@@ -186,6 +190,7 @@ impl AgentBuilder {
             tool_runtime_hint: None,
             workspace_dir: None,
             jail_pass_env: Vec::new(),
+            jail_writable_paths: Vec::new(),
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             session_id: None,
@@ -390,6 +395,15 @@ impl AgentBuilder {
     /// are read where the jail is built, and never sit in a card or a record.
     pub fn jail_pass_env(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.jail_pass_env = names.into_iter().collect();
+        self
+    }
+
+    /// The places the person opened to the `auto` jail read-write (lote 226):
+    /// a shared lock outside the project, a cache in an unusual place. The
+    /// surface has already read and validated its `[sandbox] writable_paths`;
+    /// the jail mounts what is still there and keeps every key store shut.
+    pub fn jail_writable_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.jail_writable_paths = paths.into_iter().collect();
         self
     }
 
@@ -866,6 +880,7 @@ impl AgentBuilder {
             tool_runtime_hint,
             workspace_dir,
             jail_pass_env,
+            jail_writable_paths,
             host_capabilities_manifest,
             image_analysis_runtime,
             session_id,
@@ -1790,6 +1805,7 @@ impl AgentBuilder {
                 // (the surface reads both fresh), and grown by a yes to
                 // `env_request` while the turn runs.
                 te.set_jail_pass_env(jail_pass_env.clone());
+                te.set_jail_writable_paths(jail_writable_paths.clone());
                 te
             },
             mcp_executor,
