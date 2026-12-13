@@ -3177,6 +3177,10 @@ impl App {
             // same slot every message, so a tab opened in one is still there in
             // the next (decision of 11-12, question 24.4).
             .browser_session(self.session_browser_slot())
+            // Which browser that window is, as `/tools browser choose` left it
+            // in the client config (decision of 11-12, 27.1). Read per turn so
+            // a choice made while the session is open lands on the next open.
+            .browser_preference(Self::browser_choice())
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

@@ -18,6 +18,24 @@ Use this guide before any `browser_*` call.
 - `browser_console`: use for JavaScript errors and warnings.
 - `browser_network`: use when data loading, status codes, or request failures matter.
 
+## Which Browser Is Behind The Tools
+
+The tools are the same whichever browser answers, and the person chose it, not
+you. `browser_open` says which transport it opened with.
+
+- **Chromium families speak CDP.** Everything above works, `browser_snapshot`
+  and `browser_click_ax` included.
+- **Firefox, Edge and Safari speak WebDriver BiDi.** The tools are the same, but
+  the accessibility tree is a CDP read: `browser_snapshot` and
+  `browser_click_ax` answer that they are not available over this transport and
+  name what to use instead. On those browsers read with `browser_content` or
+  `browser_evaluate` and act with `browser_click` plus a selector.
+- **Do not swap the browser to get a tool back.** The choice is the person's; if
+  the tree is what the task needs, say so and let them switch with
+  `/tools browser choose`.
+- A refused read is not a broken page: the session stays open and the next tool
+  call still works on it.
+
 ## Interaction Rules
 
 - Do not click by CSS selector unless the selector is stable and specific.

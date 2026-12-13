@@ -126,6 +126,10 @@ pub struct BlazerClientToml {
     /// another machine. See [`BlazerClientTomlPeers`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<BlazerClientTomlPeers>,
+    /// `[browser]` — which installed browser the agent drives, remembered by
+    /// the selector. See [`BlazerClientTomlBrowser`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BlazerClientTomlBrowser>,
     /// The Fenix Deck's view of the sessions this client has open. See
     /// [`BlazerClientTomlDeck`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,6 +354,21 @@ pub struct BlazerClientTomlPeers {
     /// know falls back to asking instead of failing to read the whole file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+}
+
+/// `[browser] id = "firefox"` — which of the installed browsers the agent
+/// drives, as the selector left it (decision of 11-12, question 27.1).
+///
+/// It is a client file and not an environment variable because the choice is
+/// the person's and outlives a run: the next TUI starts on the same browser.
+/// The id is the one detection reports (`chrome`, `chromium`, `edge`, `brave`,
+/// `firefox`, `firefox-esr`, `librewolf`, `safari`), and an id no browser on
+/// this machine answers is reported when the browser is opened, not hidden by
+/// falling back to another one.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlazerClientTomlBrowser {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// `[workloads]` — which model this TUI asks for, per task.

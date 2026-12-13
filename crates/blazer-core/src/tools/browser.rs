@@ -252,7 +252,10 @@ fn browser_driver_url(id: &str) -> &'static str {
     }
 }
 
-fn browser_driver_name(id: &str) -> &'static str {
+/// The WebDriver binary a browser needs, as the surfaces that list them say
+/// it. CDP browsers answer that they need none, which is true and worth
+/// saying: it is why Chrome opens without installing anything else.
+pub fn driver_name(id: &str) -> &'static str {
     match id {
         "firefox" | "firefox-esr" | "librewolf" => "geckodriver",
         "edge" => "msedgedriver",
@@ -286,7 +289,7 @@ pub fn missing_driver_message(browser: &DetectedBrowser) -> String {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "una ubicación desconocida".into()),
-        browser_driver_name(browser.id),
+        driver_name(browser.id),
         browser_install_hint(browser.id),
         browser_driver_url(browser.id),
     )

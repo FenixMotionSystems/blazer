@@ -1286,6 +1286,17 @@ cmd-rename-save-failed = Could not save the title: { $error }
 cmd-rename-open-failed = Could not open the session: { $error }
 cmd-browser-disabled = Browser OFF in this session.
 cmd-browser-enabled = Browser ON in this session (browser_open, browser_screenshot, browser_click, …). Forgotten when the session closes.
+browser-choose-list = Browsers detected on this machine:\n{ $list }\n\nPick one with `/tools browser choose <id>` and Blazer remembers it for the next sessions.
+browser-choose-none = No browser Blazer can drive was detected. Install Chrome, Chromium, Brave, Firefox or Edge and try again.
+browser-choose-one = Only one browser is installed; Blazer uses it without asking.
+browser-choose-saved = Browser chosen: { $name } ({ $id }). Blazer remembers it on this machine.
+browser-choose-saved-missing-driver = Browser chosen: { $name } ({ $id }), but { $driver } is missing, so it cannot be driven yet. Blazer keeps the choice; opening it will tell you what to install.
+browser-choose-save-failed = Could not save the browser choice: { $error }
+browser-choose-unknown = No detected browser is «{ $id }».\n{ $list }
+browser-row-chosen =   · { $name } ({ $id }) — { $transport } · chosen
+browser-row-ready =   · { $name } ({ $id }) — { $transport } · ready
+browser-row-missing-driver =   · { $name } ({ $id }) — { $transport } · missing { $driver }
+
 cmd-script-disabled = Code mode OFF in this session.
 cmd-script-enabled = Code mode ON in this session: the model may write a script (#) whose calls to the tools each keep their own permission. Forgotten when the session closes.
 cmd-exa-key-deleted = Exa key deleted.
