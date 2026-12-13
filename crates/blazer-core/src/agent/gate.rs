@@ -477,14 +477,33 @@ impl Agent {
             None => None,
         };
         let critical_shell = shell_level == Some(crate::tools::RiskLevel::Critical);
+        // Decision of 13-12 (tanda A5): an env_request only asks when there is
+        // something to ask. Without a jail every variable is already in the
+        // environment; a door (`SSH_AUTH_SOCK`, the screen) never passes, not
+        // even asked; a name already granted or one the jail itself sets needs
+        // no new yes; an unset variable has nothing to pass in. Each of those
+        // answers for itself — the tool's result is the explanation — and only
+        // a real variable the person has not said yes to earns the card.
+        let env_request_can_ask = !matches!(tool_type, ToolType::EnvRequest)
+            || self.tool_executor.env_request_state_of(
+                tool_request_args
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+            ) == crate::tools::env_request::EnvRequestState::Ask;
         let by_mode = risk_decision
             .map(|decision| decision != crate::tools::Decision::Pass)
-            .unwrap_or_else(|| !self.allows_tool_without_host_approval_with(tool_type, mcp_kind));
+            .unwrap_or_else(|| {
+                env_request_can_ask
+                    && !self.allows_tool_without_host_approval_with(tool_type, mcp_kind)
+            });
         let mcp_always_asks = mcp_kind == super::McpCallKind::AlwaysAsk;
         let requires_approval = super::approval_with_rules(
             by_mode,
             &rule_verdict,
-            super::always_requires_approval(tool_type) || critical_shell || mcp_always_asks,
+            (super::always_requires_approval(tool_type) && env_request_can_ask)
+                || critical_shell
+                || mcp_always_asks,
         ) || doom_loop_detected;
         let rule_asks = matches!(
             rule_verdict,

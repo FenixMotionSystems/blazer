@@ -594,6 +594,13 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
             // instead (`subagent_policy`), and `swarm` — a mode with nobody in
             // it to answer — refuses it too (`swarm_refuses`).
             | ToolType::SetConfig
+            // Asking for one environment variable of the jail (decision of
+            // 13-12, tanda A5): the person reads the name and the reason on
+            // a card, in every mode, because the variable is theirs. The
+            // doors never reach a card at all, and neither does a request
+            // with nothing to ask — the gate reads the state first and lets
+            // those answer for themselves.
+            | ToolType::EnvRequest
     )
 }
 
@@ -602,7 +609,14 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
 /// a configuration change nobody saw is exactly what this lot exists to
 /// prevent. Pure, so the refusal is testable without building an agent.
 pub(crate) fn swarm_refuses(tool_type: &ToolType) -> bool {
-    matches!(tool_type, ToolType::SetConfig)
+    matches!(
+        tool_type,
+        // A swarm turn hands every call through with nobody to answer a card:
+        // the person is not in the loop until the turn ends, so the tools
+        // that always ask — settings, and a variable of the jail — are
+        // refused rather than granted unseen.
+        ToolType::SetConfig | ToolType::EnvRequest
+    )
 }
 
 /// Whether a call asks a person, once the person's own rules are counted.
@@ -6222,6 +6236,11 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
+            // Decision of 13-12 (tanda A5): the jail's extra environment is
+            // the parent's at birth — what the person listed and what this
+            // conversation already granted. A child cannot ask for a new one
+            // (it has nobody to answer), so what it inherits is all it has.
+            .jail_pass_env(self.tool_executor.jail_pass_env())
             // Lote 24 — the parent's mode and the run's plans folder travel with
             // the child: a `plan` turn's children are `plan`, and the plan one of
             // them writes is the run's, written where the run keeps it.
@@ -6865,6 +6884,11 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
+            // Decision of 13-12 (tanda A5): the jail's extra environment is
+            // the parent's at birth — what the person listed and what this
+            // conversation already granted. A child cannot ask for a new one
+            // (it has nobody to answer), so what it inherits is all it has.
+            .jail_pass_env(self.tool_executor.jail_pass_env())
             // Lote 24 — the parent's mode and the run's plans folder travel with
             // the child: a `plan` turn's children are `plan`, and the plan one of
             // them writes is the run's, written where the run keeps it.
@@ -12178,6 +12202,35 @@ mod approval_gating_tests {
         // files it needs.
         assert!(!swarm_refuses(&ToolType::ReadConfig));
         assert!(!swarm_refuses(&ToolType::WriteFile));
+    }
+
+    /// Decision of 13-12 (tanda A5): asking for one environment variable of
+    /// the jail is a question for the person — the variable is theirs — so it
+    /// sits with the tools that always ask, in every mode. A child and a
+    /// swarm turn have nobody to answer the card, and both refuse it.
+    #[test]
+    fn asking_for_a_jail_variable_always_asks_the_person() {
+        assert!(always_requires_approval(&ToolType::EnvRequest));
+        assert!(
+            !allows_tool_without_host_approval_pure(
+                &ToolType::EnvRequest,
+                &PermissionMode::Yolo,
+                false,
+                false
+            ),
+            "not even yolo grants a variable unseen"
+        );
+        assert!(
+            matches!(
+                subagent_policy::refusal(&ToolType::EnvRequest, None),
+                Some(subagent_policy::Refusal::NeedsThePerson)
+            ),
+            "a child cannot ask, so it is refused with the way out"
+        );
+        assert!(
+            swarm_refuses(&ToolType::EnvRequest),
+            "a swarm turn has nobody to answer the card"
+        );
     }
 
     #[test]

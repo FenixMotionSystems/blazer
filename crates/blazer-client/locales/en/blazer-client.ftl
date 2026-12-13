@@ -321,6 +321,12 @@ detecting-tool = Detecting tool…
 allow-once = Allow once
 allow-session = Allow this session
 no-explain = No, explain why not
+# The `env_request` card (lote 223): the grant is one variable, not a tool,
+# so the options speak about it.
+env-allow-yes = Yes
+env-allow-always = Always
+env-allowed-always = "{ $name }" will reach the agent in every conversation from now on. Saved to { $path }
+env-allow-save-failed = "{ $name }" passes in this conversation, but the forever part could not be saved: { $error }
 your-response = Your response
 other-response = Other response
 pending = Pending

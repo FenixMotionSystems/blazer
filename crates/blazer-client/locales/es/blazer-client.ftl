@@ -320,6 +320,12 @@ detecting-tool = Detectando herramienta…
 allow-once = Permitir una vez
 allow-session = Permitir en esta sesión
 no-explain = No, y te digo por qué
+# La tarjeta de `env_request` (lote 223): el permiso es una variable y no una
+# herramienta, así que las opciones hablan de ella.
+env-allow-yes = Sí
+env-allow-always = Siempre
+env-allowed-always = «{ $name }» pasará al agente en cada conversación desde ahora. Guardado en { $path }
+env-allow-save-failed = «{ $name }» pasa en esta conversación, pero no se pudo guardar para siempre: { $error }
 your-response = Tu respuesta
 other-response = Otra respuesta
 pending = Pendiente

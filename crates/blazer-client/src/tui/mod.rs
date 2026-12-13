@@ -2917,6 +2917,19 @@ impl App {
         // every submitted turn, so `/skills off` takes effect on the next turn
         // without a restart.
         let skills_enabled = Self::skills_enabled();
+        // The jail's doors that are already open before this turn asks: the
+        // `[sandbox] pass_env` list, plus what THIS conversation granted on an
+        // `env_request` card. Read fresh for the same reason — «Siempre» just
+        // wrote the config, and the grant belongs to the very next turn (lote
+        // 223).
+        let mut jail_pass_env = Self::sandbox_pass_env();
+        jail_pass_env.extend(
+            self.active_session()
+                .map(|s| s.jail_env_pass.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+        jail_pass_env.sort();
+        jail_pass_env.dedup();
         // The project this folder is linked to, if any (DA6). One answer for
         // the whole turn: the prompt's memory block, the manifest that decides
         // the scopes the tools resolve, and the tools themselves.
@@ -3102,6 +3115,10 @@ impl App {
             // and they travel to the prompt with the tool list they filter
             // (lote 110).
             .session_tools(self.session_tools_setting())
+            // The jail's `--setenv` list (lote 223): the config's plus this
+            // conversation's grants. The builder stamps it on the executor,
+            // which stamps it on the jail the next command builds.
+            .jail_pass_env(jail_pass_env)
             // The browser is the conversation's window, not the turn's: the
             // same slot every message, so a tab opened in one is still there in
             // the next (decision of 11-12, question 24.4).

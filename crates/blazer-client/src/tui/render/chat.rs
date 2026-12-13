@@ -1748,12 +1748,30 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
         }
 
-        // The 3 options — highlighted by approval_selected
-        let option_labels: Vec<(&str, std::borrow::Cow<'static, str>)> = vec![
-            ("1", tr!(app, "allow-once")),
-            ("2", tr!(app, "allow-session")),
-            ("3", tr!(app, "no-explain")),
-        ];
+        // The 3 options — highlighted by approval_selected.
+        //
+        // An `env_request` card speaks in its own voice (lote 223): the grant
+        // is one variable this once, or one variable for every conversation —
+        // never "this tool for the session", which would hand the agent every
+        // other variable it names later. The third option is the same
+        // deny-with-reason as every other card.
+        let is_env_request = session
+            .and_then(|s| s.pending_approvals.first())
+            .map(|a| a.tool_name == "env_request")
+            .unwrap_or(false);
+        let option_labels: Vec<(&str, std::borrow::Cow<'static, str>)> = if is_env_request {
+            vec![
+                ("1", tr!(app, "env-allow-yes")),
+                ("2", tr!(app, "env-allow-always")),
+                ("3", tr!(app, "no-explain")),
+            ]
+        } else {
+            vec![
+                ("1", tr!(app, "allow-once")),
+                ("2", tr!(app, "allow-session")),
+                ("3", tr!(app, "no-explain")),
+            ]
+        };
         for (i, (num, label)) in option_labels.iter().enumerate() {
             let is_sel = approval_selected == i;
             let line = if is_sel {

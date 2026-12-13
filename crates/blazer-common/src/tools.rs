@@ -527,6 +527,13 @@ pub enum ToolType {
     /// is a decision, and a decision needs somebody to make it.
     SetConfig,
 
+    /// Ask the person for one environment variable to enter the `auto` jail,
+    /// by name and with the reason. The card shows the name and the reason,
+    /// never the value; a yes passes it inside for this session, and
+    /// «always» adds it to the person's own list. SSH and the screen never
+    /// pass, not even asked.
+    EnvRequest,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -667,6 +674,7 @@ impl ToolType {
             Self::KnowledgeRead => "knowledge_read",
             Self::ReadConfig => "read_config",
             Self::SetConfig => "set_config",
+            Self::EnvRequest => "env_request",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -837,6 +845,7 @@ impl ToolType {
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
             "read_config" | "ReadConfig" => Some(Self::ReadConfig),
             "set_config" | "SetConfig" => Some(Self::SetConfig),
+            "env_request" | "EnvRequest" => Some(Self::EnvRequest),
             _ => None,
         }
     }
@@ -1041,6 +1050,7 @@ impl ToolType {
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
             Self::ReadConfig => "Read Blazer's own settings: the closed list of keys it may change, each one's current value, the file it lives in, and whether it takes effect now, next turn or at restart. A key outside that list is edited by hand, and no credential ever comes back.",
             Self::SetConfig => "Change one of Blazer's own settings, by key. One key per call, from the list read_config prints; a null value removes the key and puts the built-in default back. The person sees a diff and says yes first, every time. Credentials, the permission rules that loosen anything and the permission mode itself are refused. The change applies at once, or at the next turn, exactly as the key says.",
+            Self::EnvRequest => "Ask the person to let one environment variable into the jail the `auto` mode runs commands in. Inside the jail only the basics exist, so a command that needs, say, GH_TOKEN finds nothing. Call this with the variable's exact name and the reason you need it: the person gets a card with the name and the reason on it — never the value — and a yes passes it inside for this session. SSH and the screen (`SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`) never pass, not even asked, and neither does a variable that is not set outside. Where there is no jail (other modes, this platform), every variable is already in the environment and there is nothing to ask.",
         }
     }
 
@@ -1177,6 +1187,7 @@ impl ToolType {
             Self::KnowledgeRead => "📖",
             Self::ReadConfig => "🧾",
             Self::SetConfig => "🔧",
+            Self::EnvRequest => "🔑",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -1554,6 +1565,7 @@ impl ToolType {
             Self::KnowledgeRead,
             Self::ReadConfig,
             Self::SetConfig,
+            Self::EnvRequest,
         ]
     }
 
@@ -4124,6 +4136,20 @@ impl ToolType {
                 },
                 "required": ["key"]
             }),
+            Self::EnvRequest => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The variable's exact name, as a shell writes it (`GH_TOKEN`, `MY_API_KEY`). Never its value: the person passes the variable, and the value stays where it is."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why you need it, one line. The person reads this on the card before saying yes."
+                    }
+                },
+                "required": ["name", "reason"]
+            }),
         }
     }
 
@@ -4761,6 +4787,7 @@ impl ToolType {
             Self::KnowledgeRead => "name: str",
             Self::ReadConfig => "keys?: [str]",
             Self::SetConfig => "key: str, value: bool|int|str|null",
+            Self::EnvRequest => "name: str, reason: str",
             Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str}] (min 1) — creates/returns a swarm_id",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -4907,6 +4934,7 @@ impl ToolType {
             Self::KnowledgeRead => "name: str",
             Self::ReadConfig => "keys?: [str]",
             Self::SetConfig => "key: str, value: bool|int|str|null",
+            Self::EnvRequest => "name: str, reason: str",
             Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -5104,9 +5132,12 @@ impl ToolType {
             | Self::OracleCall
             // Reading the settings is the first step of setting one up, and
             // writing one is the second: the closed list is what makes a
-            // change possible at all (lotes 135b and 135c).
+            // change possible at all (lotes 135b and 135c). Asking for one
+            // variable of the jail's environment belongs to the same job:
+            // it is how the cage gets set up for the work at hand.
             | Self::ReadConfig
             | Self::SetConfig
+            | Self::EnvRequest
             | Self::Lsp => "setting things up",
             _ => "other",
         }

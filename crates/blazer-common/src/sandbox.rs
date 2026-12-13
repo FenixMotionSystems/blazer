@@ -397,6 +397,93 @@ pub struct AgentJail {
     pub workspace: PathBuf,
     pub hidden: Vec<PathBuf>,
     pub extra_rw: Vec<PathBuf>,
+    /// Names of environment variables the person lets into the jail, each
+    /// with the value the caller's own environment has for it. The value
+    /// never travels anywhere but bwrap's argv — never on a card, never in
+    /// the session record (decision of 13-12, tanda A5).
+    pub pass_env: Vec<String>,
+}
+
+/// The variables no list and no request can ever pass into the jail: the
+/// doors of the machine. A key agent (`SSH_AUTH_SOCK`) and a way to type or
+/// draw into another window (`DISPLAY`, `WAYLAND_DISPLAY`, the session bus)
+/// have nothing to do inside a cage, and asking for one of them is refused
+/// before a card is ever shown (decision of 13-12, tanda A5).
+pub const JAIL_ENV_DOORS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// The variables the jail itself sets once it is up. `--setenv` wins by
+/// order, so letting one of these through a side list would rewire the
+/// cage's own plumbing — `GIT_TERMINAL_PROMPT=0` and the `DBUS_…` that does
+/// not exist are what make a remote order fail at once instead of hanging —
+/// and they stay the jail's, not a list's. Published because the tool that
+/// answers an agent's request needs the same answer: one of these is already
+/// inside, and asking for it is not carded.
+pub const JAIL_OWN_ENV_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOMODCACHE",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GH_PROMPT_DISABLED",
+];
+
+/// Whether `name` is a variable name a shell would accept: a letter or an
+/// underscore first, then letters, digits and underscores, and nothing else.
+/// Everything else is refused before it can reach a card.
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The `pass_env` list of a jail, as the `(name, value)` pairs bwrap wants.
+///
+/// Pure on purpose: the value is looked up through `lookup`, so a test pins
+/// the rule without touching the process environment. The rule: a name the
+/// person listed passes with its value when there is one (a variable that is
+/// unset or blank outside has nothing to pass), each name once, and the doors
+/// plus the jail's own variables never pass — not because the list is
+/// checked for them, but because no list is allowed to open them.
+pub fn pass_env_pairs(
+    list: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in list {
+        let name = raw.trim();
+        if name.is_empty()
+            || JAIL_ENV_DOORS.contains(&name)
+            || JAIL_OWN_ENV_NAMES.contains(&name)
+            || out.iter().any(|(kept, _)| kept == name)
+        {
+            continue;
+        }
+        if let Some(value) = lookup(name).filter(|value| !value.trim().is_empty()) {
+            out.push((name.to_string(), value));
+        }
+    }
+    out
 }
 
 /// Which store a cache entry hangs from. Three of them are folders the person
@@ -643,6 +730,12 @@ pub fn build_agent_jail(
         ("GH_PROMPT_DISABLED", "1"),
     ] {
         env.push((name.to_string(), value.to_string()));
+    }
+    // The person's own list, and the variables the agent asked for and was
+    // given (decision of 13-12, tanda A5): each with the value this process
+    // has for it, and the doors never. `pass_env_pairs` owns the rule.
+    for (name, value) in pass_env_pairs(&jail.pass_env, |name| std::env::var(name).ok()) {
+        env.push((name, value));
     }
     for (name, value) in env {
         args.extend(["--setenv".to_string(), name, value]);
@@ -1222,6 +1315,56 @@ mod tests {
     // The person's home is read-only, the agent's folder is read-write, `/tmp`
     // belongs to the jail, the keys are not there, and the network stays open.
 
+    /// Decision of 13-12 (tanda A5, lote 105): the person's own list of
+    /// variables the jail lets through, plus the one the agent may ask for.
+    /// What exists outside passes with its value; what does not, does not;
+    /// the four doors never pass, and neither does a variable the jail
+    /// itself sets — the cage's plumbing is not rewired through a side door.
+    #[test]
+    fn the_persons_env_list_passes_only_what_exists_and_never_the_doors() {
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "GH_TOKEN" => Some("ghp_secreto".into()),
+                "MY_API_KEY" => Some("sk_1".into()),
+                "BLANK" => Some("   ".into()),
+                _ => None,
+            }
+        };
+        let list = [
+            "GH_TOKEN",
+            "NOT_THERE",
+            "BLANK",
+            "  GH_TOKEN  ",
+            "GH_TOKEN",
+            "SSH_AUTH_SOCK",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "PATH",
+            "GH_PROMPT_DISABLED",
+        ]
+        .map(|name| name.to_string());
+        let passed = pass_env_pairs(&list, &lookup);
+        assert_eq!(
+            passed,
+            vec![("GH_TOKEN".to_string(), "ghp_secreto".to_string())],
+            "one value for the variable that exists, and nothing else: {passed:?}"
+        );
+    }
+
+    /// A variable name is what a shell would accept: a letter or underscore
+    /// first, letters, digits and underscores after, and nothing else. A
+    /// name that is not one is refused before it ever reaches a card.
+    #[test]
+    fn an_env_name_is_checked_like_a_shell_would() {
+        for good in ["GH_TOKEN", "A", "_x9", "MI_CLAVE"] {
+            assert!(valid_env_name(good), "{good} is a name");
+        }
+        for bad in ["", "9X", "A-B", "A B", "A=B", "$(x)", "a.b"] {
+            assert!(!valid_env_name(bad), "{bad:?} is not a name");
+        }
+    }
+
     /// A home + workspace on disk, with the few things the jail has to tell
     /// apart: a readable toolchain, a key folder and a credential store.
     fn agent_fixture(root: &Path) -> AgentJail {
@@ -1239,6 +1382,7 @@ mod tests {
             home,
             workspace,
             extra_rw: Vec::new(),
+            pass_env: Vec::new(),
         }
     }
 

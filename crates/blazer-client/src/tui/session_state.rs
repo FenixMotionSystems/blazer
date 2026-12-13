@@ -104,6 +104,13 @@ pub struct TuiSessionState {
     /// shut. Deliberately not on disk: one process runs several sessions and
     /// a switch belongs to the one you are in.
     pub session_tools: blazer_core::tools::SessionTools,
+    /// Environment variables this conversation has already let the agent
+    /// borrow through the jail: an `env_request` card answered «Sí», or
+    /// «Siempre» (which also writes the name to the client config, so the
+    /// next conversation starts with that door open). Per session like
+    /// `session_tools`: one process runs several conversations and a grant
+    /// belongs to the one that asked.
+    pub jail_env_pass: std::collections::BTreeSet<String>,
     /// This conversation's browser window, if it ever opened one. Kept here —
     /// not in the agent, which is built per message — so a browsing task
     /// survives from one message to the next; it ends when the agent closes the
@@ -276,6 +283,7 @@ impl TuiSessionState {
             show_thinking: true,
             coauthor: true,
             session_tools: blazer_core::tools::SessionTools::CLOSED,
+            jail_env_pass: std::collections::BTreeSet::new(),
             browser_session: Default::default(),
             pending_approvals: vec![],
             pending_user_question: None,
