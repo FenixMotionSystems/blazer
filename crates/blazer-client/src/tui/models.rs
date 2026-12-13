@@ -205,17 +205,38 @@ pub struct BlazerClientTomlRecap {
     pub model: Option<String>,
 }
 
-/// `[notify]` — the one switch that silences the desktop notices.
+/// `[notify]` — the one switch that silences the desktop notices, and what it
+/// covers when it is on.
 ///
 /// It governs every surface that can show one (04-12): the TUI, the agents a
 /// host runs without a screen, and the MCP server. `BLAZER_NOTIFY=off` in the
 /// environment turns the same off without a file, for one run.
+///
+/// **Absent means off** since lote 219 (decision 6.4): notices used to be on
+/// unless somebody said no, and a preference nobody has stated is not a yes.
+/// Whoever had a working `blazer-client.toml` without this table notices the
+/// change — as silence, which is what the decision asks for.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct BlazerClientTomlNotify {
-    /// `desktop = false` turns them off. Absent means on: failing to read a
-    /// preference file must not silence the person's notices.
+    /// `desktop = true` turns them on. Absent, or a file that cannot be read,
+    /// leaves them off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<bool>,
+    /// Notices about agent work that is nobody's conversation in front of you:
+    /// a Coder job, a sub-agent. On when the master is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coder: Option<bool>,
+    /// Turnos de `long_task_seconds` o más, avisados al acabar o fallar. On
+    /// when the master is, and the only way a finished turn is ever news.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_tasks: Option<bool>,
+    /// Permissions and questions that wait with nobody in front of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<bool>,
+    /// How long a turn has to take to count as a long one. Absent is the
+    /// factory's minute; zero is not a preference and is read as the minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_task_seconds: Option<u32>,
 }
 
 /// `[dictation]` — the local ear and the key that turns it on (lote 143).
@@ -1011,6 +1032,10 @@ pub struct StreamingResponse {
     pub last_output_tokens: u64,
     pub content_chunks: usize,
     pub thinking_chunks: usize,
+    /// When this turn began, on this machine's clock. What makes «a long task»
+    /// measurable at the moment it dies, when no duration has arrived yet
+    /// (decision 6.4, lote 219).
+    pub started_at: std::time::Instant,
 }
 
 impl StreamingResponse {
@@ -1027,6 +1052,7 @@ impl StreamingResponse {
             last_output_tokens: 0,
             content_chunks: 0,
             thinking_chunks: 0,
+            started_at: std::time::Instant::now(),
         }
     }
 }

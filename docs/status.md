@@ -20,7 +20,7 @@ number.
 | `Auto-mode reviewer` | whether a decision model judges `High` actions, which one, and how many blocks this session has | the Decision slot of `/models`, and the session's reviewer state |
 | `WS chat` | the server connection, with any token in the URL redacted | the connection settings |
 | `Config` | the `client.toml` in force | the config walk (project, then `~/.blazer`) |
-| `Notices` | whether desktop notices are on | `[notify] desktop`, `BLAZER_NOTIFY` |
+| `Notices` | whether notices are on, with the three boxes and the long-task threshold under it | `[notify]` in `client.toml`, `BLAZER_NOTIFY`, the server's `/api/settings/notify` in server mode; `/status notify` changes it |
 | `Folder`, `Session` | where the turn runs, and the first eight characters of the session id | the session on disk |
 | `Context` | `used / max (pct) · source` | the provider's `usage`, or the estimate (below) |
 | the bar and `system`, `tools`, `conversation`, `free` | the window split into its parts | measured for the system prompt, estimated for the tool schemas, the rest by subtraction |

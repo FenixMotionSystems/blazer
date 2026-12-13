@@ -72,8 +72,21 @@ status-row-mode = Modo
 status-row-ws-chat = WS chat
 status-row-config = Config
 status-row-notices = Avisos
-status-notices-on = activados · [notify] desktop = false los apaga
-status-notices-off = apagados en [notify] desktop
+# Apagados de fábrica (decisión 6.4, lote 219). Encendidos, la fila dice qué
+# cubren las tres casillas y el umbral, y `/status notify` los cambia.
+status-notices-on = encendidos · { $coder } · { $long } · { $permissions } · desde {$secs} s · `/status notify` los cambia
+status-notices-off = apagados · `/status notify on` los enciende
+status-notices-coder = trabajos del Coder
+status-notices-long = tareas largas
+status-notices-permissions = permisos y preguntas
+# `/status notify`
+status-notify-usage = Uso: `/status notify [on|off]`, `/status notify coder|largas|permisos [on|off]` o `/status notify segundos <n>`.
+status-notify-changed = Avisos: { $state }.
+status-notify-state-on = encendidos
+status-notify-state-off = apagados
+status-notify-unknown = No conozco ese ajuste de avisos. { $usage }
+status-notify-seconds = Las tareas largas son las de { $secs } s o más.
+status-notify-failed = No se pudo guardar: { $error }
 status-row-person = Persona
 # La persona se escribió sus instrucciones y su tono (lote 156): la fila dice lo
 # que el turno siguiente va a llevar, leído del mismo sitio que el prompt.
@@ -1798,7 +1811,7 @@ help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la 
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Detalle de la sesión: contexto, ventanas y caché.
-help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero. También dice si el modo auto lleva revisor, con qué modelo y cuántos bloqueos acumula la sesión, y —en auto— si sus comandos van enjaulados y por qué no.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
+help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero. También dice si el modo auto lleva revisor, con qué modelo y cuántos bloqueos acumula la sesión, y —en auto— si sus comandos van enjaulados y por qué no.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos. `/status notify on`, `/status notify off`, `/status notify coder|largas|permisos on|off` y `/status notify segundos <n>` encienden o apagan los avisos, sus tres cajas y el umbral de las tareas largas.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Resumen de dónde lo dejaste.
 help-cmd-recap-detail = Pone en el chat una tarjeta corta con la meta de la conversación, lo que ya se ha avanzado, lo que está atascado y el siguiente paso. La escribe en una llamada aparte el modelo de esta sesión —la misma pareja de proveedor y modelo que enseña la barra—, así que no gasta contexto del agente ni aparece en lo que el modelo principal lee. Si quieres otro modelo para ella, se fija a propósito en /models (hueco «Recap»), y entonces la tarjeta lo dice con cuál se está escribiendo. Al reabrir una sesión tras cerrar la TUI sale solo si la has encendido: está apagada por defecto, porque es una llamada al modelo que nadie ha pedido y desde aquí no se sabe si un proveedor es seguro o le queda cuota. Se enciende en /models (la fila «Recap», eligiendo un modelo; «Apagado» la apaga) o con `[recap] enabled = true` en client.toml, y entonces sale con un aviso mientras llega que nombra ese modelo, reutilizando el último guardado si la conversación no ha avanzado. Con la TUI abierta no salta nunca sola, y /recap escrito a mano funciona siempre, esté encendida o no.

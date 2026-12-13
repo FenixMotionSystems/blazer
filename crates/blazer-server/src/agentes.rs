@@ -2893,6 +2893,10 @@ mod tests {
             )),
             accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
             coauthor: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            // Off, like the factory: a test server announces nothing.
+            notify: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::notify_settings::NotifySettings::default(),
+            )),
             chatgpt_login: Default::default(),
             live_sinks: Default::default(),
             research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -2908,7 +2912,9 @@ mod tests {
             )),
             pieces: std::sync::Arc::new(crate::pieces::PieceRegistry::new()),
             remote: crate::remote::RemoteSessions::new(),
-            push: crate::push::PushService::open(&config),
+            push: crate::push::PushService::open(&config, std::sync::Arc::new(
+                tokio::sync::RwLock::new(crate::notify_settings::NotifySettings::default()),
+            )),
             audio: std::sync::Arc::new(crate::audio::AudioEar::new(
                 crate::audio::AudioSettings::from_lookup(&|_| None),
             )),

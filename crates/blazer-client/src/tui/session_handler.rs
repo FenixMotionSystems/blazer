@@ -385,6 +385,7 @@ impl App {
                         },
                         notice,
                         true,
+                        true,
                     );
                 }
 
@@ -974,6 +975,7 @@ impl App {
                     super::desktop_notice::NoticeKind::Question,
                     notice,
                     true,
+                    true,
                 );
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     let max_pred = if allow_freeform { 7 } else { 8 };
@@ -1048,11 +1050,17 @@ impl App {
                         Some(line) => tr!(self, "notice-turn-done", answer = line).into_owned(),
                         None => tr!(self, "notice-turn-done-bare").into_owned(),
                     };
+                    // A finished turn is news only when it took long enough
+                    // (decision 6.4): the frame says how long it was.
+                    let long_enough = self
+                        .notify_switches()
+                        .is_long(std::time::Duration::from_millis(duration_ms));
                     self.queue_desktop_notice(
                         session_id,
                         super::desktop_notice::NoticeKind::TurnDone,
                         body,
                         false,
+                        long_enough,
                     );
                 }
                 // Same source as the core's own decision — never recomputed
@@ -1232,11 +1240,20 @@ impl App {
                         error = super::desktop_notice::summary_line(&message, 160)
                     )
                     .into_owned();
+                    // A turn that dies is news when it had been going long
+                    // enough: the stream it was writing knows since when.
+                    let long_enough = self
+                        .sessions
+                        .get(session_id)
+                        .and_then(|session| session.streaming_response.as_ref())
+                        .map(|stream| stream.started_at.elapsed())
+                        .is_some_and(|took| self.notify_switches().is_long(took));
                     self.queue_desktop_notice(
                         session_id,
                         super::desktop_notice::NoticeKind::Error,
                         notice,
                         true,
+                        long_enough,
                     );
                 }
                 let missing_credentials_provider = if Self::resolved_connection_mode() != "server" {

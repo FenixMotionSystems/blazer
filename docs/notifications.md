@@ -2,19 +2,24 @@
 
 Blazer tells you when it needs you or is done, through the desktop's own
 notification server. This page says when a notice appears, why none of them
-stays on screen, and the one switch that turns all of them off.
+stays on screen, and the switch that turns all of them on — they are off from
+the factory.
 
 ## When a notice appears
 
-Only when the news is not in front of you. A session that is on screen and
-focused says nothing — the terminal already shows it. Everything else does:
+Only when the news is not in front of you, and only for what the person asked
+to hear about. A session that is on screen and focused says nothing — the
+terminal already shows it. The master switch is **off** until somebody turns it
+on; under it sit three boxes, all on:
 
-- **A tool waits for your yes.** A permission, or a question the agent asked,
-  from a session in the background, another tab, or an agent with no window at
-  all.
-- **A turn ended.** The answer is in that session, not in the one you are
-  reading.
-- **A turn stopped with an error**, the same way.
+| Box | What it covers |
+|---|---|
+| Coder jobs | The work the Coder tab runs: a job is never in front of you. A swarm member waiting for a permission is agent work and belongs here too. |
+| Long tasks | A turn (or a job) that took **60 s or more** of wall clock, announced when it ends or fails. The threshold is `long_task_seconds`. |
+| Permissions and questions | An ask that has waited **15 s** with nobody in front of it. It is taken back as soon as it is answered. |
+
+The normal chat **never** gets a notice: a chat that answers in two seconds is
+not news, and one that takes a minute is already covered by the long-task box.
 
 An agent that ends quietly, a member of a swarm that finishes, and a permission
 nobody could answer are not news: they get no notice.
@@ -41,15 +46,15 @@ The TUI reconciles its own notices between frames. An agent with no screen
 its host keeps the receipt the desktop answers with (`notify-send -p`, the
 D-Bus `Notify` reply) and closes it from the door that ends the wait.
 
-## The one switch
+## The switch
 
-Two doors close it, and either one silences **every** surface: the TUI, the
-agents a host runs without a screen, and the MCP server.
+**Off from the factory.** Two doors open it, and either one is enough for every
+surface: the TUI, the agents a host runs without a screen, and the MCP server.
 
 | Where | How | Scope |
 |---|---|---|
-| `blazer-client.toml` | `[notify]` `desktop = false` | Every run that reads that file |
-| Environment | `BLAZER_NOTIFY=off` (`0`, `no`, `false`) | The process it is set for |
+| `blazer-client.toml` | `[notify]` `desktop = true` | Every run that reads that file |
+| Environment | `BLAZER_NOTIFY=off` (`0`, `no`, `false`) closes them for one run | The process it is set for |
 
 The nearest `blazer-client.toml` walking up from the working directory wins, and
 `~/.blazer/client.toml` is the global default. For a host agent the walk starts
@@ -58,18 +63,40 @@ agents started in it.
 
 ```toml
 [notify]
-desktop = false
+desktop = true
+# The three boxes under the master switch. All on unless written down.
+coder = true
+long_tasks = true
+permissions = true
+# How long a turn has to take to count as a long one. 60 by default; zero is
+# read as 60, because «every turn is long» is the noise this is here to avoid.
+long_task_seconds = 60
 ```
 
-```bash
-BLAZER_NOTIFY=off blazer
-```
-
-Absent means on. A config file that cannot be read or parsed also means on:
-failing to read a preference must not take the notices away by accident.
+**Absent means off.** A config file that cannot be read or parsed also means
+off: a notice is something the person asked for, and a file that fails to parse
+is not a yes.
 
 `/status` carries the answer: the `Notices` row, next to `Config`, says which
-way the switch stands and names the line that changes it.
+way the switch stands and names the line that changes it. `/status notify`
+changes it without editing the file — `/status notify on`, `/status notify off`,
+`/status notify coder off`, `long`, `permissions`, and
+`/status notify segundos 300`.
+
+In server mode the preference is the server's (`/api/settings/notify`,
+`notify-settings.json`), so the phone, the laptop and the TUI answer the same;
+in direct mode it is the file above.
+
+## The browser's notices
+
+The web app's notices are the same decision on the other side of the wire. The
+switch lives on the server (`notify-settings.json` beside `providers.json`,
+`GET`/`POST /api/settings/notify`), with the same master and the same three
+boxes; each browser keeps only what is its own — the system permission and the
+push subscription. Web Push (`blazer-server`'s `push.rs`) reaches a browser
+whose tab is closed, and the server decides when to send one: `[notify] desktop`
+is about the desktop this client runs on, `/api/settings/notify` about the
+browsers.
 
 ## Platforms
 
@@ -86,9 +113,3 @@ way the switch stands and names the line that changes it.
   timeout, and gives nothing back, so a notice shown there is never withdrawn —
   macOS shows a banner that leaves by itself, and whether it stays in
   Notification Center is the system's own setting for Blazer.
-
-## What this does not cover
-
-The web app's browser notices are a different door: Web Push (`blazer-server`'s
-`push.rs`) reaches a browser whose tab is closed, and the server decides when to
-send one. `[notify] desktop` is about the desktop this client runs on.

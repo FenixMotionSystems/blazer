@@ -4,19 +4,28 @@
   import { app } from '$lib/stores/app.svelte';
   import {
     currentPushSupport,
+    loadNotifySettings,
     notifyState,
     refreshNotificationPermission,
     sendTestNotice,
+    setLongTaskSeconds,
     setNotificationsEnabled,
+    setNotifyBox,
   } from '$lib/stores/notifications.svelte';
   import type { PushSupport } from '$lib/notifications';
 
   const copy = $derived(copyFor(app.locale));
   let support = $state<PushSupport>('supported');
+  let threshold = $state(notifyState.settings.long_task_seconds);
 
   onMount(() => {
     refreshNotificationPermission();
     support = currentPushSupport();
+    // The switch is the server's: Ajustes is where the answer it may have
+    // changed on another device is read again.
+    void loadNotifySettings().then(() => {
+      threshold = notifyState.settings.long_task_seconds;
+    });
   });
 
   const pushLine = $derived.by(() => {
@@ -36,9 +45,19 @@
 
   async function toggle(): Promise<void> {
     // The permission prompt only ever comes from this gesture. The track shows
-    // whatever the store holds after the browser has had its say.
+    // whatever the store holds after the browser and the server have had their
+    // say.
     await setNotificationsEnabled(!notifyState.enabled);
     support = currentPushSupport();
+  }
+
+  async function pick(box: 'coder' | 'long_tasks' | 'permissions', on: boolean): Promise<void> {
+    await setNotifyBox(box, on);
+  }
+
+  async function commitThreshold(): Promise<void> {
+    await setLongTaskSeconds(Number(threshold));
+    threshold = notifyState.settings.long_task_seconds;
   }
 </script>
 
@@ -65,7 +84,53 @@
       {#if notifyState.enabled}
         <button type="button" class="av-test" onclick={sendTestNotice}>{copy.notifyTest}</button>
       {/if}
+      {#if notifyState.save === 'error'}
+        <span class="av-save-failed">{copy.notifySaveFailed}</span>
+      {/if}
     </div>
+
+    {#if notifyState.settings.enabled}
+      <div class="av-boxes">
+        <div class="ab-label">{copy.notifyBoxesTitle}</div>
+        <label class="av-box">
+          <input
+            type="checkbox"
+            checked={notifyState.settings.coder}
+            onchange={(event) => pick('coder', event.currentTarget.checked)}
+          />
+          <span>{copy.notifyBoxCoder}</span>
+        </label>
+        <label class="av-box">
+          <input
+            type="checkbox"
+            checked={notifyState.settings.long_tasks}
+            onchange={(event) => pick('long_tasks', event.currentTarget.checked)}
+          />
+          <span>{copy.notifyBoxLong}</span>
+        </label>
+        <label class="av-box">
+          <input
+            type="checkbox"
+            checked={notifyState.settings.permissions}
+            onchange={(event) => pick('permissions', event.currentTarget.checked)}
+          />
+          <span>{copy.notifyBoxPermissions}</span>
+        </label>
+        <label class="av-box av-threshold">
+          <span>{copy.notifyLongThreshold}</span>
+          <input
+            type="number"
+            min="10"
+            step="10"
+            bind:value={threshold}
+            onchange={commitThreshold}
+            aria-label={copy.notifyLongThreshold}
+          />
+          <span>s</span>
+        </label>
+        <p class="av-note">{copy.notifyQuietNote}</p>
+      </div>
+    {/if}
 
     {#if notifyState.permission === 'denied'}
       <p class="av-note av-blocked">{copy.notifyPermissionDenied}</p>
@@ -142,6 +207,37 @@
     cursor: pointer;
   }
   .av-test:hover { color: var(--text); border-color: var(--text-3); }
+  .av-save-failed { font-size: 12px; color: var(--yellow); }
+  .av-boxes {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .ab-label { font-size: 12px; color: var(--text-3); }
+  .av-box {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .av-box input[type='checkbox'] { accent-color: var(--accent); cursor: pointer; }
+  .av-threshold { gap: 7px; }
+  .av-threshold input {
+    width: 68px;
+    font: inherit;
+    font-size: 13px;
+    padding: 4px 7px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+  }
   .av-note {
     font-size: 12px;
     color: var(--text-3);

@@ -64,6 +64,7 @@ mod chatgpt_auth;
 mod coder;
 mod connectors_handlers;
 mod coauthor_settings;
+mod notify_settings;
 mod decision_handlers;
 mod doc_convert;
 mod events;
@@ -512,6 +513,10 @@ pub struct AppState {
     /// launched: OFF means the commits in that job carry no `Co-Authored-By`
     /// trailer at all.
     pub coauthor: Arc<tokio::sync::RwLock<bool>>,
+    /// The notices' switch (`/api/settings/notify`): whether any device may be
+    /// told that something needs its person, and for what. OFF from the
+    /// factory (decision 6.4), read by the push notifier on every notice.
+    pub notify: Arc<tokio::sync::RwLock<notify_settings::NotifySettings>>,
     /// The ChatGPT device login currently in flight, if any. In memory on
     /// purpose: the window is fifteen minutes, and a half-finished auth
     /// handshake on disk is a liability with no matching benefit.
@@ -2044,6 +2049,9 @@ async fn main() -> Result<()> {
     let coauthor = Arc::new(tokio::sync::RwLock::new(coauthor_settings::resolve_coauthor(
         &coauthor_settings::load_settings_store(),
     )));
+    // The notices' preference: one answer for every device, OFF until somebody
+    // turns it on, and a store that cannot be read stays off.
+    let notify = Arc::new(tokio::sync::RwLock::new(notify_settings::load_notify()));
     // Runtime tiers win over server.toml, same precedence as every other
     // setting the UI can change.
     let search_tiers = Arc::new(tokio::sync::RwLock::new(
@@ -2109,7 +2117,7 @@ async fn main() -> Result<()> {
 
     // One push service for the process: the remote registry and the turn loops
     // both hand it the moments worth a notice.
-    let push = push::PushService::open(&config);
+    let push = push::PushService::open(&config, Arc::clone(&notify));
 
     // The ear asks the backend it already has for a Mistral key when no
     // variable names one (`audio::ProviderKeys`), read per phrase.
@@ -2137,6 +2145,7 @@ async fn main() -> Result<()> {
         search_tiers,
         skills_enabled,
         coauthor,
+        notify,
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
         events: Arc::new(events::EventStore::open(events::events_file(&config))),
@@ -2640,6 +2649,15 @@ async fn main() -> Result<()> {
             "/api/settings/coauthor",
             get(coauthor_settings::settings_get_handler)
                 .post(coauthor_settings::settings_update_handler),
+        )
+        // The notices' switch (decision 6.4): off from the factory, and the
+        // three boxes under it for the Coder, the long tasks and the
+        // permissions. Shared by the web and the TUI, which is why it lives
+        // here and not in a browser.
+        .route(
+            "/api/settings/notify",
+            get(notify_settings::settings_get_handler)
+                .post(notify_settings::settings_update_handler),
         )
         // The models starred in the chat's chip. They belong to the person, not
         // to a browser: every device reads the same list here (lote 206,
@@ -6163,6 +6181,10 @@ async fn handle_client_message(
             // This connection owns the session's stream until another claims it.
             state.live_sinks.bind(&session_id, tx.clone()).await;
 
+            // When this turn started: how long it took is what «tarea larga»
+            // means, and only the notices of decision 6.4 care (lote 211).
+            let turn_started = std::time::Instant::now();
+
             tokio::spawn(async move {
                 let mut research_tracker = research_tracker;
                 'turn: while let Some(agent_msg) = agent_rx.recv().await {
@@ -6369,9 +6391,11 @@ async fn handle_client_message(
                         }
                     }
                     // A step that needs the person, or that ends the turn, is
-                    // also worth a notice on the devices that are not this tab.
-                    // The presence check keeps it quiet where the session is
-                    // already on screen, and a failed push never reaches here.
+                    // also worth a notice on the devices that are not this tab
+                    // — if the person asked for it and if it is one of the
+                    // three categories of decision 6.4. The presence check
+                    // keeps it quiet where the session is already on screen,
+                    // and a failed push never reaches here.
                     for step in &steps {
                         let Some(reason) = push_reason_for_step(step) else {
                             continue;
@@ -6380,11 +6404,26 @@ async fn handle_client_message(
                         let config = state_c.config.clone();
                         let session = session_id_c.clone();
                         let surface = resolved_surface;
+                        let long = turn_started.elapsed()
+                            >= std::time::Duration::from_secs(notifier.long_task_seconds().await as u64);
                         tokio::spawn(async move {
                             let title = session_title_for_notice(&config, surface, &session);
-                            notifier
-                                .notify(&crate::push::PushEvent::chat(&session, &title, reason))
-                                .await;
+                            let mut event = crate::push::PushEvent::chat(&session, &title, reason);
+                            if long {
+                                event = event.long();
+                            }
+                            // A permission or a question waits 15 s with nobody
+                            // in front of it before it is worth a notice, and
+                            // an ask answered in the meantime is never sent.
+                            if matches!(
+                                event.reason,
+                                crate::push::PushReason::Permission { .. }
+                                    | crate::push::PushReason::Answer
+                            ) {
+                                notifier.notify_after(event, crate::push::ASK_GRACE);
+                            } else {
+                                notifier.notify_in_background(event);
+                            }
                         });
                     }
                     if client_runs_this {
@@ -7355,12 +7394,18 @@ mod project_root_tests {
             )),
             skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
             coauthor: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            // Off, like the factory: a test server announces nothing.
+            notify: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::notify_settings::NotifySettings::default(),
+            )),
             events: std::sync::Arc::new(crate::events::EventStore::open(
                 worktrees_dir.join("events.jsonl"),
             )),
             pieces: std::sync::Arc::new(crate::pieces::PieceRegistry::new()),
             remote: crate::remote::RemoteSessions::new(),
-            push: crate::push::PushService::open(&config),
+            push: crate::push::PushService::open(&config, std::sync::Arc::new(
+                tokio::sync::RwLock::new(crate::notify_settings::NotifySettings::default()),
+            )),
             login_limit: Default::default(),
             audio: std::sync::Arc::new(crate::audio::AudioEar::new(
                 crate::audio::AudioSettings::from_lookup(&|_| None),

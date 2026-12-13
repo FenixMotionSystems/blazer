@@ -73,8 +73,21 @@ status-row-mode = Mode
 status-row-ws-chat = WS chat
 status-row-config = Config
 status-row-notices = Notices
-status-notices-on = on · [notify] desktop = false turns them off
-status-notices-off = off in [notify] desktop
+# Off from the factory (decision 6.4, lote 219). When on, the row says what the
+# three boxes cover and the threshold, and `/status notify` changes them.
+status-notices-on = on · { $coder } · { $long } · { $permissions } · from {$secs} s · `/status notify` changes them
+status-notices-off = off · `/status notify on` turns them on
+status-notices-coder = Coder jobs
+status-notices-long = long tasks
+status-notices-permissions = permissions and questions
+# `/status notify`
+status-notify-usage = Usage: `/status notify [on|off]`, `/status notify coder|long|permissions [on|off]` or `/status notify seconds <n>`.
+status-notify-changed = Notices: { $state }.
+status-notify-state-on = on
+status-notify-state-off = off
+status-notify-unknown = I do not know that notices setting. { $usage }
+status-notify-seconds = Long tasks are the ones of { $secs } s or more.
+status-notify-failed = Could not save it: { $error }
 status-row-person = Person
 # The person's own instructions and tone (lote 156): the row says what the next
 # turn will carry, read from the same place the prompt reads it.
@@ -1798,7 +1811,7 @@ help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), s
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Session detail: context, windows and cache.
-help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money. It also says whether auto mode carries a reviewer, which model judges and how many blocks the session has accumulated, and — in auto — whether its shell commands are jailed and why not.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
+help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money. It also says whether auto mode carries a reviewer, which model judges and how many blocks the session has accumulated, and — in auto — whether its shell commands are jailed and why not.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts. `/status notify on`, `/status notify off`, `/status notify coder|long|permissions on|off` and `/status notify seconds <n>` turn the notices, their three boxes and the long-task threshold on or off.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Recap of where you left off.
 help-cmd-recap-detail = Drops a short card into the chat with the conversation's goal, what has been done, what is stuck and the next step. A separate call writes it with this session's model — the same provider-and-model pair the bar shows — so it spends none of the agent's context and never shows up in what the main model reads. If you want a different model for it, set one on purpose in /models (the "Recap" slot), and then the card says which model is writing it. When you reopen a session after closing the TUI it appears only if you turned it on: it is off by default, because it is a model call nobody asked for and nothing here can know whether a provider is safe or has quota left. Turn it on in /models (the "Recap" row, by choosing a model; "Off" turns it off) or with `[recap] enabled = true` in client.toml, and then it arrives with a notice that names that model, reusing the last saved one if the conversation has not moved. With the TUI open it never fires on its own, and a typed /recap always works, on or off.

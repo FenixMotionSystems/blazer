@@ -37,10 +37,15 @@
 //! deadline of its own ([`NOTICE_TIMEOUT_MS`]); taking it back early is the
 //! other half, and happens when the news stops being true.
 //!
-//! And one switch silences all of it, on every surface ([`enabled`] and
-//! [`enabled_at`]): `BLAZER_NOTIFY=off` for one run and `[notify] desktop =
-//! false` in the client config for good, read by this TUI and by the agent host
-//! alike (04-12).
+//! And one switch decides for all of it, on every surface ([`enabled`] and
+//! [`enabled_at`]): `BLAZER_NOTIFY=off` closes it for one run, and `[notify]
+//! desktop` in the client config opens it for good, read by this TUI and by the
+//! agent host alike (04-12). **Off from the factory** since lote 219 (decision
+//! 6.4): a notice is something the person asks for. Under the master switch sit
+//! the three boxes of that decision — [`NotifySwitches::coder`],
+//! [`NotifySwitches::long_tasks`] with its threshold, and
+//! [`NotifySwitches::permissions`] — and [`NotifySwitches::announces`] is the
+//! one place that answers «is this one news?».
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -131,6 +136,11 @@ pub(crate) struct QueuedNotice {
     pub session_id: String,
     pub kind: NoticeKind,
     pub notice: DesktopNotice,
+    /// Not before this instant: a permission or a question waits out its grace
+    /// period first, and an ask answered in the meantime is thrown away unsent
+    /// (`desktop_notice_still_applies`), which is the «se retira al contestar»
+    /// of the decision done the cheap way.
+    pub not_before: std::time::Instant,
 }
 
 /// A notice the desktop is holding, and how to take it back.
@@ -183,19 +193,110 @@ pub(crate) fn system_notifier() -> Box<dyn DesktopNotifier> {
 /// that can put one on the desktop (04-12).
 ///
 /// Two doors, either one closes it: `BLAZER_NOTIFY=off` for one run, and
-/// `[notify] desktop = false` in the config this client reads for good. It used
-/// to be that the variable silenced everything and the file silenced only the
-/// agents a host ran, so a person who turned them off in the config kept
-/// getting the TUI's.
+/// `[notify] desktop` in the config this client reads for good. It used to be
+/// that the variable silenced everything and the file silenced only the agents
+/// a host ran, so a person who turned them off in the config kept getting the
+/// TUI's.
+///
+/// **Absent is off** since lote 219 (decision 6.4). The file used to mean on
+/// unless it said otherwise, so every installation was announcing turns nobody
+/// had asked about, which is the «coñazo» the decision refuses.
 pub(crate) fn enabled() -> bool {
-    enabled_at(super::config_paths::find_client_config_path().as_deref())
+    switches().desktop
 }
 
-/// The same switch against one explicit config file: the TUI asks about the one
-/// its own cwd finds, a host about the one that governs the agent's workspace,
-/// and a test about the file it just wrote.
 pub(crate) fn enabled_at(config_path: Option<&std::path::Path>) -> bool {
-    env_allows() && config_allows(config_path)
+    switches_at(config_path).desktop
+}
+
+/// The whole switch: the master, the three categories under it and the
+/// threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotifySwitches {
+    pub desktop: bool,
+    pub coder: bool,
+    pub long_tasks: bool,
+    pub permissions: bool,
+    pub long_task_seconds: u32,
+}
+
+/// A turn of this many seconds or more is a long one (lote 211, decision 6.4).
+pub(crate) const DEFAULT_LONG_TASK_SECONDS: u32 = 60;
+
+/// How long a permission or a question waits with nobody in front of it before
+/// it is worth a notice. A constant, not a preference: two clocks is one too
+/// many, and this one is the same as the server's (`push::ASK_GRACE`).
+pub(crate) const ASK_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl Default for NotifySwitches {
+    fn default() -> Self {
+        Self {
+            desktop: false,
+            coder: true,
+            long_tasks: true,
+            permissions: true,
+            long_task_seconds: DEFAULT_LONG_TASK_SECONDS,
+        }
+    }
+}
+
+impl NotifySwitches {
+    /// Whether this kind of news is announced at all.
+    ///
+    /// A permission or a question is its own category because one parked ask
+    /// blocks the whole turn; a finished turn is only news when it took long
+    /// enough, which is how «el chat normal no avisa nunca» is kept. `member`
+    /// is the notice about an agent that runs for you while you are elsewhere —
+    /// a sub-agent, a swarm member — and it belongs to the Coder box: it is
+    /// agent work, not a conversation.
+    pub(crate) fn announces(&self, kind: &NoticeKind, long_enough: bool, member: bool) -> bool {
+        if !self.desktop {
+            return false;
+        }
+        if member {
+            return self.coder;
+        }
+        match kind {
+            NoticeKind::Permission { .. } | NoticeKind::Question => self.permissions,
+            NoticeKind::TurnDone | NoticeKind::Error => self.long_tasks && long_enough,
+        }
+    }
+
+    /// Whether a turn that took `took` is one of the long ones.
+    pub(crate) fn is_long(&self, took: std::time::Duration) -> bool {
+        took >= std::time::Duration::from_secs(self.long_task_seconds as u64)
+    }
+}
+
+/// The switch as this process reads it: the environment's door first, then the
+/// file this client's cwd finds.
+pub(crate) fn switches() -> NotifySwitches {
+    switches_at(super::config_paths::find_client_config_path().as_deref())
+}
+
+/// The same against one explicit config file: the TUI asks about the one its
+/// own cwd finds, a host about the one that governs the agent's workspace, and
+/// a test about the file it just wrote.
+pub(crate) fn switches_at(config_path: Option<&std::path::Path>) -> NotifySwitches {
+    if !env_allows() {
+        return NotifySwitches::default();
+    }
+    let settings = config_path
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| toml::from_str::<super::models::BlazerClientToml>(&text).ok())
+        .and_then(|config| config.notify)
+        .unwrap_or_default();
+    let defaults = NotifySwitches::default();
+    NotifySwitches {
+        desktop: settings.desktop.unwrap_or(defaults.desktop),
+        coder: settings.coder.unwrap_or(defaults.coder),
+        long_tasks: settings.long_tasks.unwrap_or(defaults.long_tasks),
+        permissions: settings.permissions.unwrap_or(defaults.permissions),
+        long_task_seconds: settings
+            .long_task_seconds
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(defaults.long_task_seconds),
+    }
 }
 
 /// `BLAZER_NOTIFY=off` (or `0`, `no`, `false`) turns notices off.
@@ -208,17 +309,6 @@ fn env_allows() -> bool {
             .as_str(),
         "off" | "0" | "no" | "false"
     )
-}
-
-/// `[notify] desktop` from that file. Absent, unreadable or unparseable means
-/// on: a preference file that cannot be read must not take the notices away.
-fn config_allows(config_path: Option<&std::path::Path>) -> bool {
-    config_path
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| toml::from_str::<super::models::BlazerClientToml>(&text).ok())
-        .and_then(|config| config.notify)
-        .and_then(|notify| notify.desktop)
-        .unwrap_or(true)
 }
 
 /// The first line of `text`, short enough for a notice.
@@ -810,8 +900,10 @@ impl crate::tui::App {
         kind: NoticeKind,
         body: String,
         urgent: bool,
+        long_enough: bool,
     ) {
-        if !enabled() {
+        let switches = self.notify_switches();
+        if !switches.desktop {
             return;
         }
         if self.terminal_focused && self.active_session_id.as_deref() == Some(session_id) {
@@ -822,12 +914,23 @@ impl crate::tui::App {
             .get(session_id)
             .filter(|session| session.is_subagent)
             .and_then(|session| session.sub_agent_name.clone());
+        if !switches.announces(&kind, long_enough, member.is_some()) {
+            return;
+        }
         let title = match member {
             Some(name) => format!(
                 "Blazer · {}",
                 blazer_core::subagent_name::display_name(&name)
             ),
             None => "Blazer".to_string(),
+        };
+        // An ask waits out its grace period before it is worth a notice; a
+        // turn that ended is news at once.
+        let not_before = match kind {
+            NoticeKind::Permission { .. } | NoticeKind::Question => {
+                std::time::Instant::now() + self.desktop_notice_grace
+            }
+            NoticeKind::TurnDone | NoticeKind::Error => std::time::Instant::now(),
         };
         self.pending_desktop_notices.push(QueuedNotice {
             session_id: session_id.to_string(),
@@ -837,13 +940,32 @@ impl crate::tui::App {
                 body,
                 urgent,
             },
+            not_before,
         });
+    }
+
+    /// The switch in force here. In server mode it is the server's, because the
+    /// preference travels between devices (decision 6.4) and the TUI is one of
+    /// them; in direct mode it is the file's. A server answer that has not
+    /// arrived yet is not a yes: the notices stay off until it says otherwise.
+    pub(super) fn notify_switches(&self) -> NotifySwitches {
+        match self.server_notify_switches {
+            Some(switches) => switches,
+            None if self.resolved_connection_mode_snapshot() == "server" => NotifySwitches::default(),
+            None => switches(),
+        }
     }
 
     /// Show what was queued, and skip what stopped being true while it waited
     /// for a frame: «if the window is back in front, it is not shown».
     pub(super) fn deliver_desktop_notices(&mut self) {
         for queued in std::mem::take(&mut self.pending_desktop_notices) {
+            // Its grace period has not run out: it waits for another frame, and
+            // the re-check below happens then.
+            if std::time::Instant::now() < queued.not_before {
+                self.pending_desktop_notices.push(queued);
+                continue;
+            }
             if !self.desktop_notice_still_applies(&queued.session_id, &queued.kind) {
                 continue;
             }
@@ -1101,11 +1223,35 @@ mod tests {
     use blazer_core::AgentMessage;
     use std::sync::Mutex;
 
+    /// A window that is not in front, with the notices switched ON and the
+    /// grace period shortened to nothing.
+    ///
+    /// Off is the factory's answer since lote 219 (decision 6.4), so every test
+    /// that expects a notice has to ask for one, exactly like a person would.
     fn unfocused_app() -> (App, String) {
+        notice_switched_on();
         let mut app = App::default();
         app.terminal_focused = false;
+        app.desktop_notice_grace = std::time::Duration::ZERO;
         let sid = app.active_session_id.clone().expect("default session");
         (app, sid)
+    }
+
+    /// The config this test's process reads, with the notices switched on and
+    /// the three boxes at their factory answer.
+    ///
+    /// The thread-local override is the only way in: the person's own file must
+    /// never decide whether a test passes. The guard and the folder are leaked
+    /// on purpose — they have to outlive the test that asked for them, and a
+    /// temp folder at the end of a run costs nothing.
+    fn notice_switched_on() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[notify]\ndesktop = true\n").expect("config");
+        std::mem::forget(
+            crate::tui::config_paths::test_override::override_client_config_path(path),
+        );
+        std::mem::forget(dir);
     }
 
     fn permission_request(app: &mut App, sid: &str) {
@@ -1191,22 +1337,112 @@ mod tests {
     /// ringing the desktop anyway.
     ///
     /// The path is the thread-local test override, not the real lookup: the
-    /// person's own config must never decide whether this passes.
+    /// person's own config must never decide whether this passes. Since lote
+    /// 219 the same file is where a yes comes from: absent is off (6.4).
     #[test]
     fn the_client_config_switch_silences_the_tui_too() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("blazer-client.toml");
-        std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
-        let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
-
-        let (mut app, sid) = unfocused_app();
+        // No `[notify]` table at all: off, because nobody said yes.
+        std::fs::write(&path, "[ui]\nlang = \"en\"\n").unwrap();
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+        let mut app = App::default();
+        app.terminal_focused = false;
+        app.desktop_notice_grace = std::time::Duration::ZERO;
+        let sid = app.active_session_id.clone().unwrap();
         permission_request(&mut app, &sid);
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "absent is off: {:?}",
+            app.pending_desktop_notices
+        );
 
+        // And an explicit false is false.
+        std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
+        permission_request(&mut app, &sid);
         assert!(
             app.pending_desktop_notices.is_empty(),
             "the switch has to be obeyed: {:?}",
             app.pending_desktop_notices
         );
+    }
+
+    /// The chat normal no avisa nunca: a turn that took two seconds is not
+    /// news, however much the person asked to be told about long ones
+    /// (decision 6.4, lote 219).
+    #[test]
+    fn a_short_turn_is_not_news() {
+        let (mut app, sid) = unfocused_app();
+        let mut short = turn_complete();
+        if let AgentMessage::ResponseComplete { duration_ms, .. } = &mut short {
+            *duration_ms = 5_000;
+        }
+        app.handle_session_agent_message(&sid, short);
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "five seconds is not a long task: {:?}",
+            app.pending_desktop_notices
+        );
+    }
+
+    /// Each box covers its own category. A turn end needs «tareas largas», a
+    /// permission needs «permisos y preguntas», and the work of an agent that
+    /// runs while you are elsewhere needs the Coder box.
+    #[test]
+    fn the_three_boxes_decide_what_is_announced() {
+        let (mut app, sid) = unfocused_app();
+        let mut switches = app.notify_switches();
+        switches.long_tasks = false;
+        app.server_notify_switches = Some(switches);
+        app.handle_session_agent_message(&sid, turn_complete());
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "the long-tasks box is off: {:?}",
+            app.pending_desktop_notices
+        );
+
+        let (mut app, sid) = unfocused_app();
+        let mut switches = app.notify_switches();
+        switches.permissions = false;
+        app.server_notify_switches = Some(switches);
+        permission_request(&mut app, &sid);
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "the permissions box is off: {:?}",
+            app.pending_desktop_notices
+        );
+
+        let (mut app, sid) = unfocused_app();
+        let mut switches = app.notify_switches();
+        switches.coder = false;
+        app.server_notify_switches = Some(switches);
+        if let Some(session) = app.sessions.get_mut(&sid) {
+            session.is_subagent = true;
+            session.sub_agent_name = Some("revisor".to_string());
+        }
+        permission_request(&mut app, &sid);
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "the Coder box is off and a member's notice is agent work: {:?}",
+            app.pending_desktop_notices
+        );
+    }
+
+    /// An ask waits fifteen seconds with nobody in front of it: queued at once,
+    /// shown only when the grace has run out, and thrown away if it was
+    /// answered in the meantime (`desktop_notice_still_applies`).
+    #[test]
+    fn an_ask_waits_out_its_grace_before_it_is_shown() {
+        let (mut app, sid) = unfocused_app();
+        app.desktop_notice_grace = std::time::Duration::from_secs(15);
+        let notifier = FakeNotifier::default();
+        app.desktop_notifier = Box::new(notifier.clone());
+        permission_request(&mut app, &sid);
+
+        app.deliver_desktop_notices();
+        assert!(notifier.shown().is_empty(), "the grace has not run out");
+        assert_eq!(app.pending_desktop_notices.len(), 1, "it waits, not lost");
     }
 
     #[test]
@@ -1283,11 +1519,13 @@ mod tests {
         );
     }
 
+    /// A turn that took longer than the threshold: since lote 219 a finished
+    /// turn is news only when it was one of the long ones (decision 6.4).
     fn turn_complete() -> AgentMessage {
         AgentMessage::ResponseComplete {
             estimated_prompt_tokens: 0,
             tokens_used: 1200,
-            duration_ms: 5_000,
+            duration_ms: 61_000,
             estimated_context_tokens: 0,
             max_context_tokens: 0,
             compaction_trigger_tokens: 0,

@@ -1270,6 +1270,8 @@ where
     let mut last_slot_queue_refresh = Instant::now();
     // The server's pieces, on the clock its own probe runs on (07-12, step 2).
     let mut last_pieces_refresh = Instant::now();
+    // When the server's notices switch was last read (decision 6.4).
+    let mut last_notify_settings_refresh = Instant::now() - Duration::from_secs(3600);
 
     loop {
         if trace_render {
@@ -1566,6 +1568,18 @@ where
         }
         if app.poll_server_slot_queue() {
             needs_redraw = true;
+        }
+        // The notices' switch lives on the server in server mode (decision 6.4):
+        // read once every so often so a change made from the web reaches this
+        // window without a restart.
+        if app.poll_server_notify_settings() {
+            needs_redraw = true;
+        }
+        if app.resolved_connection_mode_snapshot() == "server"
+            && last_notify_settings_refresh.elapsed() >= Duration::from_secs(60)
+        {
+            last_notify_settings_refresh = Instant::now();
+            app.refresh_server_notify_settings();
         }
         // A panic anywhere in the process, said once and quietly: the details
         // are in `tui.log`, not in the middle of the frame.

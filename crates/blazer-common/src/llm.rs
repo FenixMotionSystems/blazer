@@ -1985,6 +1985,22 @@ pub fn writable_model_favorites_path() -> Option<PathBuf> {
     writable_providers_path().map(|p| p.with_file_name("model-favorites.json"))
 }
 
+/// The path the notices' preference writes to (`GET`/`POST
+/// /api/settings/notify`): whether Blazer may put a notice on any of the
+/// person's devices, and for what.
+///
+/// It sits beside the other per-topic stores so one answer travels between the
+/// phone, the laptop and the TUI (decision 6.4). What does *not* travel — the
+/// browser's permission and its push subscription — is each device's own.
+/// `BLAZER_NOTIFY_SETTINGS_FILE` env override takes priority; otherwise derives
+/// from the providers path.
+pub fn writable_notify_settings_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_NOTIFY_SETTINGS_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    writable_providers_path().map(|p| p.with_file_name("notify-settings.json"))
+}
+
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
     DIRECT_PROVIDER_PRESETS
         .iter()
@@ -12566,6 +12582,7 @@ mod config_path_barrier_tests {
             ("skills settings", writable_skills_settings_path()),
             ("coauthor settings", writable_coauthor_settings_path()),
             ("model favorites", writable_model_favorites_path()),
+            ("notify settings", writable_notify_settings_path()),
         ]
         .into_iter()
         .map(|(name, path)| (name, path.unwrap_or_else(|| panic!("{name}: no path"))))

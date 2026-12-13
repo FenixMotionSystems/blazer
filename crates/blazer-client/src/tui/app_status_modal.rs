@@ -37,10 +37,11 @@ pub struct StatusReport {
     pub ws_chat: String,
     /// The client config file `/server` writes to.
     pub config_file: String,
-    /// Whether Blazer may put notices on the desktop, as the one switch says
-    /// right now (`[notify] desktop`, `BLAZER_NOTIFY=off`). A person who wants
-    /// them gone has no other place to find the line (04-12).
-    pub desktop_notices: bool,
+    /// The notices' switch as it is right now: the master, the three boxes and
+    /// the threshold (`[notify]`, `BLAZER_NOTIFY=off`, or the server's answer in
+    /// server mode). Off from the factory since lote 219 (decision 6.4), and a
+    /// person who wants it changed finds the line here and `/status notify`.
+    pub notify: super::desktop_notice::NotifySwitches,
     pub workspace: String,
     pub session_id: String,
     /// The provider this session's turn names, when somebody switched it off
@@ -274,7 +275,7 @@ impl App {
             config_file: Self::client_config_path_for_write()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "—".into()),
-            desktop_notices: super::desktop_notice::enabled(),
+            notify: self.notify_switches(),
             provider_disabled: self.disabled_turn_provider(),
             disabled_routes: self.disabled_routes_report(),
             workspace: super::effective_workspace_dir().display().to_string(),
@@ -384,6 +385,57 @@ impl App {
             .collect();
         rows.sort();
         rows
+    }
+
+    /// `/status notify …` — the notices' switch, from the terminal.
+    ///
+    /// `/status` already says how it is; this is the way to change it without
+    /// editing the file, which is what decision 6.4 asks for. It is a
+    /// subcommand of the family that shows it rather than a new loose order
+    /// (`AGENTS.md`, «One order per family»). In server mode the answer is the
+    /// server's, because the preference travels between devices: the boxes are
+    /// the server's and the file is not this machine's business.
+    pub(super) fn status_command(&mut self, args: &[&str]) -> String {
+        let usage = i18n::t_simple(&self.lang, "status-notify-usage").to_string();
+        let Some(what) = args.first().copied() else {
+            return usage;
+        };
+        // `on` / `off` for the master switch, or `box on|off` for one of the
+        // three under it.
+        let spelled = what.trim().to_ascii_lowercase();
+        let (field, rest) = match spelled.as_str() {
+            "on" | "off" => ("desktop", &args[..]),
+            box_name @ ("coder" | "largas" | "long" | "permisos" | "permissions") => {
+                (box_name, &args[1..])
+            }
+            "segundos" | "seconds" => {
+                let Some(value) = args.get(1).and_then(|value| value.trim().parse::<u32>().ok())
+                else {
+                    return usage;
+                };
+                if value == 0 {
+                    return usage;
+                }
+                return self.set_notify_switch("long_task_seconds", value > 0, Some(value));
+            }
+            _ => return i18n::t(&self.lang, "status-notify-unknown", &[("usage", &usage)]).to_string(),
+        };
+        let Some(state) = rest.first().map(|value| value.trim().to_ascii_lowercase()) else {
+            return usage;
+        };
+        let on = match state.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => return usage,
+        };
+        let field = match field {
+            "desktop" => "enabled",
+            "coder" => "coder",
+            "largas" | "long" => "long_tasks",
+            "permisos" | "permissions" => "permissions",
+            _ => return usage,
+        };
+        self.set_notify_switch(field, on, None)
     }
 }
 
@@ -598,11 +650,25 @@ fn build_status_lines(
         Span::styled(report.config_file.clone(), dim),
     ]));
     // The one switch, named where the config file is already named: what it is
-    // now, and the line that changes it.
-    let notices = if report.desktop_notices {
-        t("status-notices-on")
-    } else {
+    // now, what it covers, and the line that changes it.
+    let notices = if !report.notify.desktop {
         t("status-notices-off")
+    } else {
+        let box_line = |on: bool, key: &str| format!("{}{}", if on { "+" } else { "-" }, t(key));
+        i18n::t(
+            lang,
+            "status-notices-on",
+            &[
+                ("coder", &box_line(report.notify.coder, "status-notices-coder")),
+                ("long", &box_line(report.notify.long_tasks, "status-notices-long")),
+                (
+                    "permissions",
+                    &box_line(report.notify.permissions, "status-notices-permissions"),
+                ),
+                ("secs", &report.notify.long_task_seconds.to_string()),
+            ],
+        )
+        .to_string()
     };
     lines.push(Line::from(vec![
         key(&t("status-row-notices")),
@@ -1180,11 +1246,11 @@ mod tests {
         );
     }
 
-    /// `/status` names the one switch that silences the desktop notices, in
-    /// both directions: a person who wants them gone has no other place to find
-    /// the line, and the row next to `Config` is where the file is named
-    /// (04-12). The path is the thread-local test override — the person's own
-    /// config must never decide whether this passes.
+    /// `/status` names the notices' switch, in both directions: a person who
+    /// wants them gone has no other place to find the line, and the row next to
+    /// `Config` is where the switch and the three boxes under it are named
+    /// (04-12, lote 219). The path is the thread-local test override — the
+    /// person's own config must never decide whether this passes.
     #[test]
     fn the_status_modal_names_the_desktop_notice_switch() {
         let dir = tempfile::tempdir().unwrap();
@@ -1198,18 +1264,62 @@ mod tests {
         app.open_status_modal();
         let (screen, _) = render_status(&mut app, 100, 45);
         assert!(screen.contains("Notices"), "the row: {screen}");
+        for part in ["+Coder jobs", "+long tasks", "+permissions and questions"] {
+            assert!(screen.contains(part), "the box {part} is not in: {screen}");
+        }
         assert!(
-            screen.contains("desktop = false"),
-            "the line that turns them off: {screen}"
+            screen.contains("60 s"),
+            "the threshold as it stands: {screen}"
+        );
+        assert!(
+            screen.contains("/status notify` changes them"),
+            "the line that changes them: {screen}"
         );
 
         std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
         app.open_status_modal();
         let (screen, _) = render_status(&mut app, 100, 45);
         assert!(
-            screen.contains("off in [notify] desktop"),
+            screen.contains("off · `/status notify on` turns them on"),
             "the switch as it stands: {screen}"
         );
+    }
+
+    /// Lote 219: the switch can be flipped without editing the file, from the
+    /// family that is already there (`/status notify`), in the spelling each
+    /// language reads: the master with `on`/`off`, one box by its name, and the
+    /// threshold in seconds. `/status` is where the row is, so it is where the
+    /// hand goes.
+    #[test]
+    fn the_notify_subcommand_flips_the_switch_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[notify]\ndesktop = true\n").unwrap();
+        let _guard =
+            crate::tui::config_paths::test_override::override_client_config_path(path.clone());
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_en();
+        let read = || crate::tui::desktop_notice::switches_at(Some(&path));
+
+        app.status_command(&["off"]);
+        assert!(!read().desktop, "the master switch goes off");
+        app.status_command(&["on"]);
+        assert!(read().desktop, "and comes back on");
+
+        app.status_command(&["largas", "off"]);
+        assert!(!read().long_tasks && read().desktop, "one box, not the master");
+        app.status_command(&["permissions", "off"]);
+        assert!(!read().permissions);
+        app.status_command(&["coder", "off"]);
+        assert!(!read().coder);
+
+        app.status_command(&["segundos", "300"]);
+        assert_eq!(read().long_task_seconds, 300, "the threshold, in seconds");
+
+        // A name nobody knows is not a write: it answers with the usage line.
+        app.status_command(&["que"]);
+        assert!(read().desktop, "an unknown box changes nothing");
     }
 
     /// Lote 156: `/status` says whether the person wrote anything — their

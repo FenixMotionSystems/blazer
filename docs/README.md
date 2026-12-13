@@ -82,9 +82,9 @@ in the project's private repository, and nothing below points at them.
 - [`peers.md`](peers.md) — sessions leaving each other messages: the
   `list_sessions` and `send_message` tools, the `[peers] remote` policy for
   messages from another machine, and the `/peers` held screen
-- [`notifications.md`](notifications.md) — the desktop notices: when one appears,
-  why none stays on screen, and the one switch (`[notify] desktop`,
-  `BLAZER_NOTIFY=off`) that turns all of them off
+- [`notifications.md`](notifications.md) — the notices: when one appears, why
+  none stays on screen, and the switch (`[notify] desktop`, off from the
+  factory, and `/api/settings/notify` for the browser) that turns them on
 - [`local-model-reasoning.md`](local-model-reasoning.md) — the card Blazer keeps
   for a local model: its effort ladder, whether its thinking is replayed, the two
   token budgets, and the sampling each mode uses

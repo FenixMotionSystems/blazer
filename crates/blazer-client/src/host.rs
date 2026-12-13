@@ -13856,24 +13856,41 @@ mod tests {
     }
 
     /// The config switch is one line in the file the client already reads;
-    /// absent means the notices are on. Read through the function the TUI and
-    /// the host both ask, so this is the one rule and not a second copy of it.
+    /// absent means the notices are off, which is how lote 219 leaves a fresh
+    /// install in peace. Read through the function the TUI and the host both
+    /// ask, so this is the one rule and not a second copy of it.
     #[test]
     fn the_notice_switch_is_read_from_the_client_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("blazer-client.toml");
-        // A config with other sections and no [notify] leaves the notices on.
+        // A config with other sections and no [notify] keeps the notices off:
+        // the master switch is off on a fresh install and has to be asked for.
         // The file has to exist here: without one the lookup walks up to the
         // real ~/.blazer/client.toml and the test would read the machine.
         std::fs::write(&path, "[ui]\nlang = \"en\"\n").unwrap();
         assert!(
-            desktop_notice::enabled_at(Some(&path)),
-            "no [notify] table, no opinion: on"
+            !desktop_notice::enabled_at(Some(&path)),
+            "no [notify] table, no opinion: off"
         );
         std::fs::write(&path, "[notify]\ndesktop = false\n").unwrap();
         assert!(!desktop_notice::enabled_at(Some(&path)), "off");
         std::fs::write(&path, "[notify]\ndesktop = true\n").unwrap();
         assert!(desktop_notice::enabled_at(Some(&path)), "on");
+        // The three boxes under the master default to on: switching notices on
+        // is one decision, not four, and sixty seconds is where a turn starts
+        // being long.
+        let switches = desktop_notice::switches_at(Some(&path));
+        assert!(switches.coder && switches.long_tasks && switches.permissions);
+        assert_eq!(switches.long_task_seconds, 60);
+        std::fs::write(
+            &path,
+            "[notify]\ndesktop = true\ncoder = false\nlong_tasks = false\n\
+             permissions = false\nlong_task_seconds = 300\n",
+        )
+        .unwrap();
+        let switches = desktop_notice::switches_at(Some(&path));
+        assert!(!switches.coder && !switches.long_tasks && !switches.permissions);
+        assert_eq!(switches.long_task_seconds, 300);
     }
 
     /// What the barrier promises, read in one go: where a build under test says

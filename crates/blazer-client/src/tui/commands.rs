@@ -1406,7 +1406,17 @@ impl App {
                 self.push_system_message(message);
             }
             SyncCommand::Status => {
-                self.open_status_modal();
+                // `notify` is the one thing `/status` changes rather than
+                // shows: the notices' switch (decision 6.4, lote 219).
+                match parts.get(1).copied() {
+                    Some("notify") => {
+                        let msg = self.status_command(&parts[2..]);
+                        if !msg.trim().is_empty() {
+                            self.push_system_message(msg);
+                        }
+                    }
+                    _ => self.open_status_modal(),
+                }
             }
             SyncCommand::Recap => {
                 self.start_recap();

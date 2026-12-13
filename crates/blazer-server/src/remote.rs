@@ -474,6 +474,12 @@ impl RemoteSessions {
             return;
         };
         let previous = session.info.read().expect("remote info poisoned").state;
+        // When the state it is leaving started: the difference is how long the
+        // owner spent working, which is what «tarea larga» means for a session
+        // that runs on another machine.
+        let worked = (chrono::Utc::now() - *session.updated_at.read().expect("remote clock poisoned"))
+            .to_std()
+            .unwrap_or_default();
         session.info.write().expect("remote info poisoned").state = state;
         *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
         self.deliver(
@@ -486,16 +492,38 @@ impl RemoteSessions {
 
         // A session that starts waiting on its person, or that finishes a turn,
         // is the one thing worth waking a closed tab for. Repeating the same
-        // state is not.
+        // state is not, and neither is a turn that took less than the threshold
+        // the person set: a remote session enters the notices by «long tasks»
+        // and by «permissions and questions», and a short one says nothing
+        // (decision 6.4). How long it was working is the time since its last
+        // state change, which is when it started.
         if previous != state {
             if let (Some(notifier), Some(reason)) = (&self.notifier, push_reason(previous, state)) {
                 let info = session.info.read().expect("remote info poisoned").clone();
-                notifier.notify_in_background(crate::push::PushEvent::remote(
+                let mut event = crate::push::PushEvent::remote(
                     session_id,
                     &info.title,
                     &info.machine,
                     reason,
-                ));
+                );
+                let notifier = notifier.clone();
+                tokio::spawn(async move {
+                    if matches!(event.reason, crate::push::PushReason::Done)
+                        && notifier.counts_as_long(worked).await
+                    {
+                        event = event.long();
+                    }
+                    // A permission or a question waits 15 s with nobody in
+                    // front of it before it is worth a notice (lote 211).
+                    if matches!(
+                        event.reason,
+                        crate::push::PushReason::Permission { .. } | crate::push::PushReason::Answer
+                    ) {
+                        notifier.notify_after(event, crate::push::ASK_GRACE);
+                    } else {
+                        notifier.notify_in_background(event);
+                    }
+                });
             }
         }
     }

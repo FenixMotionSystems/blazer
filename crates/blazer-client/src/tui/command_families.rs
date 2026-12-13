@@ -96,6 +96,9 @@ pub const FAMILIES: &[CommandFamily] = &[
             sub("usage", "usage"),
             sub("cost", "cost"),
             sub("recap", "recap"),
+            // The notices' switch (decision 6.4, lote 219): shown by `/status`
+            // and changed here, so it is not a loose order of its own.
+            sub("notify", "status"),
         ],
     },
     // `/skill` and `/sk` never meant the same thing, which is why the two

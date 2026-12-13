@@ -24,6 +24,7 @@ mod app_chatgpt_direct;
 mod deck;
 mod app_chatgpt_modal;
 mod app_click;
+mod app_notify_settings;
 mod app_client_config;
 mod app_command_menu;
 mod mention_fetch;
@@ -779,6 +780,15 @@ pub struct App {
     /// System notices waiting for the run loop to show them between frames
     /// (only queued while the window is not in front: `desktop_notice`).
     pending_desktop_notices: Vec<desktop_notice::QueuedNotice>,
+    /// The notices' switch as the server holds it, when this window is in
+    /// server mode: the preference travels between devices, and the server's
+    /// file is the truth for all of them (decision 6.4). `None` in direct mode
+    /// (the file is read where it lives) and until the answer arrives, which
+    /// reads as off.
+    server_notify_switches: Option<desktop_notice::NotifySwitches>,
+    /// Where the background read or write of that switch leaves its answer.
+    server_notify_inbox:
+        std::sync::Arc<std::sync::Mutex<Option<desktop_notice::NotifySwitches>>>,
     /// The notices the desktop is holding for this TUI, each with the handle
     /// that takes it back. A notice leaves this list the moment its news stops
     /// being true (03-12): see `desktop_notice::reconcile_desktop_notices`.
@@ -786,6 +796,10 @@ pub struct App {
     /// The desktop's own notifier. A fake one in the suite, so no test ever
     /// rings a real desktop.
     desktop_notifier: Box<dyn desktop_notice::DesktopNotifier>,
+    /// How long a permission or a question waits with nobody in front of it
+    /// before it is worth a notice: `desktop_notice::ASK_GRACE` in a real run,
+    /// and zero in the tests, which cannot wait fifteen seconds for a frame.
+    desktop_notice_grace: std::time::Duration,
     startup_complete: bool,
     startup_frame: usize,
 
@@ -1376,8 +1390,11 @@ impl Default for App {
             image_paste_hint_shown: false,
             paste_clock: paste::PasteClock::default(),
             pending_desktop_notices: Vec::new(),
+            server_notify_switches: None,
+            server_notify_inbox: std::sync::Arc::new(std::sync::Mutex::new(None)),
             published_desktop_notices: Vec::new(),
             desktop_notifier: desktop_notice::system_notifier(),
+            desktop_notice_grace: desktop_notice::ASK_GRACE,
             startup_complete: false,
             startup_frame: 0,
             project_label: compute_project_label(),

@@ -27,9 +27,19 @@ import {
   type NotifySubject,
   type PushSupport,
 } from '$lib/notifications';
+import {
+  ASK_GRACE_MS,
+  DEFAULT_NOTIFY_SETTINGS,
+  claimFor,
+  isLongTask,
+  mayAnnounce,
+  notifySettingsBody,
+  parseNotifySettings,
+  waitsOutItsGrace,
+  type NotifySettings,
+} from '$lib/notifySettings';
 import type { RemoteSessionRow, RemoteState } from '$lib/remote/sessions';
 
-const STORAGE_KEY = 'blazer_notify_enabled';
 /** This browser's push endpoint, once it has one. It is how the server knows
  *  whose session a tab is showing: `null` until push is on, and a tab without
  *  it claims no session (the notice then goes to every browser). */
@@ -46,28 +56,78 @@ export interface NoticeTarget extends NotifySubject {
 export type PushState = 'off' | 'on' | 'error';
 
 export const notifyState = $state({
-  // Stored as a preference, but only on while the browser has actually given
-  // permission: a switch claiming "on" with nothing able to show is a lie.
-  enabled: readEnabled() && currentPermission() === 'granted',
+  /** The person's switch, as the server holds it: the master and the three
+   *  boxes under it (`$lib/notifySettings`). Off until the server says
+   *  otherwise — decision 6.4. */
+  settings: { ...DEFAULT_NOTIFY_SETTINGS } as NotifySettings,
+  /** The switch that this browser can actually honour: the master, on, and the
+   *  browser's permission granted. A switch claiming «on» with nothing able to
+   *  show is a lie. */
+  enabled: false,
   permission: currentPermission(),
   /** Whether the server can wake this browser with the tab closed. */
   push: 'off' as PushState,
+  /** How the last save to the server went, so Ajustes can say it out loud. */
+  save: 'idle' as 'idle' | 'saving' | 'saved' | 'error',
 });
 
-function readEnabled(): boolean {
+/** Chats that finished while this tab was not in front. It is the only trace a
+ *  normal chat leaves (decision 6.4): a mark in the tab's title, never a
+ *  notice. Coming back to the tab clears it — the list is right there. */
+export const chatUnread = $state({ ids: [] as string[] });
+
+function applySettings(settings: NotifySettings): void {
+  notifyState.settings = settings;
+  notifyState.enabled = settings.enabled && notifyState.permission === 'granted';
+}
+
+/** GET /api/settings/notify. Called once on start and whenever Ajustes opens:
+ *  a tab that has not heard from the server keeps the notices off. */
+export async function loadNotifySettings(): Promise<void> {
   try {
-    return localStorage.getItem(STORAGE_KEY) !== '0';
+    const response = await serverFetch(`${effectiveServerUrl()}/api/settings/notify`);
+    if (!response.ok) return;
+    applySettings(parseNotifySettings(await response.json()));
   } catch {
-    return true;
+    /* the switch stays off until the server answers */
   }
 }
 
-function writeEnabled(enabled: boolean): void {
+/** POST only what changed; the answer carries the server's truth, so the tab
+ *  echoes that instead of what it asked for. */
+async function saveNotify(partial: Partial<NotifySettings>): Promise<void> {
+  const body = notifySettingsBody(partial);
+  applySettings({ ...notifyState.settings, ...body });
+  notifyState.save = 'saving';
   try {
-    localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0');
+    const response = await serverFetch(`${effectiveServerUrl()}/api/settings/notify`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      notifyState.save = 'error';
+      return;
+    }
+    applySettings(parseNotifySettings(await response.json()));
+    notifyState.save = 'saved';
   } catch {
-    /* private mode: the switch lasts this session */
+    /* a save that did not land leaves the last answer in force */
+    notifyState.save = 'error';
   }
+}
+
+/** One of the three boxes under the master switch. */
+export async function setNotifyBox(box: 'coder' | 'long_tasks' | 'permissions', on: boolean) {
+  const partial: Partial<NotifySettings> = {};
+  partial[box] = on;
+  await saveNotify(partial);
+}
+
+/** How long a turn has to take to count as a long one (60 s of factory). */
+export async function setLongTaskSeconds(seconds: number): Promise<void> {
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  await saveNotify({ long_task_seconds: Math.round(seconds) });
 }
 
 function currentPermission(): 'granted' | 'denied' | 'default' | 'unsupported' {
@@ -155,6 +215,27 @@ export function openNoticeTarget(target: NoticeTarget): void {
   }
 }
 
+/** A normal chat leaves no notice, only a mark in the tab's title: you were
+ *  elsewhere when it finished (decision 6.4). */
+function markChatUnread(id: string): void {
+  if (chatUnread.ids.includes(id)) return;
+  chatUnread.ids = [...chatUnread.ids, id];
+  syncDocumentTitle();
+}
+
+/** Back in front of the tab: the list is right there, so the marks go. */
+function clearChatUnread(): void {
+  if (!chatUnread.ids.length) return;
+  chatUnread.ids = [];
+  syncDocumentTitle();
+}
+
+function syncDocumentTitle(): void {
+  if (typeof document === 'undefined') return;
+  const base = document.title.replace(/^•\s*/, '');
+  document.title = chatUnread.ids.length ? `• ${base}` : base;
+}
+
 /** One notice for one session and reason: the same event for the same session
  *  replaces the previous bubble instead of stacking. */
 function show(words: { title: string; body: string }, target: NoticeTarget, reason: NotifyReason): void {
@@ -190,9 +271,59 @@ function show(words: { title: string; body: string }, target: NoticeTarget, reas
   local();
 }
 
-export function notify(reason: NotifyReason, target: NoticeTarget, toolName?: string): void {
+interface PendingAsk {
+  timer: ReturnType<typeof setTimeout>;
+  target: NoticeTarget;
+}
+
+/** Permissions and questions that have not waited out their grace yet. Keyed
+ *  by what the notice would open, so a second ask for the same session
+ *  replaces the first instead of stacking. */
+const pendingAsks = new Map<string, PendingAsk>();
+
+/** A permission or a question is only news if nobody has been in front of it
+ *  for fifteen seconds: it waits, and an ask that is opened or answered in the
+ *  meantime is thrown away before it is ever shown. */
+function waitOutAsk(reason: NotifyReason, target: NoticeTarget, toolName?: string): void {
+  const key = `${target.origin}:${target.id}`;
+  const previous = pendingAsks.get(key);
+  if (previous) clearTimeout(previous.timer);
+  const timer = setTimeout(() => {
+    pendingAsks.delete(key);
+    if (!shouldNotify(notifyCheck(), target.id)) return;
+    show(notificationText(reason, target, notifyCopy(), toolName), target, reason);
+  }, ASK_GRACE_MS);
+  pendingAsks.set(key, { timer, target });
+}
+
+/** The ask is no longer waiting for the person: they opened it, or answered. */
+function forgetAsks(id: string): void {
+  for (const [key, pending] of pendingAsks) {
+    if (pending.target.id !== id) continue;
+    clearTimeout(pending.timer);
+    pendingAsks.delete(key);
+  }
+}
+
+/** Why this event may or may not be announced, in one place: the master
+ *  switch, the box that covers it (a Coder job, an ask, a long task) and — for
+ *  a long task — how long the turn actually took. The normal chat never gets
+ *  past the last step: a two-second answer is not a long task. */
+export function notify(
+  reason: NotifyReason,
+  target: NoticeTarget,
+  options: { toolName?: string; tookMs?: number } = {},
+): void {
+  if (reason === 'done' && target.origin === 'chat') markChatUnread(target.id);
+  const claim = claimFor(reason, target.origin);
+  const longEnough = claim === 'long_tasks' && isLongTask(notifyState.settings, options.tookMs);
+  if (!mayAnnounce(notifyState.settings, claim, longEnough)) return;
   if (!shouldNotify(notifyCheck(), target.id)) return;
-  show(notificationText(reason, target, notifyCopy(), toolName), target, reason);
+  if (waitsOutItsGrace(reason)) {
+    waitOutAsk(reason, target, options.toolName);
+    return;
+  }
+  show(notificationText(reason, target, notifyCopy(), options.toolName), target, reason);
 }
 
 /** What the switch and the test button call, in the person's own gesture. */
@@ -210,32 +341,27 @@ export function sendTestNotice(): void {
 
 export async function setNotificationsEnabled(enabled: boolean): Promise<void> {
   if (!enabled) {
-    notifyState.enabled = false;
-    writeEnabled(false);
+    applySettings({ ...notifyState.settings, enabled: false });
+    await saveNotify({ enabled: false });
     await unsubscribePush();
     return;
   }
-  if (notifyState.permission === 'unsupported') {
-    notifyState.enabled = false;
-    writeEnabled(false);
-    return;
-  }
+  if (notifyState.permission === 'unsupported') return;
   // Asked here and nowhere else: the permission prompt needs a gesture.
   const permission = await Notification.requestPermission();
   notifyState.permission = permission;
   if (permission !== 'granted') {
     notifyState.enabled = false;
-    writeEnabled(false);
     return;
   }
-  notifyState.enabled = true;
-  writeEnabled(true);
+  await saveNotify({ enabled: true });
   await ensureServiceWorker();
   await subscribePush();
 }
 
 export function refreshNotificationPermission(): void {
   notifyState.permission = currentPermission();
+  notifyState.enabled = notifyState.settings.enabled && notifyState.permission === 'granted';
 }
 
 // ── Web Push ───────────────────────────────────────────────────────────────
@@ -321,6 +447,20 @@ interface Remembered {
 
 const remembered = new Map<string, Remembered>();
 
+/** When a remote session started working, so its turn's length is the clock
+ *  and not a guess. Only a long one is announced at the end. */
+const remoteWork = new Map<string, number>();
+
+function noteRemoteWork(id: string, previous: RemoteState | undefined, next: RemoteState): number | undefined {
+  if (next === 'working') {
+    if (previous !== 'working') remoteWork.set(id, Date.now());
+    return undefined;
+  }
+  const started = remoteWork.get(id);
+  remoteWork.delete(id);
+  return started === undefined ? undefined : Date.now() - started;
+}
+
 /** Each poll of `GET /api/sessions`. Only a state that changed since the last
  *  look is news, and a session that just came back is not. */
 export function observeRemoteRows(rows: RemoteSessionRow[]): void {
@@ -328,8 +468,14 @@ export function observeRemoteRows(rows: RemoteSessionRow[]): void {
     const previous = remembered.get(row.id);
     remembered.set(row.id, { state: row.state, connected: row.connected });
     if (!row.connected || previous?.connected === false) continue;
+    const tookMs = noteRemoteWork(row.id, previous?.state, row.state);
     const reason = remoteTransitionReason(previous?.state, row.state);
-    if (reason) notify(reason, { id: row.id, title: row.title, machine: row.machine, origin: 'remote' });
+    if (!reason) continue;
+    notify(
+      reason,
+      { id: row.id, title: row.title, machine: row.machine, origin: 'remote' },
+      { tookMs },
+    );
   }
 }
 
@@ -342,25 +488,37 @@ export function observeRemoteState(
 ): void {
   const previous = remembered.get(id);
   remembered.set(id, { state, connected: previous?.connected ?? true });
+  const tookMs = noteRemoteWork(id, previous?.state, state);
   const reason = remoteTransitionReason(previous?.state, state);
   if (!reason) return;
-  notify(reason, { id, title: row.title, machine: row.machine, origin: 'remote' });
+  notify(reason, { id, title: row.title, machine: row.machine, origin: 'remote' }, { tookMs });
 }
+
+/** When each session's turn started, so «a long task» is measured and not
+ *  guessed: the first frame of a turn opens the clock and `done` closes it. */
+const turnStarts = new Map<string, number>();
 
 /** Every frame `/ws/chat` delivers, before the panes route it. */
 export function observeServerFrame(frame: Record<string, unknown>): void {
   const reason = serverFrameReason(frame);
-  if (!reason) return;
   const sessionId = typeof frame.session_id === 'string' ? frame.session_id : '';
   if (!sessionId) return;
   const session = app.chatSessions.find((entry) => entry.id === sessionId);
   // The agent builder and other non-session sockets ride this one too; a
   // session the list does not know is not one of the person's.
   if (!session) return;
+  const type = String(frame.type ?? '');
+  const started = turnStarts.get(sessionId);
+  if (type === 'done') turnStarts.delete(sessionId);
+  else if (started === undefined) turnStarts.set(sessionId, Date.now());
+  if (!reason) return;
   notify(
     reason,
     { id: sessionId, title: session.title ?? '', origin: 'chat' },
-    typeof frame.name === 'string' ? frame.name : undefined,
+    {
+      toolName: typeof frame.name === 'string' ? frame.name : undefined,
+      tookMs: type === 'done' && started !== undefined ? Date.now() - started : undefined,
+    },
   );
 }
 
@@ -404,6 +562,12 @@ function postPresence(sessionId: string, visible: boolean): void {
 export function syncPresence(): void {
   const current = openSessionId();
   const visible = pageVisible();
+  if (visible) {
+    // In front of the tab: an ask that had not waited out its grace is not
+    // news any more, and the marks a finished chat left go with it.
+    clearChatUnread();
+    if (current) forgetAsks(current);
+  }
   if (lastPresence && (lastPresence.id !== current || !visible)) {
     postPresence(lastPresence.id, false);
     lastPresence = null;
@@ -434,11 +598,13 @@ export function startNotificationBridge(): () => void {
 /** Called once from the layout. Returns the cleanup. */
 export function startNotificationPresence(): () => void {
   refreshNotificationPermission();
-  // A reload keeps the subscription the browser already holds; sending it
-  // again also repairs a server whose data folder was wiped.
-  if (notifyState.enabled && notifyState.permission === 'granted') {
-    void subscribePush();
-  }
+  // The switch is the server's answer, not this browser's memory: it is read
+  // again on every start, and a server that does not answer leaves it off.
+  void loadNotifySettings().then(() => {
+    // A reload keeps the subscription the browser already holds; sending it
+    // again also repairs a server whose data folder was wiped.
+    if (notifyState.enabled && notifyState.permission === 'granted') void subscribePush();
+  });
   const onChange = () => syncPresence();
   document.addEventListener('visibilitychange', onChange);
   heartbeat = setInterval(() => {

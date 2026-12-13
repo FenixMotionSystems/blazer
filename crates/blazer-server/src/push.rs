@@ -42,6 +42,12 @@ use crate::config::Config;
 /// notice comes back after this.
 const PRESENCE_TTL: Duration = Duration::from_secs(45);
 
+/// How long a permission or a question waits with nobody in front of it before
+/// it is worth a notice (lote 211, from decision 6.4). Immediate would be noise
+/// while the person reads the card; a minute is a turn parked too long. A
+/// constant, not a preference: two clocks is one too many.
+pub const ASK_GRACE: Duration = Duration::from_secs(15);
+
 /// Who to contact about this sender, the VAPID `sub` claim. Apple's push
 /// service refuses a signature without one, and Mozilla's asks for it; it
 /// must be a `mailto:` or an `https:` URL. `BLAZER_VAPID_SUBJECT` overrides
@@ -111,6 +117,10 @@ pub struct PushEvent {
     /// The computer a remote session runs on; `None` for the server's own.
     pub machine: Option<String>,
     pub reason: PushReason,
+    /// The turn (or job) took `long_task_seconds` or more of wall clock. Only
+    /// the caller knows when the turn started, and only the long ones are news
+    /// (decision 6.4): a chat that answers in two seconds is not.
+    pub long: bool,
 }
 
 impl PushEvent {
@@ -122,7 +132,14 @@ impl PushEvent {
             title: title.to_string(),
             machine: None,
             reason,
+            long: false,
         }
+    }
+
+    /// Say that this turn is one of the long ones. Set by whoever started it.
+    pub fn long(mut self) -> Self {
+        self.long = true;
+        self
     }
 
     pub fn remote(session_id: &str, title: &str, machine: &str, reason: PushReason) -> Self {
@@ -133,6 +150,7 @@ impl PushEvent {
             title: title.to_string(),
             machine: Some(machine.to_string()),
             reason,
+            long: false,
         }
     }
 
@@ -146,6 +164,7 @@ impl PushEvent {
             title: title.to_string(),
             machine: None,
             reason,
+            long: false,
         }
     }
 }
@@ -555,6 +574,8 @@ pub struct PushReport {
     /// No browser opened this session, so none was woken: the notice had no
     /// owner to belong to.
     pub skipped_unowned: bool,
+    /// The person's switch does not cover this one (or is off).
+    pub skipped_switched_off: bool,
 }
 
 #[derive(Clone)]
@@ -562,14 +583,45 @@ pub struct PushNotifier {
     store: Arc<PushStore>,
     presence: Arc<Presence>,
     sender: Arc<dyn PushSender>,
+    /// The person's answer to «may Blazer tell me?», live: a switch flipped in
+    /// Ajustes is obeyed by the next notice, without a restart.
+    settings: Arc<tokio::sync::RwLock<crate::notify_settings::NotifySettings>>,
+}
+
+/// Whether the person asked to be told about this one.
+///
+/// The master switch decides for everything; under it, the three boxes say
+/// what. The Coder box covers every job because a job is never in front of
+/// anybody; permissions and questions have their own, because a permission
+/// waiting blocks the whole turn; and a finished turn is only news when it
+/// took long enough, which is the «chat normal no avisa nunca» of the decision
+/// (6.4).
+pub fn is_announced(
+    settings: &crate::notify_settings::NotifySettings,
+    event: &PushEvent,
+) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    match (&event.origin, &event.reason) {
+        (PushOrigin::Coder, _) => settings.coder,
+        (_, PushReason::Permission { .. }) | (_, PushReason::Answer) => settings.permissions,
+        (_, PushReason::Done) => settings.long_tasks && event.long,
+    }
 }
 
 impl PushNotifier {
-    pub fn new(store: Arc<PushStore>, presence: Arc<Presence>, sender: Arc<dyn PushSender>) -> Self {
+    pub fn new(
+        store: Arc<PushStore>,
+        presence: Arc<Presence>,
+        sender: Arc<dyn PushSender>,
+        settings: Arc<tokio::sync::RwLock<crate::notify_settings::NotifySettings>>,
+    ) -> Self {
         Self {
             store,
             presence,
             sender,
+            settings,
         }
     }
 
@@ -578,6 +630,15 @@ impl PushNotifier {
     /// session that caused the notice.
     pub async fn notify(&self, event: &PushEvent) -> PushReport {
         let mut report = PushReport::default();
+        let settings = *self.settings.read().await;
+        if !is_announced(&settings, event) {
+            debug!(
+                "web push: no switched-on category covers {:?} {:?}, not notifying",
+                event.origin, event.reason
+            );
+            report.skipped_switched_off = true;
+            return report;
+        }
         if self.presence.is_visible(&event.session_id) {
             debug!(
                 "web push: {} is on screen, not notifying",
@@ -653,6 +714,32 @@ impl PushNotifier {
         report
     }
 
+    /// How long a turn has to take to count as a long one, and whether the
+    /// long ones are announced at all: a caller that knows how long something
+    /// took (a remote session, whose owner is another machine) can ask.
+    pub async fn counts_as_long(&self, took: std::time::Duration) -> bool {
+        let settings = *self.settings.read().await;
+        settings.long_tasks && took >= std::time::Duration::from_secs(settings.long_task_seconds as u64)
+    }
+
+    /// The threshold the person set, in seconds. Read by the turn loop, which
+    /// knows when its turn started.
+    pub async fn long_task_seconds(&self) -> u32 {
+        self.settings.read().await.long_task_seconds
+    }
+
+    /// The same, after `delay`. A permission or a question is announced only
+    /// when it has waited with nobody in front of it (15 s, lote 211): sleeping
+    /// first and asking presence again is exactly that rule, and an ask
+    /// answered in the meantime is never announced at all.
+    pub fn notify_after(&self, event: PushEvent, delay: std::time::Duration) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = this.notify(&event).await;
+        });
+    }
+
     /// The callers are inside a turn or a socket loop: hand the sending off and
     /// carry on.
     pub fn notify_in_background(&self, event: PushEvent) {
@@ -673,7 +760,10 @@ pub struct PushService {
 }
 
 impl PushService {
-    pub fn open(config: &Config) -> Self {
+    pub fn open(
+        config: &Config,
+        settings: Arc<tokio::sync::RwLock<crate::notify_settings::NotifySettings>>,
+    ) -> Self {
         let store = Arc::new(PushStore::new(push_dir(config)));
         let presence = Arc::new(Presence::new(PRESENCE_TTL));
         let sender: Arc<dyn PushSender> = match store.vapid() {
@@ -685,7 +775,7 @@ impl PushService {
                 Arc::new(UnavailableSender)
             }
         };
-        let notifier = PushNotifier::new(store.clone(), presence.clone(), sender);
+        let notifier = PushNotifier::new(store.clone(), presence.clone(), sender, settings);
         Self {
             store,
             presence,
@@ -696,6 +786,7 @@ impl PushService {
     pub fn notifier(&self) -> PushNotifier {
         self.notifier.clone()
     }
+
 }
 
 struct UnavailableSender;
@@ -913,7 +1004,17 @@ mod tests {
         presence: Arc<Presence>,
         sender: Arc<dyn PushSender>,
     ) -> PushNotifier {
-        PushNotifier::new(store, presence, sender)
+        PushNotifier::new(store, presence, sender, switched_on())
+    }
+
+    /// The switch as somebody who turned the notices ON left it: every push
+    /// test below is about the delivery, not about the switch, which has its
+    /// own tests.
+    fn switched_on() -> Arc<tokio::sync::RwLock<crate::notify_settings::NotifySettings>> {
+        Arc::new(tokio::sync::RwLock::new(crate::notify_settings::NotifySettings {
+            enabled: true,
+            ..Default::default()
+        }))
     }
 
     #[test]
@@ -997,7 +1098,7 @@ mod tests {
             ))
             .await;
 
-        assert_eq!(report, PushReport { sent: 2, gone: 0, failed: 0, skipped_visible: false, skipped_unowned: false });
+        assert_eq!(report, PushReport { sent: 2, gone: 0, failed: 0, skipped_visible: false, skipped_unowned: false, skipped_switched_off: false });
         let payloads = sender.payloads();
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[0]["title"], "Blazer · workstation");
@@ -1022,11 +1123,11 @@ mod tests {
             .expect("subscription");
         let sender = Recording::new(Ok(PushOutcome::Delivered));
         let presence = Arc::new(Presence::new(PRESENCE_TTL));
-        let push = PushNotifier::new(store, presence.clone(), sender.clone());
+        let push = PushNotifier::new(store, presence.clone(), sender.clone(), switched_on());
 
         presence.set("s1", true, Some("https://push.example/a"));
         let report = push
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
         assert_eq!(report.skipped_visible, true);
         assert_eq!(report.sent, 0);
@@ -1036,7 +1137,7 @@ mod tests {
         // browser that had opened it.
         presence.set("s1", false, None);
         let report = push
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
         assert_eq!(report.sent, 1);
     }
@@ -1065,7 +1166,7 @@ mod tests {
         presence.set("s1", false, Some("https://push.example/phone"));
 
         let report = notifier(store, presence, sender.clone())
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
 
         assert_eq!(report.sent, 1, "the laptop did not open this session");
@@ -1083,7 +1184,7 @@ mod tests {
         // browser claimed it, so nobody is told. Picking one of the two at
         // random would wake a phone for a conversation it does not hold (10-12).
         let report = notifier(store, Arc::new(Presence::new(PRESENCE_TTL)), sender.clone())
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
 
         assert_eq!(report.sent, 0, "a notice nobody owns goes nowhere");
@@ -1107,7 +1208,7 @@ mod tests {
         presence.set("s1", false, None);
 
         let report = notifier(store, presence, sender.clone())
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
 
         assert_eq!(report.sent, 2);
@@ -1129,13 +1230,13 @@ mod tests {
         let push = notifier(store, presence, sender.clone());
 
         let report = push
-            .notify(&PushEvent::chat("chat-phone", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("chat-phone", "USB", PushReason::Done).long())
             .await;
         assert_eq!(report.sent, 1);
         assert_eq!(sender.endpoints(), vec!["https://push.example/phone"]);
 
         let report = push
-            .notify(&PushEvent::chat("chat-laptop", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("chat-laptop", "USB", PushReason::Done).long())
             .await;
         assert_eq!(report.sent, 1);
         assert_eq!(
@@ -1161,7 +1262,7 @@ mod tests {
         presence.set("s1", false, None);
 
         let report = notifier(store, presence, sender.clone())
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
 
         assert_eq!(report.sent, 0);
@@ -1220,7 +1321,7 @@ mod tests {
         let sender = Recording::new(Ok(PushOutcome::Gone));
         let presence = presence_claiming("s1", &["https://push.example/a"]);
         let report = notifier(store.clone(), presence, sender)
-            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
             .await;
         assert_eq!(report.gone, 1);
         assert!(store.subscriptions().expect("subscriptions").is_empty());
@@ -1356,6 +1457,133 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// A notifier with the switch set exactly as a test needs it.
+    fn notifier_switched(
+        store: Arc<PushStore>,
+        presence: Arc<Presence>,
+        sender: Arc<dyn PushSender>,
+        settings: crate::notify_settings::NotifySettings,
+    ) -> PushNotifier {
+        PushNotifier::new(
+            store,
+            presence,
+            sender,
+            Arc::new(tokio::sync::RwLock::new(settings)),
+        )
+    }
+
+    fn a_browser_subscribed() -> (Arc<PushStore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
+        store
+            .subscribe("user", subscription("https://push.example/a", "es"))
+            .expect("subscription");
+        (store, dir)
+    }
+
+    /// Decision 6.4: **off from the factory**, and off is silent for
+    /// everything. A device that was never asked is not a device that said yes.
+    #[tokio::test]
+    async fn with_the_switch_off_nothing_is_announced() {
+        let (store, _dir) = a_browser_subscribed();
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let presence = presence_claiming("s1", &["https://push.example/a"]);
+        let push = notifier_switched(
+            store,
+            presence,
+            sender.clone(),
+            crate::notify_settings::NotifySettings::default(),
+        );
+
+        for event in [
+            PushEvent::chat("s1", "USB", PushReason::Done).long(),
+            PushEvent::chat("s1", "USB", PushReason::Answer),
+            PushEvent::coder("job-1", "Arreglar el build", PushReason::Done),
+        ] {
+            let report = push.notify(&event).await;
+            assert!(report.skipped_switched_off, "{event:?}");
+            assert_eq!(report.sent, 0, "{event:?}");
+        }
+        assert!(
+            sender.payloads().is_empty(),
+            "an unasked device is never woken: {:?}",
+            sender.payloads()
+        );
+    }
+
+    /// Under the master switch, each box covers its own category: a Coder job
+    /// is news unless its box says no, a permission is news unless its box says
+    /// no, and a finished *chat* turn only if it took long enough — the «no
+    /// para el chat normal» of the decision.
+    #[tokio::test]
+    async fn each_box_covers_its_own_category() {
+        let (store, _dir) = a_browser_subscribed();
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let presence = presence_claiming("s1", &["https://push.example/a"]);
+        let push = notifier_switched(
+            store,
+            presence,
+            sender.clone(),
+            crate::notify_settings::NotifySettings {
+                enabled: true,
+                coder: false,
+                long_tasks: true,
+                permissions: false,
+                long_task_seconds: 60,
+            },
+        );
+
+        // The Coder box is off: a job is not announced.
+        let report = push
+            .notify(&PushEvent::coder("job-1", "Arreglar el build", PushReason::Done))
+            .await;
+        assert!(report.skipped_switched_off, "{report:?}");
+
+        // Permissions are off: an ask is not announced.
+        let report = push
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Answer))
+            .await;
+        assert!(report.skipped_switched_off, "{report:?}");
+
+        // Long tasks are on, so a long chat turn is announced…
+        let report = push
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done).long())
+            .await;
+        assert_eq!(report.sent, 1, "{report:?}");
+
+        // …and a short one never is.
+        let report = push
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .await;
+        assert!(report.skipped_switched_off, "{report:?}");
+        assert_eq!(sender.payloads().len(), 1, "only the long one was sent");
+    }
+
+    /// A turn of sixty seconds counts as long and a turn of two does not, and
+    /// the threshold is the one the person set.
+    #[tokio::test]
+    async fn the_threshold_is_the_one_the_person_set() {
+        let (store, _dir) = a_browser_subscribed();
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let push = notifier_switched(
+            store,
+            presence_claiming("s1", &["https://push.example/a"]),
+            sender,
+            crate::notify_settings::NotifySettings {
+                enabled: true,
+                long_task_seconds: 60,
+                ..Default::default()
+            },
+        );
+
+        assert!(
+            push.counts_as_long(std::time::Duration::from_secs(60)).await,
+            "sixty seconds is the factory's line"
+        );
+        assert!(!push.counts_as_long(std::time::Duration::from_secs(59)).await);
+        assert_eq!(push.long_task_seconds().await, 60);
+    }
+
     #[test]
     fn a_coder_notice_opens_the_job_and_presence_uses_the_same_id() {
         let event = PushEvent::coder("job-1", "Arreglar el build", PushReason::Done);
@@ -1368,7 +1596,7 @@ mod tests {
     #[test]
     fn wording_has_no_dangling_comma_and_says_finished() {
         let payload = payload_for(
-            &PushEvent::chat("s1", "USB para comercializar", PushReason::Done),
+            &PushEvent::chat("s1", "USB para comercializar", PushReason::Done).long(),
             "es",
         );
         assert_eq!(payload["title"], "Blazer · USB para comercializar");
