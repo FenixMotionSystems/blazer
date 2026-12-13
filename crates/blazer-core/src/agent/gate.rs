@@ -278,6 +278,35 @@ impl Agent {
                 self.workspace_dir.as_deref(),
                 self.tool_executor.runs_in_the_server_jail(),
             ),
+            // Lote 226 — the `git` tool is a shell line too, and grading it is
+            // what keeps a read out of the reviewer's hands: a `git status
+            // --short` inside a child's worktree used to reach it as an action
+            // with no level, and was refused as outside the brief.
+            ToolType::Git => {
+                let subcommand = tool_request_args
+                    .get("subcommand")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let args: Vec<String> = tool_request_args
+                    .get("args")
+                    .and_then(|value| value.as_array())
+                    .map(|args| {
+                        args.iter()
+                            .filter_map(|arg| arg.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cwd = tool_request_args
+                    .get("cwd")
+                    .and_then(|value| value.as_str())
+                    .map(std::path::PathBuf::from);
+                Some(crate::tools::classify_git_call(
+                    subcommand,
+                    &args,
+                    self.workspace_dir.as_deref(),
+                    cwd.as_deref(),
+                ))
+            }
             // Keystrokes into a live terminal, not a command: the line is
             // whatever was typed before this write plus this write, and it only
             // runs if the Enter is in it. `None` when nothing runs (a partial

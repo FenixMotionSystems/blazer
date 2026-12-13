@@ -199,8 +199,8 @@ use blazer_extras::{contacts, figma, github, mail, storage, youtube};
 pub use ask_user::*;
 pub use bash::*;
 pub use bash_classifier::{
-    classify_bash_command, classify_bash_command_in, decision_for, decision_without_a_reviewer,
-    risk_warning, Decision, RiskContext, RiskLevel,
+    classify_bash_command, classify_bash_command_in, classify_git_call, decision_for,
+    decision_without_a_reviewer, risk_warning, Decision, RiskContext, RiskLevel,
 };
 pub use file::*;
 pub use image::*;
