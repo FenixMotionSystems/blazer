@@ -2590,12 +2590,42 @@ impl App {
         // round trip: `/mdoe auto` used to reach the model and title the
         // session. A path (`/etc/hosts`) has no suggestion and falls through.
         // Families count as commands: `/tools` is an order, not a message.
+        //
+        // Lote 222, punto 8: the first Enter answers and the line stays in the
+        // composer; the SAME line submitted again goes to the model as typed,
+        // so a person who meant it is not stuck arguing with the suggestion.
+        // Anything else in between forgets the remembered line.
         let known_command = crate::tui::command_families::is_known_command(&user_input);
+        let mut answered_near_miss = false;
         if !internal_mailbox_turn && !known_command {
             if let Some(message) = unknown_command_reply(&self.lang, first_token) {
-                self.push_system_message(message);
-                return;
+                let repeat = match self.active_session_mut() {
+                    Some(session) => {
+                        let repeat =
+                            session.near_miss_answered.as_deref() == Some(first_token);
+                        session.near_miss_answered =
+                            (!repeat).then(|| first_token.to_string());
+                        if !repeat {
+                            session.input = user_input.clone();
+                            session.input_cursor = user_input.len();
+                        }
+                        repeat
+                    }
+                    None => false,
+                };
+                if !repeat {
+                    self.push_system_message(message);
+                    answered_near_miss = true;
+                }
             }
+        }
+        if answered_near_miss {
+            return;
+        }
+        // Whatever reached here — a real order, a plain message, a path, the
+        // insisted near miss — leaves no near miss remembered.
+        if let Some(session) = self.active_session_mut() {
+            session.near_miss_answered = None;
         }
         if !internal_mailbox_turn && known_command {
             self.execute_or_queue_command(user_input);

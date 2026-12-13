@@ -241,6 +241,10 @@
   let mobileToolsOpen = $state(false);
   /** The permission-mode menu, which the chip in the toolbar opens. */
   let modeMenuOpen = $state(false);
+  /** The near-miss order the last Enter answered (lote 222, punto 8): the
+   *  same line submitted again goes to the model as typed. Component state,
+   *  never stored — a reopened chat suggests from scratch. */
+  let nearMissRemembered = $state<string | null>(null);
   /** The three ways to send while the agent works, on a phone with no Ctrl. */
   let sendMenuOpen = $state(false);
 
@@ -756,6 +760,9 @@
     }
     // Slash commands
     if (text.trim() === '/canvas') {
+      // A real order, like any other line that leaves the box, forgets the
+      // near miss the previous Enter answered (the TUI forgets it too).
+      nearMissRemembered = null;
       const canvas = ensureCanvasState();
       if (canvas.active) {
         canvas.active = false;
@@ -774,7 +781,18 @@
     // (2026-10-21: "el comando slash responde de forma instantanea, no a la
     // cola"). The guard used to be `!onsend`, but every composer passes
     // `onsend`, so commands never ran anywhere; the main chat opts in instead.
-    if (slashCommands && text.trim().startsWith('/')) {
+    //
+    // Lote 222, punto 8: a near miss answered with its suggestion leaves the
+    // line in the composer, and the SAME line submitted again is a person
+    // insisting — it skips this branch and goes to the model as typed.
+    // Anything else forgets the remembered line.
+    const nearMissFirstToken = text.trim().split(/\s+/)[0] ?? '';
+    const nearMissInsisted = nearMissFirstToken === nearMissRemembered;
+    if (nearMissInsisted) {
+      nearMissRemembered = null;
+    }
+    if (!nearMissInsisted && slashCommands && text.trim().startsWith('/')) {
+      nearMissRemembered = null;
       const result = await runSlash(text.trim(), slashDeps(), app.locale);
       if (result.kind !== 'passthrough') {
         if (result.kind === 'answer') pushSystemNote(result.text, text.trim());
@@ -795,6 +813,14 @@
           // with the mode in force marked (13-12, like the TUI). Settings keeps
           // its block; the order stopped travelling there.
           modeMenuOpen = true;
+        } else if (result.kind === 'near-miss') {
+          // Lote 222, punto 8: the line stays for the person to fix or to
+          // insist on; the note says both. Remembering it is what tells the
+          // insisted second Enter apart from a fresh typo.
+          pushSystemNote(result.text, text.trim());
+          nearMissRemembered = result.name;
+          if (taEl) taEl.style.height = 'auto';
+          return;
         }
         // Only the command text goes: attachments waiting in the composer stay.
         text = '';
@@ -802,6 +828,10 @@
         return;
       }
     }
+    // Whatever reached here — a plain message, a path, a passthrough order,
+    // the insisted near miss — leaves no near miss remembered, exactly like
+    // the TUI: a different line in between starts the suggestion over.
+    nearMissRemembered = null;
     // Cleared before the hand-off, not after. Sending can switch the open chat (a
     // new chat gets its id here), and the draft effect saves the box's text at
     // that switch. If the box still held the message, it would come back as a draft.

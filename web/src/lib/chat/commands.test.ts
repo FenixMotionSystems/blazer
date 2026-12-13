@@ -62,6 +62,25 @@ describe('runSlash', () => {
     expect(d.calls).toEqual([]);
   });
 
+  // Lote 222, punto 8: a near miss suggests the order it looks like, and the
+  // same line submitted again goes to the model as typed. The note says so;
+  // the insisting is ChatInput's to remember.
+  test('a near miss of an order suggests it instead of just refusing', async () => {
+    const d = deps();
+    const r = await runSlash('/mdoe auto', d);
+    expect(r.kind).toBe('near-miss');
+    expect((r as { name: string }).name).toBe('/mdoe');
+    expect((r as { text: string }).text).toContain('/mode');
+    expect((r as { text: string }).text).toContain('Enter');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('a command that resembles nothing stays a plain unknown', async () => {
+    const d = deps();
+    const r = await runSlash('/shrug', d);
+    expect(r.kind).toBe('answer');
+  });
+
   test('a path at the start of a message goes to the model as chat', async () => {
     const d = deps();
     for (const msg of ['/etc/hosts no resuelve, ¿por qué?', '/home/user/x.txt', '/etc/hosts?']) {

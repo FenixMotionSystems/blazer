@@ -15,8 +15,11 @@ drift from it.
   spellings and the aliases count too). `↑` `↓` walk it, `Tab` completes the
   highlighted name into the input with the arguments still editable, and `Esc`
   closes it without touching what you wrote.
-- **A near miss is answered, not sent.** `/mdoe auto` gets "did you mean
-  `/mode`?" instead of a turn; a line that resembles no order at all — including
+- **A near miss is answered first, and sent when you insist.** `/mdoe auto` gets
+  "did you mean `/mode`?" instead of a turn, and the line stays in the composer:
+  pressing `Enter` again with that same line sends it to the model as typed, and
+  any other line in between starts the suggestion over. Both the TUI and the web
+  composer work this way. A line that resembles no order at all — including
   a path such as `/etc/hosts` — goes to the model as ordinary text.
 - **Every order also has its short spelling** (`/st` for `/status`), and a few
   have aliases (`/resume` for `/sessions`, `/revert` for `/rewind`).
