@@ -31,6 +31,8 @@
   let turns = $state<AsideTurn[]>([]);
   let draft = $state(question);
   let busy = $state(false);
+  /** What the model has written so far: the bubble grows as it arrives. */
+  let streaming = $state('');
   let notice = $state<string | null>(null);
   let listEl = $state<HTMLElement | null>(null);
   let inputEl = $state<HTMLTextAreaElement | null>(null);
@@ -54,6 +56,7 @@
     turns = [...before, { role: 'user', content: text }];
     draft = '';
     busy = true;
+    streaming = '';
     notice = null;
     const reply = await askAside(
       effectiveServerUrl(),
@@ -62,8 +65,15 @@
       before,
       app.locale === 'en' ? 'en' : 'es',
       serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
+      // The margin reads files and searches the web, so its answer is several
+      // model calls in the making: the panel shows what is written while it is
+      // being written.
+      (chunk) => {
+        streaming += chunk;
+      },
     );
     busy = false;
+    streaming = '';
     if (reply.answer) {
       turns = [...turns, { role: 'assistant', content: reply.answer }];
       return;
@@ -117,7 +127,9 @@
         </div>
       {/each}
       {#if busy}
-        <div class="aside-turn"><div class="aside-bubble thinking">{copy.asideThinking}</div></div>
+        <div class="aside-turn">
+          <div class="aside-bubble" class:thinking={!streaming}>{streaming || copy.asideThinking}</div>
+        </div>
       {/if}
     </div>
     {#if notice}

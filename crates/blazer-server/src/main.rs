@@ -1231,6 +1231,37 @@ impl BtwReply {
     }
 }
 
+/// What a margin may do: everything that looks, and nothing that changes.
+///
+/// The host manifest is two answers at once — the tools the model is offered
+/// (`prompt_tools_from_host_manifest_for`) and the tools the executor lets it
+/// run (`ToolType::is_read_only`'s list is the same classification the
+/// permission modes use for «this only reads»). Filtering the session's own
+/// manifest keeps one list for the three surfaces: the TUI's margin works the
+/// same way, and the web's is not a second idea of what a read is
+/// (decision 150, lote 221).
+pub(crate) fn margin_read_only_manifest(mut manifest: serde_json::Value) -> serde_json::Value {
+    let Some(available) = manifest
+        .get_mut("tools")
+        .and_then(|tools| tools.get_mut("available"))
+        .and_then(|available| available.as_array_mut())
+    else {
+        return manifest;
+    };
+    available.retain(|entry| {
+        entry
+            .get("id")
+            .and_then(|id| id.as_str())
+            .and_then(ToolType::from_name)
+            // `ask_user` reads as a read-only tool and is not one here: the
+            // margin's panel has no way to put a question on screen, so the
+            // call would wait for an answer nobody can give. The question the
+            // person wants answered is the one they already typed.
+            .is_some_and(|tool| tool.is_read_only() && tool != ToolType::AskUser)
+    });
+    manifest
+}
+
 /// How many characters of the conversation a margin inherits, at most.
 ///
 /// A margin has to know what the conversation was about; it does not have to
@@ -1285,18 +1316,73 @@ pub(crate) fn btw_system_prompt(lang: &str) -> String {
     )
 }
 
+/// One frame of the margin's stream, as SSE: `{"token": "…"}` while the model
+/// writes, then `{"answer": "…"}` or `{"reason": "…"}`. The panel words the
+/// reasons itself, so the server only names the key.
+type MarginFrame = Result<axum::response::sse::Event, std::convert::Infallible>;
+
+fn margin_event(payload: &serde_json::Value) -> axum::response::sse::Event {
+    axum::response::sse::Event::default().data(payload.to_string())
+}
+
+/// A margin that never starts (or one that only has a reason to give) still
+/// answers with the same stream: one frame, then the end.
+fn margin_one_frame(reply: BtwReply) -> axum::response::Response {
+    let payload = serde_json::to_value(reply).unwrap_or_default();
+    let frame: MarginFrame = Ok(margin_event(&payload));
+    axum::response::sse::Sse::new(futures::stream::iter(vec![frame])).into_response()
+}
+
+fn margin_frames(
+    receiver: mpsc::Receiver<MarginFrame>,
+) -> impl futures::Stream<Item = MarginFrame> + Send + 'static {
+    futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|frame| (frame, receiver))
+    })
+}
+
+/// How many model calls one margin gets. A margin is a question asked off to
+/// the side, not a job: enough rounds to read what it needs, and no more.
+const MARGIN_STEPS: usize = 8;
+
+/// Everything one margin needs, gathered before the turn is spawned: the
+/// request goes out of scope the moment the stream starts.
+struct MarginTurn {
+    /// The conversation the margin was taken from. Its id is the slot its model
+    /// call rides in, and the session the manifest describes.
+    parent_id: String,
+    messages: Vec<blazer_common::ChatMessage>,
+    turns: Vec<BtwTurn>,
+    question: String,
+    lang: String,
+    /// The project the parent belongs to, for its memory.
+    project: Option<String>,
+    provider: Arc<dyn blazer_common::llm::LlmProvider>,
+    context_tokens: usize,
+    output_reserve: usize,
+    tool_mode: blazer_common::llm::ToolMode,
+}
+
 /// `POST /api/sessions/:id/btw` — the web chat's margin.
 ///
-/// A copy of the conversation, answered from it and written nowhere: the
-/// server reads the transcript, appends the margin's own turns and the
-/// question, and streams one answer back. Nothing is stored, so going back is
-/// simply closing the panel — there is no session to list and no history of the
-/// main conversation to undo.
+/// A copy of the conversation, answered from it and written nowhere: the server
+/// lays the visible transcript in a session of its own, under the system's temp
+/// directory and never under `sessions/`, and runs one turn there with the
+/// tools that only look — the shape the TUI's margin has had since the start
+/// (decision 150, lote 221). The tools are the session's own manifest with
+/// everything that changes something taken out, which is the same list the
+/// executor enforces, so a margin cannot write: not a file, not the memory, not
+/// a setting.
+///
+/// The answer streams: `token` frames while the model writes, then one `answer`
+/// with the finished text or one `reason` when there is none. Closing the panel
+/// is the whole of "discard": the turn is cancelled with the request and the
+/// folder goes with it.
 pub(crate) async fn session_btw_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(request): Json<BtwRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if !blazer_core::is_safe_session_id(&id) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1305,7 +1391,7 @@ pub(crate) async fn session_btw_handler(
             .into_response();
     }
     if request.question.trim().is_empty() {
-        return (StatusCode::OK, Json(BtwReply::skipped("empty"))).into_response();
+        return margin_one_frame(BtwReply::skipped("empty"));
     }
     let dir = sessions_dir(&state.config);
     let Some((_session, messages)) = load_protocol_session_with_index_workspace(&dir, &id)
@@ -1326,9 +1412,13 @@ pub(crate) async fn session_btw_handler(
         .unwrap_or_default()
         .into_iter()
         .find(|entry| entry.id == id);
-    let (provider_id, model) = match &pair {
-        Some(entry) => (entry.provider_id.clone(), entry.model.clone()),
-        None => (None, None),
+    let (provider_id, model, project) = match &pair {
+        Some(entry) => (
+            entry.provider_id.clone(),
+            entry.model.clone(),
+            entry.project_dir.clone(),
+        ),
+        None => (None, None, None),
     };
     let handle = match state
         .backend
@@ -1338,7 +1428,7 @@ pub(crate) async fn session_btw_handler(
         Ok(handle) => handle,
         Err(error) => {
             warn!(%error, session = %id, "no route to answer a margin");
-            return (StatusCode::OK, Json(BtwReply::skipped("no_model"))).into_response();
+            return margin_one_frame(BtwReply::skipped("no_model"));
         }
     };
     let scheduler = state
@@ -1364,78 +1454,194 @@ pub(crate) async fn session_btw_handler(
         None => plain,
     };
 
-    let mut wire = btw_inherited_messages(&messages, BTW_TRANSCRIPT_BUDGET);
-    for turn in &request.turns {
-        let role = if turn.role == "assistant" {
-            "assistant"
-        } else {
-            "user"
-        };
-        if !turn.content.trim().is_empty() {
-            wire.push(blazer_common::llm::ChatMessage::text(
-                role,
-                turn.content.trim(),
-            ));
-        }
-    }
-    wire.push(blazer_common::llm::ChatMessage::text(
-        "user",
-        request.question.trim(),
-    ));
+    let turn = MarginTurn {
+        parent_id: id.clone(),
+        messages,
+        turns: request.turns,
+        question: request.question.trim().to_string(),
+        lang: request.lang.unwrap_or_else(|| "es".to_string()),
+        project,
+        provider,
+        context_tokens: handle.config.context_size_for_active_model() as usize,
+        output_reserve: handle
+            .config
+            .max_output_tokens_for_active_model()
+            .unwrap_or(blazer_common::llm::DEFAULT_MAX_OUTPUT_TOKENS) as usize,
+        tool_mode: handle.config.tool_mode_for_active_model(),
+    };
 
-    let mut rx = provider.stream_completion(
-        ChatInput {
-            system: btw_system_prompt(request.lang.as_deref().unwrap_or("es")),
-            messages: wire,
-            // The conversation this margin was taken from: with a local model
-            // that is the slot holding its KV cache, so the margin answers from
-            // the prefix that is already there and the main conversation finds
-            // it untouched on the way back.
-            session_id: Some(id.clone()),
-            slot_call_kind: blazer_common::llm::CallKind::Session,
-            ..Default::default()
-        },
-        CancellationToken::new(),
-    );
-    let mut content = String::new();
-    while let Some(event) = rx.recv().await {
-        match event {
-            StreamEvent::Token { content: chunk } => content.push_str(&chunk),
-            StreamEvent::Done { .. } => break,
-            StreamEvent::Error { message } => {
-                warn!(error = %message, session = %id, "the margin's call failed");
-                return (
-                    StatusCode::OK,
-                    Json(BtwReply::skipped("model_failed")),
-                )
-                    .into_response();
-            }
-            StreamEvent::Reasoning(_)
-            | StreamEvent::Usage(_)
-            | StreamEvent::CacheUsage { .. }
-            | StreamEvent::CacheDiagnostics(_)
-            | StreamEvent::ToolCalls(_)
-            | StreamEvent::ToolCallDelta { .. } => {}
-        }
-    }
-    let answer = blazer_core::agent::strip_thinking_blocks(&content)
-        .trim()
-        .to_string();
-    if answer.is_empty() {
-        return (
-            StatusCode::OK,
-            Json(BtwReply::skipped("model_failed")),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
-        Json(BtwReply {
+    let (tx, rx) = mpsc::channel::<MarginFrame>(64);
+    let state_for_turn = Arc::clone(&state);
+    tokio::spawn(async move {
+        run_margin_turn(state_for_turn, turn, tx).await;
+    });
+
+    axum::response::sse::Sse::new(margin_frames(rx))
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
+/// Run the margin's one turn and say how it ended, in frames.
+///
+/// The folder under the temp directory is the margin and nothing else: it is
+/// written before the turn (the copy IS the conversation), read by the agent
+/// while it runs, and removed here whatever happened.
+async fn run_margin_turn(state: Arc<AppState>, turn: MarginTurn, tx: mpsc::Sender<MarginFrame>) {
+    let root = std::env::temp_dir().join(format!("blazer-btw-{}", uuid::Uuid::new_v4()));
+    let cancel = CancellationToken::new();
+    let outcome = margin_turn_in(&state, &turn, &root, cancel.clone(), &tx).await;
+    let _ = std::fs::remove_dir_all(&root);
+    let reply = match outcome {
+        Ok(answer) if !answer.is_empty() => BtwReply {
             answer: Some(answer),
             reason: None,
-        }),
-    )
-        .into_response()
+        },
+        Ok(_) => BtwReply::skipped("model_failed"),
+        Err(error) => {
+            warn!(%error, session = %turn.parent_id, "the margin's turn failed");
+            BtwReply::skipped("model_failed")
+        }
+    };
+    let payload = serde_json::to_value(reply).unwrap_or_default();
+    let _ = tx.send(Ok(margin_event(&payload))).await;
+}
+
+/// The turn itself: the copy, the read-only manifest, the agent, and the pump
+/// that turns its chunks into frames.
+async fn margin_turn_in(
+    state: &Arc<AppState>,
+    turn: &MarginTurn,
+    root: &std::path::Path,
+    cancel: CancellationToken,
+    tx: &mpsc::Sender<MarginFrame>,
+) -> anyhow::Result<String> {
+    std::fs::create_dir_all(root)?;
+    // The inherited conversation, laid down in the copy. The agent appends the
+    // question and its own answer as it goes; the real transcript is in
+    // `sessions/` and nothing here touches it.
+    {
+        let mut store = open_session_store_for_turn(root, &turn.parent_id, None)?;
+        store.append_ephemeral_metadata(true)?;
+        for message in btw_inherited_messages(&turn.messages, BTW_TRANSCRIPT_BUDGET) {
+            append_margin_message(&mut store, &message.role, &message.content)?;
+        }
+        for earlier in &turn.turns {
+            if earlier.content.trim().is_empty() {
+                continue;
+            }
+            let role = if earlier.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            append_margin_message(&mut store, role, earlier.content.trim())?;
+        }
+    }
+
+    // What this margin may do: the session's own tool list, read-only half.
+    let routes = state.backend.route_handles().await?;
+    let manifest = build_host_capabilities_manifest(
+        &state.config,
+        &routes,
+        ClientSurface::Web,
+        PromptWorkload::Chat,
+        Some(&turn.parent_id),
+        turn.project.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        None,
+    );
+    let manifest = margin_read_only_manifest(manifest);
+    let manifest_str = serde_json::to_string_pretty(&manifest)?;
+    let search_keys = state.backend.resolve_search_keys(
+        &state.config.tools,
+        &*state.search_tiers.read().await,
+    );
+
+    let (event_tx, mut event_rx) = mpsc::channel::<AgentMessage>(64);
+    let mut agent = AgentBuilder::new()
+        .main_provider(Arc::clone(&turn.provider))
+        .context_window_tokens(turn.context_tokens)
+        .output_reserve_tokens(turn.output_reserve)
+        // The copy's folder, with the parent's id: the transcript it writes is
+        // this margin's own, and the model call still rides in the slot the
+        // conversation holds.
+        .session_store_dir(root.to_path_buf())
+        .session_id(turn.parent_id.clone())
+        .host_capabilities_manifest(manifest_str)
+        .system_prompt(btw_system_prompt(&turn.lang))
+        .permission_mode(PermissionMode::Default)
+        // Everything offered already only reads; nothing here can ask a person
+        // who is looking at a panel with no question in it.
+        .with_auto_approve_read_only(true)
+        .tool_mode(turn.tool_mode.clone())
+        .max_iterations(MARGIN_STEPS)
+        .cancel_token(cancel.clone())
+        .search_keys(search_keys)
+        .build(event_tx)?;
+
+    let question = turn.question.clone();
+    let running = tokio::spawn(async move {
+        agent
+            .run_with_images_with_display(
+                question.clone(),
+                question,
+                Vec::new(),
+                blazer_core::agent::AttachmentRecord::WriteHere,
+            )
+            .await
+    });
+
+    let mut answer = String::new();
+    while let Some(message) = event_rx.recv().await {
+        if let AgentMessage::ResponseChunk(chunk) = message {
+            answer.push_str(&chunk);
+            let frame = Ok(margin_event(&serde_json::json!({ "token": chunk })));
+            if tx.send(frame).await.is_err() {
+                // The tab closed: stop asking the model for words nobody reads.
+                cancel.cancel();
+                break;
+            }
+        }
+    }
+    match running.await {
+        Ok(Ok(())) => Ok(blazer_core::agent::strip_thinking_blocks(&answer)
+            .trim()
+            .to_string()),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(anyhow::anyhow!("the margin's task ended badly: {error}")),
+    }
+}
+
+/// One message of the inherited conversation, as the transcript holds it.
+fn append_margin_message(
+    store: &mut SessionStore,
+    role: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    let entry = if role == "assistant" {
+        blazer_core::SessionEntry::Assistant {
+            content: content.to_string(),
+            thinking: None,
+            ts: blazer_core::session::now_ts(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            provider: None,
+            kind: None,
+        }
+    } else {
+        blazer_core::SessionEntry::User {
+            content: content.to_string(),
+            ts: blazer_core::session::now_ts(),
+            kind: None,
+        }
+    };
+    store.append(&entry)
 }
 
 /// Generate a session title for `user_message` using the dedicated title
@@ -9556,6 +9762,87 @@ mod btw_http_tests {
         assert_eq!(
             serde_json::to_value(reply).unwrap(),
             serde_json::json!({ "answer": "sí" })
+        );
+    }
+
+    fn manifest_with(ids: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "blazer.host_capabilities/v1",
+            "tools": { "available": ids
+                .iter()
+                .map(|id| serde_json::json!({ "id": id, "summary": "…" }))
+                .collect::<Vec<_>>() },
+        })
+    }
+
+    fn ids_of(manifest: &serde_json::Value) -> Vec<String> {
+        manifest["tools"]["available"]
+            .as_array()
+            .expect("the tool list")
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Lote 221: the margin reads and does not change. The manifest is both the
+    /// list the model is offered and the list the executor allows, so this is
+    /// the whole of the permission.
+    #[test]
+    fn the_margin_keeps_the_tools_that_only_look() {
+        let manifest = margin_read_only_manifest(manifest_with(&[
+            "read_file",
+            "write_file",
+            "edit_file",
+            "grep",
+            "workspace_exec",
+            "web_search",
+            "memory_read",
+            "memory_save",
+            "set_config",
+            "artifact_publish",
+            "ask_user",
+        ]));
+        assert_eq!(
+            ids_of(&manifest),
+            vec!["read_file", "grep", "web_search", "memory_read"]
+        );
+    }
+
+    /// `ask_user` is classified as a read and is not one here: the panel has no
+    /// question to show, so the call would wait for an answer nobody can give.
+    #[test]
+    fn the_margin_does_not_offer_a_question_nobody_can_answer() {
+        let manifest = margin_read_only_manifest(manifest_with(&["ask_user", "read_file"]));
+        assert_eq!(ids_of(&manifest), vec!["read_file"]);
+    }
+
+    /// A manifest with no tool list is left as it came: the filter is not the
+    /// place to invent one.
+    #[test]
+    fn a_manifest_without_a_tool_list_survives_the_filter() {
+        let bare = serde_json::json!({ "schema": "blazer.host_capabilities/v1" });
+        assert_eq!(margin_read_only_manifest(bare.clone()), bare);
+    }
+
+    /// What the panel reads is `text/event-stream`: one frame, then the end.
+    #[tokio::test]
+    async fn a_reason_is_one_frame_of_the_stream() {
+        let response = margin_one_frame(BtwReply::skipped("no_model"));
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default(),
+            "text/event-stream"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4_096)
+            .await
+            .expect("the body");
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "data: {\"reason\":\"no_model\"}\n\n"
         );
     }
 }
