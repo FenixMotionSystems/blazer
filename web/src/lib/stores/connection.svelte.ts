@@ -773,6 +773,9 @@ export async function updateBackendRoutes(patch: {
   titleProviderId?: string;
   webFilterProviderId?: string;
   decisionProviderId?: string;
+  /** The designers' route (lote 222): an empty string clears it back to the
+   *  automatic choice (the local model, else the active provider). */
+  designerProviderId?: string;
   fimModel?: string;
   visionModel?: string;
   oracleModel?: string;
@@ -780,6 +783,8 @@ export async function updateBackendRoutes(patch: {
   titleModel?: string;
   webFilterModel?: string;
   decisionModel?: string;
+  /** Empty string = the provider's own model. */
+  designerModel?: string;
   decisionThreshold?: number;
 }): Promise<void> {
   const baseUrl = serverBaseUrl();

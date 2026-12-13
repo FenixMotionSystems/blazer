@@ -154,6 +154,33 @@ export interface LocalSlotsState {
   cacheBytes: number;
 }
 
+/** One route of the backend's workloads: who serves it, resolved by the
+ *  server. `configuredProviderId` is what the file says; `providerId` is who
+ *  answers after the fallbacks (lote 222: the panel shows this one). */
+export interface BackendRoute {
+  route: string;
+  configuredProviderId?: string;
+  providerId: string;
+  providerLabel: string;
+  providerKind: string;
+  baseUrl: string;
+  model?: string;
+}
+
+export interface BackendRoutes {
+  agent: BackendRoute;
+  fim: BackendRoute;
+  vision: BackendRoute;
+  oracle: BackendRoute;
+  ocr: BackendRoute;
+  title: BackendRoute;
+  /** The agent and config designers' route: its own provider and model, which
+   *  by default is the local model. */
+  designer: BackendRoute;
+  embeddings?: BackendRoute;
+  decision?: BackendRoute;
+}
+
 export interface BackendState {
   activeProviderId:          string;
   activeProviderLabel:       string;
@@ -169,6 +196,11 @@ export interface BackendState {
   /** The `auto`-mode reviewer's route (P4). Absent when no decision provider is
    *  configured, which is also "no reviewer": High actions pass as before P4. */
   configuredDecisionProviderId?: string;
+  /** The designers' route (`designer_provider`/`designer_model` in routes.json):
+   *  what «Añadir con ayuda» runs on. Absent = automatic (the local model, else
+   *  the active provider). */
+  configuredDesignerProviderId?: string;
+  configuredDesignerModel?:  string;
   configuredFimModel?:       string;
   configuredVisionModel?:    string;
   configuredOracleModel?:    string;
@@ -179,6 +211,9 @@ export interface BackendState {
   /** The reviewer's block threshold in force (`null`/absent = the core default). */
   decisionThreshold?:       number | null;
   providers:                 BackendProvider[];
+  /** Every workload route, resolved: who serves it after the fallbacks, and
+   *  which provider the file configured for it. */
+  routes?:                   BackendRoutes;
   /** Routes that were configured with a provider that is now switched off, and
    *  the provider id each one used (route name → provider id). The server has
    *  already fallen back to another provider by the time this arrives, so it is

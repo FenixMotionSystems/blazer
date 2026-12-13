@@ -1326,6 +1326,13 @@ export const I18N = {
     configDesignerSaved: 'Guardado',
     configDesignerClose: 'Cerrar',
     configDesignerOpenFailed: 'No se pudo abrir el asistente: {error}',
+    // Quién contesta en este panel (lote 222): la ruta del diseñador, a la
+    // vista y editable ahí mismo. Con «Automático» la elige el servidor.
+    configDesignerAnswersWith: 'Quién contesta',
+    configDesignerRouteAuto: 'Automático (el modelo local; si no, el activo)',
+    configDesignerRouteApply: 'Aplicar',
+    configDesignerRouteSaved: 'Cambiado: contesta el que has puesto.',
+    configDesignerRouteFailed: 'No se pudo cambiar: {error}',
     // El audio que abre el modal (08-12): lo que se sabe del adjunto, y nada
     // más. La duración sale del reproductor al leer los metadatos; frecuencia y
     // canales solo si el fichero los trae; la transcripción solo si existe.
@@ -2701,6 +2708,13 @@ export const I18N = {
     configDesignerSaved: 'Saved',
     configDesignerClose: 'Close',
     configDesignerOpenFailed: 'The assistant could not be opened: {error}',
+    // Who answers in this panel (lote 222): the designer's route, on display
+    // and editable right there. "Automatic" leaves the choice to the server.
+    configDesignerAnswersWith: 'Who answers',
+    configDesignerRouteAuto: 'Automatic (the local model; else the active one)',
+    configDesignerRouteApply: 'Apply',
+    configDesignerRouteSaved: 'Changed: the one you picked answers now.',
+    configDesignerRouteFailed: 'Could not change it: {error}',
     // The audio the modal opens (08-12): what is known about the attachment and
     // nothing more. Duration comes from the player once it reads the metadata;
     // sample rate and channels only when the file carries them; the transcript
