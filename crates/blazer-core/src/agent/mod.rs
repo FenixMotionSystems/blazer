@@ -2720,7 +2720,9 @@ impl Agent {
                 &labels,
                 true,
                 Some(ask.clone()),
-                Some(position),
+                // «1 de 1» is noise: a call that asked one question says
+                // nothing about where it sits.
+                (position.total > 1).then_some(position),
             )
             .await?;
         let (selected, text) = match answer {
