@@ -441,6 +441,13 @@ pub struct LlmConfig {
     /// reappear" bug); explicitly re-adding a model clears it from here.
     #[serde(default)]
     pub removed_models: Vec<String>,
+    /// Model ids the person added by hand (typed in the custom-model field),
+    /// not read from the provider's own `/v1/models`. A cloud refresh keeps
+    /// these even when the provider stops publishing them: what goes is only
+    /// what the provider no longer publishes **and** nobody wrote by hand
+    /// (13-12, lote 34's ficha reversed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_models: Vec<String>,
     /// Per-model context windows, when a provider exposes mixed limits.
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
@@ -1505,6 +1512,7 @@ impl LlmConfig {
         config.model_name = entry.default_model;
         config.models = entry.models;
         config.removed_models = entry.removed_models;
+        config.manual_models = entry.manual_models;
         config.model_context_sizes = entry.model_context_sizes;
         config.model_output_tokens = entry.model_output_tokens;
         config.model_vision_support = entry.model_vision_support;
@@ -1618,6 +1626,7 @@ impl Default for LlmConfig {
             model_name: None,
             models: Vec::new(),
             removed_models: Vec::new(),
+            manual_models: Vec::new(),
             model_context_sizes: BTreeMap::new(),
             model_output_tokens: BTreeMap::new(),
             model_vision_support: BTreeMap::new(),
