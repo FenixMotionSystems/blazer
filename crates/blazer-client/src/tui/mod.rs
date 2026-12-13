@@ -411,7 +411,7 @@ use unic_langid::LanguageIdentifier;
 
 fn tool_verb(tool_name: &str) -> &'static str {
     match tool_name {
-        "edit_file" | "write_file" => "editing",
+        "edit_file" | "write_file" | "notebook_edit" => "editing",
         "read_file" => "reading",
         "bash" => "running",
         "grep" | "glob" | "list_dir" => "searching",

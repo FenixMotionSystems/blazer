@@ -178,7 +178,9 @@ The web chat is a **chatbot with a sandbox**, not a coding agent. It runs in
 `workload = chat` (`available_host_tools_json` in `host_capabilities.rs`):
 
 - **Files** only inside its own session workspace: `repo/`, `artifacts/`,
-  `scratch/` and `logs/`, enforced by `HostPathPolicy`.
+  `scratch/` and `logs/`, enforced by `HostPathPolicy`. A Jupyter notebook
+  (`.ipynb`) is read cell by cell and changed only with `notebook_edit`; its
+  card shows the cell and its code as a diff.
 - **Commands** only through `workspace_exec`, which runs in `blazer-runner`'s
   bubblewrap jail. There is no `Bash` and no `Git` in the list.
 - **The server's integrations**: web search and fetch, YouTube, storage,

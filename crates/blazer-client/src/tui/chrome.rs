@@ -820,7 +820,7 @@ fn tool_status_label(tool_name: &str, app: &App) -> String {
         // Filesystem
         "read_file" => "tool-reading",
         "write_file" => "tool-writing",
-        "edit_file" => "tool-editing",
+        "edit_file" | "notebook_edit" => "tool-editing",
         "list_dir" => "tool-listing",
         "copy_file" | "move_file" => "tool-moving",
         // Search

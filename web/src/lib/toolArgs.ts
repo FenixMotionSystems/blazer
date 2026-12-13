@@ -17,8 +17,17 @@ export function formatToolArgsSummary(args: string): string {
     typeof v === 'string' && v.trim() ? v : undefined;
 
   const description = str(parsed.description);
+  // A notebook cell names the file AND the cell: the path alone does not say
+  // what is about to change in it (lote 228). Same line as the TUI's.
+  const cell = str(parsed.cell_id);
+  const cellDetail = cell
+    ? str(parsed.path)
+      ? `${str(parsed.path)} · cell ${cell.trim()}`
+      : `cell ${cell.trim()}`
+    : undefined;
   // The most useful "what" to pair a description with, in priority order.
   const detail =
+    cellDetail ??
     str(parsed.command) ??
     str(parsed.query) ??
     str(parsed.path) ??

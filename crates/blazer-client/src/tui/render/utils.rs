@@ -201,6 +201,7 @@ pub(crate) fn clean_terminal_text(text: &str) -> String {
         // These start with an emoji followed by a known tool name pattern.
         let tool_names = [
             "edit_file",
+            "notebook_edit",
             "read_file",
             "write_file",
             "bash",
@@ -654,6 +655,18 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         } else {
             format!("\"{}\" in {}", query, path)
         }
+    } else if let Some(cell) = args
+        .get("cell_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+    {
+        // A notebook cell: the row and the card say which one, not just the
+        // file (lote 228). `cell_id` is this tool's own argument name.
+        match args.get("path").and_then(|v| v.as_str()) {
+            Some(path) if !path.is_empty() => format!("{path} · cell {cell}"),
+            _ => format!("cell {cell}"),
+        }
     } else if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
         path.to_string()
     } else if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
@@ -843,6 +856,22 @@ mod tool_args_summary_tests {
     fn command_without_description_still_shows_bare_command() {
         let args = serde_json::json!({ "command": "ls -la" });
         assert_eq!(format_tool_args_summary(&args), "ls -la");
+    }
+
+    /// Lote 228 — the row and the approval card of a notebook cell name the
+    /// notebook AND the cell: the file alone does not say what is about to
+    /// change in it.
+    #[test]
+    fn a_notebook_cell_names_the_file_and_the_cell() {
+        let args = serde_json::json!({
+            "path": "ensayo.ipynb",
+            "cell_id": "entrena",
+            "new_source": "train(model, epochs=5)",
+        });
+        assert_eq!(
+            format_tool_args_summary(&args),
+            "ensayo.ipynb · cell entrena"
+        );
     }
 }
 
