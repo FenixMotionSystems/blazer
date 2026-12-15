@@ -11930,6 +11930,137 @@ pub(crate) mod native_loop_tests {
         agent.running_subagents.close(&sid_b);
     }
 
+    /// Lote 231: un miembro de enjambre tiene UN solo nombre. El que devuelve
+    /// `swarm_spawn` es el mismo que el de la lista, el de los eventos y el
+    /// que acepta `swarm_message`: antes se elegía una estrella en el plan y
+    /// otra al azar en `spawn_swarm_member`, y el coordinador acababa
+    /// escribiendo a un nombre que no existía («mintaka»/«lyra» al lanzar,
+    /// «rigel»/«mira» en la lista).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_swarm_member_has_the_one_name_the_spawn_said() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "member done".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "added member done".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": "task A", "agent_type": "execute", "description": "member A"}
+                ]
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("spawn returns json");
+        let said = parsed["spawned"][0]["name"]
+            .as_str()
+            .expect("the spawn names the member")
+            .to_string();
+        let sid = parsed["spawned"][0]["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+
+        // The live registry — what `swarm_list` and events read — carries
+        // that same name.
+        let live = agent.running_subagents.list();
+        let member = live
+            .iter()
+            .find(|m| m.session_id == sid)
+            .expect("the member is live");
+        assert_eq!(
+            member.name, said,
+            "the spawn said «{said}» but the registry carries «{}»", member.name
+        );
+
+        // The member-added event carries it too.
+        let mut event_name = None;
+        while let Ok(message) = event_rx.try_recv() {
+            if let AgentMessage::SwarmMemberAdded { name, .. } = message {
+                event_name = name;
+            }
+        }
+        assert_eq!(
+            event_name.as_deref(),
+            Some(said.as_str()),
+            "the event names the member «{said}»"
+        );
+
+        // …and `swarm_message` resolves it by that name.
+        let sent = agent
+            .handle_swarm_message(&serde_json::json!({
+                "to": said,
+                "message": "hola, ¿sigues ahí?"
+            }))
+            .await;
+        assert!(
+            !sent.contains("not found") && !sent.contains("unknown"),
+            "swarm_message must accept the spawned name «{said}»: {sent}"
+        );
+
+        let _ = receive_background_completion(&mut agent).await;
+
+        // `swarm_add` goes through the same single choice: the name in its
+        // answer is the live one.
+        let added = agent
+            .handle_swarm_add(&serde_json::json!({
+                "objective": "task B",
+                "agent_type": "execute",
+                "description": "member B"
+            }))
+            .await;
+        let added_parsed: serde_json::Value =
+            serde_json::from_str(&added).expect("swarm_add returns json");
+        let added_sid = added_parsed["session_id"]
+            .as_str()
+            .expect("added session id")
+            .to_string();
+        let added_name = added_parsed["name"]
+            .as_str()
+            .expect("swarm_add names the member")
+            .to_string();
+        let live = agent.running_subagents.list();
+        let added_member = live
+            .iter()
+            .find(|m| m.session_id == added_sid)
+            .expect("the added member is live");
+        assert_eq!(
+            added_member.name, added_name,
+            "swarm_add said «{added_name}» but the registry carries «{}»",
+            added_member.name
+        );
+
+        agent.running_subagents.close(&sid);
+        agent.running_subagents.close(&added_sid);
+    }
+
     /// Phase 3 compat: the legacy single-member shape (objective/agent_type/
     /// description at top level, no `members`) still spawns exactly one agent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

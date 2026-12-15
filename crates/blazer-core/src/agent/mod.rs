@@ -2001,6 +2001,11 @@ struct MemberRun {
     provider: String,
     model: String,
     effort: Option<String>,
+    /// Lote 231: the one name this member was given at birth, chosen once by
+    /// the caller (`handle_swarm_spawn`'s plan, or `handle_swarm_add`) and
+    /// carried here so the tool answer, the registry, the events and the
+    /// final report all say the same word.
+    name: String,
 }
 
 /// What one swarm member named about its own model, as a per-spawn override.
@@ -8159,10 +8164,11 @@ impl Agent {
             &runtime.model,
         )?;
         let (child_provider, child_provider_config) = self.provider_for_runtime(&runtime)?;
-        let run = MemberRun {
+        let mut run = MemberRun {
             provider: runtime.provider_id.clone(),
             model: runtime.model.clone(),
             effort: runtime.generation.reasoning_effort.clone(),
+            name: String::new(),
         };
 
         // A member works where its coordinator does, or where the team said
@@ -8196,9 +8202,19 @@ impl Agent {
             subagent_dir.clone(),
             swarm_id.clone(),
         );
-        let name = self.assign_subagent_name(&subagent_dir, &session_id, member.name.as_deref());
+        // Lote 231: the name is chosen ONCE, by the caller, and travels in
+        // `member.name`. Re-choosing here (with the coordinator's word as a
+        // "requested" that lote 226 ignores on purpose) handed the member a
+        // second, different star: the spawn answer said one name and the
+        // registry, the events and `swarm_list` carried another. Only a
+        // member that arrives here with no name at all is named here.
+        let name = match member.name.as_deref() {
+            Some(planned) if !planned.trim().is_empty() => planned.to_string(),
+            _ => self.assign_subagent_name(&subagent_dir, &session_id, None),
+        };
         // La etiqueta del encargo viene ya decidida en el plan (es la palabra
         // que propuso el coordinador); un miembro reanudado conserva la suya.
+        run.name = name.clone();
         let label = crate::subagent_name::assign_label(
             &subagent_dir,
             &session_id,
@@ -8560,7 +8576,10 @@ impl Agent {
                 "objective": member.objective,
                 // El nombre y, al lado, la etiqueta del encargo: es como el
                 // coordinador llama al miembro cuando habla con él (lote 226).
-                "name": member.name,
+                // Lote 231: `run.name` es el nombre con el que el miembro quedó
+                // registrado; es el mismo que lleva el plan, la lista, los
+                // eventos y el informe final.
+                "name": run.name,
                 "label": member.label,
                 // Lote 75 — where it runs is part of the answer: the
                 // coordinator asked for this model and can tell the person.
@@ -8643,14 +8662,42 @@ impl Agent {
                 }),
             },
         };
+        // Lote 231: `swarm_add` chooses the name here, once — exactly like
+        // `handle_swarm_spawn`'s plan — and the choice travels in
+        // `member.name`. Before, none was chosen at all and
+        // `spawn_swarm_member` picked one in silence that the answer never
+        // named; and the coordinator's proposed word, taken for the name,
+        // became only the label (lote 226).
+        let mut member = member;
+        let proposed = member.name.take();
+        member.label = crate::subagent_name::assign_label(
+            &crate::session::blazer_dir().join("sessions").join("subagent"),
+            &session_id,
+            proposed.as_deref(),
+        );
+        {
+            let subagent_dir = crate::session::blazer_dir()
+                .join("sessions")
+                .join("subagent");
+            let mut taken = self.live_subagent_names();
+            let chosen = crate::subagent_name::assign_name(
+                &subagent_dir,
+                &session_id,
+                proposed.as_deref(),
+                |name| taken.contains(name),
+            );
+            taken.insert(chosen.to_lowercase());
+            member.name = Some(chosen);
+        }
         let plan = vec![(session_id.clone(), member.clone())];
         let briefing = self.swarm_briefing(&session_id, &agent_type, &plan);
-        if let Err(e) = self
+        let run = match self
             .spawn_swarm_member(&member, session_id.clone(), briefing, swarm_id.clone())
             .await
         {
-            return format!("swarm_add: {e}");
-        }
+            Ok(run) => run,
+            Err(e) => return format!("swarm_add: {e}"),
+        };
 
         // Refresh every OTHER living member's context with a typed
         // `MembershipChanged` event. `NeverWake` means an idle sibling observes
@@ -8685,6 +8732,10 @@ impl Agent {
             "session_id": session_id,
             "agent_type": agent_type,
             "objective": member.objective,
+            // Lote 231: the one name, chosen above and registered with the
+            // member; `swarm_message` accepts it.
+            "name": run.name,
+            "label": member.label,
             "members_notified": notified,
             "children_policy": subagent_policy::parent_instructions(self.plan_children_folder()),
         })
