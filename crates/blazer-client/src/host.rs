@@ -3386,7 +3386,7 @@ impl Host {
         if let Some(inbox) = inbox {
             // In send order and by id: the agent reports each delivery with
             // `UserMessageDelivered`, and what nobody read yet stays here.
-            inbox.push(blazer_core::injection_box::PendingInjection {
+            let entry = blazer_core::injection_box::PendingInjection {
                 id: self.next_message_id(name),
                 text: message.to_string(),
                 note: None,
@@ -3401,31 +3401,52 @@ impl Host {
                 // reads for an interruption; a plain message is read as the
                 // person's words.
                 steer: interrupt,
-            });
-            let listener = host_tx.as_ref().is_some_and(|tx| !tx.is_closed());
-            if !listener {
-                // The turn is closing and nobody will read the box again: what
-                // is in it starts the next turn, which is what the end of every
-                // turn checks. Nothing can be cut here either.
-                return Ok(SendDelivery::NewTurn);
-            }
-            if interrupt {
-                // An empty steer is the «read it now» that carries no words of
-                // its own: the loop cuts what is in flight and the boxed entry
-                // follows on the same turn. Cancelling the agent's lifetime
-                // token here is what used to leave the turn dead with the
-                // message unread.
-                if let Some(tx) = host_tx {
-                    let _ = tx.send(HostMessage::Steer {
-                        text: String::new(),
-                    });
+            };
+            // Written under the host lock that the end of a turn takes the box
+            // with: either the turn still owns this box and will read it, or the
+            // box is gone and the message resumes the agent instead of landing
+            // in a box nobody will look at again.
+            let waiting_in_the_turn = {
+                let mut state = self.lock();
+                match state.agents.get_mut(name) {
+                    Some(slot)
+                        if slot
+                            .inbox
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &inbox)) =>
+                    {
+                        inbox.push(entry);
+                        true
+                    }
+                    _ => false,
                 }
+            };
+            if waiting_in_the_turn {
+                let listener = host_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                if !listener {
+                    // The turn is closing and nobody will read the box again:
+                    // what is in it starts the next turn, which is what the end
+                    // of every turn checks. Nothing can be cut here either.
+                    return Ok(SendDelivery::NewTurn);
+                }
+                if interrupt {
+                    // An empty steer is the «read it now» that carries no words
+                    // of its own: the loop cuts what is in flight and the boxed
+                    // entry follows on the same turn. Cancelling the agent's
+                    // lifetime token here is what used to leave the turn dead
+                    // with the message unread.
+                    if let Some(tx) = host_tx {
+                        let _ = tx.send(HostMessage::Steer {
+                            text: String::new(),
+                        });
+                    }
+                }
+                return Ok(if interrupt {
+                    SendDelivery::Interrupted
+                } else {
+                    SendDelivery::BetweenTools
+                });
             }
-            return Ok(if interrupt {
-                SendDelivery::Interrupted
-            } else {
-                SendDelivery::BetweenTools
-            });
         }
         // It stopped: a fresh agent on the same session resumes the history.
         self.resume(name, message).map_err(Refusal::from)?;
