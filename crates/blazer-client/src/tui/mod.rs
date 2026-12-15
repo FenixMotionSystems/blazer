@@ -2477,6 +2477,7 @@ impl App {
                     name: agent.clone(),
                     message: message.clone(),
                     interrupt: asked_to_steer,
+                    mode: None,
                 };
                 match crate::host::request(&crate::host::RuntimePaths::default_runtime(), &request)
                     .await

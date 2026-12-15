@@ -79,11 +79,13 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
             name,
             message,
             interrupt,
+            mode,
         } => {
             let request = Request::Send {
                 name,
                 message,
                 interrupt,
+                mode,
             };
             match host::request(&paths, &request).await? {
                 Response::Sent { delivery } => {

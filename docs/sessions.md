@@ -49,6 +49,16 @@ remote control, and read where they belong, with the MCP's own `agent_list` and
 `agent_read`. The subtitle says how many were left apart — not lost, only out of
 the way.
 
+**Writing to one is a message, not a stop.** `agent_send` to an agent that is
+working waits for the boundary between two tools, so a `cargo build` in flight
+finishes and the model reads the words at its next step; `interrupt: true` (and
+`blazer agents send --interrupt`) is the order that cuts the call or the command
+running now, and the agent goes on with what you wrote. Nothing you send leaves
+an agent in `error`: a change of direction is a change of direction. A message
+that lands just as a turn closes is read by that turn or starts the next one.
+The answer says which of the three happened — `between_tools`, `interrupted`,
+`new_turn` — so nobody has to guess whether it arrived.
+
 | Key | What it does |
 |---|---|
 | type | Filters the list; the box takes a regular expression |

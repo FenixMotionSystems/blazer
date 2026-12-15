@@ -518,6 +518,7 @@ async fn call_tool(
                 name: required(&args, "name")?,
                 message: required(&args, "message")?,
                 interrupt: args.get("interrupt").and_then(Value::as_bool).unwrap_or(false),
+                mode: optional(&args, "mode"),
             };
             match host::request(paths, &request).await? {
                 Response::Sent { delivery } => Ok(sent_answer(delivery)),
@@ -668,13 +669,14 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_send",
-            "description": "Write to an agent and learn where the message went (`delivery`): `between_tools` — it is working and reads this at its next tool boundary, with nothing in flight cut; `interrupted` — you asked, so the call or the command running now was cut and the agent goes on with your message; `new_turn` — it was not working (stopped, error, context_full, finished) and a new turn starts with this on the same session. Leave `interrupt` out unless the work really must change now: a message is a change of what comes next, not a reason to kill the command that is running.",
+            "description": "Write to an agent and learn where the message went (`delivery`): `between_tools` — it is working and reads this at its next tool boundary, with nothing in flight cut; `interrupted` — you asked, so the call or the command running now was cut and the agent goes on with your message; `new_turn` — it was not working (stopped, error, context_full, finished) and a new turn starts with this on the same session. Pass `mode` to change the permission mode of an agent that is already running: the same words agent_start takes, in force for a stopped agent's next turn and from the next tool for one that is working. Leave `interrupt` out unless the work really must change now: a message is a change of what comes next, not a reason to kill the command that is running.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
                     "message": {"type": "string"},
-                    "interrupt": {"type": "boolean", "description": "Cut the provider call or the command running right now and go on with this message. Default false: the message waits for the next tool boundary and nothing is cut."}
+                    "interrupt": {"type": "boolean", "description": "Cut the provider call or the command running right now and go on with this message. Default false: the message waits for the next tool boundary and nothing is cut."},
+                    "mode": {"type": "string", "enum": ["ask", "edit", "auto", "yolo", "plan"], "description": "The permission mode from now on, the same words agent_start takes. A stopped agent's next turn runs in it; a working one is judged in it from its next tool. What is always denied (git push, generations, the guardrails) stays denied in every mode."}
                 },
                 "required": ["name", "message"]
             }
@@ -815,6 +817,10 @@ fn list_line(agent: &crate::agents_proto::AgentSummary) -> Value {
         "status": agent.status,
         "provider": agent.provider,
         "model": agent.model,
+        // The permission mode in force right now: `mode` changed with
+        // `agent_send` is what the next tool is judged by, so the list says it
+        // instead of the one it was born with.
+        "mode": agent.mode,
         "cost_usd": agent.cost_usd,
         "context_tokens": agent.context_tokens,
         "context_window": agent.context_window,
@@ -1214,6 +1220,10 @@ mod tests {
         assert_eq!(listed["started_at"], "2026-11-18T09:00:00Z");
         assert_eq!(listed["updated_at"], "2026-11-18T09:41:12Z");
         assert_eq!(listed["ending"], "Resumen corto: hecho.");
+        // Lote 232, punto 3: the mode in force travels with the line, because a
+        // launcher can change it with `agent_send` and the next tool is judged
+        // by what it reads here.
+        assert_eq!(listed["mode"], "auto");
         assert_eq!(answer["spend_today_usd"], 2.5);
         assert_eq!(answer["spend_today_unpriced"], 0);
         assert!(answer["now"].is_string());

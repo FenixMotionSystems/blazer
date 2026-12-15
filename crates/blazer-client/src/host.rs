@@ -3325,6 +3325,33 @@ impl Host {
         message: &str,
         interrupt: bool,
     ) -> std::result::Result<SendDelivery, Refusal> {
+        self.send_with_mode(name, message, interrupt, None)
+    }
+
+    /// The same, with the permission mode that applies from now on (lote 232,
+    /// punto 3). A stopped agent starts its next turn in it; a working one is
+    /// judged in it from its next tool, so the call in flight is not cut. It is
+    /// kept with the agent's own spec, which is what a later resume builds from.
+    ///
+    /// Only the launcher gets here — `agent_send` over MCP and `blazer agents
+    /// send`. A session's own `send_message` never names a mode, so an agent
+    /// cannot hand itself or anybody else a new one.
+    pub fn send_with_mode(
+        self: &Arc<Self>,
+        name: &str,
+        message: &str,
+        interrupt: bool,
+        mode: Option<&str>,
+    ) -> std::result::Result<SendDelivery, Refusal> {
+        // At the door, before anything moves: a typo must not buy a permission
+        // nobody asked for (23.2), and the refusal says which names exist.
+        let mode = match mode {
+            Some(raw) => Some(
+                checked_permission_mode_name(raw)
+                    .map_err(|error| Refusal::plain(error.to_string()))?,
+            ),
+            None => None,
+        };
         let (host_tx, inbox) = {
             let state = self.lock();
             let slot = state
@@ -3338,6 +3365,22 @@ impl Host {
             }
             (slot.host_tx.clone(), slot.inbox.clone())
         };
+        if let Some(mode) = &mode {
+            let mut state = self.lock();
+            if let Some(slot) = state.agents.get_mut(name) {
+                slot.spec.mode = mode.clone();
+                slot.summary.mode = mode.clone();
+            }
+            drop(state);
+            // A live turn is told, so the call after this one is already judged
+            // in the new mode. `apply_host_permission_mode` refuses to hand out
+            // or take away `swarm`, which is the coordinator's alone.
+            if let Some(tx) = host_tx.as_ref().filter(|tx| !tx.is_closed()) {
+                let _ = tx.send(HostMessage::SetPermissionMode {
+                    mode: permission_mode_for(mode),
+                });
+            }
+        }
         // An inbox lives for one turn: present while it runs, and while it is
         // closing. In both cases the message belongs there.
         if let Some(inbox) = inbox {
@@ -6690,6 +6733,7 @@ async fn handle_connection(
             name,
             message,
             interrupt,
+            mode,
         } => {
             let response = if host.has_published(&name) {
                 // A published session is a conversation somebody has open in
@@ -6717,7 +6761,7 @@ async fn handle_connection(
                     }
                 }
             } else {
-                match host.send(&name, &message, interrupt) {
+                match host.send_with_mode(&name, &message, interrupt, mode.as_deref()) {
                     Ok(delivery) => Response::Sent { delivery },
                     Err(refusal) => error_response(refusal),
                 }
@@ -9202,6 +9246,128 @@ mod tests {
         assert!(
             joined.contains("esto se quedó sin leer"),
             "the words that waited are the new turn's: {joined}"
+        );
+    }
+
+    /// Lote 232, punto 3: el modo de un agente ya lanzado se puede cambiar. Para
+    /// uno parado, el turno nuevo arranca en ese modo; para uno que trabaja,
+    /// desde la siguiente herramienta. `list` y `read` dicen el vigente, y el
+    /// nombre se comprueba en la puerta como el de `agent_start`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_sent_to_a_stopped_agent_is_the_one_its_next_turn_runs_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = tool_call_with_cwd("bash", serde_json::json!({ "command": "echo hola" }), dir.path());
+        // `auto` runs it straight away; `ask` stops for a permission.
+        let provider = ScriptedProvider::new(vec![text("listo"), text(&call), text("ya")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "hazlo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert!(wait_status(&host, &name, "finished").await);
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("auto".to_string()),
+            "the list says the mode it is in"
+        );
+
+        // A mode nobody knows is refused at the door, with the names that do.
+        let refused = host
+            .send_with_mode(&name, "sigue", false, Some("autoo"))
+            .expect_err("a mode that does not exist is refused");
+        assert!(
+            refused.to_string().contains("autoo"),
+            "the refusal names what it read: {refused}"
+        );
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("auto".to_string()),
+            "a refused mode changes nothing"
+        );
+
+        let delivery = host
+            .send_with_mode(&name, "ahora con cuidado", false, Some("ask"))
+            .expect("a stopped agent takes a mode");
+        assert_eq!(delivery, SendDelivery::NewTurn);
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("ask".to_string()),
+            "the list says the mode it is in now"
+        );
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the new turn asks");
+        assert!(
+            matches!(stop.body, StopKind::Permission { .. }),
+            "the new turn runs in `ask`, so the command waits for the person: {:?}",
+            stop.body
+        );
+    }
+
+    /// The other half of punto 3: a mode sent to an agent that is working is in
+    /// force from its next tool. The turn in flight is not cut — nothing is
+    /// asked to be cut — and the call that follows is judged in the new mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_sent_to_a_working_agent_is_in_force_from_the_next_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = tool_call_with_cwd(
+            "bash",
+            serde_json::json!({ "command": "sleep 1; echo uno" }),
+            dir.path(),
+        );
+        let second = tool_call_with_cwd("bash", serde_json::json!({ "command": "echo dos" }), dir.path());
+        let provider = ScriptedProvider::new(vec![text(&first), text(&second), text("fin")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "hazlo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert!(
+            wait_for(until(|| {
+                listed_agent(&host, &name).is_some_and(|agent| {
+                    agent
+                        .current
+                        .as_deref()
+                        .is_some_and(|current| current.contains("bash"))
+                })
+            }))
+            .await,
+            "the first command never started: {:?}",
+            host.list()
+        );
+
+        let delivery = host
+            .send_with_mode(&name, "a partir de ahora pregunta", false, Some("ask"))
+            .expect("a working agent takes a mode");
+        assert_eq!(
+            delivery,
+            SendDelivery::BetweenTools,
+            "a mode is not a reason to cut anything"
+        );
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(30)))
+            .await
+            .expect("a stop");
+        assert!(
+            matches!(stop.body, StopKind::Permission { .. }),
+            "the second call is judged in `ask`: {:?}",
+            stop.body
+        );
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("ask".to_string()),
+            "the list says the mode in force"
         );
     }
 

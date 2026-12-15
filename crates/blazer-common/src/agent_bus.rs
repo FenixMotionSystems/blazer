@@ -280,6 +280,11 @@ pub enum Request {
         message: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         interrupt: bool,
+        /// The permission mode from now on, in the words `Start`'s `mode`
+        /// takes: a stopped agent starts its next turn in it, and a working one
+        /// is judged by it from its next tool. Absent leaves it as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     Stop {
         name: String,
@@ -988,6 +993,7 @@ mod tests {
                     name: "agente-1".into(),
                     message: "hola".into(),
                     interrupt: false,
+                    mode: None,
                 },
                 r#"{"type":"send","name":"agente-1","message":"hola"}"#,
             ),
@@ -996,8 +1002,9 @@ mod tests {
                     name: "agente-1".into(),
                     message: "para ya".into(),
                     interrupt: true,
+                    mode: Some("ask".into()),
                 },
-                r#"{"type":"send","name":"agente-1","message":"para ya","interrupt":true}"#,
+                r#"{"type":"send","name":"agente-1","message":"para ya","interrupt":true,"mode":"ask"}"#,
             ),
             (
                 Request::Stop {

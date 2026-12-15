@@ -80,6 +80,19 @@ keeps the mode it was left in. A new one never does. In the web, the chip beside
 the composer shows the mode and changes it and `/mode` does the same from the
 keyboard; nothing is remembered for the next conversation.
 
+**A headless agent's mode is chosen when it is launched, and can be changed
+while it runs.** `agent_start` takes `mode` — `ask`, `edit`, `auto` (the
+default), `yolo`, `plan`. After that, `agent_send` takes the same word: a
+stopped agent starts its next turn in it, and one that is working is judged by
+it from its next tool, so the command in flight is not cut to change a mode.
+`blazer agents send <name> <text> --mode <mode>` is the same order from the
+command line, and `agent_list`, `agent_read` and `blazer agents show` say the
+mode in force. It is kept with the agent, so a message that resumes it after
+`error`, `stopped`, `budget` or `context_full` runs in the mode it was left in.
+What is always denied — `git push`, image and video generation, the guardrails —
+stays denied in every mode, and only whoever launched the agent can change it:
+an agent cannot hand itself, or another, a new mode through `send_message`.
+
 ### The order of command
 
 Three things can name a mode, and they answer in this order (decided 13-12-2026,
