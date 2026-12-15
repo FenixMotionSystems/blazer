@@ -3458,7 +3458,8 @@ preserve_reasoning = false
 
     /// Lote 163: the switch, in the shape a file may carry it. Absent is on —
     /// which is what every `blazer-server.toml` written before this says — and
-    /// `enabled = false` is what keeps a provider in the file and out of use.    #[test]
+    /// `enabled = false` is what keeps a provider in the file and out of use.
+    #[test]
     fn a_provider_is_enabled_unless_the_toml_says_otherwise() {
         let absent: LlmConfig = toml::from_str(
             r#"

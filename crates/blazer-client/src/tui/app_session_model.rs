@@ -220,7 +220,8 @@ impl App {
         &mut self,
         provider_id: Option<String>,
         model: Option<String>,
-    ) -> std::result::Result<(), String> {        let Some(key) = self.active_session_id.clone() else {
+    ) -> std::result::Result<(), String> {
+        let Some(key) = self.active_session_id.clone() else {
             return Err("no focused session".to_string());
         };
         self.set_session_pair_in(&key, provider_id, model)
