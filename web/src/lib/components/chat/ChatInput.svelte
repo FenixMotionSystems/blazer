@@ -405,6 +405,8 @@
     typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia,
   );
   const voiceSupported = $derived(showAttachments && turnAudioSupported);
+  /** Esperando el permiso del micro (todavía no hay grabación que enseñar). */
+  let voicePending = $state(false);
   /** Un audio ya está en la caja: la nota nueva no cabe en el mismo mensaje. */
   const hasAudioPending = $derived(
     pending.some((att) => att.kind === 'audio' || att.mimeType?.startsWith('audio/')),
@@ -412,9 +414,11 @@
   const voiceDisabledReason = $derived(
     hasAudioPending
       ? copyFor(app.locale).voiceNoteOneAudio
-      : micAvailable
-        ? null
-        : copyFor(app.locale).voiceNoteUnavailable,
+      : voicePending
+        ? copyFor(app.locale).voiceNoteRecording
+        : micAvailable
+          ? null
+          : copyFor(app.locale).voiceNoteUnavailable,
   );
 
   let voiceRecording = $state(false);
@@ -425,10 +429,20 @@
   let voiceTimer: ReturnType<typeof setInterval> | null = null;
   let voiceFinish = $state<HTMLButtonElement | null>(null);
   let voiceCancelBtn = $state<HTMLButtonElement | null>(null);
+  // Marca del intento en curso (revisión, punto 3): `getUserMedia` puede
+  // tardar — la ventana de permiso — y mientras tanto la persona cambia de
+  // chat, cierra la vista o pulsa otra vez. Cada intento lleva su número;
+  // cancelar, desmontar o cambiar de chat lo invalida, y al volver el intento
+  // que ya no vale suelta las pistas y no graba en ningún chat.
+  let voiceAttempt = 0;
+  let voiceChatKey: string | null = null;
 
   /** Suelta el micro y el temporizador, siempre: al terminar, cancelar, fallar
    *  o desmontar. Si queda algo, no es el micro: es un olvido. */
   function releaseVoiceMic(): void {
+    // Invalida cualquier intento que siga esperando el permiso: sus pistas,
+    // cuando lleguen, se sueltan en `startVoiceNote` sin grabar nada.
+    voiceAttempt += 1;
     if (voiceTimer) {
       clearInterval(voiceTimer);
       voiceTimer = null;
@@ -443,9 +457,11 @@
     voiceSeconds = 0;
   }
 
-  /** Cancela sin enviar: detiene la grabación y suelta el micro. */
+  /** Cancela sin enviar: detiene la grabación y suelta el micro. También vale
+   *  mientras se espera el permiso (todavía no hay `voiceStream`): invalida
+   *  el intento para que, al concederse, las pistas se suelten sin grabar. */
   function cancelVoiceNote(): void {
-    if (!voiceRecording && !voiceStream) return;
+    voiceAttempt += 1;
     try {
       voiceRecorder?.stop();
     } catch {
@@ -460,15 +476,22 @@
   }
 
   async function startVoiceNote(): Promise<void> {
-    if (voiceRecording || hasAudioPending) return;
+    // Un intento en curso — grabando o esperando el permiso — no admite otro
+    // clic: abriría un segundo micro sin dueño.
+    if (voiceRecording || voicePending || hasAudioPending) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       voiceError(copyFor(app.locale).voiceNoteUnavailable);
       return;
     }
+    const attempt = ++voiceAttempt;
+    voicePending = true;
+    voiceChatKey = draftKey;
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (error) {
+      if (attempt !== voiceAttempt) return;
+      voicePending = false;
       const name = (error as { name?: string })?.name ?? '';
       voiceError(
         name === 'NotAllowedError' || name === 'SecurityError'
@@ -479,6 +502,15 @@
       );
       return;
     }
+    // El permiso llegó tarde: si el intento ya no vale (cambió el chat, se
+    // desmontó o se canceló mientras se esperaba), el micro no tiene dueño:
+    // se suelta y no se graba nada, en ningún chat.
+    if (attempt !== voiceAttempt || voiceChatKey !== draftKey) {
+      for (const track of stream.getTracks()) track.stop();
+      voicePending = false;
+      return;
+    }
+    voicePending = false;
     voiceStream = stream;
     voiceChunks = [];
     let recorder: MediaRecorder;
@@ -487,7 +519,9 @@
         .find((type) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type));
       recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
     } catch {
+      for (const track of stream.getTracks()) track.stop();
       releaseVoiceMic();
+      voicePending = false;
       voiceError(copyFor(app.locale).voiceNoteFailed);
       return;
     }
@@ -495,6 +529,19 @@
     recorder.ondataavailable = (event) => {
       if (event.data.size > 0) voiceChunks.push(event.data);
     };
+    // Si el grabador falla a mitad (micro desenchufado, punto 6) la barra no
+    // puede quedarse grabando: se dice y se suelta el micro.
+    recorder.onerror = () => {
+      if (!voiceRecording) return;
+      releaseVoiceMic();
+      voiceError(copyFor(app.locale).voiceNoteFailed);
+    };
+    // Y si una pista termina sola, se acaba con lo que haya grabado.
+    for (const track of stream.getTracks()) {
+      track.addEventListener('ended', () => {
+        if (voiceRecording) void finishVoiceNote();
+      });
+    }
     recorder.start();
     voiceRecording = true;
     voiceSeconds = 0;
@@ -508,65 +555,123 @@
 
   /** Termina, prepara el WAV y lo sube por el camino de siempre; si la subida
    *  abre, envía el mensaje con lo que hubiera escrito en la caja. Si falla la
-   *  subida no se envía, se dice, y lo escrito no se pierde. */
+   *  subida no se envía, se dice, y lo escrito no se pierde.
+   *
+   *  La nota pertenece al chat donde se grabó (revisión, punto 4): entre
+   *  «terminar» y que acabe la subida cabe cambiar de chat, y entonces no se
+   *  sube en otro sitio. Si cambió antes de subir se descarta y se dice; si
+   *  cambió durante, `uploadFiles` ya dejó el adjunto en el borrador de su
+   *  chat (`changePendingFor`) y no se envía nada en el nuevo, sin decir que
+   *  la subida falló. Que un chat nuevo reciba su id al subir no es cambiar
+   *  de chat: `uploadFiles` mueve la clave del borrador con él. */
   async function finishVoiceNote(): Promise<void> {
     const recorder = voiceRecorder;
     if (!recorder || !voiceRecording) return;
-    const stopped = new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-    });
+    // Desde «terminar» la caja está «preparando» (punto 5): un Enter mientras
+    // se decodifica no puede mandar el texto sin la nota. La propia llamada a
+    // `send` de abajo baja el contador un instante para pasar su puerta.
+    preparing += 1;
+    let handedOff = false;
+    const finishPreparing = () => {
+      if (!handedOff) {
+        handedOff = true;
+        preparing -= 1;
+      }
+    };
+    /** ¿Sigue abierto el chat donde se grabó? La clave nueva de un chat recién
+     *  creado cuenta como el mismo: es `uploadFiles` quien la mueve. */
+    const stillInChat = () =>
+      voiceChatKey === null || voiceChatKey === draftKey || voiceChatKey === app.activeChatId;
+    const chatNow = () => voiceChatKey ?? draftKey;
     try {
-      recorder.stop();
-    } catch {
-      // Grabación ya parada: seguimos con lo que haya en `voiceChunks`.
-    }
-    await stopped;
-    // Suelta el micro sin tocar los fragmentos: son la nota que se va a subir.
-    const chunks = voiceChunks;
-    releaseVoiceMic();
-    voiceChunks = chunks;
+      // Si el grabador ya paró solo (micro desenchufado, punto 6), su `onstop`
+      // ya pasó y nadie lo repetirá: no esperar a un evento que no vendrá.
+      if (recorder.state !== 'inactive') {
+        const stopped = new Promise<void>((resolve) => {
+          recorder.onstop = () => resolve();
+        });
+        try {
+          recorder.stop();
+        } catch {
+          // Grabación ya parada: seguimos con lo que haya en `voiceChunks`.
+        }
+        await stopped;
+      }
+      // Suelta el micro sin tocar los fragmentos: son la nota que se va a subir.
+      const chunks = voiceChunks;
+      releaseVoiceMic();
+      voiceChunks = chunks;
 
-    const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-    voiceChunks = [];
-    let wav: Uint8Array;
-    try {
-      const buffer = await blob.arrayBuffer();
-      const context = new AudioContext();
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+      voiceChunks = [];
+      let wav: Uint8Array;
       try {
-        const decoded = await context.decodeAudioData(buffer);
-        const channel = decoded.numberOfChannels > 1
-          ? mixToMono(decoded)
-          : decoded.getChannelData(0).slice();
-        wav = prepareVoiceNote(channel, decoded.sampleRate);
-      } finally {
-        void context.close().catch(() => {});
+        const buffer = await blob.arrayBuffer();
+        const context = new AudioContext();
+        try {
+          const decoded = await context.decodeAudioData(buffer);
+          const channel = decoded.numberOfChannels > 1
+            ? mixToMono(decoded)
+            : decoded.getChannelData(0).slice();
+          wav = prepareVoiceNote(channel, decoded.sampleRate);
+        } finally {
+          void context.close().catch(() => {});
+        }
+      } catch (error) {
+        if (error instanceof VoiceNoteError) {
+          voiceError(
+            error.kind === 'silence'
+              ? copyFor(app.locale).voiceNoteSilence
+              : copyFor(app.locale).voiceNoteTooShort,
+          );
+        } else {
+          voiceError(copyFor(app.locale).voiceNoteFailed);
+        }
+        return;
       }
-    } catch (error) {
-      if (error instanceof VoiceNoteError) {
-        voiceError(
-          error.kind === 'silence'
-            ? copyFor(app.locale).voiceNoteSilence
-            : copyFor(app.locale).voiceNoteTooShort,
-        );
-      } else {
-        voiceError(copyFor(app.locale).voiceNoteFailed);
+      // Cambió de chat antes de subir: la nota no se sube en el otro chat.
+      if (!stillInChat()) {
+        voiceError(copyFor(app.locale).voiceChatChanged);
+        return;
       }
-      return;
+      const note = new File([wav as BlobPart], 'nota-voz.wav', { type: 'audio/wav' });
+      const beforeIds = new Set(pending.filter((a) => a.id).map((a) => a.id as string));
+      const beforeTexts = text;
+      const recordedKey = chatNow();
+      await uploadFiles([note]);
+      // La subida deja el adjunto donde toca (`changePendingFor`): si la
+      // persona cambió de chat durante, queda en el borrador de su chat y
+      // aquí no se envía nada — y no se dice que la subida falló, porque no
+      // falló. Que un chat nuevo recibiera su id al subir cuenta como el
+      // mismo chat, no como un cambio.
+      const switchedAway =
+        app.activeChatId !== null &&
+        recordedKey !== NEW_CHAT_DRAFT_KEY &&
+        recordedKey !== draftKeyFor(app.activeChatId);
+      const landedInDraft = (composerDrafts.get(recordedKey)?.pending ?? []).some(
+        (a) => a.id && !beforeIds.has(a.id) && (a.kind === 'audio' || a.mimeType === 'audio/wav'),
+      );
+      if (switchedAway) {
+        // Aterrizó en su chat (o ni siquiera llegó a subir allí): nada que
+        // enviar en el nuevo, y nada que decir como fallo.
+        return;
+      }
+      const landed = pending.find(
+        (a) => a.id && !beforeIds.has(a.id) && (a.kind === 'audio' || a.mimeType === 'audio/wav'),
+      );
+      if (!landed) {
+        voiceError(copyFor(app.locale).voiceNoteUploadFailed);
+        // Lo escrito sigue en la caja: `uploadFiles` no tocó `text`.
+        text = beforeTexts;
+        return;
+      }
+      // La nota ya está en la caja: se baja `preparing` para que el propio
+      // `send` pase su puerta, y se envía con lo que hubiera escrito.
+      finishPreparing();
+      await send('queue');
+    } finally {
+      finishPreparing();
     }
-    const note = new File([wav as BlobPart], 'nota-voz.wav', { type: 'audio/wav' });
-    const beforeIds = new Set(pending.filter((a) => a.id).map((a) => a.id as string));
-    const beforeTexts = text;
-    await uploadFiles([note]);
-    const landed = pending.find(
-      (a) => a.id && !beforeIds.has(a.id) && (a.kind === 'audio' || a.mimeType === 'audio/wav'),
-    );
-    if (!landed) {
-      voiceError(copyFor(app.locale).voiceNoteUploadFailed);
-      // Lo escrito sigue en la caja: `uploadFiles` no tocó `text`.
-      text = beforeTexts;
-      return;
-    }
-    await send('queue');
   }
 
   /** Mezcla los canales a mono promediando: la nota es una sola voz. */

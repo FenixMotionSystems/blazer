@@ -773,6 +773,7 @@ export const I18N = {
     voiceNoteTooShort: 'La nota es demasiado corta: graba al menos medio segundo.',
     voiceNoteUploadFailed: 'La nota no se ha podido subir: no se ha enviado nada y tu texto sigue en la caja.',
     voiceNoteFailed: 'No se ha podido grabar la nota.',
+    voiceChatChanged: 'La nota se ha cancelado porque cambiaste de chat mientras se preparaba.',
     // The buttons that were written in English in the middle of a Spanish
     // screen (lot 172): «Show job panel», «Delete job»…
     showJobPanel: 'Ver el panel del trabajo',
@@ -2211,6 +2212,7 @@ export const I18N = {
     voiceNoteTooShort: 'The note is too short: record at least half a second.',
     voiceNoteUploadFailed: 'The note could not be uploaded: nothing was sent and your text is still in the box.',
     voiceNoteFailed: 'The voice note could not be recorded.',
+    voiceChatChanged: 'The note was cancelled because you switched chat while it was being prepared.',
     showJobPanel: 'Show job panel',
     deleteJob: 'Delete job',
     dropdownFilterPlaceholder: 'Type to filter…',

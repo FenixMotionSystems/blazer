@@ -19,6 +19,15 @@ import type { Attachment, BackendState } from '$lib/types';
 let mounted: unknown = null;
 let sent: { text: string; attachments: Attachment[] }[] = [];
 let tracksStopped = 0;
+let getUserMediaCalls = 0;
+/** Retardo de la decodificación falsa, para cambiar de chat «al terminar». */
+let decodeDelayMs = 0;
+/** Retardo de la respuesta de subida falsa, para el mismo hueco tras subir. */
+let uploadDelayMs = 0;
+/** Si el grabador falso falla a mitad (`onerror`), como un micro desenchufado. */
+let recorderFails = false;
+/** Si la pista falsa termina sola (`ended`) a mitad de la grabación. */
+let trackEnds = false;
 
 /** Un WAV corto y real: cabecera + un segundo de tono a 16 kHz. */
 function fakeWavBlob(): Blob {
@@ -50,12 +59,19 @@ function fakeAudioBuffer(): any {
   };
 }
 
-/** Instala los dobles de micro: los contadores viven fuera para afirmar después. */
-function installFakeMicro(denied = false): void {
+/** Instala los dobles de micro: los contadores viven fuera para afirmar después.
+ *  `permissionDelayMs` deja la ventana de permiso abierta el tiempo suficiente
+ *  para cambiar de chat o desmontar mientras se espera (revisión, punto 3). */
+function installFakeMicro(denied = false, permissionDelayMs = 0): void {
   tracksStopped = 0;
+  getUserMediaCalls = 0;
   const g = globalThis as any;
   g.navigator.mediaDevices = {
     getUserMedia: async () => {
+      getUserMediaCalls += 1;
+      if (permissionDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, permissionDelayMs));
+      }
       if (denied) {
         const err = new Error('denied');
         err.name = 'NotAllowedError';
@@ -67,6 +83,12 @@ function installFakeMicro(denied = false): void {
             stop: () => {
               tracksStopped += 1;
             },
+            // La pista puede terminar sola (micro desenchufado): el componente
+            // escucha `ended` y termina con lo que haya.
+            addEventListener: (type: string, fn: () => void) => {
+              if (type !== 'ended') return;
+              if (trackEnds) setTimeout(fn, 40);
+            },
           },
         ],
       };
@@ -77,10 +99,22 @@ function installFakeMicro(denied = false): void {
       return type === 'audio/webm' || type === '';
     }
     mimeType = 'audio/webm';
+    state: string = 'inactive';
     ondataavailable: ((e: any) => void) | null = null;
     onstop: (() => void) | null = null;
-    start() {}
+    onerror: ((e: any) => void) | null = null;
+    start() {
+      this.state = 'recording';
+      if (recorderFails) {
+        setTimeout(() => {
+          this.state = 'inactive';
+          this.onerror?.({ error: new Error('device gone') });
+        }, 20);
+      }
+    }
     stop() {
+      if (this.state === 'inactive') return;
+      this.state = 'inactive';
       // Entrega un blob WAV: el componente lo decodifica con su AudioContext
       // falso y lo vuelve a codificar con `voiceNote`.
       this.ondataavailable?.({ data: fakeWavBlob() });
@@ -90,6 +124,9 @@ function installFakeMicro(denied = false): void {
   g.AudioContext = class {
     sampleRate = 16000;
     async decodeAudioData(_data: ArrayBuffer) {
+      if (decodeDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, decodeDelayMs));
+      }
       return fakeAudioBuffer();
     }
     async close() {}
@@ -97,10 +134,13 @@ function installFakeMicro(denied = false): void {
 }
 
 /** La respuesta de subida que el servidor daría para un WAV: id, kind audio. */
-function okUploadFetch(): void {
+function okUploadFetch(delayMs = 0): void {
   globalThis.fetch = (async (input: any, init?: any) => {
     const url = String(input?.url ?? input ?? '');
     if (url.includes('/api/files/upload/')) {
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       return new Response(
         JSON.stringify({
           files: [
@@ -176,6 +216,10 @@ beforeEach(() => {
   localStorage.clear();
   composerDrafts.clear();
   sent = [];
+  decodeDelayMs = 0;
+  uploadDelayMs = 0;
+  recorderFails = false;
+  trackEnds = false;
   app.locale = 'es';
   app.activeChatId = 'chat-1';
   app.activeRemoteId = null;
@@ -348,6 +392,23 @@ describe('grabar una nota', () => {
     expect(btn?.title).toContain('audio');
   });
 
+  test('grabar en un chat nuevo (sin id todavía) sí sube y envía: recibir el id no es cambiar de chat', async () => {
+    installFakeMicro();
+    okUploadFetch();
+    const model = 'hearing-model+ear';
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    app.activeChatId = null;
+    render();
+
+    micButton()!.click();
+    await tick();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    await tick(300);
+
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent[0].attachments.some((a) => a.kind === 'audio')).toBe(true);
+  });
+
   test('si la subida falla no se envía y lo escrito no se pierde', async () => {
     installFakeMicro();
     const model = 'hearing-model+ear';
@@ -368,5 +429,184 @@ describe('grabar una nota', () => {
     expect(sent).toEqual([]);
     const after = document.querySelector<HTMLTextAreaElement>('textarea')!;
     expect(after.value).toBe('no lo pierdas');
+  });
+});
+
+// Revisión del lote 233: el permiso puede tardar, y mientras tanto la persona
+// puede cambiar de chat, cerrar la vista o pulsar otra vez. Ninguno de los
+// tres puede dejar un micro grabando sin dueño.
+describe('esperando el permiso del micro', () => {
+  const model = 'hearing-model+ear';
+
+  function setup(delay = 120): void {
+    installFakeMicro(false, delay);
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+  }
+
+  test('cambiar de chat mientras espera el permiso suelta el micro y no graba en el otro chat', async () => {
+    setup();
+    micButton()!.click();
+    // Todavía esperando: no hay barra todavía.
+    expect(document.querySelector('.voice-bar')).toBeNull();
+
+    app.activeChatId = 'chat-2';
+    await tick(300);
+
+    expect(tracksStopped).toBe(1);
+    expect(document.querySelector('.voice-bar')).toBeNull();
+    expect(sent).toEqual([]);
+  });
+
+  test('desmontar mientras espera el permiso suelta el micro en cuanto llega', async () => {
+    setup();
+    micButton()!.click();
+    unmount(mounted as never);
+    mounted = null;
+    await tick(300);
+
+    expect(tracksStopped).toBe(1);
+    expect(sent).toEqual([]);
+  });
+
+  test('un segundo clic mientras espera no abre otro micro', async () => {
+    setup();
+    micButton()!.click();
+    micButton()!.click();
+    await tick(300);
+
+    expect(getUserMediaCalls).toBe(1);
+    // Y la grabación que sí arrancó se puede cancelar soltando una sola vez.
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-cancel"]')?.click();
+    await tick();
+    expect(tracksStopped).toBe(1);
+  });
+});
+
+// Revisión del lote 233, punto 4: entre pulsar «terminar» y que acabe la
+// subida cabe cambiar de chat. La nota es del chat donde se grabó.
+describe('cambiar de chat al terminar', () => {
+  const model = 'hearing-model+ear';
+
+  test('si cambia antes de subir, la nota se descarta y se dice, sin subirla en el otro chat', async () => {
+    installFakeMicro();
+    decodeDelayMs = 150;
+    okUploadFetch();
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    // Mientras decodifica, se cambia de chat.
+    await tick(30);
+    app.activeChatId = 'chat-2';
+    await tick(400);
+
+    expect(sent).toEqual([]);
+    expect(chipNames()).toBe('');
+    expect(document.body.textContent).toContain('cambiaste de chat');
+  });
+
+  test('si cambia durante la subida, la nota queda en el borrador de su chat y no se envía nada en el nuevo', async () => {
+    installFakeMicro();
+    okUploadFetch(150);
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    // Mientras sube, se cambia de chat.
+    await tick(60);
+    app.activeChatId = 'chat-2';
+    await tick(500);
+
+    // Nada salió en el chat nuevo, y no se dijo que la subida hubiera fallado.
+    expect(sent).toEqual([]);
+    expect(chipNames()).toBe('');
+    expect(document.body.textContent).not.toContain('no se ha podido subir');
+
+    // La nota quedó adjunta en el borrador del chat donde se grabó.
+    const saved = composerDrafts.get('chat-1');
+    expect(saved?.pending.some((a) => a.kind === 'audio')).toBe(true);
+  });
+});
+
+// Revisión del lote 233, puntos 5 y 6.
+describe('envío a destiempo y fallos del grabador', () => {
+  const model = 'hearing-model+ear';
+
+  test('un Enter mientras se decodifica no manda el texto sin la nota', async () => {
+    installFakeMicro();
+    decodeDelayMs = 200;
+    okUploadFetch();
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    const box = document.querySelector<HTMLTextAreaElement>('textarea')!;
+    box.value = 'con la nota';
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    micButton()!.click();
+    await tick();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    // Todavía decodificando: Enter no debe mandar nada.
+    await tick(40);
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    flushSync();
+    expect(sent).toEqual([]);
+
+    await tick(400);
+    // Y la nota sí llegó en su envío posterior, con el texto.
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent[0].text).toBe('con la nota');
+    expect(sent[0].attachments.some((a) => a.kind === 'audio')).toBe(true);
+  });
+
+  test('si el MediaRecorder falla a mitad, la barra no se queda grabando', async () => {
+    installFakeMicro();
+    recorderFails = true;
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick(300);
+
+    expect(document.querySelector('.voice-bar')).toBeNull();
+    expect(tracksStopped).toBeGreaterThan(0);
+    expect(sent).toEqual([]);
+  });
+
+  test('si la pista termina sola, se termina con lo que haya (y se envía)', async () => {
+    installFakeMicro();
+    trackEnds = true;
+    okUploadFetch();
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick(400);
+
+    expect(document.querySelector('.voice-bar')).toBeNull();
+    expect(sent.length).toBeGreaterThan(0);
+  });
+
+  test('terminar con el grabador ya parado no se queda esperando un onstop que ya pasó', async () => {
+    installFakeMicro();
+    recorderFails = true;
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick(200);
+    // El grabador ya está `inactive` (falló solo). Terminar ahora no puede
+    // colgarse: el intento se cierra y el micro se suelta.
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')?.click();
+    await tick(200);
+
+    expect(document.querySelector('.voice-bar')).toBeNull();
+    expect(tracksStopped).toBeGreaterThan(0);
   });
 });
