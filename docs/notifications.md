@@ -14,7 +14,7 @@ on; under it sit three boxes, all on:
 
 | Box | What it covers |
 |---|---|
-| Coder jobs | The work the Coder tab runs: a job is never in front of you. A swarm member waiting for a permission is agent work and belongs here too. |
+| Coder jobs | The work the Coder tab runs: a job is never in front of you. A swarm member waiting for a permission is agent work and belongs here too. Agents run by the headless host (`blazer mcp`, `blazer agents`) never show a desktop notice: whoever launched them hears the stop through `agent_wait` / `blazer agents watch` (lote 231). |
 | Long tasks | A turn (or a job) that took **60 s or more** of wall clock, announced when it ends or fails. The threshold is `long_task_seconds`. |
 | Permissions and questions | An ask that has waited **15 s** with nobody in front of it. It is taken back as soon as it is answered. |
 
@@ -42,14 +42,16 @@ A notice is also **taken back** as soon as what it announced stops being true:
 - the window came back to the session it was about.
 
 The TUI reconciles its own notices between frames. An agent with no screen
-(`blazer agents serve`, the MCP server, a `blazer agents` run) has no frame, so
-its host keeps the receipt the desktop answers with (`notify-send -p`, the
-D-Bus `Notify` reply) and closes it from the door that ends the wait.
+(`blazer agents serve`, the MCP server, a `blazer agents` run) shows no desktop
+notice at all (lote 231): desktop notices belong to the sessions the person
+opens in the TUI, and the launcher of a headless agent already hears about a
+stop through `agent_wait` / `blazer agents watch`.
 
 ## The switch
 
-**Off from the factory.** Two doors open it, and either one is enough for every
-surface: the TUI, the agents a host runs without a screen, and the MCP server.
+**Off from the factory.** Two doors open it, and either one is enough for the
+TUI. Headless host agents (MCP, `blazer agents`) never show desktop notices,
+whatever this switch says (lote 231).
 
 | Where | How | Scope |
 |---|---|---|
@@ -57,9 +59,7 @@ surface: the TUI, the agents a host runs without a screen, and the MCP server.
 | Environment | `BLAZER_NOTIFY=off` (`0`, `no`, `false`) closes them for one run | The process it is set for |
 
 The nearest `blazer-client.toml` walking up from the working directory wins, and
-`~/.blazer/client.toml` is the global default. For a host agent the walk starts
-at the agent's own working folder, so the config beside a project governs the
-agents started in it.
+`~/.blazer/client.toml` is the global default.
 
 ```toml
 [notify]
