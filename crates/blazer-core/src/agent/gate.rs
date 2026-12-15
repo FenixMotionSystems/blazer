@@ -501,8 +501,14 @@ impl Agent {
             },
             other => other,
         };
+        // Lote 232 — the card's sentence is this order's when a rule has words
+        // of its own for it (inline code, a program started from elsewhere), and
+        // the level's generic text otherwise.
         let risk_warning = match &level {
-            Some(level) => crate::tools::risk_warning(level.clone()),
+            Some(level) => crate::tools::risk_warning_for(
+                level.clone(),
+                shell_text(tool_type, &tool_request_args),
+            ),
             None => None,
         };
         let critical_shell = shell_level == Some(crate::tools::RiskLevel::Critical);
@@ -577,6 +583,19 @@ impl Agent {
             review_note,
             review_refusal,
         }
+    }
+}
+
+/// The text of the shell line a call runs, for the sentence a card shows:
+/// `command` for the two shell tools, `text` for the supershell's keystrokes.
+///
+/// The same two fields [`shell_risk_level`] reads, named once: a warning built
+/// from a second guess at where the line lives would be about another call.
+fn shell_text<'a>(tool_type: &ToolType, args: &'a serde_json::Value) -> Option<&'a str> {
+    match tool_type {
+        ToolType::Bash | ToolType::WorkspaceExec => args.get("command").and_then(|v| v.as_str()),
+        ToolType::SuperShellWrite => args.get("text").and_then(|v| v.as_str()),
+        _ => None,
     }
 }
 

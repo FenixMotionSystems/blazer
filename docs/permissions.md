@@ -141,6 +141,22 @@ remote `rsync`). The matrix is `decision_for` in
 `crates/blazer-core/src/tools/bash_classifier.rs`; the modes are `PermissionMode`
 in `crates/blazer-core/src/agent_profile.rs`.
 
+**Code an interpreter takes inline is graded by what it names, not by how long
+it is** (lote 232). A `python -c` / `node -e` payload is code nobody will read
+before it runs, so it used to be `High` for being long — which is not what a
+command does, and it stopped a `python -c` that only read files of its own
+folder. It is `High` now when it names what this file stops everywhere else — a
+delete, a way out to the network, a key, another program — and `Medium`
+otherwise: the answer for a program nobody knows, which asks in `edit` and
+passes in `auto`. That is a reading, not a parser: what the text says it does is
+what decides, and a payload that names something goes to the reviewer in `auto`
+like any other `High` action. `Start-Process` of a program the project built
+(`.\target\debug\app.exe`, an absolute path inside the folder) is graded as the
+line that runs it would be; started from anywhere else — a bare name the `PATH`
+resolves, another drive — it stays `High`, because what it does cannot be read
+first. The card says which of these it was, instead of the level's list of
+reasons that are not this order's.
+
 **Git that loses work is a command like any other** (decided 13-12-2026). It
 used to be refused outright in every mode — `reset --hard`, `checkout` of a
 file, `restore`, `switch -f`, `clean -f`, `branch -D`, `push --force`,
