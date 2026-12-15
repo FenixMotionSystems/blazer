@@ -7,7 +7,9 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use unic_langid::LanguageIdentifier;
 
-use crate::agents_proto::{AgentSummary, Request, Response, StopEvent, StopKind, TraceRecord};
+use crate::agents_proto::{
+    AgentSummary, Request, Response, SendDelivery, StopEvent, StopKind, TraceRecord,
+};
 use crate::cli::{AgentsCommand, ReplyOptions};
 use crate::host::{self, RuntimePaths};
 use crate::tui::i18n::{self, t, t_simple};
@@ -73,8 +75,26 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
             events,
             once,
         } => watch_cli(names, jsonl, events, once).await,
-        AgentsCommand::Send { name, message } => {
-            one_ack(&paths, Request::Send { name, message }).await
+        AgentsCommand::Send {
+            name,
+            message,
+            interrupt,
+            mode,
+        } => {
+            let request = Request::Send {
+                name,
+                message,
+                interrupt,
+                mode,
+            };
+            match host::request(&paths, &request).await? {
+                Response::Sent { delivery } => {
+                    println!("{}", sent_line(delivery));
+                    Ok(0)
+                }
+                Response::Error { message, .. } => Err(anyhow!(message)),
+                other => Err(anyhow!("respuesta inesperada: {other:?}")),
+            }
         }
         AgentsCommand::Stop { name } => one_ack(&paths, Request::Stop { name }).await,
         AgentsCommand::Rename { name, new_name } => {
@@ -526,6 +546,18 @@ async fn one_ack(paths: &RuntimePaths, request: Request) -> Result<i32> {
         Response::Ack | Response::Ok => Ok(0),
         Response::Error { message, .. } => Err(anyhow!(message)),
         other => Err(anyhow!("respuesta inesperada: {other:?}")),
+    }
+}
+
+/// Where `blazer agents send` left the message, said in the person's language:
+/// read between two tools, cut in now, or a new turn.
+fn sent_line(delivery: SendDelivery) -> &'static str {
+    match delivery {
+        SendDelivery::BetweenTools => {
+            "El agente lo leerá entre dos herramientas; no se ha cortado nada."
+        }
+        SendDelivery::Interrupted => "He cortado lo que estaba haciendo; sigue con el mensaje.",
+        SendDelivery::NewTurn => "El agente no estaba trabajando: arranca un turno nuevo con él.",
     }
 }
 

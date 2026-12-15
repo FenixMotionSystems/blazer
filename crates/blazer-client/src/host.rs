@@ -1689,6 +1689,12 @@ struct AgentSlot {
     summary: AgentSummary,
     cancel: CancellationToken,
     host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
+    /// Where a message from whoever launched this agent waits for the model,
+    /// for the turn in flight. The agent drains it at a tool boundary and
+    /// reports each delivery by id, which is what tells the two of us whether
+    /// the turn read it: what is still here when the turn ends starts a new
+    /// one, so a message that lands on the closing of a turn is not lost.
+    inbox: Option<Arc<blazer_core::injection_box::InjectionBox>>,
     pending: Option<PendingRequest>,
     stops: VecDeque<StopEvent>,
     trace: Vec<TraceRecord>,
@@ -1727,6 +1733,9 @@ struct AgentSlot {
     /// A crash stop has not reached a `watch`/`wait` yet. Persisted so the
     /// stop survives the host process too.
     crash_pending: bool,
+    /// How many messages the caller has posted to this agent, so each one
+    /// carries an id of its own to the delivery the agent reports back.
+    messages_sent: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2506,6 +2515,8 @@ impl Host {
                         summary,
                         cancel: CancellationToken::new(),
                         host_tx: None,
+                        inbox: None,
+                        messages_sent: 0,
                         pending: None,
                         stops,
                         trace: record.trace.clone(),
@@ -2732,6 +2743,8 @@ impl Host {
                 summary,
                 cancel: cancel.clone(),
                 host_tx: None,
+                inbox: None,
+                messages_sent: 0,
                 pending: None,
                 stops: VecDeque::new(),
                 trace: Vec::new(),
@@ -3292,12 +3305,54 @@ impl Host {
         Ok(())
     }
 
+    /// Write to an agent, and say where the message went.
+    ///
+    /// A working agent reads it at the boundary between two tools — the path a
+    /// reminder and a peer message already take — so nothing in flight is cut:
+    /// a message is a change of what comes next, not a reason to kill the
+    /// `cargo build` that is running. `interrupt` asks for the other thing, and
+    /// only the launcher can ask: the call or the command in flight is cut and
+    /// the agent goes on with the words (lote 232; the tool description promised
+    /// «a steer it reads at its next step» and what it did was cancel the step).
+    ///
+    /// A stopped agent (or one whose receiver is already gone, which is the
+    /// same thing a moment later) starts a new turn with the message. Nothing
+    /// here leaves the agent in `error`: a change of direction is a change of
+    /// direction.
     pub fn send(
         self: &Arc<Self>,
         name: &str,
         message: &str,
-    ) -> std::result::Result<(), Refusal> {
-        let host_tx = {
+        interrupt: bool,
+    ) -> std::result::Result<SendDelivery, Refusal> {
+        self.send_with_mode(name, message, interrupt, None)
+    }
+
+    /// The same, with the permission mode that applies from now on (lote 232,
+    /// punto 3). A stopped agent starts its next turn in it; a working one is
+    /// judged in it from its next tool, so the call in flight is not cut. It is
+    /// kept with the agent's own spec, which is what a later resume builds from.
+    ///
+    /// Only the launcher gets here — `agent_send` over MCP and `blazer agents
+    /// send`. A session's own `send_message` never names a mode, so an agent
+    /// cannot hand itself or anybody else a new one.
+    pub fn send_with_mode(
+        self: &Arc<Self>,
+        name: &str,
+        message: &str,
+        interrupt: bool,
+        mode: Option<&str>,
+    ) -> std::result::Result<SendDelivery, Refusal> {
+        // At the door, before anything moves: a typo must not buy a permission
+        // nobody asked for (23.2), and the refusal says which names exist.
+        let mode = match mode {
+            Some(raw) => Some(
+                checked_permission_mode_name(raw)
+                    .map_err(|error| Refusal::plain(error.to_string()))?,
+            ),
+            None => None,
+        };
+        let (host_tx, inbox) = {
             let state = self.lock();
             let slot = state
                 .agents
@@ -3308,24 +3363,140 @@ impl Host {
                     "«{name}» está en cola; espera a que arranque"
                 )));
             }
-            slot.host_tx.clone()
+            (slot.host_tx.clone(), slot.inbox.clone())
         };
-        if let Some(tx) = host_tx {
-            // A receiver that is gone means the agent stopped between the
-            // check above and this send. That is a stopped agent, not a reason
-            // to refuse: the same `send` resumes it (encargo 44, point 3).
-            if tx
-                .send(HostMessage::Steer {
-                    text: message.to_string(),
-                })
-                .is_err()
-            {
-                return self.resume(name, message).map_err(Refusal::from);
+        if let Some(mode) = &mode {
+            let mut state = self.lock();
+            if let Some(slot) = state.agents.get_mut(name) {
+                slot.spec.mode = mode.clone();
+                slot.summary.mode = mode.clone();
             }
-            return Ok(());
+            drop(state);
+            // A live turn is told, so the call after this one is already judged
+            // in the new mode. `apply_host_permission_mode` refuses to hand out
+            // or take away `swarm`, which is the coordinator's alone.
+            if let Some(tx) = host_tx.as_ref().filter(|tx| !tx.is_closed()) {
+                let _ = tx.send(HostMessage::SetPermissionMode {
+                    mode: permission_mode_for(mode),
+                });
+            }
+        }
+        // An inbox lives for one turn: present while it runs, and while it is
+        // closing. In both cases the message belongs there.
+        if let Some(inbox) = inbox {
+            // In send order and by id: the agent reports each delivery with
+            // `UserMessageDelivered`, and what nobody read yet stays here.
+            let entry = blazer_core::injection_box::PendingInjection {
+                id: self.next_message_id(name),
+                text: message.to_string(),
+                note: None,
+                images: Vec::new(),
+                images_stored: false,
+                locked: false,
+                // A tool boundary is where a message is read, which is what
+                // «between two tools» means. The end of the turn is for the
+                // person's own Enter, not for this.
+                after_turn: false,
+                // The wrapper that says the task has changed is what the model
+                // reads for an interruption; a plain message is read as the
+                // person's words.
+                steer: interrupt,
+            };
+            // Written under the host lock that the end of a turn takes the box
+            // with: either the turn still owns this box and will read it, or the
+            // box is gone and the message resumes the agent instead of landing
+            // in a box nobody will look at again.
+            let waiting_in_the_turn = {
+                let mut state = self.lock();
+                match state.agents.get_mut(name) {
+                    Some(slot)
+                        if slot
+                            .inbox
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &inbox)) =>
+                    {
+                        inbox.push(entry);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if waiting_in_the_turn {
+                let listener = host_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                if !listener {
+                    // The turn is closing and nobody will read the box again:
+                    // what is in it starts the next turn, which is what the end
+                    // of every turn checks. Nothing can be cut here either.
+                    return Ok(SendDelivery::NewTurn);
+                }
+                if interrupt {
+                    // An empty steer is the «read it now» that carries no words
+                    // of its own: the loop cuts what is in flight and the boxed
+                    // entry follows on the same turn. Cancelling the agent's
+                    // lifetime token here is what used to leave the turn dead
+                    // with the message unread.
+                    if let Some(tx) = host_tx {
+                        let _ = tx.send(HostMessage::Steer {
+                            text: String::new(),
+                        });
+                    }
+                }
+                return Ok(if interrupt {
+                    SendDelivery::Interrupted
+                } else {
+                    SendDelivery::BetweenTools
+                });
+            }
         }
         // It stopped: a fresh agent on the same session resumes the history.
-        self.resume(name, message).map_err(Refusal::from)
+        self.resume(name, message).map_err(Refusal::from)?;
+        Ok(SendDelivery::NewTurn)
+    }
+
+    /// The id a message carries to its delivery, unique within this agent.
+    fn next_message_id(&self, name: &str) -> String {
+        let mut state = self.lock();
+        match state.agents.get_mut(name) {
+            Some(slot) => {
+                slot.messages_sent += 1;
+                format!("{name}-msg-{}", slot.messages_sent)
+            }
+            None => "msg-0".to_string(),
+        }
+    }
+
+    /// Whatever was posted while the turn was closing and no boundary read: it
+    /// starts a new turn, so a message that lands just as the agent stops is
+    /// read by that turn or by the next one, never lost.
+    fn deliver_what_waited(self: &Arc<Self>, name: &str) {
+        let waiting = {
+            let mut state = self.lock();
+            let Some(slot) = state.agents.get_mut(name) else {
+                return;
+            };
+            let Some(inbox) = slot.inbox.take() else {
+                return;
+            };
+            inbox.take_ready()
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        let text = waiting
+            .into_iter()
+            // `model_text` keeps the direction-change wrapper of a message that
+            // asked to interrupt: the turn it starts reads it as what it is.
+            .map(|entry| entry.model_text())
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if text.trim().is_empty() {
+            return;
+        }
+        // The turn is over, so the status is one `resume` takes. A failed
+        // resume is not something the caller can act on: it reported its
+        // message delivered to the turn that just ended.
+        let _ = self.resume(name, &text);
     }
 
     fn resume(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
@@ -3369,6 +3540,9 @@ impl Host {
             // stopped; only the stop of this new turn is news.
             Self::forget_stops(slot, |_| false);
             slot.host_tx = None;
+            // The turn in flight built its own inbox; the next one gets a fresh
+            // one, and anything left in the old one travels in this prompt.
+            slot.inbox = None;
             slot.spec.prompt = message.to_string();
             slot.spec.clone()
         };
@@ -3390,10 +3564,10 @@ impl Host {
     }
 
     pub fn stop(&self, name: &str) -> std::result::Result<(), Refusal> {
-        let state = self.lock();
+        let mut state = self.lock();
         let slot = state
             .agents
-            .get(name)
+            .get_mut(name)
             .ok_or_else(|| Refusal::not_found(name))?;
         // The turn and the command it is running stop on this message, the one
         // Esc sends in the TUI. Cancelling only the host's own token left a
@@ -3401,6 +3575,11 @@ impl Host {
         // (encargo 44, point 2).
         if let Some(tx) = slot.host_tx.as_ref() {
             let _ = tx.send(HostMessage::Cancel);
+        }
+        // A stop is a stop: what was waiting to be read does not start a turn
+        // of its own once this one ends.
+        if let Some(inbox) = slot.inbox.take() {
+            inbox.take_ready();
         }
         slot.cancel.cancel();
         Ok(())
@@ -3860,11 +4039,17 @@ impl Host {
         self.peers.bind_live(&session_id, peer_tx);
         self.peers
             .set_state(&session_id, blazer_core::peer_sessions::PeerState::Working);
+        // Messages from whoever launched this agent wait here for the model,
+        // not in the host channel: this one reports each delivery back by id
+        // (`UserMessageDelivered`), so the host can tell a message the turn
+        // read from one that landed as the turn closed (lote 232).
+        let inbox = Arc::new(blazer_core::injection_box::InjectionBox::default());
         let capped = {
             let mut state = self.lock();
             match state.agents.get_mut(name) {
                 Some(slot) => {
                     slot.host_tx = Some(host_tx.clone());
+                    slot.inbox = Some(inbox.clone());
                     slot.summary.current = Some("pensando".into());
                     slot.summary.updated_at = blazer_core::now_ts();
                     slot.capped.clone()
@@ -3916,6 +4101,7 @@ impl Host {
             // as `/tools script` leaves it in the TUI.
             .session_tools(spec.session_tools())
             .host_message_receiver(host_rx)
+            .injection_box(inbox)
             .skills_enabled(true)
             .with_hook(Arc::new(PolicyHook { capped }))
             .swarm_events_tx(swarm_tx)
@@ -4072,6 +4258,7 @@ impl Host {
                                 message: "el proceso del agente terminó sin cerrar".into(),
                             },
                         );
+                        self.deliver_what_waited(name);
                         return;
                     }
                 }
@@ -4087,6 +4274,7 @@ impl Host {
                         message: "el proceso del agente terminó sin cerrar".into(),
                     },
                 );
+                self.deliver_what_waited(name);
                 return;
             }
         }
@@ -4096,6 +4284,9 @@ impl Host {
         let _ = handler.await;
         let _ = bridge.await;
         self.finish_turn(name, &spec);
+        // A message that landed as the turn closed was never read by it. It
+        // starts the next one instead of waiting for somebody to write again.
+        self.deliver_what_waited(name);
     }
 
     /// Observe a child result on the display bridge. The wake itself goes
@@ -6559,18 +6750,40 @@ async fn handle_connection(
             };
             write_json(&mut *stream, &response).await?;
         }
-        Request::Send { name, message } => {
+        Request::Send {
+            name,
+            message,
+            interrupt,
+            mode,
+        } => {
             let response = if host.has_published(&name) {
-                match host
-                    .published_command(&name, CommandKind::Send { message })
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(refusal) => error_response(refusal),
+                // A published session is a conversation somebody has open in
+                // their own terminal: the host only relays, and its words go
+                // into that session's queue, never into a token of its own. The
+                // surface that owns it is the one that interrupts, with its own
+                // key, so an order that asks for one here is told the truth
+                // instead of being answered with a promise nobody keeps.
+                if interrupt {
+                    error_response(Refusal::new(
+                        "not_interruptible",
+                        format!(
+                            "«{name}» es una sesión abierta en una terminal, no un agente del \
+                             anfitrión: el mensaje entra en su cola y lo interrumpe quien la \
+                             tiene delante"
+                        ),
+                    ))
+                } else {
+                    match host
+                        .published_command(&name, CommandKind::Send { message })
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(refusal) => error_response(refusal),
+                    }
                 }
             } else {
-                match host.send(&name, &message) {
-                    Ok(()) => Response::Ack,
+                match host.send_with_mode(&name, &message, interrupt, mode.as_deref()) {
+                    Ok(delivery) => Response::Sent { delivery },
                     Err(refusal) => error_response(refusal),
                 }
             };
@@ -7410,6 +7623,23 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Polls `done` for up to fifteen seconds: the host's own clock instead of
+    /// a fixed sleep that either wastes a minute or flakes.
+    async fn until(mut done: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// One agent as `list` shows it, by name.
+    fn listed_agent(host: &Arc<Host>, name: &str) -> Option<crate::agents_proto::AgentSummary> {
+        host.list().into_iter().find(|agent| agent.name == name)
+    }
+
     /// One agent as the host keeps it, without starting anything: renaming is
     /// about the handle and the record, not about a provider.
     fn a_slot(name: &str, status: &str) -> AgentSlot {
@@ -7451,6 +7681,8 @@ mod tests {
             },
             cancel: CancellationToken::new(),
             host_tx: None,
+            inbox: None,
+            messages_sent: 0,
             pending: None,
             stops: VecDeque::new(),
             trace: Vec::new(),
@@ -8739,6 +8971,425 @@ mod tests {
         );
     }
 
+    /// Lote 232, punto 1: escribir a un agente que trabaja no corta lo que está
+    /// haciendo. `send` mandaba siempre `HostMessage::Steer`, que dispara el
+    /// token de la herramienta en vuelo: un `cargo build` se quedaba en «Command
+    /// cancelled: the turn was stopped» y el modelo leía que su comando había
+    /// fallado. Un mensaje espera al hueco entre dos herramientas.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_to_a_working_agent_waits_between_tools_and_does_not_cut_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker.txt");
+        let call = tool_call_with_cwd(
+            "bash",
+            serde_json::json!({ "command": "sleep 2; echo hola > marker.txt" }),
+            dir.path(),
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("hecho, con el aviso leído")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "lanza la orden"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+
+        // Let the command get going before anybody writes to the agent.
+        let in_flight = wait_for(until(|| {
+            listed_agent(&host, &name).is_some_and(|agent| {
+                agent
+                    .current
+                    .as_deref()
+                    .is_some_and(|current| current.contains("bash"))
+            })
+        }))
+        .await;
+        assert!(in_flight, "the command never started: {:?}", host.list());
+
+        let delivery = host
+            .send(&name, "no hace falta que sigas con eso", false)
+            .expect("a working agent takes a message");
+        assert_eq!(
+            delivery,
+            SendDelivery::BetweenTools,
+            "a message that does not interrupt is read between two tools"
+        );
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(30)))
+            .await
+            .expect("the turn ends");
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "nothing failed: {:?}",
+            stop.body
+        );
+        assert!(
+            marker.exists(),
+            "the command in flight finished: a message must not cut it"
+        );
+
+        let inputs = provider.inputs.lock().unwrap();
+        let joined = format!("{:?}", inputs.last().unwrap().messages);
+        assert!(
+            joined.contains("no hace falta"),
+            "the model must read the message: {joined}"
+        );
+        assert!(
+            !joined.contains("Command cancelled"),
+            "the command was not cancelled: {joined}"
+        );
+    }
+
+    /// The other half of punto 1: when the caller asks for it, the message does
+    /// cut the call or the command in flight, and the agent goes on with it.
+    /// «Interrumpir» is a change of direction, not a failure: the stop that
+    /// comes out of it is `finished`, never `error`, never `stopped`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupting_message_cuts_the_command_and_the_agent_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker.txt");
+        let call = tool_call_with_cwd(
+            "bash",
+            serde_json::json!({ "command": "sleep 30; echo hola > marker.txt" }),
+            dir.path(),
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("cambio de rumbo")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "lanza la orden"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+
+        assert!(
+            wait_for(until(|| {
+                listed_agent(&host, &name).is_some_and(|agent| {
+                    agent
+                        .current
+                        .as_deref()
+                        .is_some_and(|current| current.contains("bash"))
+                })
+            }))
+            .await,
+            "the command never started: {:?}",
+            host.list()
+        );
+
+        // An interruption is asked for: the command in flight is cut and the
+        // agent goes on with the words.
+        host.send(&name, "deja eso y haz lo otro", true)
+            .expect("a working agent takes an interruption");
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(30)))
+            .await
+            .expect("the turn ends");
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "an interruption is not a failure: {:?}",
+            stop.body
+        );
+        assert!(
+            !marker.exists(),
+            "the command in flight was cut, as asked"
+        );
+
+        let inputs = provider.inputs.lock().unwrap();
+        let joined = format!("{:?}", inputs.last().unwrap().messages);
+        assert!(
+            joined.contains("deja eso y haz lo otro"),
+            "the agent goes on with the message: {joined}"
+        );
+    }
+
+    /// Lote 232, punto 1, la carrera que se reportó: un `agent_reply allow`
+    /// recién contestado y un mensaje que llega mientras el agente aún espera el
+    /// permiso. El mensaje cortaba con el token de VIDA del agente, el turno
+    /// moría y el aviso se quedaba sin leer, con el agente parado y nadie
+    /// mirando. Un mensaje nunca deja al agente en `error`, y lo que llega justo
+    /// al cerrar un turno arranca otro.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_that_lands_on_a_fresh_permission_starts_a_turn_and_never_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = tool_call_with_cwd(
+            "bash",
+            serde_json::json!({ "command": "sleep 2; echo hola > marker.txt" }),
+            dir.path(),
+        );
+        let provider = ScriptedProvider::new(vec![
+            text(&call),
+            text("atendido el aviso"),
+            text("y otra vez"),
+        ]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "lanza la orden");
+        // `ask`: every command waits for the person, which is the window the
+        // report walked into.
+        launch.mode = "ask".into();
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider.clone(), "fake", "fake-model")
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(30)))
+            .await
+            .expect("a permission stop");
+        let id = match stop.body {
+            StopKind::Permission {
+                id, answerable, ..
+            } => {
+                assert!(answerable);
+                id
+            }
+            other => panic!("expected a permission stop, got {other:?}"),
+        };
+
+        // The message lands between the person's `allow` and the command, which
+        // is the window the report walked into: it asks to interrupt, so it cuts
+        // the wait instead of queueing behind a permission nobody may ever give.
+        let delivery = host
+            .send(&name, "espera, antes de eso, otra cosa", true)
+            .expect("a message reaches an agent waiting for a permission");
+        assert_eq!(
+            delivery,
+            SendDelivery::Interrupted,
+            "it asked to cut, so it cut the wait"
+        );
+        // The person's `allow` and the message arrive together, the way the
+        // report describes it: the answer is already given and the command has
+        // not started. The interruption is first in the agent's channel, so it
+        // is what the wait sees.
+        let _ = host.reply(&name, &id, "allow", None, None);
+        // The wait is over before the command runs: the agent has left the
+        // permission it was parked on, so this is that window and not a lucky
+        // interleaving.
+        let left_the_wait = tokio::time::timeout(Duration::from_secs(5), until(|| {
+            listed_agent(&host, &name).is_some_and(|agent| agent.status != "waiting_permission")
+        }))
+        .await
+        .unwrap_or(false);
+        assert!(left_the_wait, "the agent never left the permission it waited on");
+
+        // Whatever the interleaving, the message ends up answered by a turn and
+        // the agent never ends in `error`: not by dying on the lifetime token
+        // with the words unread (the reported race), not by being left
+        // «finished» with an empty report.
+        let mut seen: Vec<String> = Vec::new();
+        let answered = wait_for(async {
+            loop {
+                let Some(stop) = host
+                    .wait_stop(&[name.clone()], Some(Duration::from_secs(10)))
+                    .await
+                else {
+                    break false;
+                };
+                seen.push(format!("{:?}", stop.body));
+                if matches!(stop.body, StopKind::Error { .. }) {
+                    break false;
+                }
+                if let StopKind::Finished { report } = &stop.body {
+                    if report.response.contains("atendido el aviso") {
+                        break true;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            answered,
+            "the message must be answered by a turn, and never end in error: {seen:?}"
+        );
+
+        let inputs = provider.inputs.lock().unwrap();
+        let joined = format!(
+            "{:?}",
+            inputs.last().expect("the model is asked again").messages
+        );
+        assert!(
+            joined.contains("espera, antes de eso"),
+            "the message is read by the turn it lands on, or by a new one: {joined}"
+        );
+    }
+
+    /// The other half of the promise: what is still waiting when the turn ends
+    /// starts the next one. The turn is over (the status is a stop `resume`
+    /// takes) and the words are still in the inbox, so they are read by a new
+    /// turn instead of sitting there until somebody writes again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_still_waiting_when_the_turn_ends_starts_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let provider = ScriptedProvider::new(vec![text("leído al fin")]);
+        {
+            let mut state = host.lock();
+            let mut slot = a_slot("agente-1", "finished");
+            slot.spec.cwd = dir.path().to_path_buf();
+            // What `send` leaves behind when the turn closes before reading it.
+            let inbox = Arc::new(blazer_core::injection_box::InjectionBox::default());
+            inbox.push(blazer_core::injection_box::PendingInjection {
+                id: "agente-1-msg-1".into(),
+                text: "esto se quedó sin leer".into(),
+                note: None,
+                images: Vec::new(),
+                images_stored: false,
+                locked: false,
+                after_turn: false,
+                steer: false,
+            });
+            slot.inbox = Some(inbox);
+            state.agents.insert("agente-1".into(), slot);
+        }
+        host.attach_test_provider("agente-1", provider.clone(), "fake", "fake-model");
+
+        host.deliver_what_waited("agente-1");
+
+        let stop = host
+            .wait_stop(&["agente-1".into()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the new turn ends");
+        match stop.body {
+            StopKind::Finished { report } => {
+                assert_eq!(report.response, "leído al fin", "the new turn answered");
+            }
+            other => panic!("expected the new turn to finish, got {other:?}"),
+        }
+        let inputs = provider.inputs.lock().unwrap();
+        let joined = format!("{:?}", inputs.last().expect("a provider call").messages);
+        assert!(
+            joined.contains("esto se quedó sin leer"),
+            "the words that waited are the new turn's: {joined}"
+        );
+    }
+
+    /// Lote 232, punto 3: el modo de un agente ya lanzado se puede cambiar. Para
+    /// uno parado, el turno nuevo arranca en ese modo; para uno que trabaja,
+    /// desde la siguiente herramienta. `list` y `read` dicen el vigente, y el
+    /// nombre se comprueba en la puerta como el de `agent_start`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_sent_to_a_stopped_agent_is_the_one_its_next_turn_runs_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = tool_call_with_cwd("bash", serde_json::json!({ "command": "echo hola" }), dir.path());
+        // `auto` runs it straight away; `ask` stops for a permission.
+        let provider = ScriptedProvider::new(vec![text("listo"), text(&call), text("ya")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "hazlo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert!(wait_status(&host, &name, "finished").await);
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("auto".to_string()),
+            "the list says the mode it is in"
+        );
+
+        // A mode nobody knows is refused at the door, with the names that do.
+        let refused = host
+            .send_with_mode(&name, "sigue", false, Some("autoo"))
+            .expect_err("a mode that does not exist is refused");
+        assert!(
+            refused.to_string().contains("autoo"),
+            "the refusal names what it read: {refused}"
+        );
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("auto".to_string()),
+            "a refused mode changes nothing"
+        );
+
+        let delivery = host
+            .send_with_mode(&name, "ahora con cuidado", false, Some("ask"))
+            .expect("a stopped agent takes a mode");
+        assert_eq!(delivery, SendDelivery::NewTurn);
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("ask".to_string()),
+            "the list says the mode it is in now"
+        );
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the new turn asks");
+        assert!(
+            matches!(stop.body, StopKind::Permission { .. }),
+            "the new turn runs in `ask`, so the command waits for the person: {:?}",
+            stop.body
+        );
+    }
+
+    /// The other half of punto 3: a mode sent to an agent that is working is in
+    /// force from its next tool. The turn in flight is not cut — nothing is
+    /// asked to be cut — and the call that follows is judged in the new mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_sent_to_a_working_agent_is_in_force_from_the_next_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = tool_call_with_cwd(
+            "bash",
+            serde_json::json!({ "command": "sleep 1; echo uno" }),
+            dir.path(),
+        );
+        let second = tool_call_with_cwd("bash", serde_json::json!({ "command": "echo dos" }), dir.path());
+        let provider = ScriptedProvider::new(vec![text(&first), text(&second), text("fin")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "hazlo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert!(
+            wait_for(until(|| {
+                listed_agent(&host, &name).is_some_and(|agent| {
+                    agent
+                        .current
+                        .as_deref()
+                        .is_some_and(|current| current.contains("bash"))
+                })
+            }))
+            .await,
+            "the first command never started: {:?}",
+            host.list()
+        );
+
+        let delivery = host
+            .send_with_mode(&name, "a partir de ahora pregunta", false, Some("ask"))
+            .expect("a working agent takes a mode");
+        assert_eq!(
+            delivery,
+            SendDelivery::BetweenTools,
+            "a mode is not a reason to cut anything"
+        );
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(30)))
+            .await
+            .expect("a stop");
+        assert!(
+            matches!(stop.body, StopKind::Permission { .. }),
+            "the second call is judged in `ask`: {:?}",
+            stop.body
+        );
+        assert_eq!(
+            listed_agent(&host, &name).map(|agent| agent.mode),
+            Some("ask".to_string()),
+            "the list says the mode in force"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_question_with_nobody_to_answer_is_rejected_and_recorded() {
         let dir = tempfile::tempdir().unwrap();
@@ -9307,7 +9958,7 @@ mod tests {
         // The recovered crash is its own pending stop; consume it before
         // looking at the resumed turn's stop.
         let _ = host.drain_stops(&["agente-1".into()]);
-        host.send("agente-1", "sigue").unwrap();
+        host.send("agente-1", "sigue", false).unwrap();
 
         let stop = host
             .wait_stop(&["agente-1".into()], Some(Duration::from_secs(15)))
@@ -9342,7 +9993,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![text("tras la línea rota")]);
         host.attach_test_provider("agente-1", provider.clone(), "fake", "fake-model");
         let _ = host.drain_stops(&["agente-1".into()]);
-        host.send("agente-1", "continúa").unwrap();
+        host.send("agente-1", "continúa", false).unwrap();
 
         let stop = host
             .wait_stop(&["agente-1".into()], Some(Duration::from_secs(15)))
@@ -10987,7 +11638,8 @@ mod tests {
             "the second agent is in flight"
         );
 
-        host.send(&first, "otra").expect("resume the finished agent");
+        host.send(&first, "otra", false)
+            .expect("resume the finished agent");
         // The resumed turn either waits in the queue (right) or runs and ends:
         // it is the ending that gives back the slot it never took.
         let ran_again = tokio::time::timeout(Duration::from_secs(2), async {
@@ -12129,7 +12781,7 @@ mod tests {
             stop.body
         );
 
-        host.send(&name, "sigue")
+        host.send(&name, "sigue", false)
             .expect("send must resume a context_full agent");
         let stop = host
             .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
@@ -12418,7 +13070,7 @@ mod tests {
             .unwrap();
         assert!(wait_status(&host, &name, "finished").await);
 
-        host.send(&name, "sigue").unwrap();
+        host.send(&name, "sigue", false).unwrap();
         let stop = host
             .next_stop(&[name.clone()], Some(Duration::from_secs(15)))
             .await

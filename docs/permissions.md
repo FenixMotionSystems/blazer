@@ -80,6 +80,19 @@ keeps the mode it was left in. A new one never does. In the web, the chip beside
 the composer shows the mode and changes it and `/mode` does the same from the
 keyboard; nothing is remembered for the next conversation.
 
+**A headless agent's mode is chosen when it is launched, and can be changed
+while it runs.** `agent_start` takes `mode` — `ask`, `edit`, `auto` (the
+default), `yolo`, `plan`. After that, `agent_send` takes the same word: a
+stopped agent starts its next turn in it, and one that is working is judged by
+it from its next tool, so the command in flight is not cut to change a mode.
+`blazer agents send <name> <text> --mode <mode>` is the same order from the
+command line, and `agent_list`, `agent_read` and `blazer agents show` say the
+mode in force. It is kept with the agent, so a message that resumes it after
+`error`, `stopped`, `budget` or `context_full` runs in the mode it was left in.
+What is always denied — `git push`, image and video generation, the guardrails —
+stays denied in every mode, and only whoever launched the agent can change it:
+an agent cannot hand itself, or another, a new mode through `send_message`.
+
 ### The order of command
 
 Three things can name a mode, and they answer in this order (decided 13-12-2026,
@@ -127,6 +140,22 @@ the system or its accounts, and sending data out (`curl -T` and `-F`, `scp`, a
 remote `rsync`). The matrix is `decision_for` in
 `crates/blazer-core/src/tools/bash_classifier.rs`; the modes are `PermissionMode`
 in `crates/blazer-core/src/agent_profile.rs`.
+
+**Code an interpreter takes inline is graded by what it names, not by how long
+it is** (lote 232). A `python -c` / `node -e` payload is code nobody will read
+before it runs, so it used to be `High` for being long — which is not what a
+command does, and it stopped a `python -c` that only read files of its own
+folder. It is `High` now when it names what this file stops everywhere else — a
+delete, a way out to the network, a key, another program — and `Medium`
+otherwise: the answer for a program nobody knows, which asks in `edit` and
+passes in `auto`. That is a reading, not a parser: what the text says it does is
+what decides, and a payload that names something goes to the reviewer in `auto`
+like any other `High` action. `Start-Process` of a program the project built
+(`.\target\debug\app.exe`, an absolute path inside the folder) is graded as the
+line that runs it would be; started from anywhere else — a bare name the `PATH`
+resolves, another drive — it stays `High`, because what it does cannot be read
+first. The card says which of these it was, instead of the level's list of
+reasons that are not this order's.
 
 **Git that loses work is a command like any other** (decided 13-12-2026). It
 used to be refused outright in every mode — `reset --hard`, `checkout` of a

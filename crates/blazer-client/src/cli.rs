@@ -129,6 +129,12 @@ pub enum AgentsCommand {
     Send {
         name: String,
         message: String,
+        /// Cut the call or the command in flight instead of waiting for the
+        /// agent's next tool boundary.
+        interrupt: bool,
+        /// The permission mode from now on: a stopped agent's next turn runs in
+        /// it, and a working one is judged in it from its next tool.
+        mode: Option<String>,
     },
     Stop {
         name: String,
@@ -460,15 +466,45 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
             }))
         }
         "send" => {
-            let name = args.get(1).ok_or_else(|| ParseError {
-                message: "`blazer agents send` necesita un nombre.".into(),
-            })?;
-            let message = args.get(2).ok_or_else(|| ParseError {
-                message: "`blazer agents send` necesita un mensaje.".into(),
-            })?;
+            let mut words: Vec<&str> = Vec::new();
+            let mut interrupt = false;
+            let mut mode: Option<String> = None;
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                match *arg {
+                    // The message waits for the agent's next tool boundary; this
+                    // is the order that cuts what is running now.
+                    "--interrupt" => interrupt = true,
+                    "--mode" => {
+                        let value = rest.next().ok_or_else(|| ParseError {
+                            message: "`--mode` de `agents send` necesita un valor.".into(),
+                        })?;
+                        mode = Some((*value).to_string());
+                    }
+                    other if other.starts_with("--mode=") => {
+                        mode = Some(other["--mode=".len()..].to_string());
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(ParseError {
+                            message: format!(
+                                "No conozco la opción «{other}» de `agents send` (están \
+                                 `--interrupt` y `--mode`)."
+                            ),
+                        })
+                    }
+                    word => words.push(word),
+                }
+            }
+            if words.len() != 2 {
+                return Err(ParseError {
+                    message: "`blazer agents send` necesita un nombre y un mensaje.".into(),
+                });
+            }
             Ok(Cli::Agents(AgentsCommand::Send {
-                name: (*name).to_string(),
-                message: (*message).to_string(),
+                name: words[0].to_string(),
+                message: words[1].to_string(),
+                interrupt,
+                mode,
             }))
         }
         "stop" => {
@@ -983,12 +1019,21 @@ pub fn command_help(topic: &str) -> String {
             ],
         ),
         "agents send" => (
-            "blazer agents send <nombre> \"<mensaje>\"",
-            "Escribe a un agente como si fueras su persona.",
+            "blazer agents send <nombre> \"<mensaje>\" [opciones]",
+            "Escribe a un agente como si fueras su persona: lo lee entre dos herramientas, y con \
+             --interrupt cortas lo que está haciendo.",
             "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
                 ("<mensaje>", "Lo que le dices, entre comillas."),
+                (
+                    "--interrupt",
+                    "Corta la llamada o el comando en curso y sigue con el mensaje.",
+                ),
+                (
+                    "--mode <modo>",
+                    "El modo de permisos desde ahora: ask, edit, auto, yolo, plan.",
+                ),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),

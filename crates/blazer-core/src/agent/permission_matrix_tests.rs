@@ -1510,6 +1510,57 @@ fn high_call() -> serde_json::Value {
     json!({ "command": "git push" })
 }
 
+/// Lote 232, punto 2: the card's sentence says the reason of THAT order. A
+/// `python -c` that deletes used to carry the level's generic list — «borra o
+/// pisa fuera del proyecto, cambia el sistema…» — which was not what it did;
+/// now it says what it saw, and what it saw is why it stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_says_the_reason_of_this_order_not_the_levels_list() {
+    let dir = auto_dir();
+    let mut agent = auto_session(dir.path(), blocking_reviewer(), true, false);
+    let command = concat!(
+        "python3 -c \"import shutil; shutil.rmtree('dist'); print('y un texto largo ",
+        "para que antaño bastara la longitud')\""
+    );
+
+    let gate = agent
+        .gate_tool_call(
+            &ToolType::Bash,
+            "bash",
+            &json!({ "command": command }),
+            false,
+        )
+        .await;
+    assert!(
+        gate.requires_approval,
+        "it deletes, so the reviewer's block is the person's question"
+    );
+    let warning = gate.risk_warning.expect("the card carries a sentence");
+    assert!(
+        warning.contains("Código en línea") && warning.contains("que borra o pisa"),
+        "it says what this order does: {warning}"
+    );
+    assert!(
+        !warning.contains("borra o pisa fuera del proyecto, cambia el sistema"),
+        "the level's list of other orders' reasons is not here: {warning}"
+    );
+
+    // A read that names nothing of the sort does not even reach the card.
+    let gate = agent
+        .gate_tool_call(
+            &ToolType::Bash,
+            "bash",
+            &json!({ "command": "python3 -c \"print(open('notas.txt').read())\"" }),
+            false,
+        )
+        .await;
+    assert!(
+        !gate.requires_approval,
+        "reading its own folder is not a reason to stop the agent: {:?}",
+        gate.risk_warning
+    );
+}
+
 /// With somebody in front, a block is not a wall: the gate asks, and the card
 /// carries the reviewer's own sentence so the person answers with the motive in
 /// view. The model reads that same reason if they say no.
