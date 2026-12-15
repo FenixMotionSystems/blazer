@@ -758,6 +758,21 @@ export const I18N = {
     configure: 'Configurar',
     cancel: 'Cancelar',
     send: 'Enviar',
+    // Nota de voz del compositor (lote 233): grabar audio como adjunto, sin
+    // dictado. Cada frase nombra su caso para que el fallo se entienda.
+    voiceNote: 'Nota de voz',
+    voiceNoteStart: 'Grabar una nota de voz',
+    voiceNoteStop: 'Terminar y enviar la nota de voz',
+    voiceNoteCancel: 'Cancelar la grabación',
+    voiceNoteRecording: 'Grabando',
+    voiceNoteUnavailable: 'El micrófono necesita una página segura (https o localhost): abre Blazer ahí para grabar.',
+    voiceNoteDenied: 'Sin permiso para usar el micrófono: permítelo en el navegador y vuelve a intentarlo.',
+    voiceNoteNoDevice: 'No hay micrófono disponible en este equipo.',
+    voiceNoteOneAudio: 'Un mensaje admite una sola nota de voz: quita el audio adjunto para grabar otra.',
+    voiceNoteSilence: 'No se ha oído nada: acerca el micrófono y vuelve a grabar.',
+    voiceNoteTooShort: 'La nota es demasiado corta: graba al menos medio segundo.',
+    voiceNoteUploadFailed: 'La nota no se ha podido subir: no se ha enviado nada y tu texto sigue en la caja.',
+    voiceNoteFailed: 'No se ha podido grabar la nota.',
     // The buttons that were written in English in the middle of a Spanish
     // screen (lot 172): «Show job panel», «Delete job»…
     showJobPanel: 'Ver el panel del trabajo',
@@ -2181,6 +2196,21 @@ export const I18N = {
     configure: 'Configure',
     cancel: 'Cancel',
     send: 'Send',
+    // Voice note in the composer (lote 233): record audio as an attachment, no
+    // dictation. Each sentence names its case so a failure reads clearly.
+    voiceNote: 'Voice note',
+    voiceNoteStart: 'Record a voice note',
+    voiceNoteStop: 'Finish and send the voice note',
+    voiceNoteCancel: 'Cancel the recording',
+    voiceNoteRecording: 'Recording',
+    voiceNoteUnavailable: 'The microphone needs a secure page (https or localhost): open Blazer there to record.',
+    voiceNoteDenied: 'No permission to use the microphone: allow it in the browser and try again.',
+    voiceNoteNoDevice: 'No microphone is available on this device.',
+    voiceNoteOneAudio: 'A message carries one voice note: remove the attached audio to record another.',
+    voiceNoteSilence: 'Nothing was heard: bring the microphone closer and record again.',
+    voiceNoteTooShort: 'The note is too short: record at least half a second.',
+    voiceNoteUploadFailed: 'The note could not be uploaded: nothing was sent and your text is still in the box.',
+    voiceNoteFailed: 'The voice note could not be recorded.',
     showJobPanel: 'Show job panel',
     deleteJob: 'Delete job',
     dropdownFilterPlaceholder: 'Type to filter…',

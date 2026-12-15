@@ -38,6 +38,12 @@
   import { composerSend } from '$lib/chat/composerSend';
   import { attachmentIcon, attachmentKind, attachmentTint } from '$lib/attachments';
   import type { AttachType, Attachment } from '$lib/types';
+  import {
+    MAX_VOICE_SECONDS,
+    VoiceNoteError,
+    formatElapsed,
+    prepareVoiceNote,
+  } from '$lib/voiceNote';
 
   let {
     placeholder,
@@ -100,6 +106,9 @@
     const key = currentDraftKey();
     untrack(() => {
       if (key === draftKey) return;
+      // Changing chat mid-recording cancels the take and releases the mic
+      // (lote 233): a note never lands in a chat it was not spoken in.
+      cancelVoiceNote();
       storeDraft(composerDrafts, draftKey, { text, pending });
       const next = takeDraft(composerDrafts, key);
       draftKey = key;
@@ -109,6 +118,7 @@
     });
   });
   onDestroy(() => {
+    releaseVoiceMic();
     storeDraft(composerDrafts, draftKey, { text, pending });
   });
 
@@ -370,6 +380,221 @@
       url: attachmentPreviewUrl(att),
     };
   }
+
+  // ── Nota de voz (lote 233): grabar audio como adjunto, sin dictado ─────────
+  //
+  // El botón sale solo si el modelo elegido admite audio (las capacidades que
+  // el servidor publica por proveedor, las mismas que pinta el selector) y los
+  // adjuntos están permitidos. Graba con MediaRecorder, suelta el micro en
+  // todos los caminos, decodifica con el AudioContext propio y entrega el WAV
+  // de `voiceNote` por el camino de siempre (`uploadFiles`). Un audio por
+  // mensaje: con uno ya en la caja el botón queda desactivado y lo dice.
+
+  /** ¿El par de este turno admite audio? La misma lectura que ModelChip. */
+  const turnAudioSupported = $derived.by(() => {
+    if (!isServerConnectionMode(conn.config)) return false;
+    const pair = turnPair();
+    const providerId = pair?.providerId ?? conn.backend?.activeProviderId;
+    const provider = conn.backend?.providers.find((p) => p.id === providerId);
+    const model = pair?.model ?? provider?.activeModel ?? conn.caps.agentModel ?? '';
+    if (!provider || !model) return false;
+    return (provider.modelCapabilities?.[model] ?? []).includes('audio');
+  });
+
+  const micAvailable = $state(
+    typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia,
+  );
+  const voiceSupported = $derived(showAttachments && turnAudioSupported);
+  /** Un audio ya está en la caja: la nota nueva no cabe en el mismo mensaje. */
+  const hasAudioPending = $derived(
+    pending.some((att) => att.kind === 'audio' || att.mimeType?.startsWith('audio/')),
+  );
+  const voiceDisabledReason = $derived(
+    hasAudioPending
+      ? copyFor(app.locale).voiceNoteOneAudio
+      : micAvailable
+        ? null
+        : copyFor(app.locale).voiceNoteUnavailable,
+  );
+
+  let voiceRecording = $state(false);
+  let voiceSeconds = $state(0);
+  let voiceStream: MediaStream | null = null;
+  let voiceRecorder: MediaRecorder | null = null;
+  let voiceChunks: Blob[] = [];
+  let voiceTimer: ReturnType<typeof setInterval> | null = null;
+  let voiceFinish = $state<HTMLButtonElement | null>(null);
+  let voiceCancelBtn = $state<HTMLButtonElement | null>(null);
+
+  /** Suelta el micro y el temporizador, siempre: al terminar, cancelar, fallar
+   *  o desmontar. Si queda algo, no es el micro: es un olvido. */
+  function releaseVoiceMic(): void {
+    if (voiceTimer) {
+      clearInterval(voiceTimer);
+      voiceTimer = null;
+    }
+    if (voiceStream) {
+      for (const track of voiceStream.getTracks()) track.stop();
+      voiceStream = null;
+    }
+    voiceRecorder = null;
+    voiceChunks = [];
+    voiceRecording = false;
+    voiceSeconds = 0;
+  }
+
+  /** Cancela sin enviar: detiene la grabación y suelta el micro. */
+  function cancelVoiceNote(): void {
+    if (!voiceRecording && !voiceStream) return;
+    try {
+      voiceRecorder?.stop();
+    } catch {
+      // Ya parado: el suelto de abajo es lo que importa.
+    }
+    releaseVoiceMic();
+  }
+
+  function voiceError(message: string): void {
+    uploadError = message;
+    setTimeout(() => { uploadError = null; }, 6000);
+  }
+
+  async function startVoiceNote(): Promise<void> {
+    if (voiceRecording || hasAudioPending) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      voiceError(copyFor(app.locale).voiceNoteUnavailable);
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+      const name = (error as { name?: string })?.name ?? '';
+      voiceError(
+        name === 'NotAllowedError' || name === 'SecurityError'
+          ? copyFor(app.locale).voiceNoteDenied
+          : name === 'NotFoundError' || name === 'OverconstrainedError'
+            ? copyFor(app.locale).voiceNoteNoDevice
+            : copyFor(app.locale).voiceNoteFailed,
+      );
+      return;
+    }
+    voiceStream = stream;
+    voiceChunks = [];
+    let recorder: MediaRecorder;
+    try {
+      const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']
+        .find((type) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(type));
+      recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    } catch {
+      releaseVoiceMic();
+      voiceError(copyFor(app.locale).voiceNoteFailed);
+      return;
+    }
+    voiceRecorder = recorder;
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) voiceChunks.push(event.data);
+    };
+    recorder.start();
+    voiceRecording = true;
+    voiceSeconds = 0;
+    voiceTimer = setInterval(() => {
+      voiceSeconds += 1;
+      // El tope de 10 minutos: al llegar se para y se envía, como pulsar terminar.
+      if (voiceSeconds >= MAX_VOICE_SECONDS) void finishVoiceNote();
+    }, 1000);
+    void tick().then(() => voiceFinish?.focus());
+  }
+
+  /** Termina, prepara el WAV y lo sube por el camino de siempre; si la subida
+   *  abre, envía el mensaje con lo que hubiera escrito en la caja. Si falla la
+   *  subida no se envía, se dice, y lo escrito no se pierde. */
+  async function finishVoiceNote(): Promise<void> {
+    const recorder = voiceRecorder;
+    if (!recorder || !voiceRecording) return;
+    const stopped = new Promise<void>((resolve) => {
+      recorder.onstop = () => resolve();
+    });
+    try {
+      recorder.stop();
+    } catch {
+      // Grabación ya parada: seguimos con lo que haya en `voiceChunks`.
+    }
+    await stopped;
+    // Suelta el micro sin tocar los fragmentos: son la nota que se va a subir.
+    const chunks = voiceChunks;
+    releaseVoiceMic();
+    voiceChunks = chunks;
+
+    const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+    voiceChunks = [];
+    let wav: Uint8Array;
+    try {
+      const buffer = await blob.arrayBuffer();
+      const context = new AudioContext();
+      try {
+        const decoded = await context.decodeAudioData(buffer);
+        const channel = decoded.numberOfChannels > 1
+          ? mixToMono(decoded)
+          : decoded.getChannelData(0).slice();
+        wav = prepareVoiceNote(channel, decoded.sampleRate);
+      } finally {
+        void context.close().catch(() => {});
+      }
+    } catch (error) {
+      if (error instanceof VoiceNoteError) {
+        voiceError(
+          error.kind === 'silence'
+            ? copyFor(app.locale).voiceNoteSilence
+            : copyFor(app.locale).voiceNoteTooShort,
+        );
+      } else {
+        voiceError(copyFor(app.locale).voiceNoteFailed);
+      }
+      return;
+    }
+    const note = new File([wav as BlobPart], 'nota-voz.wav', { type: 'audio/wav' });
+    const beforeIds = new Set(pending.filter((a) => a.id).map((a) => a.id as string));
+    const beforeTexts = text;
+    await uploadFiles([note]);
+    const landed = pending.find(
+      (a) => a.id && !beforeIds.has(a.id) && (a.kind === 'audio' || a.mimeType === 'audio/wav'),
+    );
+    if (!landed) {
+      voiceError(copyFor(app.locale).voiceNoteUploadFailed);
+      // Lo escrito sigue en la caja: `uploadFiles` no tocó `text`.
+      text = beforeTexts;
+      return;
+    }
+    await send('queue');
+  }
+
+  /** Mezcla los canales a mono promediando: la nota es una sola voz. */
+  function mixToMono(buffer: AudioBuffer): Float32Array {
+    const channels = buffer.numberOfChannels;
+    const mixed = new Float32Array(buffer.length);
+    for (let c = 0; c < channels; c++) {
+      const data = buffer.getChannelData(c);
+      for (let i = 0; i < data.length; i++) mixed[i] += data[i] / channels;
+    }
+    return mixed;
+  }
+
+  function onVoiceKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && voiceRecording) {
+      event.preventDefault();
+      cancelVoiceNote();
+      void tick().then(() => taEl?.focus());
+    }
+  }
+
+  // Escape cancels from anywhere while recording (lote 233): the bar's own
+  // handler only sees keys pressed inside it, and the focus may be in the box.
+  onMount(() => {
+    const handler = (event: KeyboardEvent) => onVoiceKeydown(event);
+    document.addEventListener('keydown', handler, true);
+    return () => document.removeEventListener('keydown', handler, true);
+  });
 
   // Shared upload path for paste and drag-and-drop.
   async function uploadFiles(filesToUpload: File[]) {
@@ -1002,6 +1227,52 @@
             <AttachPopover onFiles={uploadFiles} />
           </span>
         {/if}
+        {#if voiceSupported}
+          {#if voiceRecording}
+            <div class="voice-bar" role="group" aria-label={copy.voiceNoteRecording} onkeydown={onVoiceKeydown}>
+              <span class="voice-dot" aria-hidden="true"></span>
+              <span class="voice-time" aria-live="off">{formatElapsed(voiceSeconds)}</span>
+              <button
+                type="button"
+                bind:this={voiceFinish}
+                class="canvas-btn voice-finish"
+                data-testid="voice-finish"
+                aria-label={copy.voiceNoteStop}
+                title={copy.voiceNoteStop}
+                onclick={() => void finishVoiceNote()}
+              >
+                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" /></svg>
+                {copy.send}
+              </button>
+              <button
+                type="button"
+                bind:this={voiceCancelBtn}
+                class="canvas-btn voice-cancel"
+                data-testid="voice-cancel"
+                aria-label={copy.voiceNoteCancel}
+                title={copy.voiceNoteCancel}
+                onclick={cancelVoiceNote}
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke-linecap="round" /></svg>
+                {copy.cancel}
+              </button>
+            </div>
+          {:else}
+            <button
+              type="button"
+              class="canvas-btn voice-btn desktop-tool"
+              class:active={false}
+              data-testid="voice-note"
+              aria-label={copy.voiceNoteStart}
+              aria-pressed="false"
+              title={voiceDisabledReason ?? copy.voiceNoteStart}
+              disabled={!!voiceDisabledReason}
+              onclick={() => void startVoiceNote()}
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1a3 3 0 0 0-3 3v3a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3zM3.5 7a.75.75 0 0 1 1.5 0 3.5 3.5 0 0 0 7 0 .75.75 0 0 1 1.5 0 4.5 4.5 0 0 1-4 4.47V14h1.75a.75.75 0 0 1 0 1.5H5.75a.75.75 0 0 1 0-1.5H7.5v-2.53A4.5 4.5 0 0 1 3.5 7z" /></svg>
+            </button>
+          {/if}
+        {/if}
         {#if showTools}
         <button
           type="button"
@@ -1128,6 +1399,20 @@
                     <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
                   </svg>
                   {copy.attach}
+                </button>
+              {/if}
+              {#if voiceSupported}
+                <button
+                  class="mobile-tool-item"
+                  data-testid="voice-note-mobile"
+                  aria-label={copy.voiceNoteStart}
+                  aria-pressed={voiceRecording ? 'true' : 'false'}
+                  title={voiceDisabledReason ?? copy.voiceNoteStart}
+                  disabled={!voiceRecording && !!voiceDisabledReason}
+                  onclick={() => { mobileToolsOpen = false; if (voiceRecording) { void finishVoiceNote(); } else { void startVoiceNote(); } }}
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM5.5 11a.75.75 0 0 1 1.5 0 5 5 0 0 0 10 0 .75.75 0 0 1 1.5 0 6.5 6.5 0 0 1-5.75 6.45V20h2.5a.75.75 0 0 1 0 1.5H8.75a.75.75 0 0 1 0-1.5h2.5v-2.55A6.5 6.5 0 0 1 5.5 11z" /></svg>
+                  {voiceRecording ? `${copy.voiceNoteRecording} ${formatElapsed(voiceSeconds)}` : copy.voiceNote}
                 </button>
               {/if}
               <button
@@ -1478,6 +1763,24 @@
 
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
 .tool-btn.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+
+/* Voice note (lote 233): the mic button and the recording bar share the
+   composer's button family; the bar adds a pulsing dot and the elapsed time. */
+.voice-btn:disabled, .mobile-tool-item:disabled { opacity: .45; cursor: default; }
+.voice-bar {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 4px 2px 8px; border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.voice-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--red, #ef4444);
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+@keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.voice-time { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; min-width: 3.2em; }
+.voice-finish { color: var(--accent); }
+.voice-cancel:hover { color: var(--red, #f87171); }
 
 /* One row that scrolls sideways instead of wrapping. Wrapped rows had no height
    cap, so N attachments meant N rows and the column grew until the textarea and
