@@ -1464,7 +1464,9 @@ pub(crate) async fn session_btw_handler(
         lang: request.lang.unwrap_or_else(|| "es".to_string()),
         project,
         provider,
-        context_tokens: handle.config.context_size_for_active_model() as usize,
+        // The margin's own budget: the same window the bar would paint for this
+        // pair, through the same chain.
+        context_tokens: handle.config.context_window_tokens_for_active_model(&handle.id),
         output_reserve: handle
             .config
             .max_output_tokens_for_active_model()
@@ -5963,8 +5965,15 @@ async fn handle_client_message(
                 // Every call this turn makes is the account's spend, so the book
                 // can show each person their own.
                 .account(account.map(|a| a.username.clone()))
+                // The window the bar paints, through the one chain both share:
+                // the person's per-model figure, a local endpoint's real
+                // ceiling, models.dev, and the flat figure last. Reading the
+                // declared pair alone compacted a 1M session at 90% of 262k
+                // (live, 15-12).
                 .context_window_tokens(
-                    active_backend.config.context_size_for_active_model() as usize
+                    active_backend
+                        .config
+                        .context_window_tokens_for_active_model(&active_backend.id),
                 )
                 .output_reserve_tokens(
                     // Compaction RESERVE, not the output cap: when no output
@@ -6192,8 +6201,9 @@ async fn handle_client_message(
                 builder = builder.with_hook(Arc::new(McpDetectionHook::already_told(executor)));
             }
 
-            let resolved_context_window =
-                active_backend.config.context_size_for_active_model() as usize;
+            let resolved_context_window = active_backend
+                .config
+                .context_window_tokens_for_active_model(&active_backend.id);
             let requested_key = (
                 active_backend.id.clone(),
                 active_backend.config.model_name.clone().unwrap_or_default(),

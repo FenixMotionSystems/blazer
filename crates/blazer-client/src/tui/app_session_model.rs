@@ -175,14 +175,52 @@ impl App {
         effective
     }
 
+    /// The provider on this server that serves `model`, when the session's own
+    /// does not.
+    ///
+    /// A model id means nothing on the wrong endpoint, and a window belongs to
+    /// the endpoint that serves it: `/model muse-ember-1.1:free` typed on a
+    /// session running the local Qwen kept `local` — a provider that does not
+    /// serve that model — so the bar painted the local 450k under the new
+    /// model's name until the first request (live, 15-12). The rule is the one
+    /// a reopened session already follows (`complete_session_pair`): the model
+    /// belongs to the provider that announces it, and only when exactly one
+    /// does. A provider that has not said what it serves is never corrected.
+    pub(super) fn serving_provider_for_model(&self, model: &str) -> Option<String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let state = self.server_backend_state.as_ref()?;
+        let lists = |provider: &ServerBackendProviderView| {
+            provider.models.iter().any(|known| known.trim() == model)
+                || provider.active_model.as_deref().map(str::trim) == Some(model)
+        };
+        if let Some(current) = self
+            .session_model_pair()
+            .1
+            .and_then(|id| state.providers.iter().find(|provider| provider.id == id))
+        {
+            if current.models.is_empty() || lists(current) {
+                return None;
+            }
+        }
+        let candidates: Vec<&str> = state
+            .providers
+            .iter()
+            .filter(|provider| provider.is_enabled() && lists(provider))
+            .map(|provider| provider.id.as_str())
+            .collect();
+        (candidates.len() == 1).then(|| candidates[0].to_string())
+    }
+
     /// Put a pair on the focused session. Refuses a read-only session and
     /// returns the same notice a refused send uses.
     pub(super) fn set_focused_session_pair(
         &mut self,
         provider_id: Option<String>,
         model: Option<String>,
-    ) -> std::result::Result<(), String> {
-        let Some(key) = self.active_session_id.clone() else {
+    ) -> std::result::Result<(), String> {        let Some(key) = self.active_session_id.clone() else {
             return Err("no focused session".to_string());
         };
         self.set_session_pair_in(&key, provider_id, model)

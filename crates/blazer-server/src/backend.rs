@@ -512,6 +512,16 @@ pub struct BackendProviderView {
     #[serde(default)]
     pub untyped_models: Vec<String>,
     pub context_size: u32,
+    /// The provider-wide window as configured, before any per-model lookup.
+    ///
+    /// `context_size` above is the figure in force for the provider's own
+    /// active model, so a session that moved to another model of the same
+    /// provider was shown the window of the model it left behind (live,
+    /// 15-12). This one, with `source`, lets the TUI run the same chain the
+    /// server runs for its agents
+    /// (`blazer_common::models_dev::resolve_context_window`).
+    #[serde(default)]
+    pub flat_context_size: u32,
     pub model_context_sizes: BTreeMap<String, u32>,
     /// Per-model max output tokens (user overrides + gap-filled models.dev
     /// `limit.output`), so UIs can display and edit the effective values.
@@ -2539,6 +2549,7 @@ impl BackendManager {
                     model_types,
                     untyped_models,
                     context_size: runtime.config.context_size_for_active_model(),
+                    flat_context_size: runtime.config.context_size,
                     model_context_sizes: runtime.config.model_context_sizes.clone(),
                     model_output_tokens: runtime.config.model_output_tokens.clone(),
                     model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
@@ -8984,6 +8995,7 @@ pub(crate) mod tests {
             model_types: std::collections::BTreeMap::new(),
             untyped_models: vec![],
             context_size: 2048,
+            flat_context_size: 2048,
             enabled: true,
             model_context_sizes: std::collections::BTreeMap::new(),
             model_output_tokens: std::collections::BTreeMap::new(),

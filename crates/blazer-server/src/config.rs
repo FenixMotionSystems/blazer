@@ -728,6 +728,52 @@ impl LlmConfig {
         self.context_size
     }
 
+    /// The context window of this provider's active model, through the ONE
+    /// chain every surface shares (`blazer_common::models_dev::resolve_context_window`):
+    /// what the person declared for the model, the provider's own window when
+    /// it is a real ceiling (a local endpoint's `-c`), models.dev, and the flat
+    /// figure as the last word.
+    ///
+    /// This is the number an agent is built with. `context_size_for_active_model`
+    /// above stays the *declared* pair (map, else flat) — that is what the
+    /// state view publishes as «the provider's figure», and it answers a
+    /// different question: a cloud aggregator's flat 262k is not the 1M window
+    /// of a model it re-serves. Using it for the agent is how a session painted
+    /// «98.3k/1.0M» while compacting at 90% of 262k (live, 15-12).
+    pub fn context_window_tokens_for_active_model(&self, provider_id: &str) -> usize {
+        let model = self.model_name.as_deref().unwrap_or_default();
+        let catalog = blazer_common::cost::models_dev_catalog();
+        self.context_window_tokens_for(provider_id, model, &catalog)
+    }
+
+    /// [`Self::context_window_tokens_for_active_model`] for one model, against
+    /// a catalogue the caller already holds — which is how a test pins the
+    /// answer without depending on whose `~/.blazer/models.json` is on disk.
+    pub fn context_window_tokens_for(
+        &self,
+        provider_id: &str,
+        model: &str,
+        catalog: &blazer_common::models_dev::IndexedCatalog,
+    ) -> usize {
+        // A variant is the same weights under another name: its window is the
+        // one of the model it points at.
+        let model = self.base_model(model.trim());
+        let declared = blazer_common::models_dev::DeclaredContextWindow {
+            per_model: &self.model_context_sizes,
+            provider_window: Some(self.context_size),
+            provider_window_is_ceiling:
+                blazer_common::models_dev::provider_window_is_ceiling(self.source.as_str()),
+        };
+        blazer_common::models_dev::resolve_context_window(
+            provider_id,
+            &self.base_url,
+            model,
+            declared,
+            catalog,
+        )
+        .unwrap_or(blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS as usize)
+    }
+
     /// Effective kind of one model: user override > catalogue modalities
     /// (output, and an audio-only input for a transcription model) > what the
     /// provider itself declares > chat. Never inferred from the model id.
@@ -1360,7 +1406,7 @@ impl LlmConfig {
                     stream_limits: blazer_common::stream_guard::StreamLimits::CLOUD
                         .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs),
                     max_request_image_bytes: self.max_request_image_bytes,
-                    context_window_tokens: Some(self.context_size_for_active_model() as usize),
+                    context_window_tokens: Some(self.context_window_tokens_for_active_model(provider_id)),
                     // A provider this server was configured with is a real one:
                     // it books nothing, and no Blazer-only field goes upstream.
                     blazer_relay: false,
@@ -1394,7 +1440,7 @@ impl LlmConfig {
             extra_body,
             stream_limits: self.stream_limits(),
             max_request_image_bytes: self.max_request_image_bytes,
-            context_window_tokens: Some(self.context_size_for_active_model() as usize),
+            context_window_tokens: Some(self.context_window_tokens_for_active_model(provider_id)),
             // This server calls the provider itself; it is not behind a relay.
             blazer_relay: false,
             // Only the `chatgpt` arm above serves a plan; a base URL of one is
@@ -1699,6 +1745,17 @@ impl ProviderSource {
             "lan" => Some(Self::Lan),
             "cloud" => Some(Self::Cloud),
             _ => None,
+        }
+    }
+
+    /// The word the wire uses (`local`, `lan`, `cloud`): the same one
+    /// `blazer_common::models_dev::provider_window_is_ceiling` reads to decide
+    /// whether this provider's flat window is a real ceiling or just a default.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Lan => "lan",
+            Self::Cloud => "cloud",
         }
     }
 
@@ -3211,6 +3268,76 @@ temperature = 0.65
             ..LlmConfig::default()
         };
         assert_eq!(cfg.context_size_for_active_model(), 16_384);
+    }
+
+    /// A catalogue shaped like a cloud aggregator: one model models.dev
+    /// publishes at 1M, and a flat provider figure that is not that model's.
+    fn catalog_with_one_million_window() -> blazer_common::models_dev::IndexedCatalog {
+        use blazer_common::llm::DirectProviderCatalogEntry;
+        blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(vec![
+            DirectProviderCatalogEntry {
+                id: "openrouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                models: vec!["fireworks/ember-1".into()],
+                model_context_sizes: [("fireworks/ember-1".to_string(), 1_000_000u32)]
+                    .into_iter()
+                    .collect(),
+                context_size: Some(131_072),
+                ..Default::default()
+            },
+        ]))
+    }
+
+    /// The live finding of 15-12, as one number. The bar painted
+    /// «98.3k/1.0M» for an OpenRouter model and the session compacted at 90%
+    /// of 262 144 («Sesión compactada · 239.0k → 4.7k», Part 3): the agent of a
+    /// cloud provider was built with the provider's flat figure, which is a
+    /// default it was created with and not the window of the model it serves.
+    ///
+    /// Seen failing before the fix, through the call the turn used then
+    /// (`context_size_for_active_model`): 262 144 against this 1 000 000.
+    #[test]
+    fn the_agents_window_is_the_catalogued_one_for_a_cloud_provider() {
+        let cfg = LlmConfig {
+            model_name: Some("fireworks/ember-1".into()),
+            context_size: 262_144,
+            source: ProviderSource::Cloud,
+            base_url: "https://openrouter.ai/api/v1".into(),
+            ..LlmConfig::default()
+        };
+        let catalog = catalog_with_one_million_window();
+        let window = cfg.context_window_tokens_for("openrouter", "fireworks/ember-1", &catalog);
+        assert_eq!(window, 1_000_000, "the window the bar paints");
+        let compaction = blazer_core::compaction::CompactionConfig {
+            max_context_tokens: window,
+            ..Default::default()
+        };
+        assert_eq!(
+            compaction.trigger_threshold(),
+            900_000,
+            "0,90 of 1M, not 0,90 of 262k"
+        );
+    }
+
+    /// The other half of the same rule: a llama.cpp started with `-c 450000`
+    /// holds 450k whatever the weights could. Its configured window is the
+    /// real ceiling of that server and beats what models.dev says the model
+    /// can hold.
+    #[test]
+    fn a_local_endpoints_configured_window_beats_the_catalog() {
+        let cfg = LlmConfig {
+            model_name: Some("fireworks/ember-1".into()),
+            context_size: 450_000,
+            source: ProviderSource::Lan,
+            base_url: "http://192.168.1.9:8080/v1".into(),
+            ..LlmConfig::default()
+        };
+        let catalog = catalog_with_one_million_window();
+        assert_eq!(
+            cfg.context_window_tokens_for("local", "fireworks/ember-1", &catalog),
+            450_000,
+            "the window the bar paints, and the one the agent compacts at"
+        );
     }
 
     /// A provider nobody gave a window to runs with 32k, not 16k (decision of

@@ -393,9 +393,13 @@ impl App {
                 // The model is a property of the session. `/model` no longer
                 // calls `select`, which moved the whole server's active model
                 // and every other session with it.
+                //
+                // The provider is the model's own when another one serves it:
+                // keeping the previous provider gave the new model the old
+                // endpoint's window and sent it where it does not exist.
                 let provider_id = self
-                    .session_model_pair()
-                    .1
+                    .serving_provider_for_model(trimmed)
+                    .or_else(|| self.session_model_pair().1)
                     .or_else(|| {
                         self.server_backend_state
                             .as_ref()

@@ -690,6 +690,22 @@ pub struct ServerBackendProviderView {
     pub active_model: Option<String>,
     pub models: Vec<String>,
     pub context_size: Option<u32>,
+    /// The provider-wide window as configured, before any per-model lookup
+    /// (the server's `LlmConfig::context_size`). `context_size` above is the
+    /// figure in force for the provider's OWN active model, which is a
+    /// different number as soon as that model has a per-model entry — and
+    /// reading one for the other showed a session's new model with the window
+    /// of the model it left behind (15-12). Absent from a server older than
+    /// the field, and callers then keep `context_size`.
+    #[serde(default)]
+    pub flat_context_size: Option<u32>,
+    /// `local`, `lan` or `cloud` (the server's `ProviderSource`). What decides
+    /// whether the flat window is a real ceiling — a llama.cpp's `-c` — or a
+    /// cloud vendor's default: see
+    /// `blazer_common::models_dev::provider_window_is_ceiling`. Absent from an
+    /// older server.
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
     /// Per-model max output tokens (user overrides + models.dev `limit.output`

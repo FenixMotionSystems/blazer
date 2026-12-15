@@ -339,22 +339,13 @@ pub(crate) fn pair(
     Ok((provider_id, model))
 }
 
-/// The context window the server declares for `(provider, model)`: its
-/// per-model table, then the provider's own. `None` means nobody declared one
-/// and the caller keeps its fallback.
+/// The context window the server declares for `(provider, model)`, through the
+/// chain every surface shares ([`crate::tui::server_context_window`]): the
+/// per-model table, the provider's own ceiling when it has one, models.dev, and
+/// the flat figure last. `None` means nobody declared one and the caller keeps
+/// its fallback.
 pub(crate) fn context_window(provider: &ServerBackendProviderView, model: &str) -> Option<usize> {
-    provider
-        .model_context_sizes
-        .get(model.trim())
-        .copied()
-        .filter(|value| *value > 0)
-        .map(|value| value as usize)
-        .or_else(|| {
-            provider
-                .context_size
-                .filter(|value| *value > 0)
-                .map(|value| value as usize)
-        })
+    crate::tui::server_context_window(provider, model)
 }
 
 /// Native or text tool calling for `(provider, model)` in server mode. The

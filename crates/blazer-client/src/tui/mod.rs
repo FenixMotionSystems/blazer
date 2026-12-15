@@ -97,7 +97,7 @@ mod model_tokenizer;
 mod token_factor;
 // The headless host (`crate::host`) sizes its agents' window with the TUI's
 // own rule, so the two cannot disagree about a model.
-pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
+pub(crate) use app_context_metrics::{resolve_context_from_map, server_context_window};
 // The kept audio of a failed dictation, gone with the run that kept it (24.2).
 pub(crate) use app_dictation::forget_the_kept_audio;
 mod app_cost_modal;

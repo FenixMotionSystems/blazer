@@ -1,7 +1,7 @@
 //! Which model this TUI asks for, per task, and how that resolves against the
 //! current connection mode.
 
-use super::app_context_metrics::resolve_context_from_map;
+use super::app_context_metrics::server_context_window;
 use super::models::{
     BlazerClientToml, BlazerClientTomlConnection, BlazerClientTomlWorkloads, TaskModelPref,
 };
@@ -633,8 +633,7 @@ impl super::App {
                         .iter()
                         .find(|provider| provider.models.iter().any(|m| m == model))
                 })?;
-            return resolve_context_from_map(&provider.model_context_sizes, model)
-                .or_else(|| provider.context_size.map(|v| v as usize).filter(|v| *v > 0));
+            return server_context_window(provider, model);
         }
         Self::catalog_model_context_tokens(provider_id, Some(model))
     }

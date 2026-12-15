@@ -1056,7 +1056,10 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         provider_override,
         &backend_routes.agent.id,
         backend_routes.agent.config.model_name.clone(),
-        backend_routes.agent.config.context_size_for_active_model() as usize,
+        backend_routes
+            .agent
+            .config
+            .context_window_tokens_for_active_model(&backend_routes.agent.id),
     );
     // Which protocol the job's calls speak: the chosen (provider, model) pair's
     // own answer, not the server's active model's. The pair the form picked can
