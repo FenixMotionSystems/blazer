@@ -4128,6 +4128,101 @@ startxref
         let _ = collector.await;
     }
 
+    /// Web chat, lote 233: a voice note uploaded from the browser reaches a
+    /// model that admits audio AS AUDIO — an `ImageAttachment` with the audio
+    /// mime type in the user message, which the provider layer turns into an
+    /// `input_audio` part. No transcription is run and no transcript text is
+    /// injected: `extract_preview` for audio stores only the «not enabled»
+    /// sentence, and the note path is skipped entirely when the model hears.
+    #[tokio::test]
+    async fn an_uploaded_voice_note_reaches_the_model_as_audio_not_transcript() {
+        use blazer_common::llm::ImageAttachment;
+
+        let base = tempdir().unwrap();
+        let session = "web-note";
+        // A minimal WAV header (the bytes themselves are irrelevant here: what
+        // matters is the kind the upload classifies and the mime it keeps).
+        let wav: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x04\x00\x10\x00data\x00\x00\x00\x00";
+        let upload = save_base64_uploads(
+            base.path(),
+            session,
+            None,
+            vec![format!(
+                "data:audio/wav;name=nota.wav;base64,{}",
+                B64.encode(wav)
+            )],
+        )
+        .await
+        .expect("the upload lands");
+        let record = upload.files.into_iter().next().expect("one file");
+        assert_eq!(record.kind, "audio", "a .wav uploads as audio");
+        assert_eq!(record.mime_type, "audio/wav");
+        assert_eq!(std::fs::read(&record.absolute_path).unwrap(), wav);
+
+        // The classification is what routes it: a model that takes audio gets
+        // the file natively (see `main.rs`'s turn routing); one that does not
+        // keeps the workspace note — and neither path transcribes.
+        assert!(crate::TurnMediaInputs {
+            image: false,
+            audio: true,
+            video: false,
+        }
+        .accepts(&record.kind));
+
+        let provider = std::sync::Arc::new(RecordingProvider::default());
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let store = base.path().join("sessions");
+        let mut agent = blazer_core::AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(store.clone())
+            .session_id(session.into())
+            .permission_mode(blazer_core::PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        agent
+            .run_with_images_with_display(
+                "qué he dicho [Audio 1]".into(),
+                "qué he dicho [Audio 1]".into(),
+                vec![ImageAttachment {
+                    path: record.absolute_path.clone(),
+                    mime_type: record.mime_type.clone(),
+                }],
+                blazer_core::agent::AttachmentRecord::AlreadyWritten,
+            )
+            .await
+            .expect("turn completes");
+
+        let sent = provider.inputs.lock().unwrap();
+        let user = sent[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .expect("a user message");
+        // The audio rides as a native attachment (the provider layer makes the
+        // `input_audio` part from it — see `llm::media_part`), with its mime.
+        assert_eq!(user.images.len(), 1, "one native attachment: {user:?}");
+        assert_eq!(user.images[0].mime_type, "audio/wav");
+        assert_eq!(user.images[0].path, record.absolute_path);
+        // No transcript was injected into the text the model reads.
+        assert!(
+            !user.content.contains("not enabled yet"),
+            "the stored preview sentence must not reach an audio model: {}",
+            user.content
+        );
+        assert!(
+            !user.content.to_lowercase().contains("transcri"),
+            "no transcription text rides the message: {}",
+            user.content
+        );
+
+        drop(sent);
+        drop(agent);
+        let _ = collector.await;
+    }
+
     // Live bug (06-12): a notebook labelled
     // "M11_EC_ejercicio_LLM_alumno.ipynb (Opción B, validado en simulación)" was
     // stored as `…alumno.ipynb__Opci_n_B__validado_en_simulaci_n_` — no
