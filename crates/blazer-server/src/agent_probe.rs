@@ -241,7 +241,11 @@ pub async fn run_probe(
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut builder = blazer_core::agent::AgentBuilder::new()
         .main_provider(provider)
-        .context_window_tokens(active_backend.config.context_size_for_active_model() as usize)
+        .context_window_tokens(
+            active_backend
+                .config
+                .context_window_tokens_for_active_model(&active_backend.id),
+        )
         .output_reserve_tokens(
             active_backend
                 .config

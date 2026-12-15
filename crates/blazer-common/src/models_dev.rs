@@ -614,6 +614,171 @@ pub fn context_window_for_model(model: &str) -> Option<u32> {
         .filter(|&w| w > 0)
 }
 
+/// Whether a provider's single declared window is a real ceiling for every
+/// model it serves.
+///
+/// A cloud vendor re-serves models with wildly different windows, so one
+/// number for all of them can only be a default, and models.dev publishes the
+/// per-model answer. An endpoint the person runs is the opposite: its `-c` is
+/// the truth (450k on a llama.cpp) and no catalogue knows it, so that figure
+/// wins over whatever models.dev says the weights could hold.
+pub fn provider_window_is_ceiling(source: &str) -> bool {
+    !source.trim().eq_ignore_ascii_case("cloud")
+}
+
+/// What a surface already knows about one provider's window, before the
+/// catalogue is asked: the person's per-model figures and the flat one.
+#[derive(Debug, Clone, Copy)]
+pub struct DeclaredContextWindow<'a> {
+    /// `model_context_sizes` as this surface holds it: the person's own
+    /// per-model values, plus whatever the catalogue was gap-filled into them.
+    pub per_model: &'a BTreeMap<String, u32>,
+    /// The provider-wide window as configured (`llama.cpp`'s `-c`).
+    pub provider_window: Option<u32>,
+    /// Whether `provider_window` is a real ceiling — see
+    /// [`provider_window_is_ceiling`].
+    pub provider_window_is_ceiling: bool,
+}
+
+/// The window of one `(provider, model)`, through the ONE chain every surface
+/// uses: the server when it builds a turn's agent, the TUI's bar, the web.
+///
+/// They used to disagree, and it was not cosmetic: the server took
+/// `context_size_for_active_model` (per-model map, else the flat figure) while
+/// the bar consulted models.dev, so a session on `muse-ember-1.1:free` painted
+/// «98.3k/1.0M» and compacted at 90% of 262k — «Sesión compactada 239.0k → 4.7k»
+/// (live, 15-12). An agent that compacts at a quarter of the real window throws
+/// away context nobody asked it to.
+///
+/// Order, and every step says who it speaks for:
+///   1. the per-model figure the person (or their gap-filled config) declares;
+///   2. the provider's own window, when that figure is a real ceiling (a local
+///      endpoint's `-c`) rather than a cloud default;
+///   3. models.dev for this `(provider, model)` — its own listing, then the lab
+///      that publishes the model;
+///   4. the flat figure, as the last word when nobody describes the model;
+///   5. and, only when the surface has no flat figure of its own (direct mode),
+///      the catalogue's own figure for the provider.
+pub fn resolve_context_window(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    declared: DeclaredContextWindow<'_>,
+    catalog: &IndexedCatalog,
+) -> Option<usize> {
+    // 1. Declared for this model.
+    if let Some((_, size)) = model_entry(declared.per_model, model.trim()) {
+        if *size > 0 {
+            return Some(*size as usize);
+        }
+    }
+    // 2. The provider's own ceiling — a local llama.cpp, not a cloud vendor.
+    if declared.provider_window_is_ceiling {
+        if let Some(size) = declared.provider_window.filter(|value| *value > 0) {
+            return Some(size as usize);
+        }
+    }
+    // 3. What the catalogue knows about this model — its own listing, or the
+    //    lab that publishes the weights. Not the provider's flat catalogue
+    //    figure: that one speaks for a model only when the surface has no flat
+    //    figure of its own (step 4).
+    if let Some(size) = catalog_model_window(provider_id, base_url, model, catalog) {
+        return Some(size);
+    }
+    // 4. The flat figure, whatever it was.
+    if let Some(size) = declared.provider_window.filter(|value| *value > 0) {
+        return Some(size as usize);
+    }
+    // 5. Nothing declared one: the catalogue's own figure for the provider is
+    //    the last number there is (kimi-for-coding serves ids models.dev has
+    //    not caught up with, and its entry still declares a window).
+    catalog_entry(provider_id, base_url, catalog)
+        .and_then(|entry| entry.context_size)
+        .filter(|value| *value > 0)
+        .map(|value| value as usize)
+}
+
+/// The catalogue's window for `(provider, model)`: the provider's own
+/// per-model size, then (for a model it does not list, or lists without a
+/// size) the size its origin lab publishes.
+///
+/// The origin step is what a provider outside models.dev needs for every
+/// model, not only the ones in its list: PrimaLabs added by hand listed only
+/// MiMo, so picking `primalabs-ai/DeepSeek-V4-Flash-0731` afterwards fell to
+/// the 8k floor (2026-10-02) although DeepSeek publishes 1M for it.
+///
+/// `None` is "the catalogue does not describe this model", never a guess: the
+/// provider's own flat window is the caller's business (see
+/// [`resolve_context_window`]).
+pub fn catalog_model_window(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    catalog: &IndexedCatalog,
+) -> Option<usize> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let entry = catalog_entry(provider_id, base_url, catalog)?;
+    catalog_entry_window(entry, model, catalog)
+}
+
+/// [`catalog_model_window`] with the provider's flat catalogue figure as the
+/// last word — for a surface that has no flat figure of its own to offer
+/// (direct mode: a `[connection]` declares per-model windows and nothing else).
+pub fn catalog_context_window(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    catalog: &IndexedCatalog,
+) -> Option<usize> {
+    catalog_model_window(provider_id, base_url, model, catalog).or_else(|| {
+        catalog_entry(provider_id, base_url, catalog)
+            .and_then(|entry| entry.context_size)
+            .filter(|value| *value > 0)
+            .map(|value| value as usize)
+    })
+}
+
+/// models.dev's entry for a configured provider, with the alias the catalogue
+/// renamed applied first (`kimi-for-coding` → `kimi-code-plan-cn`).
+fn catalog_entry<'a>(
+    provider_id: &str,
+    base_url: &str,
+    catalog: &'a IndexedCatalog,
+) -> Option<&'a DirectProviderCatalogEntry> {
+    catalog_entry_for_provider(normalize_provider_id(provider_id), base_url, catalog.entries())
+}
+
+fn catalog_entry_window(
+    entry: &DirectProviderCatalogEntry,
+    model: &str,
+    catalog: &IndexedCatalog,
+) -> Option<usize> {
+    if let Some(size) = model_entry(&entry.model_context_sizes, model)
+        .map(|(_, size)| *size)
+        .filter(|value| *value > 0)
+    {
+        return Some(size as usize);
+    }
+    // Not in the provider's own table: where does this model come from?
+    // `find_origin` strips the org prefix and known suffixes (-rl, dates) and
+    // prefers the lab that publishes the bare id. The provider itself is
+    // excluded, or its own listing would match.
+    let entries = catalog.entries();
+    let origin = catalog
+        .index()
+        .find_origin(model, entries, Some(&entry.id))?;
+    entries
+        .iter()
+        .find(|other| other.id == origin.provider_id)
+        .and_then(|other| other.model_context_sizes.get(&origin.model_key))
+        .copied()
+        .filter(|value| *value > 0)
+        .map(|value| value as usize)
+}
+
 /// Fetch models.dev, map it, and write the shared cache. Best-effort; returns the
 /// number of providers written. Safe to call from any surface — the shared file +
 /// TTL gate (`refresh_cache_if_stale`) keeps it to one fetch across TUI/FenixPad/server.
@@ -2975,5 +3140,155 @@ mod tests {
             Some(&1_048_576),
             "must resolve through xiaomi, not self-match its own (empty) listing"
         );
+    }
+}
+
+/// The one chain, pinned. Both surfaces that paint or budget a session's
+/// window (the server's agent, the TUI's bar) come through here, so these four
+/// cases are the whole disagreement that used to exist between them.
+#[cfg(test)]
+mod context_window_chain_tests {
+    use super::{
+        provider_window_is_ceiling, resolve_context_window, DeclaredContextWindow, IndexedCatalog,
+    };
+    use crate::llm::DirectProviderCatalogEntry;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// An OpenRouter-shaped entry: a cloud vendor that publishes `fireworks/ember-1`
+    /// at 1M, and whose flat window is the (smaller) default it was created with.
+    fn openrouter() -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: "openrouter".into(),
+            label: Some("OpenRouter".into()),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            default_model: Some("vendor/small-1".into()),
+            models: vec!["vendor/small-1".into(), "fireworks/ember-1".into()],
+            context_size: Some(131_072),
+            model_context_sizes: [
+                ("vendor/small-1".to_string(), 131_072u32),
+                ("fireworks/ember-1".to_string(), 1_048_576),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A lab that publishes the same weights under its own bare id, which is
+    /// how a re-selling provider's model is described.
+    fn fireworks() -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: "fireworks-ai".into(),
+            base_url: "https://api.fireworks.ai/inference/v1".into(),
+            models: vec!["accounts/fireworks/models/ember-1".into()],
+            model_context_sizes: [(
+                "accounts/fireworks/models/ember-1".to_string(),
+                1_048_576u32,
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn catalog() -> IndexedCatalog {
+        IndexedCatalog::new(Arc::new(vec![openrouter(), fireworks()]))
+    }
+
+    #[test]
+    fn a_cloud_providers_flat_window_yields_to_the_catalogue() {
+        // The live finding of 15-12: a cloud aggregator's flat figure is the
+        // default it was created with, not this model's window. The bar said
+        // 1.0M and the agent compacted at 90% of 262k.
+        let empty = BTreeMap::new();
+        let window = resolve_context_window(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "fireworks/ember-1",
+            DeclaredContextWindow {
+                per_model: &empty,
+                provider_window: Some(262_144),
+                provider_window_is_ceiling: provider_window_is_ceiling("cloud"),
+            },
+            &catalog(),
+        );
+        assert_eq!(window, Some(1_048_576));
+    }
+
+    #[test]
+    fn a_local_endpoints_configured_window_beats_the_catalogue() {
+        // A llama.cpp started with `-c 450000` holds 450k whatever the weights
+        // could: it is the real ceiling of that server.
+        let empty = BTreeMap::new();
+        let window = resolve_context_window(
+            "local",
+            "http://192.168.1.9:8080/v1",
+            "fireworks/ember-1",
+            DeclaredContextWindow {
+                per_model: &empty,
+                provider_window: Some(450_000),
+                provider_window_is_ceiling: provider_window_is_ceiling("lan"),
+            },
+            &catalog(),
+        );
+        assert_eq!(window, Some(450_000));
+    }
+
+    #[test]
+    fn the_persons_per_model_figure_is_the_first_word() {
+        let mut declared = BTreeMap::new();
+        declared.insert("fireworks/ember-1".to_string(), 200_000u32);
+        let window = resolve_context_window(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "fireworks/ember-1",
+            DeclaredContextWindow {
+                per_model: &declared,
+                provider_window: Some(262_144),
+                provider_window_is_ceiling: provider_window_is_ceiling("cloud"),
+            },
+            &catalog(),
+        );
+        assert_eq!(window, Some(200_000));
+    }
+
+    #[test]
+    fn a_model_nobody_describes_keeps_the_flat_figure() {
+        let empty = BTreeMap::new();
+        let window = resolve_context_window(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "vendor/unknown-9",
+            DeclaredContextWindow {
+                per_model: &empty,
+                provider_window: Some(262_144),
+                provider_window_is_ceiling: provider_window_is_ceiling("cloud"),
+            },
+            &catalog(),
+        );
+        assert_eq!(window, Some(262_144));
+    }
+
+    #[test]
+    fn a_resold_model_takes_the_window_its_lab_publishes() {
+        // Not in the aggregator's own table, and the flat figure says nothing:
+        // the lab that publishes the weights is the answer.
+        let mut entry = openrouter();
+        entry.model_context_sizes.remove("fireworks/ember-1");
+        let catalog = IndexedCatalog::new(Arc::new(vec![entry, fireworks()]));
+        let empty = BTreeMap::new();
+        let window = resolve_context_window(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "fireworks/ember-1",
+            DeclaredContextWindow {
+                per_model: &empty,
+                provider_window: Some(262_144),
+                provider_window_is_ceiling: provider_window_is_ceiling("cloud"),
+            },
+            &catalog,
+        );
+        assert_eq!(window, Some(1_048_576));
     }
 }

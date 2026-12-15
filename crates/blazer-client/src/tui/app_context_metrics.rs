@@ -21,15 +21,6 @@ use blazer_core::{
 const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize =
     blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS as usize;
 
-/// The declared context for an active model, in precedence order (excluding the
-/// env escape-hatch, which the caller applies first):
-///   1. user/server per-model map value (`map`)
-///   2. server-provided context — only when it's a REAL per-model value, not
-///      the generic fallback (`server_is_default`)
-///   3. `catalog_fallback` — the baked models.dev per-model window, so a live
-///      provider carrying only a flat/default context_size still resolves (e.g.
-///      kimi-for-coding's k2p5 -> 262144 instead of the 8k floor).
-/// Returns None when nothing declares it → the UI must prompt. Pure — unit-tested.
 /// Which server provider and model the context window belongs to: the
 /// session's own pair when it has one, else the server's active pair.
 ///
@@ -58,27 +49,42 @@ pub(crate) fn server_context_target<'a>(
     Some((provider, model))
 }
 
-pub(crate) fn declared_context_for_with_default(
-    server_ctx: Option<usize>,
-    server_is_default: bool,
-    map: &std::collections::BTreeMap<String, u32>,
+/// The window of one `(provider, model)` as the server's state describes it,
+/// through the chain every surface shares
+/// ([`blazer_common::models_dev::resolve_context_window`]) — the same one the
+/// server builds the turn's agent with.
+///
+/// This is the fix of 15-12: the bar and the agent's compaction threshold read
+/// the same facts and the same rule, so a session on a 1M model that the
+/// provider's flat figure calls 262k paints 1.0M and compacts at 900k.
+pub(crate) fn server_context_window(
+    provider: &ServerBackendProviderView,
     model: &str,
-    catalog_fallback: Option<usize>,
 ) -> Option<usize> {
-    // 1. Explicit user/server per-model map value.
-    if let Some(v) = resolve_context_from_map(map, model) {
-        return Some(v);
-    }
-    // 2. Server-provided context — only when it's a REAL per-model value, not the
-    //    generic fallback.
-    if !server_is_default {
-        if let Some(v) = server_ctx.filter(|v| *v > 0) {
-            return Some(v);
-        }
-    }
-    // 3. Baked models.dev catalog (e.g. kimi-for-coding's k2p5 -> 262144), so a live
-    //    provider carrying only a flat/default context_size still resolves.
-    catalog_fallback
+    let declared = blazer_common::models_dev::DeclaredContextWindow {
+        per_model: &provider.model_context_sizes,
+        // The provider's own figure when the server sends it; the figure in
+        // force for its active model from a server older than the field.
+        provider_window: provider.flat_context_size.or(provider.context_size),
+        provider_window_is_ceiling: provider
+            .source
+            .as_deref()
+            .map(blazer_common::models_dev::provider_window_is_ceiling)
+            // An older server still says whether the figure it sent is the
+            // provider-wide one: it then speaks for every model it serves,
+            // exactly as before.
+            .unwrap_or(!provider.context_is_default),
+    };
+    // The catalogue the SERVER resolves against, never this machine's own
+    // provider list: one chain means one answer.
+    let catalog = blazer_common::cost::models_dev_catalog();
+    blazer_common::models_dev::resolve_context_window(
+        &provider.id,
+        &provider.base_url,
+        model,
+        declared,
+        &catalog,
+    )
 }
 
 /// How long the top bar's model label is reused before it is resolved again.
@@ -360,79 +366,8 @@ impl App {
         let model = model.map(str::trim).filter(|m| !m.is_empty())?;
         let cwd = std::env::current_dir().ok();
         let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
-        model_context_from_catalog(&catalog, provider_id, model)
-    }
-}
-
-/// The context window of `model` served by `provider_id`, from the catalog:
-/// the provider's own per-model size, then (for a model it does not list,
-/// or lists without a size) the size its origin lab publishes, then the
-/// provider's flat window.
-///
-/// The origin step is what a provider outside models.dev needs for every
-/// model, not only the ones in its list: PrimaLabs added by hand listed only
-/// MiMo, so picking `primalabs-ai/DeepSeek-V4-Flash-0731` afterwards fell to
-/// the 8k floor (2026-10-02) although DeepSeek publishes 1M for it.
-pub(crate) fn model_context_from_catalog(
-    catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
-    provider_id: &str,
-    model: &str,
-) -> Option<usize> {
-    {
-        let entry = catalog.iter().find(|entry| {
-            entry.id == blazer_common::models_dev::normalize_provider_id(provider_id)
-        })?;
-        if let Some(size) = entry
-            .model_context_sizes
-            .get(model)
-            .copied()
-            .filter(|value| *value > 0)
-        {
-            return Some(size as usize);
-        }
-        // Suffix-insensitive match (e.g. "vendor/mimo-v2.5" vs "mimo-v2.5").
-        let by_suffix = entry.model_context_sizes.iter().find_map(|(known, size)| {
-            let matches = known
-                .rsplit_once('/')
-                .map(|(_, suffix)| suffix == model)
-                .unwrap_or(false)
-                || model
-                    .rsplit_once('/')
-                    .map(|(_, suffix)| suffix == known.as_str())
-                    .unwrap_or(false);
-            (matches && *size > 0).then_some(*size as usize)
-        });
-        if by_suffix.is_some() {
-            return by_suffix;
-        }
-        // Not in the provider's own table: where does this model come from?
-        // `find_model_origin` strips the org prefix and known suffixes
-        // (-rl, dates) and prefers the lab that publishes the bare id. The
-        // provider itself is excluded, or its own listing would match.
-        let index = blazer_common::models_dev::CatalogIndex::build(catalog);
-        if let Some(origin) = index.find_origin(model, catalog, Some(&entry.id)) {
-            let size = catalog
-                .iter()
-                .find(|other| other.id == origin.provider_id)
-                .and_then(|other| other.model_context_sizes.get(&origin.model_key))
-                .copied()
-                .filter(|value| *value > 0);
-            if let Some(size) = size {
-                return Some(size as usize);
-            }
-        }
-        // The endpoint serves models the catalog has not caught up with — Kimi
-        // For Coding answers to `kimi-for-coding` and `kimi-k2.7-code` for what
-        // the catalog still calls `k2p7`. Falling to the 8k floor there told the
-        // user a 256k model held 10k, which silently drives compaction.
-        //
-        // The provider's own declared window is the right answer for any model
-        // it serves: same endpoint, same ceiling. It self-heals for names that
-        // do not exist yet, which is the whole problem with pinning ids.
-        entry
-            .context_size
-            .filter(|value| *value > 0)
-            .map(|v| v as usize)
+        let indexed = blazer_common::models_dev::IndexedCatalog::new(catalog);
+        blazer_common::models_dev::catalog_context_window(provider_id, "", model, &indexed)
     }
 }
 
@@ -618,41 +553,53 @@ impl App {
         if self.resolved_connection_mode_snapshot() == "server" {
             return self.declared_context_on_server();
         }
-        // Direct mode: client.toml connection.model_context_sizes + models.dev catalog.
+        // Direct mode: client.toml connection.model_context_sizes + models.dev catalog,
+        // through the same chain as every other surface.
         // Snapshot-backed: the header's context figure must describe THIS
         // process's model, not a sibling TUI's.
         let (model, map) = self.current_client_model_and_context_map_snapshot();
         let model = model.unwrap_or_default();
-        if let Some(v) = resolve_context_from_map(&map, &model) {
-            return Some(v);
-        }
-        // models.dev catalog by provider id (direct mode provider id from connection).
-        if let Some(pid) = self.current_client_direct_provider_id_snapshot() {
-            if let Some(v) = Self::catalog_model_context_tokens(&pid, Some(&model)) {
-                return Some(v);
-            }
-        }
-        None
+        let provider_id = self
+            .current_client_direct_provider_id_snapshot()
+            .unwrap_or_default();
+        let cwd = std::env::current_dir().ok();
+        let catalog =
+            blazer_common::models_dev::IndexedCatalog::new(load_direct_provider_catalog_shared(
+                cwd.as_deref(),
+            ));
+        blazer_common::models_dev::resolve_context_window(
+            &provider_id,
+            "",
+            &model,
+            blazer_common::models_dev::DeclaredContextWindow {
+                per_model: &map,
+                // A direct `[connection]` declares per-model windows and
+                // nothing provider-wide: there is no `-c` to read here.
+                provider_window: None,
+                provider_window_is_ceiling: false,
+            },
+            &catalog,
+        )
     }
 
     /// The window of the model the relay request carries, as the SERVER
-    /// describes it. Per-model map first, then the models.dev catalogue, and
-    /// last the provider's own flat `context_size`: for a provider the server
-    /// serves, that figure is its real ceiling even when the server flags it
-    /// as the provider-wide default (a local llama.cpp configured at 350k).
+    /// describes it — through the same chain the server builds the turn's agent
+    /// with ([`server_context_window`]), so the bar and the compaction
+    /// threshold cannot disagree.
     fn declared_context_on_server(&self) -> Option<usize> {
         let (model, provider_id) = self.active_turn_model_pair();
         let state = self.server_backend_state.as_ref();
-        let target = state
-            .and_then(|state| {
-                server_context_target(state, provider_id.as_deref(), model.as_deref())
-                    .map(|(provider, model)| (provider, model.to_string()))
-            })
+        if let Some(state) = state {
+            let target = server_context_target(
+                state,
+                provider_id.as_deref(),
+                model.as_deref(),
+            )
+            .map(|(provider, model)| (provider, model.to_string()))
             // The session may name a provider this server does not have: fall
             // back to the pair the relay would serve anyway, never to the
             // direct config.
             .or_else(|| {
-                let state = state?;
                 let provider = state
                     .providers
                     .iter()
@@ -664,30 +611,21 @@ impl App {
                     .unwrap_or_default();
                 Some((provider, model))
             });
-        if let Some((provider, model)) = target {
-            if let Some(window) = declared_context_for_with_default(
-                provider.context_size.map(|v| v as usize),
-                provider.context_is_default,
-                &provider.model_context_sizes,
-                &model,
-                Self::catalog_model_context_tokens(&provider.id, Some(&model)),
-            ) {
-                return Some(window);
+            if let Some((provider, model)) = target {
+                return server_context_window(provider, &model);
             }
-            // The helper refuses the provider-wide figure ("is this model's
-            // window known?"), which is right for the model-select gate but
-            // wrong for the header: for a provider the server serves, its flat
-            // `context_size` is the real ceiling for every model on it (a local
-            // llama.cpp at 350k), and showing the 8.2k floor instead is a lie.
-            return provider
-                .context_size
-                .map(|v| v as usize)
-                .filter(|value| *value > 0);
         }
         // No state yet (first frame of the process): the catalogue still
-        // describes the provider the session names.
+        // describes the provider the session names. The server's own, never
+        // this machine's: one chain, one answer.
         let model = model?;
-        Self::catalog_model_context_tokens(provider_id.as_deref()?, Some(&model))
+        let catalog = blazer_common::cost::models_dev_catalog();
+        blazer_common::models_dev::catalog_context_window(
+            provider_id.as_deref()?,
+            "",
+            &model,
+            &catalog,
+        )
     }
 
     /// What makes a system prompt a different system prompt: the connection,
@@ -885,7 +823,6 @@ pub(super) fn fit_header_context(model: &str, ctx: &str, budget: usize) -> Strin
 
 #[cfg(test)]
 mod origin_context_tests {
-    use super::model_context_from_catalog;
     use blazer_common::llm::DirectProviderCatalogEntry;
 
     fn entry(id: &str, models: &[&str], sizes: &[(&str, u32)]) -> DirectProviderCatalogEntry {
@@ -896,6 +833,24 @@ mod origin_context_tests {
             model_context_sizes: sizes.iter().map(|(m, s)| (m.to_string(), *s)).collect(),
             ..Default::default()
         }
+    }
+
+    /// The catalogue an entry set answers with — the same function every
+    /// surface uses, so these are about the direct-mode catalogue's shape and
+    /// nothing local to the TUI.
+    fn window(
+        catalog: &[DirectProviderCatalogEntry],
+        provider_id: &str,
+        model: &str,
+    ) -> Option<usize> {
+        blazer_common::models_dev::catalog_context_window(
+            provider_id,
+            "",
+            model,
+            &blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(
+                catalog.to_vec(),
+            )),
+        )
     }
 
     // Live 2026-10-02: PrimaLabs added by hand listing only MiMo; picking
@@ -916,20 +871,16 @@ mod origin_context_tests {
             ),
         ];
         assert_eq!(
-            model_context_from_catalog(
-                &catalog,
-                "primalabs",
-                "primalabs-ai/DeepSeek-V4-Flash-0731"
-            ),
+            window(&catalog, "primalabs", "primalabs-ai/DeepSeek-V4-Flash-0731"),
             Some(1_000_000)
         );
         assert_eq!(
-            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/MiMo-V2.6-Pro"),
+            window(&catalog, "primalabs", "primalabs-ai/MiMo-V2.6-Pro"),
             Some(1_048_576)
         );
         // Nothing known anywhere: no number invented.
         assert_eq!(
-            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/Unknown-1"),
+            window(&catalog, "primalabs", "primalabs-ai/Unknown-1"),
             None
         );
     }
@@ -949,11 +900,7 @@ mod origin_context_tests {
             ),
         ];
         assert_eq!(
-            model_context_from_catalog(
-                &catalog,
-                "primalabs",
-                "primalabs-ai/DeepSeek-V4-Flash-0731"
-            ),
+            window(&catalog, "primalabs", "primalabs-ai/DeepSeek-V4-Flash-0731"),
             Some(500_000)
         );
     }
@@ -1012,9 +959,7 @@ mod entry_cache_tests {
 
 #[cfg(test)]
 mod context_resolution_tests {
-    use super::{
-        declared_context_for_with_default, resolve_context_from_map, server_context_target,
-    };
+    use super::{resolve_context_from_map, server_context_target, server_context_window};
     use std::collections::BTreeMap;
 
     /// The live state of 2026-11-27: server default OpenCode/DeepSeek (1M),
@@ -1030,7 +975,8 @@ mod context_resolution_tests {
                  "contextSize": 1048576, "modelContextSizes": {"deepseek-v4.1-flash": 1048576}},
                 {"id": "local", "label": "Local model", "provider": "openai", "baseUrl": "u",
                  "activeModel": "inkling-2-mini", "models": ["inkling-2-mini"],
-                 "contextSize": 350000, "modelContextSizes": {"inkling-2-mini": 350000}}
+                 "contextSize": 350000, "modelContextSizes": {"inkling-2-mini": 350000},
+                 "source": "lan", "flatContextSize": 350000}
             ]
         }))
         .unwrap()
@@ -1039,13 +985,7 @@ mod context_resolution_tests {
     fn resolve(session_provider: Option<&str>, session_model: Option<&str>) -> Option<usize> {
         let state = deployed_server_state();
         let (provider, model) = server_context_target(&state, session_provider, session_model)?;
-        declared_context_for_with_default(
-            provider.context_size.map(|v| v as usize),
-            provider.context_is_default,
-            &provider.model_context_sizes,
-            model,
-            None,
-        )
+        server_context_window(provider, model)
     }
 
     #[test]
@@ -1065,6 +1005,53 @@ mod context_resolution_tests {
     #[test]
     fn a_session_provider_without_a_model_uses_that_providers_active_model() {
         assert_eq!(resolve(Some("local"), None), Some(350_000));
+    }
+
+    /// A server older than `flatContextSize`/`source` still says whether the
+    /// figure it sent is the provider-wide one (`contextIsDefault`): a cloud
+    /// provider flagged that way must still let models.dev answer, or a 1M
+    /// model keeps the default it was created with.
+    #[test]
+    fn an_older_server_with_a_generic_figure_still_lets_the_catalog_answer() {
+        let state: super::ServerBackendStateView = serde_json::from_value(serde_json::json!({
+            "activeProviderId": "openrouter",
+            "activeProviderLabel": "OpenRouter",
+            "activeModel": "fireworks/ember-1",
+            "providers": [{
+                "id": "openrouter", "label": "OpenRouter", "provider": "openai",
+                "baseUrl": "https://openrouter.ai/api/v1",
+                "activeModel": "fireworks/ember-1", "models": ["fireworks/ember-1"],
+                "contextSize": 262144, "contextIsDefault": true, "modelContextSizes": {}
+            }]
+        }))
+        .unwrap();
+        let (provider, model) = server_context_target(&state, None, None).unwrap();
+        assert_eq!(
+            server_context_window(provider, model),
+            Some(1_048_576),
+            "models.dev publishes this model at 1M"
+        );
+    }
+
+    /// The shape of the fix of 15-12, from the wire: a cloud provider's flat
+    /// figure is a default, and the model's own window wins.
+    #[test]
+    fn a_cloud_providers_flat_figure_is_not_the_window_of_the_model() {
+        let state: super::ServerBackendStateView = serde_json::from_value(serde_json::json!({
+            "activeProviderId": "openrouter",
+            "activeProviderLabel": "OpenRouter",
+            "activeModel": "fireworks/ember-1",
+            "providers": [{
+                "id": "openrouter", "label": "OpenRouter", "provider": "openai",
+                "baseUrl": "https://openrouter.ai/api/v1",
+                "activeModel": "fireworks/ember-1", "models": ["fireworks/ember-1"],
+                "contextSize": 262144, "flatContextSize": 262144, "source": "cloud",
+                "modelContextSizes": {}
+            }]
+        }))
+        .unwrap();
+        let (provider, model) = server_context_target(&state, None, None).unwrap();
+        assert_eq!(server_context_window(provider, model), Some(1_048_576));
     }
 
     #[test]
@@ -1092,52 +1079,6 @@ mod context_resolution_tests {
         let mut m = BTreeMap::new();
         m.insert("x".to_string(), 0u32);
         assert_eq!(resolve_context_from_map(&m, "x"), None);
-    }
-
-    #[test]
-    fn generic_default_context_is_not_declared() {
-        // server reported a context but it is the generic fallback (context_is_default=true)
-        // → must NOT count as declared (gate should fire).
-        let m = std::collections::BTreeMap::new();
-        assert_eq!(
-            declared_context_for_with_default(Some(16384), true, &m, "any", None),
-            None
-        );
-        // a real per-model server context (context_is_default=false) DOES count.
-        assert_eq!(
-            declared_context_for_with_default(Some(1_048_576), false, &m, "any", None),
-            Some(1_048_576)
-        );
-        // user-declared in the map always wins regardless of the default flag.
-        let mut m2 = std::collections::BTreeMap::new();
-        m2.insert("any".to_string(), 262_144u32);
-        assert_eq!(
-            declared_context_for_with_default(Some(16384), true, &m2, "any", None),
-            Some(262_144)
-        );
-    }
-
-    #[test]
-    fn falls_back_to_catalog_when_server_only_has_generic_default() {
-        // Bug: in server mode a provider carrying only the generic default context
-        // (context_is_default=true) with no per-model map rendered at the 8k floor,
-        // even though the baked catalog knows the real per-model window (e.g.
-        // kimi-for-coding/k2p5 -> 262144). The catalog value must be used before None.
-        let m = std::collections::BTreeMap::new();
-        assert_eq!(
-            declared_context_for_with_default(Some(16384), true, &m, "k2p5", Some(262_144)),
-            Some(262_144)
-        );
-        // A real per-model server value still wins over the catalog.
-        assert_eq!(
-            declared_context_for_with_default(Some(200_000), false, &m, "k2p5", Some(262_144)),
-            Some(200_000)
-        );
-        // No catalog value and only the generic default -> still None (gate fires).
-        assert_eq!(
-            declared_context_for_with_default(Some(16384), true, &m, "k2p5", None),
-            None
-        );
     }
 
     // Regression anchor for the fix's data dependency: the bundled models.dev
@@ -1509,5 +1450,116 @@ mod undeclared_window_tests {
             message.contains("/context"),
             "and says how to declare the window: {message:?}"
         );
+    }
+}
+
+/// The bar must describe the model the person just picked, before any request
+/// leaves — and the number it paints must be the one the agent is built with.
+///
+/// Live, 15-12: switching from a local Qwen (450k) to `muse-ember-1.1:free`
+/// kept «200.9k/450.0k» under the new model's name until the first request
+/// went out, and then jumped to 1M. Two causes, both pinned here: the window
+/// was read from the provider's own active model, and the switch kept a
+/// provider that does not serve the model.
+#[cfg(test)]
+mod model_switch_window_tests {
+    use super::*;
+
+    /// The server of that day: Qwen local (a llama.cpp with `-c 450000`) as
+    /// the active provider, and a cloud aggregator re-serving a 1M model under
+    /// the 262k default it was created with.
+    fn state() -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": "qwen4-35b-a3b",
+            "providers": [
+                {"id": "local", "label": "Local", "provider": "openai",
+                 "baseUrl": "http://192.168.1.9:8080/v1",
+                 "activeModel": "qwen4-35b-a3b", "models": ["qwen4-35b-a3b"],
+                 "contextSize": 450000, "flatContextSize": 450000, "source": "lan",
+                 "modelContextSizes": {}},
+                {"id": "openrouter", "label": "OpenRouter", "provider": "openai",
+                 "baseUrl": "https://openrouter.ai/api/v1",
+                 "activeModel": "fireworks/ember-1", "models": ["fireworks/ember-1"],
+                 "contextSize": 262144, "flatContextSize": 262144, "source": "cloud",
+                 "modelContextSizes": {}}
+            ]
+        }))
+        .expect("the state the server publishes parses")
+    }
+
+    fn app_on_local_qwen() -> App {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.update_server_backend_cache(state());
+        app.set_focused_session_pair(
+            Some("local".into()),
+            Some("qwen4-35b-a3b".into()),
+        )
+        .expect("the session takes the pair");
+        app
+    }
+
+    #[test]
+    fn a_new_model_shows_its_own_window_before_any_request() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_on_local_qwen();
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            450_000,
+            "the local llama.cpp's configured ceiling"
+        );
+
+        app.set_focused_session_pair(
+            Some("openrouter".into()),
+            Some("fireworks/ember-1".into()),
+        )
+        .expect("the session takes the new pair");
+
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            1_048_576,
+            "the new model's own window, with no request sent"
+        );
+        assert!(
+            app.context_usage_text().contains("1.0M"),
+            "the bar paints it: {}",
+            app.context_usage_text()
+        );
+    }
+
+    /// `/model <id>` in server mode used to keep the session's provider even
+    /// when that provider does not serve the model, so the window belonged to
+    /// an endpoint the turn was never going to reach.
+    #[test]
+    fn asking_for_a_model_another_provider_serves_moves_the_session_there() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_on_local_qwen();
+
+        let message = app.set_model_for_current_connection("fireworks/ember-1");
+
+        assert_eq!(
+            app.session_model_pair().1.as_deref(),
+            Some("openrouter"),
+            "the model's own provider: {message}"
+        );
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            1_048_576,
+            "and not the 450k of the provider it left: {message}"
+        );
+    }
+
+    /// The other direction of the same chain: a local provider's window is not
+    /// overridden by what models.dev says the weights could hold.
+    #[test]
+    fn a_local_window_survives_a_model_the_catalog_lists() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_on_local_qwen();
+        app.set_focused_session_pair(Some("local".into()), Some("fireworks/ember-1".into()))
+            .expect("the session takes the pair");
+        assert_eq!(app.resolved_max_context_tokens(), 450_000);
     }
 }

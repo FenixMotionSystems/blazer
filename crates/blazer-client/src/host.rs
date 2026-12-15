@@ -804,18 +804,33 @@ async fn server_connectors_for(
     }
 }
 
-/// The context window for a direct connection, decided like the TUI does:
-/// the user's `[connection.model_context_sizes]` first, then the catalogue
-/// (the provider's own table, then the lab that publishes the model).
+/// The context window for a direct connection, decided like the TUI does: the
+/// user's `[connection.model_context_sizes]` first, then the catalogue
+/// (the provider's own table, then the lab that publishes the model). One
+/// chain, through `blazer_common::models_dev::catalog_context_window`.
 fn host_context_window(
     connection: Option<&ConnectionToml>,
     provider_id: &str,
     model: &str,
     catalog: &[llm::DirectProviderCatalogEntry],
 ) -> Option<usize> {
-    connection
-        .and_then(|c| crate::tui::resolve_context_from_map(&c.model_context_sizes, model))
-        .or_else(|| crate::tui::model_context_from_catalog(catalog, provider_id, model))
+    let indexed = blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(
+        catalog.to_vec(),
+    ));
+    let declared = connection
+        .map(|c| c.model_context_sizes.clone())
+        .unwrap_or_default();
+    blazer_common::models_dev::resolve_context_window(
+        provider_id,
+        "",
+        model,
+        blazer_common::models_dev::DeclaredContextWindow {
+            per_model: &declared,
+            provider_window: None,
+            provider_window_is_ceiling: false,
+        },
+        &indexed,
+    )
 }
 
 /// The tool-calling mode for a direct connection, decided by the same rule
@@ -5490,7 +5505,11 @@ fn agent_context_window(_spec: &LaunchSpec) -> usize {
     // Only for a model nobody knows the window of (`ResolvedProvider::
     // context_window` is `None`). Nothing resolves it later: this number is
     // the window the agent works in, so it must not stand in for a known one.
-    128_000
+    //
+    // The same 32k floor the bar and the server use, not a 128k of its own: an
+    // agent whose window its own header reports as 32.8k compacts at 29.5k, and
+    // a sub-agent believing 128k would run three turns further before doing it.
+    blazer_common::llm::DEFAULT_CONTEXT_WINDOW_TOKENS as usize
 }
 
 fn summarize_args(tool: &str, args: &Value) -> String {
@@ -11621,7 +11640,17 @@ mod tests {
         });
         let host = host_with(dir.path());
         let (name, _, _) = host
-            .start_with_test_provider(spec(dir.path(), "mira"), provider.clone(), "fake", "fake-model")
+            .start_with_test_provider_in_window(
+                spec(dir.path(), "mira"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                // The window a real catalogue gives this model. The host's
+                // unknown-window floor is the bar's 32 768, which this turn's
+                // 51k of context does not fit — and the window is not what
+                // this test is about.
+                200_000,
+            )
             .unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -12564,7 +12593,15 @@ mod tests {
         let mut launch = spec(dir.path(), "x");
         launch.max_cost = Some(0.005);
         let (name, _, _) = host
-            .start_with_test_provider(launch, provider, "opencode-go", "deepseek-v4.1-flash")
+            .start_with_test_provider_in_window(
+                launch,
+                provider,
+                "opencode-go",
+                "deepseek-v4.1-flash",
+                // A real window for a 100k prompt: the price, not the context,
+                // is what this test is about.
+                200_000,
+            )
             .unwrap();
 
         let stop = host
