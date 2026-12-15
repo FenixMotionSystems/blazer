@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::agents_proto::{Request, Response, TraceRecord};
+use crate::agents_proto::{Request, Response, SendDelivery, TraceRecord};
 use crate::host::{self, RuntimePaths};
 
 /// What a calling agent (Claude Code, Codex, another Blazer) reads before it
@@ -36,7 +36,7 @@ STOPS (every stop is kept until delivered; none is lost)
 - crashed: the host process died mid-run. The session is kept: agent_send resumes it.
 
 WHILE IT WORKS
-agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_rename gives an agent another name (its session and history stay put; a name another agent has is refused, so you learn it instead of guessing a suffix). agent_list shows every agent as one short line — state, provider and model, spend, context used, what it is doing now, and the first line of where it ended — never its report: the report arrives whole with the stop from agent_wait, and agent_read has the agent with it. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
+agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent waits for its next tool boundary and cuts nothing; with `interrupt: true` it cuts the call or the command in flight and the agent goes on with your message; to a stopped agent it is a new turn. Its answer says which of the three happened (`delivery`). agent_rename gives an agent another name (its session and history stay put; a name another agent has is refused, so you learn it instead of guessing a suffix). agent_list shows every agent as one short line — state, provider and model, spend, context used, what it is doing now, and the first line of where it ended — never its report: the report arrives whole with the stop from agent_wait, and agent_read has the agent with it. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
 
 MODES (`mode`)
 auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
@@ -517,8 +517,13 @@ async fn call_tool(
             let request = Request::Send {
                 name: required(&args, "name")?,
                 message: required(&args, "message")?,
+                interrupt: args.get("interrupt").and_then(Value::as_bool).unwrap_or(false),
             };
-            ack(paths, request).await
+            match host::request(paths, &request).await? {
+                Response::Sent { delivery } => Ok(sent_answer(delivery)),
+                Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
+                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+            }
         }
         "agent_stop" => {
             let request = Request::Stop {
@@ -547,6 +552,28 @@ async fn ack(paths: &RuntimePaths, request: Request) -> Result<String> {
         Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
         other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
     }
+}
+
+/// What `agent_send` answers: where the message went, in the caller's words.
+///
+/// The three outcomes are three different promises, and a bare «ok» hid which
+/// one it was: a message that waits for a tool boundary is read later, one that
+/// interrupts cuts what runs now, and a stopped agent starts again with it. A
+/// caller that cannot tell them apart reports work it never gave.
+fn sent_answer(delivery: SendDelivery) -> String {
+    let detail = match delivery {
+        SendDelivery::BetweenTools => {
+            "The agent is working: the message waits for its next tool boundary. Nothing it is \
+             running was cut."
+        }
+        SendDelivery::Interrupted => {
+            "The call or command in flight was cut, as asked; the agent goes on with this message."
+        }
+        SendDelivery::NewTurn => {
+            "The agent was not in a turn: a new turn starts with this message, on the same session."
+        }
+    };
+    json!({ "delivery": delivery.as_str(), "detail": detail }).to_string()
 }
 
 fn required(args: &Value, key: &str) -> Result<String> {
@@ -641,12 +668,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_send",
-            "description": "Write to an agent: a steer it reads at its next step if it is working, or a new turn if it stopped (this is how context_full, error, stopped and crashed agents continue).",
+            "description": "Write to an agent and learn where the message went (`delivery`): `between_tools` — it is working and reads this at its next tool boundary, with nothing in flight cut; `interrupted` — you asked, so the call or the command running now was cut and the agent goes on with your message; `new_turn` — it was not working (stopped, error, context_full, finished) and a new turn starts with this on the same session. Leave `interrupt` out unless the work really must change now: a message is a change of what comes next, not a reason to kill the command that is running.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "message": {"type": "string"}
+                    "message": {"type": "string"},
+                    "interrupt": {"type": "boolean", "description": "Cut the provider call or the command running right now and go on with this message. Default false: the message waits for the next tool boundary and nothing is cut."}
                 },
                 "required": ["name", "message"]
             }

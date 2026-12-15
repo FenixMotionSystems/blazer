@@ -129,6 +129,9 @@ pub enum AgentsCommand {
     Send {
         name: String,
         message: String,
+        /// Cut the call or the command in flight instead of waiting for the
+        /// agent's next tool boundary.
+        interrupt: bool,
     },
     Stop {
         name: String,
@@ -466,9 +469,26 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
             let message = args.get(2).ok_or_else(|| ParseError {
                 message: "`blazer agents send` necesita un mensaje.".into(),
             })?;
+            let mut interrupt = false;
+            for arg in &args[3..] {
+                match *arg {
+                    // The message waits for the agent's next tool boundary; this
+                    // is the order that cuts what is running now.
+                    "--interrupt" => interrupt = true,
+                    other => {
+                        return Err(ParseError {
+                            message: format!(
+                                "No conozco la opción «{other}» de `agents send` (está \
+                                 `--interrupt`)."
+                            ),
+                        })
+                    }
+                }
+            }
             Ok(Cli::Agents(AgentsCommand::Send {
                 name: (*name).to_string(),
                 message: (*message).to_string(),
+                interrupt,
             }))
         }
         "stop" => {

@@ -2664,9 +2664,18 @@ impl Agent {
                         Some(HostMessage::Steer { text }) => {
                             // A steer with words is a change of direction: the
                             // turn goes on with it. An empty one is the web's
-                            // «send now», which stops the call.
+                            // «send now» — or a launcher's interruption of a
+                            // headless agent — which stops the wait, and the
+                            // message that goes with it comes out of the
+                            // injection box at the top of the next iteration.
+                            //
+                            // The turn's own token is NOT tripped here: this
+                            // is `self.cancel`, the lifetime of the whole run,
+                            // and cancelling it ended the turn silently — the
+                            // provider call that followed aborted before it
+                            // began, the agent read as «finished» with an empty
+                            // report and the words nobody ever read (lote 232).
                             self.steer_pending = Some(text);
-                            self.cancel.cancel();
                             break Ok(ToolApprovalDecision::Stopped);
                         }
                         Some(_) => {}
@@ -10696,6 +10705,72 @@ mod host_reminder_tests {
             "human reminders must not be reduced to text-only runtime context"
         );
         assert_eq!(agent.steer_pending.as_deref(), Some("cambia de plan"));
+    }
+
+    // Lote 232: a steer that lands while the agent waits for a permission is a
+    // change of direction, not the end of the run. It used to trip `self.cancel`
+    // — the token of the whole run — so the provider call that followed aborted
+    // before it began: the turn died with the words nobody ever read and the
+    // agent sat there, reported as finished-with-nothing.
+    #[tokio::test]
+    async fn a_steer_while_waiting_for_a_permission_does_not_kill_the_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("steer-while-waiting-test".into())
+            .permission_mode(PermissionMode::Ask)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let waiting = tokio::spawn(async move {
+            let mut agent = agent;
+            let decision = agent
+                .wait_for_tool_approval("tool-1", "bash", false)
+                .await
+                .expect("the wait answers");
+            (
+                decision,
+                agent.cancel.is_cancelled(),
+                agent.steer_pending.clone(),
+            )
+        });
+
+        // It parks on the host channel with nothing to answer yet; the steer is
+        // what wakes it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        host_tx
+            .send(HostMessage::Steer {
+                text: "cambia de plan".into(),
+            })
+            .unwrap();
+
+        let (decision, run_cancelled, steer) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            waiting,
+        )
+        .await
+        .expect("the wait must not hang on a steer")
+        .expect("the task answers");
+
+        assert!(
+            matches!(decision, ToolApprovalDecision::Stopped),
+            "the call does not run: the wait saw the steer"
+        );
+        assert_eq!(
+            steer.as_deref(),
+            Some("cambia de plan"),
+            "the words are kept for the turn to read"
+        );
+        assert!(
+            !run_cancelled,
+            "a steer is a change of direction, not the end of the run"
+        );
     }
 
     // 2026-10-26: `/mode yolo` typed while a turn ran only relabelled the TUI.

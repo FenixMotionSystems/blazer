@@ -267,9 +267,19 @@ pub enum Request {
         #[serde(default)]
         answer: Option<String>,
     },
+    /// Write to an agent.
+    ///
+    /// By default the words wait for the boundary between two tools: the model
+    /// reads them without anything in flight being cut, which is what a
+    /// reminder or a peer message does. `interrupt` asks for the other thing —
+    /// the call or the command running now is cut and the agent goes on with
+    /// the message — and is the launcher's explicit choice, never guessed from
+    /// the wording.
     Send {
         name: String,
         message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupt: bool,
     },
     Stop {
         name: String,
@@ -316,12 +326,43 @@ pub enum Request {
     },
 }
 
+/// What became of a `Send`, in the words the caller reads back.
+///
+/// A caller that asked for something has to know what it got: a message read
+/// between two tools, one that cut what was in flight, or a new turn because
+/// the agent was not working. The three are different promises, and guessing
+/// from «ok» meant a message that never reached the model looked delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendDelivery {
+    /// Waiting for the agent's next boundary: read between two tools, with
+    /// nothing in flight cut.
+    BetweenTools,
+    /// The call or the command in flight was cut on purpose; the agent goes on
+    /// with the message.
+    Interrupted,
+    /// The agent was not in a turn: a new turn starts with the message.
+    NewTurn,
+}
+
+impl SendDelivery {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::BetweenTools => "between_tools",
+            Self::Interrupted => "interrupted",
+            Self::NewTurn => "new_turn",
+        }
+    }
+}
+
 /// What the host answers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Ok,
     Ack,
+    /// A `Send` was taken. `delivery` says where the message is now.
+    Sent { delivery: SendDelivery },
     Started {
         name: String,
         session_id: String,
@@ -946,8 +987,17 @@ mod tests {
                 Request::Send {
                     name: "agente-1".into(),
                     message: "hola".into(),
+                    interrupt: false,
                 },
                 r#"{"type":"send","name":"agente-1","message":"hola"}"#,
+            ),
+            (
+                Request::Send {
+                    name: "agente-1".into(),
+                    message: "para ya".into(),
+                    interrupt: true,
+                },
+                r#"{"type":"send","name":"agente-1","message":"para ya","interrupt":true}"#,
             ),
             (
                 Request::Stop {
@@ -978,6 +1028,12 @@ mod tests {
         let responses: Vec<(Response, String)> = vec![
             (Response::Ok, r#"{"type":"ok"}"#.into()),
             (Response::Ack, r#"{"type":"ack"}"#.into()),
+            (
+                Response::Sent {
+                    delivery: SendDelivery::BetweenTools,
+                },
+                r#"{"type":"sent","delivery":"between_tools"}"#.into(),
+            ),
             (
                 Response::Started {
                     name: "agente-1".into(),

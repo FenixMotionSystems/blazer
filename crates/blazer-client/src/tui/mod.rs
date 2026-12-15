@@ -2456,16 +2456,34 @@ impl App {
                 && !raw.is_empty()
                 && resolve_command_token(first_token).is_none()
             {
+                // What the person typed is a message, which the host reads
+                // between two tools — the same as typing into a session of this
+                // TUI, and for the same reason: writing to an agent is not a
+                // reason to kill the command it is running. `!steer` is the
+                // order that asks for the interruption, the fallback the
+                // keybind already documents for terminals that cannot send it.
+                let asked_to_steer = {
+                    let lower = raw.to_lowercase();
+                    lower == "!steer"
+                        || lower.starts_with("!steer ")
+                        || lower.starts_with("!steer\n")
+                };
+                let message = if asked_to_steer {
+                    strip_type_prefix(&raw)
+                } else {
+                    raw.clone()
+                };
                 let request = crate::agents_proto::Request::Send {
                     name: agent.clone(),
-                    message: raw.clone(),
+                    message: message.clone(),
+                    interrupt: asked_to_steer,
                 };
                 match crate::host::request(&crate::host::RuntimePaths::default_runtime(), &request)
                     .await
                 {
-                    Ok(crate::agents_proto::Response::Ack)
-                    | Ok(crate::agents_proto::Response::Ok) => {
-                        self.push_user_message(raw.clone());
+                    Ok(crate::agents_proto::Response::Sent { .. })
+                    | Ok(crate::agents_proto::Response::Ack) => {
+                        self.push_user_message(message);
                         if let Some(s) = self.active_session_mut() {
                             Self::remember_input(s, &raw);
                             s.input.clear();
