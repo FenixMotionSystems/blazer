@@ -1071,6 +1071,13 @@ impl LlmProvider for OpenAiResponsesClient {
         // What this MODEL's own variant adds; merged before the raw layers,
         // which only fill what is still absent (llm::merge_extra_body).
         let variant_body = self.config.variant.as_ref().and_then(|v| v.body.clone());
+        // The variant's system text, resolved once against this request's
+        // prompt so the `instructions` below carry it exactly once — at the
+        // end, behind a blank line (see `variants::prompt_for_binding`).
+        let variant_system = crate::variants::prompt_for_binding(
+            self.config.variant.as_ref(),
+            &input.system,
+        );
         let extra_headers = self.config.extra_headers.clone();
         let stream_limits = self.config.stream_limits;
         // See llm::opencode_session_header — per-request, because the provider
@@ -1165,8 +1172,13 @@ impl LlmProvider for OpenAiResponsesClient {
             ) {
                 body["prompt_cache_options"] = json!({ "comparison_response_id": id });
             }
-            if !input.system.trim().is_empty() {
-                body["instructions"] = json!(input.system);
+            // `instructions` carries the final system prompt: the request's
+            // own, with the variant's text appended when there is one. An
+            // empty prompt with a variant text still gets instructions.
+            if let Some(instructions) =
+                variant_system.or_else(|| (!input.system.trim().is_empty()).then(|| input.system.clone()))
+            {
+                body["instructions"] = json!(instructions);
             }
             if let Some(max) = max_tokens {
                 if accepts_max_output_tokens(subscription) {

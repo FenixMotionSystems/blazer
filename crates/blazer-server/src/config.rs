@@ -3009,6 +3009,76 @@ lora = [{ id = 0, scale = 1.0 }]
         );
     }
 
+    /// A text-only variant (`prompt`, no body) loads from the TOML and travels
+    /// in the binding, so the request carries its system text: the real model
+    /// id, and the sentence that tells it it hears.
+    #[test]
+    fn a_text_only_variant_loads_and_travels_in_the_binding() {
+        let config: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://127.0.0.1:8081"
+provider = "llamacpp"
+context_size = 16384
+models = ["hearing-model"]
+
+[model_variants."hearing-model+ear"]
+model = "hearing-model"
+prompt = "You receive audio attachments."
+"#,
+        )
+        .unwrap();
+        let mut config = config;
+        config.model_name = Some("hearing-model+ear".to_string());
+
+        let provider = config.to_provider_config_for("local");
+        assert_eq!(provider.model_name.as_deref(), Some("hearing-model"));
+        let variant = provider.variant.expect("the variant travels");
+        assert_eq!(variant.id, "hearing-model+ear");
+        assert_eq!(variant.prompt.as_deref(), Some("You receive audio attachments."));
+        assert_eq!(variant.body, None);
+    }
+
+    /// The case the field exists for: a model that admits audio, picked under
+    /// a variant's own name. The variant inherits the base model's declared
+    /// input modalities — audio support, and the picker's capability row —
+    /// because every lookup runs on the real model.
+    #[test]
+    fn a_variant_inherits_audio_from_the_model_it_points_at() {
+        let mut config = lora_provider("qwen4-35b-a3b+lora");
+        config.models = vec!["qwen4-35b-a3b".to_string()];
+        config.model_input_modalities = BTreeMap::from([(
+            "qwen4-35b-a3b".to_string(),
+            vec!["text".to_string(), "audio".to_string()],
+        )]);
+
+        assert!(
+            config.audio_supported_for_active_model(),
+            "the variant hears because its model does"
+        );
+        assert!(
+            !config.video_supported_for_active_model(),
+            "and nothing the model does not declare leaks in"
+        );
+        let provider = config.to_provider_config_for("local");
+        assert!(provider.audio_supported, "the request knows it hears");
+
+        let caps = config.model_capabilities();
+        assert_eq!(
+            caps.get("qwen4-35b-a3b+lora").map(Vec::as_slice),
+            Some(["audio".to_string()].as_slice()),
+            "the picker shows the variant with the audio it inherits: {caps:?}"
+        );
+
+        // The base model itself keeps hearing; a text model under a variant
+        // of a text model does not gain audio it never declared.
+        let mut plain = lora_provider("qwen4-35b-a3b");
+        plain.model_input_modalities = BTreeMap::from([(
+            "qwen4-35b-a3b".to_string(),
+            vec!["text".to_string()],
+        )]);
+        assert!(!plain.audio_supported_for_active_model());
+    }
+
     /// A hand-written block that names a key Blazer writes itself is refused at
     /// load, with the key in the message: silence would leave the person with a
     /// file that says something Blazer will not do.
