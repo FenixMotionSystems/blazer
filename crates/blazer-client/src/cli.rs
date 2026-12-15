@@ -1019,12 +1019,21 @@ pub fn command_help(topic: &str) -> String {
             ],
         ),
         "agents send" => (
-            "blazer agents send <nombre> \"<mensaje>\"",
-            "Escribe a un agente como si fueras su persona.",
+            "blazer agents send <nombre> \"<mensaje>\" [opciones]",
+            "Escribe a un agente como si fueras su persona: lo lee entre dos herramientas, y con \
+             --interrupt cortas lo que está haciendo.",
             "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
                 ("<mensaje>", "Lo que le dices, entre comillas."),
+                (
+                    "--interrupt",
+                    "Corta la llamada o el comando en curso y sigue con el mensaje.",
+                ),
+                (
+                    "--mode <modo>",
+                    "El modo de permisos desde ahora: ask, edit, auto, yolo, plan.",
+                ),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
