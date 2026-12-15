@@ -9117,7 +9117,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_that_lands_on_a_fresh_permission_starts_a_turn_and_never_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("marker.txt");
         let call = tool_call_with_cwd(
             "bash",
             serde_json::json!({ "command": "sleep 2; echo hola > marker.txt" }),
@@ -9128,7 +9127,6 @@ mod tests {
             text("atendido el aviso"),
             text("y otra vez"),
         ]);
-        let _ = marker;
         let host = host_with(dir.path());
         let mut launch = spec(dir.path(), "lanza la orden");
         // `ask`: every command waits for the person, which is the window the
