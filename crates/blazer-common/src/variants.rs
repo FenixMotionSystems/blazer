@@ -12,9 +12,19 @@
 //!     "model": "qwen4-35b-a3b",
 //!     "label": "Qwen4 + LoRA Blazer",
 //!     "body": { "lora": [{ "id": 0, "scale": 1.0 }] }
+//!   },
+//!   "qwen4-35b-a3b+oido": {
+//!     "model": "qwen4-35b-a3b",
+//!     "label": "Qwen4 + ear",
+//!     "prompt": "You receive audio attachments. Transcribe what you hear."
 //!   }
 //! }
 //! ```
+//!
+//! A variant may also carry `prompt`: one piece of system text, appended to
+//! the end of the request's system prompt in every wire format. That is the
+//! second case — a model that already hears picked under a name of its own,
+//! whose only difference is the sentence that says so. See [`prompt_for`].
 //!
 //! Three rules live here and nowhere else:
 //!
@@ -34,10 +44,12 @@ use crate::sampling::ModelSampling;
 /// One `modelVariants` entry.
 ///
 /// `model` is the id the request sends; `label` is what the pickers show;
-/// `body` is merged into the request body of that model only. The one
-/// per-model thing a variant may answer differently from the model it points
-/// at is its sampling — the numbers that make a weight worth comparing are not
-/// the numbers of the weight it was trained from.
+/// `body` is merged into the request body of that model only; `prompt` is
+/// appended to the end of the request's system prompt (see [`prompt_for`]).
+/// The one per-model thing a variant may answer differently from the model it
+/// points at besides its label is its sampling — the numbers that make a
+/// weight worth comparing are not the numbers of the weight it was trained
+/// from.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelVariant {
@@ -51,6 +63,13 @@ pub struct ModelVariant {
     /// Sent verbatim, except for the keys Blazer manages (see [`validate`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
+    /// System text this variant adds, verbatim, at the END of the request's
+    /// system prompt — behind a blank line, or alone when the request carries
+    /// none. Applied per request at build time (see [`prompt_for`]): never in
+    /// the stored history, never twice. Absent or blank means the request is
+    /// exactly as it was without the variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     /// Sampling this variant overrides, knob by knob, over the model's own
     /// block. Empty means "the model's numbers, unchanged".
     #[serde(
@@ -63,11 +82,12 @@ pub struct ModelVariant {
 
 /// What the request path needs from a variant that has been picked: the name
 /// it was picked by (it keys the llama-server slot, because a different weight
-/// is a different KV state) and the fields its body adds.
+/// is a different KV state), the fields its body adds, and its system text.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VariantBinding {
     pub id: String,
     pub body: Option<serde_json::Value>,
+    pub prompt: Option<String>,
 }
 
 impl VariantBinding {
@@ -75,7 +95,64 @@ impl VariantBinding {
         Self {
             id: id.into(),
             body,
+            prompt: None,
         }
+    }
+
+    /// The binding of a variant picked by `id`, with its body and its text.
+    pub fn with_prompt(
+        id: impl Into<String>,
+        body: Option<serde_json::Value>,
+        prompt: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            body,
+            prompt,
+        }
+    }
+}
+
+/// The system prompt a request goes out with, when `model` is a variant that
+/// carries text: the prompt the request already has, with the variant's text
+/// appended at the end, behind a blank line. `None` when nothing changes —
+/// the model is no variant, the variant has no text (or only whitespace), so
+/// the caller sends exactly what it sent before this field existed, byte for
+/// byte, which is what keeps the shared prompt prefix cacheable.
+///
+/// One function for the three wire formats, so Chat Completions, Anthropic
+/// and Responses cannot drift apart on it. Applied while the request is being
+/// built, never to the stored history: switching models mid-conversation adds
+/// or removes the text on the next request, once, and the same text always
+/// lands in the same place.
+pub fn prompt_for(
+    variants: &BTreeMap<String, ModelVariant>,
+    model: &str,
+    system: &str,
+) -> Option<String> {
+    let text = variants
+        .get(model)?
+        .prompt
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())?;
+    if system.is_empty() {
+        Some(text.to_string())
+    } else {
+        Some(format!("{system}\n\n{text}"))
+    }
+}
+
+/// The same question, answered from a binding — the request path carries the
+/// picked variant, not the provider's whole block, so the clients ask here.
+pub fn prompt_for_binding(binding: Option<&VariantBinding>, system: &str) -> Option<String> {
+    let text = binding?
+        .prompt
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())?;
+    if system.is_empty() {
+        Some(text.to_string())
+    } else {
+        Some(format!("{system}\n\n{text}"))
     }
 }
 
@@ -132,9 +209,9 @@ pub fn sampling_for<'a>(
 
 /// The binding a request runs with, when `model` is a variant.
 pub fn binding(variants: &BTreeMap<String, ModelVariant>, model: &str) -> Option<VariantBinding> {
-    variants
-        .get(model)
-        .map(|variant| VariantBinding::new(model, variant.body.clone()))
+    variants.get(model).map(|variant| {
+        VariantBinding::with_prompt(model, variant.body.clone(), variant.prompt.clone())
+    })
 }
 
 /// Why one variant is not usable, if it is not.
@@ -283,6 +360,73 @@ mod tests {
         assert_eq!(variant.label.as_deref(), Some("Qwen4 + LoRA Blazer"));
         assert_eq!(variant.body.as_ref().unwrap()["lora"][0]["scale"], 1.0);
         assert!(variant.model_sampling.is_empty());
+    }
+
+    /// A variant may also carry a line of system text — the case a model that
+    /// hears is picked under another name: nothing about the weights changes,
+    /// only the sentence that tells it it hears. The block reads it in both
+    /// spellings and round-trips it, like every other key.
+    #[test]
+    fn the_block_carries_an_optional_system_text() {
+        let block = variants(
+            r#"{"con-oido": {"model": "m", "prompt": "You receive audio. Transcribe it and answer. "}}"#,
+        );
+        let variant = block.get("con-oido").expect("the variant");
+        assert_eq!(
+            variant.prompt.as_deref(),
+            Some("You receive audio. Transcribe it and answer. ")
+        );
+        let snake = variants(
+            r#"{"con-oido": {"model": "m", "prompt": "You receive audio. Transcribe it and answer. "}}"#,
+        );
+        assert_eq!(block, snake);
+
+        let text = r#"{"con-oido":{"model":"m","prompt":"You receive audio. Transcribe it and answer. "}}"#;
+        let block = variants(text);
+        let again = serde_json::to_string(&block).expect("serializes");
+        assert_eq!(variants(&again), block, "{again}");
+
+        // Absent on an ordinary variant: no text, and nothing to serialize.
+        assert_eq!(lora()["qwen4-35b-a3b+lora"].prompt, None);
+    }
+
+    /// A block that only adds system text, with no body, is still a variant.
+    #[test]
+    fn a_text_only_variant_is_a_variant() {
+        let block = variants(r#"{"con-oido": {"model": "m", "prompt": "You hear audio."}}"#);
+        assert!(validate("local", &models(&["m"]), &block).is_ok());
+        assert!(is_variant(&block, "con-oido"));
+        assert_eq!(base_model(&block, "con-oido"), "m");
+        let picked = binding(&block, "con-oido").expect("a binding");
+        assert_eq!(picked.id, "con-oido");
+        assert_eq!(picked.body, None);
+    }
+
+    /// The one place the variant's text meets the request's system prompt:
+    /// appended at the end, behind a blank line, and only here — additive and
+    /// idempotent in the sense the wire needs: no variant, no text, or a blank
+    /// text leaves the system prompt exactly as it was.
+    #[test]
+    fn the_text_is_appended_once_to_the_end_of_the_system_prompt() {
+        let block = variants(
+            r#"{"con-oido": {"model": "m", "prompt": "You receive audio."},
+                "vacio": {"model": "m", "prompt": "   "}}"#,
+        );
+
+        let with_text = prompt_for(&block, "con-oido", "You are helpful.").expect("text");
+        assert_eq!(with_text, "You are helpful.\n\nYou receive audio.");
+
+        // No system prompt yet: the text alone becomes it.
+        assert_eq!(
+            prompt_for(&block, "con-oido", "").as_deref(),
+            Some("You receive audio.")
+        );
+        // A blank variant text, an ordinary model and an unknown id all leave
+        // the prompt untouched.
+        assert_eq!(prompt_for(&block, "vacio", "You are helpful."), None);
+        assert_eq!(prompt_for(&block, "m", "You are helpful."), None);
+        assert_eq!(prompt_for(&block, "nadie", "You are helpful."), None);
+        assert_eq!(prompt_for(&block, "m", ""), None);
     }
 
     /// `providers.json` is camelCase and the TOML is snake_case; the block reads

@@ -1558,6 +1558,36 @@ mod tests {
         );
     }
 
+    /// A text-only variant (`prompt`, no body) lands through the desk too and
+    /// reads back: the block is written whole, so the new field needs no new
+    /// plumbing — it is pinned here so the shape stays written and readable.
+    #[tokio::test]
+    async fn a_text_only_variant_lands_through_the_desk_and_reads_back() {
+        let home = home();
+        home.desk()
+            .apply(&change(
+                "providers.local.model_variants.qwen4-35b-a3b+ear",
+                json!({
+                    "model": "qwen4-35b-a3b",
+                    "label": "Con oído",
+                    "prompt": "You receive audio attachments."
+                }),
+            ))
+            .await
+            .expect("a variant that only adds system text is a variant");
+        let file = home.providers_json();
+        let variant = &file["providers"][0]["modelVariants"]["qwen4-35b-a3b+ear"];
+        assert_eq!(variant["model"], "qwen4-35b-a3b");
+        assert_eq!(variant["label"], "Con oído");
+        assert_eq!(variant["prompt"], "You receive audio attachments.");
+
+        // And it reads back as a variant: listed, pointing at its model.
+        let entries = home.desk().entries().await.expect("the desk answers");
+        assert!(entries.iter().any(|entry| {
+            entry.key == "providers.local.model_variants.qwen4-35b-a3b+ear"
+        }));
+    }
+
     /// A sampling block is a block: a knob the type cannot hold is refused before
     /// anything is opened, and the preview shows the lines the file would gain so
     /// the person says yes to what they can see.

@@ -1711,15 +1711,32 @@ fn accepts_input(entry: &DirectProviderCatalogEntry, model: Option<&str>, modali
 /// provider's own `/models` said, stored by whoever refreshed it), and only
 /// then the provider-wide `input_modalities`. A per-model answer always beats a
 /// provider-wide one.
+///
+/// A variant inherits from the model it points at: what is declared for the
+/// base model answers for the variant's own name too, so a picker and a turn
+/// see the same modalities whichever name was picked.
 pub fn declared_input_modalities<'a>(
     entry: Option<&'a DirectProviderCatalogEntry>,
     declared: Option<&'a std::collections::BTreeMap<String, Vec<String>>>,
     model: Option<&str>,
 ) -> Option<&'a Vec<String>> {
     let per_model = model.and_then(|name| {
-        entry
-            .and_then(|entry| entry.model_input_modalities.get(name))
-            .or_else(|| declared.and_then(|declared| declared.get(name)))
+        let lookup = |entry: Option<&'a DirectProviderCatalogEntry>,
+                      declared: Option<&'a std::collections::BTreeMap<String, Vec<String>>>,
+                      name: &str| {
+            entry
+                .and_then(|entry| entry.model_input_modalities.get(name))
+                .or_else(|| declared.and_then(|declared| declared.get(name)))
+        };
+        lookup(entry, declared, name).or_else(|| {
+            let base = entry.and_then(|entry| {
+                Some(crate::variants::base_model(&entry.model_variants, name))
+            });
+            match base {
+                Some(base) if base != name => lookup(entry, declared, base),
+                _ => None,
+            }
+        })
     });
     per_model.or_else(|| entry.and_then(|entry| entry.input_modalities.as_ref()))
 }
@@ -1735,27 +1752,35 @@ pub fn model_capabilities(
     declared: Option<&DeclaredModelFacts>,
     model: &str,
 ) -> Vec<String> {
+    // A variant inherits the per-model facts of the model it points at, the
+    // way `declared_input_modalities` already inherits its input list: what
+    // the base declares answers for the variant's own name in the picker.
+    let base = entry
+        .map(|entry| crate::variants::base_model(&entry.model_variants, model))
+        .unwrap_or(model);
+    // One per-model lookup, variant-aware: the model's own entry when a map
+    // names it, else the entry of the model it points at.
+    let lookup = |map: Option<&std::collections::BTreeMap<String, bool>>| {
+        map.and_then(|map| {
+            map.get(model)
+                .or_else(|| (base != model).then(|| map.get(base)).flatten())
+        })
+        .copied()
+        .unwrap_or(false)
+    };
+    let flag = |map: Option<&std::collections::BTreeMap<String, bool>>| lookup(map);
     let inputs = declared_input_modalities(
         entry,
         declared.map(|facts| &facts.model_input_modalities),
         Some(model),
     );
-    let flag = |map: Option<&std::collections::BTreeMap<String, bool>>| {
-        map.and_then(|map| map.get(model)).copied().unwrap_or(false)
-    };
     capabilities_from(
         inputs,
-        entry
-            .and_then(|entry| entry.model_vision_support.get(model).copied())
-            .unwrap_or(false)
+        lookup(entry.map(|entry| &entry.model_vision_support))
             || flag(declared.map(|facts| &facts.model_vision_support)),
-        entry
-            .and_then(|entry| entry.model_tool_call.get(model).copied())
-            .unwrap_or(false)
+        lookup(entry.map(|entry| &entry.model_tool_call))
             || flag(declared.map(|facts| &facts.model_tool_call)),
-        entry
-            .and_then(|entry| entry.model_reasoning_support.get(model).copied())
-            .unwrap_or(false)
+        lookup(entry.map(|entry| &entry.model_reasoning_support))
             || flag(declared.map(|facts| &facts.model_reasoning_support)),
     )
 }
@@ -1799,6 +1824,8 @@ pub fn capabilities_from(
 /// input list. `None` when nothing declares it — the caller then keeps its
 /// default and the first refusal from the provider settles it.
 pub fn declared_vision(entry: &DirectProviderCatalogEntry, model: Option<&str>) -> Option<bool> {
+    // A variant's vision is its model's, like every other per-model fact.
+    let model = model.map(|name| crate::variants::base_model(&entry.model_variants, name));
     let model_entry = model.and_then(|name| entry.model_vision_support.get(name).copied());
     let model_inputs = model
         .and_then(|name| entry.model_input_modalities.get(name))
@@ -4270,13 +4297,18 @@ impl OpenAiCompatClient {
                             .ok()
                             .map(ChatCompletionRequestMessage::User)
                     } else {
-                        // Multimodal: text + image parts
+                        // Multimodal: text + image parts. Nothing typed is no
+                        // text part, not an empty one: a voice note is the
+                        // whole message.
                         let mut parts: Vec<ChatCompletionRequestUserMessageContentPart> =
-                            vec![ChatCompletionRequestUserMessageContentPart::Text(
+                            Vec::new();
+                        if !msg.content.is_empty() {
+                            parts.push(ChatCompletionRequestUserMessageContentPart::Text(
                                 ChatCompletionRequestMessageContentPartText {
                                     text: msg.content.clone(),
                                 },
-                            )];
+                            ));
+                        }
                         for img in &msg.images {
                             if let Some(kind) = MediaKind::of(&img.mime_type) {
                                 parts.push(media_part(img, kind, media, &mut media_parts));
@@ -4706,6 +4738,15 @@ impl LlmProvider for OpenAiCompatClient {
         let (tx, rx) = mpsc::channel(64);
 
         let model = self.model();
+        // The variant's own system text, when the picked model is a variant
+        // that carries one: appended to this request's system prompt at build
+        // time (see `variants::prompt_for_binding`), never stored, never
+        // twice. Without one the prompt — and the whole body — is unchanged.
+        if let Some(system) =
+            crate::variants::prompt_for_binding(self.config.variant.as_ref(), &input.system)
+        {
+            input.system = system;
+        }
         // Bound the body before anything is encoded: images that do not fit
         // become notes, and the text conversation is never touched.
         input.apply_image_request_limits();
@@ -7094,6 +7135,14 @@ impl LlmProvider for AnthropicCompatClient {
         // raw layers: per model is more specific than per provider, and the
         // guarded merge keeps Blazer's own keys out of both.
         let variant_body = self.config.variant.as_ref().and_then(|v| v.body.clone());
+        // The variant's system text, resolved against this request's prompt
+        // before the spawn: appended at the end, behind a blank line, and
+        // only here (see `variants::prompt_for_binding`). `None` leaves the
+        // prompt exactly as it was; an empty prompt still gets a `system`.
+        let variant_system = crate::variants::prompt_for_binding(
+            self.config.variant.as_ref(),
+            &input.system,
+        );
         let extra_headers = self.config.extra_headers.clone();
         let stream_limits = self.config.stream_limits;
         // See opencode_session_header — per-request, never off the shared config.
@@ -7154,10 +7203,16 @@ impl LlmProvider for AnthropicCompatClient {
         tokio::spawn(async move {
             let start = Instant::now();
 
-            let system = if input.system.trim().is_empty() {
+            // The variant's system text rides the `system` field like any
+            // other: appended here, at build time, so the text, the cache
+            // control and the tools below all see the final prompt. An empty
+            // prompt with a variant text still gets a `system` — the text
+            // alone.
+            let system_text = variant_system.unwrap_or_else(|| input.system.clone());
+            let system = if system_text.trim().is_empty() {
                 None
             } else {
-                Some(input.system.as_str())
+                Some(system_text.as_str())
             };
 
             let messages: Vec<AnthropicMessage> = input
@@ -10908,6 +10963,148 @@ mod native_tool_tests {
         assert_eq!(body["lora"][0]["scale"], 1.0, "body: {body}");
     }
 
+    /// The variant's system text rides the Chat Completions system message:
+    /// appended once, at the end, behind a blank line — and the stored input
+    /// is untouched, so the next request (with the plain model chosen) sends
+    /// the prompt without it.
+    #[tokio::test]
+    async fn a_variant_prompt_is_appended_once_to_the_system_message() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let mut config = test_config(base_url);
+        config.model_name = Some("hearing-model".into());
+        config.variant = Some(crate::variants::VariantBinding::with_prompt(
+            "hearing-model+ear",
+            None,
+            Some("You receive audio. Transcribe it and answer.".into()),
+        ));
+        let client = OpenAiCompatClient::new(config);
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["messages"][0]["role"], "system", "body: {body}");
+        assert_eq!(
+            body["messages"][0]["content"],
+            "sys\n\nYou receive audio. Transcribe it and answer.",
+            "body: {body}"
+        );
+        assert_eq!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .matches("You receive audio.")
+                .count(),
+            1,
+            "the text appears once: {body}"
+        );
+    }
+
+    /// With no system prompt of its own, a variant's text still reaches the
+    /// model: it becomes the system message rather than vanishing.
+    #[tokio::test]
+    async fn a_variant_prompt_alone_becomes_the_system_message() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let mut config = test_config(base_url);
+        config.model_name = Some("hearing-model".into());
+        config.variant = Some(crate::variants::VariantBinding::with_prompt(
+            "hearing-model+ear",
+            None,
+            Some("You receive audio.".into()),
+        ));
+        let client = OpenAiCompatClient::new(config);
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["messages"][0]["role"], "system", "body: {body}");
+        assert_eq!(body["messages"][0]["content"], "You receive audio.", "body: {body}");
+    }
+
+    /// A blank variant text, or no variant at all, leaves the request byte for
+    /// byte as it was: the same system message, no extra message invented.
+    #[tokio::test]
+    async fn a_blank_variant_prompt_leaves_the_request_untouched() {
+        for prompt in [Some("   ".to_string()), None] {
+            let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+            let input = ChatInput {
+                system: "sys".into(),
+                messages: vec![ChatMessage::text("user", "hi")],
+                ..Default::default()
+            };
+            let mut config = test_config(base_url);
+            config.model_name = Some("hearing-model".into());
+            config.variant = Some(crate::variants::VariantBinding::with_prompt(
+                "hearing-model+ear",
+                None,
+                prompt,
+            ));
+            let client = OpenAiCompatClient::new(config);
+            let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+            let body = captured_body(server).await;
+            assert_eq!(body["messages"][0]["content"], "sys", "body: {body}");
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2, "body: {body}");
+        }
+    }
+
+    /// The variant's system text rides Anthropic's `system` field, appended
+    /// once at the end — the same sentence, the same place, as Chat Completions.
+    #[tokio::test]
+    async fn a_variant_prompt_is_appended_once_to_the_anthropic_system() {
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let mut config = test_config(base_url);
+        config.model_name = Some("hearing-model".into());
+        config.variant = Some(crate::variants::VariantBinding::with_prompt(
+            "hearing-model+ear",
+            None,
+            Some("You receive audio.".into()),
+        ));
+        let client = AnthropicCompatClient::new(config);
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        // Anthropic wraps `system` in a cache-control text block; the text
+        // inside is the final prompt, variant text appended once at the end.
+        assert_eq!(
+            body["system"][0]["text"], "sys\n\nYou receive audio.",
+            "body: {body}"
+        );
+    }
+
+    /// An empty Anthropic prompt with a variant text still gets a `system`.
+    #[tokio::test]
+    async fn a_variant_prompt_alone_becomes_the_anthropic_system() {
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let mut config = test_config(base_url);
+        config.model_name = Some("hearing-model".into());
+        config.variant = Some(crate::variants::VariantBinding::with_prompt(
+            "hearing-model+ear",
+            None,
+            Some("You receive audio.".into()),
+        ));
+        let client = AnthropicCompatClient::new(config);
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["system"][0]["text"], "You receive audio.", "body: {body}");
+    }
+
     /// The variant's body is the model's own, and a managed key in it never
     /// reaches the wire — even a hand-built config, past the loader that would
     /// have refused it: the guarded merge drops it like any raw layer.
@@ -11828,6 +12025,48 @@ mod direct_provider_config_tests {
         assert!(!unknown.audio_supported && !unknown.video_supported);
     }
 
+    /// The case `prompt` exists for, on the direct (TUI) path: a model that
+    /// admits audio picked under a variant's own name inherits the base
+    /// model's declared modalities, and the binding carries the variant's
+    /// text to the request.
+    #[test]
+    fn a_variant_inherits_audio_on_the_direct_path() {
+        let mut source = entry("local");
+        source.models = vec!["hearing-model".to_string()];
+        source.default_model = Some("hearing-model".to_string());
+        source.model_input_modalities = BTreeMap::from([(
+            "hearing-model".to_string(),
+            vec!["text".to_string(), "audio".to_string()],
+        )]);
+        source.model_variants = BTreeMap::from([(
+            "hearing-model+ear".to_string(),
+            crate::variants::ModelVariant {
+                model: "hearing-model".to_string(),
+                label: Some("Hearing model + ear".to_string()),
+                prompt: Some("You receive audio. Transcribe it and answer.".to_string()),
+                ..Default::default()
+            },
+        )]);
+
+        let config = provider_config_for_entry(&source, Some("hearing-model+ear"), None);
+        assert_eq!(config.model_name.as_deref(), Some("hearing-model"));
+        assert!(config.audio_supported, "the variant hears because its model does");
+        assert!(!config.video_supported, "nothing undeclared leaks in");
+        let binding = config.variant.expect("the variant travels");
+        assert_eq!(binding.id, "hearing-model+ear");
+        assert_eq!(
+            binding.prompt.as_deref(),
+            Some("You receive audio. Transcribe it and answer.")
+        );
+
+        // The same capability row the pickers paint: the variant shows audio.
+        assert_eq!(
+            model_capabilities(Some(&source), None, "hearing-model+ear"),
+            vec!["audio".to_string()],
+            "the selector shows the inherited capability"
+        );
+    }
+
     #[test]
     fn vision_is_declared_by_the_model_then_the_provider_and_unknown_stays_unknown() {
         let mut source = entry("prima");
@@ -12049,6 +12288,20 @@ mod media_input_tests {
             .expect("an input_audio part");
         assert_eq!(audio["input_audio"]["format"], "wav");
         assert_eq!(audio["input_audio"]["data"], B64.encode(b"RIFF"));
+    }
+
+    /// A voice note with nothing typed is the whole message: no empty text
+    /// part goes in front of it.
+    #[test]
+    fn a_voice_note_alone_is_the_only_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = input_with(attachment(&dir, "nota.wav", b"RIFF"));
+        for message in &mut input.messages {
+            message.content = String::new();
+        }
+        let parts = sent_parts(&input, ALL);
+        let kinds: Vec<_> = parts.iter().map(|p| p["type"].clone()).collect();
+        assert_eq!(kinds, ["input_audio"], "{parts:?}");
     }
 
     /// A phone records `.m4a` (AAC in MP4) and most endpoints take only wav

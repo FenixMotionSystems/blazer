@@ -573,6 +573,79 @@ async fn streams_text_reasoning_and_tool_calls() {
 }
 
 #[tokio::test]
+async fn a_variant_prompt_is_appended_once_to_the_instructions() {
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
+    let mut cfg = config(&base);
+    cfg.model_name = Some("hearing-model".into());
+    cfg.variant = Some(crate::variants::VariantBinding::with_prompt(
+        "hearing-model+ear",
+        None,
+        Some("You receive audio.".into()),
+    ));
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(body["instructions"], "be terse\n\nYou receive audio.", "{body}");
+}
+
+#[tokio::test]
+async fn a_variant_prompt_alone_becomes_the_instructions() {
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
+    let mut cfg = config(&base);
+    cfg.model_name = Some("hearing-model".into());
+    cfg.variant = Some(crate::variants::VariantBinding::with_prompt(
+        "hearing-model+ear",
+        None,
+        Some("You receive audio.".into()),
+    ));
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut input = chat_input();
+    input.system = String::new();
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(body["instructions"], "You receive audio.", "{body}");
+}
+
+/// What the relay forwards the upstream client is the request the TUI built:
+/// a system prompt with the variant's text already appended at its end, and a
+/// client with NO variant binding of its own (the relay rebuilds the call from
+/// the forwarded body, it does not re-resolve the variant). The text must reach
+/// the endpoint exactly once — neither dropped nor doubled.
+#[tokio::test]
+async fn a_relayed_variant_prompt_passes_through_once() {
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
+    // No `variant` on the config: this is the relay's upstream client, which
+    // replays the system prompt the caller already built.
+    let cfg = config(&base);
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut input = chat_input();
+    input.system = "be terse\n\nYou receive audio.".into();
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(body["instructions"], "be terse\n\nYou receive audio.", "{body}");
+    assert_eq!(
+        body["instructions"].as_str().unwrap().matches("You receive audio.").count(),
+        1,
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn per_turn_effort_overrides_the_model_wide_setting() {
     let (base, server) =
         spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")

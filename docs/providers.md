@@ -426,6 +426,12 @@ have meant two endpoints; a variant is one entry with two models in it.
       "body": { "lora": [{ "id": 0, "scale": 1.0 }] },
       // Optional: only the knobs this weight answers differently.
       "modelSampling": { "plain": { "temperature": 0.6 } }
+    },
+    "model-name+ear": {
+      "model": "model-name",
+      "label": "Model + ear",
+      // Optional: system text appended to every request of this variant.
+      "prompt": "You receive audio attachments. Transcribe what you hear and answer."
     }
   }
 }
@@ -440,6 +446,11 @@ label = "Model + LoRA"
 
 [providers.local.model_variants."model-name+lora".body]
 lora = [{ id = 0, scale = 1.0 }]
+
+[providers.local.model_variants."model-name+ear"]
+model = "model-name"
+label = "Model + ear"
+prompt = "You receive audio attachments. Transcribe what you hear and answer."
 ```
 
 What a variant is and is not:
@@ -450,9 +461,19 @@ What a variant is and is not:
   so in direct mode the picker adds what the endpoint's entry declares to the
   live list.
 - **It inherits everything else** from the model it names: the context window,
-  the output cap, the reasoning ladder, the price, tool calling, vision. Only
-  what the block itself says wins — the `label`, and the `modelSampling` knobs it
-  names (the ones it leaves out keep coming from the model).
+  the output cap, the reasoning ladder, the price, tool calling, vision and the
+  declared input modalities — audio included. Only what the block itself says
+  wins — the `label`, the `modelSampling` knobs it names (the ones it leaves out
+  keep coming from the model), and the `prompt` below.
+- **`prompt` is system text only this variant adds.** When the variant carries
+  one, it is appended to the end of the request's system prompt, behind a blank
+  line, in every wire format (Chat Completions, Anthropic and Responses). It is
+  added while the request is built — never stored in the session history — so it
+  appears once per request, including tool rounds and relayed calls, and
+  switching to the plain model removes it from the next request. That is the
+  case of a model that already hears picked under another name: nothing about
+  the weights changes, only the sentence that tells it it hears. A variant
+  without `prompt`, or with only whitespace, sends the identical request.
 - **The request carries the real id.** `model` in the body is
   `model-name`; what the selector offered never reaches the endpoint. The
   `body` is merged into the request, and it loses to anything Blazer writes

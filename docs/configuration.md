@@ -115,7 +115,7 @@ write them and says which file to edit instead. The three stores live beside
 | `providers.<id>.model_context_sizes.<model>` | tokens | `providers.json` | `now` | The context window of one model of one provider. |
 | `providers.<id>.model_output_tokens.<model>` | tokens | `providers.json` | `now` | The most tokens one answer may have, per model and provider. |
 | `providers.<id>.model_sampling.<model>` | an object | `providers.json` | `now` | Temperature, `top_p`, `top_k`, `min_p`, the two penalties and `repeat_penalty`, together. `thinking` and `plain` override them per mode; absent, the endpoint's defaults hold. |
-| `providers.<id>.model_variants.<variant>` | an object | `providers.json` | `now` | A name of its own that points at a real model of the same provider, with an optional `label` and a `body` merged into its requests. A body key Blazer manages is refused. |
+| `providers.<id>.model_variants.<variant>` | an object | `providers.json` | `now` | A name of its own that points at a real model of the same provider, with an optional `label`, a `body` merged into its requests and an optional `prompt` (system text appended to every request of the variant). A body key Blazer manages is refused. |
 | `agent.skills_enabled` | bool | `skills-settings.json` | `now` | The server's skills switch, the one the web chat and the coder see. A conversation already under way keeps the prompt it was built with, as in the terminal. |
 | `git.coauthor` | bool | `coauthor-settings.json` | `now` | Whether the commits Blazer makes carry its co-author line. |
 | `research.searcher_model` | a model name | `research-settings.json` | `now` | The model that runs the searches of a Deep Research run. |

@@ -3488,7 +3488,7 @@ impl Agent {
             // file — so it could not hand the picture to a tool that wants a path
             // (generate_image's `image`/`references`). Said once, to the model
             // only; the transcript keeps `display` untouched.
-            let model_input = format!("{model_input}{}", attachment_paths_note(&resolved_images));
+            let model_input = with_attachment_paths(&model_input, &resolved_images);
             self.history.push(ChatMessage::with_images(
                 "user",
                 &model_input,
@@ -4202,7 +4202,7 @@ impl Agent {
             let message = if images.is_empty() {
                 ChatMessage::text("user", content)
             } else {
-                let content = format!("{content}{}", attachment_paths_note(&images));
+                let content = with_attachment_paths(&content, &images);
                 ChatMessage::with_images("user", content, images)
             };
             self.push_turn_message(message);
@@ -15085,6 +15085,22 @@ pub fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> 
     format!("\n\n{}", lines.join("\n"))
 }
 
+/// The model's copy of a person's message: their words, then
+/// [`attachment_paths_note`].
+///
+/// Except a voice note with nothing typed, which goes alone. The recording is
+/// the message there, and a path as the only text beside it read as the thing
+/// to answer: a model that hears replied with the marker (16-12).
+fn with_attachment_paths(content: &str, images: &[blazer_common::llm::ImageAttachment]) -> String {
+    let only_voice = content.trim().is_empty()
+        && !images.is_empty()
+        && images.iter().all(|image| image.mime_type.starts_with("audio/"));
+    if only_voice {
+        return String::new();
+    }
+    format!("{content}{}", attachment_paths_note(images))
+}
+
 /// Where an attachment the turn has to store ends up: a copy inside the
 /// session's assets, under the name the person knows.
 ///
@@ -15405,6 +15421,24 @@ mod attachment_path_tests {
             0,
             "neither file is an image that can be measured: {note}"
         );
+    }
+
+    /// A voice note with nothing typed IS the message. With the path line as
+    /// its only words, a model that hears answered the line instead of the
+    /// person («[Audio 1] id=… (audio/wav)», 16-12).
+    #[test]
+    fn a_voice_note_alone_carries_no_path_line() {
+        let voice = [ImageAttachment::from_path("/capturas/nota.wav")];
+        assert_eq!(with_attachment_paths("", &voice), "");
+        assert_eq!(with_attachment_paths("  \n", &voice), "");
+        // With words, or with anything else attached, the line stays: that is
+        // how the model hands the file to a tool.
+        assert!(with_attachment_paths("pásalo a mp3", &voice).contains("[Audio 1] → "));
+        let both = [
+            ImageAttachment::from_path("/capturas/nota.wav"),
+            ImageAttachment::from_path("/capturas/foto.png"),
+        ];
+        assert!(with_attachment_paths("", &both).contains("[Image 2] → "));
     }
 }
 
