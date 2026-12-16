@@ -751,6 +751,92 @@ async fn the_handover_reaches_llama_server_before_the_completion() {
     );
 }
 
+/// 16-12: a new chat after a conversation of some turns read ~18,000 tokens of
+/// instructions again. The second chat that starts the same way leaves them on
+/// disk, and the next one to find its slot used loads them before it asks.
+#[tokio::test]
+async fn a_new_chat_loads_the_instructions_already_read() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    let first_turn = |session: &str| ChatInput {
+        system: "the same instructions ".repeat(1_000),
+        ..input(Some(session), CallKind::Session)
+    };
+    let second_turn = |session: &str| {
+        let mut input = first_turn(session);
+        input
+            .messages
+            .push(crate::llm::ChatMessage::text("assistant", "ok"));
+        input
+            .messages
+            .push(crate::llm::ChatMessage::text("user", "more"));
+        input
+    };
+    // What each chat did to the slot beyond saving the one that left.
+    let mut before = 0;
+    let mut actions = || {
+        let all = fake.slot_actions();
+        let new = all[before..].to_vec();
+        before = all.len();
+        new
+    };
+
+    turn(&provider, first_turn("chat-a")).await;
+    settle(&provider).await;
+    assert_eq!(actions(), Vec::<String>::new(), "seen once: not worth a file");
+
+    turn(&provider, first_turn("chat-b")).await;
+    settle(&provider).await;
+    assert_eq!(
+        actions(),
+        ["0:save", "0:save"],
+        "chat-a on its way out, then the instructions"
+    );
+
+    turn(&provider, second_turn("chat-b")).await;
+    turn(&provider, first_turn("chat-c")).await;
+    settle(&provider).await;
+    assert_eq!(
+        actions(),
+        ["0:save", "0:restore"],
+        "chat-b on its way out, then the instructions come back"
+    );
+
+    // chat-c has answered once: its slot still has them at hand.
+    turn(&provider, first_turn("chat-d")).await;
+    settle(&provider).await;
+    assert_eq!(actions(), ["0:save"], "only chat-c on its way out");
+}
+
+/// Without the disk there is nowhere to keep them, and nothing is tried.
+#[tokio::test]
+async fn without_the_disk_cache_no_instructions_are_saved() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0], None));
+    for session in ["chat-a", "chat-b", "chat-c"] {
+        let mut input = input(Some(session), CallKind::Session);
+        input.system = "the same instructions ".repeat(1_000);
+        turn(&provider, input).await;
+        settle(&provider).await;
+    }
+    assert_eq!(fake.slot_actions(), Vec::<String>::new());
+}
+
+/// Wait until no request holds a slot: the save of the instructions happens
+/// after the answer has been delivered.
+async fn settle(provider: &SlotPinnedProvider) {
+    for _ in 0..200 {
+        if provider.scheduler().state.lock().unwrap().busy.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("a slot was never given back");
+}
+
 /// A conversation moving out of a busy slot is saved first, and the newcomer
 /// takes it only afterwards.
 #[tokio::test]

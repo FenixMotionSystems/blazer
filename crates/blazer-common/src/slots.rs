@@ -36,11 +36,14 @@
 //! cache saved first (`POST /slots/{id}?action=save`) and a conversation coming
 //! back has its file restored, so the move costs seconds instead of a full
 //! re-read (measured 27-11 at 30k: 3.5 s to save, 3.3 s to restore, 61 s to
-//! re-read).
+//! re-read). The instructions every new chat starts with are kept the same way
+//! (see `opening`).
 //!
 //! Nothing here runs unless the provider declares slots: with no agent slots
 //! and no aux slot no wrapper is built, and every request stays exactly what
 //! it was before.
+
+mod opening;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -189,6 +192,8 @@ struct SlotState {
     /// Saved caches, oldest first (that is the order they were written in:
     /// the newest is the one about to be restored).
     disk: Vec<DiskEntry>,
+    /// The instructions new conversations start with, kept already read.
+    openings: opening::Openings,
 }
 
 /// The bookkeeping for one provider's slots. One per provider, shared by every
@@ -699,6 +704,27 @@ impl SlotScheduler {
         }
     }
 
+    /// What to do with the instructions of a request about to run in `slot`.
+    /// Nothing without the disk, and nothing in the aux slot: the loose work
+    /// that runs there has none worth keeping.
+    fn plan_opening(
+        &self,
+        slot: u32,
+        opening: Option<&opening::Opening>,
+    ) -> opening::OpeningPlan {
+        if !self.config.cache_to_disk || !self.config.agent_slots.contains(&slot) {
+            return opening::OpeningPlan::default();
+        }
+        self.state
+            .lock()
+            .map(|mut state| state.openings.plan(slot, opening))
+            .unwrap_or_default()
+    }
+
+    fn with_openings<T>(&self, work: impl FnOnce(&mut opening::Openings) -> T) -> Option<T> {
+        self.state.lock().ok().map(|mut state| work(&mut state.openings))
+    }
+
     /// How many unknown-size caches may be kept: three per agent slot.
     fn max_disk_entries(&self) -> usize {
         self.config.agent_slots.len().max(1) * 3
@@ -927,6 +953,36 @@ impl SlotPinnedProvider {
         }
     }
 
+    /// Load instructions already read into a slot. `false` when the server
+    /// could not: the request reads them, and the next save writes them again.
+    async fn load_opening(&self, slot: u32, opening: &opening::Opening, file: usize) -> bool {
+        let loaded = self
+            .slot_action(SlotAction {
+                slot,
+                action: "restore",
+                file: opening::opening_file_name(self.scheduler.provider_id(), file),
+            })
+            .await;
+        if !loaded {
+            self.scheduler
+                .with_openings(|openings| openings.forget(opening));
+        }
+        loaded
+    }
+
+    /// Keep the instructions a slot has just read for the next new chat.
+    async fn save_opening(&self, slot: u32, opening: &opening::Opening) {
+        let Some(file) = self.scheduler.with_openings(opening::Openings::claim_file) else {
+            return;
+        };
+        let name = opening::opening_file_name(self.scheduler.provider_id(), file);
+        let (saved, _) = self.slot_save(slot, &name).await;
+        if saved {
+            self.scheduler
+                .with_openings(|openings| openings.note_saved(file, opening));
+        }
+    }
+
     /// Save the conversation leaving the slot, then restore the one arriving.
     async fn hand_over(&self, lease: &SlotLease, handover: SlotHandover) {
         if let Some(save) = handover.save {
@@ -1004,13 +1060,23 @@ impl LlmProvider for SlotPinnedProvider {
                 http,
                 api_key,
             };
+            let opening = opening::Opening::of(&input, adapter.as_deref());
+            let mut plan = opening::OpeningPlan::default();
+            let mut loaded = false;
             let lease = match scheduler
                 .acquire_in(session.as_deref(), kind, adapter.as_deref(), &cancel)
                 .await
             {
                 Ok((lease, handover)) => {
                     if let Some(lease) = &lease {
+                        let its_own = handover.restore.is_some();
                         provider.hand_over(lease, handover).await;
+                        plan = scheduler.plan_opening(lease.slot(), opening.as_ref());
+                        // A conversation that brought its own memory back has
+                        // the instructions in it.
+                        if let (Some(opening), Some(file), false) = (&opening, plan.load, its_own) {
+                            loaded = provider.load_opening(lease.slot(), opening, file).await;
+                        }
                     }
                     lease
                 }
@@ -1035,6 +1101,8 @@ impl LlmProvider for SlotPinnedProvider {
             // number in a config file.
             let mut retried = false;
             let mut wrote_something = false;
+            let mut reused = None;
+            let mut answered = false;
             loop {
                 let Some(event) = inner_rx.recv().await else {
                     break;
@@ -1062,11 +1130,27 @@ impl LlmProvider for SlotPinnedProvider {
                 }
                 let terminal =
                     matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+                if let StreamEvent::CacheUsage { read, .. } = &event {
+                    reused = *read;
+                }
+                answered = matches!(event, StreamEvent::Done { .. });
                 if !matches!(event, StreamEvent::Error { .. }) {
                     wrote_something = true;
                 }
                 if tx.send(event).await.is_err() || terminal {
                     break;
+                }
+            }
+            // The answer is already delivered. The slot is still held, so what
+            // is saved is these instructions and one short turn, not whatever
+            // conversation comes next.
+            if let (Some(slot), Some(opening), true, false) =
+                (pinned, opening.as_ref(), answered, retried)
+            {
+                scheduler
+                    .with_openings(|openings| openings.answered(slot, opening, loaded, reused));
+                if plan.save {
+                    provider.save_opening(slot, opening).await;
                 }
             }
             drop(lease);
