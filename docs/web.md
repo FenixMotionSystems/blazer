@@ -270,18 +270,24 @@ phone). It records a voice note and sends it as an **audio attachment** — it i
 not dictation: nothing is transcribed, and the model receives the sound as
 `input_audio`, like any uploaded recording.
 
-- **Finish sends.** Pressing the button starts; while it records, the bar shows
-  the elapsed time with two exits: finish (uploads the note and sends the
-  message, with whatever is written in the box) and cancel (leaves nothing;
-  **Escape** cancels too). Changing chat mid-recording cancels and releases the
-  microphone. A failed upload sends nothing, says so, and keeps what was written.
+- **Stop keeps it, the arrow sends it.** While it records, the sound wave takes
+  the place of the text box and the tools step aside. There are three exits:
+  the square stops and leaves the note in the box as an attachment, so one can
+  go on writing; the arrow uploads it and sends the message at once, with
+  whatever was written; the cross leaves nothing (**Escape** too). Changing chat
+  mid-recording cancels and releases the microphone. A failed upload sends
+  nothing, says so, and keeps what was written.
+- **The wave is drawn against the loudest sound of the take**, so a quiet
+  microphone still shows that it hears. It is only a picture: if the browser
+  cannot measure, the line stays flat and the note is recorded all the same.
 - **The note is prepared in the browser** (`$lib/voiceNote`): mono WAV at
   16 kHz and 16 bits — the same shape the server's `audio_convert` produces —
   with the leading/trailing silence trimmed leaving ~0.2 s, and the level raised
   when it comes in quiet (the 99.9th percentile of the absolute value to 50 %;
   never lowered, never clipped, silence never amplified). No voice, or under
   ~0.3 s, is refused with a sentence instead of an empty file. The cap is
-  10 minutes, the server's own: reaching it stops and sends.
+  10 minutes, the server's own: reaching it stops and leaves the
+  note attached.
 - **One audio per message.** With an audio already in the box the button is
   disabled and its tooltip says why.
 - **Secure pages only.** Browsers give the microphone on `https` or

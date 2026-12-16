@@ -40,6 +40,7 @@
   import type { AttachType, Attachment } from '$lib/types';
   import {
     MAX_VOICE_SECONDS,
+    VoiceMeter,
     VoiceNoteError,
     formatElapsed,
     prepareVoiceNote,
@@ -428,7 +429,13 @@
   let voiceChunks: Blob[] = [];
   let voiceTimer: ReturnType<typeof setInterval> | null = null;
   let voiceFinish = $state<HTMLButtonElement | null>(null);
-  let voiceCancelBtn = $state<HTMLButtonElement | null>(null);
+  /** La onda: una altura de 0 a 1 por cada `WAVE_STEP_MS`, la última a la
+   *  derecha. Las que no caben se recortan por la izquierda. */
+  const WAVE_STEP_MS = 80;
+  const WAVE_BARS = 200;
+  let voiceLevels = $state<number[]>([]);
+  let voiceMeterTimer: ReturnType<typeof setInterval> | null = null;
+  let voiceMeterContext: AudioContext | null = null;
   // Marca del intento en curso (revisión, punto 3): `getUserMedia` puede
   // tardar — la ventana de permiso — y mientras tanto la persona cambia de
   // chat, cierra la vista o pulsa otra vez. Cada intento lleva su número;
@@ -437,9 +444,41 @@
   let voiceAttempt = 0;
   let voiceChatKey: string | null = null;
 
+  /** Dibuja lo que entra por el micro. Es un adorno de la grabación: si el
+   *  navegador no puede medir, la línea se queda plana y la nota sale igual. */
+  function startVoiceMeter(stream: MediaStream): void {
+    voiceLevels = [];
+    try {
+      const context = new AudioContext();
+      voiceMeterContext = context;
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      context.createMediaStreamSource(stream).connect(analyser);
+      const samples = new Float32Array(analyser.fftSize);
+      const meter = new VoiceMeter();
+      voiceMeterTimer = setInterval(() => {
+        analyser.getFloatTimeDomainData(samples);
+        voiceLevels = [...voiceLevels, meter.level(samples)].slice(-WAVE_BARS);
+      }, WAVE_STEP_MS);
+    } catch {
+      stopVoiceMeter();
+    }
+  }
+
+  function stopVoiceMeter(): void {
+    if (voiceMeterTimer) {
+      clearInterval(voiceMeterTimer);
+      voiceMeterTimer = null;
+    }
+    void voiceMeterContext?.close().catch(() => {});
+    voiceMeterContext = null;
+    voiceLevels = [];
+  }
+
   /** Suelta el micro y el temporizador, siempre: al terminar, cancelar, fallar
    *  o desmontar. Si queda algo, no es el micro: es un olvido. */
   function releaseVoiceMic(): void {
+    stopVoiceMeter();
     // Invalida cualquier intento que siga esperando el permiso: sus pistas,
     // cuando lleguen, se sueltan en `startVoiceNote` sin grabar nada.
     voiceAttempt += 1;
@@ -543,7 +582,7 @@
     // Y si una pista termina sola, se acaba con lo que haya grabado.
     for (const track of stream.getTracks()) {
       track.addEventListener('ended', () => {
-        if (voiceRecording) void finishVoiceNote();
+        if (voiceRecording) void finishVoiceNote('attach');
       });
     }
     recorder.start();
@@ -551,15 +590,18 @@
     voiceSeconds = 0;
     voiceTimer = setInterval(() => {
       voiceSeconds += 1;
-      // El tope de 10 minutos: al llegar se para y se envía, como pulsar terminar.
-      if (voiceSeconds >= MAX_VOICE_SECONDS) void finishVoiceNote();
+      // El tope de 10 minutos para la toma y la deja adjunta: enviar es cosa
+      // de la persona, no del reloj.
+      if (voiceSeconds >= MAX_VOICE_SECONDS) void finishVoiceNote('attach');
     }, 1000);
+    startVoiceMeter(stream);
     void tick().then(() => voiceFinish?.focus());
   }
 
-  /** Termina, prepara el WAV y lo sube por el camino de siempre; si la subida
-   *  abre, envía el mensaje con lo que hubiera escrito en la caja. Si falla la
-   *  subida no se envía, se dice, y lo escrito no se pierde.
+  /** Termina, prepara el WAV y lo sube por el camino de siempre. Con `attach`
+   *  (parar) la nota se queda en la caja como un adjunto más y se sigue
+   *  escribiendo; con `send` (la flecha) sale ya, con lo que hubiera escrito.
+   *  Si falla la subida no se envía, se dice, y lo escrito no se pierde.
    *
    *  La nota pertenece al chat donde se grabó (revisión, punto 4): entre
    *  «terminar» y que acabe la subida cabe cambiar de chat, y entonces no se
@@ -568,7 +610,7 @@
    *  chat (`changePendingFor`) y no se envía nada en el nuevo, sin decir que
    *  la subida falló. Que un chat nuevo reciba su id al subir no es cambiar
    *  de chat: `uploadFiles` mueve la clave del borrador con él. */
-  async function finishVoiceNote(): Promise<void> {
+  async function finishVoiceNote(then: 'attach' | 'send'): Promise<void> {
     const recorder = voiceRecorder;
     if (!recorder || !voiceRecording) return;
     // Desde «terminar» la caja está «preparando» (punto 5): un Enter mientras
@@ -667,6 +709,11 @@
         voiceError(copyFor(app.locale).voiceNoteUploadFailed);
         // Lo escrito sigue en la caja: `uploadFiles` no tocó `text`.
         text = beforeTexts;
+        return;
+      }
+      if (then === 'attach') {
+        await tick();
+        taEl?.focus();
         return;
       }
       // La nota ya está en la caja: se baja `preparing` para que el propio
@@ -1316,7 +1363,49 @@
         {/each}
       </div>
     {/if}
-    <div class="input-row">
+    <div class="input-row" class:recording={voiceRecording}>
+      {#if voiceRecording}
+        <!-- The take sits where the words go (lote 234): the box is either being
+             typed in or spoken to. The textarea stays mounted behind it, so what
+             was already written is there when the recording ends. -->
+        <div class="voice-bar" role="group" aria-label={copy.voiceNoteRecording}>
+          <button
+            type="button"
+            class="voice-act"
+            data-testid="voice-cancel"
+            aria-label={copy.voiceNoteCancel}
+            title={copy.voiceNoteCancel}
+            onclick={cancelVoiceNote}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round" /></svg>
+          </button>
+          <div class="voice-wave" aria-hidden="true">
+            {#each voiceLevels as level}<i style:--level={level.toFixed(2)}></i>{/each}
+          </div>
+          <span class="voice-time" aria-live="off">{formatElapsed(voiceSeconds)}</span>
+          <button
+            type="button"
+            bind:this={voiceFinish}
+            class="voice-act voice-finish"
+            data-testid="voice-finish"
+            aria-label={copy.voiceNoteStop}
+            title={copy.voiceNoteStop}
+            onclick={() => void finishVoiceNote('attach')}
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" /></svg>
+          </button>
+          <button
+            type="button"
+            class="send-btn"
+            data-testid="voice-send"
+            aria-label={copy.voiceNoteSend}
+            title={copy.voiceNoteSend}
+            onclick={() => void finishVoiceNote('send')}
+          >
+            <svg viewBox="0 0 16 16" fill="white" aria-hidden="true"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/></svg>
+          </button>
+        </div>
+      {/if}
       <textarea
         bind:this={taEl}
         bind:value={text}
@@ -1328,7 +1417,9 @@
         rows={1}
       ></textarea>
     </div>
-    <div class="composer-row">
+    <!-- While recording only Stop stays, and only if the agent is working: it
+         must be reachable at any moment. -->
+    <div class="composer-row" class:recording={voiceRecording} class:busy={showStop || app.isGenerating}>
       <!-- Toolbar -->
       <div class="toolbar">
         {#if showAttachments}
@@ -1337,50 +1428,17 @@
           </span>
         {/if}
         {#if voiceSupported}
-          {#if voiceRecording}
-            <div class="voice-bar" role="group" aria-label={copy.voiceNoteRecording} onkeydown={onVoiceKeydown}>
-              <span class="voice-dot" aria-hidden="true"></span>
-              <span class="voice-time" aria-live="off">{formatElapsed(voiceSeconds)}</span>
-              <button
-                type="button"
-                bind:this={voiceFinish}
-                class="canvas-btn voice-finish"
-                data-testid="voice-finish"
-                aria-label={copy.voiceNoteStop}
-                title={copy.voiceNoteStop}
-                onclick={() => void finishVoiceNote()}
-              >
-                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="2" /></svg>
-                {copy.send}
-              </button>
-              <button
-                type="button"
-                bind:this={voiceCancelBtn}
-                class="canvas-btn voice-cancel"
-                data-testid="voice-cancel"
-                aria-label={copy.voiceNoteCancel}
-                title={copy.voiceNoteCancel}
-                onclick={cancelVoiceNote}
-              >
-                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13" stroke-linecap="round" /></svg>
-                {copy.cancel}
-              </button>
-            </div>
-          {:else}
-            <button
-              type="button"
-              class="canvas-btn voice-btn desktop-tool"
-              class:active={false}
-              data-testid="voice-note"
-              aria-label={copy.voiceNoteStart}
-              aria-pressed="false"
-              title={voiceDisabledReason ?? copy.voiceNoteStart}
-              disabled={!!voiceDisabledReason}
-              onclick={() => void startVoiceNote()}
-            >
-              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1a3 3 0 0 0-3 3v3a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3zM3.5 7a.75.75 0 0 1 1.5 0 3.5 3.5 0 0 0 7 0 .75.75 0 0 1 1.5 0 4.5 4.5 0 0 1-4 4.47V14h1.75a.75.75 0 0 1 0 1.5H5.75a.75.75 0 0 1 0-1.5H7.5v-2.53A4.5 4.5 0 0 1 3.5 7z" /></svg>
-            </button>
-          {/if}
+          <button
+            type="button"
+            class="canvas-btn voice-btn desktop-tool"
+            data-testid="voice-note"
+            aria-label={copy.voiceNoteStart}
+            title={voiceDisabledReason ?? copy.voiceNoteStart}
+            disabled={!!voiceDisabledReason}
+            onclick={() => void startVoiceNote()}
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1a3 3 0 0 0-3 3v3a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3zM3.5 7a.75.75 0 0 1 1.5 0 3.5 3.5 0 0 0 7 0 .75.75 0 0 1 1.5 0 4.5 4.5 0 0 1-4 4.47V14h1.75a.75.75 0 0 1 0 1.5H5.75a.75.75 0 0 1 0-1.5H7.5v-2.53A4.5 4.5 0 0 1 3.5 7z" /></svg>
+          </button>
         {/if}
         {#if showTools}
         <button
@@ -1515,13 +1573,12 @@
                   class="mobile-tool-item"
                   data-testid="voice-note-mobile"
                   aria-label={copy.voiceNoteStart}
-                  aria-pressed={voiceRecording ? 'true' : 'false'}
                   title={voiceDisabledReason ?? copy.voiceNoteStart}
-                  disabled={!voiceRecording && !!voiceDisabledReason}
-                  onclick={() => { mobileToolsOpen = false; if (voiceRecording) { void finishVoiceNote(); } else { void startVoiceNote(); } }}
+                  disabled={!!voiceDisabledReason}
+                  onclick={() => { mobileToolsOpen = false; void startVoiceNote(); }}
                 >
                   <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM5.5 11a.75.75 0 0 1 1.5 0 5 5 0 0 0 10 0 .75.75 0 0 1 1.5 0 6.5 6.5 0 0 1-5.75 6.45V20h2.5a.75.75 0 0 1 0 1.5H8.75a.75.75 0 0 1 0-1.5h2.5v-2.55A6.5 6.5 0 0 1 5.5 11z" /></svg>
-                  {voiceRecording ? `${copy.voiceNoteRecording} ${formatElapsed(voiceSeconds)}` : copy.voiceNote}
+                  {copy.voiceNote}
                 </button>
               {/if}
               <button
@@ -1569,9 +1626,7 @@
            explaining (and Shift+Enter cannot be typed there). It is the first
            thing to go when the row runs out of room. -->
       <div class="send-group">
-        <!-- Not while recording: the bar takes the room the hint needs, and the
-             two were drawn one on top of the other (lote 233). -->
-        {#if !softKeyboard && !voiceRecording}
+        {#if !softKeyboard}
           <!-- The three kinds, in three words: the title spells all of them out,
                Shift+Enter included. It is the first thing to go when the row
                runs out of room. A session on a PC knows two: Enter is a «now»
@@ -1875,23 +1930,39 @@
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
 .tool-btn.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 
-/* Voice note (lote 233): the mic button and the recording bar share the
-   composer's button family; the bar adds a pulsing dot and the elapsed time. */
+/* Voice note (lotes 233 and 234). While recording, the bar takes the place of
+   the textarea and the tools step aside: cancel, the wave, stop, send. */
 .voice-btn:disabled, .mobile-tool-item:disabled { opacity: .45; cursor: default; }
-.voice-bar {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 2px 4px 2px 8px; border-radius: 7px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+.input-row.recording textarea { display: none; }
+.composer-row.recording:not(.busy),
+.composer-row.recording .toolbar,
+.composer-row.recording .model-slot,
+.composer-row.recording .hint,
+.composer-row.recording .send-btn:not(.stop) { display: none; }
+.voice-bar { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; min-height: 66px; }
+.voice-act {
+  display: grid; place-items: center; flex: none;
+  width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--text-2); cursor: pointer;
+  transition: background 0.15s, color 0.15s;
 }
-.voice-dot {
-  width: 8px; height: 8px; border-radius: 50%; background: var(--red, #ef4444);
-  animation: voice-pulse 1.2s ease-in-out infinite;
+.voice-act:hover { background: var(--surface-2); color: var(--text); }
+.voice-act svg { width: 16px; height: 16px; }
+.voice-finish { background: var(--surface-2); color: var(--text); }
+/* The newest sound is at the right edge and the old ones leave by the left.
+   What has not been spoken yet is a dotted line, so silence still looks alive. */
+.voice-wave {
+  flex: 1; min-width: 0; height: 32px; overflow: hidden;
+  display: flex; align-items: center; justify-content: flex-end; gap: 3px;
+  background: radial-gradient(circle, var(--text-3) 1px, transparent 1.2px) right center / 5px 100%;
 }
-@keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-.voice-time { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; min-width: 3.2em; }
-.voice-finish { color: var(--accent); }
-.voice-cancel:hover { color: var(--red, #f87171); }
+.voice-wave i {
+  flex: none; width: 2px; border-radius: 1px;
+  height: calc(2px + 28px * var(--level, 0));
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--surface);
+}
+.voice-time { flex: none; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 
 /* One row that scrolls sideways instead of wrapping. Wrapped rows had no height
    cap, so N attachments meant N rows and the column grew until the textarea and
@@ -1923,6 +1994,9 @@
   padding: 8px 10px;
   border-radius: 10px;
   font-size: 11.5px; font-weight: 500;
+  /* A button's own text colour is the browser's black: on the dark theme the
+     file name could not be read (lote 234). */
+  color: var(--text);
   background: var(--surface-2);
   border: 1px solid var(--border);
   font-family: inherit; cursor: pointer;

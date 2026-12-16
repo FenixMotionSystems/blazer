@@ -269,3 +269,25 @@ export function formatElapsed(seconds: number): string {
   const rest = whole % 60;
   return `${minutes}:${String(rest).padStart(2, '0')}`;
 }
+
+/** Por debajo de esto la onda no se estira: sería dibujar el ruido del micro. */
+const METER_FLOOR_RMS = 0.005;
+
+/** La altura de la onda mientras se graba, de 0 a 1.
+ *
+ *  Se mide contra lo más fuerte que se ha oído en esta toma, no contra el
+ *  máximo del micro: con uno flojo (−50 dB) una escala fija dejaría la línea
+ *  plana y parecería que no graba, cuando `normalizeLevel` sí lo va a rescatar. */
+export class VoiceMeter {
+  private loudest = METER_FLOOR_RMS;
+
+  level(samples: Float32Array): number {
+    if (samples.length === 0) return 0;
+    let sum = 0;
+    for (const sample of samples) sum += sample * sample;
+    const rms = Math.sqrt(sum / samples.length);
+    if (!Number.isFinite(rms)) return 0;
+    this.loudest = Math.max(this.loudest, rms);
+    return rms / this.loudest;
+  }
+}

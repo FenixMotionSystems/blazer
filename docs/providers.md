@@ -27,7 +27,9 @@ The same list can be edited from the web (Settings → Providers). Those edits g
 to a writable `providers.json` — `$BLAZER_PROVIDERS_FILE` if it is set, otherwise
 `~/.blazer/providers.json` — because the TOML is meant to be mounted read-only.
 The server re-reads that file when it changes, so a provider added or edited from
-the web applies without a restart, and it is still there after one.
+the web applies without a restart, and it is still there after one. What the
+provider last said about its own models (its `/v1/models`: audio, vision,
+windows) is kept across that re-read while its address stays the same.
 
 **In the TUI's direct mode**, from a provider catalog, in this order: the file
 `BLAZER_PROVIDERS_FILE` names, `~/.blazer/providers.json`, and — walking up from

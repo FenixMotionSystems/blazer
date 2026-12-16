@@ -10,6 +10,7 @@ import {
   MAX_VOICE_SECONDS,
   MIN_VOICE_SECONDS,
   OUTPUT_RATE,
+  VoiceMeter,
   VoiceNoteError,
   encodeWav,
   formatElapsed,
@@ -311,5 +312,32 @@ describe('formatElapsed', () => {
     expect(formatElapsed(0)).toBe('0:00');
     expect(formatElapsed(65)).toBe('1:05');
     expect(formatElapsed(600)).toBe('10:00');
+  });
+});
+
+describe('la onda mientras se graba (lote 234)', () => {
+  const tone = (amplitude: number) =>
+    Float32Array.from({ length: 1024 }, (_, i) => Math.sin(i / 4) * amplitude);
+
+  test('el silencio no levanta la onda y la voz sí', () => {
+    const meter = new VoiceMeter();
+    expect(meter.level(new Float32Array(1024))).toBe(0);
+    expect(meter.level(tone(0.0005))).toBeLessThan(0.15);
+    expect(meter.level(tone(0.3))).toBeGreaterThan(0.9);
+  });
+
+  test('con un micro flojo la voz también se ve', () => {
+    const meter = new VoiceMeter();
+    expect(meter.level(tone(0.01))).toBeGreaterThan(0.6);
+  });
+
+  test('nunca se sale de 0 a 1, ni con muestras vacías', () => {
+    const meter = new VoiceMeter();
+    expect(meter.level(new Float32Array(0))).toBe(0);
+    for (const amplitude of [2, 0.1, 5]) {
+      const level = meter.level(tone(amplitude));
+      expect(level).toBeGreaterThanOrEqual(0);
+      expect(level).toBeLessThanOrEqual(1);
+    }
   });
 });
