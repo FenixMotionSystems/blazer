@@ -67,6 +67,12 @@ pub(crate) fn refusal_text(
             &[("max", &max.to_string())],
         )
         .to_string(),
+        NoAnswer { address, why } => i18n::t(
+            lang,
+            "peer-refused-no-answer",
+            &[("address", address), ("why", why)],
+        )
+        .to_string(),
     }
 }
 
@@ -610,6 +616,9 @@ impl App {
             let registered = self.session_peers.register(registration);
             self.session_peers
                 .set_waker(&registered.id, self.peer_wake_tx.clone());
+            if session.is_subagent {
+                self.session_peers.keep_inside(&registered.id);
+            }
         }
         // A session that closed is no longer a destination.
         for peer in self.session_peers.list() {
@@ -645,6 +654,11 @@ impl App {
             if row.install_id == own_install {
                 continue;
             }
+            // Another window of this computer that answers by itself: the road
+            // without the server is the better one.
+            if self.session_peers.is_neighbour(&row.id) {
+                continue;
+            }
             let registered = self.session_peers.register(PeerRegistration {
                 id: row.id,
                 name: row.name,
@@ -666,7 +680,10 @@ impl App {
         // One that is not in the listing any more is not a destination: its
         // owner stopped offering it, or went away.
         for peer in self.session_peers.list() {
-            if peer.home != PeerHome::Instance && !still_offered.contains(&peer.id) {
+            if peer.home != PeerHome::Instance
+                && !still_offered.contains(&peer.id)
+                && !self.session_peers.is_neighbour(&peer.id)
+            {
                 self.session_peers.unregister(&peer.id);
             }
         }
@@ -846,9 +863,61 @@ impl App {
             if session.is_agent_running {
                 continue;
             }
-            self.switch_to_session_key(&target);
-            self.handle_submit_kind(SubmitKind::InternalMailbox).await;
+            if self.active_session_id.as_deref() == Some(target.as_str()) {
+                self.handle_submit_kind(SubmitKind::InternalMailbox).await;
+            } else {
+                self.answer_behind(&target, &message.from).await;
+            }
         }
+    }
+
+    /// Start the turn of a session that is not the one on screen, and leave the
+    /// screen as it was: whoever wrote to it did not ask the person to look
+    /// there. A card says it, because a session that works on its own is
+    /// something to know about.
+    async fn answer_behind(&mut self, target: &str, from: &str) {
+        let on_screen = self.active_session_id.clone();
+        // Focusing a session clears what belongs to the one left behind, and
+        // this one is only being visited.
+        let toasts = std::mem::take(&mut self.toasts);
+        let menus = (
+            self.input_selection_anchor,
+            self.command_menu_selected,
+            self.mention_popup_selected,
+        );
+        let counters = (
+            self.last_input_tokens,
+            self.last_output_tokens,
+            self.last_response_tokens_used,
+        );
+        self.switch_to_session_key(target);
+        self.handle_submit_kind(SubmitKind::InternalMailbox).await;
+        let Some(on_screen) = on_screen else {
+            return;
+        };
+        self.switch_to_session_key(&on_screen);
+        self.toasts = toasts;
+        (
+            self.input_selection_anchor,
+            self.command_menu_selected,
+            self.mention_popup_selected,
+        ) = menus;
+        (
+            self.last_input_tokens,
+            self.last_output_tokens,
+            self.last_response_tokens_used,
+        ) = counters;
+        let session = self.session_label(target);
+        let title = crate::tr!(self, "peer-woke-title").to_string();
+        let body = crate::tr!(
+            self,
+            "peer-woke-body",
+            from = from.to_string(),
+            session = session
+        )
+        .to_string();
+        self.toasts
+            .push(crate::tui::toast::ToastKind::Info, title, body);
     }
 }
 
@@ -1552,6 +1621,71 @@ mod tests {
         assert_eq!(body["from_id"], "a");
         assert_eq!(body["reply_to"], "m-1");
         assert_eq!(body["text"], "no");
+    }
+
+    /// With other windows able to wake a session, a wake is no longer something
+    /// only this window's own agents do: it must not take the person out of the
+    /// conversation they are typing in, nor clear what is on it.
+    #[tokio::test]
+    async fn a_wake_for_a_session_behind_leaves_the_screen_as_it_was() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let on_screen = app.active_session_id.clone().unwrap();
+        app.sessions.insert(
+            "otra".into(),
+            super::super::session_state::TuiSessionState::new("otra".into()),
+        );
+        if let Some(session) = app.active_session_mut() {
+            session.input = "a medio escribir".into();
+            session.input_cursor = session.input.len();
+        }
+        app.input_selection_anchor = Some(2);
+        app.last_input_tokens = 1_234;
+        app.toasts
+            .push(crate::tui::toast::ToastKind::Info, "Copiado", "el código");
+
+        app.answer_behind("otra", "casa/diseño").await;
+
+        assert_eq!(app.active_session_id, Some(on_screen));
+        assert_eq!(app.active_session().unwrap().input, "a medio escribir");
+        assert_eq!(app.input_selection_anchor, Some(2));
+        assert_eq!(app.last_input_tokens, 1_234);
+        let cards = format!("{:?}", app.toasts);
+        assert!(cards.contains("el código"), "{cards}");
+        assert!(cards.contains("casa/diseño"), "it says who wrote: {cards}");
+    }
+
+    /// The server's listing knows nothing of the windows that answer by
+    /// themselves, so it cannot take them out either.
+    #[tokio::test]
+    async fn the_servers_listing_does_not_remove_another_window() {
+        struct OneWindow;
+        impl blazer_core::peer_sessions::Neighbours for OneWindow {
+            fn sessions(
+                &self,
+            ) -> futures::future::BoxFuture<'static, Vec<PeerRegistration>> {
+                Box::pin(async {
+                    vec![PeerRegistration {
+                        machine: "casa".into(),
+                        ..PeerRegistration::local("b", "diseño", "landing")
+                    }]
+                })
+            }
+            fn deliver(
+                &self,
+                _: PeerMessage,
+            ) -> futures::future::BoxFuture<'static, PeerSend> {
+                unreachable!("nothing is sent here")
+            }
+        }
+        let mut app = App::default();
+        app.session_peers.set_neighbours(std::sync::Arc::new(OneWindow));
+        app.session_peers.look_around().await;
+
+        app.adopt_offered_peers(Vec::new());
+
+        assert!(app.session_peers.is_neighbour("b"));
+        assert!(app.session_peers.get("b").is_some());
     }
 
     #[tokio::test]

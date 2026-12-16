@@ -1149,6 +1149,22 @@ where
     // The doors the command line asked for (lote 222): applied to the session
     // that starts, remembered for the ones this process opens later.
     app.open_startup_tools(startup_tools);
+    // The other Blazer windows of this computer see this one's sessions, and
+    // this one sees theirs, until the window closes. A door that cannot be
+    // opened costs that and nothing else.
+    let _door = crate::host::peers_local_from_config(std::env::current_dir().ok().as_deref())
+        .then(|| {
+            crate::neighbours::Door::open(
+                crate::neighbours::Places::of_this_user(),
+                std::sync::Arc::clone(&app.session_peers),
+                crate::neighbours::Shows::Everything,
+            )
+            .inspect_err(|error| {
+                tracing::warn!("the other windows of this computer will not be seen: {error:#}")
+            })
+            .ok()
+        })
+        .flatten();
     let mut paste_burst = PasteBurst::default();
     // The clipboard reads this loop has asked for, the keys that arrived while
     // one was in flight, and the ones due back at the front of the queue (lote

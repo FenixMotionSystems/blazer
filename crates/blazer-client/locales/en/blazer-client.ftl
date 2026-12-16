@@ -1226,6 +1226,9 @@ peer-refused-remote-off = this instance does not take messages from other machin
 peer-refused-queue-full = «{ $address }» has { $max } unread messages: no more are taken until it reads them
 peer-refused-gone = the session it was for is gone
 peer-refused-held-full = { $max } messages from other machines are waiting for a yes: no more are taken until they are read
+peer-refused-no-answer = the Blazer window that runs «{ $address }» did not take it: { $why }
+peer-woke-title = Another session wrote
+peer-woke-body = { $from } wrote to «{ $session }», which is answering in the background.
 peer-held-gone = That message was no longer waiting.
 peer-held-rejected = Rejected. Telling { $from } it did not enter.
 peer-held-reply = I rejected your message for «{ $session }»: nothing enters here without the person saying yes. Do not send it again.
@@ -1272,6 +1275,10 @@ config-note-spends = It spends a model call every time you come back to a sessio
 config-note-notices = With desktop notices off, the agent's questions stay in the TUI only.
 config-note-skills = With skills off the index is not in the prompt and the tool that loads them answers that you have them off; switching them on works at once. This is the switch, not a filter.
 config-preview-title = Change in { $file }
+approval-message-more = { $count ->
+    [one] … and 1 more line
+   *[other] … and { $count } more lines
+}
 config-applied = { $key } = { $value } · saved to { $file }
 config-applied-removed = { $key } removed from { $file }: the default value is back
 config-applied-now = { $key } applied now

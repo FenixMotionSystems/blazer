@@ -214,6 +214,17 @@ pub fn peers_remote_from_config(cwd: Option<&Path>) -> blazer_core::peer_session
     RemoteInbound::default()
 }
 
+/// `[peers] local` from the same config: whether this process and the other
+/// Blazer windows of this computer see each other.
+pub fn peers_local_from_config(cwd: Option<&Path>) -> bool {
+    client_config_candidates(cwd)
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|text| toml::from_str::<ClientToml>(&text).ok())
+        .find_map(|config| config.peers)
+        .is_none_or(|peers| crate::neighbours::allowed(peers.local.as_deref()))
+}
+
 /// The ceilings `agents serve` starts with.
 pub fn provider_limits_for_daemon() -> BTreeMap<String, usize> {
     provider_limits_from_sources(
@@ -275,6 +286,18 @@ impl RuntimePaths {
             .unwrap_or_else(|| self.dir.join("host.sock"))
     }
 
+    /// Where the host listens, in this platform's terms.
+    fn address(&self) -> String {
+        #[cfg(unix)]
+        {
+            self.socket_path().to_string_lossy().into_owned()
+        }
+        #[cfg(windows)]
+        {
+            windows_pipe_name(&self.dir)
+        }
+    }
+
     /// Where the host leaves the credential every order has to carry.
     pub fn token_path(&self) -> PathBuf {
         self.dir.join(HOST_TOKEN_FILE)
@@ -334,7 +357,7 @@ pub const HOST_TOKEN_FILE: &str = "token";
 /// other users out, and the credential (still created `0600` through the same
 /// helper) is what actually decides who may give an order.
 /// [`docs/environment.md`](../docs/environment.md) has the whole rule.
-fn restrict_to_this_user(dir: &Path) -> Result<()> {
+pub(crate) fn restrict_to_this_user(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("no pude crear la carpeta {}", dir.display()))?;
     #[cfg(unix)]
@@ -348,7 +371,7 @@ fn restrict_to_this_user(dir: &Path) -> Result<()> {
 
 /// Whether two credentials are the same, comparing every byte whatever the
 /// difference is — the same shape the server's internal token uses.
-fn tokens_match(expected: &str, given: &str) -> bool {
+pub(crate) fn tokens_match(expected: &str, given: &str) -> bool {
     expected.len() == given.len()
         && expected
             .as_bytes()
@@ -376,8 +399,13 @@ fn folder_hash(dir: &Path) -> u64 {
 /// none. The hash is of the folder, so every client of one host agrees.
 #[cfg(unix)]
 fn short_socket_path(dir: &Path) -> PathBuf {
-    let hash = folder_hash(dir);
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+    socket_folder().join(format!("{:016x}.sock", folder_hash(dir)))
+}
+
+/// Where Blazer keeps its sockets: a short path of this user's own.
+#[cfg(unix)]
+pub(crate) fn socket_folder() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
         .map(|path| path.join("blazer"))
@@ -386,8 +414,7 @@ fn short_socket_path(dir: &Path) -> PathBuf {
             // machine never share a socket. `getuid` is safe here (it cannot
             // fail and touches no memory).
             std::env::temp_dir().join(format!("blazer-{}", unsafe { libc::getuid() }))
-        });
-    base.join(format!("{hash:016x}.sock"))
+        })
 }
 
 /// A start order, already normalized. Kept separate from `Request::Start` so
@@ -1156,6 +1183,7 @@ struct ClientToml {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct PeersToml {
     remote: Option<String>,
+    local: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2228,9 +2256,8 @@ impl Host {
         self
     }
 
-    /// The registry this host's agents answer in. Tests use it to write to a
-    /// hosted agent the way another session would.
-    #[cfg(test)]
+    /// The registry this host's agents answer in: what its door shows to the
+    /// windows of this computer.
     pub fn peers(&self) -> Arc<blazer_core::peer_sessions::PeerSessions> {
         Arc::clone(&self.peers)
     }
@@ -2776,7 +2803,9 @@ impl Host {
             id: session_id.clone(),
             name: name.clone(),
             project,
-            machine: String::new(),
+            // What a message that leaves this process says about where it came
+            // from; inside it, the name alone is the address.
+            machine: blazer_common::client_identity::machine_name(),
             home: blazer_core::peer_sessions::PeerHome::Instance,
             state: blazer_core::peer_sessions::PeerState::Idle,
         });
@@ -5748,9 +5777,15 @@ pub struct Listener {
 impl Listener {
     pub fn bind(paths: &RuntimePaths) -> Result<Self> {
         std::fs::create_dir_all(&paths.dir)?;
+        Self::bind_at(&paths.address())
+    }
+
+    /// Listen at an address of this machine: a socket path on Unix, a pipe name
+    /// on Windows.
+    pub(crate) fn bind_at(address: &str) -> Result<Self> {
         #[cfg(unix)]
         {
-            let path = paths.socket_path();
+            let path = PathBuf::from(address);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!(
@@ -5776,7 +5811,7 @@ impl Listener {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
-            let name = windows_pipe_name(&paths.dir);
+            let name = address.to_string();
             let first = ServerOptions::new()
                 .first_pipe_instance(false)
                 .create(&name)
@@ -5839,28 +5874,36 @@ fn windows_pipe_name(dir: &Path) -> String {
 }
 
 pub async fn connect(paths: &RuntimePaths) -> Result<Box<dyn AsyncStream>> {
+    Ok(connect_at(&paths.address()).await?)
+}
+
+/// Connect to an address [`Listener::bind_at`] listens on.
+///
+/// The error is the system's own, because what it says matters to the caller:
+/// nobody listening there is not the same as somebody who did not answer.
+pub(crate) async fn connect_at(address: &str) -> std::io::Result<Box<dyn AsyncStream>> {
     #[cfg(unix)]
     {
-        let stream = tokio::net::UnixStream::connect(paths.socket_path()).await?;
+        let stream = tokio::net::UnixStream::connect(address).await?;
         Ok(Box::new(stream))
     }
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let name = windows_pipe_name(&paths.dir);
+        let name = address;
         // Every instance can be busy for a moment (another client connected
         // just now); Windows says so with ERROR_PIPE_BUSY and the documented
         // answer is to try again shortly. Anything else is the real error.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            match ClientOptions::new().open(&name) {
+            match ClientOptions::new().open(name) {
                 Ok(stream) => return Ok(Box::new(stream)),
                 Err(error)
                     if pipe_busy(&error) && tokio::time::Instant::now() < deadline =>
                 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -5873,7 +5916,7 @@ fn pipe_busy(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_PIPE_BUSY)
 }
 
-async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Option<String>> {
+pub(crate) async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Option<String>> {
     let mut bytes = Vec::new();
     let mut one = [0u8; 1];
     loop {

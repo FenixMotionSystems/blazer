@@ -386,20 +386,26 @@ pub struct BlazerClientTomlRemote {
     pub all: bool,
 }
 
-/// `[peers]` — what this client does with a message from a session that runs
-/// on another machine.
+/// `[peers]` — who this client's sessions talk to.
 ///
-/// `remote = "ask"` (the default, also what an absent or misspelled value
-/// means) holds those messages until the person accepts them; `"allow"`
-/// delivers them like a local one; `"off"` refuses them before they are held.
-/// The server only relays, so the decision has to live here, with the person's
-/// own client, and never on the wire.
+/// `remote` is about a session on another machine: `"allow"` (the default, also
+/// what an absent value means) delivers its message like a local one; `"ask"`,
+/// and a misspelled value, hold it until the person accepts it; `"off"` refuses
+/// it before it is held. The server only relays, so the decision has to live
+/// here, with the person's own client, and never on the wire.
+///
+/// `local` is about the other Blazer windows of this computer: `"allow"` (the
+/// default) or `"off"`, which neither shows this one to them nor looks for
+/// theirs.
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct BlazerClientTomlPeers {
     /// `ask` | `allow` | `off`. Kept as text so a value this build does not
     /// know falls back to asking instead of failing to read the whole file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// `allow` | `off`. A value nobody knows is `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<String>,
 }
 
 /// `[browser] id = "firefox"` — which of the installed browsers the agent

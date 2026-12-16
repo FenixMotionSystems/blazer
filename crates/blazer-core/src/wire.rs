@@ -244,6 +244,14 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             session_id: sid,
             id,
         },
+        // On the wire it says only that the reply in progress is closed: who
+        // follows a session from elsewhere reads the message itself in the
+        // transcript, and a type an older server does not know would cost the
+        // whole frame.
+        AgentMessage::PeerMessageRead { .. } => ServerMessage::UserMessageDelivered {
+            session_id: sid,
+            id: None,
+        },
         AgentMessage::PermissionModeChanged { mode, previous } => {
             ServerMessage::PermissionModeChanged {
                 mode,
@@ -374,6 +382,10 @@ mod tests {
             AgentMessage::UserMessageDelivered {
                 id: Some("m1".into()),
             },
+            AgentMessage::PeerMessageRead {
+                kind: "peer:casa/diseño".into(),
+                content: "hola".into(),
+            },
             AgentMessage::PermissionModeChanged {
                 mode: "plan".into(),
                 previous: "default".into(),
@@ -422,6 +434,7 @@ mod tests {
             json!({ "type": "skill_proposal", "session_id": "s1", "id": "p1",
                     "name": "n", "description": "d" }),
             json!({ "type": "user_message_delivered", "session_id": "s1", "id": "m1" }),
+            json!({ "type": "user_message_delivered", "session_id": "s1" }),
             json!({ "type": "permission_mode_changed", "mode": "plan",
                     "previous": "default", "session_id": "s1" }),
             json!({ "type": "compacting", "session_id": "s1" }),

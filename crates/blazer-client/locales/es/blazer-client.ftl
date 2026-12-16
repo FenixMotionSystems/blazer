@@ -1226,6 +1226,9 @@ peer-refused-remote-off = esta instancia no acepta mensajes de otras máquinas (
 peer-refused-queue-full = «{ $address }» tiene { $max } mensajes sin leer: no se aceptan más hasta que los lea
 peer-refused-gone = la sesión a la que iba ya no está
 peer-refused-held-full = hay { $max } mensajes de otras máquinas esperando un sí: no se aceptan más hasta que se lean
+peer-refused-no-answer = la ventana de Blazer que lleva «{ $address }» no lo ha recogido: { $why }
+peer-woke-title = Otra sesión ha escrito
+peer-woke-body = { $from } ha escrito a «{ $session }», que está contestando de fondo.
 peer-held-gone = Ese mensaje ya no estaba esperando.
 peer-held-rejected = Rechazado. Avisando a { $from } de que no ha entrado.
 peer-held-reply = Rechacé tu mensaje para «{ $session }»: aquí no entra sin un sí de la persona. No lo repitas.
@@ -1272,6 +1275,10 @@ config-note-spends = Cuesta una llamada al modelo cada vez que vuelves a una ses
 config-note-notices = Sin avisos del escritorio, las preguntas del agente se quedan sólo en la TUI.
 config-note-skills = Sin skills el índice no va en el prompt y la herramienta de cargarlas contesta que las tienes apagadas; al encenderlas funcionan al momento. No es un filtro, es el interruptor.
 config-preview-title = Cambio en { $file }
+approval-message-more = { $count ->
+    [one] … y 1 línea más
+   *[other] … y { $count } líneas más
+}
 config-applied = { $key } = { $value } · guardado en { $file }
 config-applied-removed = { $key } borrado de { $file }: vuelve el valor por defecto
 config-applied-now = { $key } aplicado ahora

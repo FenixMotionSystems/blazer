@@ -42,6 +42,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::SkillNotice { .. } => "SkillNotice",
         AgentMessage::SkillProposal { .. } => "SkillProposal",
         AgentMessage::UserMessageDelivered { .. } => "UserMessageDelivered",
+        AgentMessage::PeerMessageRead { .. } => "PeerMessageRead",
         AgentMessage::TodoUpdated { .. } => "TodoUpdated",
         AgentMessage::Compacting => "Compacting",
         AgentMessage::Compacted { .. } => "Compacted",

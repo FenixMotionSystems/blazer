@@ -445,6 +445,13 @@ pub enum AgentMessage {
     /// `InjectionBox`; plain injections carry none and arrive in send order.
     UserMessageDelivered { id: Option<String> },
 
+    /// A message another session wrote has just entered the model's context.
+    /// `kind` and `content` are what the transcript on disk records, so a
+    /// client paints it now exactly as it will when the session is opened again.
+    /// Without it a session woken by another one started working with nothing
+    /// on screen to say why.
+    PeerMessageRead { kind: String, content: String },
+
     /// Session metadata was updated by the server (server mode only).
     /// The TUI should update its local session name/preview accordingly.
     SessionMetadataUpdated {

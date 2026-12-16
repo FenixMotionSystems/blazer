@@ -16,6 +16,11 @@ test('command without description falls back to the bare command', () => {
   expect(formatToolArgsSummary(args)).toBe('ls -la');
 });
 
+test('a message to another session says to whom and what', () => {
+  const args = JSON.stringify({ to: 'casa/fix-build', text: 'traigo un parche' });
+  expect(formatToolArgsSummary(args)).toBe('→ casa/fix-build · «traigo un parche»');
+});
+
 test('non-JSON args are returned as-is', () => {
   expect(formatToolArgsSummary('not json')).toBe('not json');
 });

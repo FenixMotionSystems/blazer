@@ -656,7 +656,48 @@ fn with_message_snippet(row: String, args: &serde_json::Value) -> String {
     }
 }
 
+/// What a message to another session says, for the card that asks whether it
+/// may be sent: its first lines, and how many lines stay out. Whoever answers
+/// has to read it, so it is never only a snippet, but a long one must leave
+/// room for the answers.
+pub fn message_preview(text: &str) -> (Vec<String>, usize) {
+    const LINES: usize = 8;
+    const CHARS: usize = 600;
+    let all: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let mut room = CHARS;
+    let mut shown = Vec::new();
+    for line in all.iter().take(LINES) {
+        let long = line.chars().count();
+        if long > room {
+            let mut cut: String = line.chars().take(room).collect();
+            cut.push('…');
+            shown.push(cut);
+            break;
+        }
+        room -= long;
+        shown.push(line.to_string());
+    }
+    let left = all.len() - shown.len();
+    (shown, left)
+}
+
 pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
+    // `send_message`: who reads it, and how it starts.
+    if let (Some(to), Some(text)) = (
+        args.get("to").and_then(|v| v.as_str()),
+        args.get("text").and_then(|v| v.as_str()),
+    ) {
+        let start = crate::tui::swarm_message_card::message_snippet(text, 70);
+        return if start.is_empty() {
+            format!("→ {to}")
+        } else {
+            format!("→ {to} · «{start}»")
+        };
+    }
     // Code mode: the row says how much code it is and where it starts, never
     // the whole script — the person reads the calls it makes, one row each,
     // and the code itself is not what they are being asked about.
@@ -1067,6 +1108,19 @@ mod tool_card_summary_tests {
         assert!(
             line.starts_with("Logo for Fénix Deck · ember → o.png"),
             "{line}"
+        );
+    }
+
+    /// 16-12-2026: the row of `send_message` was its name alone, so nobody
+    /// could tell which session it wrote to.
+    #[test]
+    fn a_message_to_another_session_says_to_whom_and_how_it_starts() {
+        assert_eq!(
+            tool_card_summary(
+                "send_message",
+                &json!({"to": "casa/fix-build", "text": "traigo un parche\ny otra cosa"}),
+            ),
+            "→ casa/fix-build · «traigo un parche…»"
         );
     }
 
