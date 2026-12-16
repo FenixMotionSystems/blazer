@@ -434,6 +434,7 @@ mod tests {
             json!({ "type": "skill_proposal", "session_id": "s1", "id": "p1",
                     "name": "n", "description": "d" }),
             json!({ "type": "user_message_delivered", "session_id": "s1", "id": "m1" }),
+            json!({ "type": "user_message_delivered", "session_id": "s1" }),
             json!({ "type": "permission_mode_changed", "mode": "plan",
                     "previous": "default", "session_id": "s1" }),
             json!({ "type": "compacting", "session_id": "s1" }),

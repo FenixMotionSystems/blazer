@@ -3296,6 +3296,36 @@ mod delivered_message_rollover_tests {
         assert_eq!(open.content, "Segunda.");
         assert_eq!(open.thinking, "The user says");
     }
+
+    /// 16-12-2026: the model answered a message from another session that the
+    /// person had never seen on the screen.
+    #[test]
+    fn a_message_of_another_session_is_shown_between_the_two_replies() {
+        let mut app = App::default();
+        let id = app.active_session_id.clone().unwrap();
+        let before = app.active_session().unwrap().messages.len();
+        let kind = blazer_core::peer_sessions::peer_kind_for("casa/fix-build");
+        app.handle_session_agent_message(&id, AgentMessage::ResponseChunk("Primera.".into()));
+        app.handle_session_agent_message(
+            &id,
+            AgentMessage::PeerMessageRead {
+                kind: kind.clone(),
+                content: "traigo un parche".into(),
+            },
+        );
+        app.handle_session_agent_message(&id, AgentMessage::ResponseChunk("Segunda.".into()));
+
+        let session = app.active_session().unwrap();
+        let shown = &session.messages[before..];
+        assert_eq!(shown.len(), 2, "the reply and the message");
+        assert_eq!(shown[0].content, "Primera.");
+        assert_eq!(shown[1].content, "traigo un parche");
+        assert_eq!(shown[1].kind.as_deref(), Some(kind.as_str()));
+        assert_eq!(
+            session.streaming_response.as_ref().unwrap().content,
+            "Segunda."
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1275,6 +1275,10 @@ config-note-spends = Cuesta una llamada al modelo cada vez que vuelves a una ses
 config-note-notices = Sin avisos del escritorio, las preguntas del agente se quedan sólo en la TUI.
 config-note-skills = Sin skills el índice no va en el prompt y la herramienta de cargarlas contesta que las tienes apagadas; al encenderlas funcionan al momento. No es un filtro, es el interruptor.
 config-preview-title = Cambio en { $file }
+approval-message-more = { $count ->
+    [one] … y 1 línea más
+   *[other] … y { $count } líneas más
+}
 config-applied = { $key } = { $value } · guardado en { $file }
 config-applied-removed = { $key } borrado de { $file }: vuelve el valor por defecto
 config-applied-now = { $key } aplicado ahora

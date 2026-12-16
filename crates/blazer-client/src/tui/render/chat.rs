@@ -9,8 +9,8 @@ use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
 use crate::tui::render::utils::{
-    format_tool_args_summary, message_draws_nothing, skill_load_name, tool_card_parts,
-    tool_card_summary, tool_row, QuestionCard, ToolRow,
+    format_tool_args_summary, message_draws_nothing, message_preview, skill_load_name,
+    tool_card_parts, tool_card_summary, tool_row, QuestionCard, ToolRow,
 };
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
@@ -1620,6 +1620,18 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     if session.map_or(true, |s| s.pending_approvals.is_empty()) {
     } else {
         let prompt_block_start = lines.len();
+        // A message for another session is read whole before it is allowed, so
+        // the row keeps only who gets it and the text goes below.
+        let message = {
+            let a = &session.unwrap().pending_approvals[0];
+            (a.tool_name == "send_message")
+                .then(|| {
+                    let to = a.args.get("to")?.as_str()?;
+                    let text = a.args.get("text")?.as_str()?;
+                    Some((format!("→ {to}"), message_preview(text)))
+                })
+                .flatten()
+        };
         let (tool_name, tool_icon, path, what_it_does) = {
             let a = &session.unwrap().pending_approvals[0];
             let icon = ToolType::from_name(&a.tool_name)
@@ -1633,7 +1645,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 .and_then(|v| v.as_str())
                 .map(|d| d.lines().next().unwrap_or("").trim().to_string())
                 .filter(|d| !d.is_empty());
-            let specifics = if reason.is_some() && a.args.get("command").is_none() {
+            let specifics = if let Some((to, _)) = &message {
+                to.clone()
+            } else if reason.is_some() && a.args.get("command").is_none() {
                 format_tool_args_summary(&a.args)
             } else {
                 tool_card_summary(&a.tool_name, &a.args)
@@ -1680,6 +1694,25 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             )]);
             current_y += tail_line_rows(&line, inner.width);
             lines.push(line);
+        }
+
+        if let Some((_, (shown, left))) = message {
+            for row in shown {
+                let line = Line::from(vec![Span::styled(
+                    format!("    {row}"),
+                    Style::default().fg(theme.fg),
+                )]);
+                current_y += tail_line_rows(&line, inner.width);
+                lines.push(line);
+            }
+            if left > 0 {
+                let line = Line::from(vec![Span::styled(
+                    format!("    {}", tr!(app, "approval-message-more", count = left)),
+                    Style::default().fg(theme.fg_dim),
+                )]);
+                current_y += tail_line_rows(&line, inner.width);
+                lines.push(line);
+            }
         }
 
         // Show risk warning if present
@@ -4432,6 +4465,58 @@ mod prompt_option_geometry_tests {
             toggled: vec![],
         });
         app
+    }
+
+    fn message_app(text: &str) -> App {
+        let mut app = approval_app("", None);
+        let approval = &mut app.active_session_mut().unwrap().pending_approvals[0];
+        approval.tool_name = "send_message".into();
+        approval.args = serde_json::json!({ "to": "casa/fix-build", "text": text });
+        app
+    }
+
+    /// 16-12-2026: the card asked whether `send_message` could run and said
+    /// neither who would read it nor what it would say.
+    #[test]
+    fn the_permission_to_write_to_a_session_shows_who_and_the_whole_message() {
+        let mut app = message_app("traigo un parche\n\nsegunda línea");
+        let terminal = render(&mut app, 80, 30);
+        let painted = rows(&terminal);
+
+        let who = row_with(&painted, "casa/fix-build");
+        let first = row_with(&painted, "traigo un parche");
+        let second = row_with(&painted, "segunda línea");
+        assert!(who < first && first < second, "{}", painted.join("\n"));
+        assert_eq!(
+            painted.join("\n").matches("traigo un parche").count(),
+            1,
+            "the message is said once:\n{}",
+            painted.join("\n")
+        );
+    }
+
+    /// A long message never pushes the answers off the screen, and the card
+    /// says that there is more.
+    #[test]
+    fn a_long_message_is_cut_and_the_card_says_so() {
+        let text = (1..=40)
+            .map(|n| format!("línea {n}."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = message_app(&text);
+        let terminal = render(&mut app, 80, 40);
+        let painted = rows(&terminal);
+        let all = painted.join("\n");
+
+        assert!(all.contains("línea 8."), "{all}");
+        assert!(!all.contains("línea 9."), "{all}");
+        assert!(all.contains("32 líneas más"), "{all}");
+
+        let mut app = message_app(&"palabra ".repeat(500));
+        let terminal = render(&mut app, 80, 40);
+        let all = rows(&terminal).join("\n");
+        assert!(all.contains("casa/fix-build"), "{all}");
+        assert!(all.contains('…'), "{all}");
     }
 
     /// «Otra respuesta» no longer paints a second text box: the question panel

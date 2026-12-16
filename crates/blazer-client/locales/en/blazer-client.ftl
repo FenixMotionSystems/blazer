@@ -1275,6 +1275,10 @@ config-note-spends = It spends a model call every time you come back to a sessio
 config-note-notices = With desktop notices off, the agent's questions stay in the TUI only.
 config-note-skills = With skills off the index is not in the prompt and the tool that loads them answers that you have them off; switching them on works at once. This is the switch, not a filter.
 config-preview-title = Change in { $file }
+approval-message-more = { $count ->
+    [one] … and 1 more line
+   *[other] … and { $count } more lines
+}
 config-applied = { $key } = { $value } · saved to { $file }
 config-applied-removed = { $key } removed from { $file }: the default value is back
 config-applied-now = { $key } applied now

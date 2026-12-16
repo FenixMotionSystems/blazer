@@ -16,6 +16,11 @@ export function formatToolArgsSummary(args: string): string {
   const str = (v: unknown): string | undefined =>
     typeof v === 'string' && v.trim() ? v : undefined;
 
+  // `send_message`: who reads it and what it says. The row cuts it to one line.
+  const to = str(parsed.to);
+  const text = str(parsed.text);
+  if (to && text) return `→ ${to} · «${text.trim()}»`;
+
   const description = str(parsed.description);
   // A notebook cell names the file AND the cell: the path alone does not say
   // what is about to change in it (lote 228). Same line as the TUI's.
