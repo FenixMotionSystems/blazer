@@ -553,6 +553,23 @@ struct Inner {
     /// Sessions of this instance that are nobody else's business: a sub-agent
     /// answers to the one that launched it.
     inside: HashSet<String>,
+    /// Address → session, for the ones a session had before. A name is not for
+    /// life: Blazer titles a session by itself after its first message, and the
+    /// answer to that message goes to the name it was signed with (16-12).
+    known_as: HashMap<String, String>,
+}
+
+/// How many addresses are remembered. Past it they are all forgotten, which
+/// costs an answer to a name nobody has any more.
+const MAX_KNOWN_AS: usize = 256;
+
+impl Inner {
+    fn remember(&mut self, address: String, id: &str) {
+        if self.known_as.len() >= MAX_KNOWN_AS {
+            self.known_as.clear();
+        }
+        self.known_as.insert(address, id.to_string());
+    }
 }
 
 /// The registry of live sessions in this process.
@@ -641,6 +658,7 @@ impl PeerSessions {
         }
         for peer in found {
             inner.neighbours.insert(peer.id.clone());
+            inner.remember(format!("{}/{}", peer.machine, peer.name), &peer.id);
             inner.peers.insert(
                 peer.id.clone(),
                 Entry {
@@ -812,12 +830,17 @@ impl PeerSessions {
             inner.neighbours.remove(&peer.id);
         }
         if let Some(existing) = inner.peers.get_mut(&peer.id) {
+            let before = existing.info.clone();
             existing.info.name = peer.name;
             existing.info.project = peer.project;
             existing.info.machine = peer.machine;
             existing.info.home = peer.home;
             existing.info.state = peer.state;
-            return existing.info.clone();
+            let now = existing.info.clone();
+            if before.name != now.name {
+                inner.remember(before.address(), &now.id);
+            }
+            return now;
         }
         // Another window's names are not in the way: its sessions carry the
         // machine in front.
@@ -931,7 +954,27 @@ impl PeerSessions {
     /// Resolve what a sender typed. A bare name only ever means a session of
     /// this instance: another window's session needs `machine/name`, so two
     /// habits of naming a session can never silently pick the wrong one.
+    ///
+    /// A name nobody has now is looked for among the ones somebody had: a
+    /// session that was renamed is still the one that was written to.
     pub fn lookup(&self, target: &str) -> Result<PeerSession, PeerRefusal> {
+        self.lookup_now(target).or_else(|refusal| {
+            let gone = matches!(
+                refusal,
+                PeerRefusal::NoLiveSession { .. } | PeerRefusal::NoLocalSession { .. }
+            );
+            let inner = self.inner.lock().unwrap();
+            inner
+                .known_as
+                .get(target.trim())
+                .filter(|_| gone)
+                .and_then(|id| inner.peers.get(id))
+                .map(|entry| entry.info.clone())
+                .ok_or(refusal)
+        })
+    }
+
+    fn lookup_now(&self, target: &str) -> Result<PeerSession, PeerRefusal> {
         let target = target.trim();
         if target.is_empty() {
             return Err(PeerRefusal::NoLiveSession {
@@ -1141,6 +1184,8 @@ impl PeerSessions {
             ts: message.ts,
         };
         let mut inner = self.inner.lock().unwrap();
+        // Whatever the sender is called by the time it is answered.
+        inner.remember(message.from.clone(), &message.from_id);
         // The same message relayed twice is one message, held or delivered.
         if is_duplicate(&mut inner, &message) {
             return PeerSend::Suppressed {
@@ -1399,6 +1444,48 @@ mod tests {
         let message = reads.try_recv().expect("it is read between two tools");
         assert_eq!(message.text, "el parche está listo");
         assert_eq!(message.from, "casa/fix-build", "an answer knows where to go");
+    }
+
+    /// Seen with two real windows: the first one's session got its title while
+    /// the second read the message, and the answer to the old name was refused.
+    #[tokio::test]
+    async fn an_answer_reaches_a_session_that_was_renamed_meanwhile() {
+        let (here, there, _window) = two_windows();
+        // The way back, from «there» to «here».
+        let home = Window::with(Arc::clone(&here));
+        let show = |name: &str| {
+            *home.shows.lock().unwrap() = vec![PeerRegistration {
+                machine: "casa".into(),
+                ..PeerRegistration::local("a", name, "blazer")
+            }];
+        };
+        there.set_neighbours(home.clone());
+        here.send_and_report("a", "casa/diseño", "¿lo miras?", false, None)
+            .await;
+        show("Parche del visor");
+
+        let said = there
+            .send_and_report("b", "casa/fix-build", "mirado", false, None)
+            .await;
+        assert!(said.starts_with("Queued for"), "{said}");
+
+        // A name that is somebody else's now is theirs.
+        home.shows.lock().unwrap().push(PeerRegistration {
+            machine: "casa".into(),
+            ..PeerRegistration::local("z", "fix-build", "otro")
+        });
+        there.look_around().await;
+        assert_eq!(there.lookup("casa/fix-build").unwrap().id, "z");
+    }
+
+    #[test]
+    fn a_session_of_this_instance_answers_to_the_name_it_had() {
+        let registry = registry();
+        local(&registry, "a", "sesion-1234");
+        local(&registry, "a", "Parche del visor");
+        assert_eq!(registry.lookup("sesion-1234").unwrap().id, "a");
+        registry.unregister("a");
+        assert!(registry.lookup("sesion-1234").is_err());
     }
 
     /// `peers.remote` is about other machines: the door it closes is not the

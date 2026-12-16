@@ -4137,11 +4137,19 @@ impl Agent {
     /// order, and the kind records the sender so a client can show it.
     async fn append_peer_message(&mut self, message: crate::peer_sessions::PeerMessage) {
         let text = message.render_for_model();
+        let kind = message.session_kind();
         let _ = self.append_session_entry(&SessionEntry::User {
             content: text.clone(),
             ts: now_ts(),
-            kind: Some(message.session_kind()),
+            kind: Some(kind.clone()),
         });
+        let _ = self
+            .event_tx
+            .send(AgentMessage::PeerMessageRead {
+                kind,
+                content: text.clone(),
+            })
+            .await;
         self.push_turn_message(ChatMessage::text("user", text));
     }
 

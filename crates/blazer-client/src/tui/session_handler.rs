@@ -1400,19 +1400,23 @@ impl App {
             // the next call's thinking and text were glued onto the reply
             // before it ("Keep it tight.The user says…", 2026-11-03), the
             // same bug the web fixed on 2026-10-22.
-            AgentMessage::UserMessageDelivered { id } => {
-                let open = self
-                    .sessions
-                    .get(session_id)
-                    .and_then(|s| s.streaming_response.as_ref())
-                    .is_some_and(|stream| {
-                        !stream.thinking.trim().is_empty()
-                            || !stream.content.trim().is_empty()
-                            || !stream.tool_results.is_empty()
+            AgentMessage::PeerMessageRead { kind, content } => {
+                self.close_the_open_reply(session_id, is_active);
+                if let Some(session) = self.sessions.get_mut(session_id) {
+                    session.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::User,
+                        content,
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        kind: Some(kind),
+                        timestamp: chrono::Local::now().into(),
                     });
-                if open {
-                    self.seal_streaming_message(session_id, is_active);
                 }
+            }
+            AgentMessage::UserMessageDelivered { id } => {
+                self.close_the_open_reply(session_id, is_active);
                 if let Some(id) = id.as_deref() {
                     self.deliver_queued_reminder(session_id, id, is_active);
                 }
@@ -3501,6 +3505,23 @@ impl App {
         }
         if follow_bottom {
             self.scroll_to_bottom();
+        }
+    }
+
+    /// [`App::seal_streaming_message`], when there is something in the reply: a
+    /// message has just reached the model and what it writes next answers that.
+    fn close_the_open_reply(&mut self, session_id: &str, is_active: bool) {
+        let open = self
+            .sessions
+            .get(session_id)
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_some_and(|stream| {
+                !stream.thinking.trim().is_empty()
+                    || !stream.content.trim().is_empty()
+                    || !stream.tool_results.is_empty()
+            });
+        if open {
+            self.seal_streaming_message(session_id, is_active);
         }
     }
 
