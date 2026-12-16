@@ -84,19 +84,30 @@ RUN sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
     && sed -i 's/computer-use = \["mk", "image"\]/computer-use = ["image"]/' crates/blazer-core/Cargo.toml
 # Los crates `include_str!` recursos desde ../../prompts/
 COPY prompts/ prompts/
-# Paralelismo de compilación configurable. Por defecto 1 (seguro en hosts con
-# poca RAM como el servidor de despliegue, ~7 GB, donde el árbol lance/arrow
-# OOMea con varios rustc a la vez). En máquinas con RAM de sobra, override con
-# --build-arg CARGO_BUILD_JOBS=N.
-ARG CARGO_BUILD_JOBS=1
-ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+# Cuántos crates a la vez, y cuántos cuando las librerías de terceros ya están
+# compiladas (ver build-release.sh). Las de terceros van de una en una: el árbol
+# lance/arrow agota la memoria de un servidor de ~7 GB con varios rustc a la
+# vez. En máquinas con RAM de sobra: --build-arg BUILD_JOBS=N.
+ARG BUILD_JOBS=1
+ARG BUILD_JOBS_CACHED=4
 # Disable LTO for the server binary. LTO holds the whole crate graph's IR in
 # memory for the final `blazer_server` rustc — that single process peaked ~8.4GB
 # (lance/arrow monomorphized in) and OOM-killed on constrained build hosts. The
 # server is an internal self-hosted binary; LTO's marginal runtime gain isn't
 # worth the build-RAM blowup. Functionally identical output.
 ENV CARGO_PROFILE_RELEASE_LTO=false
-RUN cargo build --release -p blazer-server
+# One unit per crate (the workspace's release profile) leaves rustc on a single
+# core for minutes. The `blazer-server` binary, measured 16-12: 1 unit 160 s and
+# 2.5 GB, 4 units 80 s and 2.9 GB, 16 units 61 s and 3.5 GB. Four, because the
+# deploy machine has about that much to spare.
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
+# `target/` outlives the build in a cache mount, so a deploy compiles what
+# changed and not ~500 crates. It is not part of the image: the binary is copied
+# out of it.
+COPY deploy/build-release.sh deploy/build-release.sh
+RUN --mount=type=cache,id=blazer-server-target,target=/build/target,sharing=locked \
+    BUILD_JOBS=${BUILD_JOBS} BUILD_JOBS_CACHED=${BUILD_JOBS_CACHED} \
+    sh deploy/build-release.sh blazer-server /build/blazer-server
 
 # ---------------------------------------------------------------------------
 # Etapa 2: construir la SPA SvelteKit
@@ -154,7 +165,7 @@ RUN curl -fsSL -o /tmp/pandoc.deb \
 WORKDIR /opt/blazer
 
 # Binario compilado
-COPY --from=builder /build/target/release/blazer-server ./bin/blazer-server
+COPY --from=builder /build/blazer-server ./bin/blazer-server
 
 # Assets web (SPA)
 COPY --from=web-builder /web-src/build ./web/build

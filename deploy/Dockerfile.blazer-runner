@@ -15,7 +15,15 @@ RUN sed -i '/"desktop\/src-tauri"/d' Cargo.toml
 # never activates that feature either.
 RUN sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
     && sed -i 's/computer-use = \["mk", "image"\]/computer-use = ["image"]/' crates/blazer-core/Cargo.toml
-RUN cargo build --release -p blazer-runner
+# Same as the server's image: `target/` is kept between builds, and one codegen
+# unit plus LTO is not worth minutes of a single core here.
+ENV CARGO_PROFILE_RELEASE_LTO=false
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
+COPY deploy/build-release.sh deploy/build-release.sh
+RUN --mount=type=cache,id=blazer-runner-target,target=/build/target,sharing=locked \
+    --mount=type=cache,id=blazer-runner-registry,target=/usr/local/cargo/registry \
+    BUILD_JOBS=4 BUILD_JOBS_CACHED=4 TARGET_MAX_MB=4000 \
+    sh deploy/build-release.sh blazer-runner /build/blazer-runner
 
 # Runtime: the toolbox + bwrap + the daemon.
 # Toolbox is organised around the first workspace profiles (see crates/blazer-runner/
@@ -409,7 +417,7 @@ RUN printf '%s\n' \
     'export RUSTUP_HOME=/opt/rustup' \
     'export PATH=/usr/local/bin:/opt/cargo/bin:/opt/bun/bin:/opt/go/bin:$PATH' \
     > /etc/profile.d/blazer-toolbox.sh
-COPY --from=builder /build/target/release/blazer-runner /usr/local/bin/blazer-runner
+COPY --from=builder /build/blazer-runner /usr/local/bin/blazer-runner
 ENV BLAZER_WORKSPACES_DIR=/workspaces BLAZER_RUNNER_PORT=5100
 EXPOSE 5100
 CMD ["blazer-runner"]
