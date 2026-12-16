@@ -87,15 +87,6 @@ impl ServerKnowledgeSearch {
             projects_root,
         }
     }
-
-    /// `<projects_root>/<project>/.blazer/knowledge` — where uploaded knowledge
-    /// documents are stored as `.md` (mirrors `agentes::knowledge_dir`).
-    fn knowledge_dir(&self, project: &str) -> PathBuf {
-        self.projects_root
-            .join(project)
-            .join(".blazer")
-            .join("knowledge")
-    }
 }
 
 #[async_trait::async_trait]

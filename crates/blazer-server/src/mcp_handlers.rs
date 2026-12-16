@@ -1005,7 +1005,11 @@ pub(crate) async fn answer_oauth_callback(
     query: &McpOAuthCallbackQuery,
 ) -> Response {
     if let Some(error) = query.error.as_deref() {
-        warn!(error = %error, "the authorization server refused an MCP login");
+        warn!(
+            error = %error,
+            reason = query.error_description.as_deref().unwrap_or(""),
+            "the authorization server refused an MCP login"
+        );
         return (
             StatusCode::BAD_REQUEST,
             login_page(

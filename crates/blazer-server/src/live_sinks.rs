@@ -293,6 +293,7 @@ impl LiveSinks {
 
     /// How many devices are listening to this session right now. A connection
     /// whose reader has gone away is not one of them.
+    #[cfg(test)]
     async fn destinations(&self, session_id: &str) -> usize {
         let mut map = self.0.write().await;
         match map.get_mut(session_id) {

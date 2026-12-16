@@ -486,7 +486,7 @@ pub struct AppState {
     /// The MCP servers a project brings (its `.mcp.json`), one manager each,
     /// built the first time a session works there (lote 4 of the 01-12 design,
     /// task 4). They sit beside the server's own and never replace them.
-    pub project_mcp: Arc<mcp_project::ProjectMcpManagers>,
+    pub(crate) project_mcp: Arc<mcp_project::ProjectMcpManagers>,
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
     pub session_manager: Arc<SessionManager>,

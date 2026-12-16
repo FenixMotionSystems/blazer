@@ -661,6 +661,7 @@ pub(crate) fn plan_allows(
         })
 }
 
+#[cfg(test)]
 fn allows_tool_without_host_approval_pure(
     tool_type: &ToolType,
     permission_mode: &PermissionMode,
@@ -2189,6 +2190,7 @@ impl Agent {
     /// `tool_requires_approval` with the `mcp_call` resolved from its
     /// arguments: the person's rules and the mode are applied to what the call
     /// really is.
+    #[cfg(test)]
     fn tool_requires_approval_with_mcp(
         &self,
         tool_type: &ToolType,
@@ -2256,6 +2258,7 @@ impl Agent {
         }
     }
 
+    #[cfg(test)]
     fn tool_requires_approval(&self, tool_type: &ToolType) -> bool {
         !self.allows_tool_without_host_approval(tool_type)
     }
