@@ -1871,6 +1871,15 @@ impl BackendManager {
         Ok(handle)
     }
 
+    /// Drop the clients cached per (provider, model) for one provider: its
+    /// config has changed, and the next request builds its own from it.
+    async fn forget_model_clients(&self, provider_id: &str) {
+        self.model_clients
+            .write()
+            .await
+            .retain(|(id, _), _| id != provider_id);
+    }
+
     /// A client built for exactly this (provider, model), created once.
     async fn client_for_model(
         &self,
@@ -2823,7 +2832,9 @@ impl BackendManager {
                     blazer_common::ledger::forget_prices();
                     if let Some(runtime) = self.providers.write().await.get_mut(&id) {
                         apply_published_metadata(&mut runtime.config, &published);
+                        runtime.forget_client();
                     }
+                    self.forget_model_clients(&id).await;
                     all.extend(changes);
                 }
             }
@@ -2935,8 +2946,13 @@ impl BackendManager {
             apply_declared_models(&mut runtime.config, &declared_models);
             fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
+            // A client carries what its model was known to take when it was
+            // built, so the ones built before this answer are out of date: a
+            // model that hears went on being sent «does not accept audio».
+            runtime.forget_client();
             runtime.config.clone()
         };
+        self.forget_model_clients(&provider_id).await;
 
         // Save what was fetched. Without this the live list lived only in
         // memory and the next restart went back to `providers.json` — the
@@ -10339,6 +10355,73 @@ pub(crate) mod tests {
             headers,
             vec!["Bearer at-old".to_string(), "Bearer at-new".to_string()],
             "the second turn carries the renewed bearer"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// 16-12: a model that hears stayed deaf until the server's settings were
+    /// touched. The refresh wrote «audio» in the provider's config — the picker
+    /// showed it — but the clients already built kept what the catalogue had
+    /// said before the endpoint answered, and every turn went out with «the
+    /// current model does not accept audio». What a refresh learns has to reach
+    /// the clients, the provider's own and the ones of its other models.
+    #[tokio::test]
+    async fn what_a_refresh_learns_reaches_the_clients_already_built() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-refresh-clients.json");
+        let auth_path = unique_temp_path("auth-refresh-clients.json");
+        let routes_path = unique_temp_path("routes-refresh-clients.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let (base, _seen, upstream) = spawn_models_upstream(
+            "200 OK",
+            r#"{"data":[
+                {"id":"ear-a","architecture":{"input_modalities":["text","audio"]}},
+                {"id":"ear-b","architecture":{"input_modalities":["text","audio"]}}
+            ]}"#,
+        )
+        .await;
+        let mut config = Config::default();
+        config.backend.active_provider = Some("ears".into());
+        let mut ears = local_provider("Ears", "ear-a");
+        ears.base_url = format!("{base}/v1");
+        ears.models = vec!["ear-a".into(), "ear-b".into()];
+        config.providers.insert("ears".into(), ears);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let own = manager.provider_handle_for("ears", None).await.unwrap();
+        let other = manager
+            .provider_handle_for("ears", Some("ear-b"))
+            .await
+            .unwrap();
+        assert!(!own.config.audio_supported_for_active_model());
+
+        manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "ears".into(),
+            })
+            .await
+            .expect("the endpoint answers");
+
+        let own_after = manager.provider_handle_for("ears", None).await.unwrap();
+        let other_after = manager
+            .provider_handle_for("ears", Some("ear-b"))
+            .await
+            .unwrap();
+        upstream.abort();
+        assert!(own_after.config.audio_supported_for_active_model());
+        assert!(
+            !Arc::ptr_eq(&own.client, &own_after.client),
+            "the provider's own client was built before it was known to hear"
+        );
+        assert!(
+            !Arc::ptr_eq(&other.client, &other_after.client),
+            "and so was the one of its other model"
         );
 
         let _ = std::fs::remove_file(providers_path);

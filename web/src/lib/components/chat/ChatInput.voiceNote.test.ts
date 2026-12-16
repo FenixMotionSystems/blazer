@@ -458,6 +458,19 @@ describe('esperando el permiso del micro', () => {
     expect(sent).toEqual([]);
   });
 
+  test('un permiso que se niega tras cambiar de chat no deja el botón bloqueado', async () => {
+    installFakeMicro(true, 120);
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+    micButton()!.click();
+
+    // Un id propio: otros ficheros de la suite dejan un modelo puesto en «chat-2».
+    app.activeChatId = 'chat-permiso-negado';
+    await tick(300);
+
+    expect(micButton()?.disabled).toBe(false);
+  });
+
   test('desmontar mientras espera el permiso suelta el micro en cuanto llega', async () => {
     setup();
     micButton()!.click();

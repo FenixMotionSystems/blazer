@@ -4297,13 +4297,18 @@ impl OpenAiCompatClient {
                             .ok()
                             .map(ChatCompletionRequestMessage::User)
                     } else {
-                        // Multimodal: text + image parts
+                        // Multimodal: text + image parts. Nothing typed is no
+                        // text part, not an empty one: a voice note is the
+                        // whole message.
                         let mut parts: Vec<ChatCompletionRequestUserMessageContentPart> =
-                            vec![ChatCompletionRequestUserMessageContentPart::Text(
+                            Vec::new();
+                        if !msg.content.is_empty() {
+                            parts.push(ChatCompletionRequestUserMessageContentPart::Text(
                                 ChatCompletionRequestMessageContentPartText {
                                     text: msg.content.clone(),
                                 },
-                            )];
+                            ));
+                        }
                         for img in &msg.images {
                             if let Some(kind) = MediaKind::of(&img.mime_type) {
                                 parts.push(media_part(img, kind, media, &mut media_parts));
@@ -12283,6 +12288,20 @@ mod media_input_tests {
             .expect("an input_audio part");
         assert_eq!(audio["input_audio"]["format"], "wav");
         assert_eq!(audio["input_audio"]["data"], B64.encode(b"RIFF"));
+    }
+
+    /// A voice note with nothing typed is the whole message: no empty text
+    /// part goes in front of it.
+    #[test]
+    fn a_voice_note_alone_is_the_only_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input = input_with(attachment(&dir, "nota.wav", b"RIFF"));
+        for message in &mut input.messages {
+            message.content = String::new();
+        }
+        let parts = sent_parts(&input, ALL);
+        let kinds: Vec<_> = parts.iter().map(|p| p["type"].clone()).collect();
+        assert_eq!(kinds, ["input_audio"], "{parts:?}");
     }
 
     /// A phone records `.m4a` (AAC in MP4) and most endpoints take only wav

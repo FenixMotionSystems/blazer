@@ -443,6 +443,9 @@
     // Invalida cualquier intento que siga esperando el permiso: sus pistas,
     // cuando lleguen, se sueltan en `startVoiceNote` sin grabar nada.
     voiceAttempt += 1;
+    // Y deja el botón libre: si el permiso se niega después, ese intento ya no
+    // es quien para apagar esta marca y el micro quedaría bloqueado.
+    voicePending = false;
     if (voiceTimer) {
       clearInterval(voiceTimer);
       voiceTimer = null;
@@ -507,7 +510,8 @@
     // se suelta y no se graba nada, en ningún chat.
     if (attempt !== voiceAttempt || voiceChatKey !== draftKey) {
       for (const track of stream.getTracks()) track.stop();
-      voicePending = false;
+      // Solo si nadie ha empezado otro intento entre tanto: la marca es suya.
+      if (attempt === voiceAttempt) voicePending = false;
       return;
     }
     voicePending = false;
@@ -1565,7 +1569,9 @@
            explaining (and Shift+Enter cannot be typed there). It is the first
            thing to go when the row runs out of room. -->
       <div class="send-group">
-        {#if !softKeyboard}
+        <!-- Not while recording: the bar takes the room the hint needs, and the
+             two were drawn one on top of the other (lote 233). -->
+        {#if !softKeyboard && !voiceRecording}
           <!-- The three kinds, in three words: the title spells all of them out,
                Shift+Enter included. It is the first thing to go when the row
                runs out of room. A session on a PC knows two: Enter is a «now»
