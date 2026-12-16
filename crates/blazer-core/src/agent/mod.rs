@@ -9807,6 +9807,7 @@ impl Agent {
             return format!("list_sessions: {}", crate::peer_sessions::NO_REGISTRY);
         };
         let me = self.session.session_id();
+        peers.look_around().await;
         let others: Vec<_> = peers
             .list()
             .into_iter()
@@ -9818,9 +9819,9 @@ impl Agent {
     /// Leave a message for another session. Every outcome is reported: a
     /// message that did not reach anyone must not look like one that did.
     ///
-    /// One for another machine cannot be handed over here: the surface takes
-    /// it to the server (`PeerSessions::relay`), and what comes back is the
-    /// server's word — a hand-over, never a delivery.
+    /// One for another window of this computer is handed to it directly. One for
+    /// another machine goes by the server (`PeerSessions::relay`), and what
+    /// comes back is the server's word — a hand-over, never a delivery.
     async fn handle_send_message(&self, args: &serde_json::Value) -> String {
         let Some(peers) = &self.session_peers else {
             return format!("send_message: {}", crate::peer_sessions::NO_REGISTRY);
@@ -9849,13 +9850,9 @@ impl Agent {
             .get("reply_to")
             .and_then(|value| value.as_str())
             .filter(|value| !value.trim().is_empty());
-        let outcome = peers.send(self.session.session_id(), to, text, wake, reply_to);
-        if let crate::peer_sessions::PeerSend::Outbound { message } = outcome {
-            let id = message.id.clone();
-            let answer = peers.relay(message).await;
-            return crate::peer_sessions::outbound_outcome(to, &id, answer);
-        }
-        crate::peer_sessions::send_outcome(to, &outcome)
+        peers
+            .send_and_report(self.session.session_id(), to, text, wake, reply_to)
+            .await
     }
 
     async fn handle_swarm_list(&self, args: &serde_json::Value) -> String {

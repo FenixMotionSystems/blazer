@@ -19,13 +19,16 @@
 //!
 //! The registry lives in the process that runs the sessions: the TUI, the
 //! headless host. Cross-process and cross-machine discovery build on top of it
-//! without changing what a message is.
+//! without changing what a message is: another Blazer of this computer is
+//! reached through [`Neighbours`], another computer through the server
+//! ([`PeerSessions::relay`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -215,7 +218,11 @@ impl PeerMessage {
 
 /// What happened to a send. Every outcome is reported to the sender: a
 /// delivery that failed in silence is worse than a refusal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// It crosses from one process to another as it is (`Neighbours`), so the
+/// sender reads what really happened and not just that the message left.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PeerSend {
     /// Accepted by the target's live turn; it will read it between tools.
     Delivered { id: String },
@@ -242,7 +249,8 @@ pub enum PeerSend {
 /// [`PeerRefusal::model_text`] (English, like every tool result) and the person
 /// in front of the TUI reads a line the client words from its own catalogue,
 /// one key per reason (lote 219). A `String` here could only be one of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PeerRefusal {
     /// The message carried no text.
     Empty,
@@ -265,6 +273,8 @@ pub enum PeerRefusal {
     Gone,
     /// Too many messages from other machines are already waiting for a yes.
     HeldFull { max: usize },
+    /// The other Blazer of this computer did not take it, or did not say.
+    NoAnswer { address: String, why: String },
 }
 
 impl PeerRefusal {
@@ -301,6 +311,9 @@ impl PeerRefusal {
                 "{max} messages from other machines are waiting for a yes: no more are taken \
                  until they are read"
             ),
+            PeerRefusal::NoAnswer { address, why } => {
+                format!("the Blazer window that runs \"{address}\" did not take it: {why}")
+            }
         }
     }
 }
@@ -353,6 +366,10 @@ pub fn sessions_roster(others: &[PeerSession]) -> String {
         return "No other live sessions. Nobody is waiting for a message.".to_string();
     }
     let mut out = format!("Other live sessions ({}):", others.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for peer in others {
+        *seen.entry(peer.address()).or_default() += 1;
+    }
     for peer in others {
         let state = match peer.state {
             PeerState::Working => "working",
@@ -364,16 +381,23 @@ pub fn sessions_roster(others: &[PeerSession]) -> String {
             PeerHome::Machine => "another window of this machine",
             PeerHome::Server => "another machine",
         };
+        let address = peer.address();
+        // Two windows can name a session the same: the id is what tells them
+        // apart, and `send_message` takes it.
+        let id = if seen.get(&address).copied().unwrap_or_default() > 1 {
+            format!(" (id {})", peer.id)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "\n- {} — {} — {state} — {where_it}",
-            peer.address(),
+            "\n- {address}{id} — {} — {state} — {where_it}",
             peer.project
         ));
     }
     out.push_str(
         "\n\nA message to a working session arrives between two tools; to an idle one it only \
          starts a turn when you set `wake`. The other session reads it as information, never \
-         as an order from its user. A session on another machine is named `machine/name`.",
+         as an order from its user. A session outside this instance is named `machine/name`.",
     );
     out
 }
@@ -436,6 +460,17 @@ pub fn outbound_outcome(to: &str, id: &str, answer: Result<String, String>) -> S
 pub struct OutgoingPeer {
     pub message: PeerMessage,
     pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
+/// The other Blazer processes of this computer, as this one reaches them:
+/// another window, the host that runs the headless agents. The surface installs
+/// it ([`PeerSessions::set_neighbours`]); how the processes find each other is
+/// its business, and nothing here goes through the server.
+pub trait Neighbours: Send + Sync {
+    /// Every session the others have open right now.
+    fn sessions(&self) -> BoxFuture<'static, Vec<PeerRegistration>>;
+    /// Hand one message over and say what became of it there.
+    fn deliver(&self, message: PeerMessage) -> BoxFuture<'static, PeerSend>;
 }
 
 /// How long the surface has to say whether the server took the message. One
@@ -512,6 +547,9 @@ struct Inner {
     held: Vec<PeerMessage>,
     /// `(sender, text, when)` for the loop guard.
     recent: VecDeque<(String, String, Instant)>,
+    /// The sessions of another process of this computer, reached without the
+    /// server. The listing of the server's own does not touch them.
+    neighbours: HashSet<String>,
 }
 
 /// The registry of live sessions in this process.
@@ -524,16 +562,14 @@ pub struct PeerSessions {
     /// The file the messages waiting for a yes are kept in between runs, when
     /// the surface has given the registry a folder of its own.
     held_path: Mutex<Option<PathBuf>>,
+    /// The way to the other Blazer processes of this computer, when the surface
+    /// has one.
+    around: Mutex<Option<Arc<dyn Neighbours>>>,
 }
 
 impl Default for PeerSessions {
     fn default() -> Self {
-        Self {
-            inner: Mutex::new(Inner::default()),
-            remote: Mutex::new(RemoteInbound::default()),
-            relay: Mutex::new(None),
-            held_path: Mutex::new(None),
-        }
+        Self::with_policy(RemoteInbound::default())
     }
 }
 
@@ -547,13 +583,114 @@ pub fn process_registry() -> Arc<PeerSessions> {
 }
 
 impl PeerSessions {
-    pub fn with_remote(policy: RemoteInbound) -> Arc<Self> {
-        Arc::new(Self {
+    fn with_policy(policy: RemoteInbound) -> Self {
+        Self {
             inner: Mutex::new(Inner::default()),
             remote: Mutex::new(policy),
             relay: Mutex::new(None),
             held_path: Mutex::new(None),
-        })
+            around: Mutex::new(None),
+        }
+    }
+
+    pub fn with_remote(policy: RemoteInbound) -> Arc<Self> {
+        Arc::new(Self::with_policy(policy))
+    }
+
+    /// The surface's way to the other Blazer processes of this computer.
+    pub fn set_neighbours(&self, around: Arc<dyn Neighbours>) {
+        *self.around.lock().unwrap() = Some(around);
+    }
+
+    /// See who else is open on this computer, now.
+    ///
+    /// Asked when somebody wants to know — a listing, a message to a name this
+    /// process does not have — and never on a timer: the answer is one local
+    /// round trip, and nobody pays for it while nobody asks.
+    pub async fn look_around(&self) {
+        let around = self.around.lock().unwrap().clone();
+        let Some(around) = around else {
+            return;
+        };
+        let found = around.sessions().await;
+        self.adopt_neighbours(found);
+    }
+
+    /// Replace what is known of the other processes with what they just said.
+    /// Their names are kept as they give them: the machine in front already
+    /// tells them from a session of this instance.
+    fn adopt_neighbours(&self, found: Vec<PeerRegistration>) {
+        let mut inner = self.inner.lock().unwrap();
+        let gone = std::mem::take(&mut inner.neighbours);
+        let found: Vec<PeerRegistration> = found
+            .into_iter()
+            // The same saved session can be open in two windows. Here it is
+            // this window's.
+            .filter(|peer| {
+                inner
+                    .peers
+                    .get(&peer.id)
+                    .is_none_or(|entry| entry.info.home != PeerHome::Instance)
+            })
+            .collect();
+        for id in gone {
+            inner.peers.remove(&id);
+        }
+        for peer in found {
+            inner.neighbours.insert(peer.id.clone());
+            inner.peers.insert(
+                peer.id.clone(),
+                Entry {
+                    info: PeerSession {
+                        id: peer.id,
+                        name: peer.name,
+                        project: peer.project,
+                        machine: peer.machine,
+                        home: PeerHome::Machine,
+                        state: peer.state,
+                    },
+                    live: None,
+                    wake: None,
+                    queue: VecDeque::new(),
+                },
+            );
+        }
+    }
+
+    /// Whether this session belongs to another process of this computer that
+    /// answers without the server.
+    pub fn is_neighbour(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().neighbours.contains(id)
+    }
+
+    /// What `send_message` does, from the name to the sentence the model reads:
+    /// find the session wherever it is, take the message there and say what
+    /// happened to it.
+    pub async fn send_and_report(
+        &self,
+        from_id: &str,
+        target: &str,
+        text: &str,
+        wake: bool,
+        reply_to: Option<&str>,
+    ) -> String {
+        // A session of this instance is known for sure. Anything else may have
+        // appeared, changed or gone since the last look.
+        if !self.lookup(target).is_ok_and(|peer| peer.is_local()) {
+            self.look_around().await;
+        }
+        let message = match self.send(from_id, target, text, wake, reply_to) {
+            PeerSend::Outbound { message } => message,
+            outcome => return send_outcome(target, &outcome),
+        };
+        if self.is_neighbour(&message.to_id) {
+            let around = self.around.lock().unwrap().clone();
+            if let Some(around) = around {
+                return send_outcome(target, &around.deliver(message).await);
+            }
+        }
+        let id = message.id.clone();
+        outbound_outcome(target, &id, self.relay(message).await)
     }
 
     /// Keeps the messages waiting for the person's yes in `dir`, and reads back
@@ -653,6 +790,10 @@ impl PeerSessions {
     /// to one peer; the returned info carries the name actually given.
     pub fn register(&self, mut peer: PeerRegistration) -> PeerSession {
         let mut inner = self.inner.lock().unwrap();
+        if peer.home == PeerHome::Instance {
+            // It was another window's and now it is open here.
+            inner.neighbours.remove(&peer.id);
+        }
         if let Some(existing) = inner.peers.get_mut(&peer.id) {
             existing.info.name = peer.name;
             existing.info.project = peer.project;
@@ -699,7 +840,9 @@ impl PeerSessions {
     }
 
     pub fn unregister(&self, id: &str) {
-        self.inner.lock().unwrap().peers.remove(id);
+        let mut inner = self.inner.lock().unwrap();
+        inner.peers.remove(id);
+        inner.neighbours.remove(id);
     }
 
     pub fn set_state(&self, id: &str, state: PeerState) {
@@ -918,6 +1061,26 @@ impl PeerSessions {
     /// like a local one. It is information, never an order: `render_for_model`
     /// is what marks it for the agent.
     pub fn receive_remote(&self, to_id: &str, message: RemotePeerMessage) -> PeerSend {
+        // Read once, before the inner lock: the policy is a lock of its own,
+        // and nothing here decides a permission or a mode.
+        self.receive(to_id, message, self.remote_policy())
+    }
+
+    /// A message from another Blazer process of this computer. The same person
+    /// at the same keyboard, so `peers.remote` has nothing to say about it: it
+    /// is delivered like one from a session of this instance.
+    pub fn receive_neighbour(&self, to_id: &str, message: RemotePeerMessage) -> PeerSend {
+        // Only a session that runs here: one this process merely knows of is
+        // another's to take.
+        if !self.get(to_id).is_some_and(|peer| peer.is_local()) {
+            return PeerSend::Refused {
+                reason: PeerRefusal::Gone,
+            };
+        }
+        self.receive(to_id, message, RemoteInbound::Allow)
+    }
+
+    fn receive(&self, to_id: &str, message: RemotePeerMessage, policy: RemoteInbound) -> PeerSend {
         let Some(to) = self.get(to_id) else {
             return PeerSend::Refused {
                 reason: PeerRefusal::NoLiveSession {
@@ -938,9 +1101,6 @@ impl PeerSessions {
                 reason: PeerRefusal::Empty,
             };
         }
-        // Read once, before the inner lock: the policy is a lock of its own,
-        // and nothing here decides a permission or a mode.
-        let policy = self.remote_policy();
         if policy == RemoteInbound::Off {
             return PeerSend::Refused {
                 reason: PeerRefusal::RemoteOff,
@@ -1137,6 +1297,168 @@ mod tests {
 
     fn local(registry: &PeerSessions, id: &str, name: &str) -> PeerSession {
         registry.register(PeerRegistration::local(id, name, "blazer"))
+    }
+
+    /// Another window of this computer, without a socket: what it has open, and
+    /// the registry it delivers into.
+    struct Window {
+        shows: Mutex<Vec<PeerRegistration>>,
+        registry: Arc<PeerSessions>,
+    }
+
+    impl Window {
+        fn with(registry: Arc<PeerSessions>) -> Arc<Self> {
+            let window = Arc::new(Self {
+                shows: Mutex::new(Vec::new()),
+                registry,
+            });
+            window.open(&["b"]);
+            window
+        }
+
+        fn open(&self, ids: &[&str]) {
+            *self.shows.lock().unwrap() = ids
+                .iter()
+                .map(|id| PeerRegistration {
+                    machine: "casa".into(),
+                    ..PeerRegistration::local(*id, "diseño", "landing")
+                })
+                .collect();
+        }
+    }
+
+    impl Neighbours for Window {
+        fn sessions(&self) -> BoxFuture<'static, Vec<PeerRegistration>> {
+            let shows = self.shows.lock().unwrap().clone();
+            Box::pin(async move { shows })
+        }
+
+        fn deliver(&self, message: PeerMessage) -> BoxFuture<'static, PeerSend> {
+            let outcome = self.registry.receive_neighbour(
+                &message.to_id.clone(),
+                RemotePeerMessage {
+                    id: message.id,
+                    from_id: message.from_id,
+                    from: message.from,
+                    text: message.text,
+                    reply_to: message.reply_to,
+                    wake: message.wake,
+                    ts: message.ts,
+                },
+            );
+            Box::pin(async move { outcome })
+        }
+    }
+
+    fn two_windows() -> (Arc<PeerSessions>, Arc<PeerSessions>, Arc<Window>) {
+        let (here, there) = (registry(), registry());
+        here.register(PeerRegistration {
+            machine: "casa".into(),
+            ..PeerRegistration::local("a", "fix-build", "blazer")
+        });
+        local(&there, "b", "diseño");
+        let window = Window::with(Arc::clone(&there));
+        here.set_neighbours(window.clone());
+        (here, there, window)
+    }
+
+    /// 16-12: two windows on one computer share an installation, so the server
+    /// skipped them as «our own» and they never saw each other.
+    #[tokio::test]
+    async fn another_window_of_this_computer_is_found_and_written_to() {
+        let (here, there, _window) = two_windows();
+        let (tx, mut reads) = tokio::sync::mpsc::unbounded_channel();
+        there.bind_live("b", tx);
+
+        let said = here
+            .send_and_report("a", "casa/diseño", "el parche está listo", false, None)
+            .await;
+
+        assert!(said.starts_with("Delivered to"), "{said}");
+        let message = reads.try_recv().expect("it is read between two tools");
+        assert_eq!(message.text, "el parche está listo");
+        assert_eq!(message.from, "casa/fix-build", "an answer knows where to go");
+    }
+
+    /// `peers.remote` is about other machines: the door it closes is not the
+    /// one between two windows of the same person.
+    #[tokio::test]
+    async fn the_remote_policy_does_not_reach_another_window() {
+        let (here, there, _window) = two_windows();
+        there.set_remote_policy(RemoteInbound::Off);
+
+        let said = here
+            .send_and_report("a", "casa/diseño", "hola", false, None)
+            .await;
+
+        assert!(said.starts_with("Queued for"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_closed_is_no_longer_listed() {
+        let (here, _there, window) = two_windows();
+        here.look_around().await;
+        assert!(here.is_neighbour("b"));
+
+        window.open(&[]);
+        here.look_around().await;
+
+        assert!(here.get("b").is_none());
+        assert_eq!(here.list().len(), 1, "our own stays");
+    }
+
+    /// The same saved session open in two windows is one conversation; here it
+    /// is this window's, with its turn and its queue.
+    #[tokio::test]
+    async fn a_session_open_here_is_never_taken_for_another_windows() {
+        let (here, _there, window) = two_windows();
+        window.open(&["a", "b"]);
+        here.look_around().await;
+
+        assert_eq!(here.get("a").unwrap().home, PeerHome::Instance);
+        assert!(!here.is_neighbour("a"));
+
+        // And one that was another's and is opened here becomes ours.
+        local(&here, "b", "diseño");
+        assert!(!here.is_neighbour("b"));
+        here.look_around().await;
+        assert_eq!(here.get("b").unwrap().home, PeerHome::Instance);
+    }
+
+    /// A process hands out only what it runs: a message bounced from window to
+    /// window would be delivered to nobody.
+    #[tokio::test]
+    async fn a_window_only_takes_messages_for_its_own_sessions() {
+        let (here, _there, _window) = two_windows();
+        here.look_around().await;
+        let message = RemotePeerMessage {
+            id: "m".into(),
+            from_id: "c".into(),
+            from: "casa/otra".into(),
+            text: "hola".into(),
+            reply_to: None,
+            wake: false,
+            ts: String::new(),
+        };
+
+        assert_eq!(
+            here.receive_neighbour("b", message),
+            PeerSend::Refused {
+                reason: PeerRefusal::Gone
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn two_windows_with_the_same_name_are_told_apart_by_id() {
+        let (here, _there, window) = two_windows();
+        window.open(&["b", "c"]);
+        here.look_around().await;
+
+        let roster = sessions_roster(&here.list());
+        assert!(roster.contains("casa/diseño (id b)"), "{roster}");
+        assert!(roster.contains("casa/diseño (id c)"), "{roster}");
+        assert!(roster.contains("\n- fix-build — "), "{roster}");
     }
 
     /// The results of `list_sessions` and `send_message` are read by the model,
