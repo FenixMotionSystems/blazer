@@ -13,18 +13,18 @@
 //!     "label": "Qwen4 + LoRA Blazer",
 //!     "body": { "lora": [{ "id": 0, "scale": 1.0 }] }
 //!   },
-//!   "qwen4-35b-a3b+oido": {
-//!     "model": "qwen4-35b-a3b",
-//!     "label": "Qwen4 + ear",
-//!     "prompt": "You receive audio attachments. Transcribe what you hear."
+//!   "model-name+brief": {
+//!     "model": "model-name",
+//!     "label": "Model, short answers",
+//!     "prompt": "Answer in one short paragraph."
 //!   }
 //! }
 //! ```
 //!
 //! A variant may also carry `prompt`: one piece of system text, appended to
 //! the end of the request's system prompt in every wire format. That is the
-//! second case — a model that already hears picked under a name of its own,
-//! whose only difference is the sentence that says so. See [`prompt_for`].
+//! second case — the same model picked under a name of its own, whose only
+//! difference is one instruction. See [`prompt_for`].
 //!
 //! Three rules live here and nowhere else:
 //!
