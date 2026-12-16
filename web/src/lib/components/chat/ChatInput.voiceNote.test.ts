@@ -28,6 +28,8 @@ let uploadDelayMs = 0;
 let recorderFails = false;
 /** Si la pista falsa termina sola (`ended`) a mitad de la grabación. */
 let trackEnds = false;
+/** Contextos de audio abiertos: el medidor de la onda no puede quedarse vivo. */
+let contextsOpen = 0;
 
 /** Un WAV corto y real: cabecera + un segundo de tono a 16 kHz. */
 function fakeWavBlob(): Blob {
@@ -123,13 +125,29 @@ function installFakeMicro(denied = false, permissionDelayMs = 0): void {
   };
   g.AudioContext = class {
     sampleRate = 16000;
+    constructor() {
+      contextsOpen += 1;
+    }
+    createMediaStreamSource() {
+      return { connect: () => {} };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 1024,
+        getFloatTimeDomainData: (out: Float32Array) => {
+          for (let i = 0; i < out.length; i++) out[i] = Math.sin(i / 4) * 0.3;
+        },
+      };
+    }
     async decodeAudioData(_data: ArrayBuffer) {
       if (decodeDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, decodeDelayMs));
       }
       return fakeAudioBuffer();
     }
-    async close() {}
+    async close() {
+      contextsOpen -= 1;
+    }
   };
 }
 
@@ -220,6 +238,7 @@ beforeEach(() => {
   uploadDelayMs = 0;
   recorderFails = false;
   trackEnds = false;
+  contextsOpen = 0;
   app.locale = 'es';
   app.activeChatId = 'chat-1';
   app.activeRemoteId = null;
@@ -278,7 +297,7 @@ describe('el botón de micro', () => {
 });
 
 describe('grabar una nota', () => {
-  test('terminar sube el audio y envía el mensaje con lo escrito en la caja', async () => {
+  test('la flecha sube el audio y envía el mensaje con lo escrito en la caja', async () => {
     installFakeMicro();
     okUploadFetch();
     const model = 'hearing-model+ear';
@@ -294,10 +313,10 @@ describe('grabar una nota', () => {
     await tick();
     expect(document.querySelector('.voice-bar')).not.toBeNull();
 
-    // Terminar: dos salidas, terminar (envía) y cancelar (no deja nada).
-    const finish = document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]');
-    expect(finish).not.toBeNull();
-    finish!.click();
+    // Tres salidas: enviar, parar (queda adjunta) y cancelar (no deja nada).
+    const sendNow = document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]');
+    expect(sendNow).not.toBeNull();
+    sendNow!.click();
     await tick(120);
 
     // La subida fue por el camino de siempre y el mensaje salió con el texto
@@ -307,6 +326,77 @@ describe('grabar una nota', () => {
     expect(sent[0].attachments.some((a) => a.kind === 'audio' || a.mimeType === 'audio/wav')).toBe(true);
     // El micro se soltó.
     expect(tracksStopped).toBeGreaterThan(0);
+  });
+
+  test('parar deja la nota adjunta, sin enviar, y se puede seguir escribiendo', async () => {
+    installFakeMicro();
+    okUploadFetch();
+    const model = 'hearing-model+ear';
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    const box = document.querySelector<HTMLTextAreaElement>('textarea')!;
+    box.value = 'lo de antes';
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    micButton()!.click();
+    await tick();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    await tick(150);
+
+    expect(sent).toEqual([]);
+    expect(chipNames()).toContain('nota-voz');
+    expect(tracksStopped).toBeGreaterThan(0);
+    const after = document.querySelector<HTMLTextAreaElement>('textarea')!;
+    expect(after.value).toBe('lo de antes');
+    expect(document.activeElement).toBe(after);
+
+    // Y sale con el mensaje, cuando la persona lo manda.
+    after.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await tick();
+    expect(sent.length).toBe(1);
+    expect(sent[0].text).toBe('lo de antes');
+    expect(sent[0].attachments.some((a) => a.kind === 'audio')).toBe(true);
+  });
+
+  test('mientras graba, la onda ocupa el sitio del texto y las herramientas se apartan', async () => {
+    installFakeMicro();
+    const model = 'hearing-model+ear';
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick();
+    const row = document.querySelector<HTMLElement>('.input-row')!;
+    expect(row.querySelector('.voice-bar .voice-wave')).not.toBeNull();
+    expect(row.classList.contains('recording')).toBe(true);
+    expect(document.querySelector('.composer-row')!.classList.contains('recording')).toBe(true);
+
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-cancel"]')!.click();
+    await tick();
+    expect(document.querySelector('.voice-wave')).toBeNull();
+    expect(row.classList.contains('recording')).toBe(false);
+    expect(document.querySelector('.composer-row')!.classList.contains('recording')).toBe(false);
+  });
+
+  test('la onda se mueve con la voz y su medidor se cierra al acabar', async () => {
+    installFakeMicro();
+    const model = 'hearing-model+ear';
+    conn.backend = backendWith({ [model]: ['audio'] }, model);
+    render();
+
+    micButton()!.click();
+    await tick(350);
+    const heights = [...document.querySelectorAll<HTMLElement>('.voice-wave i')]
+      .map((el) => Number(el.style.getPropertyValue('--level')));
+    expect(heights.length).toBeGreaterThan(0);
+    expect(Math.max(...heights)).toBeGreaterThan(0.5);
+    expect(contextsOpen).toBe(1);
+
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-cancel"]')!.click();
+    await tick();
+    expect(contextsOpen).toBe(0);
   });
 
   test('cancelar no deja nada y suelta el micro', async () => {
@@ -402,7 +492,7 @@ describe('grabar una nota', () => {
 
     micButton()!.click();
     await tick();
-    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]')!.click();
     await tick(300);
 
     expect(sent.length).toBeGreaterThan(0);
@@ -423,7 +513,7 @@ describe('grabar una nota', () => {
     // La subida responde error: stubFetch ya da 503 para todo.
     micButton()!.click();
     await tick();
-    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]')!.click();
     await tick(200);
 
     expect(sent).toEqual([]);
@@ -510,7 +600,7 @@ describe('cambiar de chat al terminar', () => {
 
     micButton()!.click();
     await tick();
-    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]')!.click();
     // Mientras decodifica, se cambia de chat.
     await tick(30);
     app.activeChatId = 'chat-2';
@@ -529,7 +619,7 @@ describe('cambiar de chat al terminar', () => {
 
     micButton()!.click();
     await tick();
-    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]')!.click();
     // Mientras sube, se cambia de chat.
     await tick(60);
     app.activeChatId = 'chat-2';
@@ -564,7 +654,7 @@ describe('envío a destiempo y fallos del grabador', () => {
 
     micButton()!.click();
     await tick();
-    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')!.click();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]')!.click();
     // Todavía decodificando: Enter no debe mandar nada.
     await tick(40);
     box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -592,7 +682,7 @@ describe('envío a destiempo y fallos del grabador', () => {
     expect(sent).toEqual([]);
   });
 
-  test('si la pista termina sola, se termina con lo que haya (y se envía)', async () => {
+  test('si la pista termina sola, lo grabado queda adjunto y no se envía sin pedirlo', async () => {
     installFakeMicro();
     trackEnds = true;
     okUploadFetch();
@@ -603,7 +693,8 @@ describe('envío a destiempo y fallos del grabador', () => {
     await tick(400);
 
     expect(document.querySelector('.voice-bar')).toBeNull();
-    expect(sent.length).toBeGreaterThan(0);
+    expect(chipNames()).toContain('nota-voz');
+    expect(sent).toEqual([]);
   });
 
   test('terminar con el grabador ya parado no se queda esperando un onstop que ya pasó', async () => {
@@ -616,7 +707,7 @@ describe('envío a destiempo y fallos del grabador', () => {
     await tick(200);
     // El grabador ya está `inactive` (falló solo). Terminar ahora no puede
     // colgarse: el intento se cierra y el micro se suelta.
-    document.querySelector<HTMLButtonElement>('[data-testid="voice-finish"]')?.click();
+    document.querySelector<HTMLButtonElement>('[data-testid="voice-send"]')?.click();
     await tick(200);
 
     expect(document.querySelector('.voice-bar')).toBeNull();

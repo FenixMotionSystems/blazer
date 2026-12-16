@@ -1095,6 +1095,42 @@ pub struct BackendManager {
     /// Serializes reloads: two concurrent requests noticing the same edit must
     /// not each rebuild every client.
     reload_gate: tokio::sync::Mutex<()>,
+    /// What each provider last said about its own models. `providers.json`
+    /// keeps the ids and not this, so a reload that only read the file forgot
+    /// it: the web lost its microphone after a hand edit (16-12).
+    learned: RwLock<BTreeMap<String, LearnedModels>>,
+}
+
+/// A provider's own answer about its models, kept so a reload can apply it
+/// again without asking.
+#[derive(Debug, Clone, Default)]
+struct LearnedModels {
+    /// Who said it. An entry pointed at another address is another server.
+    base_url: String,
+    contexts: BTreeMap<String, u32>,
+    declared: BTreeMap<String, blazer_common::llm::DeclaredModel>,
+    published: BTreeMap<String, blazer_common::probe::PublishedModel>,
+}
+
+impl LearnedModels {
+    /// Put the answer on top of `config`, in the order of trust.
+    ///
+    /// The declared windows go before the gap fill, because both passes there
+    /// only fill holes: a window the provider declares is the provider's own
+    /// number and models.dev must not replace it with another plan's. A value
+    /// the person wrote still wins — `apply_model_overrides` runs at the end of
+    /// that fill, on purpose.
+    fn apply(&self, provider_id: &str, config: &mut LlmConfig) {
+        if self.base_url != config.base_url {
+            return;
+        }
+        for (model, window) in &self.contexts {
+            config.model_context_sizes.insert(model.clone(), *window);
+        }
+        apply_declared_models(config, &self.declared);
+        fill_metadata_gaps_indexed(provider_id, config, &models_dev_candidates());
+        apply_published_metadata(config, &self.published);
+    }
 }
 
 /// What the subscription's bearer is worth after a look at the store.
@@ -1313,6 +1349,7 @@ impl BackendManager {
             providers_stamp: RwLock::new(providers_file_stamp()),
             deleted_default_fallbacks: std::sync::atomic::AtomicUsize::new(0),
             reload_gate: tokio::sync::Mutex::new(()),
+            learned: RwLock::new(BTreeMap::new()),
             slot_schedulers: RwLock::new(BTreeMap::new()),
             effort_caps: RwLock::new(BTreeMap::new()),
             served_models: RwLock::new(BTreeMap::new()),
@@ -1358,9 +1395,13 @@ impl BackendManager {
         };
 
         let mut rebuilt = BTreeMap::new();
+        let learned = self.learned.read().await.clone();
         for (id, llm_config) in configs {
             match Self::build_runtime_provider(&id, llm_config, &self.auth_namespaces) {
-                Ok(runtime) => {
+                Ok(mut runtime) => {
+                    if let Some(learned) = learned.get(&id) {
+                        learned.apply(&id, &mut runtime.config);
+                    }
                     rebuilt.insert(id, runtime);
                 }
                 Err(error) => {
@@ -2830,9 +2871,24 @@ impl BackendManager {
                 }
                 PriceRefresh::Read { published, changes } => {
                     blazer_common::ledger::forget_prices();
-                    if let Some(runtime) = self.providers.write().await.get_mut(&id) {
-                        apply_published_metadata(&mut runtime.config, &published);
-                        runtime.forget_client();
+                    let spoke_from = match self.providers.write().await.get_mut(&id) {
+                        Some(runtime) => {
+                            apply_published_metadata(&mut runtime.config, &published);
+                            runtime.forget_client();
+                            Some(runtime.config.base_url.clone())
+                        }
+                        None => None,
+                    };
+                    if let Some(spoke_from) = spoke_from {
+                        let mut learned = self.learned.write().await;
+                        let entry = learned.entry(id.clone()).or_default();
+                        if entry.base_url != spoke_from {
+                            *entry = LearnedModels {
+                                base_url: spoke_from,
+                                ..Default::default()
+                            };
+                        }
+                        entry.published = published;
                     }
                     self.forget_model_clients(&id).await;
                     all.extend(changes);
@@ -2926,6 +2982,16 @@ impl BackendManager {
         let (fetched_models, declared_contexts, declared_models) =
             (listing.models, listing.contexts, listing.declared);
         let published = record_published_prices(&provider_id, &provider_handle).await;
+        let learned = LearnedModels {
+            base_url: provider_config.base_url.clone(),
+            contexts: declared_contexts.into_iter().collect(),
+            declared: declared_models,
+            published,
+        };
+        self.learned
+            .write()
+            .await
+            .insert(provider_id.clone(), learned.clone());
 
         let refreshed_config = {
             let mut providers = self.providers.write().await;
@@ -2935,17 +3001,7 @@ impl BackendManager {
 
             let models = models_after_refresh(&runtime.config, fetched_models);
             runtime.config.models = models;
-            // Before the gap fill, because both passes there only fill holes:
-            // a window the provider declares is the provider's own number and
-            // models.dev must not replace it with another plan's. A value the
-            // person wrote still wins — `apply_model_overrides` runs at the end
-            // of that fill, on purpose.
-            for (model, window) in declared_contexts {
-                runtime.config.model_context_sizes.insert(model, window);
-            }
-            apply_declared_models(&mut runtime.config, &declared_models);
-            fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
-            apply_published_metadata(&mut runtime.config, &published);
+            learned.apply(&provider_id, &mut runtime.config);
             // A client carries what its model was known to take when it was
             // built, so the ones built before this answer are out of date: a
             // model that hears went on being sent «does not accept audio».
@@ -10423,6 +10479,70 @@ pub(crate) mod tests {
             !Arc::ptr_eq(&other.client, &other_after.client),
             "and so was the one of its other model"
         );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// 16-12: adding a card to `providers.json` by hand made the server forget
+    /// that the model hears, so the web's microphone went away until the next
+    /// refresh or restart. The file never says what `/v1/models` declared, and
+    /// the hot reload rebuilt every provider from the file alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hand_edit_keeps_what_a_refresh_learned() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-learned.json");
+        let auth_path = unique_temp_path("auth-learned.json");
+        let routes_path = unique_temp_path("routes-learned.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let (base, _seen, upstream) = spawn_models_upstream(
+            "200 OK",
+            r#"{"data":[{"id":"ear-a","architecture":{"input_modalities":["text","audio"]}}]}"#,
+        )
+        .await;
+        let entry = |base_url: &str, label: &str| {
+            serde_json::json!([{
+                "id": "ears", "label": label, "baseUrl": base_url,
+                "models": ["ear-a"], "defaultModel": "ear-a",
+            }])
+        };
+        let url = format!("{base}/v1");
+        write_providers_file(&providers_path, entry(&url, "Ears"));
+        let mut config = Config::default();
+        config.backend.active_provider = Some("ears".into());
+        let mut ears = local_provider("Ears", "ear-a");
+        ears.base_url = url.clone();
+        config.providers.insert("ears".into(), ears);
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "ears".into(),
+            })
+            .await
+            .expect("the endpoint answers");
+        upstream.abort();
+
+        let hears = || async {
+            manager.reload_providers_if_changed().await;
+            let handle = manager.provider_handle_for("ears", None).await.unwrap();
+            (
+                handle.config.label.clone().unwrap_or_default(),
+                handle.config.audio_supported_for_active_model(),
+            )
+        };
+        assert_eq!(hears().await, ("Ears".to_string(), true));
+
+        write_providers_file(&providers_path, entry(&url, "Ears by hand"));
+        assert_eq!(hears().await, ("Ears by hand".to_string(), true));
+
+        // Another address is another server: what the old one said about its
+        // models says nothing about this one's.
+        write_providers_file(&providers_path, entry("http://127.0.0.1:9/v1", "Moved"));
+        assert_eq!(hears().await, ("Moved".to_string(), false));
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);

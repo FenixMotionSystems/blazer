@@ -1464,9 +1464,22 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         String::new()
     };
 
+    // This sits near the top of the system prompt, and everything after the
+    // first difference is read again by a local model: with the chat's own
+    // folders here, every new web chat cost ~18,000 tokens before its first
+    // word (16-12). A chat has its layout in `workspace_hint`, relative and the
+    // same for all; the exact paths are one `host_capabilities` call away.
+    let folders = if is_web_chat {
+        String::new()
+    } else {
+        format!(
+            "\nPreferred generated-file area: {artifacts_dir}.\nUploaded inputs for this session live under: {attachments_dir}."
+        )
+    };
+
     format!(
-        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nAgent backend: {} / {}.\nFIM backend model: {}.\nVision backend model: {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nIsolation mode: {} (bubblewrap available: {}).\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy, backend.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}{}",
-        provider, model, fim_model, vision_model, artifacts_dir, attachments_dir, isolation_mode, bubblewrap_available, workspace_hint, git_hint, mcp_hint
+        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nAgent backend: {} / {}.\nFIM backend model: {}.\nVision backend model: {}.{}\nIsolation mode: {} (bubblewrap available: {}).\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy, backend.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}{}",
+        provider, model, fim_model, vision_model, folders, isolation_mode, bubblewrap_available, workspace_hint, git_hint, mcp_hint
     )
 }
 
@@ -1533,6 +1546,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 16-12: every new web chat made the local model read ~18,000 tokens again,
+    /// about 20 s before the first word. The hint sits near the top of the
+    /// system prompt and carried this chat's own folders, so no two chats began
+    /// alike and the model server could reuse nothing. The chat never needed
+    /// them: the same hint tells it not to use host paths.
+    #[test]
+    fn two_web_chats_read_the_same_hint() {
+        let hint_of = |session: &str| {
+            build_host_capabilities_prompt_hint(&serde_json::json!({
+                "runtime": { "surface": "web", "workload": "chat" },
+                "workspace": {
+                    "attachmentsDir": format!("/opt/blazer/data/assets/{session}"),
+                    "artifactsDir": format!("/opt/blazer/data/sessions/{session}/artifacts"),
+                }
+            }))
+        };
+        let first = hint_of("chat-one");
+        assert_eq!(first, hint_of("chat-two"));
+        assert!(!first.contains("/opt/blazer/data/"), "{first}");
+        assert!(first.contains("attachments/"), "the layout stays: {first}");
+    }
+
+    /// The control: a surface with no relative layout of its own still reads
+    /// where its folders are.
+    #[test]
+    fn a_coding_run_still_reads_its_folders() {
+        let hint = build_host_capabilities_prompt_hint(&serde_json::json!({
+            "runtime": { "surface": "web", "workload": "coding" },
+            "workspace": { "attachmentsDir": "/srv/in", "artifactsDir": "/srv/out" }
+        }));
+        assert!(hint.contains("/srv/in") && hint.contains("/srv/out"), "{hint}");
     }
 
     /// The control: without `runtime` the same hint is the local one. That is

@@ -762,7 +762,8 @@ export const I18N = {
     // dictado. Cada frase nombra su caso para que el fallo se entienda.
     voiceNote: 'Nota de voz',
     voiceNoteStart: 'Grabar una nota de voz',
-    voiceNoteStop: 'Terminar y enviar la nota de voz',
+    voiceNoteStop: 'Parar y dejarla adjunta',
+    voiceNoteSend: 'Enviar la nota de voz',
     voiceNoteCancel: 'Cancelar la grabación',
     voiceNoteRecording: 'Grabando',
     voiceNoteUnavailable: 'El micrófono necesita una página segura (https o localhost): abre Blazer ahí para grabar.',
@@ -2201,7 +2202,8 @@ export const I18N = {
     // dictation. Each sentence names its case so a failure reads clearly.
     voiceNote: 'Voice note',
     voiceNoteStart: 'Record a voice note',
-    voiceNoteStop: 'Finish and send the voice note',
+    voiceNoteStop: 'Stop and keep it attached',
+    voiceNoteSend: 'Send the voice note',
     voiceNoteCancel: 'Cancel the recording',
     voiceNoteRecording: 'Recording',
     voiceNoteUnavailable: 'The microphone needs a secure page (https or localhost): open Blazer there to record.',
