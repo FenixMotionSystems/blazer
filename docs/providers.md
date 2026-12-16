@@ -226,6 +226,16 @@ bytes from the size llama-server reports when it saves, and by caches kept —
 three per main slot — for a save that reports none. A provider that declares
 no main slots keeps the behaviour it had: `auxSlot` is all there is.
 
+With `slotCacheToDisk` on, Blazer also keeps **the instructions new chats start
+with, already read**. When a second chat begins with the same system prompt and
+tools, its slot is saved after the first answer, and the next new chat loads that
+file instead of reading them again (18,000 tokens: 2.8 s to load against 41 s to
+read). Only prompts over about 4,000 tokens count, a chat that starts with a long
+document or an attachment never writes the file, and Blazer never keeps more than
+four files per provider (`blazer-…-opening-0.bin` to `-3.bin`, about 0.5 GB each,
+on top of `slotCacheMaxGb`). After Blazer restarts it starts over, writing the
+same four names.
+
 If the endpoint refuses the `id_slot` — a slot number the server does not have —
 Blazer retries that one request without it, warns in the log, and stops pinning
 slots for that provider until the process restarts: a wrong number costs a
