@@ -12,6 +12,7 @@ use crate::agents_proto::{
 };
 use crate::cli::{AgentsCommand, ReplyOptions};
 use crate::host::{self, RuntimePaths};
+use crate::neighbours;
 use crate::tui::i18n::{self, t, t_simple};
 
 pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
@@ -37,6 +38,22 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                 let _ = tokio::signal::ctrl_c().await;
                 token.cancel();
             });
+            // The windows of this computer see the agents that are working here,
+            // and an agent can write to one of them.
+            let cwd = std::env::current_dir().ok();
+            let _door = host::peers_local_from_config(cwd.as_deref())
+                .then(|| {
+                    neighbours::Door::open(
+                        neighbours::Places::of_this_user(),
+                        host.peers(),
+                        neighbours::Shows::OnlyWorking,
+                    )
+                    .inspect_err(|error| {
+                        tracing::warn!("the agents will not see this computer's windows: {error:#}")
+                    })
+                    .ok()
+                })
+                .flatten();
             host::serve(paths, host, shutdown, true).await?;
             Ok(0)
         }

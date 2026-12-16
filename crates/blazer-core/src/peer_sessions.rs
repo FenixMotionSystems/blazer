@@ -550,6 +550,9 @@ struct Inner {
     /// The sessions of another process of this computer, reached without the
     /// server. The listing of the server's own does not touch them.
     neighbours: HashSet<String>,
+    /// Sessions of this instance that are nobody else's business: a sub-agent
+    /// answers to the one that launched it.
+    inside: HashSet<String>,
 }
 
 /// The registry of live sessions in this process.
@@ -661,6 +664,20 @@ impl PeerSessions {
     /// answers without the server.
     pub fn is_neighbour(&self, id: &str) -> bool {
         self.inner.lock().unwrap().neighbours.contains(id)
+    }
+
+    /// Keep a session of this instance out of what the other windows see.
+    pub fn keep_inside(&self, id: &str) {
+        self.inner.lock().unwrap().inside.insert(id.to_string());
+    }
+
+    /// What this process shows to the others: its own sessions, without the
+    /// ones kept inside.
+    pub fn shown_outside(&self) -> Vec<PeerSession> {
+        let mut shown = self.list();
+        let inner = self.inner.lock().unwrap();
+        shown.retain(|peer| peer.is_local() && !inner.inside.contains(&peer.id));
+        shown
     }
 
     /// What `send_message` does, from the name to the sentence the model reads:
@@ -802,9 +819,12 @@ impl PeerSessions {
             existing.info.state = peer.state;
             return existing.info.clone();
         }
+        // Another window's names are not in the way: its sessions carry the
+        // machine in front.
         let taken: Vec<String> = inner
             .peers
             .values()
+            .filter(|entry| !inner.neighbours.contains(&entry.info.id))
             .map(|entry| entry.info.name.clone())
             .collect();
         let base = if peer.name.trim().is_empty() {
@@ -843,6 +863,7 @@ impl PeerSessions {
         let mut inner = self.inner.lock().unwrap();
         inner.peers.remove(id);
         inner.neighbours.remove(id);
+        inner.inside.remove(id);
     }
 
     pub fn set_state(&self, id: &str, state: PeerState) {

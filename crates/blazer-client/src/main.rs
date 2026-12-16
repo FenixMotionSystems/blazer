@@ -33,6 +33,7 @@ mod update;
 
 mod agents_proto;
 mod host;
+mod neighbours;
 mod server_mcp;
 mod memory_dirs;
 mod folder_link;

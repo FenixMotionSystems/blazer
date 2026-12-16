@@ -9,6 +9,9 @@ A peer message is **information, not the user**. It cannot approve a permission,
 change a setting or change a mode. The session that receives it decides with
 your rules, exactly as it does with anything else the model reads.
 
+The other Blazer **windows of this computer**, and the headless agents working
+on it, are peers with no server at all: see *Other windows of this computer*.
+
 Sessions on **other computers** you own are peers too. They meet at the server,
 which carries the message and decides nothing; where the wire is written is
 `crates/blazer-common/src/peer_relay.rs` on the client's side and
@@ -41,6 +44,9 @@ session's mode decide whether it asks first, like any other tool.
 - **The same text from the same sender twice within 10 seconds is one message**
   (`DUPLICATE_WINDOW`). That is what stops two agents answering each other
   forever: the second identical turn is dropped and the sender is told so.
+- **To a session of another window of this computer:** it is handed to that
+  process directly and follows the same rules there. The sender reads what
+  really happened on the other side.
 - **To a session on another machine:** it leaves by the server and arrives on
   that machine's owner link, where its own rules decide. Nothing waits in a
   queue here: see *Sessions on other machines* below.
@@ -58,6 +64,47 @@ silence is worse than a refusal:
 | Refused | Nothing was delivered, and why |
 | Suppressed | Dropped on purpose: a repeat, or a queue already full |
 
+A session woken this way does not take the screen: when another one is open, it
+answers in the background and a card says so.
+
+## Other windows of this computer
+
+Two Blazers open at once see each other without a server, without an account and
+without `/remote`. So do the headless agents (`blazer run`, `blazer mcp`) while
+they are working. `list_sessions` names them with the computer in front, and
+`send_message` takes that name:
+
+```text
+Other live sessions (2):
+- fix-build — blazer — idle — this instance
+- laptop/landing — landing — working — another window of this machine
+```
+
+Two windows can give a session the same name; then each line carries its id, and
+`send_message` takes the id.
+
+How it works (`crates/blazer-client/src/neighbours.rs`): each process listens on
+a local socket — a named pipe on Windows — and leaves a small file in
+`~/.blazer/peers/live/` that says where it is. Nobody is in the middle and
+nothing runs on a timer: the others are asked when an agent lists the sessions or
+writes to one. The file carries a credential and the folder is only readable by
+you, so another account of the same computer cannot write to your sessions. A
+window that was killed leaves its file behind, and the next one to look removes
+it.
+
+What the others see is the name, the project and whether the session is working,
+never its history. A window's sub-agents are not shown, and neither is a headless
+agent that has finished.
+
+```toml
+[peers]
+local = "off"    # allow (the default) | off
+```
+
+With `off`, this Blazer neither shows its sessions to the others nor looks for
+theirs. A value nobody knows is `off`: a typo never opens the door. Windows that
+use a different `BLAZER_HOME` do not see each other.
+
 ## Messages from another machine: `[peers] remote`
 
 A message from a session on another computer comes in through the server's
@@ -70,12 +117,12 @@ remote = "ask"    # ask | allow | off
 
 | Value | What the client does |
 |---|---|
-| `ask` | **The default.** The message is held, and nothing enters until you say yes, on the `/peers` screen |
-| `allow` | It is delivered like a local one |
+| `allow` | **The default.** It is delivered like a local one |
+| `ask` | The message is held, and nothing enters until you say yes, on the `/peers` screen |
 | `off` | It is refused before it is even held |
 
-An absent value, a misspelling or a value this build does not know all mean
-`ask`: a typo never opens the door. `yes`, `on` and `si` are read as `allow`;
+A misspelling or a value this build does not know means `ask`: a typo never opens
+the door. `yes`, `on` and `si` are read as `allow`;
 `no` and `none` as `off`.
 
 The setting lives in the client's config — the nearest `blazer-client.toml`
@@ -144,10 +191,8 @@ Address one as `machine/name`, and `send_message` takes it to the server:
 to: "oficina/landing"
 ```
 
-A session of another installation on **this** computer — a second TUI, another
-`blazer login` on the same account — is listed the same way, as *another window
-on this machine*. The headless host (`blazer mcp`) offers nothing to the server,
-so its agents are not peers of another computer yet.
+The headless host (`blazer mcp`) offers nothing to the server, so its agents are
+not peers of another computer yet.
 
 ### What the sender reads
 
@@ -191,9 +236,8 @@ not a hole where anything can be posted.
 
 ## What works today, and what does not
 
-- `list_sessions` names the sessions open **in this Blazer**, the sessions of
-  another installation on this computer, and the sessions other machines are
-  offering — under `machine/name`, with the project and whether each is
+- `list_sessions` names the sessions open **in this Blazer**, the ones of its
+  other windows on this computer, and the sessions other machines are offering — under `machine/name`, with the project and whether each is
   working. A bare name only ever means a session of the instance that answers:
   the lookup refuses to guess at another process's session.
 - `send_message` to `machine/name` leaves by the server, reaches the

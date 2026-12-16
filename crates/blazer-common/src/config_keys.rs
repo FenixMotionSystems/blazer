@@ -682,6 +682,16 @@ pub const KEYS: &[ConfigKey] = &[
         doc: "The port the server listens on. Never, for the same reason as its address.",
     },
     ConfigKey {
+        key: "peers.local",
+        kind: Kind::OneOf(&["allow", "off"]),
+        home: Home::ClientToml,
+        applies: Applies::Restart,
+        gate: Gate::Never,
+        note: None,
+        doc: "Whether this client and the other Blazer windows of this computer see each other \
+              and leave messages. Never, for the same reason as the other machines.",
+    },
+    ConfigKey {
         key: "peers.remote",
         kind: Kind::OneOf(&["ask", "allow", "off"]),
         home: Home::ClientToml,
