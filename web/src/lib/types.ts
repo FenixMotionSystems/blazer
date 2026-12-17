@@ -57,6 +57,14 @@ export interface ConnectionConfig {
 
 export type ProviderSource = 'local' | 'lan' | 'cloud';
 
+/** A card of a model: the same model under another name (`modelVariants`). */
+export interface ModelVariant {
+  model:   string;
+  label?:  string;
+  prompt?: string;
+  body?:   { lora?: { id: number; scale?: number }[]; [key: string]: unknown };
+}
+
 export interface BackendProvider {
   id:               string;
   label:            string;
@@ -65,6 +73,10 @@ export interface BackendProvider {
   baseUrl:          string;
   activeModel?:     string;
   models:           string[];
+  /** The ids of `models` that can hold a conversation. */
+  chatModels?:      string[];
+  /** The ids of `models` that are cards, with what each one adds. */
+  modelVariants?:   Record<string, ModelVariant>;
   /** What the endpoint itself says it is serving right now (`/v1/models`), for a
    *  local llama.cpp: the one catalogue that outlives the model it describes.
    *  Absent when nobody answered, which is not the same as serving nothing. */

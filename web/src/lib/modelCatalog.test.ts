@@ -27,6 +27,19 @@ const provider: ProviderModelData = {
   modelPricing: { 'big-1': { input: 0.15, output: 0.6 } },
 };
 
+describe('a card of a model', () => {
+  const home = {
+    id: 'casa',
+    modelVariants: { 'qwen4+oido': { model: 'qwen4', label: 'Qwen4 (con oído)' } },
+  };
+
+  test('is listed and found by the name a person gave it', () => {
+    const rows = [buildRow(home, 'qwen4'), buildRow(home, 'qwen4+oido')];
+    expect(rows.map((row) => row.name)).toEqual([undefined, 'Qwen4 (con oído)']);
+    expect(filterRows(rows, 'con oido').map((row) => row.id)).toEqual(['qwen4+oido']);
+  });
+});
+
 describe('buildRow', () => {
   test('usa los datos que hay y deja vacío lo que falta', () => {
     const row = buildRow(provider, 'big-1');

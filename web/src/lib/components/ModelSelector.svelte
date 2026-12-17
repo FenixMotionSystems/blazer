@@ -2,6 +2,7 @@
   import { portal } from '$lib/actions/portal';
   import { edgeFade } from '$lib/actions/edgeFade';
   import { formatModelLabel } from '$lib/modelLabel';
+  import { modelName } from '$lib/settings/modelCards';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { conn, directBaseUrl, isServerMode as isServerConnectionMode, probeServer, refreshBackendModels, refreshDirectModels, effectiveServerUrl, fetchValidEfforts } from '$lib/stores/connection.svelte';
@@ -23,9 +24,9 @@
 
   /** The small line under a model's name: its raw id only when the name shown
    *  differs, the provider in the favourites view, and where its data comes from. */
-  function rowSubtitle(row: { id: string; providerLabel?: string; source?: string | null }): string {
+  function rowSubtitle(row: { id: string; name?: string; providerLabel?: string; source?: string | null }): string {
     return [
-      formatModelLabel(row.id) !== row.id ? row.id : '',
+      (row.name ?? formatModelLabel(row.id)) !== row.id ? row.id : '',
       showFavs ? row.providerLabel ?? '' : '',
       row.source ? copy.modelsDataFrom.replace('{source}', row.source) : '',
     ].filter(Boolean).join(' · ');
@@ -476,7 +477,7 @@
     <!-- One line, not two: the provider kicker doubled the pill's height for a
          word that never changes between clicks. It rides the tooltip now, and
          the pill stops crowding the canvas when the chat column narrows. -->
-    <span class="pill-model" title="{providerLabel} · {currentModel}">{formatModelLabel(currentModel)}</span>
+    <span class="pill-model" title="{providerLabel} · {currentModel}">{modelName(conn.backend?.providers, chatPair?.providerId, currentModel)}</span>
     <svg viewBox="0 0 16 16" fill="currentColor" class="arr">
       <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
     </svg>
@@ -609,7 +610,7 @@
                   >
                     <div class="cell-name">
                       <button class="name-btn" type="button" disabled={pickerState.applying} title={row.id} onclick={(e) => { e.stopPropagation(); markRow(row); }}>
-                        {formatModelLabel(row.id)}
+                        {row.name ?? formatModelLabel(row.id)}
                       </button>
                       {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
                       {#if row.served === false}

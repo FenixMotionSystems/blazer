@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import type { IconName } from '$lib/components/ui/Icon.svelte';
-  import { formatModelLabel } from '$lib/modelLabel';
+  import { modelName } from '$lib/settings/modelCards';
   import { modelsOfKind } from '$lib/modelCatalog';
   import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos, fetchProjects, startCoderLaunch } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
@@ -357,7 +357,7 @@
       <label class="flabel">{copy.model}</label>
       {#if availableModels.length > 0}
         <Dropdown
-          options={availableModels.map(m => ({ value: m, label: formatModelLabel(m) }))}
+          options={availableModels.map(m => ({ value: m, label: modelName(conn.backend?.providers, providerId, m) }))}
           value={model}
           onchange={(v) => model = v}
         />

@@ -116,6 +116,7 @@ use backend_handlers::{
     remove_provider_handler, research_settings_get_handler, research_settings_update_handler,
     set_provider_enabled_handler,
     local_slots_props_handler, set_local_slots_handler,
+    lora_adapters_handler, remove_model_variant_handler, set_model_variant_handler,
     select_backend_handler, set_exa_key_handler, set_model_context_handler,
     set_model_metadata_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
     set_model_tool_mode_handler, set_search_key_handler, set_search_tier_handler, tool_schema_handler,
@@ -2611,6 +2612,14 @@ async fn main() -> Result<()> {
             "/api/backend/local-slots/props",
             get(local_slots_props_handler),
         )
+        // The cards of a model (`modelVariants`): the same model under another
+        // name, with its own text and LoRAs (lote 239).
+        .route("/api/backend/model-variant", post(set_model_variant_handler))
+        .route(
+            "/api/backend/remove-model-variant",
+            post(remove_model_variant_handler),
+        )
+        .route("/api/backend/lora-adapters", get(lora_adapters_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route(
             "/api/backend/remove-provider",

@@ -14,6 +14,7 @@
   import ModelMetadataPanel from './ModelMetadataPanel.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { selectableProviders } from '$lib/providerEnabled';
+  import { cardName } from '$lib/settings/modelCards';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -329,7 +330,10 @@
           <div class="select-wrap">
             <Dropdown
               options={[
-                ...selectedBackendModels.map(model => ({ value: model, label: model })),
+                ...selectedBackendModels.map(model => ({
+                  value: model,
+                  label: cardName(conn.backend?.providers, backendProviderDraft, model) ?? model,
+                })),
                 { value: BACKEND_CUSTOM_MODEL, label: 'Custom / manual…' }
               ]}
               value={backendModelPresetValue}

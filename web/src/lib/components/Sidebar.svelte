@@ -11,7 +11,7 @@ import { copyActionsFor } from '$lib/remote/copies';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
 import { isProjectGenerating } from '$lib/projectGenerating';
 import { shouldPromptForAgent } from '$lib/agentPicker';
-import { formatModelLabel } from '$lib/modelLabel';
+import { modelName } from '$lib/settings/modelCards';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestDeleteSession } from '$lib/stores/ws.svelte';
 import { applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
@@ -74,7 +74,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   // Connection status label for footer
   const connLabel = $derived(() => {
     if (!isServerConnectionMode(conn.config))  return conn.config.providerKind?.trim() || 'Direct API';
-    if (conn.status === 'connected')    return conn.caps.agentModel !== '—' ? formatModelLabel(conn.caps.agentModel) : 'Connected';
+    if (conn.status === 'connected')    return conn.caps.agentModel !== '—' ? modelName(conn.backend?.providers, undefined, conn.caps.agentModel) : 'Connected';
     if (conn.status === 'error')        return 'Connection error';
     if (conn.status === 'connecting')   return 'Connecting…';
     return effectiveServerUrl().replace('http://', '').replace('https://', '');

@@ -886,6 +886,45 @@ pub(crate) async fn set_local_slots_handler(
     }
 }
 
+pub(crate) async fn set_model_variant_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::SetModelVariantRequest>,
+) -> impl IntoResponse {
+    match state.backend.set_model_variant(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn remove_model_variant_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::RemoveModelVariantRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .remove_model_variant(&request.provider_id, &request.id)
+        .await
+    {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// The LoRAs a llama-server has loaded. `known: false` means nobody could say,
+/// which is not the same as having none.
+pub(crate) async fn lora_adapters_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LocalSlotsQuery>,
+) -> impl IntoResponse {
+    match state.backend.lora_adapters(&query.provider_id).await {
+        Ok(adapters) => axum::Json(serde_json::json!({
+            "known": adapters.is_some(),
+            "adapters": adapters.unwrap_or_default(),
+        })),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
 /// What llama-server says about its own slots: `slots_n_ctx` per slot and how
 /// many it serves. Asked live, because the answer is the server's
 /// configuration, not something to keep a copy of.

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { modelsOfKind } from '$lib/modelCatalog';
+  import { cardName } from '$lib/settings/modelCards';
   import { roleProviders, roleSelectValue } from '$lib/researchRoles';
   import { uniqueStrings } from '$lib/unique';
   import { app } from '$lib/stores/app.svelte';
@@ -185,7 +186,7 @@
           >
             <option value="">{copy.providerDefaultModel}</option>
             {#each modelsFor(roleProvider(research[role.field])) as model (model)}
-              <option value={model}>{model}</option>
+              <option value={model}>{cardName(providers, roleProvider(research[role.field]), model) ?? model}</option>
             {/each}
           </select>
         {/if}
@@ -277,7 +278,7 @@
         <select value={webFilterModelDraft} onchange={(e) => (webFilterModelDraft = (e.target as HTMLSelectElement).value)}>
           <option value="">{copy.providerDefaultModel}</option>
           {#each modelsFor(webFilterProviderDraft) as model (model)}
-            <option value={model}>{model}</option>
+            <option value={model}>{cardName(providers, webFilterProviderDraft, model) ?? model}</option>
           {/each}
         </select>
       {/if}

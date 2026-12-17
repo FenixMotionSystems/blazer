@@ -125,7 +125,8 @@
         options={[
           ...displayModels.map((model) => {
             const context = modelContext(model);
-            const base = context ? `${model} (${(context / 1000).toFixed(0)}k)` : model;
+            const name = providerData.modelVariants?.[model]?.label?.trim() || model;
+            const base = context ? `${name} (${(context / 1000).toFixed(0)}k)` : name;
             // 195: a model nobody describes is offered here (it probably
             // chats) and the option says the type is a guess.
             return { value: model, label: isUntyped(model) ? `${base} · ${copy.untypedModelBadge}` : base };
