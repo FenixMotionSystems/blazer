@@ -20,6 +20,8 @@ pub struct TierOptions {
     /// Image: `quality` values. Video: `resolution` values. Empty: none.
     pub efforts: Vec<String>,
     pub durations: Vec<String>,
+    /// What the model makes when the call does not say how long.
+    pub default_duration: Option<u32>,
     pub aspect_ratios: Vec<String>,
     /// False when nothing could be read (OpenRouter, unknown endpoint).
     pub known: bool,
@@ -54,7 +56,21 @@ fn read_schema(options: &mut TierOptions, kind: GenerationKind, schema: &Extract
     }
     if let Some(field) = schema.properties.get("duration") {
         if field.enum_values.is_empty() {
-            merge(&mut options.durations, &["any (seconds)".to_string()]);
+            // A range of whole seconds is a list to choose from: the card
+            // showed no length at all for a model that charges by the second.
+            let seconds = match (field.minimum, field.maximum) {
+                (Some(min), Some(max)) if min >= 1.0 && max >= min && max - min <= 60.0 => {
+                    (min.ceil() as u32..=max as u32)
+                        .map(|s| s.to_string())
+                        .collect()
+                }
+                _ => vec!["any (seconds)".to_string()],
+            };
+            merge(&mut options.durations, &seconds);
+            options.default_duration = options.default_duration.or_else(|| {
+                let default = field.default_value.as_ref()?.as_u64()?;
+                u32::try_from(default).ok()
+            });
         } else {
             let numeric: Vec<String> = field
                 .enum_values
@@ -137,7 +153,7 @@ pub fn model_extra_options(model: &str, kind: GenerationKind) -> Vec<ModelOption
     let catalog = GenerationCatalog::load();
     let model = model.trim();
     let bare = model.strip_prefix("fal:").unwrap_or(model);
-    let endpoints: Vec<String> = match catalog.find(bare).filter(|f| f.kind == kind) {
+    let endpoints: Vec<String> = match catalog.find_for(bare, kind) {
         Some(family) => family.endpoints.values().cloned().collect(),
         None if bare.contains('/') => vec![bare.to_string()],
         None => Vec::new(),
@@ -209,7 +225,7 @@ pub fn model_options_in(
     schema_cache: &std::path::Path,
 ) -> TierOptions {
     let model = model.trim();
-    if let Some(family) = catalog.find(model).filter(|f| f.kind == kind) {
+    if let Some(family) = catalog.find_for(model, kind) {
         let mut options = TierOptions {
             display_name: family.display_name.clone(),
             provider: family.provider.as_str().to_string(),
@@ -297,12 +313,27 @@ fn tier_line(tier: &GenerationTierConfig, kind: GenerationKind) -> String {
         parts.push(format!("{effort_name} {}{default}", o.efforts.join("|")));
     }
     if !o.durations.is_empty() {
-        parts.push(format!("duration {}", o.durations.join("|")));
+        parts.push(format!("duration {}", durations_in_words(&o.durations)));
     }
     if !o.aspect_ratios.is_empty() {
         parts.push(format!("shape {}", o.aspect_ratios.join("|")));
     }
     parts.join(" · ")
+}
+
+/// `4-30 (seconds)` for a run of whole seconds; the list as it is otherwise.
+fn durations_in_words(durations: &[String]) -> String {
+    let seconds: Vec<u32> = durations.iter().filter_map(|d| d.parse().ok()).collect();
+    match (seconds.first(), seconds.last()) {
+        (Some(first), Some(last))
+            if seconds.len() == durations.len()
+                && seconds.len() > 3
+                && seconds.windows(2).all(|pair| pair[1] == pair[0] + 1) =>
+        {
+            format!("{first}-{last} (seconds)")
+        }
+        _ => durations.join("|"),
+    }
 }
 
 /// The prompt section for a session's start.
@@ -490,16 +521,22 @@ mod tests {
     fn the_prompt_lists_each_tier_with_what_its_model_takes() {
         let text = describe_tiers_for_prompt(&GenerationTiersConfig::default());
         assert!(
-            text.contains("- ember (cost) → Muse Image [fal] · create, edit · no quality setting"),
+            text.contains(
+                "- ember (cost) → Muse Image 2 [fal] · create, edit · no quality setting"
+            ),
             "{text}"
         );
         assert!(
             text.contains("quality auto|low|medium|high|xhigh|max (default medium)"),
             "{text}"
         );
-        assert!(text.contains("- ember (cost) → Wan 3.0 [fal]"), "{text}");
         assert!(
-            text.contains("resolution 480p|720p|1080p (default 720p)"),
+            text.contains("- ember (cost) → Muse Video 2 [fal]"),
+            "{text}"
+        );
+        assert!(text.contains("duration 4-30 (seconds)"), "{text}");
+        assert!(
+            text.contains("resolution 480p|720p|1080p|4k (default 720p)"),
             "{text}"
         );
     }
@@ -512,7 +549,7 @@ mod tests {
         after.image[0].default_effort = Some("low".into());
         let note = describe_tier_changes(&before, &after).unwrap();
         assert!(
-            note.contains("model Muse Image → GPT Image 2.6 Flare"),
+            note.contains("model Muse Image 2 → GPT Image 2.6 Flare"),
             "{note}"
         );
         assert!(note.contains("default effort none → low"), "{note}");

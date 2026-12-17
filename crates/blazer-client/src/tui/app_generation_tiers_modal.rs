@@ -228,8 +228,13 @@ impl GenerationTiersModal {
         let provider = if model.starts_with("openrouter:") {
             GenerationProvider::OpenRouter
         } else {
-            GenerationCatalog::load()
-                .find(&model)
+            // The row's medium says which family a name means («muse» paints
+            // and films); the plain `find` is the fallback for a name that
+            // only the other medium knows.
+            let catalog = GenerationCatalog::load();
+            catalog
+                .find_for(&model, kind_of(row))
+                .or_else(|| catalog.find(&model))
                 .map(|f| f.provider.clone())
                 .unwrap_or(GenerationProvider::Fal)
         };
@@ -1008,7 +1013,8 @@ mod tests {
             "Bolt is Flare"
         );
         assert!(
-            m.effort_options(3).contains(&"1080p".to_string()),
+            m.effort_options(3).contains(&"720p".to_string())
+                && m.effort_options(4).contains(&"1080p".to_string()),
             "video efforts are resolutions"
         );
     }
@@ -1059,6 +1065,42 @@ mod tests {
         assert_eq!(
             m.tier(3).unwrap(),
             &GenerationTiersConfig::default().video[0]
+        );
+    }
+
+    /// One name can mean two models (lote 242: «muse» paints and films). On a
+    /// video row a typed name must reach the video family, not the image one
+    /// the plain `find` returns first.
+    #[test]
+    fn a_typed_name_reaches_the_family_of_the_rows_own_medium() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(
+            &path,
+            r#"{"families": [{
+                "id": "cine-flash",
+                "display_name": "Cine Flash",
+                "provider": "openrouter",
+                "kind": "video",
+                "endpoints": {"text_to_video": "acme/cine-flash/text-to-video"},
+                "aliases": ["sunburst"]
+            }]}"#,
+        )
+        .unwrap();
+        std::env::set_var("BLAZER_GENERATION_MODELS_FILE", &path);
+        let mut m = modal();
+        m.selected = 3; // a video row
+        for c in "sunburst".chars() {
+            m.type_char(c);
+        }
+        m.commit_typing();
+        std::env::remove_var("BLAZER_GENERATION_MODELS_FILE");
+        let tier = m.tier(3).unwrap();
+        assert_eq!(tier.model, "sunburst");
+        assert_eq!(
+            tier.provider,
+            GenerationProvider::OpenRouter,
+            "on a video row the name resolves among the video families"
         );
     }
 

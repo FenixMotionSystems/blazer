@@ -1,0 +1,550 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Queue OpenAPI for meta/muse-image-2/edit",
+    "version": "1.0.0",
+    "description": "The OpenAPI schema for the meta/muse-image-2/edit queue.",
+    "x-fal-metadata": {
+      "endpointId": "meta/muse-image-2/edit",
+      "category": "image-to-image",
+      "thumbnailUrl": "https://v3b.fal.media/files/b/0ab69633/TPJ1b1HVMElR3Hnvj2yeG.jpg",
+      "playgroundUrl": "https://fal.ai/models/meta/muse-image-2/edit",
+      "documentationUrl": "https://fal.ai/models/meta/muse-image-2/edit/api",
+      "about": "Edit"
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "Authorization",
+        "description": "Fal Key"
+      }
+    },
+    "schemas": {
+      "QueueStatus": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "IN_QUEUE",
+              "IN_PROGRESS",
+              "COMPLETED"
+            ]
+          },
+          "request_id": {
+            "type": "string",
+            "description": "The request id."
+          },
+          "response_url": {
+            "type": "string",
+            "description": "The response url."
+          },
+          "status_url": {
+            "type": "string",
+            "description": "The status url."
+          },
+          "cancel_url": {
+            "type": "string",
+            "description": "The cancel url."
+          },
+          "logs": {
+            "type": "object",
+            "description": "The logs.",
+            "additionalProperties": true
+          },
+          "metrics": {
+            "type": "object",
+            "description": "The metrics.",
+            "additionalProperties": true
+          },
+          "queue_position": {
+            "type": "integer",
+            "description": "The queue position."
+          }
+        },
+        "required": [
+          "status",
+          "request_id"
+        ]
+      },
+      "MuseImage2EditInput": {
+        "title": "LinenOrchardEditInput",
+        "type": "object",
+        "required": [
+          "prompt",
+          "image_urls"
+        ],
+        "x-fal-order-properties": [
+          "prompt",
+          "image_urls",
+          "image_size",
+          "aspect_ratio",
+          "num_images",
+          "output_format",
+          "sync_mode"
+        ],
+        "properties": {
+          "num_images": {
+            "maximum": 10,
+            "title": "Num Images",
+            "type": "integer",
+            "description": "The number of edited images to generate.",
+            "minimum": 1,
+            "default": 1
+          },
+          "image_urls": {
+            "maxItems": 10,
+            "title": "Image URLs",
+            "type": "array",
+            "examples": [
+              [
+                "https://storage.googleapis.com/falserverless/example_inputs/kontext_example_input.webp"
+              ]
+            ],
+            "description": "Reference images used for the edit. Provide between 1 and 10 HTTP(S) or data URLs.",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "output_format": {
+            "enum": [
+              "jpeg",
+              "png",
+              "webp"
+            ],
+            "title": "Output Format",
+            "type": "string",
+            "description": "The format of the generated image.",
+            "default": "webp"
+          },
+          "image_size": {
+            "title": "Image Size",
+            "description": "Exact output size in pixels, as {width, height} or a preset (square_hd, square, portrait_4_3, portrait_16_9, landscape_4_3, landscape_16_9). Each side is rounded up to a multiple of 16; the result must be 262,144 to 4,608,000 pixels (up to about 4.6 megapixels, e.g. 2560x1792) with an aspect ratio from 1:4 to 4:1. Takes precedence over `aspect_ratio`. Set it on edits to keep the input's size; otherwise an edit may come back larger.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageSize"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "square_hd",
+                  "square",
+                  "portrait_4_3",
+                  "portrait_16_9",
+                  "landscape_4_3",
+                  "landscape_16_9"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              {
+                "height": 1536,
+                "width": 1024
+              }
+            ]
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string",
+            "examples": [
+              "A cinematic editorial portrait in soft window light with crisp typography"
+            ],
+            "description": "The text prompt used to generate or edit the image.",
+            "minLength": 1
+          },
+          "sync_mode": {
+            "title": "Sync Mode",
+            "type": "boolean",
+            "description": "If `True`, the image is returned as a data URI and is not persisted in the request history.",
+            "default": false
+          },
+          "aspect_ratio": {
+            "title": "Aspect Ratio",
+            "description": "Any custom output aspect ratio as \"width:height\", for example \"16:9\", \"5:4\", or \"1920:1200\". The ratio must be between 1:4 and 4:1. Only the ratio is used: the image is rendered at roughly 2.4 megapixels with each side a multiple of 16. If omitted, the model chooses the output dimensions automatically.",
+            "anyOf": [
+              {
+                "pattern": "^[1-9][0-9]{0,4}:[1-9][0-9]{0,4}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              "16:9"
+            ]
+          }
+        }
+      },
+      "MuseImage2EditOutput": {
+        "title": "MuseImageOutput",
+        "type": "object",
+        "required": [
+          "images"
+        ],
+        "x-fal-order-properties": [
+          "images"
+        ],
+        "properties": {
+          "images": {
+            "title": "Images",
+            "type": "array",
+            "description": "The generated or edited images.",
+            "items": {
+              "$ref": "#/components/schemas/Image"
+            }
+          }
+        }
+      },
+      "ImageSize": {
+        "title": "ImageSize",
+        "type": "object",
+        "x-fal-order-properties": [
+          "width",
+          "height"
+        ],
+        "properties": {
+          "height": {
+            "maximum": 14142,
+            "title": "Height",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "description": "The height of the generated image.",
+            "default": 512
+          },
+          "width": {
+            "maximum": 14142,
+            "title": "Width",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "description": "The width of the generated image.",
+            "default": 512
+          }
+        }
+      },
+      "Image": {
+        "title": "Image",
+        "type": "object",
+        "x-fal-order-properties": [
+          "url",
+          "content_type",
+          "file_name",
+          "file_size",
+          "width",
+          "height"
+        ],
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "height": {
+            "title": "Height",
+            "description": "The height of the image in pixels.",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              1024
+            ]
+          },
+          "content_type": {
+            "title": "Content Type",
+            "description": "The mime type of the file.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              "image/png"
+            ]
+          },
+          "url": {
+            "title": "Url",
+            "type": "string",
+            "description": "The URL where the file can be downloaded from."
+          },
+          "width": {
+            "title": "Width",
+            "description": "The width of the image in pixels.",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              1024
+            ]
+          },
+          "file_name": {
+            "title": "File Name",
+            "description": "The name of the file. It will be auto-generated if not provided.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              "z9RV14K95DvU.png"
+            ]
+          },
+          "file_size": {
+            "title": "File Size",
+            "description": "The size of the file in bytes.",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "examples": [
+              4404019
+            ]
+          }
+        },
+        "description": "Represents an image file."
+      }
+    }
+  },
+  "paths": {
+    "/meta/muse-image-2/edit/requests/{request_id}/status": {
+      "get": {
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Request ID"
+            }
+          },
+          {
+            "name": "logs",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "description": "Whether to include logs (`1`) in the response or not (`0`)."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The request status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/meta/muse-image-2/edit/requests/{request_id}/cancel": {
+      "put": {
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Request ID"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The request was in the queue. fal removed it from the queue.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "OK"
+                      ],
+                      "description": "The result of the cancel request."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "OK"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The request is in progress. fal sent a cancellation signal to the runner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "CANCELLATION_REQUESTED"
+                      ],
+                      "description": "The result of the cancel request."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "CANCELLATION_REQUESTED"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is already complete.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ALREADY_COMPLETED"
+                      ],
+                      "description": "The result of the cancel request."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "ALREADY_COMPLETED"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The request was not found, or you do not have access to it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "NOT_FOUND"
+                      ],
+                      "description": "The result of the cancel request."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "NOT_FOUND"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/meta/muse-image-2/edit": {
+      "post": {
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MuseImage2EditInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The request status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/meta/muse-image-2/edit/requests/{request_id}": {
+      "get": {
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Request ID"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Result of the request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MuseImage2EditOutput"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://queue.fal.run"
+    }
+  ],
+  "security": [
+    {
+      "apiKeyAuth": []
+    }
+  ]
+}

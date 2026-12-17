@@ -15,8 +15,8 @@ use blazer_common::generation::{
     build_fal_input, build_openrouter_input, download,
     pricing::{self, CostBasis, EstimateInput, GenerationCost},
     proposal::{infer_operation as infer_operation_common, slot_args},
-    FalClient, FalSchemaReader, GeneratedFile, GenerationCatalog, GenerationKind,
-    GenerationOperation, GenerationOptions, GenerationOutcome, GenerationProvider,
+    ExtractedFalSchema, FalClient, FalSchemaReader, GeneratedFile, GenerationCatalog,
+    GenerationKind, GenerationOperation, GenerationOptions, GenerationOutcome, GenerationProvider,
     GenerationRequest, GenerationSlot, GenerationTiersConfig, OpenRouterClient, ResolvedModel,
     TranslationNotes,
 };
@@ -174,6 +174,26 @@ fn expand(raw: &str, base: &Path) -> PathBuf {
     } else {
         base.join(path)
     }
+}
+
+/// The endpoint's own name for the format `output` is called after, when it
+/// has one. Muse Image 2 answers in WebP unless told otherwise, so asking for
+/// `photo.png` and nothing else left WebP bytes in a `.png` (2026-12-17).
+fn format_from_name(schema: &ExtractedFalSchema, output: &Path) -> Option<String> {
+    let wanted = match output.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "jpg" => "jpeg".to_string(),
+        other => other.to_string(),
+    };
+    schema
+        .properties
+        .get("output_format")?
+        .enum_values
+        .iter()
+        .find(|offered| {
+            let offered = offered.to_ascii_lowercase();
+            offered == wanted || (offered == "jpg" && wanted == "jpeg")
+        })
+        .cloned()
 }
 
 /// Where file `index` of `total` goes: the requested path, or with `-1`,
@@ -521,6 +541,9 @@ pub async fn generate(
                         )
                     })?,
             };
+            if request.options.output_format.is_none() {
+                request.options.output_format = format_from_name(&schema, &output);
+            }
             let input = build_fal_input(&schema, &request).map_err(|e| anyhow!(e))?;
             let mut client = FalClient::new(key.clone());
             if let Ok(base) = std::env::var("BLAZER_FAL_QUEUE_BASE") {
@@ -792,6 +815,20 @@ mod tests {
     }
 
     #[test]
+    fn the_file_is_asked_for_in_the_format_its_name_says() {
+        let muse = blazer_common::generation::bundled_parsed("meta/muse-image-2").unwrap();
+        let asked = |name: &str| format_from_name(&muse, Path::new(name));
+        assert_eq!(asked("/p/photo.png").as_deref(), Some("png"));
+        assert_eq!(asked("/p/photo.JPG").as_deref(), Some("jpeg"));
+        assert_eq!(asked("/p/photo.webp").as_deref(), Some("webp"));
+        assert_eq!(asked("/p/photo.tiff"), None, "not one the model offers");
+        assert_eq!(asked("/p/photo"), None);
+        let video =
+            blazer_common::generation::bundled_parsed("meta/muse-video-2/text-to-video").unwrap();
+        assert_eq!(format_from_name(&video, Path::new("/p/clip.mp4")), None);
+    }
+
+    #[test]
     fn the_new_gpt_image_switches_reach_the_model_from_tool_arguments() {
         let options = options_from(&json!({
             "reasoning_effort": "medium",
@@ -914,7 +951,7 @@ mod tests {
                             vec![0x89, b'P', b'N', b'G', 1, 2, 3],
                         )
                     } else if path.starts_with("/pricing") {
-                        ("application/json", String::new(), br#"{"prices":[{"endpoint_id":"meta/muse-image/text-to-image","unit_price":0.011,"unit":"image","currency":"USD"}]}"#.to_vec())
+                        ("application/json", String::new(), br#"{"prices":[{"endpoint_id":"meta/muse-image-2","unit_price":0.011,"unit":"image","currency":"USD"}]}"#.to_vec())
                     } else {
                         ("text/plain", String::new(), b"not found".to_vec())
                     };
@@ -1070,7 +1107,7 @@ mod tests {
         assert!(no_prompt.contains("prompt"), "{no_prompt}");
         let wrong_op = preflight(
             GenerationKind::Video,
-            &json!({"prompt": "p", "output_path": "v.mp4", "model": "muse"}),
+            &json!({"prompt": "p", "output_path": "v.mp4", "model": "flare"}),
             None,
         )
         .await

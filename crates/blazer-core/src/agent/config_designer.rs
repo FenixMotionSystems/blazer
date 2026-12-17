@@ -710,7 +710,9 @@ impl Desk {
         {
             return vec![format!("the catalogue refuses it: {warning}")];
         }
-        if catalog.find(&family.id).is_none() {
+        // The family's own kind says which one its id must come back as: a
+        // name can mean an image model and a video model at once («muse»).
+        if catalog.find_for(&family.id, family.kind).is_none() {
             return vec![format!(
                 "«{}» did not survive the round trip through the catalogue",
                 family.id

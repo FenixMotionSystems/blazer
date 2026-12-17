@@ -716,6 +716,7 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
             "vídeo",
             "animar",
             "generar",
+            "muse",
             "seedance",
             "wan",
             "kling",

@@ -10492,7 +10492,7 @@ mod host_reminder_tests {
         changed.image[0].model = "flare".into();
         agent.note_generation_tier_changes_against(changed.clone());
         assert_eq!(agent.pending_system_reminders.len(), 1);
-        assert!(agent.pending_system_reminders[0].contains("Muse Image → GPT Image 2.6 Flare"));
+        assert!(agent.pending_system_reminders[0].contains("Muse Image 2 → GPT Image 2.6 Flare"));
 
         // Seen now: the same config again says nothing more.
         agent.note_generation_tier_changes_against(changed);

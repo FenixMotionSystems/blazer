@@ -31,7 +31,9 @@ fn slot_fields(slot: GenerationSlot) -> &'static [&'static str] {
         GenerationSlot::RefVid => &["reference_video_urls", "video_urls"],
         GenerationSlot::RefAud => &["reference_audio_urls", "audio_urls"],
         GenerationSlot::Lipsync => &["target_audio_url"],
-        GenerationSlot::Video => &["video_url"],
+        // Muse Video 2 takes the clip to edit as a list, like Muse Image does
+        // with the picture.
+        GenerationSlot::Video => &["video_url", "video_urls"],
         // fal's `elements` are structured objects (frontal image, references,
         // per-element prompts), not a list of URLs. Filling them from a URL
         // would be a guess, so they are not filled at all.
@@ -301,7 +303,17 @@ pub fn build_fal_input(
         }
     }
     if let Some(audio) = o.audio {
-        b.add_plain(&["generate_audio", "audio"], json!(audio), "audio");
+        match b.first_field(&["generate_audio", "audio"]) {
+            Some(field) => {
+                b.body.insert(field.into(), json!(audio));
+            }
+            // Muse Video 2 always makes sound and has no switch for it. «Not
+            // used» read as «silent», and the agent told the person so about a
+            // clip that has sound (2026-12-17).
+            None => b.notes.dropped.push(
+                "audio: este modelo no deja elegirlo; puede llevar sonido igualmente".into(),
+            ),
+        }
     }
     if let Some(negative) = &o.negative_prompt {
         b.add_plain(&["negative_prompt"], json!(negative), "prompt negativo");
@@ -442,7 +454,7 @@ mod tests {
     #[test]
     fn muse_edit_takes_the_image_as_a_list() {
         let input = build_fal_input(
-            &schema("meta/muse-image/edit"),
+            &schema("meta/muse-image-2/edit"),
             &request(
                 GenerationOperation::EditImage,
                 &[(GenerationSlot::Src, &["https://x/a.png"])],
@@ -460,9 +472,68 @@ mod tests {
     }
 
     #[test]
+    fn muse_video_takes_its_inputs_in_every_operation() {
+        let build = |endpoint: &str, op, slots: &[(GenerationSlot, &[&str])]| {
+            let input = build_fal_input(
+                &schema(endpoint),
+                &request(
+                    op,
+                    slots,
+                    GenerationOptions {
+                        duration_secs: Some(4),
+                        resolution: Some("720p".into()),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .unwrap_or_else(|error| panic!("{endpoint}: {error}"));
+            assert!(input.notes.is_empty(), "{endpoint}: {:?}", input.notes);
+            assert_eq!(input.body["duration"], 4, "{endpoint}");
+            assert_eq!(input.body["resolution"], "720p", "{endpoint}");
+            input.body
+        };
+        build(
+            "meta/muse-video-2/text-to-video",
+            GenerationOperation::TextToVideo,
+            &[],
+        );
+        let animated = build(
+            "meta/muse-video-2/image-to-video",
+            GenerationOperation::ImageToVideo,
+            &[(GenerationSlot::Start, &["https://x/a.png"])],
+        );
+        assert_eq!(animated["image_url"], "https://x/a.png");
+        let referenced = build(
+            "meta/muse-video-2/reference-to-video",
+            GenerationOperation::ReferenceToVideo,
+            &[(
+                GenerationSlot::RefImg,
+                &["https://x/a.png", "https://x/b.png"],
+            )],
+        );
+        assert_eq!(
+            referenced["reference_image_urls"],
+            json!(["https://x/a.png", "https://x/b.png"])
+        );
+        let edited = build(
+            "meta/muse-video-2/video-to-video",
+            GenerationOperation::EditVideo,
+            &[
+                (GenerationSlot::Video, &["https://x/clip.mp4"]),
+                (GenerationSlot::RefImg, &["https://x/look.png"]),
+            ],
+        );
+        assert_eq!(edited["video_urls"], json!(["https://x/clip.mp4"]));
+        assert_eq!(
+            edited["reference_image_urls"],
+            json!(["https://x/look.png"])
+        );
+    }
+
+    #[test]
     fn an_edit_without_the_image_to_edit_says_what_is_missing() {
         let error = build_fal_input(
-            &schema("meta/muse-image/edit"),
+            &schema("meta/muse-image-2/edit"),
             &request(
                 GenerationOperation::EditImage,
                 &[],

@@ -118,24 +118,49 @@ pub async fn fetch_fal_prices(
         .map(|e| e.as_str())
         .collect::<Vec<_>>()
         .join(",");
+    let prices = match ask_fal_prices(&client, url, key, &query).await {
+        // One endpoint fal no longer knows makes it refuse the whole list, and
+        // the card then said «unknown» for models whose rate is published
+        // (2026-12-17). Asked one by one, the good ones answer.
+        Err((Some(404), _)) if wanted.len() > 1 => {
+            let each = futures::future::join_all(
+                wanted
+                    .iter()
+                    .map(|endpoint| ask_fal_prices(&client, url, key, endpoint)),
+            )
+            .await;
+            each.into_iter().flatten().flatten().collect()
+        }
+        Err((_, why)) => return Err(why),
+        Ok(prices) => prices,
+    };
+    remember(&prices);
+    Ok(prices)
+}
+
+/// One request to fal's price list. The error carries the HTTP status when
+/// there was an answer.
+async fn ask_fal_prices(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+    endpoints: &str,
+) -> Result<BTreeMap<String, FalPrice>, (Option<u16>, String)> {
+    let lost = |e: reqwest::Error| (None, format!("fal pricing: {e}"));
     let response = client
         .get(url)
-        .query(&[("endpoint_id", query.as_str())])
+        .query(&[("endpoint_id", endpoints)])
         .header("Authorization", format!("Key {key}"))
         .send()
         .await
-        .map_err(|e| format!("fal pricing: {e}"))?;
+        .map_err(lost)?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("fal pricing answered {}", status.as_u16()));
+        let status = status.as_u16();
+        return Err((Some(status), format!("fal pricing answered {status}")));
     }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|e| format!("fal pricing: {e}"))?;
-    let prices = parse_fal_pricing(&body);
-    remember(&prices);
-    Ok(prices)
+    let body: Value = response.json().await.map_err(lost)?;
+    Ok(parse_fal_pricing(&body))
 }
 
 const ESTIMATE_URL: &str = "https://api.fal.ai/v1/models/pricing/estimate";
@@ -795,6 +820,36 @@ mod tests {
             0.5,
             "later screens read it without a network call"
         );
+    }
+
+    /// fal answers 404 to a list with one endpoint it no longer knows.
+    #[tokio::test]
+    async fn one_unknown_endpoint_does_not_lose_the_price_of_the_others() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        forget_fal_prices();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if request.contains("gone") {
+                    ("404 Not Found", r#"{"error":{"type":"not_found"}}"#)
+                } else {
+                    ("200 OK", r#"{"prices":[{"endpoint_id":"a/b","unit_price":0.04,"unit":"seconds","currency":"USD"}]}"#)
+                };
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{addr}/p");
+        let asked = ["a/b".to_string(), "old/gone".to_string()];
+        let prices = fetch_fal_prices("k", &asked, Some(&url)).await.unwrap();
+        assert_eq!(prices.len(), 1);
+        assert_eq!(cached_fal_price("a/b").unwrap().unit_price, 0.04);
+        forget_fal_prices();
     }
 
     #[tokio::test]

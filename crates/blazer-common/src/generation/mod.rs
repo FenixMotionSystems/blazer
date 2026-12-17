@@ -152,15 +152,26 @@ mod tests {
         assert_eq!(tiers.image[1].axis, "velocidad");
         assert_eq!(tiers.image[1].display_label(), "Bolt · velocidad");
         let video: Vec<_> = tiers.video.iter().map(|t| t.model.as_str()).collect();
-        assert_eq!(video, ["wan", "seedance", "h3"]);
+        assert_eq!(video, ["muse-video", "seedance", "h3"]);
 
         // Every default resolves in the catalog for some operation of its kind.
         let catalog = GenerationCatalog::baked();
-        for tier in tiers.image.iter().chain(&tiers.video) {
-            let family = catalog
-                .find(&tier.model)
-                .unwrap_or_else(|| panic!("{} not in catalog", tier.model));
-            assert!(!family.endpoints.is_empty());
+        for (kind, list) in [
+            (GenerationKind::Image, &tiers.image),
+            (GenerationKind::Video, &tiers.video),
+        ] {
+            for tier in list {
+                let family = catalog
+                    .find_for(&tier.model, kind)
+                    .unwrap_or_else(|| panic!("{} not in catalog", tier.model));
+                assert_eq!(
+                    family.kind,
+                    kind,
+                    "{} resolves to its own medium",
+                    tier.model
+                );
+                assert!(!family.endpoints.is_empty());
+            }
         }
 
         // Lookups by id, nickname, and the old nicknames old configs carry.
@@ -199,7 +210,14 @@ mod tests {
         assert_eq!(catalog.find("h3").unwrap().display_name, "MiniMax H3");
         assert_eq!(catalog.find("wan").unwrap().display_name, "Wan 3.0");
         assert_eq!(catalog.find("Seedance 2.0").unwrap().id, "seedance");
-        assert_eq!(catalog.find("meta/muse-image/edit").unwrap().id, "muse");
+        assert_eq!(catalog.find("meta/muse-image-2/edit").unwrap().id, "muse");
+        assert_eq!(
+            catalog
+                .find_for("muse", GenerationKind::Video)
+                .unwrap()
+                .display_name,
+            "Muse Video 2"
+        );
         assert_eq!(
             catalog.find("omni").unwrap().display_name,
             "Gemini Omni Flash"
