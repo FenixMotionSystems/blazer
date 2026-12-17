@@ -262,13 +262,32 @@ Configuration is the environment: `BLAZER_AUDIO_EAR` (`auto` by default,
 here and the provider when they are not. What the server pays for lands in its
 own ledger in minutes, with surface `server`.
 
+### In the web's composer
+
+There is **one microphone**, and what the recording becomes is chosen when you
+finish speaking: **To text** writes the words in the box, where the cursor was;
+the other two exits are a [voice note](#voice-notes) and only show up when the
+chat's model hears. The button is there when either thing is possible —
+`/api/capabilities` says which ear the server has in `dictationEar`
+(`parakeet`, `api` or null) — so any model can be dictated to.
+
+- **Dictation never sends.** The words are yours to read and correct first.
+- **A failure keeps the recording.** The box says it could not be done and
+  offers **Try again**, which asks only for the part that is missing; nothing has
+  to be said twice.
+- **It belongs to the chat it was said in.** Switching chat while it is being
+  heard leaves the words in that chat's draft.
+- **Long takes go in pieces** of 30 seconds at most, cut at the pauses
+  (`$lib/dictation`), up to the ten minutes of a recording.
+- **With `api`, the voice leaves the house**: the button's tooltip says so, and a
+  notice does the first time.
+
 ## Voice notes
 
-When the model chosen for the chat admits audio, the composer grows a
-microphone button (in the toolbar, and in the mobile *More tools* menu on a
-phone). It records a voice note and sends it as an **audio attachment** — it is
-not dictation: nothing is transcribed, and the model receives the sound as
-`input_audio`, like any uploaded recording.
+When the model chosen for the chat admits audio, the same microphone (in the
+toolbar, and in the mobile *More tools* menu on a phone) can send a voice note:
+an **audio attachment**. It is not dictation: nothing is transcribed, and the
+model receives the sound as `input_audio`, like any uploaded recording.
 
 - **Stop keeps it, the arrow sends it.** While it records, the sound wave takes
   the place of the text box and the tools step aside. There are three exits:
@@ -288,8 +307,9 @@ not dictation: nothing is transcribed, and the model receives the sound as
   ~0.3 s, is refused with a sentence instead of an empty file. The cap is
   10 minutes, the server's own: reaching it stops and leaves the
   note attached.
-- **One audio per message.** With an audio already in the box the button is
-  disabled and its tooltip says why.
+- **One audio per message.** With an audio already in the box only **To text** is
+  offered; without an ear on the server the button is disabled and its tooltip
+  says why.
 - **Secure pages only.** Browsers give the microphone on `https` or
   `localhost`; without `navigator.mediaDevices` the button is disabled and says
   so, and a denied permission or a missing device each get their own sentence.
