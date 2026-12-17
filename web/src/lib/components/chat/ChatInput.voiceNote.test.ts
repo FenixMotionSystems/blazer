@@ -697,6 +697,124 @@ describe('envío a destiempo y fallos del grabador', () => {
     expect(sent).toEqual([]);
   });
 
+  // Lote 240: un solo micro, y al acabar se elige: texto o nota de voz.
+  describe('dictado', () => {
+    let asked: any[] = [];
+    let answer: () => Response | Promise<Response> = () => Response.json({ text: 'el test', ear: 'parakeet', ms: 3 });
+    const toText = () => document.querySelector<HTMLButtonElement>('[data-testid="voice-text"]');
+    const box = () => document.querySelector<HTMLTextAreaElement>('textarea')!;
+    const write = (value: string, cursor = value.length) => {
+      box().value = value;
+      box().dispatchEvent(new Event('input', { bubbles: true }));
+      box().setSelectionRange(cursor, cursor);
+      flushSync();
+    };
+
+    beforeEach(() => {
+      asked = [];
+      answer = () => Response.json({ text: 'el test', ear: 'parakeet', ms: 3 });
+      globalThis.fetch = (async (input: any, init?: any) => {
+        if (!String(input?.url ?? input).includes('/api/audio/transcribe')) {
+          return new Response('{}', { status: 503 });
+        }
+        asked.push(JSON.parse(String(init?.body)));
+        return answer();
+      }) as unknown as typeof fetch;
+      conn.caps = { ...conn.caps, dictationEar: 'parakeet' };
+    });
+    afterEach(() => {
+      conn.caps = { ...conn.caps, dictationEar: undefined };
+    });
+
+    test('con un modelo que no oye, el micro sale y solo ofrece texto', async () => {
+      installFakeMicro();
+      conn.backend = backendWith({ 'plain-model': ['text'] }, 'plain-model');
+      render();
+      micButton()!.click();
+      await tick();
+      expect(toText()).not.toBeNull();
+      expect(document.querySelector('[data-testid="voice-finish"]')).toBeNull();
+      expect(document.querySelector('[data-testid="voice-send"]')).toBeNull();
+    });
+
+    test('con uno que oye se puede elegir; sin oído en el servidor, solo la nota', async () => {
+      installFakeMicro();
+      conn.backend = backendWith({ [model]: ['audio'] }, model);
+      render();
+      micButton()!.click();
+      await tick();
+      expect(toText()).not.toBeNull();
+      expect(document.querySelector('[data-testid="voice-finish"]')).not.toBeNull();
+      conn.caps = { ...conn.caps, dictationEar: undefined };
+      flushSync();
+      expect(toText()).toBeNull();
+    });
+
+    test('el texto cae donde estaba el cursor y nada se envía', async () => {
+      installFakeMicro();
+      conn.backend = backendWith({ 'plain-model': ['text'] }, 'plain-model');
+      render();
+      write('arregla de permisos', 7);
+      micButton()!.click();
+      await tick();
+      toText()!.click();
+      await tick(150);
+
+      expect(asked).toHaveLength(1);
+      expect(asked[0].format).toBe('wav');
+      expect(asked[0].session).toBe('chat-1');
+      expect(box().value).toBe('arregla el test de permisos');
+      expect(box().selectionStart).toBe(15);
+      expect(sent).toEqual([]);
+      expect(chipNames()).toBe('');
+      expect(document.querySelector('.voice-bar')).toBeNull();
+      expect(tracksStopped).toBeGreaterThan(0);
+    });
+
+    test('si falla se dice, lo grabado espera, y reintentar no obliga a repetirlo', async () => {
+      installFakeMicro();
+      conn.backend = backendWith({ 'plain-model': ['text'] }, 'plain-model');
+      answer = () => Response.json({ error: 'no ear' }, { status: 502 });
+      render();
+      write('hola');
+      micButton()!.click();
+      await tick();
+      toText()!.click();
+      await tick(150);
+      const retry = document.querySelector<HTMLButtonElement>('[data-testid="voice-retry"]')!;
+      expect(retry).not.toBeNull();
+
+      answer = () => Response.json({ text: 'mundo', ear: 'api', ms: 3 });
+      const calls = getUserMediaCalls;
+      retry.click();
+      await tick(100);
+      expect(box().value).toBe('hola mundo');
+      expect(getUserMediaCalls).toBe(calls);
+      expect(asked).toHaveLength(2);
+    });
+
+    test('cambiar de chat mientras se transcribe deja el texto en el suyo', async () => {
+      installFakeMicro();
+      conn.backend = backendWith({ 'plain-model': ['text'] }, 'plain-model');
+      answer = async () => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return Response.json({ text: 'mundo', ear: 'api', ms: 3 });
+      };
+      render();
+      write('hola');
+      micButton()!.click();
+      await tick();
+      toText()!.click();
+      await tick(50);
+      app.activeChatId = 'chat-2';
+      flushSync();
+      expect(document.querySelector('.voice-bar')).toBeNull();
+      await tick(250);
+      expect(box().value).toBe('');
+      expect(composerDrafts.get('chat-1')?.text).toBe('hola mundo');
+    });
+  });
+
   test('terminar con el grabador ya parado no se queda esperando un onstop que ya pasó', async () => {
     installFakeMicro();
     recorderFails = true;

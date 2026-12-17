@@ -42,9 +42,12 @@
     MAX_VOICE_SECONDS,
     VoiceMeter,
     VoiceNoteError,
+    encodeWav,
     formatElapsed,
-    prepareVoiceNote,
+    prepareVoiceSamples,
   } from '$lib/voiceNote';
+  import { DictationJob, insertDictated, toBase64 } from '$lib/dictation';
+  import { pushToast } from '$lib/stores/toasts.svelte';
 
   let {
     placeholder,
@@ -110,6 +113,9 @@
       // Changing chat mid-recording cancels the take and releases the mic
       // (lote 233): a note never lands in a chat it was not spoken in.
       cancelVoiceNote();
+      // A dictation already being heard goes on: its words land in the draft
+      // of the chat it was said in.
+      dictation = null;
       storeDraft(composerDrafts, draftKey, { text, pending });
       const next = takeDraft(composerDrafts, key);
       draftKey = key;
@@ -119,6 +125,7 @@
     });
   });
   onDestroy(() => {
+    disposed = true;
     releaseVoiceMic();
     storeDraft(composerDrafts, draftKey, { text, pending });
   });
@@ -406,14 +413,27 @@
     typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia,
   );
   const voiceSupported = $derived(showAttachments && turnAudioSupported);
+  /** Con qué pasa el servidor la voz a texto, o `null` si no puede. */
+  const dictationEar = $derived(
+    isServerConnectionMode(conn.config) ? (conn.caps.dictationEar ?? null) : null,
+  );
+  /** Un micro para las dos cosas (lote 240): la nota, si el modelo oye; el
+   *  texto, si oye el servidor. Se elige al acabar de hablar. */
+  const micSupported = $derived(voiceSupported || dictationEar !== null);
   /** Esperando el permiso del micro (todavía no hay grabación que enseñar). */
   let voicePending = $state(false);
   /** Un audio ya está en la caja: la nota nueva no cabe en el mismo mensaje. */
   const hasAudioPending = $derived(
     pending.some((att) => att.kind === 'audio' || att.mimeType?.startsWith('audio/')),
   );
+  const noteAllowed = $derived(voiceSupported && !hasAudioPending);
+  const micLabel = $derived.by(() => {
+    const words = copyFor(app.locale);
+    if (!voiceSupported) return words.dictationStart;
+    return dictationEar ? words.dictationStartBoth : words.voiceNoteStart;
+  });
   const voiceDisabledReason = $derived(
-    hasAudioPending
+    hasAudioPending && dictationEar === null
       ? copyFor(app.locale).voiceNoteOneAudio
       : voicePending
         ? copyFor(app.locale).voiceNoteRecording
@@ -429,6 +449,7 @@
   let voiceChunks: Blob[] = [];
   let voiceTimer: ReturnType<typeof setInterval> | null = null;
   let voiceFinish = $state<HTMLButtonElement | null>(null);
+  let voiceToText = $state<HTMLButtonElement | null>(null);
   /** La onda: una altura de 0 a 1 por cada `WAVE_STEP_MS`, la última a la
    *  derecha. Las que no caben se recortan por la izquierda. */
   const WAVE_STEP_MS = 80;
@@ -517,10 +538,17 @@
     setTimeout(() => { uploadError = null; }, 6000);
   }
 
+  /** La toma acabó sin que nadie pulsara nada: se queda en la caja, como nota
+   *  si el modelo oye y como texto si no. */
+  function keepVoiceTake(): void {
+    if (noteAllowed) void finishVoiceNote('attach');
+    else void finishDictation();
+  }
+
   async function startVoiceNote(): Promise<void> {
     // Un intento en curso — grabando o esperando el permiso — no admite otro
     // clic: abriría un segundo micro sin dueño.
-    if (voiceRecording || voicePending || hasAudioPending) return;
+    if (voiceRecording || voicePending || dictation || voiceDisabledReason) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       voiceError(copyFor(app.locale).voiceNoteUnavailable);
       return;
@@ -582,7 +610,7 @@
     // Y si una pista termina sola, se acaba con lo que haya grabado.
     for (const track of stream.getTracks()) {
       track.addEventListener('ended', () => {
-        if (voiceRecording) void finishVoiceNote('attach');
+        if (voiceRecording) keepVoiceTake();
       });
     }
     recorder.start();
@@ -592,10 +620,172 @@
       voiceSeconds += 1;
       // El tope de 10 minutos para la toma y la deja adjunta: enviar es cosa
       // de la persona, no del reloj.
-      if (voiceSeconds >= MAX_VOICE_SECONDS) void finishVoiceNote('attach');
+      if (voiceSeconds >= MAX_VOICE_SECONDS) keepVoiceTake();
     }, 1000);
     startVoiceMeter(stream);
-    void tick().then(() => voiceFinish?.focus());
+    void tick().then(() => (voiceFinish ?? voiceToText)?.focus());
+  }
+
+  /** Para la grabación, suelta el micro y devuelve la voz lista (16 kHz, nivel y
+   *  recorte). `null` cuando no hay nada que valga, y ya se ha dicho por qué. */
+  async function closeVoiceTake(recorder: MediaRecorder): Promise<Float32Array | null> {
+    // Si el grabador ya paró solo (micro desenchufado, punto 6), su `onstop`
+    // ya pasó y nadie lo repetirá: no esperar a un evento que no vendrá.
+    if (recorder.state !== 'inactive') {
+      const stopped = new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+      });
+      try {
+        recorder.stop();
+      } catch {
+        // Grabación ya parada: seguimos con lo que haya en `voiceChunks`.
+      }
+      await stopped;
+    }
+    // Suelta el micro sin tocar los fragmentos: son la toma que se va a usar.
+    const chunks = voiceChunks;
+    releaseVoiceMic();
+
+    const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+    try {
+      const buffer = await blob.arrayBuffer();
+      const context = new AudioContext();
+      try {
+        const decoded = await context.decodeAudioData(buffer);
+        const channel = decoded.numberOfChannels > 1
+          ? mixToMono(decoded)
+          : decoded.getChannelData(0).slice();
+        return prepareVoiceSamples(channel, decoded.sampleRate);
+      } finally {
+        void context.close().catch(() => {});
+      }
+    } catch (error) {
+      if (error instanceof VoiceNoteError) {
+        voiceError(
+          error.kind === 'silence'
+            ? copyFor(app.locale).voiceNoteSilence
+            : copyFor(app.locale).voiceNoteTooShort,
+        );
+      } else {
+        voiceError(copyFor(app.locale).voiceNoteFailed);
+      }
+      return null;
+    }
+  }
+
+  // ── Dictado (lote 240): la misma toma, pasada a texto por el servidor ──────
+  //
+  // Nunca envía: las palabras caen donde estaba el cursor y la persona las lee.
+  // Si la transcripción falla, la toma espera a «Reintentar»; lo dicho no se
+  // repite. Y pertenece al chat donde se dictó: si ya no está abierto, el texto
+  // va a su borrador.
+
+  interface Dictation {
+    key: string;
+    at: [number, number];
+    job: DictationJob | null;
+    failed: boolean;
+  }
+  let dictation = $state.raw<Dictation | null>(null);
+  let dictationRequest: AbortController | null = null;
+  let disposed = false;
+  const DICTATION_NOTICE_KEY = 'blazer.dictationNotice';
+
+  /** La barra de «pasando a texto» solo tapa la caja del chat donde se dictó. */
+  const voiceBarOpen = $derived(voiceRecording || dictation !== null);
+
+  async function transcribe(wav: Uint8Array, key: string, signal: AbortSignal): Promise<string> {
+    const res = await serverFetch(`${effectiveServerUrl()}/api/audio/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        audio: toBase64(wav),
+        format: 'wav',
+        ...(key === NEW_CHAT_DRAFT_KEY ? {} : { session: key }),
+      }),
+      signal,
+    });
+    const answer = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+    if (!res.ok || typeof answer.text !== 'string') {
+      throw new Error(answer.error ?? `HTTP ${res.status}`);
+    }
+    return answer.text;
+  }
+
+  async function finishDictation(): Promise<void> {
+    const recorder = voiceRecorder;
+    if (!recorder || !voiceRecording) return;
+    const take: Dictation = {
+      key: draftKey,
+      at: [taEl?.selectionStart ?? text.length, taEl?.selectionEnd ?? text.length],
+      job: null,
+      failed: false,
+    };
+    dictation = take;
+    if (dictationEar === 'api') tellWhereTheVoiceGoes();
+    const samples = await closeVoiceTake(recorder);
+    if (dictation !== take && take.key === draftKey) return;
+    if (!samples) {
+      if (dictation === take) dictation = null;
+      return;
+    }
+    take.job = DictationJob.from(samples);
+    await runDictation(take);
+  }
+
+  async function runDictation(take: Dictation): Promise<void> {
+    if (!take.job) return;
+    const request = new AbortController();
+    dictationRequest = request;
+    if (take.key === draftKey) dictation = { ...take, failed: false };
+    let said: string;
+    try {
+      said = await take.job.run((wav) => transcribe(wav, take.key, request.signal));
+    } catch {
+      if (request.signal.aborted) return;
+      if (take.key === draftKey && !disposed) {
+        dictation = { ...take, failed: true };
+      } else {
+        voiceError(copyFor(app.locale).dictationLost);
+      }
+      return;
+    }
+    const open = take.key === draftKey && !disposed;
+    if (open) dictation = null;
+    if (!said) {
+      voiceError(copyFor(app.locale).dictationEmpty);
+      return;
+    }
+    if (!open) {
+      const saved = takeDraft(composerDrafts, take.key);
+      const next = insertDictated(saved.text, take.at[0], take.at[1], said);
+      storeDraft(composerDrafts, take.key, { text: next.text, pending: saved.pending });
+      return;
+    }
+    const next = insertDictated(text, take.at[0], take.at[1], said);
+    text = next.text;
+    await tick();
+    autoGrow();
+    taEl?.focus();
+    taEl?.setSelectionRange(next.cursor, next.cursor);
+  }
+
+  function discardDictation(): void {
+    dictationRequest?.abort();
+    dictation = null;
+    void tick().then(() => taEl?.focus());
+  }
+
+  /** Once per browser: with no ear of its own, the server passes the voice on. */
+  function tellWhereTheVoiceGoes(): void {
+    try {
+      if (localStorage.getItem(DICTATION_NOTICE_KEY)) return;
+      localStorage.setItem(DICTATION_NOTICE_KEY, '1');
+    } catch {
+      return;
+    }
+    const words = copyFor(app.locale);
+    pushToast({ kind: 'info', title: words.dictation, body: words.dictationGoesToApi, sticky: true });
   }
 
   /** Termina, prepara el WAV y lo sube por el camino de siempre. Con `attach`
@@ -630,51 +820,9 @@
       voiceChatKey === null || voiceChatKey === draftKey || voiceChatKey === app.activeChatId;
     const chatNow = () => voiceChatKey ?? draftKey;
     try {
-      // Si el grabador ya paró solo (micro desenchufado, punto 6), su `onstop`
-      // ya pasó y nadie lo repetirá: no esperar a un evento que no vendrá.
-      if (recorder.state !== 'inactive') {
-        const stopped = new Promise<void>((resolve) => {
-          recorder.onstop = () => resolve();
-        });
-        try {
-          recorder.stop();
-        } catch {
-          // Grabación ya parada: seguimos con lo que haya en `voiceChunks`.
-        }
-        await stopped;
-      }
-      // Suelta el micro sin tocar los fragmentos: son la nota que se va a subir.
-      const chunks = voiceChunks;
-      releaseVoiceMic();
-      voiceChunks = chunks;
-
-      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-      voiceChunks = [];
-      let wav: Uint8Array;
-      try {
-        const buffer = await blob.arrayBuffer();
-        const context = new AudioContext();
-        try {
-          const decoded = await context.decodeAudioData(buffer);
-          const channel = decoded.numberOfChannels > 1
-            ? mixToMono(decoded)
-            : decoded.getChannelData(0).slice();
-          wav = prepareVoiceNote(channel, decoded.sampleRate);
-        } finally {
-          void context.close().catch(() => {});
-        }
-      } catch (error) {
-        if (error instanceof VoiceNoteError) {
-          voiceError(
-            error.kind === 'silence'
-              ? copyFor(app.locale).voiceNoteSilence
-              : copyFor(app.locale).voiceNoteTooShort,
-          );
-        } else {
-          voiceError(copyFor(app.locale).voiceNoteFailed);
-        }
-        return;
-      }
+      const samples = await closeVoiceTake(recorder);
+      if (!samples) return;
+      const wav = encodeWav(samples);
       // Cambió de chat antes de subir: la nota no se sube en el otro chat.
       if (!stillInChat()) {
         voiceError(copyFor(app.locale).voiceChatChanged);
@@ -737,10 +885,14 @@
   }
 
   function onVoiceKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && voiceRecording) {
+    if (event.key !== 'Escape') return;
+    if (voiceRecording) {
       event.preventDefault();
       cancelVoiceNote();
       void tick().then(() => taEl?.focus());
+    } else if (dictation) {
+      event.preventDefault();
+      discardDictation();
     }
   }
 
@@ -1363,7 +1515,7 @@
         {/each}
       </div>
     {/if}
-    <div class="input-row" class:recording={voiceRecording}>
+    <div class="input-row" class:recording={voiceBarOpen}>
       {#if voiceRecording}
         <!-- The take sits where the words go (lote 234): the box is either being
              typed in or spoken to. The textarea stays mounted behind it, so what
@@ -1383,27 +1535,63 @@
             {#each voiceLevels as level}<i style:--level={level.toFixed(2)}></i>{/each}
           </div>
           <span class="voice-time" aria-live="off">{formatElapsed(voiceSeconds)}</span>
+          {#if dictationEar}
+            <button
+              type="button"
+              bind:this={voiceToText}
+              class="voice-text"
+              data-testid="voice-text"
+              title={dictationEar === 'api' ? copy.dictationToTextApi : copy.dictationToText}
+              onclick={() => void finishDictation()}
+            >{copy.dictationText}</button>
+          {/if}
+          {#if noteAllowed}
+            <button
+              type="button"
+              bind:this={voiceFinish}
+              class="voice-act voice-finish"
+              data-testid="voice-finish"
+              aria-label={copy.voiceNoteStop}
+              title={copy.voiceNoteStop}
+              onclick={() => void finishVoiceNote('attach')}
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" /></svg>
+            </button>
+            <button
+              type="button"
+              class="send-btn"
+              data-testid="voice-send"
+              aria-label={copy.voiceNoteSend}
+              title={copy.voiceNoteSend}
+              onclick={() => void finishVoiceNote('send')}
+            >
+              <svg viewBox="0 0 16 16" fill="white" aria-hidden="true"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/></svg>
+            </button>
+          {/if}
+        </div>
+      {:else if dictation}
+        <div class="voice-bar" role="status">
           <button
             type="button"
-            bind:this={voiceFinish}
-            class="voice-act voice-finish"
-            data-testid="voice-finish"
-            aria-label={copy.voiceNoteStop}
-            title={copy.voiceNoteStop}
-            onclick={() => void finishVoiceNote('attach')}
+            class="voice-act"
+            data-testid="voice-cancel"
+            aria-label={copy.dictationDiscard}
+            title={copy.dictationDiscard}
+            onclick={discardDictation}
           >
-            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" /></svg>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round" /></svg>
           </button>
-          <button
-            type="button"
-            class="send-btn"
-            data-testid="voice-send"
-            aria-label={copy.voiceNoteSend}
-            title={copy.voiceNoteSend}
-            onclick={() => void finishVoiceNote('send')}
-          >
-            <svg viewBox="0 0 16 16" fill="white" aria-hidden="true"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/></svg>
-          </button>
+          <span class="voice-status" class:working={!dictation.failed}>
+            {dictation.failed ? copy.dictationFailed : copy.dictationWorking}
+          </span>
+          {#if dictation.failed}
+            <button
+              type="button"
+              class="voice-text"
+              data-testid="voice-retry"
+              onclick={() => { if (dictation) void runDictation(dictation); }}
+            >{copy.dictationRetry}</button>
+          {/if}
         </div>
       {/if}
       <textarea
@@ -1419,7 +1607,7 @@
     </div>
     <!-- While recording only Stop stays, and only if the agent is working: it
          must be reachable at any moment. -->
-    <div class="composer-row" class:recording={voiceRecording} class:busy={showStop || app.isGenerating}>
+    <div class="composer-row" class:recording={voiceBarOpen} class:busy={showStop || app.isGenerating}>
       <!-- Toolbar -->
       <div class="toolbar">
         {#if showAttachments}
@@ -1427,13 +1615,13 @@
             <AttachPopover onFiles={uploadFiles} />
           </span>
         {/if}
-        {#if voiceSupported}
+        {#if micSupported}
           <button
             type="button"
             class="canvas-btn voice-btn desktop-tool"
             data-testid="voice-note"
-            aria-label={copy.voiceNoteStart}
-            title={voiceDisabledReason ?? copy.voiceNoteStart}
+            aria-label={micLabel}
+            title={voiceDisabledReason ?? micLabel}
             disabled={!!voiceDisabledReason}
             onclick={() => void startVoiceNote()}
           >
@@ -1568,17 +1756,17 @@
                   {copy.attach}
                 </button>
               {/if}
-              {#if voiceSupported}
+              {#if micSupported}
                 <button
                   class="mobile-tool-item"
                   data-testid="voice-note-mobile"
-                  aria-label={copy.voiceNoteStart}
-                  title={voiceDisabledReason ?? copy.voiceNoteStart}
+                  aria-label={micLabel}
+                  title={voiceDisabledReason ?? micLabel}
                   disabled={!!voiceDisabledReason}
                   onclick={() => { mobileToolsOpen = false; void startVoiceNote(); }}
                 >
                   <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM5.5 11a.75.75 0 0 1 1.5 0 5 5 0 0 0 10 0 .75.75 0 0 1 1.5 0 6.5 6.5 0 0 1-5.75 6.45V20h2.5a.75.75 0 0 1 0 1.5H8.75a.75.75 0 0 1 0-1.5h2.5v-2.55A6.5 6.5 0 0 1 5.5 11z" /></svg>
-                  {copy.voiceNote}
+                  {voiceSupported ? (dictationEar ? copy.dictationVoice : copy.voiceNote) : copy.dictation}
                 </button>
               {/if}
               <button
@@ -1963,6 +2151,17 @@
   box-shadow: 0 0 0 1.5px var(--surface);
 }
 .voice-time { flex: none; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.voice-text {
+  flex: none; height: 32px; padding: 0 13px; border-radius: 16px;
+  border: 1px solid var(--border-2); background: var(--surface-2); color: var(--text);
+  font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  transition: border-color 0.15s;
+}
+.voice-text:hover { border-color: var(--accent); }
+.voice-status { flex: 1; min-width: 0; font-size: 13px; color: var(--text-2); }
+.voice-status.working { animation: voice-working 1.4s ease-in-out infinite; }
+@keyframes voice-working { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .voice-status.working { animation: none; } }
 
 /* One row that scrolls sideways instead of wrapping. Wrapped rows had no height
    cap, so N attachments meant N rows and the column grew until the textarea and

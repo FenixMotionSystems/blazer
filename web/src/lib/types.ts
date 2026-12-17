@@ -12,6 +12,9 @@ export interface ServerCapabilities {
   webSearch:   boolean;   // server-side web search
   oracleCall:  boolean;   // cloud escalation
   docxExport?: boolean;   // server has pandoc, so Word export works
+  /** What the server turns speech into text with: its own Parakeet, or Mistral's
+   *  API. Absent when it has neither, and then there is nothing to dictate to. */
+  dictationEar?: 'parakeet' | 'api' | null;
   agentModel:  string;
   providerId?: string;
   providerLabel?: string;

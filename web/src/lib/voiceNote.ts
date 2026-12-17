@@ -250,6 +250,11 @@ export function encodeWav(samples: Float32Array, rate: number = OUTPUT_RATE): Ui
  * del tope no entra.
  */
 export function prepareVoiceNote(samples: Float32Array, rate: number): Uint8Array {
+  return encodeWav(prepareVoiceSamples(samples, rate));
+}
+
+/** Lo mismo sin codificar: las muestras a 16 kHz, que el dictado parte antes. */
+export function prepareVoiceSamples(samples: Float32Array, rate: number): Float32Array {
   if (!hasVoice(samples)) throw new VoiceNoteError('silence');
   const resampled = resampleMono(samples, rate, OUTPUT_RATE);
   const capped = resampled.slice(0, MAX_VOICE_SECONDS * OUTPUT_RATE);
@@ -259,7 +264,7 @@ export function prepareVoiceNote(samples: Float32Array, rate: number): Uint8Arra
   if (trimmed.length / OUTPUT_RATE < MIN_VOICE_SECONDS) {
     throw new VoiceNoteError('too-short');
   }
-  return encodeWav(trimmed);
+  return trimmed;
 }
 
 /** El reloj de la grabación: `m:ss`, con el tope en `10:00`. */

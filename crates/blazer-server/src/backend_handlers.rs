@@ -545,6 +545,9 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         // has it, so the client greys the menu entry instead of offering a
         // download that 503s.
         "docxExport": crate::doc_convert::export::docx_export_available(),
+        // What turns speech into text here, or null: the web offers dictation
+        // only where there is an ear, and says when the voice leaves the house.
+        "dictationEar": state.audio.engine().await.ok().map(crate::audio::Engine::word),
         "hostToolDiscovery": true,
         "serverToolFamilies": ["workspace", "attachments", "artifacts", "execution", "memory", "policy"],
         "attachments": {
