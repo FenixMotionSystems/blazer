@@ -24,6 +24,35 @@ pub fn floor_char_boundary(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// A name as a file or a URL can carry it: lowercase ASCII letters and digits,
+/// with a dash wherever there was anything else. Empty when nothing is left.
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_was_dash = false;
+    for c in name.chars() {
+        // Transliterate common accented Latin chars to ASCII so Spanish names
+        // (Niño, Café, Diseño) keep their letters instead of losing them.
+        let mapped = match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            'ç' | 'Ç' => 'c',
+            other => other,
+        };
+        if mapped.is_ascii_alphanumeric() {
+            slug.push(mapped.to_ascii_lowercase());
+            last_was_dash = false;
+        } else if !last_was_dash {
+            slug.push('-');
+            last_was_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
 /// Offset just past the last `c` in `s` for which `c` is one of `marks` AND is
 /// followed by whitespace (or ends the slice). Requiring the trailing space is
 /// what keeps `v1.2`, `3.5s` or `main.rs` from being read as sentence ends.

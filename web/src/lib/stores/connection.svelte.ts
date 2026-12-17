@@ -4,6 +4,7 @@ import { snapshotFromAddProviderBody } from '$lib/providerActions';
 import { refreshCapabilitiesQuietly } from '$lib/serverCapabilities';
 import { migrateLegacyServerUrl, pickServerUrl } from '$lib/serverUrl';
 import { streamLimitsFor, type StreamLimits } from '$lib/streamGuard';
+import type { CardRequest, LoraAdapter } from '$lib/settings/modelCards';
 
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
@@ -511,6 +512,37 @@ export async function fetchLocalSlotsProps(providerId: string): Promise<LocalSlo
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as LocalSlotsProps;
+}
+
+async function postBackend(path: string, body: object): Promise<void> {
+  const res = await serverFetch(`${serverBaseUrl()}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+}
+
+/** Create a card of a model, or edit the one `card.id` names. */
+export async function saveModelCard(card: CardRequest): Promise<void> {
+  await postBackend('/api/backend/model-variant', card);
+}
+
+export async function removeModelCard(providerId: string, id: string): Promise<void> {
+  await postBackend('/api/backend/remove-model-variant', { providerId, id });
+}
+
+/** The LoRAs the endpoint has loaded, or `null` when it does not say. */
+export async function fetchLoraAdapters(providerId: string): Promise<LoraAdapter[] | null> {
+  const res = await serverFetch(
+    `${serverBaseUrl()}/api/backend/lora-adapters?providerId=${encodeURIComponent(providerId)}`,
+  );
+  if (!res.ok) return null;
+  const data = (await res.json()) as { known?: boolean; adapters?: LoraAdapter[] };
+  return data.known ? (data.adapters ?? []) : null;
 }
 
 /**

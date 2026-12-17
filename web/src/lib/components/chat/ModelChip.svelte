@@ -7,7 +7,7 @@
   import { selectedPair } from '$lib/stores/sessionModel.svelte';
   import { modelPrefs } from '$lib/stores/modelFavorites.svelte';
   import { menuModels, sameModel } from '$lib/modelFavorites';
-  import { formatModelLabel } from '$lib/modelLabel';
+  import { modelName } from '$lib/settings/modelCards';
   import { activeModelMissing } from '$lib/modelCatalog';
   import { effortOptions, effortLabelOf, modelRefFor, refsForMode, serverEffortLadder, storedEffort } from '$lib/modelSelection';
   import ModelSelector from '$lib/components/ModelSelector.svelte';
@@ -181,7 +181,7 @@
     {#if ghost}
       <span class="ghost-mark" title={ghostNote} aria-label={ghostNote}>!</span>
     {/if}
-    <span class="nm">{formatModelLabel(activeModel) || copy.selectModel}</span>
+    <span class="nm">{modelName(conn.backend?.providers, activeProvider?.id, activeModel) || copy.selectModel}</span>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
   </button>
   {#if effortModel}
@@ -217,7 +217,7 @@
           onclick={() => void pick(ref.provider, ref.model)}
         >
           <span class="check">{active ? '✓' : ''}</span>
-          <span class="name">{formatModelLabel(ref.model)}</span>
+          <span class="name">{modelName(conn.backend?.providers, ref.provider, ref.model)}</span>
           {#if isServerMode}<span class="side">{ref.provider}</span>{/if}
         </button>
       {/each}

@@ -33,6 +33,7 @@
   } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
   import { modelsOfKind } from '$lib/modelCatalog';
+  import { cardName } from '$lib/settings/modelCards';
 
   let { slug }: { slug: string } = $props();
 
@@ -185,7 +186,8 @@
       // is not one to recommend here (08-12).
       for (const model of modelsOfKind(provider, provider.models ?? [], 'chat')) {
         const value = `${provider.id}/${model}`;
-        options.push({ value, label: `${model} · ${provider.label}` });
+        const name = cardName([provider], provider.id, model) ?? model;
+        options.push({ value, label: `${name} · ${provider.label}` });
       }
     }
     return options;

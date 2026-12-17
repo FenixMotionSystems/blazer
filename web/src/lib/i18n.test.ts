@@ -25,6 +25,7 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   engineLlamacpp: 'llama.cpp',
   engineLmStudio: 'LM Studio',
   engineOpenRouter: 'OpenRouter',
+  cardsLoras: 'LoRA',
   // Network technology names, not words: LAN stays LAN and Tailscale is a brand.
   lanTailscale: 'LAN / Tailscale',
   sourceLan: 'LAN / Tailscale',

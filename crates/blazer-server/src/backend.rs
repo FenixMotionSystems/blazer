@@ -117,8 +117,15 @@ fn fill_metadata_gaps_indexed(
 /// Put the user's hand-written values on top of whatever the catalogue filled.
 /// Runs after both gap-fill passes, so a manual value always wins; a field the
 /// override leaves unset keeps the catalogue's value.
+///
+/// The cards go last: what is written for one is a change over its model, which
+/// has to be settled by then.
 fn apply_model_overrides(config: &mut LlmConfig) {
-    for (model, over) in &config.model_overrides {
+    let (cards, models): (Vec<_>, Vec<_>) = config
+        .model_overrides
+        .iter()
+        .partition(|(model, _)| config.model_variants.contains_key(*model));
+    for (model, over) in models.into_iter().chain(cards) {
         if let Some(value) = over.context_size {
             config.model_context_sizes.insert(model.clone(), value);
         }
@@ -126,9 +133,12 @@ fn apply_model_overrides(config: &mut LlmConfig) {
             config.model_output_tokens.insert(model.clone(), value);
         }
         if let Some(inputs) = &over.inputs {
+            // A card starts from its model's list every time, never from the one
+            // it was left with: the endpoint only ever speaks of the model.
+            let base = blazer_common::variants::base_model(&config.model_variants, model);
             let mut list = config
                 .model_input_modalities
-                .get(model)
+                .get(base)
                 .cloned()
                 .unwrap_or_default();
             for (name, selected) in [
@@ -487,6 +497,10 @@ pub struct BackendProviderView {
     pub base_url: String,
     pub active_model: Option<String>,
     pub models: Vec<String>,
+    /// The cards among `models`: the same model under a name of its own, with
+    /// the label the pickers show and what it adds. Absent when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_variants: BTreeMap<String, blazer_common::variants::ModelVariant>,
     /// What this endpoint says it is serving right now (`/v1/models`), for the
     /// one kind of provider whose catalogue goes stale on its own: a llama.cpp
     /// started with a different `-m` keeps every model `providers.json` lists,
@@ -925,6 +939,121 @@ pub struct UpdateBackendRequest {
 pub struct RemoveModelRequest {
     pub provider_id: String,
     pub model: String,
+}
+
+/// One card of a model (a `modelVariants` entry), as the settings form sends it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModelVariantRequest {
+    pub provider_id: String,
+    /// The card to edit. Absent creates one, and the server names it.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The model the card points at. Read when it is created: a card never
+    /// moves to another model, because its conversations were had with this one.
+    #[serde(default)]
+    pub model: String,
+    pub label: String,
+    /// Text added to the system prompt. Absent or blank means none.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The LoRAs it switches on. Absent leaves the ones it has: the form could
+    /// not ask the endpoint which ones are loaded. Empty means none.
+    #[serde(default)]
+    pub loras: Option<Vec<LoraChoice>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoraChoice {
+    pub id: u32,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveModelVariantRequest {
+    pub provider_id: String,
+    pub id: String,
+}
+
+/// One LoRA a llama-server has loaded, by the number a request names it with.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LoraAdapter {
+    pub id: u32,
+    pub name: String,
+}
+
+/// The LoRAs in an answer of llama-server's `/lora-adapters`. Named by their
+/// file, without the folders of a machine the person may never have seen.
+pub fn lora_adapters_of(body: &serde_json::Value) -> Vec<LoraAdapter> {
+    let Some(rows) = body.as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let id = u32::try_from(row.get("id")?.as_u64()?).ok()?;
+            let path = row.get("path").and_then(|path| path.as_str()).unwrap_or("");
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let name = file.strip_suffix(".gguf").unwrap_or(file);
+            Some(LoraAdapter {
+                id,
+                name: if name.is_empty() {
+                    format!("LoRA {id}")
+                } else {
+                    name.to_string()
+                },
+            })
+        })
+        .collect()
+}
+
+/// What an endpoint serves, with the cards that point at it. A card is the same
+/// weight under another name, so it is served exactly when its model is.
+fn served_with_variants(
+    mut served: Vec<String>,
+    variants: &BTreeMap<String, blazer_common::variants::ModelVariant>,
+) -> Vec<String> {
+    for (id, variant) in variants {
+        if served.contains(&variant.model) && !served.contains(id) {
+            served.push(id.clone());
+        }
+    }
+    served
+}
+
+/// A name for a new card that no model or card of the provider has: the model
+/// it points at and the label, in a form that fits in a file and in a URL.
+fn new_variant_id(config: &LlmConfig, model: &str, label: &str) -> String {
+    let slug = blazer_common::text::slugify(label);
+    let slug = if slug.is_empty() { "card" } else { slug.as_str() };
+    let taken = |id: &String| {
+        config.model_variants.contains_key(id) || config.models.iter().any(|known| known == id)
+    };
+    let first = format!("{model}+{slug}");
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{model}+{slug}-{n}"))
+        .find(|id| !taken(id))
+        .unwrap_or(first)
+}
+
+/// The `body` of a card with these LoRAs and everything else it already had.
+fn body_with_loras(
+    body: Option<serde_json::Value>,
+    loras: &[LoraChoice],
+) -> Option<serde_json::Value> {
+    let mut map = match body {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if loras.is_empty() {
+        map.remove("lora");
+    } else {
+        map.insert("lora".into(), serde_json::json!(loras));
+    }
+    (!map.is_empty()).then_some(serde_json::Value::Object(map))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2594,14 +2723,21 @@ impl BackendManager {
                     base_url: runtime.config.base_url.clone(),
                     active_model: runtime.config.model_name.clone(),
                     models: runtime.config.advertised_models(),
-                    served_models: served_models.get(id).cloned(),
+                    model_variants: runtime.config.model_variants.clone(),
+                    served_models: served_models.get(id).cloned().map(|served| {
+                        served_with_variants(served, &runtime.config.model_variants)
+                    }),
                     chat_models,
                     model_types,
                     untyped_models,
                     context_size: runtime.config.context_size_for_active_model(),
                     flat_context_size: runtime.config.context_size,
-                    model_context_sizes: runtime.config.model_context_sizes.clone(),
-                    model_output_tokens: runtime.config.model_output_tokens.clone(),
+                    model_context_sizes: runtime
+                        .config
+                        .with_cards(&runtime.config.model_context_sizes),
+                    model_output_tokens: runtime
+                        .config
+                        .with_cards(&runtime.config.model_output_tokens),
                     model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
                     model_effort_values: effective_effort_ladders(
                         id,
@@ -2635,7 +2771,7 @@ impl BackendManager {
                         let model = runtime.config.model_name.clone().unwrap_or_default();
                         runtime
                             .config
-                            .model_context_sizes
+                            .with_cards(&runtime.config.model_context_sizes)
                             .get(&model)
                             .copied()
                             .filter(|v| *v > 0)
@@ -3135,12 +3271,37 @@ impl BackendManager {
         if provider_id.is_empty() || model.is_empty() {
             return Err(anyhow!("provider_id and model cannot be empty"));
         }
+        let is_card = self
+            .providers
+            .read()
+            .await
+            .get(&provider_id)
+            .is_some_and(|runtime| runtime.config.model_variants.contains_key(&model));
+        if is_card {
+            return self.remove_model_variant(&provider_id, &model).await;
+        }
 
         let updated_config = {
             let mut providers = self.providers.write().await;
             let runtime = providers
                 .get_mut(&provider_id)
                 .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
+
+            // A card whose model is gone makes the whole file unreadable at the
+            // next start (`variants::validate`).
+            let cards: Vec<&str> = runtime
+                .config
+                .model_variants
+                .iter()
+                .filter(|(_, variant)| variant.model == model)
+                .map(|(id, variant)| variant.label.as_deref().unwrap_or(id))
+                .collect();
+            if !cards.is_empty() {
+                return Err(anyhow!(
+                    "'{model}' is the model behind these cards: {}. Remove them first",
+                    cards.join(", ")
+                ));
+            }
 
             if runtime.config.model_name.as_deref() == Some(model.as_str()) {
                 return Err(anyhow!(
@@ -4073,6 +4234,136 @@ impl BackendManager {
         self.snapshot().await
     }
 
+    async fn config_of(&self, provider_id: &str) -> Result<LlmConfig> {
+        self.providers
+            .read()
+            .await
+            .get(provider_id)
+            .map(|runtime| runtime.config.clone())
+            .ok_or_else(|| anyhow!("provider '{provider_id}' is not found"))
+    }
+
+    /// Save a provider and make it the one in force.
+    async fn put_config(&self, provider_id: &str, config: LlmConfig) -> Result<BackendStateView> {
+        persist_provider_config(provider_id, &config)?;
+        let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
+        self.providers
+            .write()
+            .await
+            .insert(provider_id.to_string(), runtime);
+        self.note_providers_file_written().await;
+        self.snapshot().await
+    }
+
+    /// Create a card of a model, or edit one (lote 239): the same model under
+    /// another name, with text of its own and the LoRAs it switches on.
+    ///
+    /// What the form does not show — the sampling, any other field of the body —
+    /// stays as it was written.
+    pub async fn set_model_variant(
+        &self,
+        request: SetModelVariantRequest,
+    ) -> Result<BackendStateView> {
+        let provider_id = request.provider_id.trim().to_string();
+        let label = request.label.trim().to_string();
+        if label.is_empty() {
+            return Err(anyhow!("a card needs a name"));
+        }
+        let mut config = self.config_of(&provider_id).await?;
+
+        let id = match request.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) if config.model_variants.contains_key(id) => id.to_string(),
+            Some(id) => return Err(anyhow!("'{id}' is not a card of '{provider_id}'")),
+            None => {
+                let model = request.model.trim().to_string();
+                let known = config.advertised_models().contains(&model)
+                    && !config.model_variants.contains_key(&model);
+                if !known {
+                    return Err(anyhow!("'{model}' is not a model of '{provider_id}'"));
+                }
+                // The model in use may be known only as the active one, and a
+                // card has to point at one the file lists.
+                if !config.models.contains(&model) {
+                    config.models.push(model.clone());
+                }
+                let id = new_variant_id(&config, &model, &label);
+                config.model_variants.insert(
+                    id.clone(),
+                    blazer_common::variants::ModelVariant {
+                        model,
+                        ..Default::default()
+                    },
+                );
+                id
+            }
+        };
+        // A name somebody removed from the list once is wanted again.
+        config.removed_models.retain(|removed| removed != &id);
+
+        if let Some(variant) = config.model_variants.get_mut(&id) {
+            variant.label = Some(label);
+            variant.prompt = request.prompt.filter(|text| !text.trim().is_empty());
+            if let Some(loras) = &request.loras {
+                variant.body = body_with_loras(variant.body.take(), loras);
+            }
+        }
+        blazer_common::variants::validate(&provider_id, &config.models, &config.model_variants)
+            .map_err(|error| anyhow!(error))?;
+        self.put_config(&provider_id, config).await
+    }
+
+    /// Remove a card. The model it points at and its other cards stay.
+    pub async fn remove_model_variant(
+        &self,
+        provider_id: &str,
+        id: &str,
+    ) -> Result<BackendStateView> {
+        let provider_id = provider_id.trim();
+        let id = id.trim();
+        let mut config = self.config_of(provider_id).await?;
+        if config.model_name.as_deref() == Some(id) {
+            return Err(anyhow!(
+                "'{id}' is the active model for '{provider_id}' — switch to another model before removing it"
+            ));
+        }
+        if config.model_variants.remove(id).is_none() {
+            return Err(anyhow!("'{id}' is not a card of '{provider_id}'"));
+        }
+        // Every save writes the cards into the model list too: left there, the
+        // name would stay as a model nobody serves.
+        config.models.retain(|model| model != id);
+        config.manual_models.retain(|model| model != id);
+        config.model_overrides.remove(id);
+        config.model_reasoning_efforts.remove(id);
+        self.put_config(provider_id, config).await
+    }
+
+    /// The LoRAs a llama-server has loaded, asked live. `None` when nobody
+    /// answers or the endpoint has no such door, which is every other kind.
+    pub async fn lora_adapters(&self, provider_id: &str) -> Result<Option<Vec<LoraAdapter>>> {
+        let config = self.config_of(provider_id.trim()).await?;
+        let props = blazer_common::reasoning::props_url_for_base(&config.base_url);
+        let url = format!("{}/lora-adapters", props.trim_end_matches("/props"));
+        let mut request = reqwest::Client::new()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(5));
+        if let Some(key) = config.resolved_api_key().filter(|key| !key.trim().is_empty()) {
+            request = request.bearer_auth(key);
+        }
+        let Ok(response) = request.send().await else {
+            return Ok(None);
+        };
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        Ok(response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .filter(|body| body.is_array())
+            .map(|body| lora_adapters_of(&body)))
+    }
+
     /// Set (Some) or clear (None) the reasoning effort for one model of a
     /// provider, persisting to providers.json and refreshing the runtime so
     /// resolution picks it up. Mirrors `set_model_context`: a single provider
@@ -4363,7 +4654,13 @@ impl BackendManager {
 
         persist_provider_config(&provider_id, &config)?;
         blazer_common::ledger::forget_prices();
-        let runtime = Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        let mut runtime =
+            Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        // What the endpoint said about the model went with the rest above, and
+        // no catalogue knows it: it is the only one saying that it hears.
+        if let Some(learned) = self.learned.read().await.get(&provider_id) {
+            learned.apply(&provider_id, &mut runtime.config);
+        }
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.clone(), runtime);
@@ -4579,6 +4876,8 @@ fn models_after_refresh(config: &LlmConfig, fetched: Vec<String>) -> Vec<String>
         .model_overrides
         .keys()
         .chain(config.manual_models.iter())
+        // Without its model a card makes the whole file unreadable.
+        .chain(config.model_variants.values().map(|card| &card.model))
     {
         if !models.iter().any(|model| same_model(model, pinned)) {
             models.push(pinned.clone());
@@ -7318,6 +7617,407 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(routes_path);
     }
 
+    fn card(label: &str) -> SetModelVariantRequest {
+        SetModelVariantRequest {
+            provider_id: "local".into(),
+            id: None,
+            model: "qwen4".into(),
+            label: label.into(),
+            prompt: None,
+            loras: None,
+        }
+    }
+
+    fn local_view(snapshot: &BackendStateView) -> &BackendProviderView {
+        snapshot
+            .providers
+            .iter()
+            .find(|provider| provider.id == "local")
+            .unwrap()
+    }
+
+    /// Lote 239: the cards of a model used to be written by hand in
+    /// `providers.json`. One is created, edited and removed here, and the file
+    /// the server writes is one the server can read back at every step.
+    #[tokio::test]
+    async fn a_model_card_is_created_edited_and_removed() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-cards.json");
+        let auth_path = unique_temp_path("auth-cards.json");
+        let routes_path = unique_temp_path("routes-cards.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "qwen4"));
+        let manager = BackendManager::new(&config).unwrap();
+        let on_disk = || {
+            blazer_common::providers_store::load_strict_at(&providers_path)
+                .expect("the server reads back what it wrote")
+                .providers
+                .into_iter()
+                .find(|entry| entry.id == "local")
+                .unwrap()
+        };
+
+        let snapshot = manager
+            .set_model_variant(SetModelVariantRequest {
+                prompt: Some("Puedes oír audio.".into()),
+                ..card("Qwen4 (con oído)")
+            })
+            .await
+            .unwrap();
+        let id = "qwen4+qwen4-con-oido";
+        let view = local_view(&snapshot);
+        assert!(view.models.contains(&id.to_string()), "{:?}", view.models);
+        assert!(view.chat_models.contains(&id.to_string()));
+        assert_eq!(
+            view.model_variants[id].label.as_deref(),
+            Some("Qwen4 (con oído)")
+        );
+        assert_eq!(
+            on_disk().model_variants[id].prompt.as_deref(),
+            Some("Puedes oír audio.")
+        );
+
+        // The same name twice is two cards, not one overwritten.
+        let snapshot = manager
+            .set_model_variant(SetModelVariantRequest {
+                loras: Some(vec![LoraChoice { id: 0, scale: 1.0 }]),
+                ..card("Qwen4 (con oído)")
+            })
+            .await
+            .unwrap();
+        let second = "qwen4+qwen4-con-oido-2";
+        assert_eq!(
+            local_view(&snapshot).model_variants[second].body,
+            Some(serde_json::json!({ "lora": [{ "id": 0, "scale": 1.0 }] }))
+        );
+
+        // Editing keeps the id, because the conversations name it.
+        let snapshot = manager
+            .set_model_variant(SetModelVariantRequest {
+                id: Some(id.into()),
+                prompt: None,
+                ..card("Audiobot")
+            })
+            .await
+            .unwrap();
+        let edited = &local_view(&snapshot).model_variants[id];
+        assert_eq!(edited.label.as_deref(), Some("Audiobot"));
+        assert_eq!(edited.prompt, None, "the text was cleared in the form");
+
+        let snapshot = manager.remove_model_variant("local", id).await.unwrap();
+        let view = local_view(&snapshot);
+        assert!(!view.model_variants.contains_key(id));
+        assert!(!view.models.contains(&id.to_string()), "{:?}", view.models);
+        assert!(view.models.contains(&"qwen4".to_string()));
+        let entry = on_disk();
+        assert!(!entry.model_variants.contains_key(id));
+        assert!(!entry.models.contains(&id.to_string()), "{:?}", entry.models);
+
+        for path in [providers_path, auth_path, routes_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// What the form does not show is not the form's to erase: the sampling and
+    /// the other body fields somebody wrote by hand survive an edit.
+    #[tokio::test]
+    async fn editing_a_card_keeps_what_the_form_does_not_show() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-card-keeps.json");
+        let auth_path = unique_temp_path("auth-card-keeps.json");
+        let routes_path = unique_temp_path("routes-card-keeps.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut local = local_provider("Local", "qwen4");
+        local.model_variants = serde_json::from_value(serde_json::json!({
+            "qwen4+lora": {
+                "model": "qwen4",
+                "label": "Con LoRA",
+                "body": { "lora": [{ "id": 0, "scale": 0.5 }], "cache_reuse": 256 },
+                "modelSampling": { "plain": { "temperature": 0.6 } }
+            }
+        }))
+        .unwrap();
+        let before = local.model_variants["qwen4+lora"].clone();
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        // No word about the LoRA (the endpoint was not answering): it stays.
+        let snapshot = manager
+            .set_model_variant(SetModelVariantRequest {
+                id: Some("qwen4+lora".into()),
+                ..card("Otro nombre")
+            })
+            .await
+            .unwrap();
+        let edited = &local_view(&snapshot).model_variants["qwen4+lora"];
+        assert_eq!(edited.label.as_deref(), Some("Otro nombre"));
+        assert_eq!(edited.body, before.body);
+        assert_eq!(edited.model_sampling, before.model_sampling);
+
+        // An empty list is an answer: no LoRA. The rest of the body stays.
+        let snapshot = manager
+            .set_model_variant(SetModelVariantRequest {
+                id: Some("qwen4+lora".into()),
+                loras: Some(vec![]),
+                ..card("Otro nombre")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            local_view(&snapshot).model_variants["qwen4+lora"].body,
+            Some(serde_json::json!({ "cache_reuse": 256 }))
+        );
+
+        for path in [providers_path, auth_path, routes_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// The orders that would leave a file the server refuses to read, or a
+    /// route pointing at nothing, are answered with the reason.
+    #[tokio::test]
+    async fn a_card_that_would_break_something_is_refused() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-card-refused.json");
+        let auth_path = unique_temp_path("auth-card-refused.json");
+        let routes_path = unique_temp_path("routes-card-refused.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut local = local_provider("Local", "otro");
+        local.models = vec!["otro".into(), "qwen4".into()];
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let no_name = manager.set_model_variant(card("  ")).await;
+        assert!(no_name.is_err(), "a card needs a name");
+        let no_model = manager
+            .set_model_variant(SetModelVariantRequest {
+                model: "no-existe".into(),
+                ..card("Ficha")
+            })
+            .await;
+        assert!(no_model.is_err(), "and a model of this provider");
+        let unknown = manager
+            .set_model_variant(SetModelVariantRequest {
+                id: Some("qwen4+nada".into()),
+                ..card("Ficha")
+            })
+            .await;
+        assert!(unknown.is_err(), "editing one that is not there");
+
+        manager.set_model_variant(card("Ficha")).await.unwrap();
+
+        // The model a card points at: without it the file would not load.
+        let base = manager
+            .remove_model(RemoveModelRequest {
+                provider_id: "local".into(),
+                model: "qwen4".into(),
+            })
+            .await
+            .expect_err("a card points at it");
+        assert!(base.to_string().contains("Ficha"), "{base}");
+
+        // The card in use as the provider's model.
+        manager
+            .update_backend(UpdateBackendRequest {
+                provider_id: "local".into(),
+                provider: None,
+                base_url: None,
+                model_name: Some("qwen4+ficha".into()),
+                api_key: None,
+                api_key_env: None,
+            })
+            .await
+            .unwrap();
+        assert!(manager
+            .remove_model_variant("local", "qwen4+ficha")
+            .await
+            .is_err());
+
+        for path in [providers_path, auth_path, routes_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// The picker said nobody knew the window of a card whose model declares it:
+    /// the turns inherit it, and the list a surface reads did not.
+    #[tokio::test]
+    async fn a_card_is_listed_with_the_window_of_its_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-card-window.json");
+        let auth_path = unique_temp_path("auth-card-window.json");
+        let routes_path = unique_temp_path("routes-card-window.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut local = local_provider("Local", "propio+ficha");
+        local.models = vec!["propio".into()];
+        local.model_context_sizes = BTreeMap::from([("propio".to_string(), 65_536)]);
+        local.model_output_tokens = BTreeMap::from([("propio".to_string(), 4_096)]);
+        local.model_variants = serde_json::from_value(serde_json::json!({
+            "propio+ficha": { "model": "propio" }
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let snapshot = manager.snapshot().await.unwrap();
+        let view = local_view(&snapshot);
+        assert_eq!(view.model_context_sizes.get("propio+ficha"), Some(&65_536));
+        assert_eq!(view.model_output_tokens.get("propio+ficha"), Some(&4_096));
+        assert!(!view.context_is_default, "its model declares it");
+
+        for path in [providers_path, auth_path, routes_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// One model, two cards of it, and only one of them hears: what a person
+    /// writes for a card is a change over its model, not a list from nothing —
+    /// saying «audio» on it used to cost it the images.
+    #[test]
+    fn what_is_written_for_a_card_goes_on_top_of_its_model() {
+        let mut config = local_provider("Local", "qwen4");
+        config.model_input_modalities = BTreeMap::from([(
+            "qwen4".to_string(),
+            vec!["text".to_string(), "image".to_string(), "audio".to_string()],
+        )]);
+        // The card sorts before its model, so the order of the map is no help.
+        config.model_variants = serde_json::from_value(serde_json::json!({
+            "oido": { "model": "qwen4" },
+            "qwen4+breve": { "model": "qwen4" }
+        }))
+        .unwrap();
+        let audio = |hears: bool| -> blazer_common::llm::ModelOverride {
+            serde_json::from_value(serde_json::json!({ "inputs": { "audio": hears } })).unwrap()
+        };
+        config.model_overrides = BTreeMap::from([
+            ("qwen4".to_string(), audio(false)),
+            ("oido".to_string(), audio(true)),
+        ]);
+
+        apply_model_overrides(&mut config);
+
+        let caps = config.model_capabilities();
+        let has = |model: &str, what: &str| caps[model].iter().any(|cap| cap == what);
+        assert!(!has("qwen4", "audio"));
+        assert!(!has("qwen4+breve", "audio"), "it inherits its model's answer");
+        assert!(has("oido", "audio"));
+        assert!(has("oido", "vision"), "and keeps what its model sees");
+
+        // It is put on top again every time the endpoint says something new,
+        // and a card follows its model there too.
+        config.model_input_modalities.insert(
+            "qwen4".to_string(),
+            vec!["text".to_string(), "audio".to_string(), "video".to_string()],
+        );
+        apply_model_overrides(&mut config);
+        assert!(config.model_capabilities()["oido"].contains(&"video".to_string()));
+    }
+
+    /// A cloud provider that stops listing a model takes it off the list, but
+    /// not from under a card: the file would be refused at the next start.
+    #[test]
+    fn a_refresh_keeps_the_model_behind_a_card() {
+        let mut config = local_provider("Nube", "nuevo");
+        config.source = ProviderSource::Cloud;
+        config.models = vec!["viejo".into(), "otro".into()];
+        config.model_variants = serde_json::from_value(serde_json::json!({
+            "viejo+breve": { "model": "viejo" }
+        }))
+        .unwrap();
+        assert_eq!(
+            models_after_refresh(&config, vec!["nuevo".into()]),
+            ["nuevo".to_string(), "viejo".to_string()]
+        );
+    }
+
+    /// `remove-model` on a card removes the card: forgetting only its name left
+    /// it declared, and it was back in the list on the next look.
+    #[tokio::test]
+    async fn removing_a_card_from_the_model_list_removes_the_card() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-card-list.json");
+        let auth_path = unique_temp_path("auth-card-list.json");
+        let routes_path = unique_temp_path("routes-card-list.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "qwen4"));
+        let manager = BackendManager::new(&config).unwrap();
+        manager.set_model_variant(card("Ficha")).await.unwrap();
+
+        let snapshot = manager
+            .remove_model(RemoveModelRequest {
+                provider_id: "local".into(),
+                model: "qwen4+ficha".into(),
+            })
+            .await
+            .unwrap();
+        let view = local_view(&snapshot);
+        assert!(view.model_variants.is_empty());
+        assert!(!view.models.contains(&"qwen4+ficha".to_string()));
+
+        for path in [providers_path, auth_path, routes_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// A llama.cpp names the weight it serves, never the cards that point at
+    /// it. Read literally, every card was «not served» and the picker hid it.
+    #[test]
+    fn a_card_is_served_when_its_model_is() {
+        let variants = serde_json::from_value(serde_json::json!({
+            "qwen4+oido": { "model": "qwen4" },
+            "viejo+lora": { "model": "viejo" }
+        }))
+        .unwrap();
+        assert_eq!(
+            served_with_variants(vec!["qwen4".into()], &variants),
+            ["qwen4".to_string(), "qwen4+oido".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_loaded_loras_are_read_by_file_name() {
+        let body = serde_json::json!([
+            { "id": 0, "path": "/lora/qwen4-solo-atencion.gguf", "scale": 0.0, "task_name": "" },
+            { "id": 1, "path": "C:\\lora\\tono.gguf", "scale": 1.0 }
+        ]);
+        assert_eq!(
+            lora_adapters_of(&body),
+            vec![
+                LoraAdapter { id: 0, name: "qwen4-solo-atencion".into() },
+                LoraAdapter { id: 1, name: "tono".into() },
+            ]
+        );
+        assert!(lora_adapters_of(&serde_json::json!({ "error": "no" })).is_empty());
+    }
+
     #[tokio::test]
     async fn remove_model_persists_the_suppression_across_restart() {
         let _guard = env_lock().lock().unwrap();
@@ -9062,6 +9762,7 @@ pub(crate) mod tests {
             base_url: String::new(),
             active_model: None,
             models: vec![],
+            model_variants: std::collections::BTreeMap::new(),
             served_models: None,
             chat_models: vec![],
             model_types: std::collections::BTreeMap::new(),
@@ -10534,6 +11235,21 @@ pub(crate) mod tests {
                 handle.config.audio_supported_for_active_model(),
             )
         };
+        assert_eq!(hears().await, ("Ears".to_string(), true));
+
+        // «Datos del modelo» rebuilds the model from nothing too: writing its
+        // window there must not make it deaf.
+        manager
+            .set_model_metadata(SetModelMetadataRequest {
+                provider_id: "ears".into(),
+                model: "ear-a".into(),
+                r#override: blazer_common::llm::ModelOverride {
+                    context_size: Some(8_192),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
         assert_eq!(hears().await, ("Ears".to_string(), true));
 
         write_providers_file(&providers_path, entry(&url, "Ears by hand"));

@@ -403,7 +403,7 @@ impl App {
             )
             .to_string(),
             subtitle: modal.header.clone(),
-            model_labels: Self::catalog_model_labels(&models),
+            model_labels: self.catalog_model_labels(&models),
             model_capabilities: self.catalog_model_capabilities(&models),
             kind: blazer_common::llm::ModelKind::Chat,
             model_kinds: vec![None; models.len()],

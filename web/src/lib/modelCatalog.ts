@@ -5,6 +5,7 @@
 import type { ModelRef } from '$lib/modelFavorites';
 import { sameModel } from '$lib/modelFavorites';
 import { uniqueBy } from '$lib/unique';
+import type { BackendProvider } from '$lib/types';
 
 export type Capability = 'vision' | 'audio' | 'video' | 'tools' | 'reasoning';
 
@@ -36,6 +37,8 @@ export interface ModelRow {
   providerId: string;
   providerLabel: string;
   id: string;
+  /** The name a person gave it, when it is a card of another model. */
+  name?: string;
   /** De dónde salen los datos del modelo; vacío si el servidor no lo dice. */
   source: string;
   /** Qué es el modelo. Solo `chat` puede sostener una conversación. */
@@ -170,6 +173,7 @@ export interface ProviderModelData {
    *  esto es lo que deja marcarlo «tipo desconocido» en vez de presentar la
    *  suposición como un hecho. */
   untypedModels?: string[];
+  modelVariants?: BackendProvider['modelVariants'];
 }
 
 const KNOWN_CAPABILITIES = Object.keys(CAPABILITY_LABELS) as Capability[];
@@ -207,10 +211,12 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
   // mano de la persona, el catálogo y la declaración del proveedor ya están
   // cruzados en su tabla. Sin esa palabra, el nombre decide (como siempre).
   const kindUnknown = (provider.untypedModels ?? []).includes(model);
+  const name = provider.modelVariants?.[model]?.label?.trim();
   return {
     providerId: provider.id,
     providerLabel: provider.label || provider.id,
     id: model,
+    ...(name ? { name } : {}),
     source: provider.modelMetadataSource?.[model] ?? '',
     ...(served === undefined ? {} : { served }),
     kind: listedKind(model, {
@@ -334,7 +340,7 @@ export function filterRows(rows: ModelRow[], query: string): ModelRow[] {
   const words = normalizeText(query).split(/\s+/).filter(Boolean);
   if (words.length === 0) return rows;
   return rows.filter((row) => {
-    const haystack = normalizeText(`${row.id} ${row.source}`);
+    const haystack = normalizeText(`${row.name ?? ''} ${row.id} ${row.source}`);
     return words.every((word) => {
       const cap = capabilityForWord(word);
       if (cap && row.capabilities.includes(cap)) return true;

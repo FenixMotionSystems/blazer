@@ -43,13 +43,28 @@ impl App {
     /// the picker is handed a list of ids with no provider attached, and an id
     /// like `k2p7` is unambiguous anyway. Anything the catalog does not carry
     /// stays `None` and shows as its id, which is the honest fallback.
-    pub(super) fn catalog_model_labels(models: &[String]) -> Vec<Option<String>> {
+    ///
+    /// Connected to a server, a card is named by the server: the files here do
+    /// not know it.
+    pub(super) fn catalog_model_labels(&self, models: &[String]) -> Vec<Option<String>> {
         let cwd = std::env::current_dir().ok();
         let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
+        let on_server = self
+            .server_backend_state
+            .as_ref()
+            .filter(|_| self.resolved_connection_mode_snapshot() == "server");
         models
             .iter()
             .map(|model| {
                 let model = model.trim();
+                let card = on_server.and_then(|state| {
+                    state.providers.iter().find_map(|provider| {
+                        blazer_common::variants::label_for(&provider.model_variants, model)
+                    })
+                });
+                if let Some(label) = card {
+                    return Some(label.to_string());
+                }
                 catalog.iter().find_map(|entry| {
                     entry
                         .model_names
@@ -336,7 +351,7 @@ impl App {
             return i18n::t_simple(&self.lang, "model-picker-no-models").into();
         }
 
-        let model_labels = Self::catalog_model_labels(&models);
+        let model_labels = self.catalog_model_labels(&models);
         let model_capabilities = self.catalog_model_capabilities(&models);
         let model_kinds = self.model_kinds_for(provider_id, &models);
         let mut modal = ModelPickerModal {
@@ -1000,6 +1015,30 @@ mod tests {
             ]
         }))
         .unwrap()
+    }
+
+    /// Lote 239: a card made on the web is picked here by the same name.
+    #[test]
+    fn a_card_of_the_server_shows_the_name_it_was_given() {
+        let mut app = server_app_with_known_models();
+        let card = "inkling-2-mini+breve".to_string();
+        let state = app.server_backend_state.as_mut().unwrap();
+        state.providers[0].models.push(card.clone());
+        state.providers[0].model_variants = serde_json::from_value(serde_json::json!({
+            "inkling-2-mini+breve": { "model": "inkling-2-mini", "label": "Inkling breve" }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            app.catalog_model_labels(&[card.clone()]),
+            vec![Some("Inkling breve".to_string())]
+        );
+        app.connection_snapshot.mode = Some("direct".into());
+        assert_eq!(
+            app.catalog_model_labels(&[card]),
+            vec![None],
+            "a server out of use names nothing"
+        );
     }
 
     fn server_app_with_known_models() -> App {

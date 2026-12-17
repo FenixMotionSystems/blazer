@@ -500,7 +500,18 @@ What a variant is and is not:
   author's business, not something to guess at.
 - **One variant points at a model, never at another variant**, and the model has
   to be one the provider lists. Both are load errors too.
-- **No editing UI.** The block is written by hand, or by the configurator agent.
+- **The web edits them** in **Settings → Providers → Model presets**: the name,
+  the text, and the LoRAs, picked from the ones the llama-server says it has
+  loaded (`GET /lora-adapters`). What the form does not show — `modelSampling`,
+  any other field of `body` — is kept as written. A preset keeps its id and its
+  model for life, because conversations name it. A model that has presets cannot
+  be removed until they are, and the provider's active model cannot be one that
+  is being removed. Elsewhere the block is written by hand or by the
+  configurator agent.
+- **What a preset can do may differ from its model.** Its own entry in
+  `modelOverrides` (**Settings → Routing → Model data**) is a change over the
+  model's: with `audio` off on the model and on in the preset, only the preset
+  offers the microphone.
 
 ### Slots, and what switching models costs
 

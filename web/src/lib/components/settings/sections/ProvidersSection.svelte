@@ -23,6 +23,7 @@
   import ProviderLogo from '../ProviderLogo.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
+  import ModelCardsSection from './ModelCardsSection.svelte';
   import ConfigDesignerPanel from '$lib/components/settings/ConfigDesignerPanel.svelte';
   import { filterProviders, type ProviderSearchEntry } from '$lib/providerSearch';
   import { formFromPreset, newProviderProblem, type NewProviderProblem } from '$lib/providerForm';
@@ -401,6 +402,9 @@
     <div class="conn-status">{copy.noProvidersConfigured}</div>
   {/if}
 </section>
+
+<!-- Above «add»: under the catalogue of providers nobody would find them. -->
+<ModelCardsSection />
 
 <section class="card">
   <div class="card-label">{copy.addProvider}</div>
