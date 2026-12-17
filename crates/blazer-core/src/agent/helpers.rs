@@ -1141,6 +1141,48 @@ mod tests {
         assert_eq!(filtered.dropped, vec!["delete_everything".to_string()]);
     }
 
+    /// Lote 244, live 2026-12-17 (web chat, session 39a5f885): the model called
+    /// generate_image natively after tool_search had described it, and the
+    /// turn ended with no approval card — the server log shows the call
+    /// dropped here, «not in prompt allowlist». The allowlist a web-chat turn
+    /// runs with is the server's manifest passed through
+    /// `prompt_tools_from_host_manifest_for`; this test derives it the same
+    /// way and asserts the call is KEPT, so it reaches the gate
+    /// (`always_requires_approval`) and the card can ask. It failed while the
+    /// web mirror in `should_expose_in_prompt` lacked the generation tools.
+    #[test]
+    fn a_web_chat_native_call_to_generate_image_reaches_the_gate() {
+        let available = ["read_file", "tool_search", "generate_image"]
+            .iter()
+            .map(|id| serde_json::json!({ "id": id }))
+            .collect::<Vec<_>>();
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": available },
+        })
+        .to_string();
+        let allowlist = crate::tools::system_prompt::prompt_tools_from_host_manifest_for(
+            Some(&manifest),
+            &blazer_common::connectors::ConnectorsConfig::default(),
+            crate::tools::SessionTools::CLOSED,
+        );
+        let calls = vec![blazer_common::llm::NativeToolCall {
+            id: "c1".into(),
+            name: "generate_image".into(),
+            arguments: serde_json::json!({
+                "prompt": "a fox",
+                "output_path": "scratch/fox.png"
+            }),
+        }];
+        let filtered = filter_native_calls_detailed(&calls, &allowlist);
+        assert_eq!(
+            filtered.kept.len(),
+            1,
+            "the call must reach the approval gate, not be dropped (allowlist: {allowlist:?})"
+        );
+        assert!(filtered.dropped.is_empty());
+    }
+
     /// The shape GLM 5.3 Flash (served by the Mistral API) sent in text mode,
     /// verbatim from the wire log of 2026-12-06 (lote 117):
     ///

@@ -242,6 +242,13 @@ fn should_expose_in_prompt(
                     | ToolType::PlanWrite
                     | ToolType::PlanEdit
                     | ToolType::ProposePlan
+                    // Paid generation, offered by the server's web-chat
+                    // manifest because the surface has the last-word card;
+                    // always asks first (agent/mod.rs always_requires_approval).
+                    // Lote 244: missing here, every call was dropped before
+                    // the card could ask.
+                    | ToolType::GenerateImage
+                    | ToolType::GenerateVideo
             );
         }
 
@@ -298,6 +305,13 @@ fn should_expose_in_prompt(
                 | ToolType::Ocr
                 | ToolType::ReadAttachmentPages
                 | ToolType::RenderPdfPages
+                // Paid generation, offered by the server's web-chat manifest
+                // because the surface has the last-word card; always asks
+                // first (agent/mod.rs always_requires_approval). Lote 244:
+                // missing here, every call was dropped before the card could
+                // ask.
+                | ToolType::GenerateImage
+                | ToolType::GenerateVideo
         );
     }
 
@@ -1316,6 +1330,46 @@ mod tests {
             prompt.contains("## Generating images and video"),
             "tiers described"
         );
+    }
+
+    // Lote 244, live 2026-12-17 (web chat, session 39a5f885): the server's
+    // web-chat manifest has offered generate_image/generate_video since the
+    // last-word card landed (host_capabilities.rs `restrict_web_chat`), but
+    // the mirror list below did not, so the core filtered them back out of
+    // the turn's allowlist. Every native call to generate_image was dropped
+    // before the gate could ask («not in prompt allowlist — dropped», server
+    // log) and the turn ended with no card; a text-mode model was told by
+    // tool_search that the tool exists while its own list said it could not
+    // call it. The same class as the TUI bug above, on the web mirror.
+    #[test]
+    fn the_web_chat_hands_the_generation_tools_to_the_agent() {
+        let available = || {
+            ToolType::all()
+                .iter()
+                .map(|t| serde_json::json!({ "id": t.name() }))
+                .collect::<Vec<_>>()
+        };
+        let off = blazer_common::connectors::ConnectorsConfig::default();
+        for research in [false, true] {
+            let manifest = serde_json::json!({
+                "runtime": { "surface": "web", "workload": "chat", "research": research },
+                "tools": { "available": available() },
+            })
+            .to_string();
+            let tools = prompt_tools_from_host_manifest_for(
+                Some(&manifest),
+                &off,
+                SessionTools::CLOSED,
+            );
+            assert!(
+                tools.contains(&ToolType::GenerateImage),
+                "research={research}: {tools:?}"
+            );
+            assert!(
+                tools.contains(&ToolType::GenerateVideo),
+                "research={research}: {tools:?}"
+            );
+        }
     }
 
     // 30-11 (DA1): the designer's manifest had no `runtime`, so this filter

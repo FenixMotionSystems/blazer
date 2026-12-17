@@ -423,6 +423,13 @@
     return marked !== null && marked.model === row.id && marked.providerId === row.providerId;
   }
 
+  /** La fila del modelo en vigor (el par del chat). No es la selección: la
+   *  marca es `isMarkedRow`; esta solo alimenta la etiqueta «En uso» (lote
+   *  244: antes llevaba un fondo de acento casi igual al de la marcada). */
+  function isActiveRow(row: { id: string; providerId: string }): boolean {
+    return row.id === currentModel && row.providerId === (chatPair?.providerId ?? row.providerId);
+  }
+
   function onRowKeydown(event: KeyboardEvent, row: { id: string; providerId: string }): void {
     if (event.key !== 'Enter') return;
     event.preventDefault();
@@ -598,7 +605,7 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
                   <div
                     class="trow model-row"
-                    class:is-active={row.id === currentModel && row.providerId === (chatPair?.providerId ?? row.providerId)}
+                    class:is-active={isActiveRow(row)}
                     class:is-marked={isMarkedRow(row)}
                     class:is-disabled={pickerState.applying}
                     data-model-row={row.id}
@@ -610,9 +617,16 @@
                     onkeydown={(event) => onRowKeydown(event, row)}
                   >
                     <div class="cell-name">
-                      <button class="name-btn" type="button" disabled={pickerState.applying} title={row.id} onclick={(e) => { e.stopPropagation(); markRow(row); }}>
-                        {row.name ?? formatModelLabel(row.id)}
-                      </button>
+                      <div class="name-line">
+                        <button class="name-btn" type="button" disabled={pickerState.applying} title={row.id} onclick={(e) => { e.stopPropagation(); markRow(row); }}>
+                          {row.name ?? formatModelLabel(row.id)}
+                        </button>
+                        {#if isActiveRow(row)}
+                          <!-- La señal de «este es el que está en vigor», discreta
+                               y distinta del resaltado de selección (lote 244). -->
+                          <span class="in-use-badge">{copy.modelInUse}</span>
+                        {/if}
+                      </div>
                       {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
                       {#if row.served === false}
                         <span class="ghost-badge" title={copy.servedModelBadge}>{copy.servedModelBadge}</span>
@@ -1231,14 +1245,13 @@
   outline-offset: -2px;
 }
 /* Marcado (un clic) y en vigor (`is-active`, el par del chat) son dos cosas
-   distintas: la marca es la que espera un doble clic o «Usar» (lote 192). */
+   distintas: la marca es la que espera un doble clic o «Usar» (lote 192) y
+   SOLO ella lleva el resaltado de selección. La en vigor no lleva fondo de
+   acento — con él las dos filas parecían seleccionadas a la vez (lote 244) —
+   y se señala con la etiqueta «En uso» junto al nombre. */
 .model-row.is-marked {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
-}
-.model-row.is-active {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
 }
 .use-btn {
   border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent);
@@ -1256,6 +1269,21 @@
 .use-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .cell-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.name-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+/* «En uso»: la señal de la fila en vigor. Tono de estado (verde), no de
+   selección (acento), y legible en claro y en oscuro. */
+.in-use-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid color-mix(in srgb, var(--green) 35%, transparent);
+}
 .name-btn {
   padding: 0;
   border: 0;
