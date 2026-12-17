@@ -863,6 +863,18 @@ pub struct ResearchPhase {
     pub elapsed_s: u64,
     /// `"active"` | `"done"`.
     pub status: String,
+    /// What the call looked for, captured when it went out: the `query`
+    /// and/or `queries` of a `web_search`, the `url` of a `web_fetch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
+    /// The citation numbers this call produced, in order and without
+    /// repeats — including pages the run already knew from before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<u64>,
+    /// What the model told just before this call: its visible text, or the
+    /// tail of its reasoning when it wrote nothing visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1385,6 +1397,9 @@ mod tests {
                 summary: "6 fuentes sobre X".to_string(),
                 elapsed_s: 12,
                 status: "done".to_string(),
+                queries: vec!["mega-fit alternatives".to_string()],
+                sources: vec![1, 2],
+                note: Some("Voy a buscar alternativas".to_string()),
             }],
             stats: ResearchStats {
                 tool_calls: 3,
@@ -1419,6 +1434,14 @@ mod tests {
         assert_eq!(value["canvasRef"], "research:run-9");
         assert_eq!(value["stats"]["toolCalls"], 3);
         assert_eq!(value["phases"][0]["summary"], "6 fuentes sobre X");
+        // What the phase searched, the citations it produced and what the
+        // model said before the call ride the same frame.
+        assert_eq!(value["phases"][0]["queries"][0], "mega-fit alternatives");
+        assert_eq!(value["phases"][0]["sources"][0], 1);
+        assert_eq!(
+            value["phases"][0]["note"],
+            "Voy a buscar alternativas"
+        );
         // The checklist and the citations ride the same frame the card does:
         // what the user approved, and what the run has actually gathered.
         assert_eq!(value["steps"][0]["done"], true);
@@ -1440,8 +1463,46 @@ mod tests {
                 assert_eq!(card.canvas_ref, "research:run-9");
                 assert_eq!(card.stats.budget, 40);
                 assert_eq!(card.phases.len(), 1);
+                assert_eq!(card.phases[0].queries, vec!["mega-fit alternatives"]);
+                assert_eq!(card.phases[0].sources, vec![1, 2]);
+                assert_eq!(
+                    card.phases[0].note.as_deref(),
+                    Some("Voy a buscar alternativas")
+                );
             }
             other => panic!("expected ResearchCard, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_phase_from_an_old_card_without_the_new_fields_still_parses() {
+        // Cards saved before the journey fields existed must not break the
+        // reader: the web rebuilds a run's views from `card.json` after a
+        // reload, and an old file is still a run worth showing.
+        let json = r#"{"icon":"🔎","label":"Búsqueda","summary":"6 fuentes","elapsedS":12,"status":"done"}"#;
+        let phase: ResearchPhase = serde_json::from_str(json).unwrap();
+        assert!(phase.queries.is_empty());
+        assert!(phase.sources.is_empty());
+        assert_eq!(phase.note, None);
+    }
+
+    #[test]
+    fn empty_journey_fields_are_not_serialized() {
+        // A phase that searched nothing and said nothing stays the small
+        // line it always was — the fields are additive, not noise.
+        let phase = ResearchPhase {
+            icon: "📝".to_string(),
+            label: "Plan".to_string(),
+            summary: "listo".to_string(),
+            elapsed_s: 3,
+            status: "done".to_string(),
+            queries: Vec::new(),
+            sources: Vec::new(),
+            note: None,
+        };
+        let value = serde_json::to_value(&phase).unwrap();
+        assert!(value.get("queries").is_none(), "{value}");
+        assert!(value.get("sources").is_none(), "{value}");
+        assert!(value.get("note").is_none(), "{value}");
     }
 }

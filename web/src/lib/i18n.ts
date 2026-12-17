@@ -587,6 +587,21 @@ export const I18N = {
     researchReport: 'Informe de investigación',
     openFullReport: 'Abrir el informe completo',
     openLabel: 'Abrir',
+    // Lote 241 — the research panel's four views and the journey they show.
+    researchTabPlan: 'Plan',
+    researchTabReasoning: 'Razonamiento',
+    researchTabSources: 'Fuentes',
+    researchTabReport: 'Informe',
+    // The phase labels arrive from the server in Spanish; the web translates them.
+    researchPhasePlan: 'Plan',
+    researchPhaseSearch: 'Búsqueda',
+    researchPhaseReading: 'Lectura',
+    researchPhaseReport: 'Informe',
+    researchStepsProgress: '{done} de {total} sub-preguntas cerradas',
+    researchSourcesCount: '{pages} páginas de {sites} sitios',
+    researchMoreSources: '{n} más',
+    researchNoPlan: 'Sin plan escrito',
+    researchViewsLabel: 'Vistas de la investigación',
     // Settings — Deep Research tab (B7)
     researchSettingsTitle: 'Investigación profunda',
     researchSettingsHint: 'Presupuestos y roles de ayuda para las investigaciones. Todos los roles usan "sesión" por defecto: el modelo de tu sesión — no necesitas configurar nada.',
@@ -2076,6 +2091,21 @@ export const I18N = {
     researchReport: 'Research report',
     openFullReport: 'Open the full report',
     openLabel: 'Open',
+    // Lote 241 — the research panel's four views and the journey they show.
+    researchTabPlan: 'Plan',
+    researchTabReasoning: 'Reasoning',
+    researchTabSources: 'Sources',
+    researchTabReport: 'Report',
+    // The phase labels arrive from the server in Spanish; the web translates them.
+    researchPhasePlan: 'Plan',
+    researchPhaseSearch: 'Search',
+    researchPhaseReading: 'Reading',
+    researchPhaseReport: 'Report',
+    researchStepsProgress: '{done} of {total} sub-questions closed',
+    researchSourcesCount: '{pages} pages from {sites} sites',
+    researchMoreSources: '{n} more',
+    researchNoPlan: 'No written plan',
+    researchViewsLabel: 'Research views',
     // Settings — Deep Research tab (B7)
     researchSettingsTitle: 'Deep Research',
     researchSettingsHint: 'Budgets and helper roles for research runs. Every role defaults to "session": your session model — nothing to configure.',

@@ -2,7 +2,8 @@ import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, CanvasSna
 import { createEmptyCanvas } from '$lib/types';
 import { closeActiveChat } from '$lib/closeActiveChat';
 import { APP_HOST } from '$lib/runtime';
-import { serverFetch } from '$lib/stores/connection.svelte';
+import { serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
+import { parseResearchCard } from '$lib/researchCard';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
@@ -592,6 +593,10 @@ export function syncResearchCanvas(card: ResearchCardData): CanvasSnapshot | nul
   if (existing) {
     existing.content = content;
     existing.title = title;
+    // The card rides the document: the panel paints the run's four views
+    // (plan · reasoning · sources · report) from it, while `content` stays
+    // the markdown «Código», copy and download use.
+    existing.research = card;
     return existing;
   }
   const created: CanvasSnapshot = {
@@ -600,6 +605,7 @@ export function syncResearchCanvas(card: ResearchCardData): CanvasSnapshot | nul
     type: 'markdown',
     content,
     createdAt: Date.now(),
+    research: card,
   };
   canvas.canvases.push(created);
   return created;
@@ -635,17 +641,28 @@ export function openResearchCanvas(card: ResearchCardData): void {
  *
  *  `researchCard` is transient: it dies on a session switch and on a reload,
  *  which is exactly when the persisted `research_report` message is all that
- *  is left of the run. Without this the card's only affordance is a dead
- *  button after F5, and a report the chat no longer prints is a report with
- *  nowhere to go. The live card is still the better door when it is there —
- *  it carries the run's sources and its reserved canvas id. */
+ *  is left of the run. The report opens at once, as before — the panel must
+ *  not wait on a fetch — and then the conversation's saved cards are asked
+ *  for: the one whose report is this message's text completes the document
+ *  with its four views (plan · reasoning · sources · report). A failed
+ *  request, no card or a mismatch all leave the plain report on screen,
+ *  without an error in sight. */
 export function openReportCanvas(message: ChatMessage): void {
-  if (app.researchCard) {
-    openResearchCanvas(app.researchCard);
-    return;
-  }
   const content = message.content?.trim();
   if (!content) return;
+  // The live card is still the better door when it is there — but only when
+  // it IS this report. A live card of another run must not open in place of
+  // the one that was asked for.
+  const live = app.researchCard;
+  if (live && live.reportMarkdown?.trim() === content) {
+    openResearchCanvas(live);
+    return;
+  }
+  openStandaloneReport(message, content);
+  void completeReportFromSavedCard(message, content);
+}
+
+function openStandaloneReport(message: ChatMessage, content: string): void {
   const canvas = ensureCanvasState();
   const id = `research-report:${message.id}`;
   const title = markdownHeading(content) || 'Informe de investigación';
@@ -666,6 +683,44 @@ export function openReportCanvas(message: ChatMessage): void {
   canvas.viewMode = 'preview';
   canvas.active = true;
   canvas.userClosed = false;
+}
+
+/** Best-effort completion of a standalone report with its run's saved card
+ *  (`GET /api/research/{id}/cards`). Silent on every failure path. */
+async function completeReportFromSavedCard(message: ChatMessage, content: string): Promise<void> {
+  const sessionId = app.activeChatId;
+  if (!sessionId) return;
+  try {
+    const res = await serverFetch(
+      `${effectiveServerUrl()}/api/research/${encodeURIComponent(sessionId)}/cards`
+    );
+    if (!res.ok) return;
+    const data: unknown = await res.json();
+    const raw: unknown = Array.isArray(data)
+      ? data
+      : data && typeof data === 'object'
+        ? (data as Record<string, unknown>).cards
+        : undefined;
+    if (!Array.isArray(raw)) return;
+    const match = raw
+      .map((entry) => parseResearchCard(entry))
+      .find(
+        (card): card is ResearchCardData =>
+          card !== null && card.reportMarkdown?.trim() === content
+      );
+    if (!match) return;
+    // The person may have moved on while the fetch was in flight: only
+    // complete the document that is still this report and still on screen.
+    const canvas = ensureCanvasState();
+    const id = `research-report:${message.id}`;
+    const existing = canvas.canvases.find((entry) => entry.id === id);
+    if (!existing || canvas.activeCanvasId !== id) return;
+    existing.research = match;
+    existing.content = `${match.reportMarkdown ?? content}${researchSourcesMarkdown(match)}`;
+    existing.title = match.reportTitle || existing.title;
+  } catch {
+    // Silent by design: the plain report is already open.
+  }
 }
 
 /** The report to download. The card carries it when the server sent one; the

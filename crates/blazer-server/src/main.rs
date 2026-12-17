@@ -2604,6 +2604,14 @@ async fn main() -> Result<()> {
             "/api/backend/research-settings",
             get(research_settings_get_handler).post(research_settings_update_handler),
         )
+        // The finished research cards of a conversation, oldest first: after
+        // a reload the web rebuilds a run's views (plan · reasoning ·
+        // sources · report) from the `card.json` each run keeps beside its
+        // report.md.
+        .route(
+            "/api/research/{session_id}/cards",
+            get(research_cards_handler),
+        )
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         // llama-server slot positions for a local provider: which slots exist,
         // the aux slot, and whether caches are kept on disk.
@@ -6467,6 +6475,10 @@ async fn handle_client_message(
                                 research_events = tracker.on_tool_completed(tool_id, &result.output)
                             }
                             AgentMessage::ResponseChunk(content) => tracker.on_chunk(content),
+                            AgentMessage::ThinkingChunk(content) => tracker.on_thinking(content),
+                            AgentMessage::NewGeneration {
+                                discards_previous, ..
+                            } => tracker.on_new_generation(*discards_previous),
                             AgentMessage::ResponseComplete { .. } => tracker.on_response_complete(),
                             AgentMessage::AskUserQuestion {
                                 question, options, ..
@@ -7077,6 +7089,28 @@ async fn list_coder_jobs_handler(State(state): State<Arc<AppState>>) -> impl Int
         .map(|job| coder_job_api_value(job, &session_dir))
         .collect();
     axum::Json(serde_json::json!({ "jobs": list }))
+}
+
+/// `GET /api/research/{session_id}/cards` — the finished research cards of
+/// one conversation, oldest first (`[]` when there are none).
+///
+/// The id arrives from a client, so it passes the same gate
+/// `run_dir_for_client_ids` applies before it ever becomes a path. The
+/// sessions dir resolves per surface exactly like the one the turn used when
+/// it created the run: these runs belong to the web chat.
+async fn research_cards_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+    match research::saved_cards_for_client(&dir, session_id.trim()) {
+        Some(cards) => axum::Json(cards).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "invalid session id" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_coder_job_handler(

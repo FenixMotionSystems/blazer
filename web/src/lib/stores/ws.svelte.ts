@@ -54,7 +54,7 @@ import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { rememberSessionModelFor, selectedPair } from '$lib/stores/sessionModel.svelte';
 import { observeCoderFrame, observeServerFrame } from './notifications.svelte';
-import type { ResearchCardData } from '$lib/types';
+import { parseResearchCard } from '$lib/researchCard';
 import {
   compactionMarkerFromReport,
   type CompactionReport,
@@ -2578,47 +2578,13 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'research_card': {
       // Deep Research card event (spec §B5): plan gate / running / done.
       // Only the ACTIVE session's card drives the UI; others are dropped
-      // (one run per session, and the card is transient).
+      // (one run per session, and the card is transient). The wire shape is
+      // read in one place — the same reader serves the saved cards the
+      // research route returns after a reload.
       const sid = msgSessionId;
       if (!sid || sid !== app.activeChatId) break;
-      const rawState = String(msg.state ?? 'running');
-      const card: ResearchCardData = {
-        session_id: sid,
-        state: (rawState === 'plan' || rawState === 'done' ? rawState : 'running') as ResearchCardData['state'],
-        canvasRef: String(msg.canvasRef ?? ''),
-        planSummary: (msg.planSummary as string | null) ?? null,
-        askId: (msg.askId as string | null) ?? null,
-        reportTitle: (msg.reportTitle as string | null) ?? null,
-        takeaway: (msg.takeaway as string | null) ?? null,
-        phases: Array.isArray(msg.phases)
-          ? (msg.phases as any[]).map((p) => ({
-              icon: String(p.icon ?? '•'),
-              label: String(p.label ?? ''),
-              summary: String(p.summary ?? ''),
-              elapsedS: Number(p.elapsedS ?? 0),
-              status: (p.status === 'active' ? 'active' : 'done') as 'active' | 'done',
-            }))
-          : [],
-        stats: {
-          toolCalls: Number((msg.stats as Record<string, unknown> | undefined)?.toolCalls ?? 0),
-          budget: Number((msg.stats as Record<string, unknown> | undefined)?.budget ?? 0),
-          sources: Number((msg.stats as Record<string, unknown> | undefined)?.sources ?? 0),
-        },
-        steps: Array.isArray(msg.steps)
-          ? (msg.steps as any[])
-              .map((s) => ({ text: String(s.text ?? ''), done: Boolean(s.done) }))
-              .filter((s) => s.text.length > 0)
-          : [],
-        sources: Array.isArray(msg.sources)
-          ? (msg.sources as any[]).map((s) => ({
-              n: Number(s.n ?? 0),
-              url: String(s.url ?? ''),
-              title: (s.title as string | null) ?? null,
-            }))
-          : [],
-        reportMarkdown: (msg.reportMarkdown as string | null) ?? null,
-        planMarkdown: (msg.planMarkdown as string | null) ?? null,
-      };
+      const card = parseResearchCard(msg);
+      if (!card) break;
       app.researchCard = card;
       if (card.state !== 'done') {
         // Keep the run's reserved canvas document streaming the timeline.

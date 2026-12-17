@@ -429,6 +429,11 @@ export interface CanvasSnapshot {
   content: string;
   language?: string;
   createdAt: number; // timestamp
+  /** The research run behind this document, when it is one. The panel paints
+   *  its four views (plan · reasoning · sources · report) instead of a single
+   *  markdown stream; `content` stays the markdown «Código», copy and
+   *  download use. */
+  research?: ResearchCardData;
 }
 
 export interface CanvasState {
@@ -468,6 +473,14 @@ export interface ResearchPhase {
   summary: string;
   elapsedS: number;
   status: 'active' | 'done';
+  /** What the call searched for (`query`/`queries`) or fetched (`url`).
+   *  Absent on cards saved before the journey fields existed. */
+  queries?: string[];
+  /** The citation numbers this call produced, in order, without repeats. */
+  sources?: number[];
+  /** What the model said just before the call: its visible text, or the tail
+   *  of its reasoning when it wrote nothing visible. */
+  note?: string | null;
 }
 
 export interface ResearchStats {
