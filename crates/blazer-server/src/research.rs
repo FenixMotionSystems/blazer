@@ -4,8 +4,9 @@
 //! the run's raw material: fetched pages, the append-only tool log, the
 //! citation evidence store, and the compacted state. Disk is the memory;
 //! context is the workspace. The raw material is EPHEMERAL — swept past
-//! `retention_hours` — while `report.md` and `plan.md` survive so the chat
-//! message's download link outlives the sweep.
+//! `retention_hours` — while `report.md`, `plan.md` and the finished
+//! `card.json` survive so the chat message's download link and the run's
+//! views outlive the sweep.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,9 +39,13 @@ const EVIDENCE_FILE: &str = "evidence.json";
 const STATE_FILE: &str = "state.md";
 const PLAN_FILE: &str = "plan.md";
 const REPORT_FILE: &str = "report.md";
+/// The finished card, written when the run ends. It survives the sweep like
+/// `report.md` — after a reload the web rebuilds the run's views from it.
+const CARD_FILE: &str = "card.json";
 const PAGES_DIR: &str = "pages";
 
-/// Everything swept after the TTL. `report.md` + `plan.md` survive.
+/// Everything swept after the TTL. `report.md` + `plan.md` + `card.json`
+/// survive.
 const EPHEMERALS: [&str; 4] = [LOG_FILE, EVIDENCE_FILE, STATE_FILE, PAGES_DIR];
 
 /// Serializes evidence mutations so concurrent web_fetch calls (batched
@@ -191,6 +196,45 @@ pub fn next_evidence_index(dir: &Path) -> u64 {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     load_evidence(dir).len() as u64 + 1
+}
+
+/// The finished cards of a conversation's research runs, oldest first.
+///
+/// `card.json` is written when a run ends and survives the retention sweep
+/// like `report.md`, so after a reload the web can rebuild the run's views
+/// from disk instead of showing a bare report. A broken `card.json` is
+/// skipped with a warning: one corrupt file must not hide the others.
+pub fn saved_cards(sessions_dir: &Path, session_id: &str) -> Vec<ResearchCard> {
+    let root = run_root(sessions_dir, session_id);
+    let mut cards: Vec<(std::time::SystemTime, ResearchCard)> = Vec::new();
+    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        let path = entry.path().join(CARD_FILE);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        match serde_json::from_str::<ResearchCard>(&raw) {
+            Ok(card) => {
+                let stamp = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                cards.push((stamp, card));
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, path = %path.display(), "skipping a broken research card.json");
+            }
+        }
+    }
+    cards.sort_by_key(|(stamp, _)| *stamp);
+    cards.into_iter().map(|(_, card)| card).collect()
+}
+
+/// The saved cards for an id that came from a CLIENT — `None` when the id is
+/// unsafe to put in a path, the same gate [`run_dir_for_client_ids`] applies.
+pub fn saved_cards_for_client(sessions_dir: &Path, session_id: &str) -> Option<Vec<ResearchCard>> {
+    if !blazer_core::session::is_safe_session_id(session_id) {
+        return None;
+    }
+    Some(saved_cards(sessions_dir, session_id))
 }
 
 /// Append one raw tool I/O entry to the run's living log.
@@ -431,6 +475,10 @@ pub struct RunTracker {
     /// still asking.
     gate_pending: bool,
     phases: Vec<ResearchPhase>,
+    /// tool_id → index of the phase this call opened. Parallel calls used to
+    /// close «the last active phase with the same icon», which crossed their
+    /// wires when they finished out of order; each call closes its own.
+    phase_of: std::collections::HashMap<String, usize>,
     /// tool_id → name for in-flight calls.
     pending: std::collections::HashMap<String, String>,
     /// `(tool_id, name)` of the call that started most recently and has not
@@ -446,6 +494,13 @@ pub struct RunTracker {
     response_buf: String,
     /// The last COMPLETED response — the report if no newer response exists.
     last_response: String,
+    /// Visible text streamed since the last phase took a note. Its OWN
+    /// buffer: `response_buf`/`last_response` belong to the report and must
+    /// not be touched by the note.
+    note_buf: String,
+    /// Reasoning streamed since the last phase took a note — the note's
+    /// fallback when the model wrote nothing visible before a call.
+    thinking_buf: String,
     /// The user's research question — reviewer input (spec §B9).
     question: String,
     /// The approved plan's content (last plan_write/plan_edit) — reviewer +
@@ -542,6 +597,93 @@ fn phase_for_tool(name: &str, output: &str) -> Option<(String, String, String)> 
     }
 }
 
+/// The most a phase's note carries.
+const NOTE_MAX_CHARS: usize = 600;
+
+/// Cut a note to at most [`NOTE_MAX_CHARS`] characters — counted as
+/// CHARACTERS, never bytes: an accent or an emoji sitting exactly on the cut
+/// must not panic or come out halved. `keep_start` keeps the beginning (the
+/// model's visible text) and `false` keeps the end (its reasoning). The cut
+/// lands on a paragraph break or a space when one is near, and the ellipsis
+/// marks that text is missing.
+fn cut_note(text: &str, keep_start: bool) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= NOTE_MAX_CHARS {
+        return trimmed.to_string();
+    }
+    if keep_start {
+        let end = trimmed
+            .char_indices()
+            .nth(NOTE_MAX_CHARS)
+            .map(|(at, _)| at)
+            .unwrap_or(trimmed.len());
+        let window = &trimmed[..end];
+        // The latest boundary keeps the most text while landing on a clean cut.
+        let cut = match (window.rfind("\n\n"), window.rfind(' ')) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => window.len(),
+        };
+        format!("{}…", window[..cut].trim_end())
+    } else {
+        let total = trimmed.chars().count();
+        let start = trimmed
+            .char_indices()
+            .nth(total - NOTE_MAX_CHARS)
+            .map(|(at, _)| at)
+            .unwrap_or(0);
+        let window = &trimmed[start..];
+        // The earliest boundary drops the least of the tail.
+        let cut = match (window.find("\n\n"), window.find(' ')) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 0,
+        };
+        format!("…{}", window[cut..].trim_start())
+    }
+}
+
+/// What a call looked for, captured when it goes out: the `query` and/or
+/// `queries` of a `web_search` (the same arguments `parse_search_queries`
+/// reads in blazer-core), the `url` of a `web_fetch`.
+fn queries_for_tool(name: &str, args: &serde_json::Value) -> Vec<String> {
+    match name {
+        "web_search" => {
+            let mut queries: Vec<String> = Vec::new();
+            if let Some(query) = args
+                .get("query")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                queries.push(query.to_string());
+            }
+            if let Some(batch) = args.get("queries").and_then(|value| value.as_array()) {
+                for value in batch {
+                    if let Some(query) = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        queries.push(query.to_string());
+                    }
+                }
+            }
+            queries
+        }
+        "web_fetch" => args
+            .get("url")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|url| vec![url.to_string()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 impl RunTracker {
     pub fn new(run_id: String, run_dir: PathBuf, settings: ResearchSettings) -> Self {
         Self {
@@ -553,10 +695,13 @@ impl RunTracker {
             plan_seen: false,
             gate_pending: false,
             phases: Vec::new(),
+            phase_of: std::collections::HashMap::new(),
             pending: std::collections::HashMap::new(),
             last_started: None,
             response_buf: String::new(),
             last_response: String::new(),
+            note_buf: String::new(),
+            thinking_buf: String::new(),
             question: String::new(),
             plan: String::new(),
             searches_since_review: 0,
@@ -670,13 +815,21 @@ impl RunTracker {
         }
 
         if let Some((icon, label, _)) = phase_for_tool(name, "") {
+            // The note is what the model told JUST BEFORE this call, so it is
+            // taken now, when the phase opens — not when the call finishes,
+            // by which time other calls' text could have mixed in.
+            let note = self.take_note();
             self.phases.push(ResearchPhase {
                 icon,
                 label,
                 summary: String::new(),
                 elapsed_s: elapsed_s(&self.started),
                 status: "active".to_string(),
+                queries: queries_for_tool(name, args),
+                sources: Vec::new(),
+                note,
             });
+            self.phase_of.insert(tool_id.to_string(), self.phases.len() - 1);
             // A run awaiting approval is not running, whatever it is doing.
             if !self.gate_pending {
                 events.push(self.card("running", |_| {}));
@@ -710,16 +863,21 @@ impl RunTracker {
             }
             // The tracker sees every completed call on every execution path,
             // which is what makes it the place to record what the run found.
+            let mut found: Vec<u64> = Vec::new();
             if name == "web_search" || name == "web_fetch" {
-                self.record_findings(&name, output);
+                found = self.record_findings(&name, output);
             }
-            if let Some((icon, label, summary)) = phase_for_tool(&name, output) {
-                if let Some(phase) = self.phases.iter_mut().rev().find(|phase| {
-                    phase.icon == icon && phase.label == label && phase.status == "active"
-                }) {
-                    phase.summary = summary;
-                    phase.elapsed_s = elapsed_s(&self.started);
-                    phase.status = "done".to_string();
+            if let Some((_, _, summary)) = phase_for_tool(&name, output) {
+                // Close the phase THIS call opened — with searches in
+                // parallel the old «last active with the same icon» rule
+                // closed whichever finished last, not the one that was asked.
+                if let Some(index) = self.phase_of.remove(tool_id) {
+                    if let Some(phase) = self.phases.get_mut(index) {
+                        phase.summary = summary;
+                        phase.elapsed_s = elapsed_s(&self.started);
+                        phase.status = "done".to_string();
+                        phase.sources = found;
+                    }
                 }
             }
         }
@@ -736,18 +894,31 @@ impl RunTracker {
     /// snapshot, the citations in the report, and the stopping criterion. When
     /// they stay empty the whole run flies blind while looking perfectly
     /// healthy on screen — which is exactly what happened on 2026-08-23.
-    fn record_findings(&self, tool: &str, output: &str) {
+    ///
+    /// Returns the citation numbers this call produced, in order and without
+    /// repeats — a page the run already knew keeps its number and still
+    /// counts for this call.
+    fn record_findings(&self, tool: &str, output: &str) -> Vec<u64> {
         append_log(
             &self.run_dir,
             &web_log_entry(tool, None, None, output, true),
         );
+        let mut found: Vec<u64> = Vec::new();
         for (url, title) in citations_in_output(output) {
             // The path is where a fetched page was saved; a search hit has no
             // local copy, so it points at the source it came from.
-            if let Err(error) = register_evidence(&self.run_dir, &url, title.as_deref(), &url) {
-                tracing::warn!(error = %error, url = %url, "evidence registration failed");
+            match register_evidence(&self.run_dir, &url, title.as_deref(), &url) {
+                Ok(card) => {
+                    if !found.contains(&card.n) {
+                        found.push(card.n);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, url = %url, "evidence registration failed");
+                }
             }
         }
+        found
     }
 
     /// Gap-check trigger (spec §B9): a round of searches has completed since
@@ -870,6 +1041,41 @@ impl RunTracker {
     /// Streamed response text — the buffer is what the run ends with.
     pub fn on_chunk(&mut self, content: &str) {
         self.response_buf.push_str(content);
+        self.note_buf.push_str(content);
+    }
+
+    /// Streamed reasoning — the note's fallback when the model wrote no
+    /// visible text before a call. The tracker never received this before;
+    /// it stays out of the report's buffers on purpose.
+    pub fn on_thinking(&mut self, content: &str) {
+        self.thinking_buf.push_str(content);
+    }
+
+    /// A new generation started inside the turn. One that DISCARDS the
+    /// previous reply throws away what it was going to say — the note
+    /// buffers with it.
+    pub fn on_new_generation(&mut self, discards_previous: bool) {
+        if discards_previous {
+            self.note_buf.clear();
+            self.thinking_buf.clear();
+        }
+    }
+
+    /// The note for the phase that is opening: the visible text streamed
+    /// since the last phase took one, or — when the model wrote nothing
+    /// visible — the tail of its reasoning. Both buffers empty once used, so
+    /// of several calls in the same response only the first carries the note.
+    fn take_note(&mut self) -> Option<String> {
+        let note = if !self.note_buf.trim().is_empty() {
+            Some(cut_note(&self.note_buf, true))
+        } else if !self.thinking_buf.trim().is_empty() {
+            Some(cut_note(&self.thinking_buf, false))
+        } else {
+            None
+        };
+        self.note_buf.clear();
+        self.thinking_buf.clear();
+        note
     }
 
     /// One model response finished (more turns may follow) — snapshot it as
@@ -924,7 +1130,7 @@ impl RunTracker {
                 tracing::warn!(error = %error, "research plan.md write failed");
             }
         }
-        vec![self.card("done", |card| {
+        let events = vec![self.card("done", |card| {
             card.session_id = session_id.to_string();
             card.report_title = title;
             card.takeaway = takeaway;
@@ -932,7 +1138,23 @@ impl RunTracker {
             // back out of the chat transcript, which made the report's home
             // depend on a message still being on screen.
             card.report_markdown = (!report.is_empty()).then(|| report.clone());
-        })]
+        })];
+        // The finished card is persisted next to report.md — NOT in
+        // EPHEMERALS — so the run's journey (plan, phases with their notes,
+        // queries and citations) survives a reload like the report does.
+        if let Some(ServerMessage::ResearchCard(card)) = events.first() {
+            match serde_json::to_string_pretty(card) {
+                Ok(json) => {
+                    if let Err(error) = std::fs::write(self.run_dir.join(CARD_FILE), json) {
+                        tracing::warn!(error = %error, "research card.json write failed");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "research card.json serialization failed");
+                }
+            }
+        }
+        events
     }
 }
 
@@ -2168,5 +2390,305 @@ max_tool_calls = 7
         let plan = std::fs::read_to_string(dir.join(PLAN_FILE)).unwrap();
         assert!(plan.contains("Ángulo A"));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---- The journey fields: queries, sources, note (lote 241) ----
+
+    #[test]
+    fn parallel_searches_close_their_own_phase_not_the_last_one() {
+        // Two searches in flight at once used to close «the last active phase
+        // with the same icon»: the first to finish closed the OTHER one's
+        // phase, and the timeline crossed its wires.
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "alfa"}));
+        tracker.on_tool_request("t2", "web_search", &serde_json::json!({"query": "beta"}));
+
+        // t1 finishes FIRST — out of request order.
+        let events = tracker.on_tool_completed("t1", "# WebSearch\n\n1. A\n   URL: https://a.example\n");
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(card.phases[0].status, "done", "t1 closed its own phase");
+        assert!(
+            card.phases[0].summary.contains('A'),
+            "t1's summary landed on t1's phase: {:?}",
+            card.phases[0]
+        );
+        assert_eq!(
+            card.phases[1].status, "active",
+            "t2's phase is still open — it did not get closed by t1 finishing"
+        );
+
+        let events = tracker.on_tool_completed("t2", "# WebSearch\n\n1. B\n   URL: https://b.example\n");
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(card.phases[1].status, "done");
+        assert!(card.phases[1].summary.contains('B'));
+        assert_eq!(card.phases[0].queries, vec!["alfa".to_string()]);
+        assert_eq!(card.phases[1].queries, vec!["beta".to_string()]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_phase_carries_its_queries_and_the_citations_it_produced() {
+        let (mut tracker, dir, root) = tracker_with_run();
+        // The page is already known from an earlier call: its number still
+        // counts for THIS call.
+        register_evidence(&dir, "https://known.example", Some("Known"), "pages/1.md").unwrap();
+        tracker.on_tool_request(
+            "t1",
+            "web_search",
+            &serde_json::json!({"query": "una", "queries": ["dos", "tres"]}),
+        );
+        let events = tracker.on_tool_completed(
+            "t1",
+            "# WebSearch\n\n1. Known\n   URL: https://known.example\n\n2. New\n   URL: https://new.example\n\n3. Dup\n   URL: https://new.example\n",
+        );
+        let card = card_of(&events).expect("a running card");
+        let phase = &card.phases[0];
+        assert_eq!(
+            phase.queries,
+            vec!["una".to_string(), "dos".to_string(), "tres".to_string()]
+        );
+        assert_eq!(
+            phase.sources,
+            vec![1, 2],
+            "in order, without repeats, and the already-known page counts too: {:?}",
+            phase.sources
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_fetch_phase_carries_its_url() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_tool_request(
+            "t1",
+            "web_fetch",
+            &serde_json::json!({"url": "https://te.com/power-key.pdf"}),
+        );
+        let events = tracker.on_tool_completed("t1", "# WebFetch\n- URL: https://te.com/power-key.pdf\n");
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(
+            card.phases[0].queries,
+            vec!["https://te.com/power-key.pdf".to_string()]
+        );
+        assert_eq!(card.phases[0].sources, vec![1]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_note_is_the_visible_text_and_only_the_first_call_keeps_it() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_chunk("Voy a buscar las familias equivalentes. ");
+        tracker.on_thinking("razonamiento que no debe ganar");
+        tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        // The second request's own card already carries both phases.
+        let events = tracker.on_tool_request("t2", "web_search", &serde_json::json!({"query": "b"}));
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(
+            card.phases[0].note.as_deref(),
+            Some("Voy a buscar las familias equivalentes."),
+            "the visible text wins over the reasoning"
+        );
+        assert_eq!(
+            card.phases[1].note, None,
+            "several calls in the same response: only the first carries the note"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_note_falls_back_to_the_reasoning_when_nothing_visible_was_said() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_thinking("primero miro las fichas oficiales");
+        let events = tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(
+            card.phases[0].note.as_deref(),
+            Some("primero miro las fichas oficiales")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_discarded_generation_throws_the_accumulated_note_away() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_chunk("borrador que se descarta");
+        tracker.on_thinking("razonamiento descartado");
+        tracker.on_new_generation(true);
+        let events = tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(card.phases[0].note, None);
+
+        // A generation that does NOT discard keeps what was accumulated.
+        tracker.on_chunk("texto que sí cuenta");
+        tracker.on_new_generation(false);
+        let events = tracker.on_tool_request("t2", "web_search", &serde_json::json!({"query": "b"}));
+        let card = card_of(&events).expect("a running card");
+        assert_eq!(card.phases[1].note.as_deref(), Some("texto que sí cuenta"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_note_cut_counts_characters_and_never_splits_one() {
+        // 599 plain letters, then an accented one and an emoji sitting exactly
+        // on the 600-character cut. A byte-based cut panics or halves a
+        // character here; the note must stay whole characters.
+        let (mut tracker, _dir, root) = tracker_with_run();
+        let text = format!("{}é🙂{}", "a".repeat(599), "b".repeat(40));
+        tracker.on_chunk(&text);
+        let events = tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        let card = card_of(&events).expect("a running card");
+        let note = card.phases[0].note.clone().expect("a note");
+        assert!(
+            note.chars().count() <= 601,
+            "600 characters plus the ellipsis, counted as characters: {}",
+            note.chars().count()
+        );
+        assert!(note.ends_with('…'), "the cut is marked: {note:?}");
+        assert!(note.contains('é'), "the accent survived the cut");
+
+        // The reasoning note keeps the END, and also cuts on characters.
+        let (mut tracker2, _dir2, root2) = tracker_with_run();
+        let reasoning = format!("{} final con tildes y 🙂 emojis", "x".repeat(700));
+        tracker2.on_thinking(&reasoning);
+        let events = tracker2.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        let card = card_of(&events).expect("a running card");
+        let note = card.phases[0].note.clone().expect("a note");
+        assert!(note.starts_with('…'), "the reasoning keeps its tail: {note:?}");
+        assert!(note.contains("final con tildes"));
+        assert!(note.chars().count() <= 601);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&root2).ok();
+    }
+
+    #[test]
+    fn a_note_cut_lands_on_a_paragraph_break_or_a_space_when_it_can() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        // A paragraph break at character 580 of a 700-character text.
+        let text = format!("{}\n\n{}", "a".repeat(580), "b".repeat(120));
+        tracker.on_chunk(&text);
+        let events = tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        let card = card_of(&events).expect("a running card");
+        let note = card.phases[0].note.clone().expect("a note");
+        assert!(
+            note.ends_with('…') && !note.contains("bbb"),
+            "the cut landed on the paragraph break: {note:?}"
+        );
+        assert_eq!(note.chars().count(), 581, "580 letters plus the ellipsis");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_note_buffers_never_leak_into_the_report() {
+        // `response_buf`/`last_response` belong to the report; the note keeps
+        // its own buffers. Reasoning must never end up in report.md.
+        let (mut tracker, dir, root) = tracker_with_run();
+        tracker.on_thinking("razonamiento secreto");
+        tracker.on_chunk("Voy a buscar. ");
+        tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "a"}));
+        tracker.on_tool_completed("t1", "# WebSearch\n\n1. A\n   URL: https://a.example\n");
+        tracker.on_response_complete();
+        tracker.on_chunk("# Informe final\n\nContenido.\n");
+        tracker.on_done("sess-1");
+        let saved = std::fs::read_to_string(dir.join(REPORT_FILE)).unwrap();
+        assert!(saved.contains("Informe final"));
+        assert!(!saved.contains("razonamiento secreto"));
+        assert!(!saved.contains("Voy a buscar"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---- card.json: the journey survives a reload (lote 241) ----
+
+    #[test]
+    fn done_writes_card_json_and_it_survives_the_sweep() {
+        let (mut tracker, dir, root) = tracker_with_run();
+        tracker.on_chunk("Voy a mirar las fichas. ");
+        tracker.on_tool_request(
+            "t1",
+            "web_search",
+            &serde_json::json!({"query": "corriente por pin"}),
+        );
+        tracker.on_tool_completed("t1", "# WebSearch\n\n1. A\n   URL: https://a.example\n");
+        tracker.on_chunk("# Informe\n\nListo. [1]\n");
+        tracker.on_done("sess-1");
+
+        let card_path = dir.join(CARD_FILE);
+        assert!(card_path.is_file(), "the finished card is persisted");
+        // card.json is NOT ephemeral: the sweep spares it like report.md.
+        sweep(&root, 0);
+        assert!(card_path.is_file(), "card.json survives the sweep");
+        assert!(dir.join(REPORT_FILE).is_file());
+
+        let cards = saved_cards(&root, "sess-1");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].state, "done");
+        assert_eq!(cards[0].session_id, "sess-1");
+        assert!(cards[0]
+            .report_markdown
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Informe"));
+        assert_eq!(cards[0].phases[0].queries, vec!["corriente por pin".to_string()]);
+        assert_eq!(
+            cards[0].phases[0].note.as_deref(),
+            Some("Voy a mirar las fichas.")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn saved_cards_are_oldest_first_and_skip_a_broken_file() {
+        let root = temp_root();
+        let run_a = create_run(&root, "s").unwrap();
+        let run_b = create_run(&root, "s").unwrap();
+        let dir_a = run_dir(&root, "s", &run_a);
+        let dir_b = run_dir(&root, "s", &run_b);
+        let card = |title: &str| {
+            serde_json::json!({
+                "session_id": "s",
+                "state": "done",
+                "canvasRef": format!("research:{title}"),
+                "phases": [],
+                "stats": {"toolCalls": 1, "budget": 40, "sources": 0},
+                "reportTitle": title,
+            })
+        };
+        std::fs::write(dir_a.join(CARD_FILE), card("viejo").to_string()).unwrap();
+        std::fs::write(dir_b.join(CARD_FILE), card("nuevo").to_string()).unwrap();
+        // A broken card.json is skipped with a warning, not fatal.
+        let run_c = create_run(&root, "s").unwrap();
+        std::fs::write(run_dir(&root, "s", &run_c).join(CARD_FILE), "{not json").unwrap();
+
+        // Oldest first: make run_a's card unambiguously the older one.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir_a.join(CARD_FILE))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let cards = saved_cards(&root, "s");
+        assert_eq!(cards.len(), 2, "the broken file is skipped: {cards:?}");
+        assert_eq!(cards[0].report_title.as_deref(), Some("viejo"));
+        assert_eq!(cards[1].report_title.as_deref(), Some("nuevo"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_session_without_cards_lists_none() {
+        let root = temp_root();
+        assert!(saved_cards(&root, "nobody").is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_traversing_session_id_gets_no_cards_at_all() {
+        // The route's id comes from a client; it never becomes a path without
+        // the same gate `run_dir_for_client_ids` applies.
+        let root = Path::new("/tmp/blazer-sessions");
+        assert!(saved_cards_for_client(root, "../../etc").is_none());
+        assert!(saved_cards_for_client(root, "s1/nested").is_none());
+        assert!(saved_cards_for_client(root, "").is_none());
+        assert!(saved_cards_for_client(root, "s1").is_some());
     }
 }

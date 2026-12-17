@@ -67,6 +67,10 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   routing: 'Routing', // "Routing de Visión y OCR"
   canvas: 'Canvas', // "Canvas — editor en vivo con preview"
   canvasEmptyTitle: 'Canvas',
+  // «Plan» is a Spanish word spelled exactly like the English one — the
+  // research panel's Plan tab and the server's Plan phase label.
+  researchTabPlan: 'Plan',
+  researchPhasePlan: 'Plan',
   // A repo slug is an address, not prose: it is typed the same in both
   // languages (the field around it says "Repositorio"/"Repository"), and the
   // form is `owner/repo` because the server appends it to github.com.

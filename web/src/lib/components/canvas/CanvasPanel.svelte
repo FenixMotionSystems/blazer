@@ -11,6 +11,7 @@
   import CanvasHeader from './CanvasHeader.svelte';
   import CanvasEditor from './CanvasEditor.svelte';
   import CanvasPreview from './CanvasPreview.svelte';
+  import ResearchPanel from '$lib/components/research/ResearchPanel.svelte';
 
   let { canvas, isStreaming = false, onToggleView, onClose, onSelectCanvas, onCanvasEdited }: {
     canvas: CanvasState;
@@ -42,7 +43,10 @@
     return 'text/plain;charset=utf-8';
   }
 
-  let previewRef = $state<CanvasPreview | null>(null);
+  // Both preview components expose printPreview/scrollToSection: the PDF
+  // export and the section index keep working on the report when the
+  // document is a research run with its four views.
+  let previewRef = $state<CanvasPreview | ResearchPanel | null>(null);
   let activeSection = $state<string | null>(null);
 
   /** The index is worth its width only for a document with real structure and
@@ -171,14 +175,25 @@
       </nav>
     {/if}
     {#if canvas.viewMode === 'preview'}
-      <CanvasPreview
-        bind:this={previewRef}
-        content={current?.content ?? ''}
-        type={current?.type ?? 'html'}
-        language={current?.language}
-        {isStreaming}
-        onSectionChange={noteSection}
-      />
+      {#if current?.research}
+        <!-- A research document opens its four views (plan · reasoning ·
+             sources · report) instead of a single markdown stream. -->
+        <ResearchPanel
+          bind:this={previewRef}
+          snapshot={current}
+          {isStreaming}
+          onSectionChange={noteSection}
+        />
+      {:else}
+        <CanvasPreview
+          bind:this={previewRef}
+          content={current?.content ?? ''}
+          type={current?.type ?? 'html'}
+          language={current?.language}
+          {isStreaming}
+          onSectionChange={noteSection}
+        />
+      {/if}
     {:else}
       <CanvasEditor snapshot={current} {isStreaming} onEdited={onCanvasEdited} />
     {/if}

@@ -71,7 +71,16 @@ A sidebar and one pane.
   canvas or closes a modal, first thing first.
 - **The coder** tab is the autonomous lane: [`coder.md`](coder.md).
 - **The canvas** is the panel beside the conversation, for HTML, Markdown, code
-  and slides the agent writes.
+  and slides the agent writes. A deep-research document opens with four views —
+  **Plan · Reasoning · Sources · Report** — instead of one markdown stream: the
+  plan with its sub-question progress, the run's timeline (each phase with what
+  the model said before the call, what it searched and the citations it
+  produced), the source list, and the report. The section index and the exports
+  (PDF, Word, Markdown) keep working on the report. After a reload the finished
+  run's card is read back from `GET /api/research/{session_id}/cards` — the
+  `card.json` each run keeps beside its `report.md`, which survives the
+  retention sweep — and the report a chat message holds is matched to its card
+  to reopen the four views; with no card, the report opens alone, as before.
 - **Code blocks** of Python and JavaScript get a run button: JavaScript runs in a
   sandboxed iframe with no origin, Python in a Web Worker driving Pyodide, which
   ships with the app. **Escape** closes the panel and leaves the interpreter
