@@ -243,15 +243,73 @@
   const routeProvider = $derived(
     routeProviders.find((provider) => provider.id === routeProviderDraft) ?? null,
   );
-  const routeModels = $derived(routeProvider?.models ?? []);
+
+  /** The stored route's provider, in whatever state it is: the panel has to
+   *  name it even when it is not selectable (switched off, gone), because
+   *  that is the route the person is looking at. */
+  const storedProvider = $derived(
+    (conn.backend?.providers ?? []).find(
+      (provider) => provider.id === (conn.backend?.configuredDesignerProviderId ?? ''),
+    ) ?? null,
+  );
+
+  /** Why the stored route is not the pair that answers, in the person's
+   *  language; null when they agree or no route is stored («Automático»
+   *  already says what that means). The header shows the pair that answers;
+   *  this line says why it is not the one the fields show (lote 248). */
+  const routeGap = $derived.by((): string | null => {
+    const now = routeNow;
+    const storedId = conn.backend?.configuredDesignerProviderId ?? '';
+    if (!now || !storedId || now.providerId === storedId) return null;
+    if (!storedProvider) {
+      return copy.configDesignerRouteGapGone.replace('{provider}', storedId);
+    }
+    if (storedProvider.enabled === false) {
+      return copy.configDesignerRouteGapOff.replace('{provider}', storedProvider.label);
+    }
+    return copy.configDesignerRouteGapOther.replace('{provider}', storedProvider.label);
+  });
+
+  /** What the provider field shows when the draft is not one of the offered
+   *  rows: the stored route, named with the state it is in — never a blank
+   *  field that says nothing (lote 248). */
+  const routeProviderPlaceholder = $derived.by((): string => {
+    const draft = routeProviderDraft;
+    if (!draft || routeProviders.some((provider) => provider.id === draft)) return '';
+    const stored = (conn.backend?.providers ?? []).find((provider) => provider.id === draft);
+    if (!stored) return copy.configDesignerRouteStoredGone.replace('{provider}', draft);
+    if (stored.enabled === false) {
+      return copy.configDesignerRouteStoredOff.replace('{provider}', stored.label);
+    }
+    return stored.label;
+  });
+
+  /** The model field's rows: the provider's own model first (the route stores
+   *  no override then, and the field must not render blank), then its models. */
+  const routeModelOptions = $derived.by(() => {
+    const provider = routeProvider;
+    if (!provider) return [];
+    const own = provider.activeModel ?? provider.models[0] ?? '';
+    return [
+      { value: '', label: copy.configDesignerRouteOwnModel.replace('{model}', own) },
+      ...provider.models.map((model) => ({ value: model, label: model })),
+    ];
+  });
 
   // The drafts start from what routes.json says, like the Routing section's: a
   // change begins at the stored route, not at the fallback that happens to be
-  // answering. `updateBackendRoutes` refreshes `conn.backend`, so a save lands
-  // here and the fields follow the new route.
+  // answering. They follow the stored route when it CHANGES (a save lands
+  // here), not on every refresh of `conn.backend`: a background reload that
+  // carried the same route used to wipe a half-made choice (lote 248).
+  let lastSyncedRoute: string | null = null;
   $effect(() => {
-    routeProviderDraft = conn.backend?.configuredDesignerProviderId ?? '';
-    routeModelDraft = conn.backend?.configuredDesignerModel ?? '';
+    const providerId = conn.backend?.configuredDesignerProviderId ?? '';
+    const model = conn.backend?.configuredDesignerModel ?? '';
+    const pair = `${providerId}${model}`;
+    if (pair === lastSyncedRoute) return;
+    lastSyncedRoute = pair;
+    routeProviderDraft = providerId;
+    routeModelDraft = model;
   });
 
   function routeProviderPicked(id: string): void {
@@ -264,13 +322,34 @@
   async function applyRoute(): Promise<void> {
     routeBusy = true;
     routeMsg = null;
+    const pickedProvider = routeProviderDraft;
+    const pickedModel = pickedProvider ? routeModelDraft : '';
     try {
       await updateBackendRoutes({
-        designerProviderId: routeProviderDraft,
-        designerModel: routeProviderDraft ? routeModelDraft : '',
+        designerProviderId: pickedProvider,
+        designerModel: pickedModel,
       });
-      routeMsg = copy.configDesignerRouteSaved;
-      routeMsgKind = 'ok';
+      // The header says who answers NOW. If it is not the pair just picked,
+      // the save did not take: the message says so instead of claiming
+      // «the one you picked answers now» (lote 248).
+      const now = conn.backend?.routes?.designer ?? null;
+      const resolved = now ? `${now.providerLabel} · ${now.model}` : '';
+      if (!now) {
+        routeMsg = copy.configDesignerRouteSaved;
+        routeMsgKind = 'ok';
+      } else if (pickedProvider === '') {
+        routeMsg = copy.configDesignerRouteSavedAuto.replace('{resolved}', resolved);
+        routeMsgKind = 'ok';
+      } else if (
+        now.providerId === pickedProvider &&
+        (pickedModel === '' || now.model === pickedModel)
+      ) {
+        routeMsg = copy.configDesignerRouteSaved;
+        routeMsgKind = 'ok';
+      } else {
+        routeMsg = copy.configDesignerRouteSavedFallback.replace('{resolved}', resolved);
+        routeMsgKind = 'error';
+      }
     } catch (e) {
       routeMsg = copy.configDesignerRouteFailed.replace('{error}', String(e));
       routeMsgKind = 'error';
@@ -320,6 +399,9 @@
           <span class="route-k">{copy.configDesignerAnswersWith}</span>
           <span class="route-v">{routeNow.providerLabel} · {routeNow.model}</span>
         </div>
+        {#if routeGap}
+          <div class="route-gap">{routeGap}</div>
+        {/if}
         <div class="route-edit">
           <div class="route-field" data-route-provider>
             <Dropdown
@@ -331,13 +413,14 @@
                 })),
               ]}
               value={routeProviderDraft}
+              placeholder={routeProviderPlaceholder}
               onchange={routeProviderPicked}
             />
           </div>
-          {#if routeProviderDraft}
+          {#if routeProvider}
             <div class="route-field" data-route-model>
               <Dropdown
-                options={routeModels.map((model) => ({ value: model, label: model }))}
+                options={routeModelOptions}
                 value={routeModelDraft}
                 onchange={(value) => {
                   routeModelDraft = value;
@@ -583,6 +666,13 @@
   .route-v {
     font-weight: 600;
   }
+  /* Why the stored route is not the pair above: a warning, on its own line. */
+  .route-gap {
+    flex-basis: 100%;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--yellow, #fbbf24);
+  }
   .route-edit {
     display: flex;
     flex-wrap: wrap;
@@ -798,6 +888,12 @@
   @media (max-width: 900px) {
     .designer-backdrop {
       padding: 0;
+    }
+    /* Two 180px fields plus the button do not fit a phone: let the fields
+       share the row and shrink instead of stacking one per line. */
+    .route-field {
+      min-width: 0;
+      flex: 1 1 140px;
     }
     .designer-panel {
       height: 100vh;
