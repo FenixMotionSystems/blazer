@@ -10,7 +10,7 @@ import { app } from '$lib/stores/app.svelte';
 import { conn } from '$lib/stores/connection.svelte';
 import { modelUi } from '$lib/stores/modelSelection.svelte';
 import { modelPrefs } from '$lib/stores/modelFavorites.svelte';
-import { clearSelectedPair, selectedPair } from '$lib/stores/sessionModel.svelte';
+import { clearSelectedPair, selectedPair, selectPairForTurn } from '$lib/stores/sessionModel.svelte';
 import type { BackendState } from '$lib/types';
 
 function backend(): BackendState {
@@ -144,5 +144,39 @@ describe('un clic marca, un doble clic aplica', () => {
     expect(marked?.className).toContain('is-marked');
     expect(modalOpen()).toBe(true);
     expect(document.body.innerHTML).toContain('data-effort-for="mimo"');
+  });
+});
+
+// Lote 244 (captura 7): con «Qwen4 (con oído)» en vigor y qwen4-35b-a3b
+// marcado, las dos filas salían casi iguales — la en vigor llevaba un fondo de
+// acento parecido al de la seleccionada. Solo la marcada debe llevar el
+// resaltado; la en vigor se señala con una etiqueta discreta.
+describe('la fila en vigor no parece seleccionada', () => {
+  test('solo la marcada lleva la marca; la en vigor muestra «En uso»', () => {
+    selectPairForTurn({ providerId: 'local', model: 'ornith' }, null);
+    open();
+    // Al abrir, lo en vigor entra marcado: una sola fila con resaltado.
+    expect(row('ornith').className).toContain('is-marked');
+    expect(row('mimo').className).not.toContain('is-marked');
+
+    click(row('mimo'));
+    expect(row('mimo').className).toContain('is-marked');
+    expect(row('mimo').textContent).not.toContain('En uso');
+    // La que quedó en vigor pierde la marca y conserva solo su señal.
+    expect(row('ornith').className).not.toContain('is-marked');
+    expect(row('ornith').className).toContain('is-active');
+    expect(row('ornith').textContent).toContain('En uso');
+  });
+
+  test('la etiqueta de la fila en vigor sigue el idioma', () => {
+    selectPairForTurn({ providerId: 'local', model: 'ornith' }, null);
+    open();
+    click(row('mimo'));
+    expect(row('ornith').textContent).toContain('En uso');
+
+    app.locale = 'en';
+    flushSync();
+    expect(row('ornith').textContent).toContain('In use');
+    expect(row('ornith').textContent).not.toContain('En uso');
   });
 });
