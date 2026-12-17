@@ -22,7 +22,9 @@
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   const copy = $derived(copyFor(app.locale));
-  const providers = $derived(selectableProviders(conn.backend?.providers));
+  const providers = $derived(
+    selectableProviders(conn.backend?.providers).filter((entry) => entry.configured !== false),
+  );
   const rows = $derived(cardRows(providers));
   const bases = $derived(baseModelOptions(providers));
 
@@ -268,5 +270,5 @@
   .cards-lora input[type='checkbox'] { accent-color: var(--accent); }
   .cards-lora-name { font-family: var(--font-mono); overflow-wrap: anywhere; }
   .cards-lora-off { color: var(--yellow); white-space: nowrap; }
-  .cards-scale { width: 72px; flex: none; }
+  .cards-lora input.cards-scale { width: 72px; min-width: 0; flex: none; }
 </style>

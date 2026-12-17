@@ -746,6 +746,10 @@ pub struct ServerBackendProviderView {
     /// selector leaves them out rather than guess (lote 195).
     #[serde(default)]
     pub untyped_models: Vec<String>,
+    /// The cards among `models` (JSON key `modelVariants`): the same model
+    /// under a name of its own, which is what the pickers show.
+    #[serde(default)]
+    pub model_variants: BTreeMap<String, blazer_common::variants::ModelVariant>,
     /// True when the provider's ACTIVE model supports vision.
     #[serde(default)]
     pub vision_supported: bool,    /// True when ANY of the provider's models supports vision — used to filter the

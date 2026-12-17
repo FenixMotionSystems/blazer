@@ -114,7 +114,7 @@ are this browser's own say so below.
 | Integraciones | **Connectors** | Blazer's own connectors and the MCP servers, one switch each ([`built-in-connectors.md`](built-in-connectors.md)) |
 | Integraciones | **Permissions** | The permission mode of this chat, and your `deny` / `ask` / `allow` rules ([`permissions.md`](permissions.md)) |
 | Integraciones | **MCP** | The MCP servers: connect, disconnect, restart, sign in, remove, add, and the catalogue |
-| Modelos | **Providers** | The providers, their endpoints, their keys and their models, with a catalogue and **Añadir con ayuda** |
+| Modelos | **Providers** | The providers, their endpoints, their keys and their models, with a catalogue and **Añadir con ayuda**. **Fichas de modelo** offers one model under several names, each with its own text or LoRAs ([`providers.md`](providers.md#model-variants-modelvariants)) |
 | Modelos | **Routing** | The active provider and core model, the oracle, the `auto` mode's reviewer and its threshold, and the vision, OCR and title routes |
 | Modelos | **Deep Research** | The helper roles, the budgets, and how web results are filtered and read |
 | Modelos | **Capabilities** | What the server can do, the models each route resolved to, the web-search keys and the diagnostic |

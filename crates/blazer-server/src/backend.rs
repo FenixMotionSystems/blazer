@@ -2722,8 +2722,12 @@ impl BackendManager {
                     untyped_models,
                     context_size: runtime.config.context_size_for_active_model(),
                     flat_context_size: runtime.config.context_size,
-                    model_context_sizes: runtime.config.model_context_sizes.clone(),
-                    model_output_tokens: runtime.config.model_output_tokens.clone(),
+                    model_context_sizes: runtime
+                        .config
+                        .with_cards(&runtime.config.model_context_sizes),
+                    model_output_tokens: runtime
+                        .config
+                        .with_cards(&runtime.config.model_output_tokens),
                     model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
                     model_effort_values: effective_effort_ladders(
                         id,
@@ -2757,7 +2761,7 @@ impl BackendManager {
                         let model = runtime.config.model_name.clone().unwrap_or_default();
                         runtime
                             .config
-                            .model_context_sizes
+                            .with_cards(&runtime.config.model_context_sizes)
                             .get(&model)
                             .copied()
                             .filter(|v| *v > 0)
@@ -7827,6 +7831,42 @@ pub(crate) mod tests {
             .remove_model_variant("local", "qwen4+ficha")
             .await
             .is_err());
+
+        for path in [providers_path, auth_path, routes_path] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// The picker said nobody knew the window of a card whose model declares it:
+    /// the turns inherit it, and the list a surface reads did not.
+    #[tokio::test]
+    async fn a_card_is_listed_with_the_window_of_its_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-card-window.json");
+        let auth_path = unique_temp_path("auth-card-window.json");
+        let routes_path = unique_temp_path("routes-card-window.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut local = local_provider("Local", "propio+ficha");
+        local.models = vec!["propio".into()];
+        local.model_context_sizes = BTreeMap::from([("propio".to_string(), 65_536)]);
+        local.model_output_tokens = BTreeMap::from([("propio".to_string(), 4_096)]);
+        local.model_variants = serde_json::from_value(serde_json::json!({
+            "propio+ficha": { "model": "propio" }
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let snapshot = manager.snapshot().await.unwrap();
+        let view = local_view(&snapshot);
+        assert_eq!(view.model_context_sizes.get("propio+ficha"), Some(&65_536));
+        assert_eq!(view.model_output_tokens.get("propio+ficha"), Some(&4_096));
+        assert!(!view.context_is_default, "its model declares it");
 
         for path in [providers_path, auth_path, routes_path] {
             let _ = std::fs::remove_file(path);

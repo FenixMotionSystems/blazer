@@ -213,10 +213,12 @@ impl App {
                 // appears, and a table of the old length would read the new
                 // rows as unknown (lote 195).
                 let kinds = self.model_kinds_for(Some(provider_id.as_str()), &models);
+                let labels = self.catalog_model_labels(&models);
                 let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
                     return;
                 };
-                if modal.all_models == models {
+                // The same models with another name are news too.
+                if modal.all_models == models && modal.model_labels == labels {
                     return;
                 }
                 // What was under the cursor, by value: the list may have moved
@@ -228,7 +230,7 @@ impl App {
                     .and_then(|index| modal.all_models.get(*index))
                     .cloned();
                 modal.all_models = models.clone();
-                modal.model_labels = Self::catalog_model_labels(&models);
+                modal.model_labels = labels;
                 modal.model_kinds = kinds;
                 Self::refilter_model_picker(modal);
                 if let Some(model) = under_cursor {

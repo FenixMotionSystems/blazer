@@ -16,7 +16,6 @@
   import ConnectionSection from './sections/ConnectionSection.svelte';
   import ProvidersSection from './sections/ProvidersSection.svelte';
   import LocalSlotsSection from './sections/LocalSlotsSection.svelte';
-  import ModelCardsSection from './sections/ModelCardsSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import SectionBoundary from '$lib/components/ui/SectionBoundary.svelte';
   import { selectableProviders } from '$lib/providerEnabled';
@@ -543,7 +542,6 @@
 
     {#if activeSection === 'providers' && isServerMode}
       <ProvidersSection />
-      <ModelCardsSection />
       <!-- One panel per llama-server slots of THIS house: a provider that lives
            on this machine or on the local network, and that is switched on. A
            cloud endpoint's slots are not ours to place, and neither is an Ollama's. -->

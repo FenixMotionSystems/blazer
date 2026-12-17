@@ -23,6 +23,14 @@ const backend = {
         'qwen4+lora': { model: 'qwen4', label: 'Con LoRA', body: { lora: [{ id: 0, scale: 1 }] } },
       },
     },
+    {
+      id: 'catalogo',
+      label: 'Sin poner',
+      source: 'cloud',
+      configured: false,
+      models: ['otro-modelo'],
+      chatModels: ['otro-modelo'],
+    },
   ],
 } as unknown as BackendState;
 
@@ -99,6 +107,17 @@ describe('the cards of a model', () => {
     button('Guardar ficha').click();
     await settle();
     expect(sent[0].body).not.toHaveProperty('loras');
+  });
+
+  // The server also sends the ~200 providers of the catalogue nobody set up.
+  test('a new one only offers models of the providers that are set up', async () => {
+    button('Nueva ficha').click();
+    await settle();
+    (document.querySelector('.cards-form .field button') as HTMLButtonElement).click();
+    await settle();
+    const options = [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim());
+    expect(options).toHaveLength(1);
+    expect(options[0]).toContain('qwen4 · Casa');
   });
 
   test('a new one without a name or a model is not sent, and says why', async () => {

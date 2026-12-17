@@ -245,6 +245,7 @@
           modelCapabilities: provider.modelCapabilities,
           modelPricing: provider.modelPricing,
           modelTypes: provider.modelTypes,
+          modelVariants: provider.modelVariants,
           // 195: which ids nobody describes, so the row can say the type is a
           // guess instead of the picker trusting the name.
           untypedModels: provider.untypedModels,

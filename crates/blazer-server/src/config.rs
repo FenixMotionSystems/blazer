@@ -709,6 +709,18 @@ impl LlmConfig {
             .flatten()
     }
 
+    /// A per-model map with a line for every card too, so a surface that reads
+    /// the map finds under the card's name what the card inherits.
+    pub fn with_cards<T: Clone>(&self, values: &BTreeMap<String, T>) -> BTreeMap<String, T> {
+        let mut all = values.clone();
+        for id in self.model_variants.keys() {
+            if let Some(value) = self.model_value(values, id) {
+                all.entry(id.clone()).or_insert(value);
+            }
+        }
+        all
+    }
+
     pub fn context_size_for_active_model(&self) -> u32 {
         let Some(model) = self
             .model_name
