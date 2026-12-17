@@ -160,6 +160,8 @@ pub struct OptionValues {
     pub efforts: Vec<String>,
     pub aspect_ratios: Vec<String>,
     pub durations: Vec<String>,
+    /// What the model makes when the call does not say how long.
+    pub default_duration: Option<u32>,
     /// False when nothing could be read about the model.
     pub known: bool,
 }
@@ -305,7 +307,7 @@ impl GenerationProposal {
         let mut choices: Vec<ModelChoice> = Vec::new();
         for tier in tiers.tiers_for_kind(self.kind) {
             let target = catalog
-                .find(&tier.model)
+                .find_for(&tier.model, self.kind)
                 .map(|f| f.display_name.clone())
                 .unwrap_or_else(|| tier.model.clone());
             choices.push(ModelChoice {
@@ -329,7 +331,11 @@ impl GenerationProposal {
                 0,
                 ModelChoice {
                     value: self.model.clone(),
-                    label: self.model.clone(),
+                    // An alias («muse» for the video model) shows its model.
+                    label: catalog
+                        .find_for(&self.model, self.kind)
+                        .map(|f| f.display_name.clone())
+                        .unwrap_or_else(|| self.model.clone()),
                     enabled: can(&self.model),
                 },
             );
@@ -343,16 +349,18 @@ impl GenerationProposal {
             efforts: selectable(&options.efforts),
             aspect_ratios: selectable(&options.aspect_ratios),
             durations: selectable(&options.durations),
+            default_duration: options.default_duration,
             known: options.known,
         }
     }
 
-    /// Seconds to price: the one asked for, else the model's first listed one.
+    /// Seconds to price: the one asked for, else the model's own default, else
+    /// its first listed one.
     fn priced_duration(&self, values: &OptionValues) -> Option<u32> {
         if self.kind != GenerationKind::Video {
             return None;
         }
-        self.duration_secs.or_else(|| {
+        self.duration_secs.or(values.default_duration).or_else(|| {
             values
                 .durations
                 .first()
@@ -639,7 +647,7 @@ mod tests {
     fn a_tier_name_resolves_to_its_model_and_the_endpoint_for_the_operation() {
         let proposal = GenerationProposal::from_args(GenerationKind::Image, &image_call()).unwrap();
         let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
-        assert_eq!(resolved.endpoint, "meta/muse-image/text-to-image");
+        assert_eq!(resolved.endpoint, "meta/muse-image-2");
         assert_eq!(resolved.provider, GenerationProvider::Fal);
         assert!(resolved
             .tier_label
@@ -668,6 +676,31 @@ mod tests {
             "tiers show the model behind them: {}",
             choices[0].label
         );
+    }
+
+    #[test]
+    fn muse_asked_for_a_video_shows_its_model_its_length_and_its_price() {
+        let _guard = crate::generation::pricing::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let call = json!({"prompt": "p", "output_path": "o.mp4", "model": "muse", "first_frame": "f.png"});
+        let mut proposal = GenerationProposal::from_args(GenerationKind::Video, &call).unwrap();
+        let choices = proposal.model_choices(&tiers(), &catalog());
+        assert_eq!(choices[0].label, "Muse Video 2");
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let values = proposal.option_values(&resolved);
+        assert_eq!(values.durations.first().map(String::as_str), Some("4"));
+        assert_eq!(values.durations.last().map(String::as_str), Some("30"));
+        let rate = crate::generation::pricing::parse_fal_pricing(&json!({"prices": [
+            {"endpoint_id": "meta/muse-video-2/image-to-video", "unit_price": 0.04, "unit": "seconds"}
+        ]}));
+        crate::generation::pricing::seed_fal_prices_for_tests(&rate);
+        let by_default = proposal.estimate(&resolved).unwrap().usd;
+        assert!((by_default - 0.20).abs() < 1e-9, "5 s unless told: {by_default}");
+        proposal.duration_secs = Some(4);
+        let asked = proposal.estimate(&resolved).unwrap().usd;
+        assert!((asked - 0.16).abs() < 1e-9, "{asked}");
+        forget_fal_prices();
     }
 
     #[test]
@@ -751,7 +784,7 @@ mod tests {
         );
         // Seed the cache the way a fetch does.
         let rate = crate::generation::pricing::parse_fal_pricing(&json!({"prices": [
-            {"endpoint_id": "meta/muse-image/text-to-image", "unit_price": 0.011, "unit": "image"}
+            {"endpoint_id": "meta/muse-image-2", "unit_price": 0.011, "unit": "image"}
         ]}));
         assert_eq!(rate.len(), 1);
         crate::generation::pricing::seed_fal_prices_for_tests(&rate);

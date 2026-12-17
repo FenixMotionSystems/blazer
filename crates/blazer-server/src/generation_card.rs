@@ -483,7 +483,7 @@ mod tests {
             "nothing fetched yet: the card must not invent a figure"
         );
         let rate = parse_fal_pricing(&json!({"prices": [
-            {"endpoint_id": "meta/muse-image/text-to-image", "unit_price": 0.011, "unit": "image"}
+            {"endpoint_id": "meta/muse-image-2", "unit_price": 0.011, "unit": "image"}
         ]}));
         seed_fal_prices_for_tests(&rate);
         let price = known_price(&proposal, &resolved).expect("a figure now");

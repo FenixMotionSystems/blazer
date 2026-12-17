@@ -103,11 +103,11 @@ mod tests {
             .expect("muse is baked");
         let value = family_json(&family);
         assert_eq!(value["id"], "muse");
-        assert_eq!(value["displayName"], "Muse Image");
+        assert_eq!(value["displayName"], "Muse Image 2");
         assert_eq!(value["kind"], "image");
         assert_eq!(value["operations"], json!(["t2i", "edit"]));
         assert_eq!(
-            value["endpoints"]["t2i"], "meta/muse-image/text-to-image",
+            value["endpoints"]["t2i"], "meta/muse-image-2",
             "the section can show which endpoint does each operation"
         );
     }

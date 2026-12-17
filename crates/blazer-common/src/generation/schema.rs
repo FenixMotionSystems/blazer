@@ -18,6 +18,11 @@ pub struct FalPropertyInfo {
     pub enum_values: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<serde_json::Value>,
+    /// The bounds of a number that has no list of values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<f64>,
     #[serde(default)]
     pub required: bool,
 }
@@ -234,6 +239,16 @@ impl FalSchemaReader {
                                 .find(|t| *t != "null")
                         })
                         .map(|s| s.to_string());
+                    // Like the type, the bounds can sit inside an `anyOf`.
+                    let bound = |name: &str| {
+                        prop_val.get(name).and_then(|v| v.as_f64()).or_else(|| {
+                            prop_val
+                                .get("anyOf")
+                                .and_then(|v| v.as_array())?
+                                .iter()
+                                .find_map(|alt| alt.get(name).and_then(|v| v.as_f64()))
+                        })
+                    };
                     let default_val = prop_val.get("default").cloned();
                     let is_req = required_list.iter().any(|r| r == prop_name);
 
@@ -279,6 +294,8 @@ impl FalSchemaReader {
                             type_name: prop_type,
                             enum_values: enum_vals,
                             default_value: default_val,
+                            minimum: bound("minimum"),
+                            maximum: bound("maximum"),
                             required: is_req,
                         },
                     );

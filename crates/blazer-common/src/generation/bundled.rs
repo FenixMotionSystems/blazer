@@ -6,8 +6,8 @@
 //! not cost a schema download on every first call. Unknown endpoints still go
 //! through `FalSchemaReader` (fetched and cached).
 //!
-//! The GPT Image 2.6 files were fetched from fal on 2026-11-14; the rest on
-//! 2026-10-02. A test checks every catalog endpoint is here.
+//! The Muse files were fetched from fal on 2026-12-17, the GPT Image 2.6 ones
+//! on 2026-11-14 and the rest on 2026-10-02. A test checks every catalog endpoint is here.
 
 macro_rules! bundled {
     ($($endpoint:literal => $file:literal),* $(,)?) => {
@@ -26,8 +26,12 @@ macro_rules! bundled {
 }
 
 bundled! {
-    "meta/muse-image/text-to-image" => "meta__muse-image__text-to-image.json",
-    "meta/muse-image/edit" => "meta__muse-image__edit.json",
+    "meta/muse-image-2" => "meta__muse-image-2.json",
+    "meta/muse-image-2/edit" => "meta__muse-image-2__edit.json",
+    "meta/muse-video-2/text-to-video" => "meta__muse-video-2__text-to-video.json",
+    "meta/muse-video-2/image-to-video" => "meta__muse-video-2__image-to-video.json",
+    "meta/muse-video-2/reference-to-video" => "meta__muse-video-2__reference-to-video.json",
+    "meta/muse-video-2/video-to-video" => "meta__muse-video-2__video-to-video.json",
     "openai/gpt-image-2.6/flare/text-to-image" => "openai__gpt-image-2.6__flare__text-to-image.json",
     "openai/gpt-image-2.6/flare/edit" => "openai__gpt-image-2.6__flare__edit.json",
     "openai/gpt-image-2.6/sunburst/text-to-image" => "openai__gpt-image-2.6__sunburst__text-to-image.json",
@@ -140,7 +144,7 @@ mod tests {
     fn muse_has_no_effort_and_flare_does() {
         // Checked against fal's schemas (2.6 on 2026-11-14): Muse takes no
         // quality at all, so its tier has no effort to set.
-        let muse = bundled_parsed("meta/muse-image/text-to-image").unwrap();
+        let muse = bundled_parsed("meta/muse-image-2").unwrap();
         assert!(!muse.properties.contains_key("quality"));
         let flare = bundled_parsed("openai/gpt-image-2.6/flare/text-to-image").unwrap();
         assert_eq!(

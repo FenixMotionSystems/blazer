@@ -1,7 +1,7 @@
 //! Named model families, and which endpoint does each operation.
 //!
-//! On fal every operation is its own endpoint (`meta/muse-image/text-to-image`
-//! creates, `meta/muse-image/edit` edits), and a short name like "muse" names
+//! On fal every operation is its own endpoint (`meta/muse-image-2` creates,
+//! `meta/muse-image-2/edit` edits), and a short name like "muse" names
 //! the model, not an endpoint. A family maps each operation it can do to the
 //! endpoint that does it.
 //!
@@ -153,7 +153,8 @@ fn fal_family(
 
 impl GenerationCatalog {
     /// The families Blazer knows by name. Endpoints checked against fal's
-    /// published schemas on 2026-11-14 (GPT Image 2.6) and 2026-10-02 (the rest).
+    /// published schemas on 2026-12-17 (Muse), 2026-11-14 (GPT Image 2.6) and
+    /// 2026-10-02 (the rest).
     pub fn baked() -> Self {
         use GenerationKind::{Image, Video};
         use GenerationOperation::*;
@@ -161,13 +162,13 @@ impl GenerationCatalog {
             families: vec![
                 fal_family(
                     "muse",
-                    "Muse Image",
+                    "Muse Image 2",
                     Image,
                     &[
-                        (CreateImage, "meta/muse-image/text-to-image"),
-                        (EditImage, "meta/muse-image/edit"),
+                        (CreateImage, "meta/muse-image-2"),
+                        (EditImage, "meta/muse-image-2/edit"),
                     ],
-                    &["muse-image"],
+                    &["muse-image", "muse-image-2"],
                 ),
                 fal_family(
                     "flare",
@@ -195,6 +196,20 @@ impl GenerationCatalog {
                     &["gpt-image-sunburst"],
                 )
                 .with_quality_prices(&[("high", 0.053)]),
+                // «muse» alone reaches this one when a video is asked for: see
+                // `find_for`.
+                fal_family(
+                    "muse-video",
+                    "Muse Video 2",
+                    Video,
+                    &[
+                        (TextToVideo, "meta/muse-video-2/text-to-video"),
+                        (ImageToVideo, "meta/muse-video-2/image-to-video"),
+                        (ReferenceToVideo, "meta/muse-video-2/reference-to-video"),
+                        (EditVideo, "meta/muse-video-2/video-to-video"),
+                    ],
+                    &["muse", "muse-video-2"],
+                ),
                 fal_family(
                     "seedance",
                     "Seedance 2.0",
@@ -369,6 +384,13 @@ impl GenerationCatalog {
         self.families.iter().find(|f| f.matches(query))
     }
 
+    /// Like `find`, among the families of one kind: a maker can have an image
+    /// model and a video model under one name («muse»), and what is being made
+    /// says which one is meant.
+    pub fn find_for(&self, query: &str, kind: GenerationKind) -> Option<&ModelFamily> {
+        self.families_for(kind).find(|f| f.matches(query))
+    }
+
     pub fn families_for(&self, kind: GenerationKind) -> impl Iterator<Item = &ModelFamily> {
         self.families.iter().filter(move |f| f.kind == kind)
     }
@@ -393,7 +415,7 @@ impl GenerationCatalog {
             });
         }
         let bare = q.strip_prefix("fal:").unwrap_or(q);
-        if let Some(family) = self.find(bare) {
+        if let Some(family) = self.find_for(bare, op.kind()).or_else(|| self.find(bare)) {
             if family.kind != op.kind() {
                 return Err(format!(
                     "{} es un modelo de {}, no de {}",
@@ -607,11 +629,28 @@ mod tests {
         let catalog = GenerationCatalog::baked();
         assert_eq!(
             catalog.resolve("muse", CreateImage).unwrap().target,
-            "meta/muse-image/text-to-image"
+            "meta/muse-image-2"
         );
         assert_eq!(
             catalog.resolve("Muse", EditImage).unwrap().target,
-            "meta/muse-image/edit"
+            "meta/muse-image-2/edit"
+        );
+        // One name, two models: what is being made says which.
+        assert_eq!(
+            catalog.resolve("muse", TextToVideo).unwrap().target,
+            "meta/muse-video-2/text-to-video"
+        );
+        assert_eq!(
+            catalog.resolve("muse-video", EditVideo).unwrap().target,
+            "meta/muse-video-2/video-to-video"
+        );
+        // The first Muse Image still runs for whoever asks for it by its id.
+        assert_eq!(
+            catalog
+                .resolve("meta/muse-image/text-to-image", CreateImage)
+                .unwrap()
+                .target,
+            "meta/muse-image/text-to-image"
         );
         assert_eq!(
             catalog.resolve("seedance", ImageToVideo).unwrap().target,
@@ -626,7 +665,7 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("Imagen a vídeo"), "{error}");
         let error = GenerationCatalog::baked()
-            .resolve("muse", TextToVideo)
+            .resolve("flare", TextToVideo)
             .unwrap_err();
         assert!(error.contains("imagen"), "{error}");
     }

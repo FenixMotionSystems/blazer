@@ -1742,7 +1742,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         pricing::forget_fal_prices();
         let url = pretend_fal_pricing(
-            r#"{"prices":[{"endpoint_id":"meta/muse-image/text-to-image","unit_price":0.01,"unit":"images","currency":"USD"}],"next_cursor":null,"has_more":false}"#,
+            r#"{"prices":[{"endpoint_id":"meta/muse-image-2","unit_price":0.01,"unit":"images","currency":"USD"}],"next_cursor":null,"has_more":false}"#,
         );
         std::env::set_var("BLAZER_FAL_PRICING_URL", &url);
         std::env::set_var("FAL_KEY", "test-key-not-real");
@@ -1780,7 +1780,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         pricing::forget_fal_prices();
         let rates = pretend_fal_pricing(
-            r#"{"prices":[{"endpoint_id":"meta/muse-image/text-to-image","unit_price":0.02,"unit":"megapixels","currency":"USD"}]}"#,
+            r#"{"prices":[{"endpoint_id":"meta/muse-image-2","unit_price":0.02,"unit":"megapixels","currency":"USD"}]}"#,
         );
         let average = pretend_fal_pricing(
             r#"{"estimate_type":"historical_api_price","total_cost":0.0412,"currency":"USD"}"#,

@@ -108,12 +108,12 @@ fn default_image_tiers() -> Vec<GenerationTierConfig> {
     ]
 }
 
-/// Video candidates named: Wan, Seedance and MiniMax H3. For video the
-/// effort is the resolution.
+/// Muse Video for cost (2026-12-17: under half of Wan's price per minute),
+/// Seedance and MiniMax H3. For video the effort is the resolution.
 fn default_video_tiers() -> Vec<GenerationTierConfig> {
     use GenerationTierId::*;
     vec![
-        GenerationTierConfig::new(Cost, GenerationProvider::Fal, "wan", Some("720p")),
+        GenerationTierConfig::new(Cost, GenerationProvider::Fal, "muse-video", Some("720p")),
         GenerationTierConfig::new(Speed, GenerationProvider::Fal, "seedance", Some("720p")),
         GenerationTierConfig::new(Quality, GenerationProvider::Fal, "h3", Some("1080p")),
     ]
