@@ -175,6 +175,124 @@ fn parse_bare_function_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<Tool
     calls
 }
 
+/// The next `tool_call>`-style mark with no `<` in front of its name: the
+/// shape a reply is left in when the model eats the opening angle bracket.
+/// Returns the mark's byte position and length.
+fn find_bare_mark(text: &str) -> Option<(usize, usize)> {
+    TOOL_TAG_NAMES
+        .iter()
+        .filter_map(|name| {
+            let needle = format!("{name}>");
+            text.find(&needle).map(|at| (at, needle.len()))
+        })
+        .min_by_key(|(at, _)| *at)
+}
+
+/// A call whose opening tag lost its `<`. Mistral eats part of the marker
+/// (17-12-2026, mistral-5-flash): the reply arrives as `tool_call>{"name": …}`
+/// with `finish_reason: "tool_calls"`, no well-formed tag anywhere, and the
+/// turn ended as if the model had finished. The net reads the mark as a call
+/// only when every guard holds, so prose that merely shows the format is
+/// never executed:
+///
+///   - the mark sits at a line start or glued directly to the punctuation
+///     before it — a mark separated by a space or inside a word
+///     (`get_tool_call>`) is prose mentioning the mark, never a call;
+///   - it is outside any code fence;
+///   - the JSON that follows is one complete, valid object naming a tool
+///     offered this turn;
+///   - nothing but whitespace and an optional close tag follows it: the mark
+///     is the last thing the model wrote, which is what separates a call it
+///     finished emitting from prose that goes on discussing the format.
+///
+/// Each accepted mark comes back as (start, end, call), from the mark through
+/// its JSON object and any close tag. `strip_tool_markup` cuts exactly these
+/// spans, so the text a person sees never keeps the remainder of a call that
+/// ran.
+fn headless_call_spans(
+    text: &str,
+    allowed_tools: &[ToolType],
+) -> Vec<(usize, usize, ToolCallRequest)> {
+    let mut candidates: Vec<(usize, usize, ToolCallRequest)> = Vec::new();
+    let mut from = 0;
+    while let Some((rel, mark_len)) = find_bare_mark(&text[from..]) {
+        let at = from + rel;
+        from = at + mark_len;
+        // An odd number of ``` before the mark puts it inside a code fence.
+        if text[..at].matches("```").count() % 2 == 1 {
+            continue;
+        }
+        // Position: a line start (leading whitespace allowed) or a mark
+        // glued directly to the punctuation before it. A mark separated by
+        // a space is how prose MENTIONS the mark — `the tool_call>{…}` is
+        // the model showing the format, never a call.
+        let before = &text[..at];
+        let trimmed_before = before.trim_end_matches([' ', '\t']);
+        let line_start = trimmed_before.is_empty() || trimmed_before.ends_with('\n');
+        let glued = !line_start
+            && before.len() == trimmed_before.len()
+            && trimmed_before
+                .chars()
+                .next_back()
+                .is_some_and(|prev| !prev.is_alphanumeric() && prev != '_' && prev != '<');
+        if !line_start && !glued {
+            continue;
+        }
+        let after = &text[at + mark_len..];
+        let payload = after.trim_start();
+        if !payload.starts_with('{') {
+            continue;
+        }
+        let lead = after.len() - payload.len();
+        let Some(json_end) = skip_json_value(payload, 0) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload[..json_end]) else {
+            continue;
+        };
+        let Some((name, args)) = name_and_arguments(&value) else {
+            continue;
+        };
+        let call = resolve_call(name, args, allowed_tools);
+        if call.name == INVALID_TOOL_NAME {
+            // Not a tool this turn offers: prose showing the format.
+            continue;
+        }
+        // The span runs through the JSON and an optional close tag.
+        let json_abs_end = at + mark_len + lead + json_end;
+        let mut span_end = json_abs_end;
+        let rest = text[json_abs_end..].trim_start();
+        for name in TOOL_TAG_NAMES {
+            if let Some(after_close) = rest.strip_prefix(&format!("</{name}>")) {
+                span_end = text.len() - after_close.len();
+                break;
+            }
+        }
+        candidates.push((at, span_end, call));
+    }
+    // A candidate is a call only when nothing but whitespace separates it
+    // from the end of the reply or from the next accepted call: prose that
+    // goes on after the mark is discussing the format, not calling.
+    let mut accepted: Vec<(usize, usize, ToolCallRequest)> = Vec::new();
+    let mut tail = text.len();
+    for (at, span_end, call) in candidates.into_iter().rev() {
+        if span_end <= tail && text[span_end..tail].trim().is_empty() {
+            tail = at;
+            accepted.push((at, span_end, call));
+        }
+    }
+    accepted.reverse();
+    accepted
+}
+
+/// The calls the headless-mark net reads in `text`, in order.
+fn parse_headless_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
+    headless_call_spans(text, allowed_tools)
+        .into_iter()
+        .map(|(_, _, call)| call)
+        .collect()
+}
+
 /// Does this unterminated payload still look like the beginning of a tool
 /// call? A JSON object/array (possibly cut mid-way) or one of the XML function
 /// shapes: those are truncated calls and the fallback keeps them. Anything
@@ -209,6 +327,13 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
         let bare = parse_bare_function_calls(text, allowed_tools);
         if !bare.is_empty() {
             return bare;
+        }
+        // Safety net for a mark that lost its `<` (Mistral, 17-12-2026): with
+        // no well-formed tag anywhere in the reply, a `tool_call>{…}` at a
+        // line start or glued to the end of the prose is read as a call.
+        let headless = parse_headless_calls(text, allowed_tools);
+        if !headless.is_empty() {
+            return headless;
         }
     }
     let mut calls = Vec::new();
@@ -615,7 +740,8 @@ fn find_next_tool_close(text: &str) -> Option<(usize, usize)> {
 /// Cut every span of `text` that [`parse_tool_calls`] would read as tool
 /// markup: each opening tag, in whatever wrapper the model wore it, through the
 /// end of its close tag — plus the tags left over when a model wrote a close
-/// with no block before it.
+/// with no block before it, and the headless marks the safety net reads
+/// (under the same allowlist, so a mark the parser left as prose stays).
 ///
 /// It exists for the canonical rebuild of a persisted reply. Rebuilding the
 /// text from the calls the parser understood and then keeping the model's own
@@ -625,7 +751,7 @@ fn find_next_tool_close(text: &str) -> Option<(usize, usize)> {
 /// Fence bookkeeping mirrors `parse_tool_calls` exactly: a tag inside a ````
 /// block is the model explaining the format, which the parser never acts on, so
 /// it is prose and stays.
-pub(crate) fn strip_tool_markup(text: &str) -> String {
+pub(crate) fn strip_tool_markup(text: &str, allowed_tools: &[ToolType]) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
     let mut in_fence = false;
@@ -696,6 +822,19 @@ pub(crate) fn strip_tool_markup(text: &str) -> String {
     // A DSML block is markup of the same kind: the parser reads it, so the
     // rebuild must not keep it next to the calls it produced.
     spans.extend(dsml_spans(text));
+    // The headless-mark net, under exactly the gate the parser applies: it
+    // runs only when no DSML block, no well-formed open tag and no bare
+    // `<function=…>` call owns the reply first.
+    if parse_dsml_calls(text, allowed_tools).is_empty()
+        && find_next_tool_open(text).is_none()
+        && parse_bare_function_calls(text, allowed_tools).is_empty()
+    {
+        spans.extend(
+            headless_call_spans(text, allowed_tools)
+                .into_iter()
+                .map(|(at, end, _)| (at, end)),
+        );
+    }
     if spans.is_empty() {
         return text.to_string();
     }
@@ -2184,6 +2323,90 @@ mod tests {
         assert_eq!(calls[0].name, "read_file");
     }
 
+    // Mistral eats the `<` of the opening tag (17-12-2026, mistral-5-flash):
+    // the reply arrives as `tool_call>{…}` with finish_reason "tool_calls",
+    // no well-formed tag anywhere, and the turn ended as if the model had
+    // finished. The safety net reads the mark as a call — under the guards
+    // that keep prose showing the format from ever executing.
+    #[test]
+    fn a_call_whose_open_tag_lost_its_angle_bracket_is_read_at_a_line_start() {
+        let text = r#"Voy a mirar el fichero.
+tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+    }
+
+    #[test]
+    fn a_headless_mark_glued_to_the_end_of_the_prose_is_read() {
+        // Glued means glued: no space between the prose and the mark. A
+        // space separates prose that MENTIONS the mark from a call.
+        let text = r#"Voy a mirar el fichero.tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+    }
+
+    #[test]
+    fn a_headless_mark_separated_by_a_space_is_prose_not_a_call() {
+        let text = r#"Voy a mirar el fichero. tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn a_headless_mark_whose_close_tag_survived_is_read() {
+        let text = r#"Voy a mirar.
+tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}</tool_call>"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn a_headless_mark_inside_a_code_fence_is_not_executed() {
+        let text = "El formato es:\n```\ntool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n```\n";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert!(
+            calls.is_empty(),
+            "fenced example must not be executed: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn prose_that_goes_on_after_the_mark_is_not_a_call() {
+        // The mark mid-sentence with prose after it is the model showing the
+        // format, not calling a tool.
+        let text = r#"Escribe tool_call>{"name": "bash", "arguments": {"command": "ls"}} y pulsa enter."#;
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn a_headless_mark_naming_a_tool_not_offered_is_left_as_text() {
+        let text = r#"Voy a borrar todo.
+tool_call>{"name": "delete_everything", "arguments": {}}"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn a_headless_mark_with_broken_json_is_left_as_text() {
+        let text = "Nota.\ntool_call>{\"name\": \"read_file\", ";
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
+    #[test]
+    fn a_word_ending_in_the_mark_is_not_a_call() {
+        // `get_tool_call>` is prose about an identifier, never a call.
+        let text = r#"Mira get_tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+
     // Hardening: even outside any fence, a parsed call whose name isn't
     // among the tools actually offered this turn must be dropped rather
     // than executed. This guards against the model inventing a tool name
@@ -2339,31 +2562,38 @@ mod tests {
         let block = json_block(r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#);
         // A block, with the prose either side of it, is one span.
         assert_eq!(
-            strip_tool_markup(&format!("antes {block} despues")).as_str(),
+            strip_tool_markup(&format!("antes {block} despues"), &[ToolType::ReadFile]).as_str(),
             "antes  despues"
         );
         // Two blocks: the prose between them is prose and stays.
-        assert_eq!(strip_tool_markup(&format!("{block}y{block}")).as_str(), "y");
+        assert_eq!(
+            strip_tool_markup(&format!("{block}y{block}"), &[ToolType::ReadFile]).as_str(),
+            "y"
+        );
         // A wrapper the parser tolerates is markup too, wrapper included.
         let json = r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#;
         assert_eq!(
-            strip_tool_markup(&format!("<|tool_call>{json}</|tool_call>")).as_str(),
+            strip_tool_markup(
+                &format!("<|tool_call>{json}</|tool_call|>"),
+                &[ToolType::ReadFile],
+            )
+            .as_str(),
             ""
         );
         // An unterminated block swallows the rest: past the tag there is only
         // payload, which is the truncated call the parser falls back to.
         assert_eq!(
-            strip_tool_markup(&format!("antes <tool_call>{json}")).as_str(),
+            strip_tool_markup(&format!("antes <tool_call>{json}"), &[ToolType::ReadFile]).as_str(),
             "antes "
         );
         // A lone closing tag has no block, and would reparse as one.
         assert_eq!(
-            strip_tool_markup("antes</tool_call>despues").as_str(),
+            strip_tool_markup("antes</tool_call>despues", &[ToolType::ReadFile]).as_str(),
             "antesdespues"
         );
         // Nothing tag-shaped: the text is handed back untouched.
         let prose = "una respuesta normal, sin nada que quitar";
-        assert_eq!(strip_tool_markup(prose), prose);
+        assert_eq!(strip_tool_markup(prose, &[ToolType::ReadFile]), prose);
     }
 
     /// The fence rule is what keeps an EXPLANATION of the format readable once
@@ -2375,9 +2605,33 @@ mod tests {
         let example = format!("```\n{block}\n```\n");
         let text = format!("El formato es:\n{example}{block}");
         assert_eq!(
-            strip_tool_markup(&text).as_str(),
+            strip_tool_markup(&text, &[ToolType::ReadFile]).as_str(),
             format!("El formato es:\n{example}").as_str()
         );
+    }
+
+    /// The headless-mark net and the strip must agree: what the parser reads
+    /// as a call is cut from the text, and what it leaves as prose stays.
+    #[test]
+    fn strip_tool_markup_cuts_a_headless_call_the_parser_read() {
+        let text = r#"Voy a mirar.
+tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}"#;
+        assert_eq!(
+            strip_tool_markup(text, &[ToolType::ReadFile]).as_str(),
+            "Voy a mirar.\n",
+            "the remainder of a call that ran must not stay visible"
+        );
+        // A mark the parser does not read (the tool is not offered this
+        // turn) is prose and stays visible.
+        let not_offered = r#"Voy a borrar.
+tool_call>{"name": "delete_everything", "arguments": {}}"#;
+        assert_eq!(
+            strip_tool_markup(not_offered, &[ToolType::ReadFile]).as_str(),
+            not_offered
+        );
+        // A fenced example is prose and stays, exactly as with real tags.
+        let fenced = "El formato es:\n```\ntool_call>{\"name\": \"bash\"}\n```\n";
+        assert_eq!(strip_tool_markup(fenced, ToolType::all()).as_str(), fenced);
     }
 
     fn json_block(json: &str) -> String {
@@ -2503,7 +2757,10 @@ mod tests {
         );
         // And the prose is NOT swallowed: the strip keeps it and only cuts
         // the stray tag.
-        assert_eq!(strip_tool_markup(&text).as_str(), format!("antes {prose}"));
+        assert_eq!(
+            strip_tool_markup(&text, &[ToolType::Bash]).as_str(),
+            format!("antes {prose}")
+        );
     }
 
     /// The real call that comes after the stray open still runs: the false
@@ -2517,7 +2774,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "bash");
         assert_eq!(
-            strip_tool_markup(&text).as_str(),
+            strip_tool_markup(&text, &[ToolType::Bash]).as_str(),
             "antes prosa accidental  despues"
         );
     }
@@ -2915,7 +3172,7 @@ mod dsml_tests {
         let text = format!("antes {} después", the_sighting());
         let calls = parse_tool_calls(&text, &[ToolType::WriteFile, ToolType::Bash]);
         assert_eq!(calls.len(), 2);
-        let stripped = strip_tool_markup(&text);
+        let stripped = strip_tool_markup(&text, &[ToolType::WriteFile, ToolType::Bash]);
         assert_eq!(stripped, "antes  después");
     }
 }

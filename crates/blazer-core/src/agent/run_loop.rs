@@ -2697,7 +2697,7 @@ impl Agent {
                     // Text mode is where the model's own markup can be wrong
                     // (a doubly-opened tag parses fine), and whatever is
                     // persisted here is what the next request sends back.
-                    canonical_text_response(&spoken, &tool_calls)
+                    canonical_text_response(&spoken, &tool_calls, &self.callable_tools)
                 } else {
                     spoken.clone()
                 };

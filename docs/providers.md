@@ -285,6 +285,13 @@ accepts (`architecture.input_modalities` — `text`, `image`, `audio`, `video`) 
 what it can do (`supported_parameters` — `tools`, `reasoning`). OpenRouter is the
 one that says all of it; the rest say the ids and little else.
 
+Mistral's own `/v1/models` speaks a different vocabulary, and it is read too:
+`capabilities.function_calling` marks a model as tool-calling, `capabilities.vision`
+as taking `text` and `image`, `capabilities.reasoning` as reasoning, and
+`max_context_length` as its window. OpenRouter's words win when both are present,
+and a `capabilities` that is not an object of booleans (llama.cpp sends a list of
+words) declares nothing and never breaks the list.
+
 Both surfaces read that answer and keep it:
 
 - the **server** writes it into the provider's live configuration when it

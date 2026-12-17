@@ -3427,6 +3427,18 @@ pub struct OpenAiCompatModelEntry {
     /// `reasoning`…). Its presence is what makes an absent `tools` a «no».
     #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
+    /// Mistral: what the model can do (`function_calling`, `vision`,
+    /// `reasoning`…), as an object of booleans. Read as a raw value on
+    /// purpose: llama.cpp sends `capabilities` as a LIST of words and other
+    /// servers send who-knows-what, and a strict type would fail the whole
+    /// list over one foreign entry. A shape this code does not know simply
+    /// declares nothing.
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
+    /// Mistral: the model's context window. OpenRouter calls the same number
+    /// `context_length`, which wins when both are present.
+    #[serde(default)]
+    pub max_context_length: Option<u64>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -3460,9 +3472,10 @@ pub struct ModelListing {
 /// every surface stores it in.
 ///
 /// The translation from the endpoint's own words (`architecture.input_modalities`,
-/// `supported_parameters`) to the facts a picker and a turn read happens HERE,
-/// once: the server writes these maps into its `LlmConfig`, the TUI writes them
-/// into `[connection]`, and neither re-decides what `video` or `tools` mean.
+/// `supported_parameters`, Mistral's `capabilities`) to the facts a picker and
+/// a turn read happens HERE, once: the server writes these maps into its
+/// `LlmConfig`, the TUI writes them into `[connection]`, and neither re-decides
+/// what `video` or `tools` mean.
 /// A model newer than the baked catalogue (a `:free` variant, a release from
 /// this morning) was described by nobody until this existed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3561,7 +3574,7 @@ pub async fn fetch_openai_compat_models_with_context(
 
 /// Everything a `/models` answer says: ids, windows, and what each model
 /// declares it takes and supports (OpenRouter's `architecture` and
-/// `supported_parameters`).
+/// `supported_parameters`, Mistral's `capabilities` and `max_context_length`).
 pub async fn fetch_openai_compat_model_listing(config: &ProviderConfig) -> Result<ModelListing> {
     fetch_models_inner(config).await
 }
@@ -3620,8 +3633,8 @@ async fn fetch_models_inner(config: &ProviderConfig) -> Result<ModelListing> {
 }
 
 /// The ids a `/models` answer lists, and the window it declares for each one
-/// that says: `data[].context_length` (OpenRouter) or `models[].context_window`
-/// (the ChatGPT subscription).
+/// that says: `data[].context_length` (OpenRouter), `data[].max_context_length`
+/// (Mistral) or `models[].context_window` (the ChatGPT subscription).
 fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
     let mut models = Vec::new();
     let mut contexts = std::collections::BTreeMap::new();
@@ -3633,12 +3646,13 @@ fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
         }
         if let Some(window) = entry
             .context_length
+            .or(entry.max_context_length)
             .and_then(|size| u32::try_from(size).ok())
             .filter(|size| *size > 0)
         {
             contexts.insert(id.clone(), window);
         }
-        let (input_modalities, output_modalities) = entry
+        let (architecture_inputs, output_modalities) = entry
             .architecture
             .map(|architecture| {
                 (
@@ -3653,11 +3667,29 @@ fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
                 .as_ref()
                 .map(|list| list.iter().any(|parameter| parameter == name))
         };
+        // Mistral's own words, read only where OpenRouter's are silent: what
+        // `supported_parameters` or `architecture` say mandates when present.
+        // Anything that is not an object of booleans declares nothing.
+        let capability = |name: &str| {
+            entry
+                .capabilities
+                .as_ref()
+                .and_then(|value| value.as_object())
+                .and_then(|object| object.get(name))
+                .and_then(|value| value.as_bool())
+        };
+        let input_modalities = architecture_inputs.or_else(|| match capability("vision") {
+            Some(true) => Some(vec!["text".to_string(), "image".to_string()]),
+            Some(false) => Some(vec!["text".to_string()]),
+            None => None,
+        });
         let model = DeclaredModel {
             input_modalities,
             output_modalities,
-            tool_call: has("tools"),
-            reasoning: has("reasoning").map(|yes| yes || has("reasoning_effort") == Some(true)),
+            tool_call: has("tools").or_else(|| capability("function_calling")),
+            reasoning: has("reasoning")
+                .map(|yes| yes || has("reasoning_effort") == Some(true))
+                .or_else(|| capability("reasoning")),
         };
         if model != DeclaredModel::default() {
             declared.insert(id.clone(), model);
@@ -10539,6 +10571,118 @@ mod native_tool_tests {
         assert!(
             !listing.declared.contains_key("no/architecture"),
             "nothing declared, nothing kept"
+        );
+    }
+
+    #[test]
+    fn mistral_declares_its_capabilities_per_model() {
+        // Mistral's own /v1/models (example JSON, not a live call): each model
+        // carries `capabilities` and `max_context_length`. mistral-5-flash
+        // (17-12-2026) was unknown to the catalogue, so Blazer talked to it in
+        // text mode and the turn ended as if the model had finished when it
+        // tried to call a tool.
+        let body = serde_json::json!({"data": [
+            {"id": "mistral-5-flash", "object": "model", "created": 1767225600,
+             "owned_by": "mistralai", "max_context_length": 262144,
+             "capabilities": {"completion_chat": true, "completion_fim": false,
+                              "function_calling": true, "vision": true,
+                              "classification": false, "moderation": false}},
+            {"id": "magistral-reasoning", "max_context_length": 131072,
+             "capabilities": {"completion_chat": true, "function_calling": true,
+                              "vision": false, "reasoning": true}},
+            {"id": "bare/model"},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let listing = model_listing(parsed);
+
+        assert_eq!(listing.models.len(), 3, "the whole list survives");
+        assert_eq!(listing.contexts.get("mistral-5-flash"), Some(&262_144));
+        assert_eq!(listing.contexts.get("magistral-reasoning"), Some(&131_072));
+
+        let flash = &listing.declared["mistral-5-flash"];
+        assert_eq!(
+            flash.tool_call,
+            Some(true),
+            "function_calling means native tool calling"
+        );
+        assert_eq!(
+            flash.input_modalities.as_deref(),
+            Some(&["text", "image"].map(String::from)[..]),
+            "vision means it takes text and image"
+        );
+        assert_eq!(flash.reasoning, None, "nothing declared about reasoning");
+
+        let reasoning = &listing.declared["magistral-reasoning"];
+        assert_eq!(reasoning.reasoning, Some(true), "reasoning when declared");
+        assert_eq!(
+            reasoning.input_modalities.as_deref(),
+            Some(&["text"].map(String::from)[..]),
+            "vision: false declares a text-only model"
+        );
+
+        assert!(
+            !listing.declared.contains_key("bare/model"),
+            "nothing declared, nothing kept"
+        );
+    }
+
+    #[test]
+    fn a_foreign_capabilities_shape_never_breaks_the_whole_list() {
+        // llama.cpp sends `capabilities` as a LIST of words next to its
+        // OpenAI `data`; other servers send who-knows-what. Read leniently: a
+        // shape this code does not know declares nothing, and one foreign
+        // entry never fails the list.
+        let body = serde_json::json!({"data": [
+            {"id": "ornith-1.5-35b", "capabilities": ["completion", "multimodal"]},
+            {"id": "weird/model", "capabilities": "chat"},
+            {"id": "num/model", "capabilities": 42},
+            {"id": "ok/model", "capabilities": {"function_calling": true}},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let listing = model_listing(parsed);
+
+        assert_eq!(listing.models.len(), 4, "no entry may fail the list");
+        assert!(!listing.declared.contains_key("ornith-1.5-35b"));
+        assert!(!listing.declared.contains_key("weird/model"));
+        assert!(!listing.declared.contains_key("num/model"));
+        assert_eq!(listing.declared["ok/model"].tool_call, Some(true));
+    }
+
+    #[test]
+    fn openrouters_own_words_beat_mistral_capabilities() {
+        // `supported_parameters` and `architecture` mandate when they speak:
+        // an entry carrying both vocabularies is read by OpenRouter's words.
+        let body = serde_json::json!({"data": [
+            {"id": "both/model", "context_length": 12345, "max_context_length": 999999,
+             "architecture": {"input_modalities": ["text"]},
+             "supported_parameters": ["max_tokens"],
+             "capabilities": {"function_calling": true, "vision": true, "reasoning": true}},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let listing = model_listing(parsed);
+
+        let both = &listing.declared["both/model"];
+        assert_eq!(
+            both.tool_call,
+            Some(false),
+            "a parameter list without tools says no"
+        );
+        assert_eq!(both.reasoning, Some(false));
+        assert_eq!(
+            both.input_modalities.as_deref(),
+            Some(&["text"].map(String::from)[..]),
+            "architecture beats capabilities.vision"
+        );
+        assert_eq!(
+            listing.contexts.get("both/model"),
+            Some(&12_345),
+            "context_length beats max_context_length"
         );
     }
 

@@ -628,11 +628,12 @@ pub(super) fn repair_native_pairs(
 pub(super) fn canonical_text_response(
     spoken: &str,
     calls: &[crate::tools::parser::ToolCallRequest],
+    allowed_tools: &[crate::tools::ToolType],
 ) -> String {
     if calls.is_empty() {
         return spoken.to_string();
     }
-    let mut rendered = crate::tools::parser::strip_tool_markup(spoken);
+    let mut rendered = crate::tools::parser::strip_tool_markup(spoken, allowed_tools);
     // A call that could not be read stays out: written back as the model's own
     // call, its broken fragment came back escaped and was copied one level
     // deeper each round. Its result already quotes the fragment, once.
@@ -1223,7 +1224,7 @@ mod tests {
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, crate::tools::parser::INVALID_TOOL_NAME);
-        let canonical = canonical_text_response(spoken, &calls);
+        let canonical = canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]);
         assert!(!canonical.contains("__invalid_tool_call"), "{canonical}");
         assert!(!canonical.contains("function="), "{canonical}");
         assert!(canonical.starts_with("Leo los documentos."), "{canonical}");
@@ -1235,7 +1236,7 @@ mod tests {
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 1);
         assert_eq!(
-            canonical_text_response(spoken, &calls),
+            canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]),
             "Lo miro.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
         );
     }
@@ -1246,7 +1247,7 @@ mod tests {
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 1);
         assert_eq!(
-            canonical_text_response(spoken, &calls),
+            canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]),
             "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
         );
     }
@@ -1255,7 +1256,7 @@ mod tests {
     fn canonical_text_response_keeps_the_prose_written_before_the_call() {
         let spoken = "Primero reviso el índice.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
         let calls = bash_calls(spoken);
-        let canonical = canonical_text_response(spoken, &calls);
+        let canonical = canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]);
         assert!(
             canonical.starts_with("Primero reviso el índice.\n"),
             "prose survives: {canonical:?}"
@@ -1268,7 +1269,7 @@ mod tests {
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 2);
         assert_eq!(
-            canonical_text_response(spoken, &calls),
+            canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]),
             "ahora el otro<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call><tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"pwd\"}}</tool_call>"
         );
     }
@@ -1278,7 +1279,7 @@ mod tests {
     #[test]
     fn canonical_text_response_leaves_a_callless_reply_alone() {
         let spoken = "No hace falta ninguna herramienta.";
-        assert_eq!(canonical_text_response(spoken, &[]), spoken);
+        assert_eq!(canonical_text_response(spoken, &[], &[crate::tools::ToolType::Bash]), spoken);
     }
 
     /// A lone opening tag is what the model degenerated into: the parser reads
@@ -1289,7 +1290,7 @@ mod tests {
             "Listo<tool_call><tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}";
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 1);
-        let canonical = canonical_text_response(spoken, &calls);
+        let canonical = canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]);
         assert_eq!(canonical.matches("<tool_call>").count(), 1, "{canonical:?}");
         assert_reparses_to(&canonical, &calls);
     }
@@ -1302,7 +1303,7 @@ mod tests {
         let spoken = "<｜DSML｜tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</｜DSML｜tool_call>";
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 1, "the parser accepts the wrapper");
-        let canonical = canonical_text_response(spoken, &calls);
+        let canonical = canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]);
         assert_eq!(
             canonical,
             "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
@@ -1317,10 +1318,27 @@ mod tests {
         let spoken = "El formato es:\n```\n<tool_call>{\"name\": \"bash\"}</tool_call>\n```\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
         let calls = bash_calls(spoken);
         assert_eq!(calls.len(), 1);
-        let canonical = canonical_text_response(spoken, &calls);
+        let canonical = canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]);
         assert!(
             canonical.contains("```\n<tool_call>{\"name\": \"bash\"}</tool_call>\n```"),
             "the example survives: {canonical:?}"
+        );
+        assert_reparses_to(&canonical, &calls);
+    }
+
+    /// Mistral ate the `<` of the opening tag (17-12-2026, mistral-5-flash):
+    /// the call ran through the safety net, and the canonical text must not
+    /// keep the headless remainder next to the rendered block — persisted and
+    /// re-sent, it would reparse into a SECOND call of the same tool.
+    #[test]
+    fn canonical_text_response_rewrites_a_headless_call() {
+        let spoken = "Lo miro.\ntool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1, "the safety net reads the mark: {calls:?}");
+        let canonical = canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]);
+        assert_eq!(
+            canonical,
+            "Lo miro.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
         );
         assert_reparses_to(&canonical, &calls);
     }
@@ -1336,7 +1354,10 @@ mod tests {
         ] {
             let calls = bash_calls(spoken);
             assert!(!calls.is_empty(), "test input must parse: {spoken:?}");
-            assert_reparses_to(&canonical_text_response(spoken, &calls), &calls);
+            assert_reparses_to(
+                &canonical_text_response(spoken, &calls, &[crate::tools::ToolType::Bash]),
+                &calls,
+            );
         }
     }
 
