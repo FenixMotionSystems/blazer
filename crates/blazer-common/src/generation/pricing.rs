@@ -97,6 +97,17 @@ pub fn forget_fal_prices() {
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Forget the rates of these endpoints only: a refreshed model is asked for
+/// again, the others keep theirs.
+pub fn forget_fal_prices_for<'a>(endpoints: impl IntoIterator<Item = &'a String>) {
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_mut() {
+        for endpoint in endpoints {
+            cache.remove(endpoint);
+        }
+    }
+}
+
 /// Ask fal for the rates of `endpoints` (up to 50 per call) and remember them.
 /// `base` is for tests and mirrors.
 pub async fn fetch_fal_prices(

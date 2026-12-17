@@ -277,8 +277,8 @@ pub async fn add_fal_model_at(
     // pricing the endpoint with the rate fal published before, which is the one
     // reason somebody refreshes. One line, at the one place every import goes
     // through — the web's endpoint, `import_fal_model` and the designer's save
-    // (lote 135d).
-    crate::generation::pricing::forget_fal_prices();
+    // (lote 135d). Only this model's rates: the others stay priced (18-12).
+    crate::generation::pricing::forget_fal_prices_for(described.family.endpoints.values());
     Ok(described.family)
 }
 
@@ -795,6 +795,49 @@ mod tests {
             crate::generation::pricing::cached_fal_price(endpoint),
             None,
             "the import asks fal again instead of trusting the old rate"
+        );
+    }
+
+    /// 18-12: the import wiped EVERY cached rate, so refreshing one model made
+    /// the card forget the price of all the others until fal was asked again
+    /// (and the tests that read a seeded rate failed whenever an import test
+    /// ran beside them). Only the imported model's endpoints are forgotten.
+    #[tokio::test]
+    async fn importing_a_model_keeps_the_price_of_the_others() {
+        // The pricing tests empty the whole cache; this one must not run
+        // beside them.
+        let _guard = crate::generation::pricing::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let endpoint = "microsoft/mai-image-2.7/text-to-image";
+        let other = "test-only/untouched-by-imports/text-to-image";
+        let base = fake_fal(vec![(
+            endpoint,
+            include_str!(
+                "../../fixtures/fal_schemas/openai__gpt-image-2.6__flare__text-to-image.json"
+            ),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        crate::generation::pricing::seed_fal_prices_for_tests(&std::collections::BTreeMap::from(
+            [(
+                other.to_string(),
+                crate::generation::pricing::FalPrice {
+                    unit_price: 0.01,
+                    unit: "image".to_string(),
+                    currency: "USD".to_string(),
+                },
+            )],
+        ));
+
+        add_fal_model_at(&base, &path, "microsoft/mai-image-2.7")
+            .await
+            .expect("the model is added");
+
+        assert!(
+            crate::generation::pricing::cached_fal_price(other).is_some(),
+            "importing one model must not forget the price of another"
         );
     }
 
