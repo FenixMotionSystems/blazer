@@ -508,6 +508,10 @@ What a variant is and is not:
   be removed until they are, and the provider's active model cannot be one that
   is being removed. Elsewhere the block is written by hand or by the
   configurator agent.
+- **What a preset can do may differ from its model.** Its own entry in
+  `modelOverrides` (**Settings → Routing → Model data**) is a change over the
+  model's: with `audio` off on the model and on in the preset, only the preset
+  offers the microphone.
 
 ### Slots, and what switching models costs
 

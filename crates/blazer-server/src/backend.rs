@@ -117,8 +117,15 @@ fn fill_metadata_gaps_indexed(
 /// Put the user's hand-written values on top of whatever the catalogue filled.
 /// Runs after both gap-fill passes, so a manual value always wins; a field the
 /// override leaves unset keeps the catalogue's value.
+///
+/// The cards go last: what is written for one is a change over its model, which
+/// has to be settled by then.
 fn apply_model_overrides(config: &mut LlmConfig) {
-    for (model, over) in &config.model_overrides {
+    let (cards, models): (Vec<_>, Vec<_>) = config
+        .model_overrides
+        .iter()
+        .partition(|(model, _)| config.model_variants.contains_key(*model));
+    for (model, over) in models.into_iter().chain(cards) {
         if let Some(value) = over.context_size {
             config.model_context_sizes.insert(model.clone(), value);
         }
@@ -126,9 +133,12 @@ fn apply_model_overrides(config: &mut LlmConfig) {
             config.model_output_tokens.insert(model.clone(), value);
         }
         if let Some(inputs) = &over.inputs {
+            // A card starts from its model's list every time, never from the one
+            // it was left with: the endpoint only ever speaks of the model.
+            let base = blazer_common::variants::base_model(&config.model_variants, model);
             let mut list = config
                 .model_input_modalities
-                .get(model)
+                .get(base)
                 .cloned()
                 .unwrap_or_default();
             for (name, selected) in [
@@ -4644,7 +4654,13 @@ impl BackendManager {
 
         persist_provider_config(&provider_id, &config)?;
         blazer_common::ledger::forget_prices();
-        let runtime = Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        let mut runtime =
+            Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        // What the endpoint said about the model went with the rest above, and
+        // no catalogue knows it: it is the only one saying that it hears.
+        if let Some(learned) = self.learned.read().await.get(&provider_id) {
+            learned.apply(&provider_id, &mut runtime.config);
+        }
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.clone(), runtime);
@@ -4860,6 +4876,8 @@ fn models_after_refresh(config: &LlmConfig, fetched: Vec<String>) -> Vec<String>
         .model_overrides
         .keys()
         .chain(config.manual_models.iter())
+        // Without its model a card makes the whole file unreadable.
+        .chain(config.model_variants.values().map(|card| &card.model))
     {
         if !models.iter().any(|model| same_model(model, pinned)) {
             models.push(pinned.clone());
@@ -7871,6 +7889,66 @@ pub(crate) mod tests {
         for path in [providers_path, auth_path, routes_path] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// One model, two cards of it, and only one of them hears: what a person
+    /// writes for a card is a change over its model, not a list from nothing —
+    /// saying «audio» on it used to cost it the images.
+    #[test]
+    fn what_is_written_for_a_card_goes_on_top_of_its_model() {
+        let mut config = local_provider("Local", "qwen4");
+        config.model_input_modalities = BTreeMap::from([(
+            "qwen4".to_string(),
+            vec!["text".to_string(), "image".to_string(), "audio".to_string()],
+        )]);
+        // The card sorts before its model, so the order of the map is no help.
+        config.model_variants = serde_json::from_value(serde_json::json!({
+            "oido": { "model": "qwen4" },
+            "qwen4+breve": { "model": "qwen4" }
+        }))
+        .unwrap();
+        let audio = |hears: bool| -> blazer_common::llm::ModelOverride {
+            serde_json::from_value(serde_json::json!({ "inputs": { "audio": hears } })).unwrap()
+        };
+        config.model_overrides = BTreeMap::from([
+            ("qwen4".to_string(), audio(false)),
+            ("oido".to_string(), audio(true)),
+        ]);
+
+        apply_model_overrides(&mut config);
+
+        let caps = config.model_capabilities();
+        let has = |model: &str, what: &str| caps[model].iter().any(|cap| cap == what);
+        assert!(!has("qwen4", "audio"));
+        assert!(!has("qwen4+breve", "audio"), "it inherits its model's answer");
+        assert!(has("oido", "audio"));
+        assert!(has("oido", "vision"), "and keeps what its model sees");
+
+        // It is put on top again every time the endpoint says something new,
+        // and a card follows its model there too.
+        config.model_input_modalities.insert(
+            "qwen4".to_string(),
+            vec!["text".to_string(), "audio".to_string(), "video".to_string()],
+        );
+        apply_model_overrides(&mut config);
+        assert!(config.model_capabilities()["oido"].contains(&"video".to_string()));
+    }
+
+    /// A cloud provider that stops listing a model takes it off the list, but
+    /// not from under a card: the file would be refused at the next start.
+    #[test]
+    fn a_refresh_keeps_the_model_behind_a_card() {
+        let mut config = local_provider("Nube", "nuevo");
+        config.source = ProviderSource::Cloud;
+        config.models = vec!["viejo".into(), "otro".into()];
+        config.model_variants = serde_json::from_value(serde_json::json!({
+            "viejo+breve": { "model": "viejo" }
+        }))
+        .unwrap();
+        assert_eq!(
+            models_after_refresh(&config, vec!["nuevo".into()]),
+            ["nuevo".to_string(), "viejo".to_string()]
+        );
     }
 
     /// `remove-model` on a card removes the card: forgetting only its name left
@@ -11157,6 +11235,21 @@ pub(crate) mod tests {
                 handle.config.audio_supported_for_active_model(),
             )
         };
+        assert_eq!(hears().await, ("Ears".to_string(), true));
+
+        // «Datos del modelo» rebuilds the model from nothing too: writing its
+        // window there must not make it deaf.
+        manager
+            .set_model_metadata(SetModelMetadataRequest {
+                provider_id: "ears".into(),
+                model: "ear-a".into(),
+                r#override: blazer_common::llm::ModelOverride {
+                    context_size: Some(8_192),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
         assert_eq!(hears().await, ("Ears".to_string(), true));
 
         write_providers_file(&providers_path, entry(&url, "Ears by hand"));
