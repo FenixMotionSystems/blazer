@@ -1662,6 +1662,43 @@ mod tests {
         }
     }
 
+    /// Lote 244, live 2026-12-17: the test above held the server's half of the
+    /// promise while the core's half filtered the paid tools back out of the
+    /// turn's allowlist, so every call to generate_image was dropped before
+    /// the gate could raise the card (server log: «native tool call
+    /// 'generate_image' not in prompt allowlist — dropped», and the turn ended
+    /// with no card). The manifest this file writes must survive the core's
+    /// own filter intact; this test walks the same path the turn does, from
+    /// this file's list to the allowlist the agent runs with.
+    #[test]
+    fn the_web_chat_manifest_survives_the_cores_own_allowlist() {
+        let available = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            true,
+            true,
+            true,
+            &[],
+            false,
+        );
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": available },
+        });
+        let prompt_tools = blazer_core::tools::system_prompt::prompt_tools_from_host_manifest(
+            Some(&manifest.to_string()),
+            blazer_core::tools::SessionTools::CLOSED,
+        );
+        for paid in ["generate_image", "generate_video"] {
+            let tool = blazer_common::ToolType::from_name(paid).expect("a real tool");
+            assert!(
+                prompt_tools.contains(&tool),
+                "{paid} is in the server's web-chat manifest but not in the turn's allowlist: every call to it is dropped before the card can ask"
+            );
+        }
+    }
+
     fn tool_ids(
         surface: ClientSurface,
         workload: PromptWorkload,
