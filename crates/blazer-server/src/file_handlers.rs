@@ -159,6 +159,41 @@ pub(crate) struct GeneratedMediaQuery {
     path: Option<String>,
 }
 
+/// Where a generation's bytes live: the session's own folders first and, when
+/// the session runs in a runner workspace (the web chat), that workspace too —
+/// its volume is shared into this container at the same path, so the file the
+/// turn wrote is reachable here as well (lote 250). The workspace id never
+/// comes from the client: it is the session's own binding, and the name is
+/// checked inside it exactly as in the session's folders.
+pub(crate) fn resolve_generated_media(
+    worktrees_dir: &std::path::Path,
+    session_id: &str,
+    project: Option<&str>,
+    relative: &str,
+    runner_workspaces_root: &std::path::Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    match crate::files::resolve_session_media(worktrees_dir, session_id, project, relative) {
+        Ok(path) => Ok(path),
+        Err(local_error) => {
+            let Some(binding) = crate::runner::get_binding(worktrees_dir, session_id) else {
+                return Err(local_error);
+            };
+            for workspace_id in [&binding.active, &binding.home] {
+                let id = workspace_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if let Ok(path) =
+                    crate::files::resolve_runner_media(runner_workspaces_root, id, relative)
+                {
+                    return Ok(path);
+                }
+            }
+            Err(local_error)
+        }
+    }
+}
+
 /// The picture, video or sound a turn produced (lote 165).
 ///
 /// Until now the web had no way to read it: the tool wrote the file and its
@@ -182,11 +217,12 @@ pub(crate) async fn generated_media_handler(
         )
             .into_response();
     };
-    let path = match crate::files::resolve_session_media(
+    let path = match resolve_generated_media(
         &worktrees_dir,
         session_id.trim(),
         project.as_deref(),
         relative,
+        &crate::runner::shared_workspaces_root(),
     ) {
         Ok(path) => path,
         Err(error) => {
@@ -939,5 +975,109 @@ mod tests {
         .await
         .into_response();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Lote 250: the web chat's turn writes in the runner's workspace (a
+    /// volume shared into this container at the same path), so when the
+    /// session's own folders have no such file the media route looks in the
+    /// workspace the session is bound to — and nowhere else.
+    #[test]
+    fn media_resolution_falls_back_to_the_sessions_bound_runner_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktrees = dir.path().join("worktrees");
+        let runner_root = dir.path().join("workspaces");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        std::fs::write(
+            worktrees.join("runner-session-bindings.json"),
+            r#"{"chat-1": {"home": "ws-1", "active": "ws-1"}}"#,
+        )
+        .unwrap();
+        let media = runner_root.join("ws-1").join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("fenix.png"), b"png").unwrap();
+        // Another workspace's file must never be served to this session.
+        let other = runner_root.join("ws-2");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secreto.png"), b"png").unwrap();
+
+        let found =
+            resolve_generated_media(&worktrees, "chat-1", None, "media/fenix.png", &runner_root)
+                .expect("the picture in the session's own runner workspace");
+        assert_eq!(found.file_name().unwrap(), "fenix.png");
+
+        // A session with no binding gets nothing from the runner root.
+        assert!(
+            resolve_generated_media(&worktrees, "chat-2", None, "media/fenix.png", &runner_root)
+                .is_err()
+        );
+        // The name may not climb into another workspace, relative or absolute.
+        assert!(
+            resolve_generated_media(&worktrees, "chat-1", None, "../ws-2/secreto.png", &runner_root)
+                .is_err()
+        );
+        assert!(resolve_generated_media(
+            &worktrees,
+            "chat-1",
+            None,
+            other.join("secreto.png").to_str().unwrap(),
+            &runner_root,
+        )
+        .is_err());
+    }
+
+    /// The session's own folders come first: a name that resolves in both
+    /// places is the session folder's file, not the runner's.
+    #[test]
+    fn media_resolution_prefers_the_sessions_own_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktrees = dir.path().join("worktrees");
+        let runner_root = dir.path().join("workspaces");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        std::fs::write(
+            worktrees.join("runner-session-bindings.json"),
+            r#"{"chat-1": {"home": "ws-1", "active": "ws-1"}}"#,
+        )
+        .unwrap();
+        let local = crate::files::session_workspace_dir(&worktrees, "chat-1").join("assets");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("fenix.png"), b"local").unwrap();
+        let media = runner_root.join("ws-1").join("assets");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("fenix.png"), b"runner").unwrap();
+
+        let found =
+            resolve_generated_media(&worktrees, "chat-1", None, "assets/fenix.png", &runner_root)
+                .expect("a file that exists in both places");
+        assert_eq!(found.parent().unwrap(), std::fs::canonicalize(&local).unwrap());
+    }
+
+    /// A reaped active workspace falls back to the session's home, and the
+    /// legacy flat binding shape keeps working.
+    #[test]
+    fn media_resolution_tries_the_home_workspace_and_the_legacy_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktrees = dir.path().join("worktrees");
+        let runner_root = dir.path().join("workspaces");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        std::fs::write(
+            worktrees.join("runner-session-bindings.json"),
+            r#"{"chat-1": {"home": "ws-1", "active": "ws-gone"}, "chat-2": "ws-1"}"#,
+        )
+        .unwrap();
+        let media = runner_root.join("ws-1").join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("fenix.png"), b"png").unwrap();
+
+        for session in ["chat-1", "chat-2"] {
+            let found = resolve_generated_media(
+                &worktrees,
+                session,
+                None,
+                "media/fenix.png",
+                &runner_root,
+            )
+            .unwrap_or_else(|e| panic!("{session} should resolve through its binding: {e}"));
+            assert_eq!(found.file_name().unwrap(), "fenix.png");
+        }
     }
 }

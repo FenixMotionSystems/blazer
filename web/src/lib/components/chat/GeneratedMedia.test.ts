@@ -49,6 +49,7 @@ describe('la tarjeta de imagen de una generación', () => {
     app.locale = 'es';
     app.theme = 'fenix';
     app.activeChatId = 'chat-1';
+    app.modal = null;
     conn.config.apiToken = '';
   });
 
@@ -173,5 +174,88 @@ describe('la tarjeta de imagen de una generación', () => {
       status: 'done',
     });
     expect(host.querySelector('[data-media-card]')).toBeNull();
+  });
+
+  test('la imagen se abre en grande desde su acción, con su nombre y su URL', () => {
+    const host = render({
+      tool: 'generate_image',
+      args: IMAGE_ARGS,
+      output: RECEIPT,
+      status: 'done',
+    });
+    const open = [...host.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Abrir en grande'),
+    );
+    expect(open).toBeDefined();
+    open?.click();
+    flushSync();
+    expect(app.modal?.type).toBe('img');
+    if (app.modal?.type === 'img') {
+      expect(app.modal.name).toBe('fenix.png');
+      expect(app.modal.url).toContain('/api/media/chat-1?path=assets%2Ffenix.png');
+    }
+  });
+
+  test('un vídeo generado se abre en grande en su modal, con su reproductor', () => {
+    const host = render({
+      tool: 'generate_video',
+      args: JSON.stringify({
+        prompt: 'a phoenix, slow camera push',
+        output_path: 'assets/fenix.mp4',
+        aspect_ratio: '16:9',
+      }),
+      output: 'path: assets/fenix.mp4',
+      status: 'done',
+    });
+    const open = [...host.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Abrir en grande'),
+    );
+    expect(open).toBeDefined();
+    open?.click();
+    flushSync();
+    expect(app.modal?.type).toBe('vid');
+    if (app.modal?.type === 'vid') {
+      expect(app.modal.name).toBe('fenix.mp4');
+      expect(app.modal.url).toContain('/api/media/chat-1?path=assets%2Ffenix.mp4');
+    }
+  });
+
+  test('cada pieza generada se puede descargar con su nombre', () => {
+    const image = render({
+      tool: 'generate_image',
+      args: IMAGE_ARGS,
+      output: RECEIPT,
+      status: 'done',
+    });
+    const imageLink = image.querySelector('a[download]');
+    expect(imageLink).not.toBeNull();
+    expect(imageLink?.getAttribute('download')).toBe('fenix.png');
+    expect(imageLink?.getAttribute('href')).toContain('/api/media/chat-1?path=assets%2Ffenix.png');
+    if (mounted) unmount(mounted);
+    mounted = null;
+
+    const video = render({
+      tool: 'generate_video',
+      args: JSON.stringify({ prompt: 'a phoenix', output_path: 'assets/fenix.mp4' }),
+      output: 'path: assets/fenix.mp4',
+      status: 'done',
+    });
+    const videoLink = video.querySelector('a[download]');
+    expect(videoLink).not.toBeNull();
+    expect(videoLink?.getAttribute('download')).toBe('fenix.mp4');
+    expect(videoLink?.getAttribute('href')).toContain('/api/media/chat-1?path=assets%2Ffenix.mp4');
+  });
+
+  test('un fichero que no carga no ofrece acciones de abrir ni descargar', () => {
+    const host = render({
+      tool: 'generate_image',
+      args: IMAGE_ARGS,
+      output: RECEIPT,
+      status: 'done',
+    });
+    host.querySelector('img')?.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(host.querySelector('a[download]')).toBeNull();
+    expect([...host.querySelectorAll('button')].some((b) => b.textContent?.includes('Abrir en grande'))).toBe(false);
   });
 });
