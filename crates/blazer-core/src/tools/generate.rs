@@ -679,7 +679,7 @@ pub async fn generate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -886,23 +886,40 @@ mod tests {
 
     // ---- a whole generation against a pretend fal -----------------------
 
-    /// Env vars are process-wide; the tests that set them take turns.
-    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Env vars are process-wide; the tests that set them take turns. Shared
+    /// with the host-policy tests in `tools::mod`, which run generations too.
+    pub(crate) static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A real 1x1 PNG. read_file sniffs what a generation wrote before
+    /// handing it to the model, and a truncated file is refused as "not a
+    /// usable image" — a fake header would not prove the file is readable.
+    const REAL_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cb\x00\x01\x00\x00\x05\x00\x01\r\n-B4\x00\x00\x00\x00IEND\xaeB`\x82";
 
     /// A throwaway fal: queue, status, result (with the billed-units header),
     /// the file itself, and the price list.
-    async fn pretend_fal(billed_units: Option<&'static str>) -> String {
+    pub(crate) async fn pretend_fal(billed_units: Option<&'static str>) -> String {
+        pretend_fal_recorded(billed_units).await.0
+    }
+
+    /// The same pretend fal, plus a log of every request path it received,
+    /// so a test can prove a call never reached the provider at all.
+    pub(crate) async fn pretend_fal_recorded(
+        billed_units: Option<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let root = format!("http://{addr}");
         let served = root.clone();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
                 let root = served.clone();
+                let recorded = recorded.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16384];
                     let mut got = 0;
@@ -929,6 +946,7 @@ mod tests {
                     }
                     let request = String::from_utf8_lossy(&buf[..got]).to_string();
                     let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    recorded.lock().unwrap().push(path.clone());
                     let (content_type, extra, body): (&str, String, Vec<u8>) = if path
                         .starts_with("/meta/muse-image")
                     {
@@ -945,11 +963,7 @@ mod tests {
                             .unwrap_or_default();
                         ("application/json", header, format!(r#"{{"images":[{{"url":"{root}/file.png","content_type":"image/png"}}]}}"#).into_bytes())
                     } else if path == "/file.png" {
-                        (
-                            "image/png",
-                            String::new(),
-                            vec![0x89, b'P', b'N', b'G', 1, 2, 3],
-                        )
+                        ("image/png", String::new(), REAL_PNG.to_vec())
                     } else if path.starts_with("/pricing") {
                         ("application/json", String::new(), br#"{"prices":[{"endpoint_id":"meta/muse-image-2","unit_price":0.011,"unit":"image","currency":"USD"}]}"#.to_vec())
                     } else {
@@ -961,7 +975,7 @@ mod tests {
                 });
             }
         });
-        root
+        (root, seen)
     }
 
     async fn run_muse(billed_units: Option<&'static str>) -> GenerationReceipt {

@@ -3026,7 +3026,7 @@ impl ToolType {
                     },
                     "output_path": {
                         "type": "string",
-                        "description": "Where to save the result, relative to the project (e.g. \"assets/hero.png\"). With count > 1, files get -1, -2… before the extension."
+                        "description": "Where to save the result, relative to the project root — the workspace root in the web chat (e.g. \"artifacts/hero.png\"). With count > 1, files get -1, -2… before the extension. In the web chat the file tools only reach repo/, artifacts/, scratch/ and logs/: a path outside them is moved under artifacts/ and the result reports the real path."
                     },
                     "model": {
                         "type": "string",
@@ -3071,7 +3071,7 @@ impl ToolType {
                     },
                     "output_path": {
                         "type": "string",
-                        "description": "Where to save the video, relative to the project (e.g. \"media/intro.mp4\")."
+                        "description": "Where to save the video, relative to the project root — the workspace root in the web chat (e.g. \"artifacts/intro.mp4\"). In the web chat the file tools only reach repo/, artifacts/, scratch/ and logs/: a path outside them is moved under artifacts/ and the result reports the real path."
                     },
                     "model": {
                         "type": "string",
@@ -5717,6 +5717,31 @@ pub fn tool_writes_outside(tool: &ToolType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lote 250: the old output_path example ("media/intro.mp4") taught the
+    /// web chat a path its own file tools cannot read back — the image was
+    /// paid for, saved at the workspace root and then unreadable. The
+    /// description now names the folder a confined workspace always allows
+    /// and says what happens to a path outside it.
+    #[test]
+    fn the_generation_output_path_description_names_where_a_confined_workspace_can_read() {
+        for tool in [ToolType::GenerateImage, ToolType::GenerateVideo] {
+            let schema = tool.parameters_schema();
+            let description = schema["properties"]["output_path"]["description"]
+                .as_str()
+                .expect("output_path carries a description");
+            assert!(
+                description.contains("artifacts/"),
+                "`{}` must point at artifacts/: {description}",
+                tool.name()
+            );
+            assert!(
+                description.contains("workspace root"),
+                "`{}` must say what the path is relative to: {description}",
+                tool.name()
+            );
+        }
+    }
 
     /// DA2, task 3. One table, and every name in it is a tool that exists and is
     /// offered to the web chat. `file_read` was in the form's list and in no

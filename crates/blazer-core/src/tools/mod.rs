@@ -647,13 +647,14 @@ fn resolve_policy_path(raw: &str, policy: &HostPathPolicy) -> anyhow::Result<Pat
     normalize_path(&path)
 }
 
-fn ensure_policy_path(
-    raw: &str,
-    allowed_roots: &[PathBuf],
-    policy: &HostPathPolicy,
-) -> anyhow::Result<PathBuf> {
-    let path = resolve_policy_path(raw, policy)?;
-    let normalized_path = normalize_path(&path)?;
+/// The two gates [`ensure_policy_path`] puts in front of a model's path:
+/// lexical containment, and the same question asked of the symlink-resolved
+/// path. Shared with the generation output rule, which moves a file that
+/// fails them instead of refusing the call.
+fn within_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    let Ok(normalized_path) = normalize_path(path) else {
+        return false;
+    };
     // Gate 1 (lexical): rejects absolute-outside and `..` traversal.
     let lexically_contained = allowed_roots.iter().any(|root| match normalize_path(root) {
         Ok(normalized_root) => {
@@ -661,32 +662,109 @@ fn ensure_policy_path(
         }
         Err(_) => false,
     });
+    if !lexically_contained {
+        return false;
+    }
     // Gate 2 (symlink-safe): `normalize_path` is purely lexical, so a symlink
     // planted inside the workspace (e.g. via workspace_exec) pointing outside it
     // passes gate 1 and is then followed by the OS at open time — reading/writing
     // host files beyond the jail. Resolve symlinks in the existing portion and
     // confirm the REAL target is still within a root. Roots are canonicalized too
     // so a workspace mounted under a symlinked prefix compares consistently.
-    let real_path = resolve_symlinks_best_effort(&path);
-    let really_contained = allowed_roots.iter().any(|root| {
+    let real_path = resolve_symlinks_best_effort(path);
+    allowed_roots.iter().any(|root| {
         let real_root = std::fs::canonicalize(root)
             .unwrap_or_else(|_| normalize_path(root).unwrap_or_else(|_| root.clone()));
         real_path.starts_with(&real_root) || real_root == real_path
-    });
-    if lexically_contained && really_contained {
-        Ok(path)
-    } else {
-        let dirs_list = allowed_roots
-            .iter()
-            .map(|root| root.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n  ");
-        Err(anyhow::anyhow!(
-            "Path '{}' is outside the allowed workspace directories (or resolves outside them through a symlink). Valid roots for this operation:\n  {}\nUse absolute paths or paths relative to the workspace root.",
-            raw,
-            dirs_list
-        ))
+    })
+}
+
+fn ensure_policy_path(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    policy: &HostPathPolicy,
+) -> anyhow::Result<PathBuf> {
+    let path = resolve_policy_path(raw, policy)?;
+    if within_roots(&path, allowed_roots) {
+        return Ok(path);
     }
+    let dirs_list = allowed_roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    Err(anyhow::anyhow!(
+        "Path '{}' is outside the allowed workspace directories (or resolves outside them through a symlink). Valid roots for this operation:\n  {}\nUse absolute paths or paths relative to the workspace root.",
+        raw,
+        dirs_list
+    ))
+}
+
+/// Where a paid generation may really write on a confined (web) surface.
+///
+/// A generation is billed before the file exists, so it must never land
+/// where the session's own file tools cannot read it back. The web chat
+/// confines read_file to the manifest's roots, and an `output_path` like
+/// "media/x.png" resolves to the workspace root — outside every one of
+/// them (lote 250: the image was paid for, saved, and then unreadable; the
+/// agent had to pay a second generation to see it). What falls outside the
+/// write roots but inside the workspace is re-rooted under `artifacts/` —
+/// the folder the web publishes — keeping the name relative to the
+/// workspace root, and the receipt reports the path actually written. A
+/// path that leaves the workspace altogether is refused here, before
+/// anything is spent, exactly as read_file refuses it.
+fn generation_output_path(
+    raw: &str,
+    policy: &HostPathPolicy,
+    write_roots: &[PathBuf],
+) -> anyhow::Result<PathBuf> {
+    let resolved = resolve_policy_path(raw, policy)?;
+    if within_roots(&resolved, write_roots) {
+        return Ok(resolved);
+    }
+    let roots_list = write_roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let workspace_root = policy
+        .workspace_root
+        .as_ref()
+        .and_then(|root| normalize_path(root).ok());
+    let inside_workspace = workspace_root
+        .as_ref()
+        .is_some_and(|root| resolved.starts_with(root) || *root == resolved);
+    if !inside_workspace {
+        anyhow::bail!(
+            "output_path '{raw}' leaves this session's workspace. The file tools here only reach: {roots_list}. Save under one of them (artifacts/ is the folder the person can download). Nothing was generated and nothing was charged."
+        );
+    }
+    let Some(artifacts) = policy.artifacts_dir.as_ref() else {
+        anyhow::bail!(
+            "output_path '{raw}' is outside the folders this session can read back ({roots_list}), and the session has no artifacts folder to move the result into. Save under one of: {roots_list}. Nothing was generated and nothing was charged."
+        );
+    };
+    // Keep the shape the model asked for: the path relative to the workspace
+    // root ("media/x.png" -> "artifacts/media/x.png"). A "~/" name loses the
+    // tilde: the server's home is not a place a session file can live.
+    let relative = workspace_root
+        .as_ref()
+        .and_then(|root| resolved.strip_prefix(root).ok())
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| resolved.file_name().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("generated"));
+    let relative = match relative.strip_prefix("~") {
+        Ok(stripped) => stripped.to_path_buf(),
+        Err(_) => relative,
+    };
+    let target = normalize_path(&artifacts.join(relative))?;
+    if !within_roots(&target, write_roots) {
+        anyhow::bail!(
+            "output_path '{raw}' could not be moved inside the allowed folders ({roots_list}). Nothing was generated and nothing was charged."
+        );
+    }
+    Ok(target)
 }
 
 /// Whether `candidate` — an absolute path a model wrote — stays inside `root`.
@@ -1217,6 +1295,21 @@ fn sanitize_args_for_host_policy(
             return Err(anyhow::anyhow!(
                 "This web/server runtime does not expose raw filesystem mutation or bash/git directly. Use workspace_exec inside the session workspace."
             ));
+        }
+        ToolType::GenerateImage | ToolType::GenerateVideo => {
+            // A paid generation must not land where the session's file tools
+            // cannot read it back (lote 250): what falls outside the write
+            // roots is moved under artifacts/ here — before the provider is
+            // called — and the receipt reports the path actually written.
+            if let Some(output) = sanitized
+                .get("output_path")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+            {
+                let resolved = generation_output_path(&output, &policy, &write_roots)?;
+                sanitized["output_path"] =
+                    serde_json::Value::String(resolved.display().to_string());
+            }
         }
         _ => {}
     }
@@ -3709,6 +3802,256 @@ mod path_policy_symlink_tests {
             !stays_inside(&plans, &plans.join("escape.md")),
             "a symlink pointing out is outside"
         );
+    }
+}
+
+/// Lote 250, segunda parte — a paid generation must land where the session's
+/// own file tools can read it back. The web chat confines read_file to the
+/// manifest's roots; an `output_path` like "media/x.png" resolves to the
+/// workspace root, outside all of them, so the file was billed, written and
+/// then unreadable (the agent had to pay a second generation to see it).
+#[cfg(test)]
+mod generation_output_policy_tests {
+    use super::*;
+
+    /// A runner-backed web chat: the workspace root the turn resolves
+    /// relative paths against, and the folders the file tools may touch,
+    /// like `host_capabilities` writes for the chat.
+    fn runner_manifest(root: &Path, with_artifacts: bool) -> String {
+        for dir in ["repo", "attachments", "artifacts", "scratch", "logs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let mut workspace = serde_json::json!({
+            "root": root.display().to_string(),
+            "repoDir": root.join("repo").display().to_string(),
+            "attachmentsDir": root.join("attachments").display().to_string(),
+            "scratchDir": root.join("scratch").display().to_string(),
+            "logsDir": root.join("logs").display().to_string(),
+        });
+        if with_artifacts {
+            workspace["artifactsDir"] =
+                serde_json::Value::String(root.join("artifacts").display().to_string());
+        }
+        serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "workspace": workspace,
+        })
+        .to_string()
+    }
+
+    /// The `output_path` a generation call ends up with after the host
+    /// policy has seen it.
+    fn sanitized_output(
+        tool: &ToolType,
+        output_path: &str,
+        manifest: &str,
+    ) -> anyhow::Result<String> {
+        let args = serde_json::json!({ "prompt": "p", "output_path": output_path });
+        sanitize_args_for_host_policy(tool, &args, Some(manifest), None).map(|sanitized| {
+            sanitized["output_path"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+    }
+
+    #[test]
+    fn a_generation_outside_the_roots_is_moved_under_artifacts_where_read_file_can_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspaces").join("ws-1");
+        let manifest = runner_manifest(&root, true);
+        let policy = HostPathPolicy::from_manifest(Some(&manifest)).unwrap();
+
+        for tool in [ToolType::GenerateImage, ToolType::GenerateVideo] {
+            for (asked, expected) in [
+                ("media/x.png", root.join("artifacts").join("media").join("x.png")),
+                ("x.png", root.join("artifacts").join("x.png")),
+                // The server's home is not a place a session file can live.
+                ("~/x.png", root.join("artifacts").join("x.png")),
+            ] {
+                let moved = sanitized_output(&tool, asked, &manifest).unwrap_or_else(|e| {
+                    panic!("{tool:?} {asked}: the call is moved, not refused: {e}")
+                });
+                assert_eq!(moved, expected.display().to_string(), "{tool:?} {asked}");
+
+                // The point of the lote: the path the generation now writes
+                // is one read_file accepts.
+                let read_back = ensure_policy_path(&moved, &policy.read_roots(), &policy);
+                assert!(
+                    read_back.is_ok(),
+                    "read_file must accept the moved file {moved}: {read_back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_generation_inside_the_write_roots_keeps_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspaces").join("ws-1");
+        let manifest = runner_manifest(&root, true);
+        for (asked, expected) in [
+            ("artifacts/x.png", root.join("artifacts").join("x.png")),
+            (
+                "scratch/deep/x.png",
+                root.join("scratch").join("deep").join("x.png"),
+            ),
+            ("repo/x.png", root.join("repo").join("x.png")),
+        ] {
+            let kept = sanitized_output(&ToolType::GenerateImage, asked, &manifest).unwrap();
+            assert_eq!(kept, expected.display().to_string(), "{asked}");
+        }
+        // An absolute path already inside a root is kept as it is.
+        let absolute = root.join("artifacts").join("y.png");
+        let kept = sanitized_output(
+            &ToolType::GenerateVideo,
+            &absolute.display().to_string(),
+            &manifest,
+        )
+        .unwrap();
+        assert_eq!(kept, absolute.display().to_string());
+    }
+
+    #[test]
+    fn a_generation_with_no_artifacts_folder_is_refused_before_anything_is_spent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspaces").join("ws-1");
+        let manifest = runner_manifest(&root, false);
+        let error = sanitized_output(&ToolType::GenerateImage, "media/x.png", &manifest)
+            .expect_err("with no artifacts folder to move it to, the call is refused");
+        let message = error.to_string();
+        assert!(message.contains("media/x.png"), "{message}");
+        assert!(
+            message.contains("artifacts"),
+            "it says where the result could have gone: {message}"
+        );
+        assert!(
+            message.contains("repo"),
+            "it names the folders that are valid: {message}"
+        );
+        assert!(
+            message.contains("othing was generated"),
+            "it says nothing was spent: {message}"
+        );
+    }
+
+    #[test]
+    fn a_generation_path_that_leaves_the_workspace_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspaces").join("ws-1");
+        let manifest = runner_manifest(&root, true);
+        for asked in ["../escape.png", "/tmp/elsewhere/x.png"] {
+            let error = sanitized_output(&ToolType::GenerateImage, asked, &manifest)
+                .expect_err("a path that leaves the workspace is refused, as read_file refuses it");
+            let message = error.to_string();
+            assert!(message.contains(asked), "{message}");
+            assert!(
+                message.contains("othing was generated"),
+                "it says nothing was spent: {message}"
+            );
+        }
+    }
+
+    /// End to end through the executor: a generation the model addresses to
+    /// "media/x.png" is paid once, lands under artifacts/, the result names
+    /// the real path, and read_file hands the file back to the model.
+    #[tokio::test]
+    async fn a_paid_generation_outside_the_roots_lands_where_read_file_can_go() {
+        let _env = crate::tools::generate::tests::ENV.lock().await;
+        let fal = crate::tools::generate::tests::pretend_fal(Some("1")).await;
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        std::env::set_var("BLAZER_FAL_QUEUE_BASE", &fal);
+        std::env::set_var("BLAZER_FAL_PRICING_URL", format!("{fal}/pricing"));
+        blazer_common::generation::pricing::forget_fal_prices();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspaces").join("ws-1");
+        let manifest = runner_manifest(&root, true);
+        let executor = ToolExecutor::new_with_host_capabilities(Some(manifest), None);
+        let result = executor
+            .execute(
+                ToolType::GenerateImage,
+                serde_json::json!({
+                    "prompt": "an aurora",
+                    "output_path": "media/x.png",
+                    "model": "muse"
+                }),
+            )
+            .await;
+        for var in ["FAL_KEY", "BLAZER_FAL_QUEUE_BASE", "BLAZER_FAL_PRICING_URL"] {
+            std::env::remove_var(var);
+        }
+        let result = result.expect("the generation runs, moved under artifacts/");
+
+        let saved = root.join("artifacts").join("media").join("x.png");
+        assert!(
+            saved.exists(),
+            "the file lands under artifacts/, not at the workspace root: {}",
+            result.output
+        );
+        assert!(
+            !root.join("media").exists(),
+            "nothing is left outside the roots"
+        );
+        assert!(
+            result.output.contains("artifacts/media/x.png"),
+            "the result names the path actually written: {}",
+            result.output
+        );
+
+        // The agent can read back what it just paid for.
+        let read = executor
+            .execute(
+                ToolType::ReadFile,
+                serde_json::json!({ "path": "artifacts/media/x.png" }),
+            )
+            .await
+            .expect("read_file accepts the generated file");
+        assert!(
+            read.output.contains("artifacts/media/x.png"),
+            "the image is handed back to the model: {}",
+            read.output
+        );
+    }
+
+    /// End to end: with no readable destination the call is refused before
+    /// the provider hears anything — a fictitious fal that receives nothing.
+    #[tokio::test]
+    async fn a_generation_refused_for_its_output_path_never_reaches_the_provider() {
+        let _env = crate::tools::generate::tests::ENV.lock().await;
+        let (fal, seen) = crate::tools::generate::tests::pretend_fal_recorded(Some("1")).await;
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        std::env::set_var("BLAZER_FAL_QUEUE_BASE", &fal);
+        std::env::set_var("BLAZER_FAL_PRICING_URL", format!("{fal}/pricing"));
+        blazer_common::generation::pricing::forget_fal_prices();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspaces").join("ws-1");
+        let manifest = runner_manifest(&root, false);
+        let executor = ToolExecutor::new_with_host_capabilities(Some(manifest), None);
+        let result = executor
+            .execute(
+                ToolType::GenerateImage,
+                serde_json::json!({
+                    "prompt": "an aurora",
+                    "output_path": "media/x.png",
+                    "model": "muse"
+                }),
+            )
+            .await;
+        for var in ["FAL_KEY", "BLAZER_FAL_QUEUE_BASE", "BLAZER_FAL_PRICING_URL"] {
+            std::env::remove_var(var);
+        }
+        let error = result
+            .expect_err("refused before anything is spent")
+            .to_string();
+        assert!(error.contains("media/x.png"), "{error}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the provider was never called: {:?}",
+            seen.lock().unwrap()
+        );
+        assert!(!root.join("media").exists(), "no file was written");
     }
 }
 
