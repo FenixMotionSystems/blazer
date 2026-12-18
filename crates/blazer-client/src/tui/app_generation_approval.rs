@@ -19,7 +19,7 @@ use super::theme::Theme;
 use super::*;
 use blazer_common::generation::{
     describe::ModelOption,
-    keys::provider_key,
+    keys::{provider_key_on, KeySurface},
     pricing::{self, CostBasis, GenerationCost, PricePageEstimate},
     proposal::{GenerationProposal, ModelChoice, OptionValues, ResolvedChoice},
     GenerationCatalog, GenerationKind, GenerationProvider, GenerationSlot, GenerationTiersConfig,
@@ -179,7 +179,7 @@ impl GenerationApprovalModal {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Ok(key) = provider_key(&GenerationProvider::Fal) else {
+        let Ok(key) = provider_key_on(&GenerationProvider::Fal, KeySurface::Tui) else {
             return;
         };
         let store = self.typical.clone();
@@ -536,7 +536,7 @@ impl GenerationApprovalModal {
             return;
         };
         handle.spawn(async move {
-            let outcome = match provider_key(&GenerationProvider::Fal) {
+            let outcome = match provider_key_on(&GenerationProvider::Fal, KeySurface::Tui) {
                 Err(error) => PriceStatus::Failed(error),
                 Ok(key) => {
                     let base = std::env::var("BLAZER_FAL_PRICING_URL").ok();

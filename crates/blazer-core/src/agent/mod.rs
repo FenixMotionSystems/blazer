@@ -2591,12 +2591,12 @@ impl Agent {
             }
             self.say_it_was_approved_with_nobody(tool_name, NOBODY_IS_A_CHILD)
                 .await;
-            return Ok(ToolApprovalDecision::Approved);
+            return Ok(ToolApprovalDecision::ApprovedSilently);
         }
         let Some(mut host_rx) = self.host_rx.take() else {
             self.say_it_was_approved_with_nobody(tool_name, NOBODY_HAS_A_CHANNEL)
                 .await;
-            return Ok(ToolApprovalDecision::Approved);
+            return Ok(ToolApprovalDecision::ApprovedSilently);
         };
 
         self.set_state(AgentState::AwaitingToolApproval {
@@ -13613,7 +13613,9 @@ mod swarm_message_to_coordinator_tests {
     async fn a_looping_member_is_refused_instead_of_auto_approved() {
         let mut harness = member_with_coordinator();
 
-        // Normal call: nobody is there to ask, so it runs. Unchanged.
+        // Normal call: nobody is there to ask, so it runs. Unchanged — the
+        // answer is now named ApprovedSilently, so a paid generation can
+        // refuse it (lote 247) while ordinary tools still run.
         assert!(
             matches!(
                 harness
@@ -13621,7 +13623,7 @@ mod swarm_message_to_coordinator_tests {
                     .wait_for_tool_approval("tool-1", "swarm_message", false)
                     .await
                     .unwrap(),
-                ToolApprovalDecision::Approved
+                ToolApprovalDecision::ApprovedSilently
             ),
             "a member with no loop must still run its tools unattended"
         );
@@ -13666,8 +13668,9 @@ mod swarm_message_to_coordinator_tests {
             .await
             .expect("no question, no hang");
         assert!(
-            matches!(decision, ToolApprovalDecision::Approved),
-            "the work goes on: an approval nobody answers is granted"
+            matches!(decision, ToolApprovalDecision::ApprovedSilently),
+            "the work goes on: an approval nobody answers is granted, and named \
+             as what it is — silent — so a paid generation can refuse it (lote 247)"
         );
 
         let mut said = None;

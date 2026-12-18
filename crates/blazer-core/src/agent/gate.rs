@@ -526,19 +526,28 @@ impl Agent {
                     .and_then(|value| value.as_str())
                     .unwrap_or(""),
             ) == crate::tools::env_request::EnvRequestState::Ask;
-        let by_mode = risk_decision
-            .map(|decision| decision != crate::tools::Decision::Pass)
-            .unwrap_or_else(|| {
-                env_request_can_ask
-                    && !self.allows_tool_without_host_approval_with(tool_type, mcp_kind)
-            });
+        // Layer 2 of the design's order (permission_matrix_tests::person_outcome
+        // reads it BEFORE the mode × level matrix): the fixed always-ask list
+        // wins over a level the mode passes. Without this, a call that carries
+        // a level — a paid generation always writes a file, so it always carries
+        // one — ran in `auto` and YOLO with no card and no wait (lote 247, live
+        // 2026-12-18: a web-chat `generate_image` reached fal unapproved).
+        let fixed_ask = super::always_requires_approval(tool_type) && env_request_can_ask;
+        let by_mode = if fixed_ask {
+            true
+        } else {
+            risk_decision
+                .map(|decision| decision != crate::tools::Decision::Pass)
+                .unwrap_or_else(|| {
+                    env_request_can_ask
+                        && !self.allows_tool_without_host_approval_with(tool_type, mcp_kind)
+                })
+        };
         let mcp_always_asks = mcp_kind == super::McpCallKind::AlwaysAsk;
         let requires_approval = super::approval_with_rules(
             by_mode,
             &rule_verdict,
-            (super::always_requires_approval(tool_type) && env_request_can_ask)
-                || critical_shell
-                || mcp_always_asks,
+            fixed_ask || critical_shell || mcp_always_asks,
         ) || doom_loop_detected;
         let rule_asks = matches!(
             rule_verdict,

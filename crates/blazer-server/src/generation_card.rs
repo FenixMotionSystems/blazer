@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use blazer_common::generation::{
-    keys::provider_key,
+    keys::{provider_key_on, KeySurface},
     pricing::{self, cached_fal_price},
     proposal::{GenerationProposal, ResolvedChoice},
     GenerationCatalog, GenerationKind, GenerationOperation, GenerationProvider,
@@ -252,7 +252,7 @@ async fn priced(
     if resolved.provider != GenerationProvider::Fal {
         return json!({ "state": "not_published" });
     }
-    let Ok(key) = provider_key(&GenerationProvider::Fal) else {
+    let Ok(key) = provider_key_on(&GenerationProvider::Fal, KeySurface::Server) else {
         // The tool cannot run either (its preflight refuses before the card
         // would be shown), so say what is missing instead of a price.
         return json!({ "state": "no_key" });

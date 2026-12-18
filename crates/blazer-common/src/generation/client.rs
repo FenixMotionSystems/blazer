@@ -108,7 +108,24 @@ fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> St
             })
         })
         .unwrap_or_else(|| body.chars().take(300).collect());
-    format!("{provider} respondió {}: {detail}", status.as_u16())
+    let mut message = format!("{provider} respondió {}: {detail}", status.as_u16());
+    // A rejected key is not a missing one (lote 247, live 2026-12-18): the
+    // person was told the key was «absent» when fal had already answered that
+    // the one Blazer sent does not work. Say which it is, and where each
+    // surface files a new one — the TUI has `/gen key`, the web chat does not:
+    // there it is the server's own key that must be replaced.
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        message.push_str(
+            " — the key Blazer sent was REJECTED as invalid: it is not missing, it does not \
+             work. On the TUI, `/gen key` files a new one; on the web chat there is no such \
+             order — replace the key where the server runs (its environment, or the `server` \
+             namespace of its credential store) and restart it.",
+        );
+    }
+    message
 }
 
 /// fal reports what a job billed in a response header.
@@ -508,6 +525,32 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_rejected_key_is_said_to_be_invalid_not_missing() {
+        let message = provider_error(
+            "fal",
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"detail":"invalid key credentials"}"#,
+        );
+        assert!(message.contains("fal respondió 401"), "{message}");
+        assert!(message.contains("invalid key credentials"), "{message}");
+        assert!(
+            message.contains("REJECTED as invalid"),
+            "a 401 says the key does not work, not that it is missing: {message}"
+        );
+        assert!(message.contains("`server`"), "{message}");
+    }
+
+    #[test]
+    fn another_error_keeps_the_providers_own_words_alone() {
+        let message = provider_error(
+            "fal",
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"detail":"queue full"}"#,
+        );
+        assert_eq!(message, "fal respondió 500: queue full");
+    }
 
     /// A tiny HTTP server: answers each request with the next canned reply
     /// registered for its method and path, and records what it received.
