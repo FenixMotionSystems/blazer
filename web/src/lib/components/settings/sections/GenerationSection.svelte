@@ -19,6 +19,21 @@
 
   const generations = $derived(settingsData.generationModels);
 
+  /** The families grouped by kind, in the order the section shows them: the
+   *  type is said once, in a group header, instead of glued to every name
+   *  (lote 248 — the badge's styles never reached this component, so «Imagen»
+   *  was painted in bold right against the name). */
+  const kindGroups = $derived.by(() => {
+    const groups: { kind: 'image' | 'video'; label: string; families: GenerationFamily[] }[] = [
+      { kind: 'image', label: copy.generationKindImage, families: [] },
+      { kind: 'video', label: copy.generationKindVideo, families: [] },
+    ];
+    for (const family of generations.families) {
+      groups[family.kind === 'video' ? 1 : 0].families.push(family);
+    }
+    return groups.filter((group) => group.families.length > 0);
+  });
+
   function operationLabel(operation: string): string {
     const key = `genOp_${operation}` as keyof typeof copy;
     return (copy[key] as string | undefined) ?? operation;
@@ -116,21 +131,22 @@
   {:else if generations.families.length === 0}
     <div class="conn-status">{copy.generationEmpty}</div>
   {:else}
-    <div class="provider-list">
-      {#each generations.families as family (family.id)}
-        <div class="provider-row">
-          <div class="prov-id-cell">
-            <div>
-              <div class="prov-name">{family.displayName}
-                <span class="prov-badge">{family.kind === 'video' ? copy.generationKindVideo : copy.generationKindImage}</span>
+    {#each kindGroups as group (group.kind)}
+      <div class="gen-kind">{group.label}</div>
+      <div class="provider-list">
+        {#each group.families as family (family.id)}
+          <div class="provider-row">
+            <div class="prov-id-cell">
+              <div>
+                <div class="prov-name">{family.displayName}</div>
+                <div class="prov-endpoint">{family.id}</div>
+                <div class="gen-ops">{operationsOf(family)}</div>
               </div>
-              <div class="prov-endpoint">{family.id}</div>
-              <div class="prov-warning">{operationsOf(family)}</div>
             </div>
           </div>
-        </div>
-      {/each}
-    </div>
+        {/each}
+      </div>
+    {/each}
   {/if}
 
   <div class="field">
@@ -143,7 +159,7 @@
     <div class="field">
       <span class="flabel">{copy.generationWarnings}</span>
       {#each generations.warnings as warning}
-        <div class="prov-warning">{warning}</div>
+        <div class="gen-warn">{warning}</div>
       {/each}
     </div>
   {/if}
@@ -169,6 +185,32 @@
   }
   .fal-row .finput {
     flex: 1;
+  }
+  /* The type, said once per group (lote 248): a small header, not a badge
+     glued to every name. */
+  .gen-kind {
+    margin: 14px 0 6px;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted, #98a2b3);
+  }
+  /* What the family can do: information, not a warning — muted, and it wraps
+     instead of pushing the row wide. */
+  .gen-ops {
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--muted, #98a2b3);
+    overflow-wrap: anywhere;
+  }
+  /* The server's own warnings about the file: these ones ARE warnings. */
+  .gen-warn {
+    margin-top: 3px;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--yellow, #fbbf24);
+    overflow-wrap: anywhere;
   }
   .designer-open-row {
     display: flex;

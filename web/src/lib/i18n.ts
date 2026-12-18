@@ -1427,6 +1427,19 @@ export const I18N = {
     configDesignerRouteApply: 'Aplicar',
     configDesignerRouteSaved: 'Cambiado: contesta el que has puesto.',
     configDesignerRouteFailed: 'No se pudo cambiar: {error}',
+    // Lote 248: when the stored route is not the pair that answers, the panel
+    // says why in words instead of showing two contradictory pairs.
+    configDesignerRouteGapOff:
+      'La ruta guardada apunta a {provider}, que está desactivado: por eso no contesta él.',
+    configDesignerRouteGapGone:
+      'La ruta guardada apunta a {provider}, que ya no está configurado: por eso no contesta él.',
+    configDesignerRouteGapOther: 'La ruta guardada ({provider}) no es la pareja que contesta ahora.',
+    configDesignerRouteStoredOff: '{provider} (desactivado)',
+    configDesignerRouteStoredGone: '{provider} (no configurado)',
+    configDesignerRouteOwnModel: 'El del proveedor: {model}',
+    configDesignerRouteSavedAuto: 'Guardado: vuelve la elección automática; contesta {resolved}.',
+    configDesignerRouteSavedFallback:
+      'Guardado, pero no contesta el que has puesto: contesta {resolved}.',
     // El audio que abre el modal (08-12): lo que se sabe del adjunto, y nada
     // más. La duración sale del reproductor al leer los metadatos; frecuencia y
     // canales solo si el fichero los trae; la transcripción solo si existe.
@@ -2903,6 +2916,19 @@ export const I18N = {
     configDesignerRouteApply: 'Apply',
     configDesignerRouteSaved: 'Changed: the one you picked answers now.',
     configDesignerRouteFailed: 'Could not change it: {error}',
+    // Lote 248: when the stored route is not the pair that answers, the panel
+    // says why in words instead of showing two contradictory pairs.
+    configDesignerRouteGapOff:
+      'The saved route points at {provider}, which is switched off: that is why it does not answer.',
+    configDesignerRouteGapGone:
+      'The saved route points at {provider}, which is no longer configured: that is why it does not answer.',
+    configDesignerRouteGapOther: 'The saved route ({provider}) is not the pair answering now.',
+    configDesignerRouteStoredOff: '{provider} (switched off)',
+    configDesignerRouteStoredGone: '{provider} (not configured)',
+    configDesignerRouteOwnModel: "The provider's own: {model}",
+    configDesignerRouteSavedAuto: 'Saved: back to the automatic choice; {resolved} answers.',
+    configDesignerRouteSavedFallback:
+      'Saved, but the pair you picked does not answer: {resolved} answers.',
     // The audio the modal opens (08-12): what is known about the attachment and
     // nothing more. Duration comes from the player once it reads the metadata;
     // sample rate and channels only when the file carries them; the transcript
