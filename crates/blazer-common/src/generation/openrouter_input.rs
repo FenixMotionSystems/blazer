@@ -47,6 +47,7 @@ fn unsupported_slots(kind: GenerationKind) -> &'static [GenerationSlot] {
             GenerationSlot::RefAud,
             GenerationSlot::Lipsync,
             GenerationSlot::Elements,
+            GenerationSlot::Continue,
             GenerationSlot::Video,
         ],
         GenerationKind::Video => &[
@@ -55,6 +56,7 @@ fn unsupported_slots(kind: GenerationKind) -> &'static [GenerationSlot] {
             GenerationSlot::RefAud,
             GenerationSlot::Lipsync,
             GenerationSlot::Elements,
+            GenerationSlot::Continue,
             GenerationSlot::Video,
         ],
     }
@@ -69,6 +71,12 @@ pub fn build_openrouter_input(
     if request.operation == GenerationOperation::EditVideo {
         return Err(
             "OpenRouter no ofrece editar un vídeo existente; usa un modelo de fal para eso".into(),
+        );
+    }
+    if request.operation == GenerationOperation::ContinueVideo {
+        return Err(
+            "OpenRouter no ofrece continuar un vídeo existente; usa un modelo de fal para eso"
+                .into(),
         );
     }
     let mut body = Map::new();

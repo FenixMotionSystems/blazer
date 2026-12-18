@@ -6,8 +6,9 @@
 //! not cost a schema download on every first call. Unknown endpoints still go
 //! through `FalSchemaReader` (fetched and cached).
 //!
-//! The Muse files were fetched from fal on 2026-12-17, the GPT Image 2.6 ones
-//! on 2026-11-14 and the rest on 2026-10-02. A test checks every catalog endpoint is here.
+//! The Muse files were fetched from fal on 2026-12-17 (continue-video on
+//! 2026-12-18), the GPT Image 2.6 ones on 2026-11-14 and the rest on
+//! 2026-10-02. A test checks every catalog endpoint is here.
 
 macro_rules! bundled {
     ($($endpoint:literal => $file:literal),* $(,)?) => {
@@ -32,6 +33,7 @@ bundled! {
     "meta/muse-video-2/image-to-video" => "meta__muse-video-2__image-to-video.json",
     "meta/muse-video-2/reference-to-video" => "meta__muse-video-2__reference-to-video.json",
     "meta/muse-video-2/video-to-video" => "meta__muse-video-2__video-to-video.json",
+    "meta/muse-video-2/continue-video" => "meta__muse-video-2__continue-video.json",
     "openai/gpt-image-2.6/flare/text-to-image" => "openai__gpt-image-2.6__flare__text-to-image.json",
     "openai/gpt-image-2.6/flare/edit" => "openai__gpt-image-2.6__flare__edit.json",
     "openai/gpt-image-2.6/sunburst/text-to-image" => "openai__gpt-image-2.6__sunburst__text-to-image.json",

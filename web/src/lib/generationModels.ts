@@ -8,7 +8,15 @@ import { uniqueBy } from '$lib/unique';
 // fal id worth sending, and what a drifted response means.
 
 /** The operations a family maps, in the order the section shows them. */
-export const GENERATION_OPERATIONS = ['t2i', 'edit', 't2v', 'i2v', 'ref', 'v2v'] as const;
+export const GENERATION_OPERATIONS = [
+  't2i',
+  'edit',
+  't2v',
+  'i2v',
+  'ref',
+  'v2v',
+  'continue',
+] as const;
 
 /** One family as `GET /api/generation/models` returns it. */
 export interface GenerationFamily {

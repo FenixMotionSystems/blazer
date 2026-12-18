@@ -1178,6 +1178,7 @@ fn slot_name(slot: GenerationSlot) -> &'static str {
         GenerationSlot::RefVid => "reference videos",
         GenerationSlot::RefAud => "reference audio",
         GenerationSlot::Lipsync => "lip-sync audio",
+        GenerationSlot::Continue => "continue from",
         GenerationSlot::Video => "video",
         _ => "input",
     }
@@ -1196,11 +1197,18 @@ pub fn render_generation_approval_modal(f: &mut Frame, app: &mut App, theme: &Th
     let area = super::modals::shrink_to_content(outer, lines.len() as u16);
     app.modal_rendered_area = Some(area);
     f.render_widget(Clear, area);
-    let title = match (modal.proposal.kind, modal.proposal.operation.label()) {
-        (GenerationKind::Image, op) => {
+    // The operation named in the person's language (the gen-op-* keys the
+    // tiers modal uses too), not the Spanish-only label the tool result reads.
+    let op = i18n::t_simple(
+        &app.lang,
+        super::app_generation_tiers_modal::operation_key(modal.proposal.operation),
+    )
+    .to_string();
+    let title = match modal.proposal.kind {
+        GenerationKind::Image => {
             i18n::t(&app.lang, "genapp-title-image", &[("operation", &op)]).to_string()
         }
-        (GenerationKind::Video, op) => {
+        GenerationKind::Video => {
             i18n::t(&app.lang, "genapp-title-video", &[("operation", &op)]).to_string()
         }
     };

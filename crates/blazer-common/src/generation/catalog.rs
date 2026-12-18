@@ -153,8 +153,8 @@ fn fal_family(
 
 impl GenerationCatalog {
     /// The families Blazer knows by name. Endpoints checked against fal's
-    /// published schemas on 2026-12-17 (Muse), 2026-11-14 (GPT Image 2.6) and
-    /// 2026-10-02 (the rest).
+    /// published schemas on 2026-12-17 (Muse), 2026-12-18 (Muse continue-video),
+    /// 2026-11-14 (GPT Image 2.6) and 2026-10-02 (the rest).
     pub fn baked() -> Self {
         use GenerationKind::{Image, Video};
         use GenerationOperation::*;
@@ -207,6 +207,7 @@ impl GenerationCatalog {
                         (ImageToVideo, "meta/muse-video-2/image-to-video"),
                         (ReferenceToVideo, "meta/muse-video-2/reference-to-video"),
                         (EditVideo, "meta/muse-video-2/video-to-video"),
+                        (ContinueVideo, "meta/muse-video-2/continue-video"),
                     ],
                     &["muse", "muse-video-2"],
                 ),
@@ -668,6 +669,28 @@ mod tests {
             .resolve("flare", TextToVideo)
             .unwrap_err();
         assert!(error.contains("imagen"), "{error}");
+    }
+
+    #[test]
+    fn continue_video_resolves_where_the_family_knows_it_and_says_so_where_it_does_not() {
+        // Read through serde, the way a saved catalog file names the operation.
+        let op: GenerationOperation = serde_json::from_str("\"continue_video\"").unwrap();
+        let catalog = GenerationCatalog::baked();
+        assert_eq!(
+            catalog.resolve("muse-video", op).unwrap().target,
+            "meta/muse-video-2/continue-video"
+        );
+        assert_eq!(
+            catalog.resolve("muse", op).unwrap().target,
+            "meta/muse-video-2/continue-video",
+            "«muse» reaches the video model when a video is asked for"
+        );
+        let error = catalog.resolve("seedance", op).unwrap_err();
+        assert!(error.contains("no sabe"), "{error}");
+        assert!(
+            error.contains("Texto a vídeo"),
+            "it says what the family can do instead: {error}"
+        );
     }
 
     #[test]

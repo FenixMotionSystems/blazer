@@ -3084,6 +3084,7 @@ impl ToolType {
                     "reference_audios": { "type": "array", "items": { "type": "string" }, "description": "Audio to follow (music, ambience)." },
                     "lipsync_audio": { "type": "string", "description": "Speech the character's lips should follow." },
                     "video": { "type": "string", "description": "A video to edit (path or URL). Makes this a video edit." },
+                    "continue_from": { "type": "string", "description": "A video to continue from its last frame (path or URL). Makes this a continue-video: the prompt says only what happens next, and an optional image can ride along as reference_images." },
                     "duration": { "type": "integer", "description": "Length in seconds. Longer costs more; the nearest length the model offers is used and reported." },
                     "resolution": { "type": "string", "description": "\"480p\", \"720p\", \"1080p\", \"4k\"." },
                     "aspect_ratio": { "type": "string", "description": "\"16:9\", \"9:16\", \"1:1\"…" },
@@ -4769,7 +4770,7 @@ impl ToolType {
             Self::ProposePlan => "summary: str, plan_file?: str",
             Self::OracleCall => "stuck_on: str, question: str",
             Self::GenerateImage => "prompt: str, output_path: str, model?: str, image?: str",
-            Self::GenerateVideo => "prompt: str, output_path: str, model?: str, first_frame?: str",
+            Self::GenerateVideo => "prompt: str, output_path: str, model?: str, first_frame?: str, continue_from?: str",
             Self::TodoCreate => "items: [{title: str}], list_name?: str",
             Self::TodoEdit => "item_id: int, title?: str, status?: str",
             Self::TodoDelete => "item_ids: [int]",
@@ -4916,7 +4917,7 @@ impl ToolType {
                 "prompt: str, output_path: str, model?: str, image?: str (to edit), references?: [str], aspect_ratio?: str, quality?: str, count?: int, output_format?: str (png/jpeg/webp/gif), background?: str, reasoning_effort?: str, enable_safety_checker?: bool, markup_image_url?: str, frame_count?: int, frame_duration_ms?: int, seed?: int, description?: str"
             }
             Self::GenerateVideo => {
-                "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"
+                "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), continue_from?: str (to continue from its last frame), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"
             }
             Self::TodoCreate => "items: [{title: str, priority?: str}], list_name?: str",
             Self::TodoEdit => "item_id: int, title?: str, priority?: str, status?: str",

@@ -439,6 +439,34 @@ mod tests {
         assert_eq!(view["count_max"], json!(COUNT_MAX));
     }
 
+    /// A call that continues a clip resolves to the continue endpoint, and the
+    /// clip travels in the payload the card hands back.
+    #[test]
+    fn a_call_to_continue_a_video_resolves_to_the_continue_endpoint() {
+        let call = json!({
+            "prompt": "the red panda climbs down the branch",
+            "output_path": "scratch/panda-2.mp4",
+            "model": "muse",
+            "continue_from": "scratch/panda.mp4",
+        });
+        let (proposal, resolved) = prepare_call("generate_video", &call);
+        assert_eq!(proposal.operation.id_str(), "continue");
+        assert_eq!(resolved.endpoint, "meta/muse-video-2/continue-video");
+        let view = card_view(
+            "generate_video",
+            &proposal,
+            &resolved,
+            &GenerationTiersConfig::default(),
+            &catalog(),
+        );
+        assert_eq!(view["operation"], json!("continue"));
+        assert_eq!(
+            view["payload"]["continue_from"],
+            json!("scratch/panda.mp4"),
+            "the clip rides in the call the tool will run: {view}"
+        );
+    }
+
     /// A switch the chosen model declares travels in the call, and the one it
     /// does not declare never reaches the provider.
     #[test]

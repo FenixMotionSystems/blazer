@@ -56,6 +56,10 @@ mod tests {
             GenerationKind::Video
         );
         assert_eq!(GenerationOperation::EditVideo.kind(), GenerationKind::Video);
+        assert_eq!(
+            GenerationOperation::ContinueVideo.kind(),
+            GenerationKind::Video
+        );
 
         assert_eq!(GenerationOperation::CreateImage.id_str(), "t2i");
         assert_eq!(GenerationOperation::EditImage.id_str(), "edit");
@@ -63,6 +67,7 @@ mod tests {
         assert_eq!(GenerationOperation::ImageToVideo.id_str(), "i2v");
         assert_eq!(GenerationOperation::ReferenceToVideo.id_str(), "ref");
         assert_eq!(GenerationOperation::EditVideo.id_str(), "v2v");
+        assert_eq!(GenerationOperation::ContinueVideo.id_str(), "continue");
 
         assert_eq!(
             GenerationOperation::all_for_kind(GenerationKind::Image).len(),
@@ -70,7 +75,7 @@ mod tests {
         );
         assert_eq!(
             GenerationOperation::all_for_kind(GenerationKind::Video).len(),
-            4
+            5
         );
 
         // Serde aliases
@@ -80,12 +85,14 @@ mod tests {
         assert_eq!(op_deser2, GenerationOperation::EditImage);
         let op_deser3: GenerationOperation = serde_json::from_str("\"ref\"").unwrap();
         assert_eq!(op_deser3, GenerationOperation::ReferenceToVideo);
+        let op_deser4: GenerationOperation = serde_json::from_str("\"continue_video\"").unwrap();
+        assert_eq!(op_deser4, GenerationOperation::ContinueVideo);
     }
 
     #[test]
     fn test_generation_slots_attributes() {
         let slots = GenerationSlot::all();
-        assert_eq!(slots.len(), 9);
+        assert_eq!(slots.len(), 10);
 
         assert_eq!(GenerationSlot::Start.name(), "Primer fotograma");
         assert_eq!(GenerationSlot::End.name(), "Último fotograma");
@@ -95,6 +102,7 @@ mod tests {
         assert_eq!(GenerationSlot::RefAud.name(), "Audio de referencia");
         assert_eq!(GenerationSlot::Lipsync.name(), "Audio para los labios");
         assert_eq!(GenerationSlot::Elements.name(), "Elementos (@Element1…)");
+        assert_eq!(GenerationSlot::Continue.name(), "Vídeo a continuar");
         assert_eq!(GenerationSlot::Video.name(), "Vídeo a editar");
 
         assert!(GenerationSlot::RefImg.is_multiple());
@@ -111,6 +119,9 @@ mod tests {
         assert_eq!(slot_deser_alias, GenerationSlot::Start);
         let slot_deser_src: GenerationSlot = serde_json::from_str("\"src\"").unwrap();
         assert_eq!(slot_deser_src, GenerationSlot::Src);
+        let slot_deser_continue: GenerationSlot =
+            serde_json::from_str("\"continue_from\"").unwrap();
+        assert_eq!(slot_deser_continue, GenerationSlot::Continue);
     }
 
     #[test]

@@ -57,15 +57,19 @@ pub enum GenerationOperation {
     ReferenceToVideo,
     #[serde(alias = "v2v", alias = "edit_video", alias = "video_to_video")]
     EditVideo,
+    #[serde(alias = "continue", alias = "cont")]
+    ContinueVideo,
 }
 
 impl GenerationOperation {
     pub fn kind(&self) -> GenerationKind {
         match self {
             Self::CreateImage | Self::EditImage => GenerationKind::Image,
-            Self::TextToVideo | Self::ImageToVideo | Self::ReferenceToVideo | Self::EditVideo => {
-                GenerationKind::Video
-            }
+            Self::TextToVideo
+            | Self::ImageToVideo
+            | Self::ReferenceToVideo
+            | Self::EditVideo
+            | Self::ContinueVideo => GenerationKind::Video,
         }
     }
 
@@ -77,6 +81,7 @@ impl GenerationOperation {
             Self::ImageToVideo => "i2v",
             Self::ReferenceToVideo => "ref",
             Self::EditVideo => "v2v",
+            Self::ContinueVideo => "continue",
         }
     }
 
@@ -88,6 +93,7 @@ impl GenerationOperation {
             Self::ImageToVideo => "Imagen a vídeo",
             Self::ReferenceToVideo => "Con referencias",
             Self::EditVideo => "Editar vídeo",
+            Self::ContinueVideo => "Continuar vídeo",
         }
     }
 
@@ -99,6 +105,7 @@ impl GenerationOperation {
                 Self::ImageToVideo,
                 Self::ReferenceToVideo,
                 Self::EditVideo,
+                Self::ContinueVideo,
             ],
         }
     }
@@ -124,6 +131,8 @@ pub enum GenerationSlot {
     Lipsync,
     #[serde(alias = "elements", alias = "characters")]
     Elements,
+    #[serde(alias = "continue_from", alias = "continue_video")]
+    Continue,
     #[serde(alias = "video", alias = "video_to_edit", alias = "source_video")]
     Video,
 }
@@ -139,6 +148,7 @@ impl GenerationSlot {
             Self::RefAud => "refaud",
             Self::Lipsync => "lipsync",
             Self::Elements => "elements",
+            Self::Continue => "continue",
             Self::Video => "video",
         }
     }
@@ -153,6 +163,7 @@ impl GenerationSlot {
             Self::RefAud => "Audio de referencia",
             Self::Lipsync => "Audio para los labios",
             Self::Elements => "Elementos (@Element1…)",
+            Self::Continue => "Vídeo a continuar",
             Self::Video => "Vídeo a editar",
         }
     }
@@ -167,6 +178,7 @@ impl GenerationSlot {
             Self::RefAud => "audio",
             Self::Lipsync => "audio, opcional",
             Self::Elements => "personaje u objeto",
+            Self::Continue => "vídeo",
             Self::Video => "vídeo",
         }
     }
@@ -188,6 +200,7 @@ impl GenerationSlot {
             Self::RefAud,
             Self::Lipsync,
             Self::Elements,
+            Self::Continue,
             Self::Video,
         ]
     }

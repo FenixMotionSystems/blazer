@@ -35,6 +35,7 @@ fn op_name(op: GenerationOperation) -> &'static str {
         GenerationOperation::ImageToVideo => "frames→video",
         GenerationOperation::ReferenceToVideo => "references→video",
         GenerationOperation::EditVideo => "edit video",
+        GenerationOperation::ContinueVideo => "continue video",
     }
 }
 
@@ -345,7 +346,7 @@ Each call costs money and the person approves it first, so pick the cheapest tie
 Set the effort per call (`quality` for images, `resolution` for video) only within what the tier's model accepts; \
 leave it out to use the tier's default. If the person changes a tier during this conversation, a note tells you.\n\
 To change a picture pass its file path as `image`; to borrow style, subject or layout pass paths or https URLs as `references` \
-(video: `reference_images`). A picture attached to a message is listed with its path at the end of that message; one the person \
+(video: `reference_images`; to continue a clip from its last frame pass it as `continue_from`, and the prompt says only what happens next). A picture attached to a message is listed with its path at the end of that message; one the person \
 names (\"the screenshot called …\") you find with glob. Look at it first so your prompt matches what it shows.\n",
     );
     out.push_str("Image tiers:\n");

@@ -738,6 +738,21 @@ mod tests {
                 .unwrap(),
             GenerationOperation::EditVideo
         );
+        assert_eq!(
+            op(common(json!({"continue_from": "https://x/v.mp4"})))
+                .await
+                .unwrap(),
+            GenerationOperation::ContinueVideo
+        );
+        assert!(
+            op(common(json!({
+                "video": "https://x/a.mp4",
+                "continue_from": "https://x/b.mp4"
+            })))
+            .await
+            .is_err(),
+            "a clip to edit and a clip to continue are refused together"
+        );
         assert!(op(common(json!({"last_frame": "https://x/b.png"})))
             .await
             .is_err());
