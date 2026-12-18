@@ -249,6 +249,9 @@ fn should_expose_in_prompt(
                     // the card could ask.
                     | ToolType::GenerateImage
                     | ToolType::GenerateVideo
+                    // The catalog search only reads: no card needed, offered
+                    // wherever generation is (lote 246).
+                    | ToolType::FindGenerationModels
             );
         }
 
@@ -312,6 +315,8 @@ fn should_expose_in_prompt(
                 // ask.
                 | ToolType::GenerateImage
                 | ToolType::GenerateVideo
+                // Read-only catalog search (lote 246): no card needed.
+                | ToolType::FindGenerationModels
         );
     }
 
@@ -428,6 +433,9 @@ fn should_expose_in_prompt(
             // always_requires_approval), so offering it is safe.
             | ToolType::GenerateImage
             | ToolType::GenerateVideo
+            // The catalog search only reads catalogs: no approval, no spend
+            // (lote 246).
+            | ToolType::FindGenerationModels
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(

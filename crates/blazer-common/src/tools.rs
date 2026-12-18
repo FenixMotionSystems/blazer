@@ -280,6 +280,9 @@ pub enum ToolType {
     /// Create a video from text, frames or references, or edit one.
     /// ALWAYS requires user approval — it spends money.
     GenerateVideo,
+    /// Search the fal and OpenRouter catalogs for image and video models:
+    /// operations, inputs, durations, sizes and prices. Read-only, free.
+    FindGenerationModels,
 
     // --- Planning & State (CRUD Todo) ---
     /// Add new items to the todo list.
@@ -607,6 +610,7 @@ impl ToolType {
             Self::OracleCall => "oracle_call",
             Self::GenerateImage => "generate_image",
             Self::GenerateVideo => "generate_video",
+            Self::FindGenerationModels => "find_generation_models",
             Self::TodoCreate => "todo_create",
             Self::TodoEdit => "todo_edit",
             Self::TodoDelete => "todo_delete",
@@ -770,6 +774,8 @@ impl ToolType {
             "generate_video" | "GenerateVideo" | "video_generate" | "create_video" => {
                 Some(Self::GenerateVideo)
             }
+            "find_generation_models" | "FindGenerationModels" | "find_models"
+            | "search_generation_models" => Some(Self::FindGenerationModels),
             "todo_create" | "TodoCreate" => Some(Self::TodoCreate),
             "todo_edit" | "TodoEdit" => Some(Self::TodoEdit),
             "todo_delete" | "TodoDelete" => Some(Self::TodoDelete),
@@ -981,6 +987,7 @@ impl ToolType {
             Self::OracleCall => "Consult a powerful cloud oracle model when stuck on a problem the local agent cannot resolve on its own",
             Self::GenerateImage => "Create an image from a prompt, or edit one (pass `image`), with a paid model. Every call costs money and waits for the person's approval, where they can adjust prompt, model and options. Write the prompt in English and in detail: subject, composition, style, light, text to render. `model` is a tier (ember = cheapest, bolt = fastest, blaze = best), a named model (muse, flare, sunburst), a fal endpoint id or `openrouter:<model>`; leave it out to use bolt. Inputs (`image`, `references`) are file paths or https URLs — look at an image before referencing it so the prompt matches what it shows. The result is saved to `output_path`",
             Self::GenerateVideo => "Create a video with a paid model: from text, from a first (and optionally last) frame, from reference images/videos/audio, or by editing a video. Every call costs money and waits for the person's approval. Write the prompt in English, describing motion and camera, not only the scene. `model` is a tier (ember, bolt, blaze), a named model (muse, seedance, wan, h3, h3-max, kling, veo, omni), a fal endpoint id or `openrouter:<model>`; leave it out to use bolt. The operation follows from the inputs you give. Not every model takes every input or duration: what does not fit is reported back, not silently changed. The result is saved to `output_path`",
+            Self::FindGenerationModels => "Search the fal and OpenRouter catalogs for image and video models, read-only and free: what each model can do (operations, key inputs, durations, sizes) and what it costs per image or per second («unknown» when the provider publishes no price — never guessed). Use it when the person asks for something the three tiers (ember, bolt, blaze) and the named models do not cover well, or when she asks what is out there. Propose 2 or 3 of the results with their prices and say why, and let the person choose on the approval card before any generate_image/generate_video call: the search itself spends nothing and asks nobody. `kind` is image or video; `operation` narrows it (t2i, edit, t2v, i2v, ref, v2v, continue); `max_price` is a ceiling in dollars per image or per second",
             Self::TodoCreate => "Add new items to the todo list. Mark each item done with todo_complete the moment it is finished — not at the end of the work, and never in one batch at the end. Keep exactly one item in progress while work remains.",
             Self::TodoEdit => "Modify text, priority, or status of an existing todo item. Use it to move an item to in_progress when you start it, and to done the moment it is actually finished.",
             Self::TodoDelete => "Remove specific items from the todo list by ID",
@@ -1125,6 +1132,7 @@ impl ToolType {
             Self::OracleCall => "🔮",
             Self::GenerateImage => "🎨",
             Self::GenerateVideo => "🎬",
+            Self::FindGenerationModels => "🔍",
             Self::TodoCreate => "✅",
             Self::TodoEdit => "✅",
             Self::TodoDelete => "✅",
@@ -1251,6 +1259,7 @@ impl ToolType {
                 | Self::ProposeProvider
                 | Self::ProposeGenerationModel
                 | Self::ImportFalModel
+                | Self::FindGenerationModels
                 | Self::ListAgentTools
                 | Self::ListModels
                 | Self::ListProjectKnowledge
@@ -1354,6 +1363,7 @@ impl ToolType {
                 | Self::ImageAnalysis
                 | Self::GenerateImage
                 | Self::GenerateVideo
+                | Self::FindGenerationModels
                 | Self::ProbeProvider
                 | Self::ImportFalModel
         )
@@ -1505,6 +1515,7 @@ impl ToolType {
             Self::OracleCall,
             Self::GenerateImage,
             Self::GenerateVideo,
+            Self::FindGenerationModels,
             Self::TodoCreate,
             Self::TodoEdit,
             Self::TodoDelete,
@@ -3095,6 +3106,31 @@ impl ToolType {
                     "description": { "type": "string", "description": "One sentence for the person: what this video is for." }
                 },
                 "required": ["prompt", "output_path"]
+            }),
+
+            Self::FindGenerationModels => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["image", "video"],
+                        "description": "What to look for: image models or video models."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Free text: what the model should do («upscaler», «lipsync», «anime style»). Leave it out to browse the kind's categories."
+                    },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["t2i", "edit", "t2v", "i2v", "ref", "v2v", "continue"],
+                        "description": "Narrow to one operation: t2i = create image, edit = edit image, t2v = text to video, i2v = image to video, ref = references to video, v2v = edit video, continue = continue video."
+                    },
+                    "max_price": {
+                        "type": "number",
+                        "description": "Ceiling in dollars per image (image kind) or per second of video (video kind). Models over it, or with no published price to check, are dropped and the drop is counted."
+                    }
+                },
+                "required": ["kind"]
             }),
 
             Self::TodoCreate => serde_json::json!({
@@ -4771,6 +4807,9 @@ impl ToolType {
             Self::OracleCall => "stuck_on: str, question: str",
             Self::GenerateImage => "prompt: str, output_path: str, model?: str, image?: str",
             Self::GenerateVideo => "prompt: str, output_path: str, model?: str, first_frame?: str, continue_from?: str",
+            Self::FindGenerationModels => {
+                "kind: image|video, query?: str, operation?: t2i|edit|t2v|i2v|ref|v2v|continue, max_price?: float"
+            },
             Self::TodoCreate => "items: [{title: str}], list_name?: str",
             Self::TodoEdit => "item_id: int, title?: str, status?: str",
             Self::TodoDelete => "item_ids: [int]",
@@ -4918,6 +4957,9 @@ impl ToolType {
             }
             Self::GenerateVideo => {
                 "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), continue_from?: str (to continue from its last frame), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"
+            }
+            Self::FindGenerationModels => {
+                "kind: image|video (required), query?: str, operation?: t2i|edit|t2v|i2v|ref|v2v|continue, max_price?: float (dollars per image or per second)"
             }
             Self::TodoCreate => "items: [{title: str, priority?: str}], list_name?: str",
             Self::TodoEdit => "item_id: int, title?: str, priority?: str, status?: str",
@@ -5107,6 +5149,7 @@ impl ToolType {
             // Images, video, pages, and reading what the person attached.
             Self::GenerateImage
             | Self::GenerateVideo
+            | Self::FindGenerationModels
             | Self::ImageAnalysis
             | Self::Ocr
             | Self::ReadAttachmentPages
@@ -7650,5 +7693,60 @@ mod argument_coercion_tests {
                 tool.name()
             );
         }
+    }
+
+    /// Lote 246: the catalog search sits next to the generation tools it
+    /// feeds, but it only reads — no approval, no spend, no file.
+    #[test]
+    fn find_generation_models_is_a_read_only_search_next_to_generation() {
+        let tool = ToolType::FindGenerationModels;
+        assert_eq!(tool.name(), "find_generation_models");
+        assert_eq!(
+            ToolType::from_name("find_generation_models"),
+            Some(ToolType::FindGenerationModels)
+        );
+        assert!(ToolType::all().contains(&tool));
+        assert!(tool.is_read_only(), "it only reads catalogs");
+        assert!(!tool.is_destructive(), "nothing is written or spent");
+        assert!(
+            !tool.is_server_side(),
+            "the TUI runs it on the person's machine, like a generation"
+        );
+        assert!(tool.is_network(), "it reads the providers' catalogs");
+        assert!(!tool.is_daily(), "it belongs behind tool_search");
+        assert_eq!(tool.family(), "media");
+        assert!(
+            tool.can_run_inside_a_script(),
+            "a script may look models up"
+        );
+
+        let schema = tool.parameters_schema();
+        assert_eq!(schema["required"], serde_json::json!(["kind"]));
+        for arg in ["query", "kind", "operation", "max_price"] {
+            assert!(
+                schema["properties"].get(arg).is_some(),
+                "the schema names {arg}: {schema}"
+            );
+        }
+        assert_eq!(
+            schema["properties"]["kind"]["enum"],
+            serde_json::json!(["image", "video"])
+        );
+
+        let desc = tool.description();
+        assert!(
+            desc.contains("find_generation_models") || desc.contains("search"),
+            "{desc}"
+        );
+        assert!(
+            desc.contains("2") && desc.contains("3"),
+            "it tells the model to propose two or three options with prices: {desc}"
+        );
+        assert!(tool.args_hint().contains("kind"), "{}", tool.args_hint());
+        assert!(
+            tool.prompt_description().contains("kind"),
+            "{}",
+            tool.prompt_description()
+        );
     }
 }

@@ -161,9 +161,17 @@ pub mod browser;
 pub mod computer_use;
 /// The desk `read_config` reads, and the answer it prints (lote 135b).
 pub mod config;
+
+/// Env vars are process-wide, so every test that sets them (FAL_KEY, the
+/// BLAZER_* base overrides…) takes turns on THIS lock — one per module would
+/// let two tests mutate the same variable under each other (lote 246: the
+/// find_models tests and the generate tests collided on BLAZER_FAL_PRICING_URL).
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub mod control_tokens;
 pub mod env_request;
 pub mod file;
+pub mod find_models;
 pub mod generate;
 pub(crate) mod git_backup;
 pub mod guardrails;
@@ -2901,6 +2909,7 @@ impl ToolExecutor {
                 self.record_generation(&receipt);
                 Ok(receipt.text)
             }
+            ToolType::FindGenerationModels => find_models::find(&args).await,
             ToolType::ImageAnalysis => {
                 image::analyze(
                     &args,

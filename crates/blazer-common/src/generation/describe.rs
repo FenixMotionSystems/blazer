@@ -345,6 +345,7 @@ Each call costs money and the person approves it first, so pick the cheapest tie
 `model` takes a tier name below (bolt is used when you leave it out), a named model, a fal endpoint id or `openrouter:<model>`. \
 Set the effort per call (`quality` for images, `resolution` for video) only within what the tier's model accepts; \
 leave it out to use the tier's default. If the person changes a tier during this conversation, a note tells you.\n\
+When the tiers and named models do not cover what the person asks, or she asks what is out there, `find_generation_models` searches the fal and OpenRouter catalogs (free, read-only, no approval): propose 2-3 of its results with their prices and why before generating.\n\
 To change a picture pass its file path as `image`; to borrow style, subject or layout pass paths or https URLs as `references` \
 (video: `reference_images`; to continue a clip from its last frame pass it as `continue_from`, and the prompt says only what happens next). A picture attached to a message is listed with its path at the end of that message; one the person \
 names (\"the screenshot called …\") you find with glob. Look at it first so your prompt matches what it shows.\n",
@@ -593,5 +594,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("listed with its path"), "{text}");
+    }
+
+    /// Lote 246: the guide points at the catalog search for what the tiers do
+    /// not cover, and asks for a proposal with prices before generating.
+    #[test]
+    fn the_guide_points_at_the_catalog_search_for_what_the_tiers_do_not_cover() {
+        let text = describe_tiers_for_prompt(&GenerationTiersConfig::default());
+        assert!(text.contains("find_generation_models"), "{text}");
+        assert!(text.contains("2-3"), "{text}");
+        assert!(text.contains("read-only"), "{text}");
     }
 }

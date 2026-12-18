@@ -715,7 +715,7 @@
                     <span class="tool-shell-command" title={tc.name}>{shellLine}</span>
                   {:else}
                     <span class="tool-name">{tc.name}</span>
-                    <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                    <span class="tool-args">{formatToolArgsSummary(tc.args, tc.name)}</span>
                   {/if}
                   {#if !awaitingApproval}
                     <span class="tool-ok" class:tool-failed={tc.status === 'error'}>

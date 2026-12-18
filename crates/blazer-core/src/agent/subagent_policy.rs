@@ -233,8 +233,9 @@ pub const ALLOWANCES: &[Allowance] = &[
     },
     Allowance {
         what: "search",
-        detail: "grep and glob the project, search and fetch the web, and search the \
-                 project's knowledge",
+        detail: "grep and glob the project, search and fetch the web, search the \
+                 project's knowledge, and look up generation models in the fal and \
+                 OpenRouter catalogs (read-only: it spends nothing)",
         tools: &[
             ToolType::Grep,
             ToolType::Glob,
@@ -246,6 +247,9 @@ pub const ALLOWANCES: &[Allowance] = &[
             ToolType::YoutubeInspect,
             ToolType::KnowledgeSearch,
             ToolType::KnowledgeRead,
+            // Lote 246: a headless agent may look models up, though it can
+            // never generate (those always ask a person it does not have).
+            ToolType::FindGenerationModels,
         ],
     },
     Allowance {

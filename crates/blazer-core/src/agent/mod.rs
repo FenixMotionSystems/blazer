@@ -12632,6 +12632,38 @@ mod approval_gating_tests {
         }
     }
 
+    /// Lote 246: the catalog search only reads — unlike the generation it
+    /// feeds, it asks nobody and spends nothing. It must behave exactly like
+    /// `web_search`, the read-only network tool it resembles, so the two
+    /// cannot drift apart.
+    #[test]
+    fn searching_generation_models_asks_nobody_because_it_only_reads() {
+        let tool = ToolType::FindGenerationModels;
+        assert!(!always_requires_approval(&tool), "{tool:?}");
+        assert!(!tool.is_destructive(), "{tool:?}");
+        assert!(tool.is_read_only(), "{tool:?}");
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
+        ] {
+            for web in [false, true] {
+                assert_eq!(
+                    allows_tool_without_host_approval_pure(&tool, &mode, web, true),
+                    allows_tool_without_host_approval_pure(&ToolType::WebSearch, &mode, web, true),
+                    "{tool:?} must behave like web_search in {mode:?} (web: {web})"
+                );
+            }
+        }
+        // A headless child may search too, though it can never generate.
+        assert_eq!(subagent_policy::refusal(&tool, None), None, "{tool:?}");
+        assert!(
+            subagent_policy::allowed_without_asking(&tool, None, false),
+            "the search row of the child's list holds it"
+        );
+    }
+
     #[test]
     fn skill_changes_ask_a_human_on_every_surface_and_mode() {
         // Creating or refining a skill steers every future session, so it

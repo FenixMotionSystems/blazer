@@ -3416,6 +3416,13 @@ pub struct ChatGptModelEntry {
 #[derive(Debug, serde::Deserialize)]
 pub struct OpenAiCompatModelEntry {
     pub id: String,
+    /// OpenRouter: the model's human name. Other providers that send it are
+    /// read the same way; one that does not simply leaves it unset.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// OpenRouter: what the model is for, in the provider's words.
+    #[serde(default)]
+    pub description: Option<String>,
     /// The window OpenRouter declares for this model. u64 so an absurd value
     /// is dropped by the conversion below instead of failing the whole list.
     #[serde(default)]
@@ -3423,6 +3430,12 @@ pub struct OpenAiCompatModelEntry {
     /// OpenRouter: `architecture.input_modalities` (`text`, `image`, `audio`…).
     #[serde(default)]
     pub architecture: Option<OpenAiCompatArchitecture>,
+    /// OpenRouter: what a call costs, per unit (`pricing.image_output` is
+    /// dollars per image). Read raw on purpose: OpenRouter sends the numbers
+    /// as strings, and a strict type would fail the whole list over one
+    /// foreign entry.
+    #[serde(default)]
+    pub pricing: Option<serde_json::Value>,
     /// OpenRouter: the request parameters the model takes (`tools`,
     /// `reasoning`…). Its presence is what makes an absent `tools` a «no».
     #[serde(default)]

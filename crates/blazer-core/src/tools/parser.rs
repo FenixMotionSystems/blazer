@@ -2803,6 +2803,8 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::Canvas
             | ToolType::CanvasEdit
             | ToolType::KnowledgeSearch
+            // Lote 246: the catalog search only reads, like web_search.
+            | ToolType::FindGenerationModels
     )
 }
 

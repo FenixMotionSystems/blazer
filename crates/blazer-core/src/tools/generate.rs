@@ -901,8 +901,9 @@ mod tests {
 
     // ---- a whole generation against a pretend fal -----------------------
 
-    /// Env vars are process-wide; the tests that set them take turns.
-    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Env vars are process-wide; the tests that set them take turns on the
+    /// lock every tool test shares (tools::TEST_ENV_LOCK).
+    use crate::tools::TEST_ENV_LOCK as ENV;
 
     /// A throwaway fal: queue, status, result (with the billed-units header),
     /// the file itself, and the price list.

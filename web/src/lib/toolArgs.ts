@@ -1,7 +1,8 @@
 // Mirrors crates/blazer-client/src/tui/render/utils.rs::format_tool_args_summary
 // so tool calls read the same way on web and TUI. `args` arrives as the raw
-// JSON string the server sent (see ToolCall.args in types.ts).
-export function formatToolArgsSummary(args: string): string {
+// JSON string the server sent (see ToolCall.args in types.ts). `name` is the
+// tool's own name, for the few rows whose shape only the name tells (lote 246).
+export function formatToolArgsSummary(args: string, name?: string): string {
   let parsed: Record<string, unknown>;
   try {
     const value: unknown = JSON.parse(args);
@@ -15,6 +16,19 @@ export function formatToolArgsSummary(args: string): string {
 
   const str = (v: unknown): string | undefined =>
     typeof v === 'string' && v.trim() ? v : undefined;
+
+  // `find_generation_models` (lote 246): the row names the kind, the operation
+  // when it narrows the search, and the words asked for — the same phrase the
+  // TUI paints (model_search_phrase in render/utils.rs).
+  if (name === 'find_generation_models') {
+    const kind = str(parsed.kind) ?? '';
+    const operation = str(parsed.operation);
+    const query = str(parsed.query);
+    let out = kind;
+    if (operation) out += ` · ${operation}`;
+    if (query) out += ` · «${query}»`;
+    if (out) return out;
+  }
 
   // `send_message`: who reads it and what it says. The row cuts it to one line.
   const to = str(parsed.to);

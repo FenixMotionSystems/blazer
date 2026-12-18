@@ -339,6 +339,10 @@ fn available_host_tools_json(
             // tool.
             ToolType::GenerateImage,
             ToolType::GenerateVideo,
+            // Lote 246: the catalog search only reads (no card needed, no
+            // spend), so the web chat is offered it next to the generation
+            // tools it feeds. Mirror: system_prompt.rs should_expose_in_prompt.
+            ToolType::FindGenerationModels,
             // Lote 135d: los ajustes del servidor. La lista es el permiso de
             // ejecución del turno (`execute_unprotected` la consulta), así que
             // sin estas dos filas el chat de la web tendría el desk y no podría
@@ -416,6 +420,11 @@ fn available_host_tools_json(
             ToolType::KnowledgeSearch,
             ToolType::KnowledgeRead,
             ToolType::RenderPdfPages,
+            // Lote 246: the catalog search only reads, so a headless surface
+            // (a coder job, a TUI in server mode) is offered it even though it
+            // is not offered the paid generation tools, which need a card
+            // nobody here can answer.
+            ToolType::FindGenerationModels,
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
         if !is_tui_or_fenixpad {
@@ -1695,6 +1704,63 @@ mod tests {
             assert!(
                 prompt_tools.contains(&tool),
                 "{paid} is in the server's web-chat manifest but not in the turn's allowlist: every call to it is dropped before the card can ask"
+            );
+        }
+    }
+
+    /// Lote 246: the catalog search reaches the web chat like the generation
+    /// tools it feeds, survives the core's own allowlist (the lote 244 bug),
+    /// and asks nobody — it only reads. A headless coder job is offered it
+    /// too, though never the paid generation tools.
+    #[test]
+    fn the_catalog_search_reaches_the_web_chat_and_the_coder_without_asking() {
+        let tool = blazer_common::ToolType::FindGenerationModels;
+        assert_eq!(tool.name(), "find_generation_models");
+        assert!(
+            !blazer_core::agent::always_requires_approval(&tool),
+            "the search only reads catalogs: it must not ask"
+        );
+
+        // The web chat's manifest offers it, and the turn's allowlist keeps it.
+        let web_chat = tool_ids(ClientSurface::Web, PromptWorkload::Chat, true, true);
+        assert!(
+            web_chat.iter().any(|id| id == "find_generation_models"),
+            "the web chat lost the catalog search: {web_chat:?}"
+        );
+        let available = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            true,
+            true,
+            true,
+            &[],
+            false,
+        );
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": available },
+        });
+        let prompt_tools = blazer_core::tools::system_prompt::prompt_tools_from_host_manifest(
+            Some(&manifest.to_string()),
+            blazer_core::tools::SessionTools::CLOSED,
+        );
+        assert!(
+            prompt_tools.contains(&tool),
+            "find_generation_models is in the server's web-chat manifest but not in the turn's allowlist: every call to it would be dropped (the lote 244 bug)"
+        );
+
+        // A coder job (autonomous, no card, nobody to ask) is offered the
+        // search but never the paid generation tools.
+        let coder = tool_ids(ClientSurface::Web, PromptWorkload::Autonomous, true, true);
+        assert!(
+            coder.iter().any(|id| id == "find_generation_models"),
+            "a headless coder job lost the catalog search: {coder:?}"
+        );
+        for paid in ["generate_image", "generate_video"] {
+            assert!(
+                !coder.iter().any(|id| id == paid),
+                "{paid} reached a coder job, which has no card to ask with"
             );
         }
     }

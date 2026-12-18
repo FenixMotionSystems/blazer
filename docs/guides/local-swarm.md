@@ -118,7 +118,7 @@ The list is `ALLOWANCES` in that file, and this section mirrors it row for row
 (a test fails if the two drift apart):
 
 - **read** — read files and folders, look at a PDF's pages or an image, and read the memory, skills, plans and artefacts this project already has
-- **search** — grep and glob the project, search and fetch the web, and search the project's knowledge
+- **search** — grep and glob the project, search and fetch the web, search the project's knowledge, and look up generation models in the fal and OpenRouter catalogs (read-only: it spends nothing)
 - **write inside your work folder** — write, edit, move and copy files — inside the folder you were given, never outside it
 - **non-destructive commands** — run shell commands that do not destroy anything: builds, tests, git status and diff, listings, and the sandboxed workspace_exec
 - **keep your own notes** — create and tick your todo list, and write a plan in the session's plans folder
