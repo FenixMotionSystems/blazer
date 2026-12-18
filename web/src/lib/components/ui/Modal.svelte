@@ -28,10 +28,11 @@
 {#if app.modal}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="overlay" onclick={onOverlay}>
-    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url} class:confirm-modal={app.modal.type === 'confirm'} class:agent-project-modal={app.modal.type === 'agentProject'} class:settings-modal={app.modal.type === 'settings'}>
+    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:vid-modal={app.modal.type === 'vid' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url} class:confirm-modal={app.modal.type === 'confirm'} class:agent-project-modal={app.modal.type === 'agentProject'} class:settings-modal={app.modal.type === 'settings'}>
       <div class="modal-head">
         <span class="modal-title">
           {#if app.modal.type === 'img'} {app.modal.name}
+          {:else if app.modal.type === 'vid'} {app.modal.name}
           {:else if app.modal.type === 'pdf'} {app.modal.name}
           {:else if app.modal.type === 'aud'} {app.modal.name}
           {:else if app.modal.type === 'code'} {app.modal.name}
@@ -66,6 +67,20 @@
                   <path d="M6.002 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/>
                   <path d="M2.002 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm12 1a1 1 0 0 1 1 1v6.5l-3.777-1.947a.5.5 0 0 0-.577.093l-3.71 3.71-2.66-1.772a.5.5 0 0 0-.63.062L1.002 12V3a1 1 0 0 1 1-1z"/>
                 </svg>
+                <span>{app.modal.name} · {copy.imgNoPreview}</span>
+              </div>
+            {/if}
+          </div>
+
+        {:else if app.modal.type === 'vid'}
+          <div class="img-wrap">
+            {#if app.modal.url}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <!-- A generated clip has no captions to offer, and inventing a
+                   track would be a lie about a file nobody has listened to. -->
+              <video class="vid-preview" src={app.modal.url} controls playsinline preload="metadata"></video>
+            {:else}
+              <div class="img-placeholder">
                 <span>{app.modal.name} · {copy.imgNoPreview}</span>
               </div>
             {/if}
@@ -222,6 +237,11 @@
 }
 .modal.img-modal .img-wrap { padding: 12px; min-height: 0; background: var(--bg); }
 .modal.img-modal .img-preview { max-width: 75vw; max-height: 75dvh; }
+.modal.vid-modal {
+  max-width: 90vw; width: auto; max-height: 92dvh;
+}
+.modal.vid-modal .img-wrap { padding: 12px; min-height: 0; background: var(--bg); }
+.modal.vid-modal .vid-preview { max-width: 75vw; max-height: 75dvh; }
 
 .img-wrap {
   display: flex; align-items: center; justify-content: center;
@@ -240,6 +260,13 @@
   max-width: 100%;
   max-height: 68dvh;
   object-fit: contain;
+  border-radius: var(--r);
+  background: var(--surface-2);
+}
+.vid-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 68dvh;
   border-radius: var(--r);
   background: var(--surface-2);
 }

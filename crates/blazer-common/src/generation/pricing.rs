@@ -475,11 +475,7 @@ pub fn billed(price: &FalPrice, units: f64) -> GenerationCost {
     } else {
         format!(
             "{units} {} × {}",
-            if price.unit.is_empty() {
-                "unit"
-            } else {
-                &price.unit
-            },
+            agreed_noun(&price.unit, units),
             money(price.unit_price)
         )
     };
@@ -488,6 +484,29 @@ pub fn billed(price: &FalPrice, units: f64) -> GenerationCost {
         basis: CostBasis::Billed,
         how,
         detail: None,
+    }
+}
+
+/// The noun of a billed line, agreeing with its count. fal's price page
+/// spells the unit however it likes («images» for a per-image rate), and the
+/// receipt read «1 images»: the words follow the number, not the page.
+fn agreed_noun(unit: &str, units: f64) -> String {
+    let word = unit.trim().to_ascii_lowercase();
+    let one = (units - 1.0).abs() < 1e-9;
+    if word.is_empty() {
+        return if one { "unit" } else { "units" }.to_string();
+    }
+    if one {
+        // Drop one trailing «s», unless that would leave nothing or the word
+        // ends in a double «s» («ss» is not a plural marker).
+        match word.strip_suffix('s') {
+            Some(stem) if !stem.is_empty() && !stem.ends_with('s') => stem.to_string(),
+            _ => word,
+        }
+    } else if word.ends_with('s') {
+        word
+    } else {
+        format!("{word}s")
     }
 }
 
@@ -694,6 +713,23 @@ mod tests {
         assert!((cost.usd - 0.0043).abs() < 1e-12);
         assert_eq!(cost.how, "priced per request");
         assert_eq!(billed(&per("images", 0.01), 2.0).how, "2 images × $0.010");
+    }
+
+    /// The live 18-12 receipt read «1 images × $0.010»: fal's price page
+    /// spells the unit however it likes, and the words must follow the count,
+    /// not the page's spelling.
+    #[test]
+    fn a_billed_line_agrees_in_number_with_its_units() {
+        assert_eq!(billed(&per("images", 0.01), 1.0).how, "1 image × $0.010");
+        assert_eq!(billed(&per("images", 0.01), 3.0).how, "3 images × $0.010");
+        assert_eq!(billed(&per("image", 0.011), 1.0).how, "1 image × $0.011");
+        assert_eq!(billed(&per("second", 0.05), 8.0).how, "8 seconds × $0.050");
+        assert_eq!(billed(&per("seconds", 0.05), 1.0).how, "1 second × $0.050");
+        assert_eq!(billed(&per("video", 0.08), 1.0).how, "1 video × $0.080");
+        assert_eq!(billed(&per("videos", 0.08), 2.0).how, "2 videos × $0.080");
+        // No unit at all still reads as a unit, in either number.
+        assert_eq!(billed(&per("", 0.5), 1.0).how, "1 unit × $0.500");
+        assert_eq!(billed(&per("", 0.5), 2.0).how, "2 units × $0.500");
     }
 
     #[test]

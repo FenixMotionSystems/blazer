@@ -37,6 +37,21 @@ pub fn runner_base_url() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The runner workspaces' root as THIS container sees it: the same volume the
+/// runner mounts, shared at the same path, and the same env var the runner
+/// itself reads (`BLAZER_WORKSPACES_DIR`, `/workspaces` by default). The web
+/// chat's file tools, the host manifest and the media route all resolve
+/// against it, so the three can never disagree about where a turn's files
+/// live.
+pub fn shared_workspaces_root() -> PathBuf {
+    std::env::var("BLAZER_WORKSPACES_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/workspaces"))
+}
+
 /// The shared secret for the runner, read through the one definition both
 /// sides use (`blazer_common::runner_auth`). They used to disagree on whether a
 /// whitespace-only value counted as configured, which turned a stray space in a

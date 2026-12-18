@@ -94,14 +94,14 @@
     if (!broken.includes(path)) broken = [...broken, path];
   }
 
-  function openFull(): void {
-    const first = urls[0];
-    if (!first) return;
-    app.modal = {
-      type: 'img',
-      name: mediaName(first.path),
-      url: first.url,
-    };
+  function openFull(item: { path: string; url: string }): void {
+    const name = mediaName(item.path);
+    // A clip opens in its own modal, with its player and sound; a picture in
+    // the image one. Audio keeps its inline player and has no large view.
+    app.modal =
+      kind === 'video'
+        ? { type: 'vid', name, url: item.url }
+        : { type: 'img', name, url: item.url };
   }
 
   $effect(() => {
@@ -180,7 +180,7 @@
           <button
             class="media-open"
             type="button"
-            onclick={openFull}
+            onclick={() => openFull(item)}
             title={mediaName(item.path)}
             aria-label={prompt || mediaName(item.path)}
           >
@@ -192,6 +192,26 @@
               onerror={() => mediaFailed(item.path)}
             />
           </button>
+        {/if}
+        {#if !failed}
+          <div class="media-actions">
+            {#if kind !== 'audio'}
+              <button
+                type="button"
+                class="media-action"
+                onclick={() => openFull(item)}
+              >
+                {copy.mediaOpenLarge}
+              </button>
+            {/if}
+            <a
+              class="media-action"
+              href={item.url}
+              download={mediaName(item.path)}
+            >
+              {copy.mediaDownload}
+            </a>
+          </div>
         {/if}
       {/each}
     </div>
@@ -266,6 +286,26 @@
   }
   .media-open:hover img {
     border-color: var(--border-2);
+  }
+  .media-actions {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    font-size: 12px;
+    font-family: var(--font-mono);
+  }
+  .media-action {
+    color: var(--text-3);
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    text-decoration: none;
+    font: inherit;
+  }
+  .media-action:hover {
+    color: var(--text-1);
+    text-decoration: underline;
   }
   .media-broken {
     color: var(--text-3);

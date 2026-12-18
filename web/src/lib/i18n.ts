@@ -1437,6 +1437,8 @@ export const I18N = {
     audioTranscript: 'Transcripción',
     audioUnplayable: 'No se puede reproducir este audio aquí.',
     imgNoPreview: 'sin vista previa',
+    mediaOpenLarge: 'Abrir en grande',
+    mediaDownload: 'Descargar',
     // Ajustes (lote 161): lo que quedaba escrito a mano en español dentro de la
     // pantalla de Ajustes. Cada clave lleva el prefijo de su sección para poder
     // leerlas juntas; los textos largos son los mismos que había, para que el
@@ -2913,6 +2915,8 @@ export const I18N = {
     audioTranscript: 'Transcription',
     audioUnplayable: 'This audio cannot be played here.',
     imgNoPreview: 'no preview',
+    mediaOpenLarge: 'Open large',
+    mediaDownload: 'Download',
     // Settings (lote 161): what was still written by hand in Spanish inside the
     // settings screen. Same keys as the Spanish block, in the same order.
     settingsBoundaryLabel: 'Settings · {section}',

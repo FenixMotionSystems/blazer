@@ -1104,8 +1104,12 @@ pub fn build_host_capabilities_manifest(
             // tools + attachments disconnected from the jail — the old
             // runner-attachments gap. The shared volume + these paths close it.)
             // `/workspaces` must match the runner's BLAZER_WORKSPACES_DIR and the
-            // `blazer-workspaces:/workspaces` mount on the blazer service.
-            let ws_root = format!("/workspaces/{workspace_id}");
+            // `blazer-workspaces:/workspaces` mount on the blazer service; both
+            // sides read it through `runner::shared_workspaces_root()`.
+            let ws_root = crate::runner::shared_workspaces_root()
+                .join(workspace_id)
+                .display()
+                .to_string();
             workspace.insert("root".into(), json!(ws_root));
             workspace.insert("workspaceRoot".into(), json!(ws_root));
             workspace.insert("repoDir".into(), json!(format!("{ws_root}/repo")));

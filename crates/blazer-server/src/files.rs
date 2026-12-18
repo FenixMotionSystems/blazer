@@ -1214,6 +1214,26 @@ pub fn resolve_session_media(
     if !blazer_core::is_safe_session_id(session_id) {
         anyhow::bail!("invalid session id: {session_id}");
     }
+    let requested = checked_media_request(relative)?;
+
+    let mut roots = vec![session_workspace_dir(base_dir, session_id)];
+    if let Some(slug) = project.map(str::trim).filter(|slug| !slug.is_empty()) {
+        roots.push(project_root_dir(base_dir, slug));
+    }
+    roots.push(repo_worktree_dir(base_dir, session_id));
+
+    for root in roots {
+        if let Some(real) = resolve_under_root(&root, &requested) {
+            return Ok(real);
+        }
+    }
+    anyhow::bail!("no such generated file: {}", relative.trim())
+}
+
+/// The checks every media name must pass, whichever root it is resolved
+/// against: the name comes from the client, so it may not climb out with
+/// `..`, and it must be a kind a card can paint.
+fn checked_media_request(relative: &str) -> Result<PathBuf> {
     let trimmed = relative.trim();
     if trimmed.is_empty() {
         anyhow::bail!("a media file is needed");
@@ -1231,30 +1251,43 @@ pub fn resolve_session_media(
     if generated_media_mime(requested).is_none() {
         anyhow::bail!("not a picture, a video or a sound: {trimmed}");
     }
+    Ok(requested.to_path_buf())
+}
 
-    let mut roots = vec![session_workspace_dir(base_dir, session_id)];
-    if let Some(slug) = project.map(str::trim).filter(|slug| !slug.is_empty()) {
-        roots.push(project_root_dir(base_dir, slug));
-    }
-    roots.push(repo_worktree_dir(base_dir, session_id));
+/// The file a name points at under one root, if it really lands inside it.
+/// `canonicalize` is what catches a symlink pointing out — the same escape
+/// as `..`.
+fn resolve_under_root(root: &Path, requested: &Path) -> Option<PathBuf> {
+    let real_root = std::fs::canonicalize(root).ok()?;
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let real = std::fs::canonicalize(candidate).ok()?;
+    (real.starts_with(&real_root) && real.is_file()).then_some(real)
+}
 
-    for root in roots {
-        let Ok(real_root) = std::fs::canonicalize(&root) else {
-            continue;
-        };
-        let candidate = if requested.is_absolute() {
-            requested.to_path_buf()
-        } else {
-            root.join(requested)
-        };
-        let Ok(real) = std::fs::canonicalize(candidate) else {
-            continue;
-        };
-        if real.starts_with(&real_root) && real.is_file() {
-            return Ok(real);
-        }
+/// The runner workspace a web-chat turn runs in (lote 250): its volume is
+/// shared into this container at the same path, so a generation's `path:`
+/// line — relative to that folder — resolves here too. The workspace id is
+/// not client input (it comes from the session's own binding), and is
+/// validated all the same; the name is checked exactly as in the session's
+/// own folders.
+pub fn resolve_runner_media(
+    workspaces_root: &Path,
+    workspace_id: &str,
+    relative: &str,
+) -> Result<PathBuf> {
+    if !blazer_core::is_safe_session_id(workspace_id) {
+        anyhow::bail!("invalid workspace id: {workspace_id}");
     }
-    anyhow::bail!("no such generated file: {trimmed}")
+    let requested = checked_media_request(relative)?;
+    let root = workspaces_root.join(workspace_id);
+    if let Some(real) = resolve_under_root(&root, &requested) {
+        return Ok(real);
+    }
+    anyhow::bail!("no such generated file: {}", relative.trim())
 }
 
 pub async fn list_session_files(
@@ -4629,5 +4662,104 @@ mod generated_media_tests {
         let error = resolve_session_media(dir.path(), "../otra", None, "assets/fenix.png")
             .expect_err("a session id that climbs");
         assert!(error.to_string().contains("invalid session id"), "{error}");
+    }
+
+    /// Lote 250: the web chat's turn runs in the runner's workspace, a volume
+    /// shared into this container at the same path, so a generation's `path:`
+    /// line — relative to that folder — has to resolve there too.
+    #[test]
+    fn a_picture_in_the_runner_workspace_is_found() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("workspaces");
+        let media = root.join("ws-1").join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("muse_test_01_base.png"), b"png").unwrap();
+
+        let found = resolve_runner_media(&root, "ws-1", "media/muse_test_01_base.png")
+            .expect("the picture the runner turn wrote");
+        assert_eq!(found.file_name().unwrap(), "muse_test_01_base.png");
+        assert_eq!(
+            found.parent().unwrap(),
+            std::fs::canonicalize(&media).unwrap()
+        );
+    }
+
+    /// An absolute path is accepted only inside the same workspace (lote 204
+    /// rule, same as the session's own folders).
+    #[test]
+    fn an_absolute_path_inside_the_runner_workspace_is_the_same_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("workspaces");
+        let media = root.join("ws-1").join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let picture = media.join("fenix.png");
+        std::fs::write(&picture, b"png").unwrap();
+
+        let found = resolve_runner_media(&root, "ws-1", picture.to_str().unwrap())
+            .expect("the absolute path the generation tool reported");
+        assert_eq!(found, std::fs::canonicalize(&picture).unwrap());
+    }
+
+    /// The name comes from the client: it may not climb out of the workspace,
+    /// and another workspace's file is not this session's picture.
+    #[test]
+    fn a_name_that_leaves_the_runner_workspace_is_refused() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("workspaces");
+        std::fs::create_dir_all(root.join("ws-1").join("media")).unwrap();
+        std::fs::create_dir_all(root.join("ws-2")).unwrap();
+        std::fs::write(root.join("ws-2").join("secreto.png"), b"png").unwrap();
+        std::fs::write(root.join("ws-1").join("media").join("fenix.png"), b"png").unwrap();
+
+        for attempt in [
+            "../ws-2/secreto.png",
+            "media/../../ws-2/secreto.png",
+            root.join("ws-2").join("secreto.png").to_str().unwrap(),
+            "/etc/passwd",
+        ] {
+            assert!(
+                resolve_runner_media(&root, "ws-1", attempt).is_err(),
+                "«{attempt}» should not resolve"
+            );
+        }
+        // Sanity: the workspace's own picture still resolves.
+        assert!(resolve_runner_media(&root, "ws-1", "media/fenix.png").is_ok());
+    }
+
+    /// A symlink inside the workspace that points out is the same escape.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_runner_workspace_is_refused() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("workspaces");
+        let media = root.join("ws-1").join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let outside = dir.path().join("secreto.png");
+        std::fs::write(&outside, b"png").unwrap();
+        std::os::unix::fs::symlink(&outside, media.join("atajo.png")).unwrap();
+
+        assert!(resolve_runner_media(&root, "ws-1", "media/atajo.png").is_err());
+    }
+
+    /// Only what a card can paint, and a workspace id that climbs is refused.
+    #[test]
+    fn runner_media_keeps_the_type_and_id_checks() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("workspaces");
+        let media = root.join("ws-1").join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(media.join("notas.txt"), b"hola").unwrap();
+        std::fs::write(media.join("fenix.png"), b"png").unwrap();
+
+        let error = resolve_runner_media(&root, "ws-1", "media/notas.txt")
+            .expect_err("a text file is not a picture");
+        assert!(
+            error.to_string().contains("not a picture, a video or a sound"),
+            "{error}"
+        );
+        let error = resolve_runner_media(&root, "../otra", "media/fenix.png")
+            .expect_err("a workspace id that climbs");
+        assert!(error.to_string().contains("invalid workspace id"), "{error}");
+        assert!(resolve_runner_media(&root, "ws-1", "media/fenix.png").is_ok());
     }
 }
