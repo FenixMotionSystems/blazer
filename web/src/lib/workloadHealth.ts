@@ -54,7 +54,18 @@ export function buildWorkloadRows(payload: unknown): WorkloadRow[] {
   if (!workloads || typeof workloads !== 'object') return [];
 
   return Object.entries(workloads).map(([key, raw]) => {
-    const health = (raw ?? {}) as WorkloadHealth;
+    // A workload that is not even an object is reported as unreadable: not
+    // optimistically healthy, and not as "configured but silent" either.
+    if (!raw || typeof raw !== 'object') {
+      return {
+        key,
+        label: LABELS[key] ?? key,
+        status: 'failing' as WorkloadStatus,
+        detail: 'Dato ilegible',
+        needsAttention: true,
+      };
+    }
+    const health = raw as WorkloadHealth;
     const status = readStatus(health.status);
     return {
       key,
@@ -72,10 +83,14 @@ function describeWorkload(status: WorkloadStatus, health: WorkloadHealth): strin
   if (status === 'notConfigured') return 'Sin ruta dedicada';
   if (status === 'failing') {
     // The error is the whole value of the screen: without it you know something
-    // is wrong but not what, which is barely better than silence.
-    return health.error?.trim() || 'Configurada, pero no responde';
+    // is wrong but not what, which is barely better than silence. Read it
+    // defensively — a number here must not take the list down with it.
+    const error = typeof health.error === 'string' ? health.error.trim() : '';
+    return error || 'Configurada, pero no responde';
   }
-  const parts = [health.providerId, health.model].filter(Boolean);
+  const parts = [health.providerId, health.model].filter(
+    (part): part is string => typeof part === 'string' && part.length > 0,
+  );
   return parts.length ? parts.join(' · ') : 'Responde';
 }
 

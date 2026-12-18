@@ -76,4 +76,22 @@ describe('la barrera de una sección', () => {
       logged.mockRestore();
     }
   });
+
+  test('el aviso dice qué falló, en un detalle plegable con el mensaje', () => {
+    const logged = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      render();
+      const failed = document.querySelector('[data-section-failed="rota"]');
+      expect(failed).not.toBeNull();
+      const detail = failed?.querySelector('details');
+      expect(detail).not.toBeNull();
+      // The message itself, not just the generic sentence: without it «Algo ha
+      // fallado» is all the person gets, and retrying changes nothing.
+      const message = detail?.querySelector('pre')?.textContent ?? '';
+      expect(message.length).toBeGreaterThan(0);
+      expect(message).toContain('duplicate');
+    } finally {
+      logged.mockRestore();
+    }
+  });
 });
