@@ -78,7 +78,9 @@ fn family_ids(kind: GenerationKind) -> Vec<String> {
 
 /// The translation key for one operation, so the sentence that says what a new
 /// model can do reads in the person's language.
-fn operation_key(operation: blazer_common::generation::GenerationOperation) -> &'static str {
+pub(crate) fn operation_key(
+    operation: blazer_common::generation::GenerationOperation,
+) -> &'static str {
     use blazer_common::generation::GenerationOperation::*;
     match operation {
         CreateImage => "gen-op-t2i",
@@ -87,6 +89,7 @@ fn operation_key(operation: blazer_common::generation::GenerationOperation) -> &
         ImageToVideo => "gen-op-i2v",
         ReferenceToVideo => "gen-op-ref",
         EditVideo => "gen-op-v2v",
+        ContinueVideo => "gen-op-continue",
     }
 }
 

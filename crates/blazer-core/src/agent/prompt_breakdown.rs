@@ -675,7 +675,9 @@ mod tests {
         ("## Working on code", 650),
         ("## Surface: terminal", 500),
         ("## Delegation", 300),
-        ("## Generating images and video", 450),
+        // Lote 245: the section teaches `continue_from` (continue a clip from
+        // its last frame) and the Muse Video tier lists the new operation.
+        ("## Generating images and video", 470),
         ("## Todo lists", 440),
         ("## Modes & escalation", 260),
         // Carried only where there is no `tool_search` to fetch it, so it is

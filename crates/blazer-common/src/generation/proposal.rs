@@ -33,13 +33,14 @@ pub fn slot_args(kind: GenerationKind) -> &'static [(&'static str, GenerationSlo
             ("reference_audios", GenerationSlot::RefAud),
             ("lipsync_audio", GenerationSlot::Lipsync),
             ("video", GenerationSlot::Video),
+            ("continue_from", GenerationSlot::Continue),
         ],
     }
 }
 
 /// The operation follows from what was given: an image to edit makes an edit;
-/// a video makes a video edit; a first frame, image-to-video; references alone,
-/// reference-to-video.
+/// a video makes a video edit; a clip to continue makes a continue-video; a
+/// first frame, image-to-video; references alone, reference-to-video.
 pub fn infer_operation(
     kind: GenerationKind,
     given: &BTreeMap<GenerationSlot, Vec<String>>,
@@ -56,7 +57,14 @@ pub fn infer_operation(
             if has(GenerationSlot::End) && !has(GenerationSlot::Start) {
                 return Err("last_frame needs a first_frame too".to_string());
             }
-            if has(GenerationSlot::Video) {
+            if has(GenerationSlot::Continue) && has(GenerationSlot::Video) {
+                return Err(
+                    "continue_from and video are different operations; give only one".to_string()
+                );
+            }
+            if has(GenerationSlot::Continue) {
+                GenerationOperation::ContinueVideo
+            } else if has(GenerationSlot::Video) {
                 GenerationOperation::EditVideo
             } else if has(GenerationSlot::Start) {
                 GenerationOperation::ImageToVideo
@@ -610,6 +618,37 @@ mod tests {
         assert_eq!(proposal.operation, GenerationOperation::EditImage);
         assert_eq!(proposal.to_args()["image"], json!("photo.png"));
         assert_eq!(proposal.to_args()["references"], json!(["a.png", "b.png"]));
+    }
+
+    #[test]
+    fn a_video_to_continue_is_its_own_operation_and_round_trips() {
+        let call = json!({
+            "prompt": "the red panda climbs down the branch",
+            "output_path": "o.mp4",
+            "continue_from": "clip.mp4"
+        });
+        let proposal = GenerationProposal::from_args(GenerationKind::Video, &call).unwrap();
+        assert_eq!(
+            proposal.operation.id_str(),
+            "continue",
+            "continue_from picks the continue-video operation"
+        );
+        assert_eq!(
+            proposal.to_args()["continue_from"],
+            json!("clip.mp4"),
+            "the clip travels in the call the tool will run"
+        );
+        // A clip to edit and a clip to continue are two different operations.
+        let both = json!({
+            "prompt": "p",
+            "output_path": "o.mp4",
+            "video": "a.mp4",
+            "continue_from": "b.mp4"
+        });
+        assert!(
+            GenerationProposal::from_args(GenerationKind::Video, &both).is_err(),
+            "giving both clips is refused, not silently resolved"
+        );
     }
 
     #[test]

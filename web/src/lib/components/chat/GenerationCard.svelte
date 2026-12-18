@@ -59,6 +59,15 @@
       noFile: 'falta el nombre del fichero',
       failed: 'no se pudo consultar la tarjeta',
       cannotStop: 'Una vez enviada, esta generación ya no se puede parar; se cobra igual.',
+      ops: {
+        t2i: 'Crear imagen',
+        edit: 'Editar imagen',
+        t2v: 'Texto a vídeo',
+        i2v: 'Imagen a vídeo',
+        ref: 'Con referencias',
+        v2v: 'Editar vídeo',
+        continue: 'Continuar vídeo',
+      },
     },
     en: {
       image: 'Generate image',
@@ -83,6 +92,15 @@
       noFile: 'the file name is missing',
       failed: 'could not read the card',
       cannotStop: 'Once it is sent, this generation can no longer be stopped; you are charged either way.',
+      ops: {
+        t2i: 'Create image',
+        edit: 'Edit image',
+        t2v: 'Text to video',
+        i2v: 'Image to video',
+        ref: 'With references',
+        v2v: 'Edit video',
+        continue: 'Continue video',
+      },
     },
   } as const;
 
@@ -145,6 +163,13 @@
   });
 
   const effortLabel = $derived(view?.effort_key === 'resolution' ? t.resolution : t.quality);
+  // The operation the call resolves to, in the reader's language, as the
+  // TUI's approval card titles it («Generar vídeo · Continuar vídeo»).
+  const opLabel = $derived.by(() => {
+    if (!view) return '';
+    const ops: Record<string, string> = t.ops;
+    return ops[view.operation] ?? view.operation;
+  });
   const defaultWord = $derived(
     view?.resolved?.default_effort
       ? `${t.never} (${view.resolved.default_effort})`
@@ -191,7 +216,9 @@
 
 <div class="gen" role="group" aria-label={kind === 'video' ? t.video : t.image}>
   <div class="gen-head">
-    <span class="gen-title">{kind === 'video' ? t.video : t.image}</span>
+    <span class="gen-title"
+      >{kind === 'video' ? t.video : t.image}{opLabel ? ` · ${opLabel}` : ''}</span
+    >
     {#if view?.resolved?.tier_label}
       <span class="gen-model">{view.resolved.tier_label} · {view.resolved.display_name}</span>
     {/if}

@@ -2340,6 +2340,7 @@ gen-op-t2v = texto a vídeo
 gen-op-i2v = imagen a vídeo
 gen-op-ref = referencias a vídeo
 gen-op-v2v = editar vídeo
+gen-op-continue = continuar vídeo
 
 # /usage
 usage-title = Uso — { $provider } · { $model }

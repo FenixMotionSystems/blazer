@@ -34,6 +34,10 @@ fn slot_fields(slot: GenerationSlot) -> &'static [&'static str] {
         // Muse Video 2 takes the clip to edit as a list, like Muse Image does
         // with the picture.
         GenerationSlot::Video => &["video_url", "video_urls"],
+        // The clip to continue is a single URL field. It is NOT offered
+        // `video_urls` as well: an edit endpoint's list must not silently take
+        // a clip that was meant to be continued.
+        GenerationSlot::Continue => &["video_url"],
         // fal's `elements` are structured objects (frontal image, references,
         // per-element prompts), not a list of URLs. Filling them from a URL
         // would be a guess, so they are not filled at all.
@@ -528,6 +532,51 @@ mod tests {
             edited["reference_image_urls"],
             json!(["https://x/look.png"])
         );
+    }
+
+    #[test]
+    fn continue_video_takes_the_clip_in_the_field_its_schema_asks() {
+        // Read through serde, the way a saved call names the operation and
+        // the slot.
+        let op: GenerationOperation = serde_json::from_str("\"continue_video\"").unwrap();
+        let slot: GenerationSlot = serde_json::from_str("\"continue_from\"").unwrap();
+        let input = build_fal_input(
+            &schema("meta/muse-video-2/continue-video"),
+            &request(
+                op,
+                &[
+                    (slot, &["https://x/clip.mp4"]),
+                    (GenerationSlot::RefImg, &["https://x/look.png"]),
+                ],
+                GenerationOptions {
+                    duration_secs: Some(4),
+                    resolution: Some("720p".into()),
+                    aspect_ratio: Some("16:9".into()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(input.body["video_url"], "https://x/clip.mp4");
+        assert_eq!(
+            input.body["reference_image_urls"],
+            json!(["https://x/look.png"])
+        );
+        assert_eq!(input.body["duration"], 4);
+        assert_eq!(input.body["resolution"], "720p");
+        assert_eq!(input.body["aspect_ratio"], "16:9");
+        assert!(input.notes.is_empty(), "{:?}", input.notes);
+    }
+
+    #[test]
+    fn a_continue_without_the_clip_is_refused_before_spending() {
+        let op: GenerationOperation = serde_json::from_str("\"continue_video\"").unwrap();
+        let error = build_fal_input(
+            &schema("meta/muse-video-2/continue-video"),
+            &request(op, &[], GenerationOptions::default()),
+        )
+        .unwrap_err();
+        assert!(error.contains("Vídeo a continuar"), "{error}");
     }
 
     #[test]
