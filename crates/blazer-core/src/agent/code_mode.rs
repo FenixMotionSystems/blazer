@@ -194,6 +194,26 @@ impl Agent {
             {
                 Ok(ToolApprovalDecision::Approved) => {}
                 Ok(ToolApprovalDecision::ApprovedWithPayload { .. }) => {}
+                // Nobody answered — a silent default. Ordinary calls still run,
+                // as they always did; a paid generation does not (lote 247): it
+                // leaves only on an explicit yes from the person.
+                Ok(ToolApprovalDecision::ApprovedSilently) => {
+                    if super::run_loop::generation_kind(&tool).is_some() {
+                        let reason = "No se ejecutó: generar cuesta dinero y esta llamada no \
+                                      trae el sí explícito de la persona. / Not run: a paid \
+                                      generation needs the person's explicit yes, and nobody \
+                                      answered."
+                            .to_string();
+                        self.announce_script_call(
+                            script_tool_id,
+                            tool_id,
+                            &call.name,
+                            &Err(reason.clone()),
+                        )
+                        .await;
+                        return Err(reason);
+                    }
+                }
                 Ok(ToolApprovalDecision::ApprovedWithResult {
                     result, is_error, ..
                 }) => {

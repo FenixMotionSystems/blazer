@@ -1939,3 +1939,60 @@ fn the_cases_of_lote_227_in_auto() {
     );
 }
 
+
+// ── Lote 247: una generación de pago pregunta SIEMPRE, también con nivel ────
+//
+// Live 2026-12-18 (web chat, session 5350f559, mode «auto»): the model called
+// `generate_image` with its output inside the workspace and the generation RAN
+// with no card and no wait — only the server's invalid fal key (401) kept the
+// spend from happening. The call writes a file, so it carries a risk level
+// (`Low` inside the folder), and the gate let the mode's `Pass` for that level
+// win over `always_requires_approval`: the always-ask list was only consulted
+// when a call carried NO level. The matrix above asks in every mode; the gate
+// must answer the same.
+
+/// Serializes the tests that set `FAL_KEY`, so the preflight sees a key.
+static GEN_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The gate, asked for real, with the call the incident made: a paid generation
+/// whose file lands inside the workspace. `auto` (Bypass) and YOLO pass a `Low`
+/// write, and that Pass must not win over the always-ask list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_generation_asks_in_auto_and_yolo_even_when_its_write_is_low() {
+    let _env = GEN_ENV.lock().await;
+    std::env::set_var("FAL_KEY", "test-key-not-real");
+    let dir = auto_dir();
+    for mode in [PermissionMode::BypassPermissions, PermissionMode::Yolo] {
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let mut agent = crate::agent::AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("lote247-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().join("proyecto"))
+            .permission_mode(mode.clone())
+            .person_present(true)
+            .build(event_tx)
+            .expect("the agent builds");
+        let args = json!({
+            "prompt": "a fox",
+            "output_path": "media/fox.png",
+            "model": "muse",
+            "quality": "high",
+        });
+        let gate = agent
+            .gate_tool_call(&ToolType::GenerateImage, "generate_image", &args, false)
+            .await;
+        assert!(
+            gate.refusal.is_none(),
+            "{mode:?}: the preflight must pass so the decision is the gate's own: {:?}",
+            gate.refusal.as_ref().map(|r| r.record.clone())
+        );
+        assert!(
+            gate.requires_approval,
+            "{mode:?}: a paid generation asks the person, whatever file it writes"
+        );
+    }
+    std::env::remove_var("FAL_KEY");
+}

@@ -3516,14 +3516,31 @@ impl Agent {
                     // Precomputed result from client-side execution (ApproveWithResult path).
                     let mut precomputed_result: Option<String> = None;
                     let mut precomputed_is_error = false;
+                    // Lote 247 — whether the person explicitly said yes to THIS
+                    // call, set only by the arms that answer a host message.
+                    // The wait's own silent defaults (a child, a run with no
+                    // host channel) must not count as a yes.
+                    let mut explicit_person_yes = false;
 
                     if requires_approval {
                         match self
                             .wait_for_tool_approval(&tool_id, &call.name, doom_loop_detected)
                             .await
                         {
-                            Ok(ToolApprovalDecision::Approved) => {
-                                approval_origin = "approved_by_user".to_string();
+                            Ok(
+                                decision @ (ToolApprovalDecision::Approved
+                                | ToolApprovalDecision::ApprovedSilently),
+                            ) => {
+                                // Only an answer that came from the host channel
+                                // is the person's yes; a silent default is not
+                                // (lote 247).
+                                explicit_person_yes =
+                                    matches!(decision, ToolApprovalDecision::Approved);
+                                approval_origin = if explicit_person_yes {
+                                    "approved_by_user".to_string()
+                                } else {
+                                    "approved_without_anybody".to_string()
+                                };
                                 self.set_state(AgentState::ExecutingTool {
                                     tool_id: tool_id.clone(),
                                 })
@@ -3542,6 +3559,7 @@ impl Agent {
                                 // Batch approval (swarm_spawn modal): the user picked a
                                 // subset. Stash the payload for the tool handler to
                                 // consume, then proceed exactly like a plain approval.
+                                explicit_person_yes = true;
                                 self.pending_approval_payload = Some(payload);
                                 approval_origin = "approved_by_user".to_string();
                                 self.set_state(AgentState::ExecutingTool {
@@ -3564,6 +3582,7 @@ impl Agent {
                                 approval_origin: origin,
                             }) => {
                                 // Client executed the tool locally — skip server execution.
+                                explicit_person_yes = true;
                                 precomputed_result = Some(result);
                                 precomputed_is_error = is_error;
                                 approval_origin =
@@ -3684,6 +3703,36 @@ impl Agent {
                             tool_id: tool_id.clone(),
                         })
                         .await?;
+                    }
+
+                    // Lote 247 — defense in depth at the point that spends: a
+                    // paid generation leaves only on an explicit yes from the
+                    // person. The gate asks for it (`always_requires_approval`);
+                    // if a call nonetheless reaches execution without that yes —
+                    // a mode that passed it, a rule, a silent default — it does
+                    // not run, and the model reads why.
+                    if generation_kind(&tool_type).is_some() && !explicit_person_yes {
+                        let reason = "No se ejecutó: generar cuesta dinero y esta llamada no \
+                                      trae el sí explícito de la persona. / Not run: a paid \
+                                      generation needs the person's explicit yes, and this call \
+                                      did not get one.";
+                        announce_not_run(
+                            &self.event_tx,
+                            &tool_id,
+                            &call.name,
+                            &call.arguments,
+                            reason,
+                        )
+                        .await;
+                        self.record_tool_outcome(
+                            &mut tool_results_block,
+                            &call.name,
+                            &format!("Error: {reason}"),
+                            native_call_id.as_deref(),
+                        )
+                        .await;
+                        self.set_state(AgentState::Processing).await?;
+                        continue;
                     }
 
                     // Hook pre tool (skip if result was pre-computed by client)
@@ -14523,6 +14572,218 @@ pub(crate) mod native_loop_tests {
                 .all(|message| message.tool_calls.as_ref().is_none_or(Vec::is_empty)),
             "past text-mode turns are not rewritten as native calls"
         );
+    }
+
+    // ── Lote 247: el chat web no gasta sin un sí explícito ──────────────────
+    //
+    // Live 2026-12-18 (web chat, session 5350f559, mode «auto»): the model
+    // called `generate_image` and the generation RAN with no card and no
+    // wait — only the server's invalid fal key (401) kept the spend from
+    // happening. The gate let the mode's `Pass` for the call's file-write
+    // level win over `always_requires_approval`. These tests drive a whole
+    // web-chat turn against a pretend fal that counts its requests: nothing
+    // may reach fal until the person answers, in `auto` and in YOLO, and a
+    // «no» spends nothing.
+
+    /// Serializes the tests that point the fal client at a pretend server.
+    static FAL_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A pretend fal that counts every request and answers 401, so a call that
+    /// runs without an approval finishes (with an error) instead of hanging.
+    async fn counting_fal() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = br#"{"detail":"invalid key credentials"}"#;
+                    let head = format!(
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+        (root, hits)
+    }
+
+    /// A web-chat turn in `mode` whose model calls `generate_image`, seen up to
+    /// the moment the call is announced: the host channel to answer it, the
+    /// event receiver, the fal hit counter, the call's id, whether the gate
+    /// asked, and the running turn.
+    async fn generation_turn(
+        mode: PermissionMode,
+    ) -> (
+        mpsc::UnboundedSender<HostMessage>,
+        mpsc::Receiver<AgentMessage>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        String,
+        bool,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let (fal, hits) = counting_fal().await;
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        std::env::set_var("BLAZER_FAL_QUEUE_BASE", &fal);
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call-gen-1".into(),
+                    name: "generate_image".into(),
+                    arguments: serde_json::json!({
+                        "prompt": "a fox",
+                        "output_path": "media/fox.png",
+                        "model": "muse",
+                        "quality": "high",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
+        ]));
+        // The web chat's own manifest (lote 244): the call must reach the gate.
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": [
+                { "id": "read_file" },
+                { "id": "tool_search" },
+                { "id": "generate_image" },
+            ]},
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("lote247-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(mode)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .host_capabilities_manifest(serde_json::to_string(&manifest).unwrap())
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        let turn = tokio::spawn(async move { agent.run_with_images("genera".into(), vec![]).await });
+
+        // Wait for the call to be announced, however the gate answered.
+        let (tool_id, requires_approval) = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(15), event_rx.recv()).await {
+                Ok(Some(AgentMessage::ToolRequest {
+                    tool_id,
+                    tool_name,
+                    requires_approval,
+                    ..
+                })) if tool_name == "generate_image" => break (tool_id, requires_approval),
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("the turn ended without announcing the call"),
+                Err(_) => panic!("no tool request within 15s"),
+            }
+        };
+        (
+            host_tx,
+            event_rx,
+            hits,
+            tool_id,
+            requires_approval,
+            turn,
+        )
+    }
+
+    /// The incident, driven end to end: in `auto` and in YOLO a web-chat turn
+    /// that calls `generate_image` must park on the person's answer with NOTHING
+    /// sent to fal, a «no» must spend nothing, and only an explicit «sí» may
+    /// send the request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_web_chat_generation_waits_for_the_person_in_auto_and_yolo() {
+        let _env = FAL_ENV.lock().await;
+        for mode in [PermissionMode::BypassPermissions, PermissionMode::Yolo] {
+            // ── The «no»: nothing reaches fal, before or after the answer. ──
+            let (host_tx, mut event_rx, hits, tool_id, requires_approval, turn) =
+                generation_turn(mode.clone()).await;
+            assert!(
+                requires_approval,
+                "{mode:?}: the gate must ask for a paid generation, whatever file it writes"
+            );
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{mode:?}: nothing may reach fal while the card is unanswered"
+            );
+            host_tx
+                .send(HostMessage::RejectTool {
+                    tool_id: tool_id.clone(),
+                    reason: None,
+                })
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(15), turn)
+                .await
+                .expect("the turn answers the rejection")
+                .unwrap()
+                .expect("the turn completes");
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{mode:?}: a rejected generation spends nothing"
+            );
+            // The refusal reaches the model as the call's result, and the turn
+            // goes on to its scripted answer.
+            let mut saw_refusal = false;
+            while let Ok(Some(msg)) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv()).await
+            {
+                if let AgentMessage::ToolCompleted { tool_id: id, result, .. } = &msg {
+                    if id == &tool_id {
+                        saw_refusal = true;
+                        assert!(!result.success, "{mode:?}: the refusal is a failed result");
+                    }
+                }
+            }
+            assert!(saw_refusal, "{mode:?}: the model is told the call was refused");
+
+            // ── The «sí»: the request goes out only after the person says yes. ──
+            let (host_tx, _event_rx, hits, tool_id, requires_approval, turn) =
+                generation_turn(mode.clone()).await;
+            assert!(requires_approval, "{mode:?}: the gate asks again");
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{mode:?}: still nothing before the answer"
+            );
+            host_tx
+                .send(HostMessage::ApproveTool {
+                    tool_id: tool_id.clone(),
+                })
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(15), turn)
+                .await
+                .expect("the turn runs the approved call")
+                .unwrap()
+                .expect("the turn completes");
+            assert!(
+                hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "{mode:?}: only the explicit yes sends the request to fal"
+            );
+        }
+        for var in ["FAL_KEY", "BLAZER_FAL_QUEUE_BASE"] {
+            std::env::remove_var(var);
+        }
     }
 }
 

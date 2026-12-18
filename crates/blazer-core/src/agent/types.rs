@@ -10,6 +10,12 @@ use crate::PermissionMode;
 pub(crate) enum ToolApprovalDecision {
     /// User (or policy) approved — server should execute the tool.
     Approved,
+    /// Nobody answered: a silent default approved the call — a child with
+    /// nobody to ask, or a run with no host channel (the transcript carries
+    /// the notice). Ordinary tools still run on it, as they always did; a
+    /// paid generation does not (lote 247) — it leaves only on an explicit
+    /// yes, and the run loop refuses it when this is the answer it got.
+    ApprovedSilently,
     /// User approved AND attached a payload (batch approval: which members of
     /// a `swarm_spawn` batch to actually spawn). Server executes the tool; the
     /// handler consumes the payload via `Agent::pending_approval_payload`.
