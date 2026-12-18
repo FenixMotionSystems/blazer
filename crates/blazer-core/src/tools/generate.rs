@@ -901,9 +901,10 @@ pub(crate) mod tests {
 
     // ---- a whole generation against a pretend fal -----------------------
 
-    /// Env vars are process-wide; the tests that set them take turns. Shared
-    /// with the host-policy tests in `tools::mod`, which run generations too.
-    pub(crate) static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Env vars are process-wide; the tests that set them take turns on the
+    /// lock every tool test shares (tools::TEST_ENV_LOCK), also used by the
+    /// host-policy tests in `tools::mod`, which run generations too.
+    pub(crate) use crate::tools::TEST_ENV_LOCK as ENV;
 
     /// A real 1x1 PNG. read_file sniffs what a generation wrote before
     /// handing it to the model, and a truncated file is refused as "not a

@@ -103,3 +103,21 @@ test('a shell call with no readable command keeps the generic row', () => {
   expect(shellCommandText('workspace_exec', 'not json')).toBeNull();
   expect(shellCommandText('bash', JSON.stringify({ command: '   ' }))).toBeNull();
 });
+
+// Lote 246: the catalog search row names the kind, the operation and the
+// words asked for — the same phrase the TUI paints.
+test('a catalog search row names the kind, the operation and the query', () => {
+  const args = JSON.stringify({ kind: 'video', operation: 'i2v', query: 'lipsync' });
+  expect(formatToolArgsSummary(args, 'find_generation_models')).toBe(
+    'video · i2v · «lipsync»'
+  );
+  expect(
+    formatToolArgsSummary(JSON.stringify({ kind: 'image', query: 'upscaler' }), 'find_generation_models')
+  ).toBe('image · «upscaler»');
+  // Another tool's args are not touched by the name-keyed branch.
+  expect(formatToolArgsSummary(JSON.stringify({ kind: 'image', query: 'upscaler' }), 'web_search')).toBe(
+    'upscaler'
+  );
+  // Without the name the generic row still reads the query.
+  expect(formatToolArgsSummary(JSON.stringify({ kind: 'image', query: 'upscaler' }))).toBe('upscaler');
+});

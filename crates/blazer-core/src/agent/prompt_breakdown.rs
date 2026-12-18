@@ -677,7 +677,10 @@ mod tests {
         ("## Delegation", 300),
         // Lote 245: the section teaches `continue_from` (continue a clip from
         // its last frame) and the Muse Video tier lists the new operation.
-        ("## Generating images and video", 470),
+        // Lote 246: it also points at `find_generation_models` for what the
+        // tiers do not cover, with the propose-2-3-with-prices rule. Today's
+        // weight is 521.
+        ("## Generating images and video", 560),
         ("## Todo lists", 440),
         ("## Modes & escalation", 260),
         // Carried only where there is no `tool_search` to fetch it, so it is

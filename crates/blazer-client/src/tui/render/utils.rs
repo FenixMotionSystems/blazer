@@ -605,7 +605,8 @@ pub fn tool_card_parts(tool_name: &str, args: &serde_json::Value) -> (Option<Str
         return (described.map(str::to_string), cmd.to_string());
     }
     let specifics = format_tool_args_summary(args);
-    let generated = generation_phrase(tool_name, args);
+    let generated =
+        generation_phrase(tool_name, args).or_else(|| model_search_phrase(tool_name, args));
     match (described, generated) {
         (Some(d), Some(g)) => (Some(d.to_string()), g),
         (Some(d), None) if specifics.is_empty() || specifics == d => {
@@ -642,6 +643,28 @@ fn generation_phrase(tool_name: &str, args: &serde_json::Value) -> Option<String
         out.push_str(&format!(" · «{prompt}»"));
     }
     Some(out)
+}
+
+/// "video · i2v · «lipsync»": what a catalog search names — the kind, the
+/// operation when it narrows the search, and the words asked for.
+fn model_search_phrase(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    if tool_name != "find_generation_models" {
+        return None;
+    }
+    let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let operation = args
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = kind.to_string();
+    if !operation.is_empty() {
+        out.push_str(&format!(" · {operation}"));
+    }
+    if !query.is_empty() {
+        out.push_str(&format!(" · «{query}»"));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// A message to another agent says what it says on its own row, cut short;
@@ -948,6 +971,29 @@ mod tool_args_summary_tests {
             format_tool_args_summary(&args),
             "ensayo.ipynb · cell entrena"
         );
+    }
+
+    /// Lote 246 — the catalog search row names the kind, the operation and
+    /// the words asked for, like the generation row names its model.
+    #[test]
+    fn a_catalog_search_row_names_the_kind_the_operation_and_the_query() {
+        let args = serde_json::json!({
+            "kind": "video",
+            "operation": "i2v",
+            "query": "lipsync",
+        });
+        let (lead, rest) = tool_card_parts("find_generation_models", &args);
+        assert_eq!(lead, None);
+        assert_eq!(rest, "video · i2v · «lipsync»");
+
+        let args = serde_json::json!({ "kind": "image", "query": "upscaler" });
+        let (_, rest) = tool_card_parts("find_generation_models", &args);
+        assert_eq!(rest, "image · «upscaler»");
+
+        // Another tool's args are not touched.
+        let args = serde_json::json!({ "kind": "image", "query": "upscaler" });
+        let (_, rest) = tool_card_parts("web_search", &args);
+        assert_eq!(rest, "upscaler");
     }
 }
 

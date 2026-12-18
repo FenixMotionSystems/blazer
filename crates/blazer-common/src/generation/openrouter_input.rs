@@ -10,17 +10,41 @@ use super::request::{GenerationRequest, TranslationNotes};
 use super::types::{GenerationKind, GenerationOperation, GenerationSlot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+/// One modality of a video model listing, as `GET /api/v1/videos/models`
+/// sends it: an object with a `type` (`{"type":"image"}`), not a bare string
+/// like `/api/v1/models` uses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpenRouterModality {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
 
 /// What one video model accepts, from `GET /api/v1/videos/models`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenRouterVideoModel {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default)]
     pub supported_durations: Vec<u32>,
     #[serde(default)]
     pub supported_resolutions: Vec<String>,
     #[serde(default)]
     pub supported_aspect_ratios: Vec<String>,
+    /// What the model takes and produces (`{"type":"text"}`…). The generation
+    /// search reads the operations off these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<OpenRouterModality>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<OpenRouterModality>,
+    /// OpenRouter's prices per SKU (`video_output_seconds_720p` is dollars per
+    /// second at 720p). Strings, as OpenRouter sends them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pricing_skus: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,6 +283,7 @@ mod tests {
             supported_durations: vec![4, 6, 8],
             supported_resolutions: vec!["720p".into(), "1080p".into()],
             supported_aspect_ratios: vec!["16:9".into(), "9:16".into(), "1:1".into()],
+            ..Default::default()
         }
     }
 
