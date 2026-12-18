@@ -640,6 +640,7 @@ export const I18N = {
     // Barrera de error de una pantalla: el fallo se queda donde ocurrió.
     sectionFailed: 'Algo ha fallado en esta sección',
     sectionRetry: 'Reintentar',
+    sectionFailedDetail: 'Detalle del error',
     removeAttachment: 'Quitar adjunto',
     // MessageList
     you: 'Tú',
@@ -1536,6 +1537,7 @@ export const I18N = {
     capabilitiesRoutes: 'Rutas especializadas',
     capabilitiesDiagnosticsError: 'No se pudo leer el diagnóstico: {error}',
     capabilitiesNoDiagnostics: 'Sin datos de diagnóstico.',
+    capabilitiesSearchSkipped: 'Se omitieron {n} proveedores de búsqueda con datos ilegibles.',
     apiKeyLabelExample: 'p.ej. portátil-linux',
     providerChatGptSubscription: 'ChatGPT (suscripción)',
     spendCsvName: 'blazer-gasto-{date}.csv',
@@ -2159,6 +2161,7 @@ export const I18N = {
     // Error boundary of one screen: a failure stays where it happened.
     sectionFailed: 'Something went wrong in this section',
     sectionRetry: 'Try again',
+    sectionFailedDetail: 'Error detail',
     removeAttachment: 'Remove attachment',
     // MessageList
     you: 'You',
@@ -3022,6 +3025,7 @@ export const I18N = {
     capabilitiesRoutes: 'Specialized routes',
     capabilitiesDiagnosticsError: 'Could not read the diagnostics: {error}',
     capabilitiesNoDiagnostics: 'No diagnostics data.',
+    capabilitiesSearchSkipped: 'Skipped {n} search providers with unreadable data.',
     apiKeyLabelExample: 'e.g. linux-laptop',
     providerChatGptSubscription: 'ChatGPT (subscription)',
     spendCsvName: 'blazer-spend-{date}.csv',

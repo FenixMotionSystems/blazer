@@ -59,6 +59,10 @@
     tavily: 'tvly-…',
   };
 
+  /** Entries the server sent that this screen cannot show. They are counted
+   *  and said in words below, instead of taking the whole section down. */
+  let skippedProviders = $state(0);
+
   async function loadSearchProviders() {
     const base = effectiveServerUrl();
     if (!base) return;
@@ -66,12 +70,25 @@
       const res = await serverFetch(`${base}/api/tools/search-keys`);
       if (res.ok) {
         const listed = (await res.json()).providers;
-        // One row per provider: the screen keys each one by its id, and the
-        // chain is configuration — a repeated id is one provider.
-        searchProviders = uniqueBy(
-          Array.isArray(listed) ? (listed as typeof searchProviders) : [],
-          (provider) => provider.id,
+        const rows = Array.isArray(listed) ? listed : [];
+        // A row without a usable id cannot be keyed, labelled or saved: it is
+        // counted rather than breaking the keyed each below.
+        const usable = rows.filter(
+          (row) => row && typeof row === 'object' && typeof row.id === 'string' && row.id.trim(),
         );
+        skippedProviders = rows.length - usable.length;
+        // One row per provider: the screen keys each one by its id, and the
+        // chain is configuration — a repeated id is one provider. Flags and
+        // tiers are read defensively: a weird datum costs that row its detail,
+        // not the section its life.
+        searchProviders = uniqueBy(usable, (row) => row.id).map((row) => ({
+          id: row.id,
+          configured: row.configured === true,
+          tiers: Array.isArray(row.tiers)
+            ? row.tiers.filter((tier: unknown) => typeof tier === 'string')
+            : [],
+          tier: typeof row.tier === 'string' ? row.tier : null,
+        }));
       }
     } catch { /* ignore */ }
   }
@@ -190,9 +207,13 @@
         <div class="input-row">
           <!-- A search API key, not a login: the provider id in the label above
                is enough for a password manager to offer to save it. -->
+          <!-- A function binding, not bind:value={keyDrafts[provider.id]}: a
+               plain binding throws props_invalid_value while the draft is still
+               undefined (SecretInput's value has a fallback), and that error
+               took the whole section down (lot 249). -->
           <SecretInput
             id="search-key-{provider.id}"
-            bind:value={keyDrafts[provider.id]}
+            bind:value={() => keyDrafts[provider.id] ?? '', (v) => (keyDrafts[provider.id] = v)}
             placeholder={KEY_HINTS[provider.id] ?? '…'}
           />
           <button
@@ -232,6 +253,11 @@
         </div>
       </div>
     {/each}
+    {#if skippedProviders > 0}
+      <p class="hint-box" style="margin:8px 0 0">
+        {copy.capabilitiesSearchSkipped.replace('{n}', String(skippedProviders))}
+      </p>
+    {/if}
   </section>
 {/if}
 

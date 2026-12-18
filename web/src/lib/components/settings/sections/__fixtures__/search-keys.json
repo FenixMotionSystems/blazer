@@ -1,0 +1,1 @@
+{"providers":[{"configured":false,"id":"parallel","tier":null,"tiers":["turbo","base","advanced"]},{"configured":false,"id":"exa","tier":null,"tiers":[]},{"configured":false,"id":"tavily","tier":null,"tiers":["basic","advanced"]}]}

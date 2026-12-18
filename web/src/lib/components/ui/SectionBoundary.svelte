@@ -23,6 +23,13 @@
   function report(error: unknown): void {
     console.error(`[blazer] la sección «${label}» falló; se queda en su sitio`, error);
   }
+
+  /** The message, not the error class: «Algo ha fallado» alone gives the person
+   *  nothing to act on, and a retry that changes nothing reads as a lie. */
+  function describeError(error: unknown): string {
+    if (error instanceof Error) return error.message || String(error);
+    return String(error);
+  }
 </script>
 
 <svelte:boundary onerror={report}>
@@ -31,6 +38,10 @@
   {#snippet failed(error, reset)}
     <div class="section-failed" role="alert" data-section-failed={label}>
       <span class="section-failed-text">{copy.sectionFailed}</span>
+      <details class="section-failed-detail">
+        <summary>{copy.sectionFailedDetail}</summary>
+        <pre class="section-failed-message">{describeError(error)}</pre>
+      </details>
       <button class="section-failed-retry" type="button" onclick={reset}>
         {copy.sectionRetry}
       </button>
@@ -55,6 +66,29 @@
   .section-failed-text {
     flex: 1;
     min-width: 0;
+  }
+  .section-failed-detail {
+    flex: 1 1 100%;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .section-failed-detail summary {
+    cursor: pointer;
+    width: fit-content;
+  }
+  .section-failed-message {
+    margin: 6px 0 0;
+    padding: 6px 8px;
+    max-height: 160px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    background: var(--surface-2);
+    border-radius: var(--r-sm);
+    color: var(--text-2);
   }
   .section-failed-retry {
     padding: 4px 10px;
