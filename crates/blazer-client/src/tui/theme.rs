@@ -235,6 +235,7 @@ impl Theme {
 /// extend these by name.
 pub(crate) const EMBEDDED_THEMES: &[(&str, &str)] = &[
     ("default", include_str!("../../../../themes/default.toml")),
+    ("fenix", include_str!("../../../../themes/fenix.toml")),
     ("latte", include_str!("../../../../themes/latte.toml")),
     (
         "tokyo-night",
@@ -359,6 +360,31 @@ mod theme_toml_tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes")
     }
 
+    /// WCAG relative luminance of an RGB color (sRGB channels, 0..=255).
+    fn relative_luminance(c: Color) -> f64 {
+        let channel = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        match c {
+            Color::Rgb(r, g, b) => {
+                0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+            }
+            _ => panic!("contrast is only defined for RGB colors"),
+        }
+    }
+
+    /// WCAG contrast ratio between two colors, always >= 1 (lighter over darker).
+    fn contrast_ratio(a: Color, b: Color) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
     fn default_theme_file_parses_and_matches_hardcoded_default() {
         let theme = Theme::load_from_toml(&themes_dir().join("default.toml"))
@@ -387,6 +413,58 @@ mod theme_toml_tests {
         assert!(
             catalog.windows(2).all(|w| w[0].0 < w[1].0),
             "sorted by name"
+        );
+    }
+
+    #[test]
+    fn fenix_theme_matches_the_web_fenix_palette() {
+        // Lote 251: the TUI «fenix» mirrors web/src/app.css — the dark :root
+        // base plus the :root.fenix accents — so recorded terminal and web
+        // demos look the same.
+        let catalog = Theme::catalog(None);
+        let (_, fenix) = catalog
+            .iter()
+            .find(|(n, _)| n == "fenix")
+            .expect("fenix must be in the embedded catalog");
+
+        assert_eq!(fenix.bg, Color::Rgb(0x0c, 0x0c, 0x0f), "web --bg");
+        assert_eq!(fenix.primary, Color::Rgb(0xfb, 0x71, 0x85), "web --accent");
+        assert_eq!(
+            fenix.selection,
+            Color::Rgb(0x60, 0xa5, 0xfa),
+            "web --accent-2 (selection)"
+        );
+
+        let fg_on_bg = contrast_ratio(fenix.fg, fenix.bg);
+        assert!(
+            fg_on_bg >= 7.0,
+            "fg on bg must reach 7:1, got {fg_on_bg:.2}:1"
+        );
+
+        // `user_text` is declared in the TOML but not consumed by `Theme`
+        // yet, so the bubble contrast is measured on the file itself.
+        let src = std::fs::read_to_string(themes_dir().join("fenix.toml"))
+            .expect("themes/fenix.toml must exist");
+        let file: toml::Value = toml::from_str(&src).expect("fenix.toml must parse");
+        let message_color = |key: &str| {
+            let s = file
+                .get("messages")
+                .and_then(|m| m.get(key))
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("messages.{key} must be a string in fenix.toml"));
+            super::parse_hex_color(s)
+                .unwrap_or_else(|| panic!("messages.{key} must be #rrggbb, got {s:?}"))
+        };
+        let user_text = message_color("user_text");
+        let user_bubble_bg = message_color("user_bubble_bg");
+        assert_eq!(
+            fenix.user_bubble_bg, user_bubble_bg,
+            "the embedded parse agrees with the file on disk"
+        );
+        let on_bubble = contrast_ratio(user_text, user_bubble_bg);
+        assert!(
+            on_bubble >= 4.5,
+            "user_text on user_bubble_bg must reach 4.5:1, got {on_bubble:.2}:1"
         );
     }
 
@@ -426,7 +504,8 @@ mod theme_toml_tests {
             names.contains(&"tokyo-night"),
             "missing tokyo-night: {names:?}"
         );
-        // P6 — the batch 4 theme lineup: 10 total (default + 9 alternates).
+        // P6 — the batch 4 lineup plus fenix (lote 251): 11 total
+        // (default + 10 alternates).
         for required in [
             "gruvbox-dark",
             "dracula",
@@ -436,6 +515,7 @@ mod theme_toml_tests {
             "rose-pine",
             "rose-pine-dawn",
             "kanagawa",
+            "fenix",
         ] {
             assert!(
                 names.contains(&required),
@@ -443,8 +523,8 @@ mod theme_toml_tests {
             );
         }
         assert!(
-            names.len() >= 10,
-            "expected at least 10 shipped themes, got {}: {names:?}",
+            names.len() >= 11,
+            "expected at least 11 shipped themes, got {}: {names:?}",
             names.len()
         );
         // Latte is the light theme: its bg must be brighter than its fg.

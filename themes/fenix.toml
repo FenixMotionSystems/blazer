@@ -1,0 +1,62 @@
+# Blazer Dark Theme (Fénix — same family as the web's :root.fenix)
+# Values from web/src/app.css: the dark :root base plus the :root.fenix
+# accents. Red #fb7185 is the real accent (active borders, tool cards);
+# blue #60a5fa marks selection/focus and fills the user bubble.
+
+[base]
+bg = "#0c0c0f"           # Web --bg: page background
+bg_alt = "#1c1c22"       # Web --surface-2: panels, chips
+bg_darker = "#141418"    # Web --surface: modals/tools (nothing darker exists)
+fg = "#e4e4ed"           # Web --text: main text (15.5:1 on bg)
+fg_dim = "#9898ac"       # Web --text-2: dimmed text (timestamps, etc)
+
+[accents]
+primary = "#fb7185"      # Fénix red - main accent
+secondary = "#60a5fa"    # Fénix blue - second accent (title gradient red->blue)
+accent = "#fc99a7"       # Web --accent-light (72% #fb7185 + white): soft pink
+
+[semantic]
+success = "#4ade80"      # Web --green
+warning = "#fbbf24"      # Web --yellow
+error = "#f87171"        # Web --red
+info = "#60a5fa"         # Web --blue
+
+[messages]
+# User messages (right side): the blue fills the bubble, dark text on top
+user_bubble_bg = "#60a5fa"         # Fénix blue background
+user_bubble_border = "#1d4ed8"     # Web selection blue: darker blue edge
+user_text = "#0c0c0f"              # Dark text on blue (7.7:1)
+
+# Assistant messages (left side)
+assistant_bubble_bg = "#1c1c22"    # Surface-2 background
+assistant_bubble_border = "#2a2a33" # Web --border
+assistant_text = "#e4e4ed"         # Light text
+
+# Tool execution cards carry the red accent
+tool_bubble_bg = "#141418"         # Surface background
+tool_bubble_border = "#fb7185"     # Red border
+tool_text = "#e4e4ed"
+
+# Thinking blocks (collapsible)
+thinking_bg = "#0c0c0f"
+thinking_border = "#2a2a33"
+thinking_text = "#9898ac"          # Dimmed
+
+[syntax]
+keyword = "#fb7185"      # Red
+function = "#60a5fa"     # Blue
+string = "#4ade80"       # Green
+comment = "#55556a"      # Web --text-3: dim gray
+type = "#fbbf24"         # Yellow
+operator = "#f87171"     # Coral red
+
+[diff]
+added = "#4ade80"        # Green for added lines
+removed = "#f87171"      # Red for removed lines
+modified = "#fbbf24"     # Yellow for modified lines
+
+[ui]
+border_active = "#fb7185"    # Red for active/focused
+border_inactive = "#2a2a33"  # Web --border for inactive
+selection = "#60a5fa"        # Blue selection
+cursor = "#fb7185"           # Red block cursor (bg text on top, 7.3:1)
