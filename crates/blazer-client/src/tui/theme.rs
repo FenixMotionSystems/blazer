@@ -664,7 +664,7 @@ mod theme_toml_tests {
             .iter()
             .find(|(n, _)| n == "fenix")
             .expect("fenix must be in the embedded catalog");
-        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x2e, 0x49, 0x6d));
+        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x1e, 0x40, 0xaf));
         assert_eq!(fenix.list_selected_fg, Color::Rgb(0xe4, 0xe4, 0xed));
         assert_eq!(fenix.list_title, Color::Rgb(0xe4, 0xe4, 0xed));
         assert!(fenix.input_bottom_gradient);

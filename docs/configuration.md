@@ -255,8 +255,8 @@ The `[ui]` section paints the chrome around the lists and the input:
 not to the built-in one: a file that repaints `primary` and never mentions the
 two list keys keeps its highlight and its row titles in step with it, so the
 shipped themes other than `fenix` look exactly as they always did. `fenix` sets
-them by hand — `list_selected_bg = "#2e496d"` (40% of `#60a5fa` over `#0c0c0f`,
-between lote 253's softer 22% and the full `primary`), `list_selected_fg = "#e4e4ed"`
+them by hand — `list_selected_bg = "#1e40af"` (a solid dark navy, neither the
+harsh full blue nor a washed-out tint), `list_selected_fg = "#e4e4ed"`
 and `list_title = "#e4e4ed"` (the normal text color) — to keep red for borders and
 for what is active, and it sets `input_bottom_gradient = true` so the input box's
 bottom border runs blue→red against the header's red→blue, while its top edge
