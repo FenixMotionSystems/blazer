@@ -66,9 +66,16 @@ pub struct Theme {
     /// Background of the selected row in pickers and lists. Falls back to
     /// `primary` when the theme file does not declare it.
     pub list_selected_bg: Color,
+    /// Foreground of the selected row's text — the row's titles, dimmed
+    /// spans and badges included. Falls back to `bg` when the theme file
+    /// does not declare it.
+    pub list_selected_fg: Color,
     /// Foreground of a list row's title. Falls back to `primary` when the
     /// theme file does not declare it.
     pub list_title: Color,
+    /// Paint the input box's top-border gradient secondary→primary instead
+    /// of primary→secondary, so the box can cross the header's rule.
+    pub input_gradient_reversed: bool,
 }
 
 impl Default for Theme {
@@ -120,7 +127,9 @@ impl Theme {
             selection: Color::Rgb(137, 180, 250), // Blue (same as primary)
             cursor: Color::Rgb(245, 224, 220),    // Rosewater
             list_selected_bg: Color::Rgb(137, 180, 250), // Same as primary
+            list_selected_fg: Color::Rgb(30, 30, 46),     // Same as bg
             list_title: Color::Rgb(137, 180, 250),       // Same as primary
+            input_gradient_reversed: false,
         }
     }
 
@@ -170,20 +179,31 @@ impl Theme {
             apply(&mut theme.diff_modified, diff.modified)?;
         }
         let mut list_selected_bg_declared = false;
+        let mut list_selected_fg_declared = false;
         let mut list_title_declared = false;
         if let Some(ui) = file.ui {
             apply(&mut theme.selection, ui.selection)?;
             apply(&mut theme.cursor, ui.cursor)?;
             list_selected_bg_declared = ui.list_selected_bg.is_some();
             apply(&mut theme.list_selected_bg, ui.list_selected_bg)?;
+            list_selected_fg_declared = ui.list_selected_fg.is_some();
+            apply(&mut theme.list_selected_fg, ui.list_selected_fg)?;
             list_title_declared = ui.list_title.is_some();
             apply(&mut theme.list_title, ui.list_title)?;
+            if let Some(reversed) = ui.input_gradient_reversed {
+                theme.input_gradient_reversed = reversed;
+            }
         }
         // The list keys default to the theme's OWN primary: a file that
         // repaints primary but never mentions them keeps its highlight and
-        // its row titles in step (lote 252).
+        // its row titles in step (lote 252). The selected row's foreground
+        // defaults to the theme's own bg, which is what every row used
+        // before the key existed (lote 253).
         if !list_selected_bg_declared {
             theme.list_selected_bg = theme.primary;
+        }
+        if !list_selected_fg_declared {
+            theme.list_selected_fg = theme.bg;
         }
         if !list_title_declared {
             theme.list_title = theme.primary;
@@ -372,7 +392,9 @@ struct UiSection {
     selection: Option<String>,
     cursor: Option<String>,
     list_selected_bg: Option<String>,
+    list_selected_fg: Option<String>,
     list_title: Option<String>,
+    input_gradient_reversed: Option<bool>,
 }
 
 #[cfg(test)]
@@ -590,40 +612,72 @@ mod theme_toml_tests {
     }
 
     #[test]
+    fn list_selected_fg_falls_back_to_bg_and_the_gradient_flag_to_false() {
+        // Lote 253: a file that never mentions the new keys keeps today's
+        // behavior — the theme's own bg as the text color on the highlight
+        // and the primary→secondary input border gradient.
+        let theme = Theme::load_from_str("[base]\nbg = \"#112233\"\n").expect("parses");
+        assert_eq!(theme.list_selected_fg, Color::Rgb(0x11, 0x22, 0x33));
+        assert!(!theme.input_gradient_reversed);
+        // A repainted primary does not move list_selected_fg: it tracks bg,
+        // not primary.
+        let repainted =
+            Theme::load_from_str("[accents]\nprimary = \"#112233\"\n").expect("parses");
+        assert_eq!(repainted.list_selected_fg, repainted.bg);
+        let default = Theme::default();
+        assert_eq!(default.list_selected_fg, default.bg);
+        assert!(!default.input_gradient_reversed);
+    }
+
+    #[test]
     fn list_keys_parse_when_declared() {
         let theme = Theme::load_from_str(
-            "[ui]\nlist_selected_bg = \"#010203\"\nlist_title = \"#040506\"\n",
+            "[ui]\nlist_selected_bg = \"#010203\"\nlist_selected_fg = \"#070809\"\nlist_title = \"#040506\"\ninput_gradient_reversed = true\n",
         )
         .expect("parses");
         assert_eq!(theme.list_selected_bg, Color::Rgb(1, 2, 3));
+        assert_eq!(theme.list_selected_fg, Color::Rgb(7, 8, 9));
         assert_eq!(theme.list_title, Color::Rgb(4, 5, 6));
+        assert!(theme.input_gradient_reversed);
         // Each key stands on its own: declaring one does not move the other.
         assert_eq!(theme.primary, Theme::default().primary);
         let only_bg =
             Theme::load_from_str("[ui]\nlist_selected_bg = \"#010203\"\n").expect("parses");
         assert_eq!(only_bg.list_selected_bg, Color::Rgb(1, 2, 3));
+        assert_eq!(only_bg.list_selected_fg, only_bg.bg);
         assert_eq!(only_bg.list_title, only_bg.primary);
+        assert!(!only_bg.input_gradient_reversed);
     }
 
     #[test]
-    fn fenix_list_keys_are_the_web_selection_blue_and_the_normal_text() {
-        // Lote 252: less red in fenix — the selected row turns the web's
-        // selection blue and row titles take the normal text color; red stays
-        // for borders and what is active. The other shipped themes do not
-        // move: their keys are absent and fall back to their own primary.
+    fn fenix_list_keys_are_the_soft_selection_and_the_gradient_runs_reversed() {
+        // Lote 253: the selected row softens to the web's --accent-2-soft
+        // (22% of #60a5fa over #0c0c0f) with the normal text color on top,
+        // and the input border gradient runs reversed (blue → red) so the
+        // box crosses the header's red → blue rule. The other shipped themes
+        // do not move: their keys are absent and fall back as before.
         let catalog = Theme::catalog(None);
         let (_, fenix) = catalog
             .iter()
             .find(|(n, _)| n == "fenix")
             .expect("fenix must be in the embedded catalog");
-        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x60, 0xa5, 0xfa));
+        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x1f, 0x2e, 0x43));
+        assert_eq!(fenix.list_selected_fg, Color::Rgb(0xe4, 0xe4, 0xed));
         assert_eq!(fenix.list_title, Color::Rgb(0xe4, 0xe4, 0xed));
+        assert!(fenix.input_gradient_reversed);
+        let on_highlight = contrast_ratio(fenix.list_selected_fg, fenix.list_selected_bg);
+        assert!(
+            on_highlight >= 4.5,
+            "list_selected_fg on list_selected_bg must reach 4.5:1, got {on_highlight:.2}:1"
+        );
         let (_, default) = catalog
             .iter()
             .find(|(n, _)| n == "default")
             .expect("default must be in the embedded catalog");
         assert_eq!(default.list_selected_bg, default.primary);
+        assert_eq!(default.list_selected_fg, default.bg);
         assert_eq!(default.list_title, default.primary);
+        assert!(!default.input_gradient_reversed);
     }
 
     #[test]

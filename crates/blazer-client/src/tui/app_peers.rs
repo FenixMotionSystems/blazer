@@ -996,7 +996,7 @@ pub fn render_peer_held_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             };
             let label = i18n::t_simple(&app.lang, key).to_string();
             ListItem::new(Line::from(Span::raw(label))).style(if index == modal.selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             })

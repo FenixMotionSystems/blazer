@@ -200,13 +200,20 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         let x_end = area.x + area.width.saturating_sub(1);
         let span = (x_end - x_start) as f32;
         if span > 0.0 {
+            // Lote 253 — the gradient can run reversed (secondary→primary)
+            // so the box crosses the header's primary→secondary rule.
+            let (from, to) = if theme.input_gradient_reversed {
+                (theme.secondary, theme.primary)
+            } else {
+                (theme.primary, theme.secondary)
+            };
             for x in x_start..x_end {
                 let cell = &mut buf[(x, y)];
                 // Only recolor the '─' segments; leave corners + side
                 // edges alone.
                 if cell.symbol() == "─" {
                     let t = (x - x_start) as f32 / span;
-                    cell.set_fg(lerp_rgb(theme.primary, theme.secondary, t));
+                    cell.set_fg(lerp_rgb(from, to, t));
                 }
             }
         }
@@ -746,8 +753,12 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
         let (bullet, style_main, style_dim) = if is_sel {
             (
                 "●",
-                Style::default().fg(theme.bg).bg(theme.list_selected_bg),
-                Style::default().fg(theme.bg).bg(theme.list_selected_bg),
+                Style::default()
+                    .fg(theme.list_selected_fg)
+                    .bg(theme.list_selected_bg),
+                Style::default()
+                    .fg(theme.list_selected_fg)
+                    .bg(theme.list_selected_bg),
             )
         } else {
             (
@@ -1017,6 +1028,72 @@ mod input_render_tests {
             left_fg, right_fg,
             "gradient endpoints should differ: {left_fg:?} vs {right_fg:?}"
         );
+    }
+
+    // Lote 253 — `[ui] input_gradient_reversed` flips the top-edge gradient
+    // (secondary→primary instead of primary→secondary) so the box can cross
+    // the header's rule. The first and last '─' cells must take the
+    // endpoints in the order the flag says.
+    #[test]
+    fn input_top_edge_gradient_direction_follows_the_theme_flag() {
+        let endpoints = |reversed: bool| {
+            let src = format!(
+                "[accents]\nprimary = \"#ff0000\"\nsecondary = \"#0000ff\"\n[ui]\ninput_gradient_reversed = {reversed}\n"
+            );
+            let theme = Theme::load_from_str(&src).expect("theme parses");
+            let mut app = App::default();
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let area = Rect::new(0, 18, 80, 6);
+            terminal
+                .draw(|f| render_input_area(f, area, &mut app, &theme))
+                .unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let y = area.y;
+            // The gradient repaints only the '─' segments; the title and the
+            // rounded corners keep their own cells.
+            let dashes: Vec<u16> = (area.x + 1..area.x + area.width - 1)
+                .filter(|&x| buf.cell((x, y)).unwrap().symbol() == "─")
+                .collect();
+            assert!(!dashes.is_empty(), "the top edge paints '─' segments");
+            let first = dashes[0];
+            let last = dashes[dashes.len() - 1];
+            (
+                buf.cell((first, y)).unwrap().fg,
+                buf.cell((last, y)).unwrap().fg,
+                first,
+                last,
+            )
+        };
+        // The t the painter uses: x_start = area.x + 1, span = width - 2.
+        let t = |x: u16| (x - 1) as f32 / 78.0;
+        let red = ratatui::style::Color::Rgb(255, 0, 0);
+        let blue = ratatui::style::Color::Rgb(0, 0, 255);
+
+        let (first_fg, last_fg, first_x, last_x) = endpoints(false);
+        assert_eq!(
+            first_fg,
+            lerp_rgb(red, blue, t(first_x)),
+            "not reversed: the left end starts at primary"
+        );
+        assert_eq!(
+            last_fg,
+            lerp_rgb(red, blue, t(last_x)),
+            "not reversed: the right end reaches secondary"
+        );
+
+        let (first_fg, last_fg, first_x, last_x) = endpoints(true);
+        assert_eq!(
+            first_fg,
+            lerp_rgb(blue, red, t(first_x)),
+            "reversed: the left end starts at secondary"
+        );
+        assert_eq!(
+            last_fg,
+            lerp_rgb(blue, red, t(last_x)),
+            "reversed: the right end reaches primary"
+        );
+        assert_ne!(first_fg, last_fg, "the two ends still differ");
     }
 
     fn render_input_text(input: &str, cursor: usize) -> String {

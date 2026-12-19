@@ -1530,7 +1530,7 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .map(|(index, key)| {
             let selected = index == modal.scope;
             let style = if selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -1598,7 +1598,7 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .map(|(index, entry)| {
             let is_selected = index == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -1606,7 +1606,7 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             // SELECTED one they take the row's own foreground — gray over the
             // selection background does not read (lote 252).
             let meta_style = if is_selected {
-                Style::default().fg(theme.bg)
+                Style::default().fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -1724,7 +1724,7 @@ pub fn render_tools_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 ],
             );
             ListItem::new(Line::from(Span::raw(line.to_string()))).style(if index == selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             })
@@ -3697,12 +3697,12 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .map(|(i, option)| {
                     let is_selected = i == step.selected;
                     let row_style = if is_selected {
-                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                     } else {
                         Style::default().fg(theme.fg)
                     };
                     let detail_style = if is_selected {
-                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                     } else {
                         Style::default().fg(theme.fg_dim)
                     };
@@ -3727,7 +3727,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                     let name = &modal.all_models[idx];
                     let is_selected = i == modal.selected;
                     let row_style = if is_selected {
-                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                     } else {
                         Style::default().fg(theme.fg)
                     };
@@ -3745,7 +3745,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                     // selected, so the subtitle has nothing left to signal by
                     // being faint.
                     let dim_style = if is_selected {
-                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                     } else {
                         Style::default().fg(theme.fg_dim)
                     };
@@ -3890,7 +3890,7 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .unwrap_or_default();
             let is_selected = i == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -4087,7 +4087,7 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     }
     let list = List::new(shown)
         .block(hints::picker_block(title, &legend.hints(), area.width, theme))
-        .highlight_style(Style::default().bg(theme.list_selected_bg).fg(theme.bg));
+        .highlight_style(Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg));
     f.render_stateful_widget(list, area, &mut state);
     // `m.scroll` is now the offset that was drawn: a click maps "screen row +
     // scroll" to an entry, and the geometry serves the hover the same way.
@@ -4172,12 +4172,12 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             let option = &modal.options[idx];
             let is_selected = i == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             };
             let detail_style = if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -4420,7 +4420,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     Span::styled(
                         format!("{:<15}", entry.label),
                         if is_selected {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                         } else if is_disabled {
                             // Dimmed, so the eye tells a provider that is off
                             // from one that is simply not the current one.
@@ -4439,7 +4439,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                             // On the highlight every span takes the row's own
                             // foreground: dimmed gray over the selection
                             // background does not read (lote 252).
-                            Style::default().fg(theme.bg)
+                            Style::default().fg(theme.list_selected_fg)
                         } else {
                             Style::default().fg(theme.fg_dim)
                         },
@@ -4453,7 +4453,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         spans.push(Span::styled(
                             badge_active.clone(),
                             if is_selected {
-                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.list_selected_fg)
+                                    .add_modifier(Modifier::BOLD)
                             } else {
                                 Style::default()
                                     .fg(Color::Green)
@@ -4464,7 +4466,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     spans.push(Span::styled(
                         badge_disabled.clone(),
                         if is_selected {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default()
                                 .fg(theme.warning)
@@ -4475,7 +4477,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     spans.push(Span::styled(
                         badge_custom.clone(),
                         if is_selected {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default()
                                 .fg(theme.accent)
@@ -4486,7 +4488,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     spans.push(Span::styled(
                         badge_add.clone(),
                         if is_selected {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default()
                                 .fg(theme.accent)
@@ -4498,7 +4500,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         spans.push(Span::styled(
                             badge_active.clone(),
                             if is_selected {
-                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.list_selected_fg)
+                                    .add_modifier(Modifier::BOLD)
                             } else {
                                 Style::default()
                                     .fg(Color::Green)
@@ -4509,7 +4513,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         spans.push(Span::styled(
                             badge_connected.clone(),
                             if is_selected {
-                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.list_selected_fg)
+                                    .add_modifier(Modifier::BOLD)
                             } else {
                                 Style::default().fg(Color::Green)
                             },
@@ -4520,7 +4526,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         spans.push(Span::styled(
                             badge_no_key.clone(),
                             if is_selected {
-                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.list_selected_fg)
+                                    .add_modifier(Modifier::BOLD)
                             } else {
                                 Style::default()
                                     .fg(theme.error)
@@ -4531,7 +4539,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                 }
 
                 let detail_style = if is_selected {
-                    Style::default().fg(theme.bg)
+                    Style::default().fg(theme.list_selected_fg)
                 } else {
                     Style::default().fg(theme.fg_dim)
                 };
@@ -4544,7 +4552,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     )]),
                 ])
                 .style(if is_selected {
-                    Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                    Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                 } else {
                     Style::default()
                 });
@@ -4884,9 +4892,17 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             // is visible on the row itself and not only in a message that
             // scrolls away.
             let is_armed = modal.pending_delete.as_deref() == Some(entry.id.as_str());
+            // The row's own foreground on the highlight. An armed row keeps
+            // the dark bg text: its background is the danger color, not the
+            // selection (lote 253).
+            let row_fg = if is_armed {
+                theme.bg
+            } else {
+                theme.list_selected_fg
+            };
 
             let title_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                Style::default().fg(row_fg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
                     .fg(theme.list_title)
@@ -4894,13 +4910,13 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             };
 
             let date_style = if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
 
             let preview_style = if is_selected {
-                Style::default().fg(theme.bg)
+                Style::default().fg(row_fg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -4931,7 +4947,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 "✓ ".to_string()
             };
             let marker_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                Style::default().fg(row_fg).add_modifier(Modifier::BOLD)
             } else if is_running {
                 Style::default()
                     .fg(theme.accent)
@@ -4972,7 +4988,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 header.push(Span::styled(
                     format!(" {badge}"),
                     if is_selected {
-                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        Style::default().fg(row_fg).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
                             .fg(theme.accent)
@@ -4995,7 +5011,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 header.push(Span::styled(
                     label,
                     if is_selected {
-                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        Style::default().fg(row_fg).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.accent)
                     },
@@ -5005,7 +5021,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 header.push(Span::styled(
                     format!(" {}", elsewhere_label),
                     if is_selected {
-                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        Style::default().fg(row_fg).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.warning)
                     },
@@ -5025,7 +5041,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             .style(if is_armed {
                 Style::default().bg(theme.error).fg(theme.bg)
             } else if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default()
             })
@@ -5103,7 +5119,7 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
             let is_selected = i == modal.selected;
 
             let label_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
                     .fg(theme.list_title)
@@ -5115,14 +5131,14 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
                 Line::from(vec![Span::styled(
                     format!("  {}", item.detail),
                     if is_selected {
-                        Style::default().fg(theme.bg)
+                        Style::default().fg(theme.list_selected_fg)
                     } else {
                         Style::default().fg(theme.fg_dim)
                     },
                 )]),
             ])
             .style(if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default()
             })
@@ -5216,7 +5232,7 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
             let is_selected = i == modal.selected;
 
             let title_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
                     .fg(theme.list_title)
@@ -5226,7 +5242,7 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
             let meta_style = if is_selected {
                 // Categories and homepage ride the highlight too: dimmed gray
                 // over the selection background does not read (lote 252).
-                Style::default().fg(theme.bg)
+                Style::default().fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -5239,7 +5255,7 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
                 Line::from(vec![Span::styled(
                     format!("  {}", entry.description),
                     if is_selected {
-                        Style::default().fg(theme.bg)
+                        Style::default().fg(theme.list_selected_fg)
                     } else {
                         Style::default().fg(theme.fg)
                     },
@@ -5250,7 +5266,7 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
                 )]),
             ])
             .style(if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default()
             })
@@ -5579,7 +5595,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             let p = &modal.profiles[*index];
             let is_selected = *index == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -6296,7 +6312,7 @@ pub fn render_remote_prompt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 }
             };
             ListItem::new(Line::from(Span::raw(label))).style(if index == modal.selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default().fg(theme.fg)
             })
@@ -6548,7 +6564,7 @@ fn render_sync_target_screen(
         ListItem::new(Line::from(Span::styled(
             nuevo_label,
             if nuevo_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
                     .fg(theme.accent)
@@ -6556,7 +6572,7 @@ fn render_sync_target_screen(
             },
         )))
         .style(if nuevo_selected {
-            Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+            Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
         } else {
             Style::default()
         }),
@@ -6573,13 +6589,13 @@ fn render_sync_target_screen(
                 )
                 .to_string(),
                 if is_selected {
-                    Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                    Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.fg)
                 },
             )))
             .style(if is_selected {
-                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
             } else {
                 Style::default()
             }),
@@ -6678,7 +6694,7 @@ fn render_sync_sessions_screen(
                 let is_checked = modal.selected_session_ids.contains(id);
                 let (tag_label, is_warning) = sync_diff_tag_label(app, tag);
                 let tag_style = if is_cursor {
-                    Style::default().fg(theme.bg)
+                    Style::default().fg(theme.list_selected_fg)
                 } else if is_warning {
                     Style::default().fg(theme.warning)
                 } else {
@@ -6689,7 +6705,7 @@ fn render_sync_sessions_screen(
                     Span::styled(
                         format!("{} ", checkbox),
                         if is_cursor {
-                            Style::default().fg(theme.bg)
+                            Style::default().fg(theme.list_selected_fg)
                         } else {
                             Style::default().fg(theme.fg_dim)
                         },
@@ -6697,7 +6713,7 @@ fn render_sync_sessions_screen(
                     Span::styled(
                         format!("{:<40}", id),
                         if is_cursor {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.fg)
                         },
@@ -6705,7 +6721,7 @@ fn render_sync_sessions_screen(
                     Span::styled(format!(" [{}]", tag_label), tag_style),
                 ]);
                 ListItem::new(line).style(if is_cursor {
-                    Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                    Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                 } else {
                     Style::default()
                 })
@@ -6765,7 +6781,7 @@ fn render_sync_sessions_screen(
                 let is_checked = modal.selected_memory_names.contains(name);
                 let (tag_label, is_warning) = sync_diff_tag_label(app, tag);
                 let tag_style = if is_cursor {
-                    Style::default().fg(theme.bg)
+                    Style::default().fg(theme.list_selected_fg)
                 } else if is_warning {
                     Style::default().fg(theme.warning)
                 } else {
@@ -6776,7 +6792,7 @@ fn render_sync_sessions_screen(
                     Span::styled(
                         format!("{} ", checkbox),
                         if is_cursor {
-                            Style::default().fg(theme.bg)
+                            Style::default().fg(theme.list_selected_fg)
                         } else {
                             Style::default().fg(theme.fg_dim)
                         },
@@ -6784,7 +6800,7 @@ fn render_sync_sessions_screen(
                     Span::styled(
                         format!("{:<40}", name),
                         if is_cursor {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            Style::default().fg(theme.list_selected_fg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.fg)
                         },
@@ -6792,7 +6808,7 @@ fn render_sync_sessions_screen(
                     Span::styled(format!(" [{}]", tag_label), tag_style),
                 ]);
                 ListItem::new(line).style(if is_cursor {
-                    Style::default().bg(theme.list_selected_bg).fg(theme.bg)
+                    Style::default().bg(theme.list_selected_bg).fg(theme.list_selected_fg)
                 } else {
                     Style::default()
                 })
