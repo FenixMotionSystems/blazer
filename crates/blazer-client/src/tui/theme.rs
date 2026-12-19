@@ -73,9 +73,10 @@ pub struct Theme {
     /// Foreground of a list row's title. Falls back to `primary` when the
     /// theme file does not declare it.
     pub list_title: Color,
-    /// Paint the input box's top-border gradient secondary→primary instead
-    /// of primary→secondary, so the box can cross the header's rule.
-    pub input_gradient_reversed: bool,
+    /// Paint the input box's bottom-border row (corners included) with a
+    /// secondary→primary gradient, so the box can cross the header's
+    /// primary→secondary rule. The top edge keeps primary→secondary.
+    pub input_bottom_gradient: bool,
 }
 
 impl Default for Theme {
@@ -129,7 +130,7 @@ impl Theme {
             list_selected_bg: Color::Rgb(137, 180, 250), // Same as primary
             list_selected_fg: Color::Rgb(30, 30, 46),     // Same as bg
             list_title: Color::Rgb(137, 180, 250),       // Same as primary
-            input_gradient_reversed: false,
+            input_bottom_gradient: false,
         }
     }
 
@@ -190,8 +191,8 @@ impl Theme {
             apply(&mut theme.list_selected_fg, ui.list_selected_fg)?;
             list_title_declared = ui.list_title.is_some();
             apply(&mut theme.list_title, ui.list_title)?;
-            if let Some(reversed) = ui.input_gradient_reversed {
-                theme.input_gradient_reversed = reversed;
+            if let Some(on) = ui.input_bottom_gradient {
+                theme.input_bottom_gradient = on;
             }
         }
         // The list keys default to the theme's OWN primary: a file that
@@ -394,7 +395,7 @@ struct UiSection {
     list_selected_bg: Option<String>,
     list_selected_fg: Option<String>,
     list_title: Option<String>,
-    input_gradient_reversed: Option<bool>,
+    input_bottom_gradient: Option<bool>,
 }
 
 #[cfg(test)]
@@ -612,13 +613,13 @@ mod theme_toml_tests {
     }
 
     #[test]
-    fn list_selected_fg_falls_back_to_bg_and_the_gradient_flag_to_false() {
-        // Lote 253: a file that never mentions the new keys keeps today's
+    fn list_selected_fg_falls_back_to_bg_and_the_bottom_gradient_flag_to_false() {
+        // Lote 254: a file that never mentions the new keys keeps today's
         // behavior — the theme's own bg as the text color on the highlight
-        // and the primary→secondary input border gradient.
+        // and no gradient on the input box's bottom border.
         let theme = Theme::load_from_str("[base]\nbg = \"#112233\"\n").expect("parses");
         assert_eq!(theme.list_selected_fg, Color::Rgb(0x11, 0x22, 0x33));
-        assert!(!theme.input_gradient_reversed);
+        assert!(!theme.input_bottom_gradient);
         // A repainted primary does not move list_selected_fg: it tracks bg,
         // not primary.
         let repainted =
@@ -626,19 +627,19 @@ mod theme_toml_tests {
         assert_eq!(repainted.list_selected_fg, repainted.bg);
         let default = Theme::default();
         assert_eq!(default.list_selected_fg, default.bg);
-        assert!(!default.input_gradient_reversed);
+        assert!(!default.input_bottom_gradient);
     }
 
     #[test]
     fn list_keys_parse_when_declared() {
         let theme = Theme::load_from_str(
-            "[ui]\nlist_selected_bg = \"#010203\"\nlist_selected_fg = \"#070809\"\nlist_title = \"#040506\"\ninput_gradient_reversed = true\n",
+            "[ui]\nlist_selected_bg = \"#010203\"\nlist_selected_fg = \"#070809\"\nlist_title = \"#040506\"\ninput_bottom_gradient = true\n",
         )
         .expect("parses");
         assert_eq!(theme.list_selected_bg, Color::Rgb(1, 2, 3));
         assert_eq!(theme.list_selected_fg, Color::Rgb(7, 8, 9));
         assert_eq!(theme.list_title, Color::Rgb(4, 5, 6));
-        assert!(theme.input_gradient_reversed);
+        assert!(theme.input_bottom_gradient);
         // Each key stands on its own: declaring one does not move the other.
         assert_eq!(theme.primary, Theme::default().primary);
         let only_bg =
@@ -646,25 +647,27 @@ mod theme_toml_tests {
         assert_eq!(only_bg.list_selected_bg, Color::Rgb(1, 2, 3));
         assert_eq!(only_bg.list_selected_fg, only_bg.bg);
         assert_eq!(only_bg.list_title, only_bg.primary);
-        assert!(!only_bg.input_gradient_reversed);
+        assert!(!only_bg.input_bottom_gradient);
     }
 
     #[test]
-    fn fenix_list_keys_are_the_soft_selection_and_the_gradient_runs_reversed() {
-        // Lote 253: the selected row softens to the web's --accent-2-soft
-        // (22% of #60a5fa over #0c0c0f) with the normal text color on top,
-        // and the input border gradient runs reversed (blue → red) so the
-        // box crosses the header's red → blue rule. The other shipped themes
-        // do not move: their keys are absent and fall back as before.
+    fn fenix_selection_is_intermediate_and_the_bottom_gradient_is_on() {
+        // Lote 254: the selected row sits between the soft 22% highlight of
+        // lote 253 and the full primary — 40% of #60a5fa over #0c0c0f — with
+        // the normal text color on top, and the input box's BOTTOM border
+        // carries the secondary→primary gradient (blue → red in fenix) so
+        // the box crosses the header's red → blue rule; the top edge keeps
+        // primary→secondary. The other shipped themes do not move: their
+        // keys are absent and fall back as before.
         let catalog = Theme::catalog(None);
         let (_, fenix) = catalog
             .iter()
             .find(|(n, _)| n == "fenix")
             .expect("fenix must be in the embedded catalog");
-        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x1f, 0x2e, 0x43));
+        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x1e, 0x40, 0xaf));
         assert_eq!(fenix.list_selected_fg, Color::Rgb(0xe4, 0xe4, 0xed));
         assert_eq!(fenix.list_title, Color::Rgb(0xe4, 0xe4, 0xed));
-        assert!(fenix.input_gradient_reversed);
+        assert!(fenix.input_bottom_gradient);
         let on_highlight = contrast_ratio(fenix.list_selected_fg, fenix.list_selected_bg);
         assert!(
             on_highlight >= 4.5,
@@ -677,7 +680,7 @@ mod theme_toml_tests {
         assert_eq!(default.list_selected_bg, default.primary);
         assert_eq!(default.list_selected_fg, default.bg);
         assert_eq!(default.list_title, default.primary);
-        assert!(!default.input_gradient_reversed);
+        assert!(!default.input_bottom_gradient);
     }
 
     #[test]
