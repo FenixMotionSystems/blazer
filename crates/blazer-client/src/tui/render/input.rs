@@ -746,8 +746,8 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
         let (bullet, style_main, style_dim) = if is_sel {
             (
                 "●",
-                Style::default().fg(theme.bg).bg(theme.primary),
-                Style::default().fg(theme.bg).bg(theme.primary),
+                Style::default().fg(theme.bg).bg(theme.list_selected_bg),
+                Style::default().fg(theme.bg).bg(theme.list_selected_bg),
             )
         } else {
             (

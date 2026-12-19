@@ -63,6 +63,12 @@ pub struct Theme {
     pub selection: Color,
     /// Block cursor background in the input area.
     pub cursor: Color,
+    /// Background of the selected row in pickers and lists. Falls back to
+    /// `primary` when the theme file does not declare it.
+    pub list_selected_bg: Color,
+    /// Foreground of a list row's title. Falls back to `primary` when the
+    /// theme file does not declare it.
+    pub list_title: Color,
 }
 
 impl Default for Theme {
@@ -113,6 +119,8 @@ impl Theme {
             // UI chrome
             selection: Color::Rgb(137, 180, 250), // Blue (same as primary)
             cursor: Color::Rgb(245, 224, 220),    // Rosewater
+            list_selected_bg: Color::Rgb(137, 180, 250), // Same as primary
+            list_title: Color::Rgb(137, 180, 250),       // Same as primary
         }
     }
 
@@ -161,9 +169,24 @@ impl Theme {
             apply(&mut theme.diff_removed, diff.removed)?;
             apply(&mut theme.diff_modified, diff.modified)?;
         }
+        let mut list_selected_bg_declared = false;
+        let mut list_title_declared = false;
         if let Some(ui) = file.ui {
             apply(&mut theme.selection, ui.selection)?;
             apply(&mut theme.cursor, ui.cursor)?;
+            list_selected_bg_declared = ui.list_selected_bg.is_some();
+            apply(&mut theme.list_selected_bg, ui.list_selected_bg)?;
+            list_title_declared = ui.list_title.is_some();
+            apply(&mut theme.list_title, ui.list_title)?;
+        }
+        // The list keys default to the theme's OWN primary: a file that
+        // repaints primary but never mentions them keeps its highlight and
+        // its row titles in step (lote 252).
+        if !list_selected_bg_declared {
+            theme.list_selected_bg = theme.primary;
+        }
+        if !list_title_declared {
+            theme.list_title = theme.primary;
         }
         Ok(theme)
     }
@@ -348,6 +371,8 @@ struct DiffSection {
 struct UiSection {
     selection: Option<String>,
     cursor: Option<String>,
+    list_selected_bg: Option<String>,
+    list_title: Option<String>,
 }
 
 #[cfg(test)]
@@ -551,6 +576,54 @@ mod theme_toml_tests {
         assert_eq!(theme.bg, Color::Rgb(0, 0, 0));
         assert_eq!(theme.fg, Theme::default().fg);
         assert_eq!(theme.primary, Theme::default().primary);
+    }
+
+    #[test]
+    fn list_keys_fall_back_to_the_themes_own_primary() {
+        // A file that repaints primary but never mentions the list keys keeps
+        // its highlight and its row titles in step with ITS OWN primary, not
+        // with the hardcoded default's (lote 252).
+        let theme = Theme::load_from_str("[accents]\nprimary = \"#112233\"\n").expect("parses");
+        assert_eq!(theme.primary, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.list_selected_bg, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.list_title, Color::Rgb(0x11, 0x22, 0x33));
+    }
+
+    #[test]
+    fn list_keys_parse_when_declared() {
+        let theme = Theme::load_from_str(
+            "[ui]\nlist_selected_bg = \"#010203\"\nlist_title = \"#040506\"\n",
+        )
+        .expect("parses");
+        assert_eq!(theme.list_selected_bg, Color::Rgb(1, 2, 3));
+        assert_eq!(theme.list_title, Color::Rgb(4, 5, 6));
+        // Each key stands on its own: declaring one does not move the other.
+        assert_eq!(theme.primary, Theme::default().primary);
+        let only_bg =
+            Theme::load_from_str("[ui]\nlist_selected_bg = \"#010203\"\n").expect("parses");
+        assert_eq!(only_bg.list_selected_bg, Color::Rgb(1, 2, 3));
+        assert_eq!(only_bg.list_title, only_bg.primary);
+    }
+
+    #[test]
+    fn fenix_list_keys_are_the_web_selection_blue_and_the_normal_text() {
+        // Lote 252: less red in fenix — the selected row turns the web's
+        // selection blue and row titles take the normal text color; red stays
+        // for borders and what is active. The other shipped themes do not
+        // move: their keys are absent and fall back to their own primary.
+        let catalog = Theme::catalog(None);
+        let (_, fenix) = catalog
+            .iter()
+            .find(|(n, _)| n == "fenix")
+            .expect("fenix must be in the embedded catalog");
+        assert_eq!(fenix.list_selected_bg, Color::Rgb(0x60, 0xa5, 0xfa));
+        assert_eq!(fenix.list_title, Color::Rgb(0xe4, 0xe4, 0xed));
+        let (_, default) = catalog
+            .iter()
+            .find(|(n, _)| n == "default")
+            .expect("default must be in the embedded catalog");
+        assert_eq!(default.list_selected_bg, default.primary);
+        assert_eq!(default.list_title, default.primary);
     }
 
     #[test]

@@ -1530,7 +1530,7 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .map(|(index, key)| {
             let selected = index == modal.scope;
             let style = if selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -1596,23 +1596,29 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let row_style = if index == modal.selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+            let is_selected = index == modal.selected;
+            let row_style = if is_selected {
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
+            };
+            // The mark and the role are dimmed on a plain row; on the
+            // SELECTED one they take the row's own foreground — gray over the
+            // selection background does not read (lote 252).
+            let meta_style = if is_selected {
+                Style::default().fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg_dim)
             };
             let (mark, key) = match entry.role {
                 blazer_common::MessageRole::User => ("›", "rewind-role-user"),
                 _ => ("‹", "rewind-role-assistant"),
             };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{} {:>3} ", mark, entry.index),
-                    Style::default().fg(theme.fg_dim),
-                ),
+                Span::styled(format!("{} {:>3} ", mark, entry.index), meta_style),
                 Span::styled(
                     format!("{} ", i18n::t_simple(&app.lang, key)),
-                    Style::default().fg(theme.fg_dim),
+                    meta_style,
                 ),
                 Span::raw(summarize_rewind_entry(entry)),
             ]))
@@ -1718,7 +1724,7 @@ pub fn render_tools_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 ],
             );
             ListItem::new(Line::from(Span::raw(line.to_string()))).style(if index == selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             })
@@ -3691,12 +3697,12 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .map(|(i, option)| {
                     let is_selected = i == step.selected;
                     let row_style = if is_selected {
-                        Style::default().bg(theme.primary).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                     } else {
                         Style::default().fg(theme.fg)
                     };
                     let detail_style = if is_selected {
-                        Style::default().bg(theme.primary).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                     } else {
                         Style::default().fg(theme.fg_dim)
                     };
@@ -3721,7 +3727,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                     let name = &modal.all_models[idx];
                     let is_selected = i == modal.selected;
                     let row_style = if is_selected {
-                        Style::default().bg(theme.primary).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                     } else {
                         Style::default().fg(theme.fg)
                     };
@@ -3739,7 +3745,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                     // selected, so the subtitle has nothing left to signal by
                     // being faint.
                     let dim_style = if is_selected {
-                        Style::default().bg(theme.primary).fg(theme.bg)
+                        Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                     } else {
                         Style::default().fg(theme.fg_dim)
                     };
@@ -3884,7 +3890,7 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .unwrap_or_default();
             let is_selected = i == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -4081,7 +4087,7 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     }
     let list = List::new(shown)
         .block(hints::picker_block(title, &legend.hints(), area.width, theme))
-        .highlight_style(Style::default().bg(theme.primary).fg(theme.bg));
+        .highlight_style(Style::default().bg(theme.list_selected_bg).fg(theme.bg));
     f.render_stateful_widget(list, area, &mut state);
     // `m.scroll` is now the offset that was drawn: a click maps "screen row +
     // scroll" to an entry, and the geometry serves the hover the same way.
@@ -4166,12 +4172,12 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             let option = &modal.options[idx];
             let is_selected = i == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             };
             let detail_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -4423,14 +4429,17 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                                 .add_modifier(Modifier::DIM)
                         } else {
                             Style::default()
-                                .fg(theme.primary)
+                                .fg(theme.list_title)
                                 .add_modifier(Modifier::BOLD)
                         },
                     ),
                     Span::styled(
                         format!(" ({}) ", entry.provider_id),
                         if is_selected {
-                            Style::default().fg(theme.fg_dim)
+                            // On the highlight every span takes the row's own
+                            // foreground: dimmed gray over the selection
+                            // background does not read (lote 252).
+                            Style::default().fg(theme.bg)
                         } else {
                             Style::default().fg(theme.fg_dim)
                         },
@@ -4535,7 +4544,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     )]),
                 ])
                 .style(if is_selected {
-                    Style::default().bg(theme.primary).fg(theme.bg)
+                    Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                 } else {
                     Style::default()
                 });
@@ -4880,12 +4889,12 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
-                    .fg(theme.primary)
+                    .fg(theme.list_title)
                     .add_modifier(Modifier::BOLD)
             };
 
             let date_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -5016,7 +5025,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             .style(if is_armed {
                 Style::default().bg(theme.error).fg(theme.bg)
             } else if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default()
             })
@@ -5097,7 +5106,7 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
-                    .fg(theme.primary)
+                    .fg(theme.list_title)
                     .add_modifier(Modifier::BOLD)
             };
 
@@ -5113,7 +5122,7 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
                 )]),
             ])
             .style(if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default()
             })
@@ -5210,12 +5219,14 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
-                    .fg(theme.primary)
+                    .fg(theme.list_title)
                     .add_modifier(Modifier::BOLD)
             };
 
             let meta_style = if is_selected {
-                Style::default().fg(theme.fg_dim)
+                // Categories and homepage ride the highlight too: dimmed gray
+                // over the selection background does not read (lote 252).
+                Style::default().fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -5239,7 +5250,7 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
                 )]),
             ])
             .style(if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default()
             })
@@ -5568,7 +5579,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             let p = &modal.profiles[*index];
             let is_selected = *index == modal.selected;
             let row_style = if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -6285,7 +6296,7 @@ pub fn render_remote_prompt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 }
             };
             ListItem::new(Line::from(Span::raw(label))).style(if index == modal.selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             })
@@ -6545,7 +6556,7 @@ fn render_sync_target_screen(
             },
         )))
         .style(if nuevo_selected {
-            Style::default().bg(theme.primary).fg(theme.bg)
+            Style::default().bg(theme.list_selected_bg).fg(theme.bg)
         } else {
             Style::default()
         }),
@@ -6568,7 +6579,7 @@ fn render_sync_target_screen(
                 },
             )))
             .style(if is_selected {
-                Style::default().bg(theme.primary).fg(theme.bg)
+                Style::default().bg(theme.list_selected_bg).fg(theme.bg)
             } else {
                 Style::default()
             }),
@@ -6694,7 +6705,7 @@ fn render_sync_sessions_screen(
                     Span::styled(format!(" [{}]", tag_label), tag_style),
                 ]);
                 ListItem::new(line).style(if is_cursor {
-                    Style::default().bg(theme.primary).fg(theme.bg)
+                    Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                 } else {
                     Style::default()
                 })
@@ -6781,7 +6792,7 @@ fn render_sync_sessions_screen(
                     Span::styled(format!(" [{}]", tag_label), tag_style),
                 ]);
                 ListItem::new(line).style(if is_cursor {
-                    Style::default().bg(theme.primary).fg(theme.bg)
+                    Style::default().bg(theme.list_selected_bg).fg(theme.bg)
                 } else {
                     Style::default()
                 })
