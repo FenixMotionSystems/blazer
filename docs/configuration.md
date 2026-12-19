@@ -231,6 +231,34 @@ session starts, where a file edit cannot reach: `[connection]`'s provider and
 model move with `/model`, `/provider` and `/server on|direct`, and `[peers]` is
 read once on purpose.
 
+## Theme files: the keys a `themes/*.toml` understands
+
+A theme is a TOML file whose sections mirror `themes/default.toml`: `[base]`,
+`[accents]`, `[semantic]`, `[messages]`, `[diff]` and `[ui]`. Every key is
+optional and unknown keys are ignored, so a file may declare only what it wants
+to change; a key that is absent falls back to the built-in default, and an
+invalid color fails the whole file (the TUI keeps the theme it had and the log
+says why). Colors are `#rrggbb`.
+
+The `[ui]` section paints the chrome around the lists and the input:
+
+| Key | What it paints | When absent |
+|---|---|---|
+| `selection` | Text selection (mouse drag, input selection) | built-in default |
+| `cursor` | The block cursor in the input | built-in default |
+| `list_selected_bg` | Background of the selected row in every picker and list | the theme's own `primary` |
+| `list_title` | Foreground of a list row's title (bold) | the theme's own `primary` |
+
+`list_selected_bg` and `list_title` fall back to the theme's **own** `primary`,
+not to the built-in one: a file that repaints `primary` and never mentions the
+two list keys keeps its highlight and its row titles in step with it, so the
+shipped themes other than `fenix` look exactly as they always did. `fenix` sets
+them by hand — `list_selected_bg = "#60a5fa"` (the web's selection blue) and
+`list_title = "#e4e4ed"` (the normal text color) — to keep red for borders and
+for what is active. On the selected row all text takes a foreground that reads
+on `list_selected_bg`; the dimmed and colored pieces of a row (an id, a status
+badge) keep their own colors only on unselected rows.
+
 ## `[dictation]`: the local ear and the key that turns it on
 
 `Ctrl+Space` turns dictation on and the text lands in the box, unsent. The ear is

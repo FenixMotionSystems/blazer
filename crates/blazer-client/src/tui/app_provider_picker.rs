@@ -2452,6 +2452,143 @@ mod tests {
             .join("\n")
     }
 
+    /// The same screen, as a buffer, under a theme of the caller's choosing.
+    fn render_provider_picker_buffer(
+        app: &mut App,
+        theme: &crate::tui::theme::Theme,
+    ) -> ratatui::buffer::Buffer {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(200, 50)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_provider_picker_modal(f, app, theme))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// WCAG relative luminance of an RGB color (sRGB channels, 0..=255).
+    fn relative_luminance(c: ratatui::style::Color) -> f64 {
+        use ratatui::style::Color;
+        let channel = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055f64).powf(2.4)
+            }
+        };
+        match c {
+            Color::Rgb(r, g, b) => {
+                0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+            }
+            other => panic!("contrast is only defined for RGB colors, got {other:?}"),
+        }
+    }
+
+    /// WCAG contrast ratio between two colors, always >= 1.
+    fn contrast_ratio(a: ratatui::style::Color, b: ratatui::style::Color) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Lote 252: on the SELECTED row every piece of text must be readable on
+    /// the selection background. The dimmed «(id)» used to keep `fg_dim` on
+    /// top of the highlight — gray on red — and a colored badge could do the
+    /// same. The row is drawn with a current provider (green «active» badge)
+    /// and a configured one (green «connected» badge), and every text cell of
+    /// both lines of the selected item must reach 4.5:1 over its background,
+    /// in the default theme and in fenix.
+    #[test]
+    fn the_selected_row_reads_on_its_highlight_in_default_and_fenix() {
+        let catalog = crate::tui::theme::Theme::catalog(None);
+        let fenix = &catalog
+            .iter()
+            .find(|(n, _)| n == "fenix")
+            .expect("fenix must be in the embedded catalog")
+            .1;
+        for (name, theme) in [
+            ("default", crate::tui::theme::Theme::default()),
+            ("fenix", fenix.clone()),
+        ] {
+            let entry = |label: &str, id: &str, current: bool| ProviderPickerEntry {
+                label: label.into(),
+                detail: format!("m1 · https://api.{id}.test/v1"),
+                provider_id: id.into(),
+                current,
+                source: ProviderPickerSource::Direct,
+                api_key_configured: true,
+                api_key_env: None,
+                provider_kind: Some("openai".into()),
+                base_url: Some(format!("https://api.{id}.test/v1")),
+                model_name: Some("m1".into()),
+                configured: true,
+            };
+            let mut app = App::default();
+            app.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
+                title: "Providers".into(),
+                subtitle: String::new(),
+                filtered_indices: vec![0, 1],
+                entries: vec![
+                    entry("Moonshot", "moonshot", true),
+                    entry("OpenRouter", "openrouter", false),
+                ],
+                filter: String::new(),
+                regex_error: None,
+                // The OpenRouter row: «(id)» plus the green «connected» badge.
+                selected: 1,
+                scroll: 0,
+                api_key_step: None,
+                target: crate::tui::modals::PickerTarget::Active,
+                disabled: Vec::new(),
+            }));
+
+            let buffer = render_provider_picker_buffer(&mut app, &theme);
+            let row_text = |y: u16| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            };
+            let y = (0..buffer.area.height)
+                .find(|&y| row_text(y).contains("(openrouter)"))
+                .unwrap_or_else(|| panic!("{name}: no row holds the (openrouter) id"));
+
+            // Both lines of the selected item: the title line with the id and
+            // the badge, and the detail line under it. Only the cells the item
+            // itself painted count — the modal's frame keeps a Reset
+            // background and is not part of the row.
+            let mut checked = 0usize;
+            for dy in [y, y + 1] {
+                for x in 0..buffer.area.width {
+                    let cell = &buffer[(x, dy)];
+                    if cell.symbol().trim().is_empty()
+                        || matches!(cell.bg, ratatui::style::Color::Reset)
+                    {
+                        continue;
+                    }
+                    checked += 1;
+                    assert!(
+                        matches!(cell.fg, ratatui::style::Color::Rgb(..)),
+                        "{name}: cell ({x},{dy}) {:?} has non-RGB fg {:?}",
+                        cell.symbol(),
+                        cell.fg
+                    );
+                    let ratio = contrast_ratio(cell.fg, cell.bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: cell ({x},{dy}) {:?} has fg {:?} on bg {:?}, contrast {ratio:.2}:1",
+                        cell.symbol(),
+                        cell.fg,
+                        cell.bg
+                    );
+                }
+            }
+            assert!(
+                checked > 20,
+                "{name}: only {checked} text cells checked — the row must have been found"
+            );
+        }
+    }
+
     fn chatgpt_entry() -> ProviderPickerEntry {
         ProviderPickerEntry {
             label: "ChatGPT (suscripción)".into(),
