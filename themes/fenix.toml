@@ -13,7 +13,7 @@ fg_dim = "#9898ac"       # Web --text-2: dimmed text (timestamps, etc)
 [accents]
 primary = "#fb7185"      # Fénix red - main accent
 secondary = "#60a5fa"    # Fénix blue - second accent (title gradient red->blue)
-accent = "#fc99a7"       # Web --accent-light (72% #fb7185 + white): soft pink
+accent = "#60a5fa"       # Fénix blue: the TUI paints almost as much with accent as with primary, so blue here balances the red (19-12)
 
 [semantic]
 success = "#4ade80"      # Web --green
@@ -34,7 +34,7 @@ assistant_text = "#e4e4ed"         # Light text
 
 # Tool execution cards carry the red accent
 tool_bubble_bg = "#141418"         # Surface background
-tool_bubble_border = "#fb7185"     # Red border
+tool_bubble_border = "#60a5fa"     # Blue border (balance with the red borders)
 tool_text = "#e4e4ed"
 
 # Thinking blocks (collapsible)
