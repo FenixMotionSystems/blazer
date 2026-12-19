@@ -187,9 +187,8 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     // P5a — paint the TOP edge of the input border with the same
     // primary→secondary gradient as the topbar's bottom rule, so
     // the input and the topbar frame the chat with one shared
-    // language. The side/bottom borders keep their mode-aware color
-    // (set by Block above). Skipped when the input is too narrow
-    // to read the gradient usefully.
+    // language. Skipped when the input is too narrow to read the
+    // gradient usefully.
     if area.width >= 6 && area.height >= 1 {
         let buf = f.buffer_mut();
         // Top edge is the row above the inner area. With rounded
@@ -200,22 +199,32 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         let x_end = area.x + area.width.saturating_sub(1);
         let span = (x_end - x_start) as f32;
         if span > 0.0 {
-            // Lote 253 — the gradient can run reversed (secondary→primary)
-            // so the box crosses the header's primary→secondary rule.
-            let (from, to) = if theme.input_gradient_reversed {
-                (theme.secondary, theme.primary)
-            } else {
-                (theme.primary, theme.secondary)
-            };
             for x in x_start..x_end {
                 let cell = &mut buf[(x, y)];
                 // Only recolor the '─' segments; leave corners + side
                 // edges alone.
                 if cell.symbol() == "─" {
                     let t = (x - x_start) as f32 / span;
-                    cell.set_fg(lerp_rgb(from, to, t));
+                    cell.set_fg(lerp_rgb(theme.primary, theme.secondary, t));
                 }
             }
+        }
+    }
+
+    // Lote 254 — `[ui] input_bottom_gradient` paints the BOTTOM edge row
+    // (the '└───┘' line, corners included) with a secondary→primary
+    // gradient, so the box crosses the header's primary→secondary rule.
+    // Without the key the bottom edge keeps the mode-aware color the
+    // Block set. Needs its own row: with height 1 it would be the top
+    // edge's row.
+    if theme.input_bottom_gradient && area.width >= 2 && area.height >= 2 {
+        let buf = f.buffer_mut();
+        let y = area.y + area.height - 1;
+        let span = (area.width - 1) as f32;
+        for x in area.x..area.x + area.width {
+            let cell = &mut buf[(x, y)];
+            let t = (x - area.x) as f32 / span;
+            cell.set_fg(lerp_rgb(theme.secondary, theme.primary, t));
         }
     }
 
@@ -1030,70 +1039,74 @@ mod input_render_tests {
         );
     }
 
-    // Lote 253 — `[ui] input_gradient_reversed` flips the top-edge gradient
-    // (secondary→primary instead of primary→secondary) so the box can cross
-    // the header's rule. The first and last '─' cells must take the
-    // endpoints in the order the flag says.
+    // Lote 254 — `[ui] input_bottom_gradient` paints the BOTTOM edge row
+    // (corners included) secondary→primary, so the box crosses the header's
+    // primary→secondary rule. The top edge keeps its usual primary→secondary
+    // gradient either way, and without the key the bottom edge keeps the
+    // mode-aware border color.
     #[test]
-    fn input_top_edge_gradient_direction_follows_the_theme_flag() {
-        let endpoints = |reversed: bool| {
-            let src = format!(
-                "[accents]\nprimary = \"#ff0000\"\nsecondary = \"#0000ff\"\n[ui]\ninput_gradient_reversed = {reversed}\n"
-            );
-            let theme = Theme::load_from_str(&src).expect("theme parses");
+    fn input_bottom_edge_gradient_follows_the_theme_flag() {
+        let render = |src: &str| {
+            let theme = Theme::load_from_str(src).expect("theme parses");
             let mut app = App::default();
+            // «chat» takes the fallthrough arm: the border color is primary.
+            app.active_session_mut().expect("default session").mode = "chat".to_string();
             let backend = TestBackend::new(80, 24);
             let mut terminal = Terminal::new(backend).unwrap();
             let area = Rect::new(0, 18, 80, 6);
             terminal
                 .draw(|f| render_input_area(f, area, &mut app, &theme))
                 .unwrap();
-            let buf = terminal.backend().buffer().clone();
-            let y = area.y;
-            // The gradient repaints only the '─' segments; the title and the
-            // rounded corners keep their own cells.
-            let dashes: Vec<u16> = (area.x + 1..area.x + area.width - 1)
-                .filter(|&x| buf.cell((x, y)).unwrap().symbol() == "─")
-                .collect();
-            assert!(!dashes.is_empty(), "the top edge paints '─' segments");
-            let first = dashes[0];
-            let last = dashes[dashes.len() - 1];
-            (
-                buf.cell((first, y)).unwrap().fg,
-                buf.cell((last, y)).unwrap().fg,
-                first,
-                last,
-            )
+            (terminal.backend().buffer().clone(), area, theme)
         };
-        // The t the painter uses: x_start = area.x + 1, span = width - 2.
-        let t = |x: u16| (x - 1) as f32 / 78.0;
+        let accents = "[accents]\nprimary = \"#ff0000\"\nsecondary = \"#0000ff\"\n";
         let red = ratatui::style::Color::Rgb(255, 0, 0);
         let blue = ratatui::style::Color::Rgb(0, 0, 255);
 
-        let (first_fg, last_fg, first_x, last_x) = endpoints(false);
+        // With the key: the bottom row runs secondary→primary, corners
+        // included — the first cell is exactly secondary, the last primary.
+        let (buf, area, _theme) =
+            render(&format!("{accents}[ui]\ninput_bottom_gradient = true\n"));
+        let y_bottom = area.y + area.height - 1;
+        let first = buf.cell((area.x, y_bottom)).unwrap();
+        let last = buf.cell((area.x + area.width - 1, y_bottom)).unwrap();
+        assert_eq!(first.symbol(), "╰", "rounded bottom-left corner");
+        assert_eq!(last.symbol(), "╯", "rounded bottom-right corner");
+        assert_eq!(first.fg, blue, "the bottom edge starts at secondary");
+        assert_eq!(last.fg, red, "the bottom edge ends at primary");
+
+        // The top edge keeps the usual direction even with the key set.
+        let y_top = area.y;
+        let dashes: Vec<u16> = (area.x + 1..area.x + area.width - 1)
+            .filter(|&x| buf.cell((x, y_top)).unwrap().symbol() == "─")
+            .collect();
+        assert!(!dashes.is_empty(), "the top edge paints '─' segments");
+        // The t the painter uses: x_start = area.x + 1, span = width - 2.
+        let t = |x: u16| (x - 1) as f32 / 78.0;
+        let first_dash = dashes[0];
+        let last_dash = dashes[dashes.len() - 1];
         assert_eq!(
-            first_fg,
-            lerp_rgb(red, blue, t(first_x)),
-            "not reversed: the left end starts at primary"
+            buf.cell((first_dash, y_top)).unwrap().fg,
+            lerp_rgb(red, blue, t(first_dash)),
+            "the top edge still starts at primary"
         );
         assert_eq!(
-            last_fg,
-            lerp_rgb(red, blue, t(last_x)),
-            "not reversed: the right end reaches secondary"
+            buf.cell((last_dash, y_top)).unwrap().fg,
+            lerp_rgb(red, blue, t(last_dash)),
+            "the top edge still reaches secondary"
         );
 
-        let (first_fg, last_fg, first_x, last_x) = endpoints(true);
-        assert_eq!(
-            first_fg,
-            lerp_rgb(blue, red, t(first_x)),
-            "reversed: the left end starts at secondary"
-        );
-        assert_eq!(
-            last_fg,
-            lerp_rgb(blue, red, t(last_x)),
-            "reversed: the right end reaches primary"
-        );
-        assert_ne!(first_fg, last_fg, "the two ends still differ");
+        // Without the key the bottom edge keeps the mode-aware border color
+        // on every cell, corners included.
+        let (buf, area, theme) = render(accents);
+        let y_bottom = area.y + area.height - 1;
+        for x in area.x..area.x + area.width {
+            assert_eq!(
+                buf.cell((x, y_bottom)).unwrap().fg,
+                theme.primary,
+                "cell {x} of the bottom edge keeps the border color"
+            );
+        }
     }
 
     fn render_input_text(input: &str, cursor: usize) -> String {
