@@ -247,17 +247,22 @@ The `[ui]` section paints the chrome around the lists and the input:
 | `selection` | Text selection (mouse drag, input selection) | built-in default |
 | `cursor` | The block cursor in the input | built-in default |
 | `list_selected_bg` | Background of the selected row in every picker and list | the theme's own `primary` |
+| `list_selected_fg` | Foreground of the selected row's text — titles, dimmed spans and badges included | the theme's own `bg` |
 | `list_title` | Foreground of a list row's title (bold) | the theme's own `primary` |
+| `input_gradient_reversed` | `true` paints the input box's top-border gradient `secondary`→`primary` instead of `primary`→`secondary`, so the box can cross the header's rule | `false` |
 
 `list_selected_bg` and `list_title` fall back to the theme's **own** `primary`,
 not to the built-in one: a file that repaints `primary` and never mentions the
 two list keys keeps its highlight and its row titles in step with it, so the
 shipped themes other than `fenix` look exactly as they always did. `fenix` sets
-them by hand — `list_selected_bg = "#60a5fa"` (the web's selection blue) and
+them by hand — `list_selected_bg = "#1f2e43"` (the web's `--accent-2-soft`:
+22% of `#60a5fa` over `#0c0c0f`), `list_selected_fg = "#e4e4ed"` and
 `list_title = "#e4e4ed"` (the normal text color) — to keep red for borders and
-for what is active. On the selected row all text takes a foreground that reads
-on `list_selected_bg`; the dimmed and colored pieces of a row (an id, a status
-badge) keep their own colors only on unselected rows.
+for what is active, and it sets `input_gradient_reversed = true` so the input
+border runs blue→red against the header's red→blue. On the selected row all
+text takes `list_selected_fg`, which reads on `list_selected_bg`; the dimmed
+and colored pieces of a row (an id, a status badge) keep their own colors only
+on unselected rows.
 
 ## `[dictation]`: the local ear and the key that turns it on
 
