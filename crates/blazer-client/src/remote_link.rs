@@ -297,7 +297,10 @@ async fn run_link(
         let request = match owner_request(&url, options.access.as_ref()) {
             Ok(request) => request,
             Err(error) => {
-                warn!("remote link: unusable address {url}: {error}");
+                warn!(
+                    "remote link: unusable address {}: {error}",
+                    blazer_common::redact::redact_url(&url)
+                );
                 return;
             }
         };
@@ -310,7 +313,10 @@ async fn run_link(
         .await
         {
             Ok((mut socket, _)) => {
-                debug!("remote link connected to {url}");
+                debug!(
+                    "remote link connected to {}",
+                    blazer_common::redact::redact_url(&url)
+                );
                 connected.store(true, Ordering::SeqCst);
                 for info in offered.values() {
                     if let Some(frame) = owner_frame(&RemoteOwnerMessage::Announce {

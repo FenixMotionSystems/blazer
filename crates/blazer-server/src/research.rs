@@ -914,7 +914,11 @@ impl RunTracker {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %error, url = %url, "evidence registration failed");
+                    tracing::warn!(
+                        error = %error,
+                        url = %blazer_common::redact::redact_url(&url),
+                        "evidence registration failed"
+                    );
                 }
             }
         }
