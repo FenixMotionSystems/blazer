@@ -1252,6 +1252,11 @@ impl App {
                             }
                         }
                     }
+                    // A turn that ends while another session is in front still
+                    // gets its naming attempt: without this the session kept
+                    // no title until the person sent another message there
+                    // (lote 261).
+                    self.maybe_generate_session_metadata_for(session_id);
                 }
                 self.schedule_mailbox_follow_up(session_id);
                 if !is_active
@@ -3808,6 +3813,86 @@ mod background_session_isolation_tests {
         // The focused session's header counters belong to B, so A's
         // post-compaction size must not overwrite them.
         assert_eq!(app.last_input_tokens, 0);
+    }
+
+    /// Lote 261 — a turn that ends while another session is in front must
+    /// still get its naming attempt. Before, only the focused session's turn
+    /// end ran one, so a session that did all its work in the background kept
+    /// no title — the header showed its first message — until the person sent
+    /// another message there.
+    #[tokio::test]
+    async fn a_turn_ending_in_the_background_still_gets_its_naming_attempt() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let focused = app.active_session_id.clone().expect("default session");
+        let key = "background-session".to_string();
+        let inner_id = "background-inner-id".to_string();
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut state = TuiSessionState::new(key.clone());
+            state.session = Some(blazer_core::SessionIndexEntry {
+                id: inner_id.clone(),
+                title: Some("Blazer Session".into()),
+                preview: None,
+                project_dir: None,
+                agent_slug: None,
+                model: None,
+                provider_id: None,
+                parent_session_id: None,
+                origin: None,
+                created_at: now.clone(),
+                last_updated: now,
+            });
+            state.messages.push(ChatMessage {
+                id: "m1".into(),
+                role: MessageRole::User,
+                content: "el encargo de la sesión B".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Utc::now(),
+            });
+            let mut stream = StreamingResponse::new();
+            stream.content = "la respuesta de B".into();
+            state.streaming_response = Some(stream);
+            app.sessions.insert(key.clone(), state);
+        }
+        // The other session stays in front while B's turn ends.
+        assert_eq!(app.active_session_id.as_deref(), Some(focused.as_str()));
+
+        app.handle_session_agent_message(
+            &key,
+            AgentMessage::ResponseComplete {
+                tokens_used: 10,
+                duration_ms: 5,
+                estimated_context_tokens: 0,
+                max_context_tokens: 0,
+                compaction_trigger_tokens: 0,
+                last_input_tokens: 0,
+                estimated_prompt_tokens: 0,
+                last_output_tokens: 0,
+                turn_input_tokens: 0,
+                turn_output_tokens: 0,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: None,
+            },
+        );
+
+        assert!(
+            app.session_metadata_inflight.contains(&inner_id),
+            "the background session's turn end must start its naming attempt"
+        );
+        assert_eq!(
+            app.session_title_attempts.get(&inner_id).copied(),
+            Some(1),
+            "the attempt is spent on the background session, not the focused one"
+        );
+        assert!(
+            !app.session_metadata_inflight.contains(focused.as_str()),
+            "the focused session did not run a turn: no attempt for it"
+        );
     }
 }
 

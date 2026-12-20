@@ -4,7 +4,17 @@ impl App {
     /// The model/provider pair recorded on the focused session. `(None, None)`
     /// means the session predates the pair (or never had one picked).
     pub(super) fn session_model_pair(&self) -> (Option<String>, Option<String>) {
-        let Some(session) = self.active_session() else {
+        match self.active_session_id.as_deref() {
+            Some(key) => self.session_model_pair_for(key),
+            None => (None, None),
+        }
+    }
+
+    /// The pair recorded on ONE session, focused or not: a naming attempt can
+    /// now fire for a session whose turn ended in the background, and it must
+    /// name that session's pair, not whichever session is in front (lote 261).
+    pub(super) fn session_model_pair_for(&self, key: &str) -> (Option<String>, Option<String>) {
+        let Some(session) = self.sessions.get(key) else {
             return (None, None);
         };
         (

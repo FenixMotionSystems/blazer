@@ -6,6 +6,8 @@ use std::process::Command;
 use walkdir::WalkDir;
 
 use super::bash::truncate_if_long;
+use super::system_prompt::{is_browser_tool, is_computer_use_tool};
+use super::SessionTools;
 
 /// A tool discovered from a connected MCP server. Plain strings — no blazer-mcp types.
 ///
@@ -923,8 +925,48 @@ fn render_tool_summary_json(tool: ToolType) -> Value {
     item
 }
 
+/// Why `tool` is not in this session's catalog, when the reason is one the
+/// model can act on: a door the person keeps closed, a connector switched
+/// off. `None` for the reasons nobody explains (a surface that never had the
+/// tool, a definition that blocked it) — those stay a plain "not offered".
+fn not_offered_reason(
+    tool: &ToolType,
+    switches: SessionTools,
+    connectors: &ConnectorsConfig,
+) -> Option<String> {
+    let name = format!("`{}`", tool.name());
+    if *tool == ToolType::RunScript && !switches.run_script {
+        return Some(format!(
+            "{name} is code mode, and it is off in this session. \\ 
+             The person opens it with `/tools script`."
+        ));
+    }
+    if is_browser_tool(tool) && !switches.browser {
+        return Some(format!(
+            "{name} drives the browser, and that door is closed in this session. \\ 
+             The person opens it with `/tools browser`."
+        ));
+    }
+    if is_computer_use_tool(tool) && !switches.computer_use {
+        return Some(format!(
+            "{name} drives the desktop, and that door is closed in this session. \\ 
+             The person opens it with `/tools computer-use`."
+        ));
+    }
+    if let Some(connector) = connector_of(tool) {
+        if !connectors.is_enabled(connector.id) {
+            return Some(format!(
+                "{name} is a tool of the {} connector, which is switched off. \\ 
+                 Switch it on in `/extras` (TUI) or Connectors (web settings), then search again.",
+                connector.name
+            ));
+        }
+    }
+    None
+}
+
 pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
-    tool_search_filtered(args, None, &[]).await
+    tool_search_filtered(args, None, &[], SessionTools::CLOSED).await
 }
 
 fn allowed_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<String>> {
@@ -947,12 +989,14 @@ pub async fn tool_search_filtered(
     args: &Value,
     manifest: Option<&str>,
     mcp_tools: &[McpToolEntry],
+    switches: SessionTools,
 ) -> anyhow::Result<String> {
     tool_search_filtered_with_connectors(
         args,
         manifest,
         mcp_tools,
         &ConnectorsConfig::load(),
+        switches,
     )
     .await
 }
@@ -965,6 +1009,7 @@ pub async fn tool_search_filtered_with_connectors(
     manifest: Option<&str>,
     mcp_tools: &[McpToolEntry],
     connectors: &ConnectorsConfig,
+    switches: SessionTools,
 ) -> anyhow::Result<String> {
     let query = args
         .get("query")
@@ -1013,11 +1058,21 @@ pub async fn tool_search_filtered_with_connectors(
             .collect::<Vec<_>>();
 
         let mut matches = Vec::new();
+        // A known tool this session was not given: refused with its reason,
+        // not silently skipped and not handed a schema no call could use —
+        // the live failure of lote 261 read as a loaded tool that then could
+        // not be invoked at all.
+        let mut refused: Vec<String> = Vec::new();
         for requested in names {
             if allowed_names
                 .as_ref()
                 .is_some_and(|allowed| !allowed.contains(requested))
             {
+                if let Some(tool) = ToolType::from_name(requested) {
+                    if let Some(reason) = not_offered_reason(&tool, switches, connectors) {
+                        refused.push(reason);
+                    }
+                }
                 continue;
             }
             if let Some(tool) = ToolType::from_name(requested) {
@@ -1040,13 +1095,21 @@ pub async fn tool_search_filtered_with_connectors(
         }
 
         if matches.is_empty() {
+            if !refused.is_empty() {
+                return Ok(refused.join("\n"));
+            }
             return Ok(
                 "No matching tools. Try a keyword search or check the tool name spelling."
                     .to_string(),
             );
         }
 
-        return Ok(serde_json::to_string_pretty(&matches)?);
+        let mut out = serde_json::to_string_pretty(&matches)?;
+        if !refused.is_empty() {
+            out.push_str("\n\nNot loaded:\n");
+            out.push_str(&refused.join("\n"));
+        }
+        return Ok(out);
     }
 
     let terms = query
@@ -1133,7 +1196,7 @@ pub async fn tool_search_filtered_with_connectors(
 
 #[cfg(test)]
 mod tool_search_tests {
-    use super::{tool_search_filtered, tool_search_filtered_with_connectors};
+    use super::{tool_search_filtered, tool_search_filtered_with_connectors, SessionTools};
     use blazer_common::connectors::ConnectorsConfig;
     use blazer_common::ToolType;
     use serde_json::json;
@@ -1160,6 +1223,7 @@ mod tool_search_tests {
             Some(&manifest_with_only_read_file()),
             &[],
             &ConnectorsConfig::default(),
+            SessionTools::CLOSED,
         )
         .await
         .unwrap();
@@ -1180,6 +1244,7 @@ mod tool_search_tests {
             Some(&manifest_with_only_read_file()),
             &[],
             &config,
+            SessionTools::CLOSED,
         )
         .await
         .unwrap();
@@ -1195,6 +1260,7 @@ mod tool_search_tests {
             Some(&manifest_with_only_read_file()),
             &[],
             &ConnectorsConfig::default(),
+            SessionTools::CLOSED,
         )
         .await
         .unwrap();
@@ -1215,14 +1281,24 @@ mod tool_search_tests {
             "generate draw picture art",
             "imagen",
         ] {
-            let found = tool_search_filtered(&json!({ "query": query }), Some(&manifest), &[])
-                .await
-                .unwrap();
-            assert!(found.contains("generate_image"), "{query}: {found}");
-        }
-        let video = tool_search_filtered(&json!({ "query": "video" }), Some(&manifest), &[])
+            let found = tool_search_filtered(
+                &json!({ "query": query }),
+                Some(&manifest),
+                &[],
+                SessionTools::CLOSED,
+            )
             .await
             .unwrap();
+            assert!(found.contains("generate_image"), "{query}: {found}");
+        }
+        let video = tool_search_filtered(
+            &json!({ "query": "video" }),
+            Some(&manifest),
+            &[],
+            SessionTools::CLOSED,
+        )
+        .await
+        .unwrap();
         assert!(video.contains("generate_video"), "{video}");
     }
 
@@ -1270,6 +1346,7 @@ mod tool_search_tests {
             &json!({ "query": "select:correo/mail_send" }),
             None,
             &[entry],
+            SessionTools::CLOSED,
         )
         .await
         .unwrap();
@@ -1289,6 +1366,7 @@ mod tool_search_tests {
             &json!({ "query": "mail_send", "include_schema": true }),
             None,
             &[a_tool_with_a_rich_schema()],
+            SessionTools::CLOSED,
         )
         .await
         .unwrap();
@@ -1302,9 +1380,14 @@ mod tool_search_tests {
     // schema is still cut there.
     #[tokio::test]
     async fn the_listing_still_cuts_a_rich_schema() {
-        let out = tool_search_filtered(&json!({}), None, &[a_tool_with_a_rich_schema()])
-            .await
-            .unwrap();
+        let out = tool_search_filtered(
+            &json!({}),
+            None,
+            &[a_tool_with_a_rich_schema()],
+            SessionTools::CLOSED,
+        )
+        .await
+        .unwrap();
         let line = out
             .lines()
             .find(|line| line.contains("mcp_call · correo/mail_send"))
@@ -1321,17 +1404,23 @@ mod tool_search_tests {
             &json!({ "query": "browser_snapshot" }),
             Some(&manifest),
             &[],
+            SessionTools::CLOSED,
         )
         .await
         .unwrap();
         assert!(found.contains("browser_snapshot"), "{found}");
         // Not offered here: not listed, however well it matches.
         let only_read = json!({ "tools": { "available": [{ "id": "read_file" }] } }).to_string();
-        let found = tool_search_filtered(&json!({ "query": "image" }), Some(&only_read), &[])
-            .await
-            .unwrap();
+        let found = tool_search_filtered(
+            &json!({ "query": "image" }),
+            Some(&only_read),
+            &[],
+            SessionTools::CLOSED,
+        )
+        .await
+        .unwrap();
         assert!(!found.contains("generate_image"), "{found}");
-        let listing = tool_search_filtered(&json!({}), Some(&only_read), &[])
+        let listing = tool_search_filtered(&json!({}), Some(&only_read), &[], SessionTools::CLOSED)
             .await
             .unwrap();
         assert!(

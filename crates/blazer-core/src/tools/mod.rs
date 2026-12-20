@@ -249,6 +249,30 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// A host manifest with `tools.available` cut to the tools this agent was
+/// actually given. Everything else in the manifest is left as it was; a
+/// manifest that does not parse, or carries no list, goes back untouched.
+fn intersect_manifest_tools(manifest: &str, offered: &[ToolType]) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(manifest) else {
+        return manifest.to_string();
+    };
+    let names: std::collections::HashSet<&str> = offered.iter().map(|tool| tool.name()).collect();
+    let Some(available) = value
+        .get_mut("tools")
+        .and_then(|tools| tools.get_mut("available"))
+        .and_then(|available| available.as_array_mut())
+    else {
+        return manifest.to_string();
+    };
+    available.retain(|entry| {
+        entry
+            .get("id")
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| names.contains(id))
+    });
+    serde_json::to_string(&value).unwrap_or_else(|_| manifest.to_string())
+}
+
 // =============================================================================
 // Tool Executor — Routes tool calls to implementations
 // =============================================================================
@@ -1634,9 +1658,18 @@ impl ToolExecutor {
 
     /// The manifest `host_capabilities` and `tool_search` read: the server's
     /// when there is one, else one built from the offered tools, else none.
+    ///
+    /// A host manifest says what the HOST can run, not what THIS agent was
+    /// given: the TUI's lists every tool the code knows, switches not applied,
+    /// so with code mode closed the catalog still announced `run_script` and
+    /// `select:` handed over a schema no call could ever use (lote 261). When
+    /// the executor knows the offered tools, `tools.available` is cut to them.
     fn capabilities_manifest(&self) -> Option<std::borrow::Cow<'_, str>> {
         if let Some(manifest) = self.host_capabilities_manifest.as_deref() {
-            return Some(std::borrow::Cow::Borrowed(manifest));
+            return Some(std::borrow::Cow::Owned(match self.offered_tools.as_deref() {
+                Some(offered) => intersect_manifest_tools(manifest, offered),
+                None => manifest.to_string(),
+            }));
         }
         self.offered_tools
             .as_deref()
@@ -2489,8 +2522,13 @@ impl ToolExecutor {
             ToolType::Glob => search::glob_files(&args).await,
             ToolType::ToolSearch => {
                 let manifest = self.capabilities_manifest();
-                search::tool_search_filtered(&args, manifest.as_deref(), &self.current_mcp_tools())
-                    .await
+                search::tool_search_filtered(
+                    &args,
+                    manifest.as_deref(),
+                    &self.current_mcp_tools(),
+                    self.session_tools(),
+                )
+                .await
             }
 
             // Terminal

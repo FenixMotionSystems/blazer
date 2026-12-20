@@ -5,7 +5,7 @@ use blazer_common::llm::ToolMode;
 use blazer_common::tools::tool_families_behind_search;
 use blazer_common::{PromptWorkload, ToolType};
 
-fn is_computer_use_tool(tool: &ToolType) -> bool {
+pub(crate) fn is_computer_use_tool(tool: &ToolType) -> bool {
     matches!(
         tool,
         ToolType::Screenshot
@@ -55,7 +55,7 @@ fn is_mail_tool(tool: &ToolType) -> bool {
     matches!(tool, ToolType::MailRead | ToolType::MailWrite)
 }
 
-fn is_browser_tool(tool: &ToolType) -> bool {
+pub(crate) fn is_browser_tool(tool: &ToolType) -> bool {
     matches!(
         tool,
         ToolType::BrowserOpen

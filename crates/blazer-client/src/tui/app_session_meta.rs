@@ -420,10 +420,30 @@ impl App {
     pub(super) fn maybe_generate_local_session_metadata(&mut self) {
         // The TUI always manages sessions locally regardless of connection mode —
         // "server" mode only changes the LLM endpoint, not session ownership.
-        let s = match self.active_session() {
+        let Some(key) = self.active_session_id.clone() else {
+            tracing::warn!(target: "blazer::naming", "skip: no active session");
+            return;
+        };
+        self.maybe_generate_session_metadata_for(&key);
+    }
+
+    /// The naming attempt for ONE session, focused or not. A turn that ends
+    /// while another session is in front used to get no attempt at all — the
+    /// attempt ran only from the focused session's turn end — so a session
+    /// that did all its work in the background kept the first message as its
+    /// title until the person sent another message there (lote 261).
+    pub(super) fn maybe_generate_session_metadata_for(&mut self, key: &str) {
+        // The attempt runs in its own task. A caller with no Tokio runtime
+        // (a sync test driving events by hand) cannot run it and must not
+        // panic on the spawn; in the TUI there is always a runtime.
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!(target: "blazer::naming", session_key = %key, "skip: no async runtime to run the attempt in");
+            return;
+        }
+        let s = match self.sessions.get(key) {
             Some(s) => s,
             None => {
-                tracing::warn!(target: "blazer::naming", "skip: no active session");
+                tracing::warn!(target: "blazer::naming", session_key = %key, "skip: no such session");
                 return;
             }
         };
@@ -443,7 +463,7 @@ impl App {
         }
 
         let Some(session) = s.session.as_ref() else {
-            tracing::warn!(target: "blazer::naming", "skip: active session has no SessionIndexEntry");
+            tracing::warn!(target: "blazer::naming", session_key = %key, "skip: session has no SessionIndexEntry");
             return;
         };
         let session_id = session.id.clone();
@@ -528,7 +548,11 @@ impl App {
         // inflight never clears -> the session is stuck with no title forever.
         // Confirmed live in ~/.blazer/tui.log 2026-06-29: a session sat in
         // "skip: already inflight" for 6 minutes straight after exactly this drop.
-        let routing_id = self.active_session_id.clone().unwrap_or_default();
+        //
+        // The routing key is the session's own map key, not whichever session
+        // happens to be focused when the attempt runs: the attempt can now
+        // fire for a session whose turn ended in the background (lote 261).
+        let routing_id = key.to_string();
         // The metadata call names the title model when one was chosen, and
         // the connection itself — mode, provider/model, server url/token —
         // is captured here too: both computed before the spawn so nothing
@@ -547,7 +571,7 @@ impl App {
         // sibling session had left behind, and a session whose bar said
         // `gpt-6.2-sol` was titled by Inkling. A Title slot still wins for the
         // title itself (`backend_title` resolves that binding whole).
-        let (session_model, session_provider) = self.session_model_pair();
+        let (session_model, session_provider) = self.session_model_pair_for(key);
         // With no Title slot, direct mode names the session with the model the
         // person already chose (`TitleModel::Active`), on any provider. Nothing
         // is picked for them, so the aggregator refusal of the recap does not
@@ -647,11 +671,44 @@ impl App {
 /// occasionally user) messages whose content is empty (tool-only / attachment-
 /// only); the old find-then-filter bailed whenever the newest message of a
 /// role happened to be empty, so long agentic sessions never got auto-named.
+///
+/// Only the PERSON's words may name the session (lote 261): a note the runtime
+/// wrote into the user slot, a peer session's message or a tool result riding
+/// that role used to become the title — a session was named from what the
+/// session read, not from the person's request. The core's `is_person_message`
+/// keeps the same rule for the wire history; the transcript carries a `kind`
+/// instead, so the check lives here too.
 pub(super) fn naming_inputs(
     messages: &[ChatMessage],
 ) -> (Option<String>, Option<String>, Option<String>) {
+    /// Content prefixes that say a message was not written by the person.
+    const NOT_THE_PERSON: &[&str] = &[
+        "[Tool:",
+        "<system_reminder>",
+        "[Injected]",
+        "[Injected mid-session]",
+        "[Runtime context",
+        "[Session summary",
+        "[System note",
+        "[Goal check]",
+        "[Rolling context summary",
+        "[Images returned by the tool calls",
+        "<agent_event",
+        "[peer-message",
+    ];
     let text_of = |message: &ChatMessage| {
+        // A note the runtime wrote into the user slot is not the person's
+        // words, whatever its text says.
+        if message.kind.as_deref() == Some(blazer_core::INJECTED_KIND) {
+            return None;
+        }
         let trimmed = message.content.trim();
+        if NOT_THE_PERSON
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            return None;
+        }
         // A slash line is an order, known or not, never a title. A path that
         // starts with `/` is not command-shaped, so `/etc/hosts` can still
         // name a session.
@@ -703,6 +760,44 @@ mod tests {
             timestamp: chrono::Utc::now(),
             kind: None,
         }
+    }
+
+    fn msg_kind(role: MessageRole, content: &str, kind: &str) -> ChatMessage {
+        let mut message = msg(role, content);
+        message.kind = Some(kind.to_string());
+        message
+    }
+
+    /// Lote 261 — the title must come from the person's words. A note the
+    /// runtime wrote into the user slot (the reviewer's critique, a goal
+    /// check) or a tool result riding that role used to be picked as "the
+    /// user message", and the session was named from what the session read,
+    /// not from the person's request.
+    #[test]
+    fn naming_inputs_take_only_the_persons_words() {
+        let messages = vec![
+            msg(MessageRole::User, "revisa por qué /cost no cuadra"),
+            msg(MessageRole::Assistant, "voy a inspeccionar el system prompt"),
+            msg_kind(
+                MessageRole::User,
+                "[Injected] Coverage evaluation for Moles Mega Fit",
+                blazer_core::INJECTED_KIND,
+            ),
+            msg(MessageRole::User, "[Tool: read_file]\n# System prompt\n…"),
+            msg(
+                MessageRole::User,
+                "<system_reminder>\n[User annotation]: sigue\n</system_reminder>",
+            ),
+            msg(MessageRole::Assistant, "ya está"),
+        ];
+        let (first_user, last_user, last_assistant) = naming_inputs(&messages);
+        assert_eq!(first_user.as_deref(), Some("revisa por qué /cost no cuadra"));
+        assert_eq!(
+            last_user.as_deref(),
+            Some("revisa por qué /cost no cuadra"),
+            "runtime notes and tool results are not the person: {last_user:?}"
+        );
+        assert_eq!(last_assistant.as_deref(), Some("ya está"));
     }
 
     /// P5 (105c) and 105d: `auto` without a jail is the mode where the reviewer
