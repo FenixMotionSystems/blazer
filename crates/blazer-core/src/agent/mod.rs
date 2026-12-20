@@ -5203,6 +5203,16 @@ impl Agent {
 
         let compacted = self.history[..messages_to_compact].to_vec();
         let recent = self.history[messages_to_compact..].to_vec();
+        // Lote 256: the tail beside the summary no longer keeps old tool
+        // results whole. The person's messages stay word for word, the last
+        // exchange stays whole only while it is still in flight, and every
+        // other big tool result becomes one line — the summary already tells
+        // what was done. Nothing is dropped and no id is touched, so no
+        // native call/result pair is broken.
+        let in_progress =
+            reason == CompactionReason::Auto || tail_ends_waiting_on_the_model(&recent);
+        let condensed = crate::compaction::condense_kept_tail(&recent, in_progress);
+        let recent = condensed.messages;
         let original_tokens = compacted
             .iter()
             .map(Self::history_message_tokens)
@@ -5417,9 +5427,11 @@ impl Agent {
             tokens_before: original_tokens,
             tokens_after: summary.summary_tokens,
             dropped: format!(
-                "{} mensajes reemplazados por un resumen ({} tokens)",
+                "{} mensajes reemplazados por un resumen ({} tokens); {} resultados de herramientas antiguos de la cola conservada resumidos a una línea ({} caracteres liberados)",
                 compacted.len(),
-                summary.summary_tokens
+                summary.summary_tokens,
+                condensed.stubbed_results,
+                condensed.chars_removed
             ),
             error: None,
         };
@@ -5440,6 +5452,25 @@ impl Agent {
 
         let session_id = self.session.session_id().to_string();
         let summary_text = summary.to_system_message();
+        // No silent truncation (lote 255's rule, applied to the tail): when
+        // old tool results were condensed, the person is told in both
+        // languages, and the full text stays in the session JSONL.
+        if condensed.stubbed_results > 0 {
+            let _ = self
+                .event_tx
+                .send(AgentMessage::SkillNotice {
+                    text: format!(
+                        "La compactación conservó enteros los mensajes de la persona y resumió \
+                         {} resultados de herramientas antiguos de la cola a una línea cada uno; \
+                         el texto completo sigue en el JSONL de la sesión. / \
+                         Compaction kept the person's messages whole and condensed {} old tool \
+                         results of the kept tail to one line each; the full text stays in the \
+                         session JSONL.",
+                        condensed.stubbed_results, condensed.stubbed_results
+                    ),
+                })
+                .await;
+        }
         let _ = self
             .event_tx
             .send(AgentMessage::Compacted {
@@ -11554,7 +11585,7 @@ pub(crate) fn skills_loaded_in(messages: &[ChatMessage]) -> Vec<String> {
 }
 
 /// A message the person typed: not a tool result, not a note Blazer injected.
-fn is_person_message(message: &ChatMessage) -> bool {
+pub(crate) fn is_person_message(message: &ChatMessage) -> bool {
     const NOT_THE_PERSON: &[&str] = &[
         "[Tool:",
         "<system_reminder>",
@@ -11618,6 +11649,24 @@ pub(crate) fn compaction_tail_start(
             .unwrap_or(history.len());
     }
     start
+}
+
+/// Whether the kept tail ends waiting on the model: a tool result it has not
+/// read yet, a person message still unanswered, or a call whose result is
+/// pending — anything but a finished assistant answer. Mid-turn compaction
+/// keeps the last exchange whole; at rest it does not (lote 256).
+fn tail_ends_waiting_on_the_model(tail: &[ChatMessage]) -> bool {
+    let Some(last) = tail.last() else {
+        return false;
+    };
+    if last.role == "assistant" {
+        if last.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) {
+            return true;
+        }
+        // Text mode: a rendered call still waiting for its results.
+        return last.content.contains("<tool_call>");
+    }
+    true
 }
 
 /// The person's messages from the part being summarised, word for word, as

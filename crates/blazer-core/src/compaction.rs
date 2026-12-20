@@ -231,7 +231,7 @@ impl SessionFileInfo {
 /// `{summary_budget_tokens}` is substituted per request (`summary_budget`): the
 /// model is told where the wall is, because the end of this very output is the
 /// section that matters most.
-pub const COMPACTION_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT. Write the handoff for the assistant that will continue this same conversation with the person. Blazer keeps the latest turns and the person's own messages word for word beside your summary, and reloads the todo list and the short loaded skills whole; everything else the next assistant knows about this work comes from what you write here. Losing the thread costs far more than a long summary, so be thorough — but put the detail where it restores what those kept parts cannot.
+pub const COMPACTION_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT. Write the handoff for the assistant that will continue this same conversation with the person. Blazer keeps the person's own messages word for word beside your summary and reloads the todo list and the short loaded skills whole, but the old tool results in the kept turns are condensed to one line each — what those outputs said must come from what you write here. Everything else the next assistant knows about this work comes from your summary too. Losing the thread costs far more than a long summary, so be thorough — but put the detail where it restores what those kept parts cannot.
 
 Output EXACTLY this XML format, in this order:
 
@@ -271,6 +271,7 @@ RULES:
 - The budget is {summary_budget_tokens} output tokens. If it runs short, compress the OLDEST EVENTS; never cut REQUIREMENTS, CURRENT_STATE, NEXT_STEPS or FILES, and always close every tag.
 - If the transcript already holds a <COMPACTION> block from an earlier checkpoint, this one replaces it: carry forward what is still true, let newer turns win, drop what is settled or stale, never nest one block inside another.
 - Do not restate what the kept turns, the todo list or the loaded skills already carry.
+- The kept turns beside this summary carry the person's words whole but their old tool results only as one-line stubs: name the key commands that were run (with their essential arguments) and any error still pending, because those outputs will not be there to read.
 - Write in the language the person uses, and keep their quoted words in the original.
 - Leave skills out: no proposals, none saved or dropped, and never copy a skill's content. Blazer puts the short loaded skills back beside this summary whole and keeps only the name of a long one; when a long one decided how this work is done, name it in one line inside CURRENT_STATE.
 "#;
@@ -775,7 +776,7 @@ const HISTORY_TOOL_HEADER: &str = "[Tool: ";
 /// Split a tool-results history message into `(header_line, body)` sections.
 /// Empty when the message is not a tool-results block, so ordinary user and
 /// assistant turns are left completely alone.
-fn history_tool_sections(content: &str) -> Vec<(&str, &str)> {
+pub(crate) fn history_tool_sections(content: &str) -> Vec<(&str, &str)> {
     let mut starts = Vec::new();
     for (index, _) in content.match_indices(HISTORY_TOOL_HEADER) {
         // Only at a line start: a `[Tool: ` quoted INSIDE a tool result (an
@@ -805,24 +806,20 @@ fn history_tool_name(header: &str) -> Option<&str> {
         .map(|(name, _)| name.trim())
 }
 
-/// Micro-compact the agent's model-facing history: truncate oversized tool
-/// results in the oldest `micro_prune_oldest_fraction` of messages.
+/// Indices (message, section) of the governing tool results that are still
+/// LIVE in this history: for each distinct (tool, first line of the body)
+/// pair, only the most recent one.
 ///
-/// This is the SECOND rung of the ladder (see `CompactionLevel`), so it only
-/// ever runs after a real summary was attempted and was not enough.
-pub fn micro_compact_history(
+/// The agent's history does not keep the tool ARGUMENTS (only name + result),
+/// so the identity here is (name, first line of the body) — for `skill_read`
+/// that first line names the skill, which is the discriminator that matters.
+/// Shared by micro-compaction and the kept-tail condensing, so the carve-out
+/// cannot drift between the two.
+fn live_governing_sections(
     history: &[blazer_common::llm::ChatMessage],
-    thresholds: &crate::context_metrics::CompactionThresholds,
-) -> Vec<blazer_common::llm::ChatMessage> {
-    let cutoff = ((history.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
-
-    // Live contracts, same rule as `live_governing_indices`: only the most
-    // recent read of a given contract keeps the large budget. The agent's
-    // history does not keep the tool ARGUMENTS (only name + result), so the
-    // identity here is (name, first line of the body) — for `skill_read` that
-    // first line names the skill, which is the discriminator that matters.
+) -> std::collections::HashSet<(usize, usize)> {
     let mut seen = std::collections::HashSet::new();
-    let mut live: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut live = std::collections::HashSet::new();
     for (message_index, message) in history.iter().enumerate().rev() {
         for (section_index, (header, body)) in history_tool_sections(&message.content)
             .into_iter()
@@ -841,6 +838,23 @@ pub fn micro_compact_history(
             }
         }
     }
+    live
+}
+
+/// Micro-compact the agent's model-facing history: truncate oversized tool
+/// results in the oldest `micro_prune_oldest_fraction` of messages.
+///
+/// This is the SECOND rung of the ladder (see `CompactionLevel`), so it only
+/// ever runs after a real summary was attempted and was not enough.
+pub fn micro_compact_history(
+    history: &[blazer_common::llm::ChatMessage],
+    thresholds: &crate::context_metrics::CompactionThresholds,
+) -> Vec<blazer_common::llm::ChatMessage> {
+    let cutoff = ((history.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
+
+    // Live contracts, same rule as `live_governing_indices`: only the most
+    // recent read of a given contract keeps the large budget.
+    let live = live_governing_sections(history);
 
     history
         .iter()
@@ -926,6 +940,191 @@ pub fn describe_micro_prune(
     format!(
         "{total_sections} resultados de herramienta podados, {total_chars} caracteres eliminados: {per_tool}"
     )
+}
+
+// ---------------------------------------------------------------------------
+// The kept tail of a summary compaction (lote 256)
+// ---------------------------------------------------------------------------
+//
+// `force_compaction` keeps a recent tail beside the summary, measured in
+// tokens (`compaction_tail_start`). On 2026-12-20 that tail came back whole:
+// in a session of 3 person messages and a long tool loop it carried ~14.3k
+// estimated tokens, ~13.5k of them tool results — the summary already tells
+// what was done, so the outputs were paid for twice. The rule now: the
+// person's messages stay word for word, the last exchange stays whole only
+// while it is still in flight, and every other tool result becomes one line.
+
+/// Below this a tool result is already one brief line: stubbing it would cost
+/// more than it saves, so it is left alone.
+pub const TAIL_RESULT_STUB_MIN_CHARS: usize = 280;
+
+/// What `condense_kept_tail` did, for the compaction report and the notice.
+#[derive(Clone, Debug, Default)]
+pub struct CondensedTail {
+    /// The tail to keep beside the summary.
+    pub messages: Vec<blazer_common::llm::ChatMessage>,
+    /// Tool results replaced by a one-line stub.
+    pub stubbed_results: usize,
+    /// Characters those stubs removed.
+    pub chars_removed: usize,
+    /// Whether the last exchange was kept whole (still in flight).
+    pub kept_last_exchange_whole: bool,
+}
+
+/// The content before the first `[Tool: ` header: not part of any section,
+/// so a rebuild that only walks sections must put it back itself.
+fn history_tool_preamble(content: &str) -> &str {
+    for (index, _) in content.match_indices(HISTORY_TOOL_HEADER) {
+        if index == 0 || content.as_bytes()[index - 1] == b'\n' {
+            return &content[..index];
+        }
+    }
+    content
+}
+
+/// Whether a tool result reads as a failure, for the one-line stub: the
+/// canonical `Error: ` prefix, a non-zero `[exit code N]` head, or an error
+/// word on the first line. A heuristic — the summary carries the real detail.
+fn result_reads_as_failed(body: &str) -> bool {
+    if body.starts_with("Error: ") {
+        return true;
+    }
+    let first = body.lines().next().unwrap_or_default().trim();
+    if let Some(code) = first.strip_prefix("[exit code ") {
+        return code
+            .trim_end_matches(']')
+            .trim()
+            .parse::<i64>()
+            .map(|code| code != 0)
+            .unwrap_or(true);
+    }
+    first.to_ascii_lowercase().contains("error")
+}
+
+/// The one line an old tool result becomes in the kept tail: how big the
+/// output was and whether it failed. The header line above it still names
+/// the tool, and the summary above the tail tells what it did.
+fn tail_result_stub(body: &str) -> String {
+    let outcome = if result_reads_as_failed(body) {
+        "failed"
+    } else {
+        "ok"
+    };
+    format!(
+        "[result condensed at compaction: {} chars, {outcome} — what it did is in the summary above]",
+        body.chars().count()
+    )
+}
+
+/// The rule for the tail a compaction keeps beside the summary (lote 256):
+///
+/// - The person's messages stay word for word, all of them.
+/// - The last exchange — from the last person message to the end — stays
+///   whole only while it is still in flight (`in_progress`); a tail with no
+///   person message is one exchange that began before the tail window.
+/// - Every other tool result over `TAIL_RESULT_STUB_MIN_CHARS` becomes one
+///   line (size, ok/failed), because the summary already tells what was done.
+///   The goal of the call is not lost: the assistant message that made it,
+///   with its arguments, stays whole right before the stubbed result, so the
+///   pair still reads tool + goal + outcome.
+/// - Live governing results (a `skill_read` being applied) keep their body,
+///   the same carve-out micro-compaction has.
+/// - Nothing is dropped and no id is touched, so no native `tool_call` is
+///   left without its `tool_result` nor the reverse — a provider refuses
+///   that request outright. Assistant prose and calls stay as they are: the
+///   call is the minimum coherent unit next to its one-line result.
+pub fn condense_kept_tail(
+    tail: &[blazer_common::llm::ChatMessage],
+    in_progress: bool,
+) -> CondensedTail {
+    let mut condensed = CondensedTail {
+        messages: Vec::with_capacity(tail.len()),
+        ..Default::default()
+    };
+    if tail.is_empty() {
+        return condensed;
+    }
+    let last_person = tail
+        .iter()
+        .rposition(crate::agent::is_person_message);
+    let keep_whole_from = if in_progress {
+        last_person.unwrap_or(0)
+    } else {
+        tail.len()
+    };
+    condensed.kept_last_exchange_whole = in_progress;
+    let live = live_governing_sections(tail);
+    // Native call id -> tool name, to name a stubbed native result whose
+    // text lost its `[Tool: name]` header.
+    let mut call_names: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for message in tail {
+        for call in message.tool_calls.iter().flatten() {
+            call_names.insert(call.id.as_str(), call.name.as_str());
+        }
+    }
+    for (index, message) in tail.iter().enumerate() {
+        if index >= keep_whole_from || crate::agent::is_person_message(message) {
+            condensed.messages.push(message.clone());
+            continue;
+        }
+        let sections = history_tool_sections(&message.content);
+        if sections.is_empty() {
+            // A native result whose text lost its header: stub the whole
+            // body, keep the id so the pair stays whole. Anything else —
+            // assistant prose and calls, injected notes — stays as it is.
+            if message.role == "tool" && message.content.chars().count() > TAIL_RESULT_STUB_MIN_CHARS
+            {
+                let name = message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_names.get(id))
+                    .copied()
+                    .unwrap_or("tool");
+                if !is_governing_tool_result(name) {
+                    let stub = tail_result_stub(&message.content);
+                    condensed.stubbed_results += 1;
+                    condensed.chars_removed += message
+                        .content
+                        .chars()
+                        .count()
+                        .saturating_sub(stub.chars().count());
+                    let mut stubbed = message.clone();
+                    stubbed.content = format!("[Tool: {name}]\n{stub}");
+                    condensed.messages.push(stubbed);
+                    continue;
+                }
+            }
+            condensed.messages.push(message.clone());
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(message.content.len());
+        rebuilt.push_str(history_tool_preamble(&message.content));
+        let mut changed = false;
+        for (section_index, (header, body)) in sections.iter().enumerate() {
+            rebuilt.push_str(header);
+            rebuilt.push('\n');
+            if body.chars().count() > TAIL_RESULT_STUB_MIN_CHARS
+                && !live.contains(&(index, section_index))
+            {
+                let stub = tail_result_stub(body);
+                condensed.stubbed_results += 1;
+                condensed.chars_removed +=
+                    body.chars().count().saturating_sub(stub.chars().count());
+                changed = true;
+                rebuilt.push_str(&stub);
+            } else {
+                rebuilt.push_str(body);
+            }
+        }
+        if !changed {
+            condensed.messages.push(message.clone());
+            continue;
+        }
+        let mut stubbed = message.clone();
+        stubbed.content = rebuilt;
+        condensed.messages.push(stubbed);
+    }
+    condensed
 }
 
 /// Emergency compact the agent's model-facing history: keep only the most
@@ -2056,5 +2255,225 @@ mod summary_message_tests {
         assert!(text.contains("THIS conversation"));
         assert!(text.contains("other sessions"));
         assert!(text.ends_with("## Overview\nFenix Deck"));
+    }
+}
+
+#[cfg(test)]
+mod kept_tail_tests {
+    use super::*;
+    use blazer_common::llm::ChatMessage;
+
+    fn person(text: &str) -> ChatMessage {
+        ChatMessage::text("user", text)
+    }
+
+    fn call(text: &str) -> ChatMessage {
+        ChatMessage::text(
+            "assistant",
+            format!("{text}\n<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"cargo build\"}}}}</tool_call>"),
+        )
+    }
+
+    fn result(name: &str, body: &str) -> ChatMessage {
+        ChatMessage::text("user", format!("[Tool: {name}]\n{body}"))
+    }
+
+    fn big(fill: char) -> String {
+        std::iter::repeat(fill).take(2000).collect()
+    }
+
+    #[test]
+    fn old_tool_results_become_one_line_and_the_person_stays_whole() {
+        let tail = vec![
+            person("compila todo y corrige lo que falle"),
+            call("Voy a compilar."),
+            result("bash", &big('a')),
+            call("Voy a probar."),
+            result("bash", &big('b')),
+            ChatMessage::text("assistant", "Listo, compila."),
+        ];
+        let condensed = condense_kept_tail(&tail, false);
+        assert_eq!(condensed.messages.len(), tail.len(), "nothing is dropped");
+        assert_eq!(condensed.stubbed_results, 2);
+        assert!(
+            condensed.messages[0].content == tail[0].content,
+            "the person's message stays word for word"
+        );
+        assert!(
+            condensed.messages[5].content == tail[5].content,
+            "the final answer stays"
+        );
+        for index in [2, 4] {
+            let sections = history_tool_sections(&condensed.messages[index].content);
+            assert_eq!(sections.len(), 1);
+            assert!(
+                sections[0].1.contains("condensed at compaction"),
+                "{index}: {}",
+                sections[0].1
+            );
+            assert!(sections[0].1.chars().count() <= 300);
+        }
+        assert!(
+            condensed.messages[2].content.contains("[Tool: bash]"),
+            "the header still names the tool"
+        );
+    }
+
+    #[test]
+    fn a_result_already_one_brief_line_is_left_alone() {
+        let tail = vec![
+            person("borra los repos"),
+            call("Voy a borrar."),
+            result("bash", "removed '/tmp/repo-1'"),
+        ];
+        let condensed = condense_kept_tail(&tail, false);
+        assert_eq!(condensed.stubbed_results, 0);
+        assert_eq!(condensed.messages[2].content, tail[2].content);
+    }
+
+    #[test]
+    fn a_failed_result_says_so_in_its_stub() {
+        let tail = vec![
+            person("pasa los tests"),
+            call("Voy a probar."),
+            result("bash", &format!("[exit code 101]\nerror: test failed\n{}", big('c'))),
+            call("Voy a compilar."),
+            result("bash", &big('d')),
+        ];
+        let condensed = condense_kept_tail(&tail, false);
+        let failed = history_tool_sections(&condensed.messages[2].content);
+        assert!(failed[0].1.contains("failed"), "{}", failed[0].1);
+        let ok = history_tool_sections(&condensed.messages[4].content);
+        assert!(ok[0].1.contains("ok"), "{}", ok[0].1);
+        assert!(!ok[0].1.contains("failed"));
+    }
+
+    #[test]
+    fn the_last_exchange_stays_whole_only_while_in_flight() {
+        let tail = vec![
+            person("primera petición"),
+            call("primer paso."),
+            result("bash", &big('e')),
+            person("segunda petición"),
+            call("último paso."),
+            result("bash", &big('f')),
+        ];
+        // At rest: even the last exchange's results are condensed.
+        let at_rest = condense_kept_tail(&tail, false);
+        assert_eq!(at_rest.stubbed_results, 2);
+        assert!(!at_rest.kept_last_exchange_whole);
+        // In flight: from the last person message on, everything is whole.
+        let in_flight = condense_kept_tail(&tail, true);
+        assert!(in_flight.kept_last_exchange_whole);
+        assert_eq!(in_flight.stubbed_results, 1, "only the older result");
+        assert_eq!(in_flight.messages[3].content, tail[3].content);
+        assert_eq!(in_flight.messages[4].content, tail[4].content);
+        assert_eq!(in_flight.messages[5].content, tail[5].content);
+        assert_ne!(in_flight.messages[2].content, tail[2].content);
+    }
+
+    #[test]
+    fn native_pairs_keep_their_ids_when_results_are_condensed() {
+        let mut call_msg = ChatMessage::text("assistant", "Lanzo el build.");
+        call_msg.tool_calls = Some(vec![
+            blazer_common::llm::NativeToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "cargo build"}),
+            },
+            blazer_common::llm::NativeToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "cargo test"}),
+            },
+        ]);
+        let mut r1 = ChatMessage::text("tool", format!("[Tool: bash]\n{}", big('g')));
+        r1.tool_call_id = Some("c1".into());
+        let mut r2 = ChatMessage::text("tool", format!("[Tool: bash]\n{}", big('h')));
+        r2.tool_call_id = Some("c2".into());
+        let tail = vec![person("compila y prueba"), call_msg, r1, r2];
+        let condensed = condense_kept_tail(&tail, false);
+        assert_eq!(condensed.stubbed_results, 2);
+        // Ids untouched: every call still has its result and vice versa.
+        let calls = condensed.messages[1].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (index, id) in [(2, "c1"), (3, "c2")] {
+            assert_eq!(
+                condensed.messages[index].tool_call_id.as_deref(),
+                Some(id),
+                "the result keeps its call id"
+            );
+            assert_eq!(condensed.messages[index].role, "tool");
+            assert!(condensed.messages[index]
+                .content
+                .contains("condensed at compaction"));
+        }
+    }
+
+    #[test]
+    fn a_native_result_without_a_header_is_still_condensed() {
+        let mut call_msg = ChatMessage::text("assistant", "Lanzo el build.");
+        call_msg.tool_calls = Some(vec![blazer_common::llm::NativeToolCall {
+            id: "c9".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "cargo build"}),
+        }]);
+        let mut raw = ChatMessage::text("tool", big('i'));
+        raw.tool_call_id = Some("c9".into());
+        let tail = vec![person("compila"), call_msg, raw];
+        let condensed = condense_kept_tail(&tail, false);
+        assert_eq!(condensed.stubbed_results, 1);
+        assert_eq!(condensed.messages[2].tool_call_id.as_deref(), Some("c9"));
+        assert!(
+            condensed.messages[2].content.contains("[Tool: bash]"),
+            "the stub names the tool from the call: {}",
+            condensed.messages[2].content
+        );
+    }
+
+    #[test]
+    fn a_live_skill_read_keeps_its_body_an_old_duplicate_is_condensed() {
+        let skill = blazer_common::tools::ToolType::SkillRead.name();
+        let body = format!("SKILL diamond-design\n{}", big('j'));
+        let tail = vec![
+            person("diseña el deck"),
+            call("Leo la skill."),
+            result(skill, &body),
+            call("La releo."),
+            result(skill, &body),
+            call("Voy a compilar."),
+            result("bash", &big('k')),
+        ];
+        let condensed = condense_kept_tail(&tail, false);
+        // The most recent read of the skill is the live contract: whole.
+        assert_eq!(condensed.messages[4].content, tail[4].content);
+        // The older duplicate read and the bash output are condensed.
+        assert_eq!(condensed.stubbed_results, 2);
+        assert_ne!(condensed.messages[2].content, tail[2].content);
+        assert_ne!(condensed.messages[6].content, tail[6].content);
+    }
+
+    #[test]
+    fn a_tail_with_no_person_message_is_one_exchange() {
+        let tail = vec![
+            call("sigo con el build."),
+            result("bash", &big('l')),
+            call("y con los tests."),
+            result("bash", &big('m')),
+        ];
+        // In flight and with no person message in the window, the whole tail
+        // is the exchange that began before it: nothing is condensed.
+        let in_flight = condense_kept_tail(&tail, true);
+        assert_eq!(in_flight.stubbed_results, 0);
+        // At rest, all of it is old.
+        let at_rest = condense_kept_tail(&tail, false);
+        assert_eq!(at_rest.stubbed_results, 2);
+    }
+
+    #[test]
+    fn an_empty_tail_condenses_to_nothing() {
+        let condensed = condense_kept_tail(&[], false);
+        assert!(condensed.messages.is_empty());
+        assert_eq!(condensed.stubbed_results, 0);
     }
 }
