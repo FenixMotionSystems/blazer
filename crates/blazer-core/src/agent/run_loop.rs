@@ -5722,14 +5722,15 @@ pub(crate) mod native_loop_tests {
         assert!(
             notices.iter().any(|event| matches!(
                 event,
-                AgentMessage::SkillNotice { text }
-                    if text.contains("compactación") && text.contains("Compaction")
+                AgentMessage::CompactionNotice {
+                    kind: crate::protocol::CompactionNoticeKind::SummaryCut { .. }
+                }
             )),
-            "the person is told in both languages why nothing was compacted: {:?}",
+            "the person is told, as data for the surface to word, why nothing was compacted: {:?}",
             notices
                 .iter()
                 .filter_map(|event| match event {
-                    AgentMessage::SkillNotice { text } => Some(text),
+                    AgentMessage::CompactionNotice { kind } => Some(format!("{kind:?}")),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -5998,18 +5999,21 @@ pub(crate) mod native_loop_tests {
         }
         // No native call/result pair broken.
         assert_native_pairs_whole(&agent.history);
-        // The person is told, in both languages, that results were condensed.
+        // Lote 260: the person is told that results were condensed — as DATA
+        // (which notice and how many results), for the surface to word in its
+        // own language, not as one bilingual string.
         assert!(
             events.iter().any(|event| matches!(
                 event,
-                AgentMessage::SkillNotice { text }
-                    if text.contains("compactación") && text.contains("Compaction")
+                AgentMessage::CompactionNotice {
+                    kind: crate::protocol::CompactionNoticeKind::TailCondensed { .. }
+                }
             )),
-            "the condensing of the kept tail is noticed in both languages: {:?}",
+            "the condensing of the kept tail is noticed, as data: {:?}",
             events
                 .iter()
                 .filter_map(|event| match event {
-                    AgentMessage::SkillNotice { text } => Some(text),
+                    AgentMessage::CompactionNotice { kind } => Some(format!("{kind:?}")),
                     _ => None,
                 })
                 .collect::<Vec<_>>()

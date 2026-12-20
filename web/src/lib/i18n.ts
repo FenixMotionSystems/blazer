@@ -1308,6 +1308,10 @@ export const I18N = {
     compactMarkerEmergency: 'Sesión compactada · emergencia · {before} → {after} tokens',
     compactMarkerReport: 'Mensajes: {messagesBefore} → {messagesAfter} · Tokens: {tokensBefore} → {tokensAfter}\n{dropped}',
     compactMarkerError: 'Fallo: {error}',
+    // Compaction notices (lote 260): the core sends the facts and the web
+    // words them here — they used to arrive as one bilingual "es / en" string.
+    compactNoticeTail: 'La compactación conservó enteros los mensajes de la persona y resumió {count} resultados de herramientas antiguos de la cola a una línea cada uno; el texto completo sigue en el JSONL de la sesión.',
+    compactNoticeSummaryCut: 'La compactación no se aplicó: el resumen se cortó a mitad (finish_reason = «{reason}») y la conversación sigue intacta. En un modelo local con ranuras reservadas, la compactación debe ir a la ranura de la conversación, no a la auxiliar.',
     // A finished compaction's line in the coder log: the server sends the rung
     // and the two token counts, the words are ours.
     compactMarkerOther: 'Sesión compactada · {rung} · {before} → {after} tokens',
@@ -2803,6 +2807,8 @@ export const I18N = {
     compactMarkerEmergency: 'Session compacted · emergency · {before} → {after} tokens',
     compactMarkerReport: 'Messages: {messagesBefore} → {messagesAfter} · Tokens: {tokensBefore} → {tokensAfter}\n{dropped}',
     compactMarkerError: 'Failed: {error}',
+    compactNoticeTail: 'Compaction kept the person\'s messages whole and condensed {count} old tool results of the kept tail to one line each; the full text stays in the session JSONL.',
+    compactNoticeSummaryCut: 'Compaction not applied: the summary was cut short (finish_reason = "{reason}") and the conversation is untouched. On a local model with reserved slots, compaction must ride the conversation\'s own slot, not the aux one.',
     compactMarkerOther: 'Session compacted · {rung} · {before} → {after} tokens',
     metadataSystemPrompt: 'You generate chat metadata. Return EXACTLY this XML and nothing else: <META><TITLE>short chat title, 2 to 6 words, no quotes</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>',
     metadataUserPrompt: 'User asked:\n{userContent}\n\nAssistant replied:\n{assistantContent}',

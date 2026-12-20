@@ -85,6 +85,11 @@ pub struct TuiSessionState {
     pub last_input_tokens: u64,
     pub last_output_tokens: u64,
     pub last_response_tokens_used: usize,
+    /// Whether the counts above are an ESTIMATE rather than a figure the
+    /// provider reported. Set when a compaction lands (`tokens_after` is what
+    /// the next call will read, estimated — lote 260) and cleared the moment a
+    /// real count arrives; the bar paints a «~» while it holds.
+    pub context_counts_are_estimate: bool,
     pub scroll_offset: usize,
     /// `max_scroll` from the last frame that rendered THIS session. The
     /// follow-the-stream check ("was I at the bottom before the transcript
@@ -292,6 +297,7 @@ impl TuiSessionState {
             last_input_tokens: 0,
             last_output_tokens: 0,
             last_response_tokens_used: 0,
+            context_counts_are_estimate: false,
             // Born pinned to the bottom. An empty transcript has max_scroll 0,
             // so this is identical to 0 for the main session — but a sub-agent
             // session is created with its whole prompt already in it, and

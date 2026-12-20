@@ -163,9 +163,31 @@ pub fn estimate_chat_input_tokens(input: &blazer_common::llm::ChatInput) -> Opti
     {
         return None;
     }
-    let system = estimate_tokens(&input.system);
-    let messages: usize = input
-        .messages
+    Some(estimate_request_tokens(
+        &input.system,
+        &input.messages,
+        input.tools.as_deref(),
+    ))
+}
+
+/// What a request costs by the estimator, over exactly the scope one prompt
+/// token count covers: the system prompt as it will be sent, every message as
+/// it will be sent (reasoning included), and the tool schemas when they
+/// travel natively rather than inside the prompt.
+///
+/// The same computation `estimate_chat_input_tokens` does, split out so a
+/// caller that has the three parts but not a whole `ChatInput` — a compaction
+/// reporting what the NEXT call will read, say — measures the same scope (lote
+/// 260: the «after» figure was the summary alone, 2.3k beside a next call that
+/// really carried 36.1k). Like its sibling, pictures are not counted: the
+/// figure is an estimate, and the surfaces that show it say so.
+pub fn estimate_request_tokens(
+    system: &str,
+    messages: &[blazer_common::llm::ChatMessage],
+    tools: Option<&[blazer_common::llm::NativeToolDef]>,
+) -> usize {
+    let system = estimate_tokens(system);
+    let messages: usize = messages
         .iter()
         .map(|message| {
             let reasoning = message
@@ -176,12 +198,10 @@ pub fn estimate_chat_input_tokens(input: &blazer_common::llm::ChatInput) -> Opti
             4 + estimate_tokens(&message.role) + estimate_tokens(&message.content) + reasoning
         })
         .sum();
-    let tools = input
-        .tools
-        .as_ref()
+    let tools = tools
         .map(|tools| estimate_tokens(&serde_json::to_string(tools).unwrap_or_default()))
         .unwrap_or(0);
-    Some(system + messages + tools)
+    system + messages + tools
 }
 
 /// Build a reusable context/token summary that any UI can display in its own
@@ -1018,10 +1038,43 @@ mod compaction_ladder_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_context_window_metrics, estimate_context_window_tokens,
+        compute_context_window_metrics, estimate_context_window_tokens, estimate_request_tokens,
         session_entries_to_context_pairs, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
     };
     use crate::SessionEntry;
+
+    /// Lote 260: the «after» figure of a compaction is the whole request the
+    /// next call will read — system prompt, messages and native tool schemas
+    /// — not the summary alone.
+    #[test]
+    fn a_request_estimate_counts_system_messages_and_tools_together() {
+        let messages = vec![
+            blazer_common::llm::ChatMessage::text("user", "hola"),
+            blazer_common::llm::ChatMessage::text("assistant", "hola, ¿qué necesitas?"),
+        ];
+        let system_only = estimate_request_tokens("system prompt", &[], None);
+        let with_messages = estimate_request_tokens("system prompt", &messages, None);
+        assert!(
+            with_messages > system_only,
+            "the messages ride beside the system prompt"
+        );
+        assert_eq!(
+            system_only,
+            super::estimate_tokens("system prompt"),
+            "with nothing else the figure is the system prompt alone"
+        );
+        // Native tool schemas are paid for in the same window.
+        let tools = vec![blazer_common::llm::NativeToolDef {
+            name: "bash".into(),
+            description: "run a shell command".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let with_tools = estimate_request_tokens("system prompt", &messages, Some(&tools));
+        assert!(
+            with_tools > with_messages,
+            "the tool schemas are part of what the next call reads"
+        );
+    }
 
     fn demo_entries() -> Vec<SessionEntry> {
         vec![

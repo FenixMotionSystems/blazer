@@ -260,6 +260,32 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             }
         }
         AgentMessage::Compacting => ServerMessage::Compacting { session_id: sid },
+        // The facts travel, not a sentence: the surface on the other end words
+        // the notice in its own language (lote 260).
+        AgentMessage::CompactionNotice { kind } => {
+            use crate::protocol::CompactionNoticeKind;
+            match kind {
+                CompactionNoticeKind::TailCondensed {
+                    stubbed_results,
+                    chars_removed,
+                } => ServerMessage::CompactionNotice {
+                    session_id: sid,
+                    kind: "tail_condensed".to_string(),
+                    stubbed_results: Some(stubbed_results),
+                    chars_removed: Some(chars_removed),
+                    finish_reason: None,
+                },
+                CompactionNoticeKind::SummaryCut { finish_reason } => {
+                    ServerMessage::CompactionNotice {
+                        session_id: sid,
+                        kind: "summary_cut".to_string(),
+                        stubbed_results: None,
+                        chars_removed: None,
+                        finish_reason: Some(finish_reason),
+                    }
+                }
+            }
+        }
         AgentMessage::Compacted {
             messages_compacted,
             tokens_before,
@@ -444,6 +470,40 @@ mod tests {
             json!({ "type": "skill_notice", "text": "parado", "session_id": "s1" }),
         ];
         assert_eq!(got, expected);
+    }
+
+    /// Lote 260: a compaction notice crosses the wire as facts — which notice
+    /// and its numbers — never as a sentence in one or two languages.
+    #[test]
+    fn a_compaction_notice_crosses_as_data() {
+        let tail = frames(translate_agent_message(
+            &ctx(false, None),
+            AgentMessage::CompactionNotice {
+                kind: crate::protocol::CompactionNoticeKind::TailCondensed {
+                    stubbed_results: 30,
+                    chars_removed: 12_000,
+                },
+            },
+        ));
+        assert_eq!(
+            tail,
+            vec![json!({ "type": "compaction_notice", "session_id": "s1",
+                         "kind": "tail_condensed", "stubbed_results": 30,
+                         "chars_removed": 12_000 })]
+        );
+        let cut = frames(translate_agent_message(
+            &ctx(false, None),
+            AgentMessage::CompactionNotice {
+                kind: crate::protocol::CompactionNoticeKind::SummaryCut {
+                    finish_reason: "length".to_string(),
+                },
+            },
+        ));
+        assert_eq!(
+            cut,
+            vec![json!({ "type": "compaction_notice", "session_id": "s1",
+                         "kind": "summary_cut", "finish_reason": "length" })]
+        );
     }
 
     /// And when the sender does know the name, it travels: that is the whole

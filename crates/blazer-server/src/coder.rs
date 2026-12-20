@@ -1406,6 +1406,30 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
                 flush_text(&mut text_buf, &progress_tx);
                 let _ = progress_tx.send(format!("[notice] {text}"));
             }
+            // A compaction notice travels as data, like `[stopped:…]`: the
+            // facts and a kind, and the web words it in the reader's language
+            // (lote 260 — the old text was one bilingual string).
+            blazer_core::AgentMessage::CompactionNotice { kind } => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                let payload = match kind {
+                    blazer_core::protocol::CompactionNoticeKind::TailCondensed {
+                        stubbed_results,
+                        chars_removed,
+                    } => serde_json::json!({
+                        "kind": "tail_condensed",
+                        "stubbed_results": stubbed_results,
+                        "chars_removed": chars_removed,
+                    }),
+                    blazer_core::protocol::CompactionNoticeKind::SummaryCut { finish_reason } => {
+                        serde_json::json!({
+                            "kind": "summary_cut",
+                            "finish_reason": finish_reason,
+                        })
+                    }
+                };
+                let _ = progress_tx.send(format!("[compaction_notice:{payload}]"));
+            }
             _ => {}
         }
     }

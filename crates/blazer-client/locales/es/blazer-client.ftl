@@ -805,6 +805,10 @@ compact-marker-emergency = Sesión compactada · emergencia · { $before } → {
 # Expanded detail shown when the marker is unfolded.
 compact-marker-report = Mensajes: { $messages_before } → { $messages_after } · Tokens: { $tokens_before } → { $tokens_after }\n{ $dropped }
 compact-marker-error = Fallo: { $error }
+# Avisos de compactación: el núcleo manda los datos y cada cliente pone el
+# texto en su idioma (lote 260); antes salían como una sola cadena bilingüe.
+compact-notice-tail = La compactación conservó enteros los mensajes de la persona y resumió { $count } resultados de herramientas antiguos de la cola a una línea cada uno; el texto completo sigue en el JSONL de la sesión.
+compact-notice-summary-cut = La compactación no se aplicó: el resumen se cortó a mitad (finish_reason = «{ $reason }») y la conversación sigue intacta. En un modelo local con ranuras reservadas, la compactación debe ir a la ranura de la conversación, no a la auxiliar.
 # Status-bar animation while a compaction is in flight (design point 7).
 compacting-label = compactando
 

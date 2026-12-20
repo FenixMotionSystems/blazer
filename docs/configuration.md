@@ -205,6 +205,27 @@ branch = false
   composer. Neither switch needs a restart; both apply on the first redraw after
   the two seconds.
 
+## `[ui] compaction_expanded`: the compaction marker, folded or open
+
+When a compaction runs, the chat gains a marker: one folded line naming the
+rung and the before/after tokens, with the summary and the before/after report
+behind a click. That folded birth is the default; this key is for the person
+who would rather read the summary without clicking:
+
+```toml
+[ui]
+compaction_expanded = true
+```
+
+- Absent (or `false`) is the factory behavior: every marker is born folded, live
+  and on reload alike, and expands on demand.
+- `true` starts every marker unfolded — the summary and the report are visible
+  as soon as they land. The click toggle still works either way; the key only
+  decides the state a marker is born in.
+- It is read when a marker is created, so an edit lands on the next compaction
+  with no restart. It paints nothing by itself: with no compaction there is no
+  marker to unfold.
+
 ## `[ui] theme` and `[ui] lang`: the two that follow the file
 
 ```toml

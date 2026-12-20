@@ -4545,6 +4545,30 @@ impl Agent {
         )
     }
 
+    /// What the NEXT call will read, estimated over the whole request — the
+    /// system prompt as it will be sent, the tool schemas when they travel
+    /// natively, and the model-facing history as it stands now — not the
+    /// conversation alone and never the summary alone (lote 260: after a
+    /// compaction the bar dropped to the summary's 2.3k while the next call
+    /// really carried 36.1k). The figure a surface shows right after a
+    /// compaction, until the provider's next real count replaces it.
+    fn estimated_next_call_context_tokens(&self) -> usize {
+        let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
+        let tools: Option<Vec<blazer_common::llm::NativeToolDef>> = native.then(|| {
+            self.prompt_tools
+                .iter()
+                .map(|tool| {
+                    blazer_common::llm::NativeToolDef::for_surface(tool, &self.config.ask_previews)
+                })
+                .collect()
+        });
+        crate::context_metrics::estimate_request_tokens(
+            &self.combined_system_prompt(),
+            &self.history,
+            tools.as_deref(),
+        )
+    }
+
     /// The measurement the compaction DECISION actually uses: the provider's
     /// real reported input-token count for the last LLM call, plus the
     /// estimate of every `self.history` message appended since — not the
@@ -5131,17 +5155,10 @@ impl Agent {
             );
             let _ = self
                 .event_tx
-                .send(AgentMessage::SkillNotice {
-                    text: format!(
-                        "La compactación no se aplicó: el resumen se cortó a mitad \
-                         (finish_reason = «{reason_text}») y la conversación sigue intacta. \
-                         En un modelo local con ranuras reservadas, la compactación debe ir a la \
-                         ranura de la conversación, no a la auxiliar. / \
-                         Compaction not applied: the summary was cut short \
-                         (finish_reason = \"{reason_text}\") and the conversation is untouched. \
-                         On a local model with reserved slots, compaction must ride the \
-                         conversation's own slot, not the aux one."
-                    ),
+                .send(AgentMessage::CompactionNotice {
+                    kind: crate::protocol::CompactionNoticeKind::SummaryCut {
+                        finish_reason: reason_text.to_string(),
+                    },
                 })
                 .await;
             return None;
@@ -5195,6 +5212,14 @@ impl Agent {
         if messages_to_compact == 0 || messages_to_compact >= self.history.len() {
             return Ok(false);
         }
+
+        // The «before» figure the marker and the bar show: the provider's
+        // last REAL input count when there is one — what the context bar was
+        // painting — plus the estimate of whatever was appended since; only
+        // with no real count at all, the current estimate (lote 260: the old
+        // figure was a char estimate of only the messages being replaced,
+        // 68.2k beside a bar that read 148k).
+        let tokens_before = self.real_or_estimated_context_tokens();
 
         // Signal the surface that compaction has begun, so it can show a
         // transient "compacting…" affordance (the LLM summarisation below takes
@@ -5419,13 +5444,20 @@ impl Agent {
         // pre-compaction history, which no longer exists.
         self.real_input_token_baseline = None;
 
+        // The «after» figure: the whole context the NEXT call will read —
+        // system prompt, tool schemas, the summary and the kept tail — not
+        // the summary alone (lote 260: 2.3k shown beside a next call that
+        // really carried 36.1k). It is an estimate until the provider's next
+        // real count arrives, and the surfaces say so.
+        let tokens_after = self.estimated_next_call_context_tokens();
+
         let report = crate::session::CompactionReport {
             rung: crate::context_metrics::CompactionLevel::Auto,
             trigger,
             messages_before: compacted.len() + recent.len(),
             messages_after: self.history.len(),
-            tokens_before: original_tokens,
-            tokens_after: summary.summary_tokens,
+            tokens_before,
+            tokens_after,
             dropped: format!(
                 "{} mensajes reemplazados por un resumen ({} tokens); {} resultados de herramientas antiguos de la cola conservada resumidos a una línea ({} caracteres liberados)",
                 compacted.len(),
@@ -5453,21 +5485,17 @@ impl Agent {
         let session_id = self.session.session_id().to_string();
         let summary_text = summary.to_system_message();
         // No silent truncation (lote 255's rule, applied to the tail): when
-        // old tool results were condensed, the person is told in both
-        // languages, and the full text stays in the session JSONL.
+        // old tool results were condensed, the person is told. The notice
+        // travels as DATA (lote 260) — the surface words it in its own
+        // language — and the full text stays in the session JSONL.
         if condensed.stubbed_results > 0 {
             let _ = self
                 .event_tx
-                .send(AgentMessage::SkillNotice {
-                    text: format!(
-                        "La compactación conservó enteros los mensajes de la persona y resumió \
-                         {} resultados de herramientas antiguos de la cola a una línea cada uno; \
-                         el texto completo sigue en el JSONL de la sesión. / \
-                         Compaction kept the person's messages whole and condensed {} old tool \
-                         results of the kept tail to one line each; the full text stays in the \
-                         session JSONL.",
-                        condensed.stubbed_results, condensed.stubbed_results
-                    ),
+                .send(AgentMessage::CompactionNotice {
+                    kind: crate::protocol::CompactionNoticeKind::TailCondensed {
+                        stubbed_results: condensed.stubbed_results,
+                        chars_removed: condensed.chars_removed,
+                    },
                 })
                 .await;
         }
@@ -5475,8 +5503,8 @@ impl Agent {
             .event_tx
             .send(AgentMessage::Compacted {
                 messages_compacted: compacted.len(),
-                tokens_before: original_tokens,
-                tokens_after: summary.summary_tokens,
+                tokens_before,
+                tokens_after,
                 part,
                 session_id,
                 summary: summary_text,
@@ -16568,6 +16596,169 @@ mod slot_call_kind_tests {
                 !Agent::output_was_cut(reason),
                 "{reason:?} is a whole answer"
             );
+        }
+    }
+}
+
+/// Lote 260: the figures a compaction reports must be the ones the person
+/// sees elsewhere — «before» the provider's last REAL input count (what the
+/// context bar painted), «after» the whole context the next call will read,
+/// not the summary alone — and the notices travel as data for the surface to
+/// word in its own language, never as one bilingual string.
+#[cfg(test)]
+mod compaction_figures_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    const SUMMARY_XML: &str = "<COMPACTION>\n<BRIEF>Brief.</BRIEF>\n\
+         <CURRENT_STATE>State.</CURRENT_STATE>\n<EVENTS>1. Did.</EVENTS>\n</COMPACTION>";
+
+    /// An agent with a history big enough that the kept tail does not cover
+    /// it, ending in one old tool result the tail condensing will stub. When
+    /// `real_input_tokens` is non-zero the provider's last call is remembered
+    /// as having counted that many prompt tokens.
+    fn build(real_input_tokens: usize) -> (Agent, tempfile::TempDir, mpsc::Receiver<AgentMessage>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: SUMMARY_XML.into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("compaction-figures".into())
+            .build(event_tx)
+            .expect("agent builds");
+        for index in 0..36 {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            agent.history.push(ChatMessage::text(
+                role,
+                &format!("turn {index} {}", "x".repeat(2000)),
+            ));
+        }
+        agent
+            .history
+            .push(ChatMessage::text("assistant", "Voy a mirar."));
+        // An old tool result inside the kept tail: not the person's words, so
+        // the condensing turns it into a one-line stub.
+        agent.history.push(ChatMessage::text(
+            "user",
+            &format!("[Tool: bash]\n{}", "y".repeat(2000)),
+        ));
+        agent.history.push(ChatMessage::text("user", "thanks"));
+        if real_input_tokens > 0 {
+            agent.real_input_token_baseline = Some(RealInputTokenBaseline {
+                tokens: real_input_tokens,
+                history_len: agent.history.len(),
+            });
+        }
+        (agent, dir, event_rx)
+    }
+
+    /// Run one manual compaction and collect every event it emitted.
+    async fn compact(agent: &mut Agent, rx: &mut mpsc::Receiver<AgentMessage>) -> Vec<AgentMessage> {
+        let ran = agent
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual,
+            )
+            .await
+            .expect("compaction runs");
+        assert!(ran, "the history was big enough to compact");
+        let mut events = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            events.push(message);
+        }
+        events
+    }
+
+    fn compacted_of(events: &[AgentMessage]) -> &AgentMessage {
+        events
+            .iter()
+            .find(|message| matches!(message, AgentMessage::Compacted { .. }))
+            .expect("a Compacted event")
+    }
+
+    #[tokio::test]
+    async fn the_before_figure_is_the_providers_last_real_input_count() {
+        let (mut agent, _dir, mut rx) = build(148_000);
+        let events = compact(&mut agent, &mut rx).await;
+        let AgentMessage::Compacted {
+            tokens_before,
+            report,
+            ..
+        } = compacted_of(&events)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            *tokens_before, 148_000,
+            "«before» is what the provider really counted, not a char estimate"
+        );
+        let report = report.as_ref().expect("the report rides along");
+        assert_eq!(report.tokens_before, 148_000, "same figure in the report");
+    }
+
+    #[tokio::test]
+    async fn the_before_figure_falls_back_to_the_estimate_when_no_real_count_exists() {
+        let (mut agent, _dir, mut rx) = build(0);
+        let expected = agent.model_facing_context_tokens();
+        let events = compact(&mut agent, &mut rx).await;
+        let AgentMessage::Compacted { tokens_before, .. } = compacted_of(&events) else {
+            unreachable!()
+        };
+        assert_eq!(
+            *tokens_before, expected,
+            "with no real count the current estimate is the honest «before»"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_after_figure_is_the_whole_next_call_not_just_the_summary() {
+        let (mut agent, _dir, mut rx) = build(148_000);
+        let events = compact(&mut agent, &mut rx).await;
+        let AgentMessage::Compacted {
+            tokens_after,
+            summary,
+            ..
+        } = compacted_of(&events)
+        else {
+            unreachable!()
+        };
+        // The next call reads the system prompt beside the summary and the
+        // kept tail, so the «after» figure cannot be smaller than the system
+        // prompt alone — and it is never just the summary's own size.
+        let system_alone = estimate_tokens(&agent.combined_system_prompt());
+        assert!(
+            *tokens_after >= system_alone,
+            "the after figure carries the system prompt too: {tokens_after} < {system_alone}"
+        );
+        let summary_alone = estimate_tokens(summary);
+        assert!(
+            *tokens_after > summary_alone,
+            "the after figure is the whole context, not the summary alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tail_notice_travels_as_data_not_as_a_bilingual_string() {
+        let (mut agent, _dir, mut rx) = build(148_000);
+        let events = compact(&mut agent, &mut rx).await;
+        let notice = events.iter().find_map(|message| match message {
+            AgentMessage::CompactionNotice { kind } => Some(kind),
+            _ => None,
+        });
+        let Some(crate::protocol::CompactionNoticeKind::TailCondensed {
+            stubbed_results,
+            ..
+        }) = notice
+        else {
+            panic!("a CompactionNotice::TailCondensed event: {events:?}");
+        };
+        assert_eq!(*stubbed_results, 1, "the one old tool result was stubbed");
+        for message in &events {
+            if let AgentMessage::SkillNotice { text } = message {
+                assert!(!text.contains(" / "), "no bilingual notice any more: {text}");
+            }
         }
     }
 }

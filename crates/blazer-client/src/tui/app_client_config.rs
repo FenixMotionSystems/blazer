@@ -62,6 +62,29 @@ impl App {
             .unwrap_or(true)
     }
 
+    /// `[ui].compaction_expanded` resolution. Split out from the reader below
+    /// so the "absent means folded" rule is testable without a real config
+    /// file on disk.
+    pub(super) fn compaction_expanded_in(config: &BlazerClientToml) -> bool {
+        config
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.compaction_expanded)
+            .unwrap_or(false)
+    }
+
+    /// `[ui].compaction_expanded` from blazer-client.toml (default false: a
+    /// compaction marker is born folded, lote 257). Read fresh on every call,
+    /// like `skills_enabled()`: the marker a compaction appends is folded or
+    /// not by what the file says at that moment, with no restart.
+    pub(super) fn compaction_expanded() -> bool {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .map(|config| Self::compaction_expanded_in(&config))
+            .unwrap_or(false)
+    }
+
     /// `[ui].skills_enabled` from blazer-client.toml (default true).
     ///
     /// Read fresh on every call, and the caller (`handle_submit_kind`) builds
@@ -672,6 +695,53 @@ mod skills_switch_tests {
         assert_eq!(ui.skills_enabled, Some(false));
         assert_eq!(ui.lang.as_deref(), Some("es"));
         assert!(ui.extra.contains_key("mouse"), "unknown keys must survive");
+    }
+}
+
+/// Lote 260: `[ui] compaction_expanded` — absent means the marker is born
+/// folded (lote 257's behavior), true starts it unfolded.
+#[cfg(test)]
+mod compaction_expanded_tests {
+    use super::*;
+
+    fn toml_config(text: &str) -> BlazerClientToml {
+        toml::from_str(text).expect("client toml parses")
+    }
+
+    #[test]
+    fn absent_means_folded() {
+        assert!(!App::compaction_expanded_in(&toml_config("")));
+        assert!(!App::compaction_expanded_in(&toml_config(
+            "[ui]\nlang = \"es\"\n"
+        )));
+        assert!(!App::compaction_expanded_in(&toml_config(
+            "[ui]\ncompaction_expanded = false\n"
+        )));
+    }
+
+    #[test]
+    fn an_explicit_true_starts_the_marker_unfolded() {
+        assert!(App::compaction_expanded_in(&toml_config(
+            "[ui]\ncompaction_expanded = true\n"
+        )));
+    }
+
+    #[test]
+    fn a_round_trip_keeps_the_key() {
+        let mut config = toml_config("[ui]\nlang = \"es\"\n");
+        config
+            .ui
+            .get_or_insert_with(Default::default)
+            .compaction_expanded = Some(true);
+        let rendered = toml::to_string_pretty(&config).unwrap();
+        let reparsed = toml_config(&rendered);
+        assert_eq!(
+            reparsed
+                .ui
+                .and_then(|ui| ui.compaction_expanded),
+            Some(true),
+            "the key survives a save: {rendered}"
+        );
     }
 }
 

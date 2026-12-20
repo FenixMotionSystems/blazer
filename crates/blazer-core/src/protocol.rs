@@ -426,6 +426,16 @@ pub enum AgentMessage {
     /// not appended to the finalized assistant message.
     SkillNotice { text: String },
 
+    /// A compaction notice whose WORDS the surface puts in its own language:
+    /// the core sends the facts, not a sentence (lote 260). The old notices
+    /// went out as one "español / English" string and reached half the people
+    /// in the wrong language; a surface that knows the facts words them in
+    /// the language of the person reading.
+    CompactionNotice {
+        /// Which notice, and the numbers it carries.
+        kind: CompactionNoticeKind,
+    },
+
     /// The post-turn reflection proposes saving a skill. Nothing is saved
     /// until the person accepts it (a button, or saying so to the agent); the
     /// proposal lives in the session's `skill_proposals.json`. Renderers offer
@@ -507,6 +517,29 @@ pub enum AgentMessage {
 
     /// Swarm mode has ended; TUI should return to normal view.
     SwarmModeDeactivated,
+}
+
+/// The facts of a compaction notice, for the surface to word in its own
+/// language (lote 260). The core decides WHAT happened; the client decides
+/// how to say it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompactionNoticeKind {
+    /// Old tool results of the kept tail were condensed to one line each;
+    /// the person's own messages stayed word for word and the full text
+    /// remains in the session JSONL.
+    TailCondensed {
+        /// How many old tool results became one line.
+        stubbed_results: usize,
+        /// Characters those stubs removed.
+        chars_removed: usize,
+    },
+    /// The summary call's answer was cut off, so the compaction was NOT
+    /// applied and the conversation is untouched (lote 255's guard).
+    SummaryCut {
+        /// The finish reason that cut the summary ("length", "max_tokens"…).
+        finish_reason: String,
+    },
 }
 
 /// Result of a tool execution

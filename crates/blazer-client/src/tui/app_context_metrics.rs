@@ -188,6 +188,20 @@ impl App {
         }
     }
 
+    /// Whether the counts `displayed_token_counts` returns are an ESTIMATE
+    /// (a compaction just landed, lote 260) rather than a figure the provider
+    /// reported. Same source rule as the counts themselves: the session's own
+    /// flag when that session has counts, the App-global one otherwise. The
+    /// bar paints a «~» while this holds.
+    pub(super) fn displayed_counts_are_estimate(&self) -> bool {
+        match self.active_session() {
+            Some(s) if s.last_input_tokens > 0 || s.last_response_tokens_used > 0 => {
+                s.context_counts_are_estimate
+            }
+            _ => self.context_counts_are_estimate,
+        }
+    }
+
     /// Cache key for the header's context text. It folds in WHICH session is
     /// being described: without that, switching panes kept a neighbour's
     /// numbers on screen until some count happened to change.
@@ -196,7 +210,8 @@ impl App {
         let mut hash = input
             .wrapping_mul(31)
             .wrapping_add(output)
-            .wrapping_add(used as u64);
+            .wrapping_add(used as u64)
+            .wrapping_add(self.displayed_counts_are_estimate() as u64);
         if let Some(id) = self.active_session_id.as_deref() {
             for byte in id.as_bytes() {
                 hash = hash.wrapping_mul(131).wrapping_add(*byte as u64);
@@ -240,9 +255,17 @@ impl App {
             let pct = pct.min(999);
             // The trigger figure ("compacta a X") lives in the /status modal
             // since 2026-10-02 — the header carries only counts.
+            // Lote 260: right after a compaction the count is the ESTIMATE of
+            // what the next call will read, not a figure the provider
+            // reported, and it says so with a «~» until the next real count.
+            let mark = if self.displayed_counts_are_estimate() {
+                "~"
+            } else {
+                ""
+            };
             return (
                 format!(
-                    "{}/{} · {}% · in {} out {}",
+                    "{mark}{}/{} · {}% · in {mark}{} out {}",
                     compact_token_count(input_tokens),
                     compact_token_count(max_ctx as u64),
                     pct,
@@ -331,7 +354,8 @@ impl App {
             .last_input_tokens
             .wrapping_mul(31)
             .wrapping_add(self.last_output_tokens)
-            .wrapping_add(self.last_response_tokens_used as u64);
+            .wrapping_add(self.last_response_tokens_used as u64)
+            .wrapping_add(self.context_counts_are_estimate as u64);
         self.cached_context_usage_hash = hash;
         let (text, pct) = timed(SECTION_CTX_TEXT, || {
             self.compute_context_usage_text_inner(hash)

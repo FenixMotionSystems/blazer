@@ -656,7 +656,7 @@ impl App {
                 if state.read_only {
                     state.messages = messages.clone();
                     state.scroll_offset = usize::MAX;
-                    Self::fold_loaded_messages(state);
+                    Self::fold_loaded_messages(state, Self::compaction_expanded());
                 }
             }
         } else {
@@ -714,8 +714,9 @@ impl App {
             // Lote 257: a reloaded conversation paints every finished turn's
             // reasoning folded and every compaction marker folded — the live
             // path already folds them when the turn ends, and a reload must
-            // look the same.
-            Self::fold_loaded_messages(&mut state);
+            // look the same. Lote 260: `[ui] compaction_expanded = true`
+            // leaves the markers unfolded.
+            Self::fold_loaded_messages(&mut state, Self::compaction_expanded());
             state.coauthor = Self::stored_coauthor(sessions_dir, &entry.id);
             if let Ok(usage) = blazer_core::load_session_latest_token_usage(sessions_dir, &entry.id)
             {
@@ -773,8 +774,9 @@ impl App {
     /// compaction marker under `collapsed_compaction`, so a reopened
     /// conversation paints them folded — the same state the live path leaves
     /// them in when the turn ends. What the person expands by hand afterwards
-    /// is a click toggle and stays as they left it.
-    fn fold_loaded_messages(state: &mut session_state::TuiSessionState) {
+    /// is a click toggle and stays as they left it. Lote 260: with `[ui]
+    /// compaction_expanded = true` the markers are left unfolded instead.
+    fn fold_loaded_messages(state: &mut session_state::TuiSessionState, compaction_expanded: bool) {
         for message in &state.messages {
             if message
                 .thinking
@@ -783,7 +785,7 @@ impl App {
             {
                 state.collapsed_thinking.insert(message.id.clone());
             }
-            if message.content.starts_with("[Compactado") {
+            if !compaction_expanded && message.content.starts_with("[Compactado") {
                 state.collapsed_compaction.insert(message.id.clone());
             }
         }

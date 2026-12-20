@@ -57,6 +57,7 @@ import { observeCoderFrame, observeServerFrame } from './notifications.svelte';
 import { parseResearchCard } from '$lib/researchCard';
 import {
   compactionMarkerFromReport,
+  compactionNoticeText,
   type CompactionReport,
 } from '$lib/chat/compactionMarker';
 import {
@@ -2536,6 +2537,38 @@ function handleMessage(msg: Record<string, unknown>): void {
       }
       // The open chat shows it now; it used to go only to the background
       // buffer, so a notice for the chat on screen never appeared.
+      if (sid === app.activeChatId) {
+        app.messages.push(notice);
+      } else {
+        app.chatMessages[sid] = [...(app.chatMessages[sid] ?? []), notice];
+      }
+      break;
+    }
+
+    case 'compaction_notice': {
+      // Lote 260: a compaction notice arrives as FACTS (which notice and its
+      // numbers), not as a sentence — the web words it in the reader's
+      // language, the way the compaction marker already does. Rendered as a
+      // system note, exactly like a skill_notice.
+      const sid = msgSessionId;
+      if (!sid) break;
+      const content = compactionNoticeText(copyFor(app.locale), msg);
+      if (content === null) break;
+      const notice = {
+        id: crypto.randomUUID(),
+        role: 'system',
+        content,
+        timestamp: now(),
+        done: true,
+        kind: 'skill_notice',
+      } as any;
+      flushStreamNow();
+      const target = sid === app.activeChatId ? app.messages : (app.chatMessages[sid] ?? []);
+      const inFlight = target.at(-1);
+      if (inFlight?.role === 'assistant' && !inFlight.done) {
+        settleStreamingMessage(inFlight);
+        _noticeSettledReplyId = inFlight.id;
+      }
       if (sid === app.activeChatId) {
         app.messages.push(notice);
       } else {
