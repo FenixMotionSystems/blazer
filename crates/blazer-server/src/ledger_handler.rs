@@ -20,6 +20,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use blazer_common::cache_diag;
 use blazer_common::cost::TokenUsage;
 use blazer_common::ledger::{self, CostSource, Ledger, LedgerEntry, Modality};
 use serde_json::json;
@@ -405,6 +406,7 @@ fn session_cost_response_with(
         })
         .collect();
     let total = ledger::total(&entries);
+    let last_cache_loss = cache_diag::last_cache_loss(&entries);
     json!({
         "enabled": true,
         "calls": total.calls,
@@ -414,6 +416,7 @@ fn session_cost_response_with(
         "inputTokens": total.input_tokens,
         "outputTokens": total.output_tokens,
         "cachedTokens": total.cached_tokens,
+        "lastCacheLoss": last_cache_loss,
     })
 }
 
@@ -500,6 +503,45 @@ mod tests {
         assert_eq!(answer["calls"], 3);
         assert!((answer["costUsd"].as_f64().unwrap() - 0.02).abs() < 1e-9);
         assert_eq!(answer["unpricedCalls"], 1);
+    }
+
+    #[test]
+    fn a_session_total_includes_the_last_cache_loss() {
+        use blazer_common::cache_diag::{CacheNote, Divergence, ProviderCacheDiagnostics};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut before = entry("before", "2026-12-20");
+        before.ts = "2026-12-20T14:00:00Z".into();
+        before.input_tokens = 10_000;
+        before.cached_input_tokens = Some(9_900);
+        ledger.append(&before).unwrap();
+        let mut loss = entry("loss", "2026-12-20");
+        loss.ts = "2026-12-20T14:35:42Z".into();
+        loss.input_tokens = 12_000;
+        loss.cached_input_tokens = Some(600);
+        loss.cache = Some(CacheNote {
+            shared_messages: 0,
+            total_messages: 8,
+            divergence: Some(Divergence::System {
+                sections: vec!["memory: project".into()],
+            }),
+            gap_ms: Some(60_000),
+        });
+        loss.cache_diagnostics = Some(ProviderCacheDiagnostics {
+            kind: "cache_miss".into(),
+            reason: Some("input_changed".into()),
+            cache_missed_tokens: Some(11_400),
+            comparison_reusable_tokens: Some(600),
+            cache_write_tokens: None,
+        });
+        ledger.append(&loss).unwrap();
+
+        let answer = session_cost_response(Some(ledger), "s", &admin());
+        assert_eq!(answer["lastCacheLoss"]["ts"], "2026-12-20T14:35:42Z");
+        assert_eq!(answer["lastCacheLoss"]["sections"][0], "memory: project");
+        assert_eq!(answer["lastCacheLoss"]["rereadTokens"], 11_400);
+        assert_eq!(answer["lastCacheLoss"]["rereadTokensEstimated"], false);
     }
 
     #[test]

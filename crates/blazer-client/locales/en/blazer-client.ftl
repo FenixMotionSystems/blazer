@@ -2419,6 +2419,10 @@ costm-server-truncated = (only the newest are shown)
 costm-server-off = Server: its ledger is off, so its model calls are not counted. The server's ledger is on by default; `BLAZER_LEDGER=off` turns it off.
 costm-server-failed = Server: could not ask — { $why }
 costm-pending = Not uploaded yet: { $calls } calls ({ $amount }), still only on this computer.
+costm-cache-last-loss = Last cache loss
+costm-cache-section = Changed section
+costm-cache-reread = Tokens reread
+costm-cache-estimated = (estimated: input not served from cache)
 genapp-slot = Slot
 genapp-key-slot = slot
 

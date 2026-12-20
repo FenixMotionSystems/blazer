@@ -401,6 +401,83 @@ pub fn verdict(
     }
 }
 
+/// The system-prompt sections behind the most recent attributable cache loss.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastCacheLoss {
+    pub id: String,
+    /// RFC 3339, as stamped in the ledger (UTC).
+    pub ts: String,
+    /// Section names only, never prompt content.
+    pub sections: Vec<String>,
+    /// Fresh prompt tokens. The provider's `cache_missed_tokens` wins; when it
+    /// is absent, `input_tokens - cached_input_tokens` is only an estimate of
+    /// the fresh input, not a provider-reported reread count.
+    pub reread_tokens: Option<u64>,
+    #[serde(default)]
+    pub reread_tokens_estimated: bool,
+}
+
+/// Find the latest cache drop caused by an identified system-prompt section,
+/// comparing calls only within their own session. Other kinds of cache loss
+/// stay in the per-call report: a ratio drop alone does not prove who caused it.
+pub fn last_cache_loss(entries: &[crate::ledger::LedgerEntry]) -> Option<LastCacheLoss> {
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_by(|a, b| {
+        let a_ts = chrono::DateTime::parse_from_rfc3339(&a.ts).ok();
+        let b_ts = chrono::DateTime::parse_from_rfc3339(&b.ts).ok();
+        match (a_ts, b_ts) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+    let mut previous_hits: std::collections::HashMap<&str, f64> =
+        std::collections::HashMap::new();
+    let mut last = None;
+
+    for entry in ordered {
+        let session = entry.session_id.as_str();
+        let sections = match verdict(
+            entry.hit_rate(),
+            previous_hits.get(session).copied(),
+            entry.cache.as_ref(),
+            None,
+        ) {
+            Verdict::LostAfterOurChange(Divergence::System { sections })
+                if !sections.is_empty() =>
+            {
+                Some(sections)
+            }
+            _ => None,
+        };
+        if let Some(sections) = sections {
+            let reported = entry
+                .cache_diagnostics
+                .as_ref()
+                .and_then(|d| d.cache_missed_tokens);
+            let estimated = entry.cached_input_tokens.map(|cached| {
+                entry
+                    .input_tokens
+                    .saturating_sub(cached.min(entry.input_tokens))
+            });
+            let reread_tokens = reported.or(estimated);
+            last = Some(LastCacheLoss {
+                id: entry.id.clone(),
+                ts: entry.ts.clone(),
+                sections,
+                reread_tokens,
+                reread_tokens_estimated: reported.is_none() && reread_tokens.is_some(),
+            });
+        }
+        if let Some(hit) = entry.hit_rate() {
+            previous_hits.insert(session, hit);
+        }
+    }
+    last
+}
+
 /// One line for the log.
 pub fn describe(note: &CacheNote) -> String {
     let place = match &note.divergence {
@@ -441,6 +518,183 @@ mod tests {
             .map(|(r, b)| (r.to_string(), b.to_string()))
             .collect();
         PromptFingerprint::new(tools, system, &owned)
+    }
+
+    fn ledger_entry(
+        id: &str,
+        session: &str,
+        ts: &str,
+        input: u64,
+        cached: u64,
+        divergence: Option<Divergence>,
+        missed: Option<u64>,
+    ) -> crate::ledger::LedgerEntry {
+        crate::ledger::LedgerEntry {
+            user: None,
+            id: id.into(),
+            ts: ts.into(),
+            surface: "tui".into(),
+            session_id: session.into(),
+            subagent: false,
+            parent_session: None,
+            provider: "p".into(),
+            model: "m".into(),
+            modality: crate::ledger::Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: input,
+            cached_input_tokens: Some(cached),
+            cache_write_tokens: None,
+            output_tokens: 1,
+            latency_ms: None,
+            cost_usd: None,
+            cost_source: crate::ledger::CostSource::Unknown,
+            cache: Some(CacheNote {
+                shared_messages: 0,
+                total_messages: 1,
+                divergence,
+                gap_ms: None,
+            }),
+            cache_diagnostics: missed.map(|missed| ProviderCacheDiagnostics {
+                kind: "cache_miss".into(),
+                reason: None,
+                cache_missed_tokens: Some(missed),
+                comparison_reusable_tokens: None,
+                cache_write_tokens: None,
+            }),
+        }
+    }
+
+    fn system_loss(
+        id: &str,
+        session: &str,
+        ts: &str,
+        cached: u64,
+        sections: &[&str],
+        missed: Option<u64>,
+    ) -> crate::ledger::LedgerEntry {
+        ledger_entry(
+            id,
+            session,
+            ts,
+            12_000,
+            cached,
+            Some(Divergence::System {
+                sections: sections.iter().map(|section| (*section).into()).collect(),
+            }),
+            missed,
+        )
+    }
+
+    #[test]
+    fn cost_finds_the_latest_section_loss_and_marks_estimated_tokens() {
+        let entries = vec![
+            ledger_entry(
+                "before",
+                "s",
+                "2026-12-20T14:00:00Z",
+                10_000,
+                9_900,
+                None,
+                None,
+            ),
+            system_loss(
+                "first",
+                "s",
+                "2026-12-20T14:10:00Z",
+                6_000,
+                &["memory: project"],
+                None,
+            ),
+            system_loss(
+                "latest",
+                "s",
+                "2026-12-20T14:35:42Z",
+                600,
+                &["memory: project", "runtime: date"],
+                Some(11_400),
+            ),
+        ];
+
+        let loss = last_cache_loss(&entries).unwrap();
+        assert_eq!(loss.id, "latest");
+        assert_eq!(
+            loss.sections,
+            vec!["memory: project".to_string(), "runtime: date".to_string()]
+        );
+        assert_eq!(loss.reread_tokens, Some(11_400));
+        assert!(!loss.reread_tokens_estimated);
+
+        let mut without_diagnostics = entries;
+        without_diagnostics[2].cache_diagnostics = None;
+        let loss = last_cache_loss(&without_diagnostics).unwrap();
+        assert_eq!(loss.reread_tokens, Some(11_400));
+        assert!(loss.reread_tokens_estimated);
+    }
+
+    #[test]
+    fn cost_compares_sessions_independently_and_ignores_normal_growth() {
+        let growing = vec![
+            ledger_entry(
+                "before",
+                "s",
+                "2026-12-20T14:00:00Z",
+                10_000,
+                9_900,
+                None,
+                None,
+            ),
+            ledger_entry(
+                "growth",
+                "s",
+                "2026-12-20T14:10:00Z",
+                20_000,
+                9_900,
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(last_cache_loss(&growing), None);
+
+        let entries = vec![
+            ledger_entry(
+                "before",
+                "s",
+                "2026-12-20T14:00:00Z",
+                10_000,
+                9_900,
+                None,
+                None,
+            ),
+            system_loss(
+                "other",
+                "other-session",
+                "2026-12-20T14:10:00Z",
+                600,
+                &["memory: project"],
+                None,
+            ),
+        ];
+        assert_eq!(
+            last_cache_loss(&entries),
+            None,
+            "another session's first call has no baseline of its own"
+        );
+
+        let mut with_own_baseline = vec![ledger_entry(
+            "other-before",
+            "other-session",
+            "2026-12-20T14:05:00Z",
+            10_000,
+            9_900,
+            None,
+            None,
+        )];
+        with_own_baseline.extend(entries);
+        let loss = last_cache_loss(&with_own_baseline).unwrap();
+        assert_eq!(loss.id, "other");
+        assert_eq!(last_cache_loss(&with_own_baseline[..1]), None);
     }
 
     #[test]

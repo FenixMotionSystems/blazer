@@ -3,6 +3,15 @@
 // its tests read the same rules. The wire is `GET /api/ledger?since=…`, whose
 // entries are `blazer_common::ledger::LedgerEntry` as serde writes them.
 
+export interface LastCacheLoss {
+  id: string;
+  ts: string;
+  /** Section names only; the server never returns prompt content. */
+  sections: string[];
+  rereadTokens: number | null;
+  rereadTokensEstimated: boolean;
+}
+
 export interface LedgerEntry {
   id: string;
   ts: string;

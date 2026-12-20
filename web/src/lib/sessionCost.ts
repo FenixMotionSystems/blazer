@@ -2,6 +2,8 @@
 // (`GET /api/ledger/session/{id}`). Pure formatting here; the fetch lives in
 // stores/sessionCost.svelte.ts.
 
+import type { LastCacheLoss } from './spend';
+
 export interface SessionCost {
   enabled: boolean;
   calls?: number;
@@ -11,6 +13,7 @@ export interface SessionCost {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
+  lastCacheLoss?: LastCacheLoss | null;
 }
 
 /** The figure shown in the header, or '' when there is nothing to show. */

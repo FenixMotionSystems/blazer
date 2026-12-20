@@ -141,6 +141,26 @@ describe('costCard', () => {
     expect(card.note ?? '').toContain('higher');
   });
 
+  test('the last cache loss adds when, changed section and reread tokens, in both languages', () => {
+    const loss = {
+      id: 'loss',
+      ts: '2026-12-20T14:35:42Z',
+      sections: ['memory: project', 'runtime: date'],
+      rereadTokens: 11_400,
+      rereadTokensEstimated: false,
+    };
+    const spanish = costCard({ ...counted, lastCacheLoss: loss }, 'es');
+    const esRows = Object.fromEntries(spanish.rows.map((row) => [row.label, row.value]));
+    expect(esRows['Última pérdida de caché']).toContain('20/12/2026');
+    expect(esRows['Sección modificada']).toBe('memory: project, runtime: date');
+    expect(esRows['Tokens releídos']).toBe('11.400');
+    const english = costCard({ ...counted, lastCacheLoss: loss }, 'en');
+    const enRows = Object.fromEntries(english.rows.map((row) => [row.label, row.value]));
+    expect(enRows['Last cache loss']).toBeDefined();
+    expect(enRows['Changed section']).toBe('memory: project, runtime: date');
+    expect(enRows['Tokens reread']).toBe('11,400');
+  });
+
   test('no ledger, no figures: the card says so instead of showing $0.00', () => {
     const card = costCard({ enabled: false }, 'es');
     expect(card.rows).toEqual([]);
