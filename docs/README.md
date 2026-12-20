@@ -23,6 +23,9 @@ in the project's private repository, and nothing below points at them.
 
 - [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md) — how the pieces
   fit: the crates, the agent loop, the surfaces, and where each tool runs
+- [`architecture/deferred-tools.md`](architecture/deferred-tools.md) — the
+  rarely used and very long tools that travel as one line and are read in
+  full with `tool_search`, without changing the tool list
 - [`architecture/knowledge-retrieval.md`](architecture/knowledge-retrieval.md) —
   how `knowledge_search` indexes and retrieves a project's documents and the
   agent's memory
