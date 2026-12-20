@@ -454,46 +454,6 @@ pub fn task_model_options(
     (providers, models_by_provider)
 }
 
-/// The provider config for asking the SERVER for one specific model.
-///
-/// `server_base` must be the server ROOT. `OpenAiCompatClient::chat_completions_url`
-/// appends `/v1/chat/completions` to whatever `base_url` holds (or just
-/// `/chat/completions` when it already ends in `/v1`), so a full path here is
-/// emitted twice and every request 404s.
-///
-/// This is the relay for every task except the title, which has its own route
-/// carrying a `model` field. In particular it is the path for VISION: what the
-/// route map called `Workload::Vision.server_path()` was `/api/vision` and **no
-/// such route exists** — nothing in blazer-server mounts it, which is why the
-/// map is gone (04-12). A vision call is an ordinary chat completion carrying an
-/// image block, and the relay already resolves a bare model name to whichever
-/// provider serves it.
-///
-/// **The one construction site that is NOT `App::direct_provider_config`**, and
-/// it has to stay that way. That constructor resolves `max_tokens` (and would
-/// carry `reasoning_effort` and `preserve_reasoning`) from the LOCAL
-/// direct-provider catalog, which describes the endpoints this machine dials —
-/// none of which is the model the server will pick. In relay mode every one of
-/// those belongs to the server's own provider resolution, so the fields stay
-/// unset here on purpose; `base_url` differs too — it is the server ROOT, not a
-/// provider endpoint.
-fn relay_provider_config(
-    server_base: &str,
-    provider: blazer_common::llm::ProviderKind,
-    auth: Option<String>,
-    model: String,
-) -> ProviderConfig {
-    ProviderConfig {
-        provider,
-        base_url: server_base.trim_end_matches('/').to_string(),
-        api_key: auth,
-        model_name: Some(model),
-        // Through the server relay, which enforces the real limits itself.
-        stream_limits: blazer_common::stream_guard::StreamLimits::BEHIND_RELAY,
-        ..ProviderConfig::default()
-    }
-}
-
 impl super::App {
     /// This TUI's chosen model for `slot`, resolved against the current mode.
     /// `None` means "no preference" — callers must fall back to exactly what
@@ -555,25 +515,44 @@ impl super::App {
     ///   Anthropic endpoint receives a request it cannot parse — and it carries
     ///   the namespace-resolved key, which `entry.api_key` does not hold for
     ///   any `api_key_env` provider.
-    /// * **Server mode points at the relay root**, not at a workload path.
-    ///   The route map's `Workload::Vision.server_path()` was `/api/vision` and
-    ///   that route did not exist — nothing in blazer-server mounts it, which is
-    ///   why the map is gone (04-12). A vision call is an ordinary chat
-    ///   completion carrying an image block, and the relay already resolves a
-    ///   bare model name to whichever provider serves it. It must be the ROOT:
-    ///   `chat_completions_url()` appends `/v1/chat/completions` to whatever it
-    ///   is given, so handing it a full path doubles the suffix.
+    /// * **Server mode points at the relay**, not at a workload path, and goes
+    ///   through `server_agent::relay_client_for` — the same constructor the
+    ///   turn itself uses. The route map's `Workload::Vision.server_path()` was
+    ///   `/api/vision` and that route did not exist — nothing in blazer-server
+    ///   mounts it, which is why the map is gone (04-12). A vision call is an
+    ///   ordinary chat completion carrying an image block, and the relay
+    ///   resolves the pair the binding names.
     pub(super) fn task_provider_config(
         connection: &BlazerClientTomlConnection,
         slot: TaskSlot,
     ) -> Option<ProviderConfig> {
         match Self::task_binding(connection, slot)? {
-            WorkloadBinding::Server { auth, model, .. } => Some(relay_provider_config(
-                &Self::server_http_base_url(&Self::resolved_server_url_for(connection)),
-                Self::resolved_provider_kind_for(connection),
+            // A server-bound task is a client of the RELAY, built by the same
+            // constructor the turn itself uses (`server_agent::relay_client_for`).
+            // It used to be hand-rolled here and came out without
+            // `blazer_relay`, so the request left without `blazer_session_id`
+            // and `blazer_call_kind` (llm.rs writes them only for a relay
+            // client) and without the binding's provider id: the relay booked
+            // the call as an anonymous request and the slot scheduler gave it
+            // any slot but the conversation's own — a compaction landed on the
+            // small aux slot, re-read ~99k tokens from zero and truncated the
+            // summary (lote 255, task 9767). No session fallback is baked in:
+            // the request names its own conversation, and a one-shot (the
+            // vision helper) must not arrive wearing one.
+            WorkloadBinding::Server {
                 auth,
                 model,
-            )),
+                provider,
+                ..
+            } => crate::server_agent::relay_client_for(
+                &Self::server_http_base_url(&Self::resolved_server_url_for(connection)),
+                auth.as_deref(),
+                provider.as_deref(),
+                &model,
+                None,
+                None,
+            )
+            .ok(),
             WorkloadBinding::Direct { model, .. } => {
                 let (_, config) = Self::load_client_toml_for_write().ok()?;
                 let mode = Self::resolved_connection_mode_for(connection);
@@ -841,35 +820,44 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_config_points_at_the_server_root_not_at_a_workload_path() {
+    fn the_relay_config_points_at_the_relay_not_at_a_workload_path() {
         // The bug this guards: building the config from the route map's vision
         // path gave `{server}/api/vision`, and no such route exists — nothing in
         // blazer-server mounts it, so every image_analysis call in server mode
-        // 404'd. Using the LLM path instead
-        // is equally wrong here, because `chat_completions_url()` appends the
-        // suffix itself and would emit it twice.
-        let config = relay_provider_config(
+        // 404'd. `relay_client_for` normalizes the root itself
+        // (`server_relay_base_url` adds `/v1` once), so the chat-completions URL
+        // is never doubled either.
+        let config = crate::server_agent::relay_client_for(
             "http://server:8181",
-            blazer_common::llm::ProviderKind::OpenAiCompat,
-            Some("tok".into()),
-            "qwen3-vl".into(),
-        );
-        assert_eq!(config.base_url, "http://server:8181");
+            Some("tok"),
+            Some("local"),
+            "qwen3-vl",
+            None,
+            None,
+        )
+        .expect("a server pair builds a relay client");
+        assert_eq!(config.base_url, "http://server:8181/v1");
         assert!(!config.base_url.contains("chat/completions"));
         assert!(!config.base_url.contains("/api/vision"));
         assert_eq!(config.model_name.as_deref(), Some("qwen3-vl"));
         assert_eq!(config.api_key.as_deref(), Some("tok"));
+        // A relay client says so, or none of Blazer's own fields reach the
+        // wire (lote 255).
+        assert!(config.blazer_relay);
     }
 
     #[test]
     fn a_trailing_slash_on_the_server_url_does_not_become_a_double_slash() {
-        let config = relay_provider_config(
+        let config = crate::server_agent::relay_client_for(
             "http://server:8181/",
-            blazer_common::llm::ProviderKind::OpenAiCompat,
             None,
-            "m".into(),
-        );
-        assert_eq!(config.base_url, "http://server:8181");
+            None,
+            "m",
+            None,
+            None,
+        )
+        .expect("a server pair builds a relay client");
+        assert_eq!(config.base_url, "http://server:8181/v1");
     }
 
     #[test]
@@ -1447,5 +1435,66 @@ mod tests {
         modal.clear_selected_row();
         assert_eq!(modal.provider_index[0], 0);
         assert!(modal.model_text[0].is_empty());
+    }
+
+    /// Lote 255: in server mode the compaction of a conversation rides the
+    /// task provider this constructor builds (`compaction_turn_provider` →
+    /// `task_provider_config` → `direct_provider`), and the request must reach
+    /// the relay naming the conversation and its kind. Without those fields
+    /// the relay books the call as an anonymous request and the slot scheduler
+    /// hands it any slot but the conversation's own — a compaction landed on
+    /// the small aux slot, re-read ~99k tokens from zero and truncated the
+    /// summary (task 9767).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_task_call_names_the_conversation_and_its_kind_to_the_relay() {
+        use blazer_common::fake_llama::FakeLlama;
+        use blazer_common::llm::{CallKind, ChatInput, ChatMessage};
+        use tokio_util::sync::CancellationToken;
+
+        let fake = FakeLlama::start().await;
+        // The config the Server arm of `task_provider_config` builds for a
+        // bound task, wrapped the way `start_pending_turn` wraps it.
+        let config = crate::server_agent::relay_client_for(
+            &fake.base_url(),
+            Some("tok"),
+            Some("local"),
+            "qwen4-35b-a3b",
+            None,
+            None,
+        )
+        .expect("a server pair builds a relay client");
+        let provider = crate::tui::app_slots::direct_provider(config);
+        // A compaction-shaped request: the conversation's own id, the kind its
+        // turns ask for.
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "summarize")],
+            session_id: Some("conv-1".into()),
+            slot_call_kind: CallKind::Session,
+            ..Default::default()
+        };
+        let _rx = provider.stream_completion(input, CancellationToken::new());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fake.bodies().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let bodies = fake.bodies();
+        let body = bodies.first().expect("the request reached the relay");
+        assert_eq!(
+            body.get("blazer_session_id").and_then(|v| v.as_str()),
+            Some("conv-1"),
+            "the compaction must name the conversation whose slot it wants: {body}"
+        );
+        assert_eq!(
+            body.get("blazer_call_kind").and_then(|v| v.as_str()),
+            Some("session"),
+            "and say it is the conversation's own traffic, not loose work: {body}"
+        );
+        assert_eq!(
+            body.get("provider_id").and_then(|v| v.as_str()),
+            Some("local"),
+            "and name the pair the binding chose, so the relay does not resolve \
+             a bare model against whichever provider happens to be active: {body}"
+        );
     }
 }

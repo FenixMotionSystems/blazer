@@ -5060,6 +5060,7 @@ impl Agent {
         let mut cache_written = None;
         let mut cache_diagnostics = None;
         let mut called_a_tool = false;
+        let mut finish_reason: Option<String> = None;
         while let Some(event) = rx.recv().await {
             match event {
                 StreamEvent::Token { content } => text.push_str(&content),
@@ -5073,8 +5074,10 @@ impl Agent {
                 StreamEvent::Done {
                     tokens_predicted,
                     tokens_evaluated,
+                    finish_reason: reason,
                     ..
                 } => {
+                    finish_reason = reason;
                     self.record_call(
                         tokens_evaluated as u64,
                         tokens_predicted as u64,
@@ -5111,7 +5114,53 @@ impl Agent {
             );
             return None;
         }
+        // A summary the provider cut off is the beginning of one, not a
+        // summary — and `parse_compaction_output` is tolerant enough to accept
+        // any text, so without this guard the cut text replaced the whole
+        // conversation (lote 255: llama-server logged `truncated = 1`, the
+        // summary came back cut at the slot's context wall). Fail instead:
+        // the ladder retries on the next rung, and the conversation stays.
+        if Self::output_was_cut(finish_reason.as_deref()) {
+            let reason_text = finish_reason.as_deref().unwrap_or("length");
+            tracing::warn!(
+                target: "blazer::compaction",
+                ?reason,
+                ?trigger,
+                finish_reason = %reason_text,
+                "the compaction summary was cut off; keeping the conversation"
+            );
+            let _ = self
+                .event_tx
+                .send(AgentMessage::SkillNotice {
+                    text: format!(
+                        "La compactación no se aplicó: el resumen se cortó a mitad \
+                         (finish_reason = «{reason_text}») y la conversación sigue intacta. \
+                         En un modelo local con ranuras reservadas, la compactación debe ir a la \
+                         ranura de la conversación, no a la auxiliar. / \
+                         Compaction not applied: the summary was cut short \
+                         (finish_reason = \"{reason_text}\") and the conversation is untouched. \
+                         On a local model with reserved slots, compaction must ride the \
+                         conversation's own slot, not the aux one."
+                    ),
+                })
+                .await;
+            return None;
+        }
         Some(text)
+    }
+
+    /// Whether the provider says the answer was cut off before it finished: the
+    /// text that arrives is the beginning of an answer, not a whole one. OpenAI
+    /// shapes say `length`, Anthropic shapes `max_tokens`, and a llama-server
+    /// that hit the slot's context wall reports the truncation the same way.
+    pub(crate) fn output_was_cut(finish_reason: Option<&str>) -> bool {
+        matches!(
+            finish_reason
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("length") | Some("max_tokens") | Some("truncated")
+        )
     }
 
     async fn force_compaction(
@@ -5242,11 +5291,18 @@ impl Agent {
                 // Cloned out of `self`: the builder outlives a `&mut self`
                 // call below, and the cell is shared by both attempts anyway.
                 let turn_state = self.turn_state.clone();
+                // Asked before the closure: it borrows `self`, and the calls
+                // below need `&mut self` while the closure is still alive.
+                let slot_kind = self.slot_call_kind();
                 let request = |max_tokens| ChatInput {
                     system: instructions.clone(),
                     messages: vec![ChatMessage::text("user", prompt.clone())],
                     max_tokens,
                     session_id: Some(session_id.clone()),
+                    // The same kind the turn and the on-prefix attempt ask
+                    // for: a sub-agent's fallback summary belongs to the
+                    // sub-agent, not to a stranger conversation (lote 255).
+                    slot_call_kind: slot_kind,
                     // The summary is a request of the turn it belongs to, so it
                     // keeps the turn on the route the turn was pinned to.
                     turn_state: Some(turn_state.clone()),
@@ -16446,5 +16502,23 @@ mod slot_call_kind_tests {
             agent.slot_call_kind(),
             "the same slot its turns ask for"
         );
+    }
+
+    /// Lote 255: the finish reasons that mean the answer was cut off, and
+    /// only those — a summary that ended on its own is a whole summary.
+    #[test]
+    fn only_a_cut_finish_reason_marks_the_output_as_cut() {
+        for reason in ["length", "max_tokens", "truncated", " LENGTH ", "Max_Tokens"] {
+            assert!(
+                Agent::output_was_cut(Some(reason)),
+                "{reason:?} means the answer was cut off"
+            );
+        }
+        for reason in [None, Some("stop"), Some("tool_calls"), Some("end_turn"), Some("")] {
+            assert!(
+                !Agent::output_was_cut(reason),
+                "{reason:?} is a whole answer"
+            );
+        }
     }
 }

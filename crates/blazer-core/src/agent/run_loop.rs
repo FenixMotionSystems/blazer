@@ -5631,6 +5631,111 @@ pub(crate) mod native_loop_tests {
         assert!(!state.join("memory_prompt.md").exists());
     }
 
+    /// Lote 255: a summary the provider CUT OFF — llama-server said
+    /// `truncated = 1`, the wire says `finish_reason = "length"` — is the
+    /// beginning of a summary, not a summary. `parse_compaction_output` is
+    /// tolerant enough to accept any text, so without a guard the cut text
+    /// replaced the whole conversation. Now the compaction must fail with a
+    /// bilingual notice and leave the history untouched.
+    #[tokio::test]
+    async fn a_truncated_summary_never_replaces_the_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
+        // Every summary attempt ends cut off by the output budget. The text
+        // itself would parse fine — that is the trap: only the finish reason
+        // says it is not a whole summary.
+        let cut = || {
+            vec![
+                StreamEvent::Token {
+                    content: "<BRIEF>cut off mid-sentence</BRIEF><EVENTS>four".into(),
+                },
+                StreamEvent::Done {
+                    tokens_predicted: 8,
+                    tokens_evaluated: 100,
+                    duration_ms: 1,
+                    finish_reason: Some("length".into()),
+                },
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("a1"),
+            answer("a2"),
+            answer("a3"),
+            answer("a4"),
+            cut(),
+            cut(),
+            cut(),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                seen_task.lock().unwrap().push(event);
+            }
+        });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("truncated-summary".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        for turn in ["one", "two", "three", "four"] {
+            agent.run_with_images(turn.into(), vec![]).await.unwrap();
+        }
+        let before = agent.history.clone();
+
+        let compacted = agent
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !compacted,
+            "a cut summary is not a summary: nothing may be compacted"
+        );
+        assert_eq!(
+            agent.history.len(),
+            before.len(),
+            "the conversation is untouched"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .zip(before.iter())
+                .all(|(now, was)| now.content == was.content),
+            "not one message was replaced by the cut text"
+        );
+        let notices = seen.lock().unwrap();
+        assert!(
+            notices.iter().any(|event| matches!(
+                event,
+                AgentMessage::SkillNotice { text }
+                    if text.contains("compactación") && text.contains("Compaction")
+            )),
+            "the person is told in both languages why nothing was compacted: {:?}",
+            notices
+                .iter()
+                .filter_map(|event| match event {
+                    AgentMessage::SkillNotice { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
     // The goal a previous Agent left in the session's state is picked up by
     // the next one (the TUI builds one per message), judged with the
     // session's own model when no oracle is set, and cleared once met.

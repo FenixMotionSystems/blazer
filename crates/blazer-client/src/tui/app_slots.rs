@@ -318,6 +318,28 @@ mod tests {
         drop(turn);
     }
 
+    /// The compaction model of a direct-mode task is another provider instance
+    /// on the same endpoint (`compaction_turn_provider` → `direct_provider`):
+    /// it must share the endpoint's scheduler and name the same conversation,
+    /// so the summary request rides the slot that holds the conversation's KV
+    /// cache instead of taking a second one (lote 255).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_provider_on_the_same_endpoint_compacts_in_the_conversations_slot() {
+        let fake = FakeLlama::start().await;
+        let turn_provider = direct_provider_with(config_for(&fake), slots(vec![0, 1], Some(2)));
+        let _conversation = open_request(&turn_provider, &fake, Some("conv-a"), CallKind::Session).await;
+        assert_eq!(slot_of(&fake, 0), 0, "the conversation: slot 0");
+
+        // The compaction provider: another client, same endpoint, same slots.
+        let compaction_provider =
+            direct_provider_with(config_for(&fake), slots(vec![0, 1], Some(2)));
+        let _summary = open_request(&compaction_provider, &fake, Some("conv-a"), CallKind::Session).await;
+        assert_eq!(
+            slot_of(&fake, 1),
+            0,
+            "the compaction rides the conversation's own slot, where its cache is"
+        );
+    }
     /// A provider that declares nothing keeps the request it always sent: no
     /// `id_slot`, llama.cpp chooses.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
