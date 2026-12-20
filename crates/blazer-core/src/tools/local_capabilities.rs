@@ -135,4 +135,108 @@ mod tests {
         let out = ask(&bare, ToolType::HostCapabilities, json!({})).await;
         assert!(out.contains("No host capability manifest"), "{out}");
     }
+
+    /// The TUI's own manifest shape (`build_local_host_manifest` in
+    /// blazer-client): every tool the code knows, with no session switch
+    /// applied to the list.
+    fn tui_style_manifest() -> String {
+        let available: Vec<_> = ToolType::all()
+            .iter()
+            .map(|tool| json!({ "id": tool.name() }))
+            .collect();
+        json!({
+            "runtime": { "surface": "tui", "workload": "coding" },
+            "tools": { "available": available },
+        })
+        .to_string()
+    }
+
+    fn executor_with_tui_manifest(offered: &[ToolType], switches: crate::tools::SessionTools) -> ToolExecutor {
+        let mut executor =
+            ToolExecutor::new_with_host_capabilities(Some(tui_style_manifest()), None);
+        executor.set_offered_tools(offered);
+        executor.set_session_tools(switches);
+        executor
+    }
+
+    /// Live (lote 261): with code mode closed the TUI's manifest still
+    /// announced `run_script`, `tool_search` listed it and `select:` handed
+    /// over its whole schema — and the call that followed was refused, because
+    /// the session's allowlist never had the tool. The catalog must promise
+    /// only what this agent can call.
+    #[tokio::test]
+    async fn the_catalog_announces_only_what_this_agent_can_call() {
+        let executor = executor_with_tui_manifest(
+            &[ToolType::ToolSearch, ToolType::ReadFile],
+            crate::tools::SessionTools::CLOSED,
+        );
+        let listing = ask(&executor, ToolType::ToolSearch, json!({})).await;
+        assert!(
+            !listing.contains("run_script"),
+            "a closed door must not be announced in the catalog: {listing}"
+        );
+        let found = ask(&executor, ToolType::ToolSearch, json!({ "query": "script" })).await;
+        assert!(
+            !found.contains("run_script"),
+            "a keyword search must not offer a closed door: {found}"
+        );
+        let tools = ask(
+            &executor,
+            ToolType::HostCapabilities,
+            json!({ "topic": "tools" }),
+        )
+        .await;
+        assert!(
+            !tools.contains("run_script"),
+            "host_capabilities must not advertise a closed door either: {tools}"
+        );
+    }
+
+    /// The other half of the same live failure: `select:run_script` answered
+    /// with the whole schema (a ✓ the model read as «loaded»), and no call
+    /// could ever use it. A closed door must be refused with its reason.
+    #[tokio::test]
+    async fn select_for_a_closed_door_names_the_door() {
+        let executor = executor_with_tui_manifest(
+            &[ToolType::ToolSearch, ToolType::ReadFile],
+            crate::tools::SessionTools::CLOSED,
+        );
+        let out = ask(
+            &executor,
+            ToolType::ToolSearch,
+            json!({ "query": "select:run_script" }),
+        )
+        .await;
+        assert!(
+            !out.contains("\"code\""),
+            "the schema of a closed door must not be handed over: {out}"
+        );
+        assert!(
+            out.contains("/tools script"),
+            "the refusal must name the door that opens it: {out}"
+        );
+    }
+
+    /// With the door open the same select: keeps working: the schema is
+    /// handed over, because the tool is one this agent can call.
+    #[tokio::test]
+    async fn select_for_an_open_door_hands_the_schema_over() {
+        let executor = executor_with_tui_manifest(
+            &[ToolType::ToolSearch, ToolType::RunScript],
+            crate::tools::SessionTools {
+                run_script: true,
+                ..crate::tools::SessionTools::CLOSED
+            },
+        );
+        let out = ask(
+            &executor,
+            ToolType::ToolSearch,
+            json!({ "query": "select:run_script" }),
+        )
+        .await;
+        assert!(
+            out.contains("run_script") && out.contains("\"code\""),
+            "an offered tool keeps its whole schema: {out}"
+        );
+    }
 }

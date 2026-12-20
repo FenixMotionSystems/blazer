@@ -467,4 +467,93 @@ mod code_mode_tests {
     fn is_an_inner_row(script_row: Option<&str>, tool_id: &str) -> bool {
         script_row.is_some_and(|script| tool_id.starts_with(&format!("{script}-")))
     }
+
+    /// Lote 261 — the path the encargo names, end to end, with the door open:
+    /// `tool_search select:run_script` loads the schema, the NEXT request
+    /// carries run_script's own definition, and the call that follows reaches
+    /// `run_script_tool` and runs. The manifest is the TUI's own shape (every
+    /// tool listed, the switches applied by the builder), the configuration
+    /// the live failure ran in. With the door closed the catalog no longer
+    /// announces the tool at all (local_capabilities' tests).
+    #[tokio::test]
+    async fn a_selected_run_script_rides_the_next_request_and_reaches_the_tool() {
+        let _blazer_home = blazer_home_guard();
+        let dir = tempfile::TempDir::new().unwrap();
+        let available: Vec<_> = ToolType::all()
+            .iter()
+            .map(|tool| serde_json::json!({ "id": tool.name() }))
+            .collect();
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "tui", "workload": "coding" },
+            "tools": { "available": available },
+        })
+        .to_string();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "s1".into(),
+                    name: "tool_search".into(),
+                    arguments: serde_json::json!({ "query": "select:run_script" }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "r1".into(),
+                    name: "run_script".into(),
+                    arguments: serde_json::json!({ "code": "({ ran: true })" }),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "ok".into(),
+            }, done()],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id("code-mode-select".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .host_capabilities_manifest(manifest)
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .session_tools(crate::tools::SessionTools {
+                run_script: true,
+                ..crate::tools::SessionTools::CLOSED
+            })
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("usa el modo código".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert!(inputs.len() >= 3, "three requests, got {}", inputs.len());
+        // The request that follows the select: carries run_script's definition.
+        let after_select = &inputs[1];
+        assert!(
+            after_select.tools.as_ref().is_some_and(|tools| {
+                tools.iter().any(|tool| tool.name == "run_script")
+            }),
+            "the next request must carry run_script's definition"
+        );
+        // And the call reached run_script_tool: the script's answer comes back.
+        let read_by_the_model = inputs[2]
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            read_by_the_model.contains("[Tool: run_script]"),
+            "the script is answered as a normal tool: {read_by_the_model}"
+        );
+        assert!(
+            read_by_the_model.contains("ran"),
+            "the script actually ran inside run_script_tool: {read_by_the_model}"
+        );
+    }
 }

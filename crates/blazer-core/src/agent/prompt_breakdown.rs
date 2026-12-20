@@ -718,7 +718,12 @@ mod tests {
     /// multi-question form, and the sentence that says which preview shapes
     /// this screen can paint — a text-protocol model has no schema to read it
     /// from (decision 10.3). Today's weight is 7.590.
-    const TOTAL_CEILING_TOKENS: usize = 7_700;
+    ///
+    /// 7.800 since lote 261: the descriptions of `run_script`, `edit_file` and
+    /// `write_file` carry the sentence that sends several edits to the same
+    /// file through one `run_script` call — the encargo's fix for the model
+    /// firing a batch of parallel edits at one path. Today's weight is 7.725.
+    const TOTAL_CEILING_TOKENS: usize = 7_800;
 
     /// The provider's own tokenizer counts every piece and the whole, so a
     /// machine with a llama.cpp server can publish real figures instead of the

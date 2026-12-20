@@ -25178,3 +25178,99 @@ mod auto_jail_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod same_path_write_tests {
+    //! Lote 261 — several write calls to the SAME path in one turn must run
+    //! in series, in the order they arrived: the second edit's old_string is
+    //! often the first edit's new_string, and a batch the model computed
+    //! against one snapshot only makes sense applied in order.
+
+    use super::native_loop_tests::{done, ScriptedProvider};
+    use crate::agent::AgentBuilder;
+    use crate::PermissionMode;
+    use blazer_common::llm::{NativeToolCall, StreamEvent};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    /// One reply carries two edits to the same file; the second one's
+    /// old_string is the first one's new_string. Applied in arrival order both
+    /// succeed; run out of order (or truly in parallel) the second finds
+    /// nothing to replace.
+    #[tokio::test]
+    async fn two_edits_to_the_same_file_run_in_arrival_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let path = file.display().to_string();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "e1".into(),
+                        name: "edit_file".into(),
+                        arguments: serde_json::json!({
+                            "path": path,
+                            "old_string": "alpha",
+                            "new_string": "ALPHA"
+                        }),
+                    },
+                    NativeToolCall {
+                        id: "e2".into(),
+                        name: "edit_file".into(),
+                        arguments: serde_json::json!({
+                            "path": path,
+                            "old_string": "ALPHA",
+                            "new_string": "OMEGA"
+                        }),
+                    },
+                ]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id("same-path-writes".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("edita el fichero".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        // The second edit could only have applied after the first one ran.
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "OMEGA\nbeta\ngamma\n",
+            "the second edit depends on the first: they must run in arrival order"
+        );
+        // And neither result the model read may be an error.
+        let inputs = provider.inputs.lock().unwrap();
+        let read_by_the_model = inputs
+            .last()
+            .expect("the results open a second request")
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !read_by_the_model.contains("not found"),
+            "no edit may fail against a stale snapshot: {read_by_the_model}"
+        );
+    }
+}
