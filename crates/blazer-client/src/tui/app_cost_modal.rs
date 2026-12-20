@@ -19,6 +19,7 @@ use super::text_utils::compact_token_count;
 use super::theme::Theme;
 use super::*;
 use blazer_common::balance::{self, AccountRow, AccountState, ProviderAccount};
+use blazer_common::cache_diag::LastCacheLoss;
 use blazer_common::ledger::{self, GroupBy, LedgerEntry, Period, Row};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -490,6 +491,67 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{:.0} KB", (bytes as f64 / 1000.0).max(1.0))
     }
+}
+
+fn localized_integer(value: u64, lang: &unic_langid::LanguageIdentifier) -> String {
+    let separator = if i18n::code(lang) == "es" { '.' } else { ',' };
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(separator);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn cache_loss_lines(
+    app: &App,
+    theme: &Theme,
+    loss: &LastCacheLoss,
+) -> Vec<Line<'static>> {
+    let when = chrono::DateTime::parse_from_rfc3339(&loss.ts)
+        .map(|ts| {
+            // Ledger timestamps are UTC, as are the times in the call table.
+            let utc = ts.with_timezone(&chrono::Utc);
+            if i18n::code(&app.lang) == "es" {
+                utc.format("%d/%m/%Y %H:%M:%S").to_string()
+            } else {
+                utc.format("%Y-%m-%d %H:%M:%S").to_string()
+            }
+        })
+        .unwrap_or_else(|_| loss.ts.clone());
+    let sections = loss.sections.join(", ");
+    let tokens = loss.reread_tokens.map_or_else(
+        || "—".to_string(),
+        |tokens| {
+            let mut text = localized_integer(tokens, &app.lang);
+            if loss.reread_tokens_estimated {
+                text.push(' ');
+                text.push_str(&tr!(app, "costm-cache-estimated"));
+            }
+            text
+        },
+    );
+    vec![
+        Line::from(Span::styled(
+            format!(" {}: {when}", tr!(app, "costm-cache-last-loss")),
+            Style::default().fg(theme.warning),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "   {}: {sections}",
+                tr!(app, "costm-cache-section")
+            ),
+            Style::default().fg(theme.fg),
+        )),
+        Line::from(Span::styled(
+            format!("   {}: {tokens}", tr!(app, "costm-cache-reread")),
+            Style::default().fg(theme.fg),
+        )),
+        Line::default(),
+    ]
 }
 
 impl App {
@@ -1035,6 +1097,21 @@ fn table_lines(
     lines
 }
 
+fn conversation_cache_loss_lines(
+    app: &App,
+    theme: &Theme,
+    modal: &CostModal,
+) -> Vec<Line<'static>> {
+    let entries: Vec<LedgerEntry> = modal
+        .conversation_calls()
+        .into_iter()
+        .cloned()
+        .collect();
+    blazer_common::cache_diag::last_cache_loss(&entries).map_or_else(Vec::new, |loss| {
+        cache_loss_lines(app, theme, &loss)
+    })
+}
+
 fn conversation_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>> {
     let calls = modal.conversation_calls();
     if calls.is_empty() {
@@ -1151,7 +1228,8 @@ fn body_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>>
     if !modal.ledger_on && modal.server_status() == ServerStatus::None {
         return Vec::new();
     }
-    match modal.view {
+    let mut lines = conversation_cache_loss_lines(app, theme, modal);
+    lines.extend(match modal.view {
         CostView::Models => table_lines(
             app,
             theme,
@@ -1183,7 +1261,8 @@ fn body_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>>
         ),
         CostView::Conversation => conversation_lines(app, theme, modal),
         CostView::Accounts => accounts_lines(app, theme, modal),
-    }
+    });
+    lines
 }
 
 pub fn render_cost_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -1359,6 +1438,96 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.handle_cost_modal_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn the_cost_screen_shows_the_last_cache_loss_in_both_languages() {
+        use blazer_common::cache_diag::{CacheNote, Divergence, ProviderCacheDiagnostics};
+
+        // The panel and the call table both use the ledger's UTC timestamps.
+        let expected_utc = chrono::DateTime::parse_from_rfc3339("2026-12-20T16:35:42+02:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(expected_utc.format("%H:%M:%S").to_string(), "14:35:42");
+        let mut modal = sample();
+        modal.view = CostView::Models;
+        modal.entries.truncate(2);
+        let mut older = modal.entries[0].clone();
+        older.ts = "2026-12-20T14:00:00Z".into();
+        older.input_tokens = 10_000;
+        older.cached_input_tokens = Some(9_900);
+        let mut latest = modal.entries[1].clone();
+        latest.ts = "2026-12-20T16:35:42+02:00".into();
+        latest.input_tokens = 12_000;
+        latest.cached_input_tokens = Some(600);
+        latest.cache = Some(CacheNote {
+            shared_messages: 0,
+            total_messages: 8,
+            divergence: Some(Divergence::System {
+                sections: vec!["memory: project".into(), "runtime: date".into()],
+            }),
+            gap_ms: Some(60_000),
+        });
+        latest.cache_diagnostics = Some(ProviderCacheDiagnostics {
+            kind: "cache_miss".into(),
+            reason: Some("input_changed".into()),
+            cache_missed_tokens: Some(11_400),
+            comparison_reusable_tokens: Some(600),
+            cache_write_tokens: None,
+        });
+        modal.entries = vec![older.clone(), latest.clone()];
+        let mut other_before = older.clone();
+        other_before.id = "other-before".into();
+        other_before.session_id = "someone-else".into();
+        other_before.ts = "2026-12-20T14:30:00Z".into();
+        other_before.cache = None;
+        other_before.cache_diagnostics = None;
+        modal.entries.push(other_before);
+        let mut unrelated = latest.clone();
+        unrelated.id = "unrelated".into();
+        unrelated.session_id = "someone-else".into();
+        unrelated.ts = "2026-12-20T14:40:00Z".into();
+        unrelated.cache = Some(CacheNote {
+            shared_messages: 0,
+            total_messages: 8,
+            divergence: Some(Divergence::System {
+                sections: vec!["other conversation section".into()],
+            }),
+            gap_ms: Some(60_000),
+        });
+        modal.entries.push(unrelated);
+
+        for (lang, heading, section, tokens) in [
+            (
+                crate::tui::i18n::lang_es(),
+                "Última pérdida de caché",
+                "memory: project, runtime: date",
+                "11.400",
+            ),
+            (
+                crate::tui::i18n::lang_en(),
+                "Last cache loss",
+                "memory: project, runtime: date",
+                "11,400",
+            ),
+        ] {
+            let when = if i18n::code(&lang) == "es" {
+                expected_utc.format("%d/%m/%Y %H:%M:%S").to_string()
+            } else {
+                expected_utc.format("%Y-%m-%d %H:%M:%S").to_string()
+            };
+            let mut app = app_with(modal.clone());
+            app.lang = lang;
+            let screen = draw(&mut app, 120, 45);
+            assert!(screen.contains(heading), "{screen}");
+            assert!(screen.contains(when.as_str()), "{screen}");
+            assert!(screen.contains(section), "{screen}");
+            assert!(screen.contains(tokens), "{screen}");
+            assert!(
+                !screen.contains("other conversation section"),
+                "another conversation's loss must not appear: {screen}"
+            );
+        }
     }
 
     fn draw(app: &mut App, w: u16, h: u16) -> String {

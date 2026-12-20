@@ -2423,6 +2423,10 @@ costm-server-truncated = (solo se muestran las más recientes)
 costm-server-off = Servidor: su libro está apagado, así que sus llamadas a modelos no se cuentan. El libro del servidor va encendido por defecto; un `BLAZER_LEDGER=off` lo apaga.
 costm-server-failed = Servidor: no se pudo preguntar — { $why }
 costm-pending = Aún sin subir: { $calls } llamadas ({ $amount }), todavía solo en este ordenador.
+costm-cache-last-loss = Última pérdida de caché
+costm-cache-section = Sección modificada
+costm-cache-reread = Tokens releídos
+costm-cache-estimated = (estimación: entrada no servida desde caché)
 genapp-slot = Hueco
 genapp-key-slot = hueco
 

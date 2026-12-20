@@ -9,6 +9,7 @@
  */
 
 import { formatSessionCost, formatTokenCount, type SessionCost } from '$lib/sessionCost';
+import type { LastCacheLoss } from '$lib/spend';
 import type { CommandCard, CommandCardRow } from '$lib/types';
 
 export interface SessionPair {
@@ -69,6 +70,10 @@ const T = {
       `${n} ${n === 1 ? 'llamada' : 'llamadas'} sin precio conocido: el total real es algo mayor.`,
     tokenSplit: (input: number, cached: number, output: number) =>
       `${formatTokenCount(input)} de entrada (${formatTokenCount(cached)} en caché) · ${formatTokenCount(output)} de salida`,
+    lastCacheLoss: 'Última pérdida de caché',
+    changedSection: 'Sección modificada',
+    rereadTokens: 'Tokens releídos',
+    rereadEstimated: ' (estimación: entrada no servida desde caché)',
   },
   en: {
     provider: 'Provider',
@@ -96,6 +101,10 @@ const T = {
       `${n} call${n === 1 ? '' : 's'} without a known price: the real total is higher.`,
     tokenSplit: (input: number, cached: number, output: number) =>
       `${formatTokenCount(input)} in (${formatTokenCount(cached)} cached) · ${formatTokenCount(output)} out`,
+    lastCacheLoss: 'Last cache loss',
+    changedSection: 'Changed section',
+    rereadTokens: 'Tokens reread',
+    rereadEstimated: ' (estimated: input not served from cache)',
   },
 } as const;
 
@@ -147,6 +156,32 @@ function tokensRow(used: number, max: number): string {
   return `${formatTokenCount(used)} / ${formatTokenCount(max)} (${pct} %)`;
 }
 
+/** Rows for the latest system-prompt cache loss on the `/cost` card. */
+export function cacheLossRows(loss: LastCacheLoss, locale: 'es' | 'en'): CommandCardRow[] {
+  const t = T[locale] ?? T.es;
+  const when = new Date(loss.ts);
+  const date = Number.isNaN(when.getTime())
+    ? loss.ts
+    : when.toLocaleString(locale === 'es' ? 'es-ES' : 'en-GB', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+        timeZone: 'UTC',
+      });
+  const tokens = loss.rereadTokens === null
+    ? t.none
+    : `${loss.rereadTokens.toLocaleString(locale === 'es' ? 'es-ES' : 'en-US')}${loss.rereadTokensEstimated ? t.rereadEstimated : ''}`;
+  return [
+    { label: t.lastCacheLoss, value: date },
+    { label: t.changedSection, value: loss.sections.join(', ') },
+    { label: t.rereadTokens, value: tokens },
+  ];
+}
+
 /** `/status`: the pair this chat's next turn goes with, what it holds, its mode. */
 export function statusCard(
   status: SessionStatus | null,
@@ -190,6 +225,7 @@ export function costCard(cost: SessionCost | null, locale: 'es' | 'en' = 'es'): 
     },
   ];
   const unpriced = cost.unpricedCalls ?? 0;
+  if (cost.lastCacheLoss) rows.push(...cacheLossRows(cost.lastCacheLoss, locale));
   return { kind: 'cost', rows, note: unpriced > 0 ? t.unpriced(unpriced) : undefined };
 }
 
