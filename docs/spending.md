@@ -110,8 +110,10 @@ and **models**.
 | `e` | write the period to CSV, in the folder the TUI was started in |
 | `Esc`, `q`, `Ctrl+C` | close |
 
-The periods are calendar periods, except the week, which is the last seven days
-including today. `All` reads every month file.
+The periods are calendar periods in the reader's own time zone, except the
+week, which is the last seven days including today. `All` reads every month
+file. TUI and web ask the ledger for one day of margin before applying the
+local cutoff, so a server in another zone cannot drop a call near midnight.
 
 | View | Groups by |
 |---|---|
@@ -274,10 +276,11 @@ first answer wins:
 | Order | Source | Where it comes from |
 |---|---|---|
 | 1 | a price you pinned by hand | `modelOverrides` in the providers file the picker writes: `~/.blazer/providers.json`, or `BLAZER_PROVIDERS_FILE` when it is set |
-| 2 | the price book | `~/.blazer/prices.json` (`BLAZER_PRICE_BOOK`): a price the provider itself published, recorded by `/probe` or by the periodic refresh |
+| 2 | the price book | `~/.blazer/prices.json` (`BLAZER_PRICE_BOOK`): a price the provider itself published, recorded by `/probe` or by the periodic refresh; for a custom id, first its own id and then its template's id |
 | 3 | the resolved provider entry | the provider files — a project's `.blazer/providers.json` included — then the models.dev cache in `~/.blazer/models.json`, then the snapshot baked into the binary |
-| 4 | the model's origin | only for a call recorded with no provider, or with `unknown`: the first-party entry models.dev gives that model |
-| 5 | nothing | the call is stored with no cost, and counted apart |
+| 4 | the template the custom provider was created from | for a custom id, the single catalogue template with the same endpoint; local/LAN endpoints and endpoints shared by several template ids never inherit an internet price |
+| 5 | the model's origin | only for a call recorded with no provider, or with `unknown`: the first-party entry models.dev gives that model |
+| 6 | nothing | the call is stored with no cost, and counted apart |
 
 A price is pinned in that providers file, per model, and `plan: true` marks one
 that is covered by a subscription and has no per-token price on purpose:
@@ -303,6 +306,36 @@ that is covered by a subscription and has no per-token price on purpose:
 `cacheRead` and `cacheWrite` are optional; when they are absent every prompt
 token is priced at `input`. `plan: true` wins over everything below it: the model
 is deliberately unpriced, and no catalogue figure is borrowed for it.
+
+### Setting a missing price by hand
+
+If `/cost` marks calls as `+?` / «sin precio», no price is invented. Add the
+rate to `~/.blazer/prices.json` (or to the file named by `BLAZER_PRICE_BOOK`).
+The outer key is the provider id exactly as the ledger records it and the inner
+key is the model id. Prices are US dollars per **million** tokens:
+
+```json
+{
+  "my-provider": {
+    "my-model": {
+      "input": 0.5,
+      "output": 1.5,
+      "cache_read": 0.05
+    }
+  }
+}
+```
+
+`input` and `output` are required; `cache_read` and `cache_write` are optional.
+The example numbers above only show the format — replace them with the rate your
+provider actually publishes. The file is read on the next lookup; restart the
+TUI/server if its price memo has already cached the pair. A manual entry for the
+custom id wins over the template and catalogue prices. New calls get the new
+price; older ledger lines are not rewritten.
+
+The same rate can be pinned in `modelOverrides` in `providers.json`, as above.
+Use `plan: true` instead when a subscription covers the model and no per-token
+price should apply.
 
 **A price is stamped when the call is written.** If a provider changes its rates
 next month, last month's lines keep what they cost then. What the model picker

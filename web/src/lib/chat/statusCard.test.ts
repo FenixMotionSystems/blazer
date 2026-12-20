@@ -141,6 +141,16 @@ describe('costCard', () => {
     expect(card.note ?? '').toContain('higher');
   });
 
+  test('unpriced calls explain where to set a manual price, in both languages', () => {
+    const spanish = costCard({ ...counted, unpricedCalls: 1 }, 'es');
+    expect(spanish.note).toContain('~/.blazer/prices.json');
+    expect(spanish.note).toContain('docs/spending.md');
+    const english = costCard({ ...counted, unpricedCalls: 1 }, 'en');
+    expect(english.note).toContain('~/.blazer/prices.json');
+    expect(english.note).toContain('docs/spending.md');
+    expect(english.note).toContain('manual');
+  });
+
   test('the last cache loss adds when, changed section and reread tokens, in both languages', () => {
     const loss = {
       id: 'loss',

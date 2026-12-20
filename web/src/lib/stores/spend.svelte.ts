@@ -1,5 +1,5 @@
 import { conn, effectiveServerUrl, isServerMode, serverFetch } from '$lib/stores/connection.svelte';
-import { parseAccounts, type AccountRow, type LedgerEntry, type LedgerResponse, type SubagentParents } from '$lib/spend';
+import { entriesInPeriod, parseAccounts, periodStartDay, type AccountRow, type LedgerEntry, type LedgerResponse, type SpendPeriod, type SubagentParents } from '$lib/spend';
 
 /**
  * The spending ledger as the `/cost` screen reads it: the entries of a period,
@@ -18,13 +18,28 @@ export const spend = $state({
   subagentParents: {} as SubagentParents,
   error: '',
   since: '',
+  period: 'month' as SpendPeriod,
 });
 
 // Only the newest ask may land: switching periods quickly used to leave the
 // previous one's entries under the new heading.
 let inFlight = 0;
 
-export async function loadSpend(since: string): Promise<void> {
+function shiftDay(day: string, delta: number): string {
+  const [year, month, date] = day.split('-').map(Number);
+  const shifted = new Date(year, month - 1, date + delta, 12);
+  const y = shifted.getFullYear();
+  const m = String(shifted.getMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export async function loadSpend(period: SpendPeriod, now: Date = new Date()): Promise<void> {
+  const since = periodStartDay(period, now);
+  // The server filters UTC dates. Ask one day earlier so the browser can
+  // classify every timestamp in its own zone without losing a call near
+  // midnight; entriesInPeriod applies the exact local period below.
+  const querySince = period === 'all' ? since : shiftDay(since, -1);
   if (!isServerMode(conn.config)) {
     spend.loading = false;
     spend.error = '';
@@ -32,6 +47,7 @@ export async function loadSpend(since: string): Promise<void> {
     spend.subagentParents = {};
     spend.enabled = false;
     spend.since = since;
+    spend.period = period;
     return;
   }
   const ticket = ++inFlight;
@@ -39,7 +55,7 @@ export async function loadSpend(since: string): Promise<void> {
   spend.error = '';
   try {
     const res = await serverFetch(
-      `${effectiveServerUrl()}/api/ledger?since=${encodeURIComponent(since)}`,
+      `${effectiveServerUrl()}/api/ledger?since=${encodeURIComponent(querySince)}`,
       { signal: AbortSignal.timeout(8000) },
     );
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -47,10 +63,12 @@ export async function loadSpend(since: string): Promise<void> {
     if (ticket !== inFlight) return;
     spend.enabled = body.enabled !== false;
     spend.truncated = Boolean(body.truncated);
-    spend.entries = Array.isArray(body.entries) ? body.entries : [];
+    const entries = Array.isArray(body.entries) ? body.entries : [];
+    spend.entries = entriesInPeriod(entries, period, now);
     spend.subagentParents =
       body.subagentParents && typeof body.subagentParents === 'object' ? body.subagentParents : {};
     spend.since = since;
+    spend.period = period;
   } catch (error) {
     if (ticket !== inFlight) return;
     spend.entries = [];

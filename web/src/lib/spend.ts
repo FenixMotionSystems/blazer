@@ -143,33 +143,58 @@ export const SPEND_VIEWS: SpendView[] = [
   'conversation',
 ];
 
-function ymd(date: Date): string {
-  return date.toISOString().slice(0, 10);
+/** A timestamp's calendar day in the browser's local zone. */
+export function localDay(ts: string): string {
+  const at = new Date(ts);
+  if (Number.isNaN(at.getTime())) return 'undated';
+  const year = at.getFullYear();
+  const month = String(at.getMonth() + 1).padStart(2, '0');
+  const day = String(at.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
-/**
- * The first day the period covers, as the ledger's own `Period::start_day`
- * computes it: the same figure has to come out on both surfaces, so the days
- * are UTC (which is what `ts` carries) and the week is the last seven days,
- * today included.
- */
-export function periodStartDay(period: SpendPeriod, now: Date = new Date()): string {
-  const day = ymd(now);
+function shiftLocalDay(day: string, delta: number): string {
   const [year, month, date] = day.split('-').map(Number);
+  const shifted = new Date(year, month - 1, date + delta, 12);
+  const y = shifted.getFullYear();
+  const m = String(shifted.getMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/** The first day the period covers in the browser's local zone. */
+export function periodStartDay(period: SpendPeriod, now: Date = new Date()): string {
+  const day = localDay(now.toISOString());
+  const [year, month] = day.split('-').map(Number);
   switch (period) {
     case 'today':
       return day;
     case 'week':
-      return ymd(new Date(Date.UTC(year, month - 1, date - 6)));
+      return shiftLocalDay(day, -6);
     case 'month':
-      return ymd(new Date(Date.UTC(year, month - 1, 1)));
+      return `${year}-${String(month).padStart(2, '0')}-01`;
     case 'quarter':
-      return ymd(new Date(Date.UTC(year, Math.floor((month - 1) / 3) * 3, 1)));
+      return `${year}-${String(Math.floor((month - 1) / 3) * 3 + 1).padStart(2, '0')}-01`;
     case 'year':
-      return ymd(new Date(Date.UTC(year, 0, 1)));
+      return `${year}-01-01`;
     case 'all':
       return '0000-00-00';
   }
+}
+
+/** Entries whose timestamp falls in `period` in the browser's local zone. */
+export function entriesInPeriod(
+  entries: LedgerEntry[],
+  period: SpendPeriod,
+  now: Date = new Date(),
+): LedgerEntry[] {
+  if (period === 'all') return entries;
+  const start = periodStartDay(period, now);
+  const end = localDay(now.toISOString());
+  return entries.filter((entry) => {
+    const day = localDay(entry.ts);
+    return day >= start && day <= end;
+  });
 }
 
 /** The key an entry counts under, one view at a time (`GroupBy` in the core). */
@@ -178,7 +203,7 @@ export function groupKey(entry: LedgerEntry, view: SpendView): string {
     case 'models':
       return `${entry.provider ?? 'unknown'}/${entry.model ?? 'unknown'}`;
     case 'days':
-      return entry.ts.slice(0, 10) || 'undated';
+      return localDay(entry.ts);
     case 'kinds':
       return entry.modality ?? 'llm';
     case 'providers':

@@ -67,7 +67,7 @@ const T = {
     noLedger: 'El servidor no lleva libro de gastos: no hay nada que sumar.',
     noCalls: 'No hay llamadas apuntadas en esta conversación todavía.',
     unpriced: (n: number) =>
-      `${n} ${n === 1 ? 'llamada' : 'llamadas'} sin precio conocido: el total real es algo mayor.`,
+      `${n} ${n === 1 ? 'llamada' : 'llamadas'} sin precio conocido: el total real es algo mayor. Para poner un precio a mano, edita ~/.blazer/prices.json (o BLAZER_PRICE_BOOK); formato y ejemplo en docs/spending.md.`,
     tokenSplit: (input: number, cached: number, output: number) =>
       `${formatTokenCount(input)} de entrada (${formatTokenCount(cached)} en caché) · ${formatTokenCount(output)} de salida`,
     lastCacheLoss: 'Última pérdida de caché',
@@ -98,7 +98,7 @@ const T = {
     noLedger: 'The server keeps no spending ledger: nothing to add up.',
     noCalls: 'No calls recorded in this conversation yet.',
     unpriced: (n: number) =>
-      `${n} call${n === 1 ? '' : 's'} without a known price: the real total is higher.`,
+      `${n} call${n === 1 ? '' : 's'} without a known price: the real total is higher. To set a manual price, edit ~/.blazer/prices.json (or BLAZER_PRICE_BOOK); format and example in docs/spending.md.`,
     tokenSplit: (input: number, cached: number, output: number) =>
       `${formatTokenCount(input)} in (${formatTokenCount(cached)} cached) · ${formatTokenCount(output)} out`,
     lastCacheLoss: 'Last cache loss',

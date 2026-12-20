@@ -532,13 +532,30 @@ impl Ledger {
     }
 
     /// Everything from `start_day` (`2026-10-01`) up to now, oldest first,
-    /// reading only the month files that can hold it.
+    /// reading only the month files that can hold it. The cutoff compares the
+    /// timestamp's UTC date; screens that use a local zone should read a wide
+    /// enough range and filter with [`entries_in_local_period`].
     pub fn read_since(&self, start_day: &str) -> Vec<LedgerEntry> {
+        if start_day == "0000-00-00" {
+            return self.read_all();
+        }
         let mut out: Vec<LedgerEntry> = Vec::new();
-        for month in months_from(start_day) {
+        let mut months = months_from(start_day);
+        for current in [
+            chrono::Utc::now().format("%Y-%m").to_string(),
+            chrono::Local::now().format("%Y-%m").to_string(),
+        ] {
+            if !months.contains(&current) {
+                months.push(current);
+            }
+        }
+        months.sort();
+        months.dedup();
+        for month in months {
             out.extend(self.read_month_cached(&month).iter().cloned());
         }
         out.retain(|e| e.ts.get(..10).is_some_and(|day| day >= start_day));
+        out.sort_by(|a, b| a.ts.cmp(&b.ts));
         out
     }
 }
@@ -553,7 +570,7 @@ pub fn months_from(start_day: &str) -> Vec<String> {
     }) else {
         return Vec::new();
     };
-    let today = chrono::Utc::now().date_naive();
+    let today = chrono::Local::now().date_naive();
     let (mut y, mut m) = (year, month);
     let mut out = Vec::new();
     while (y, m)
@@ -597,6 +614,21 @@ impl Period {
         Self::Year,
         Self::All,
     ];
+
+    /// The first UTC day a reader should request so no call in this local
+    /// period is lost to the server's UTC cutoff. One day of margin covers
+    /// every real UTC offset; `All` needs no cutoff.
+    pub fn read_start_day(self, today: chrono::NaiveDate) -> String {
+        let start = self.start_day(today);
+        if self == Self::All {
+            return start;
+        }
+        chrono::NaiveDate::parse_from_str(&start, "%Y-%m-%d")
+            .map(|day| day - chrono::Duration::days(1))
+            .unwrap_or(today)
+            .format("%Y-%m-%d")
+            .to_string()
+    }
 
     /// The first day (`YYYY-MM-DD`) the period covers, as of `today`.
     pub fn start_day(self, today: chrono::NaiveDate) -> String {
@@ -759,6 +791,54 @@ impl Row {
     }
 }
 
+/// The calendar day a ledger timestamp has in `zone`. Ledger timestamps are
+/// RFC 3339 UTC; their first ten characters are not necessarily the day the
+/// person sees near midnight. Applying the zone per timestamp honours DST.
+pub fn local_day<Tz: chrono::TimeZone>(ts: &str, zone: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|at| at.with_timezone(zone).format("%Y-%m-%d").to_string())
+}
+
+/// Keep the entries whose calendar day in `zone` belongs to `period` as of
+/// `now`. Callers read a slightly wider UTC range first, because the server
+/// and the reader may be on different sides of midnight.
+pub fn entries_in_period_in_zone<Tz: chrono::TimeZone>(
+    entries: &[LedgerEntry],
+    period: Period,
+    now: chrono::DateTime<Tz>,
+    zone: &Tz,
+) -> Vec<LedgerEntry>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if period == Period::All {
+        return entries.to_vec();
+    }
+    let start = period.start_day(now.date_naive());
+    let end = now.date_naive().format("%Y-%m-%d").to_string();
+    entries
+        .iter()
+        .filter(|entry| {
+            local_day(&entry.ts, zone)
+                .is_some_and(|day| day.as_str() >= start.as_str() && day.as_str() <= end.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+/// [`entries_in_period_in_zone`] in this machine's local zone.
+pub fn entries_in_local_period(
+    entries: &[LedgerEntry],
+    period: Period,
+    now: chrono::DateTime<chrono::Local>,
+) -> Vec<LedgerEntry> {
+    entries_in_period_in_zone(entries, period, now, &chrono::Local)
+}
+
 fn key_of(entry: &LedgerEntry, group: GroupBy) -> String {
     match group {
         GroupBy::Day => entry.ts.get(..10).unwrap_or("undated").to_string(),
@@ -773,9 +853,30 @@ fn key_of(entry: &LedgerEntry, group: GroupBy) -> String {
 
 /// Group and total. Rows come back sorted by key.
 pub fn summarize(entries: &[LedgerEntry], group: GroupBy) -> Vec<Row> {
+    summarize_with_day(entries, group, |entry| {
+        entry.ts.get(..10).unwrap_or("undated").to_string()
+    })
+}
+
+/// [`summarize`] with days computed in this machine's local zone.
+pub fn summarize_in_local_zone(entries: &[LedgerEntry], group: GroupBy) -> Vec<Row> {
+    summarize_with_day(entries, group, |entry| {
+        local_day(&entry.ts, &chrono::Local).unwrap_or_else(|| "undated".to_string())
+    })
+}
+
+fn summarize_with_day(
+    entries: &[LedgerEntry],
+    group: GroupBy,
+    day: impl Fn(&LedgerEntry) -> String,
+) -> Vec<Row> {
     let mut rows: BTreeMap<String, Row> = BTreeMap::new();
     for entry in entries {
-        let key = key_of(entry, group);
+        let key = if group == GroupBy::Day {
+            day(entry)
+        } else {
+            key_of(entry, group)
+        };
         let row = rows.entry(key.clone()).or_insert_with(|| Row {
             key,
             ..Row::default()
@@ -1048,6 +1149,50 @@ mod tests {
         );
         assert_eq!(Period::Year.start_day(today), "2026-01-01");
         assert_eq!(Period::Quarter.start_day(day(2026, 2, 3)), "2026-01-01");
+        assert_eq!(Period::Today.read_start_day(today), "2026-11-17");
+        assert_eq!(Period::Month.read_start_day(today), "2026-10-31");
+        assert_eq!(Period::All.read_start_day(today), "0000-00-00");
+    }
+
+    #[test]
+    fn read_since_all_sentinel_reads_the_whole_ledger() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "old",
+                "2020-01-01T00:00:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                Some(0.01),
+            ))
+            .unwrap();
+        let entries = ledger.read_since("0000-00-00");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "old");
+    }
+
+    #[test]
+    fn read_since_always_includes_the_current_local_month() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        let current = chrono::Local::now();
+        let ts = current
+            .with_timezone(&chrono::Utc)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        ledger
+            .append(&entry("current", &ts, "p", "m", 1, None, 1, Some(0.01)))
+            .unwrap();
+        let start = (current.date_naive() - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let entries = ledger.read_since(&start);
+        assert!(entries.iter().any(|entry| entry.id == "current"));
+        assert!(entries.windows(2).all(|pair| pair[0].ts <= pair[1].ts));
     }
 
     #[test]
@@ -1413,6 +1558,92 @@ mod tests {
             models.iter().find(|r| r.key == "p/b").unwrap().cost_usd,
             5.0
         );
+    }
+
+    /// A timestamp belongs to the day it has in the reader's offset, not
+    /// necessarily to the UTC date its string starts with.
+    #[test]
+    fn local_day_uses_the_readers_utc_offset() {
+        let offset = chrono::FixedOffset::east_opt(3600).unwrap();
+        assert_eq!(
+            local_day("2026-11-03T23:30:00Z", &offset).as_deref(),
+            Some("2026-11-04")
+        );
+        assert_eq!(
+            local_day("2026-11-03T22:59:00Z", &offset).as_deref(),
+            Some("2026-11-03")
+        );
+        assert_eq!(local_day("not-a-timestamp", &offset), None);
+    }
+
+    #[test]
+    fn local_period_and_day_grouping_use_the_supplied_zone() {
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let entries = vec![
+            entry("before", "2026-11-03T22:59:00Z", "p", "m", 1, None, 1, Some(0.01)),
+            entry("today", "2026-11-03T23:30:00Z", "p", "m", 1, None, 1, Some(0.02)),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-04T00:45:00+01:00")
+            .unwrap()
+            .with_timezone(&zone);
+        let selected = entries_in_period_in_zone(&entries, Period::Today, now, &zone);
+        let ids: Vec<&str> = selected.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["today"]);
+        let days = summarize_with_day(&selected, GroupBy::Day, |entry| {
+            local_day(&entry.ts, &zone).unwrap_or_else(|| "undated".to_string())
+        });
+        assert_eq!(days[0].key, "2026-11-04");
+    }
+
+    #[test]
+    fn local_period_excludes_the_future_and_all_keeps_everything() {
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let entries = vec![
+            entry("today", "2026-11-03T23:30:00Z", "p", "m", 1, None, 1, Some(0.01)),
+            entry("future", "2026-11-05T00:30:00Z", "p", "m", 1, None, 1, Some(0.02)),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-04T00:45:00+01:00")
+            .unwrap()
+            .with_timezone(&zone);
+        let selected = entries_in_period_in_zone(&entries, Period::Today, now, &zone);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "today");
+        assert_eq!(
+            entries_in_period_in_zone(&entries, Period::All, now, &zone).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_local_month_can_start_in_the_previous_utc_month() {
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let entries = vec![
+            entry("november", "2026-11-30T22:00:00Z", "p", "m", 1, None, 1, Some(0.01)),
+            entry("december", "2026-11-30T23:30:00Z", "p", "m", 1, None, 1, Some(0.02)),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:30:00+01:00")
+            .unwrap()
+            .with_timezone(&zone);
+        let selected = entries_in_period_in_zone(&entries, Period::Month, now, &zone);
+        let ids: Vec<&str> = selected.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["december"]);
+        assert_eq!(Period::Month.read_start_day(now.date_naive()), "2026-11-30");
+    }
+
+    #[test]
+    fn negative_offsets_also_keep_their_local_today() {
+        let zone = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let entries = vec![
+            entry("utc-today-local-yesterday", "2026-11-04T07:30:00Z", "p", "m", 1, None, 1, Some(0.01)),
+            entry("local-today", "2026-11-04T08:30:00Z", "p", "m", 1, None, 1, Some(0.02)),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-04T00:45:00-08:00")
+            .unwrap()
+            .with_timezone(&zone);
+        let selected = entries_in_period_in_zone(&entries, Period::Today, now, &zone);
+        let ids: Vec<&str> = selected.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["local-today"]);
+        assert_eq!(Period::Today.read_start_day(now.date_naive()), "2026-11-03");
     }
 
     #[test]

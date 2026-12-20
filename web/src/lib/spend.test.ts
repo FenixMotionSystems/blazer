@@ -4,6 +4,7 @@ import {
   formatUsd,
   parseAccounts,
   periodStartDay,
+  entriesInPeriod,
   rowAmount,
   rootSession,
   sessionBreakdown,
@@ -32,6 +33,8 @@ function entry(over: Partial<LedgerEntry> = {}): LedgerEntry {
 }
 
 describe('periods', () => {
+  const previousTz = process.env.TZ;
+  process.env.TZ = 'Europe/Madrid';
   const now = new Date('2026-11-03T12:00:00Z');
 
   test('the six periods start where the ledger says they do', () => {
@@ -41,6 +44,61 @@ describe('periods', () => {
     expect(periodStartDay('quarter', now)).toBe('2026-10-01');
     expect(periodStartDay('year', now)).toBe('2026-01-01');
     expect(periodStartDay('all', now)).toBe('0000-00-00');
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  });
+
+  test('today uses the browser local date, not the UTC date', () => {
+    process.env.TZ = 'Europe/Madrid';
+    const afterMidnightInMadrid = new Date('2026-11-04T00:30:00+01:00');
+    expect(afterMidnightInMadrid.toISOString().slice(0, 10)).toBe('2026-11-03');
+    expect(periodStartDay('today', afterMidnightInMadrid)).toBe('2026-11-04');
+    expect(periodStartDay('week', afterMidnightInMadrid)).toBe('2026-10-29');
+    expect(periodStartDay('month', afterMidnightInMadrid)).toBe('2026-11-01');
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  });
+
+  test('entries are selected and grouped by their local calendar day', () => {
+    process.env.TZ = 'Europe/Madrid';
+    const entries = [
+      entry({ id: 'before', ts: '2026-11-03T22:59:00Z', cost_usd: 0.01 }),
+      entry({ id: 'local-today', ts: '2026-11-03T23:30:00Z', cost_usd: 0.02 }),
+      entry({ id: 'utc-today-local-tomorrow', ts: '2026-11-04T00:30:00Z', cost_usd: 0.04 }),
+    ];
+    const selected = entriesInPeriod(entries, 'today', new Date('2026-11-04T00:45:00+01:00'));
+    expect(selected.map((item) => item.id)).toEqual(['local-today', 'utc-today-local-tomorrow']);
+    expect(summarize(selected, 'days').map((row) => row.key)).toEqual(['2026-11-04']);
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  });
+
+  test('a local month can start on a different UTC month', () => {
+    process.env.TZ = 'Europe/Madrid';
+    const firstLocalDay = new Date('2026-12-01T00:30:00+01:00');
+    expect(firstLocalDay.toISOString().slice(0, 10)).toBe('2026-11-30');
+    expect(periodStartDay('month', firstLocalDay)).toBe('2026-12-01');
+    const entries = [
+      entry({ id: 'november', ts: '2026-11-30T22:00:00Z' }),
+      entry({ id: 'december', ts: '2026-11-30T23:30:00Z' }),
+    ];
+    expect(entriesInPeriod(entries, 'month', firstLocalDay).map((item) => item.id)).toEqual(['december']);
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  });
+
+  test('each timestamp uses its own DST offset', () => {
+    process.env.TZ = 'Europe/Madrid';
+    const entries = [
+      entry({ id: 'summer', ts: '2026-07-01T21:30:00Z' }),
+      entry({ id: 'winter', ts: '2026-12-01T23:30:00Z' }),
+    ];
+    const days = summarize(entries, 'days').map((row) => row.key);
+    expect(days).toContain('2026-07-01');
+    expect(days).toContain('2026-12-02');
+    expect(days).toHaveLength(2);
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
   });
 });
 
@@ -63,7 +121,9 @@ describe('grouping', () => {
     expect(rows[1].cachedTokens).toBe(1800);
   });
 
-  test('days group by the date the ledger stamped, and kinds by modality', () => {
+  test('days group by the local date the ledger stamped, and kinds by modality', () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = 'UTC';
     const days = summarize(
       [
         entry({ ts: '2026-11-02T23:59:00Z' }),
@@ -82,6 +142,8 @@ describe('grouping', () => {
       'kinds',
     );
     expect(kinds.map((r) => r.key)).toEqual(['video', 'image', 'llm']);
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
   });
 
   test('a conversation view names sub-agents apart, and a call with no price is a floor', () => {
