@@ -5736,6 +5736,331 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// Lote 256: the synthetic conversation the kept-tail rule is measured
+    /// on — 3 person messages and a long agent tool loop (delete repos,
+    /// clone, build, test) with big outputs, 96 messages like the real
+    /// session log. Text-mode turns plus one native call/result pair at the
+    /// end (a reloaded session keeps turns in their wire form). Ends on the
+    /// agent's final answer: a compaction at rest.
+    fn synthetic_tool_loop_log() -> Vec<ChatMessage> {
+        fn step(h: &mut Vec<ChatMessage>, i: usize) {
+            let (args, body) = match i % 4 {
+                0 => (
+                    format!("{{\"command\": \"rm -rf /tmp/repo-{i}\"}}"),
+                    format!("removed '/tmp/repo-{i}'"),
+                ),
+                1 => (
+                    "{\"command\": \"git clone https://example.test/proyecto\"}".to_string(),
+                    format!(
+                        "Cloning into 'proyecto'…\n{}",
+                        "remote: Counting objects: 100%, done.\n".repeat(60)
+                    ),
+                ),
+                2 => (
+                    "{\"command\": \"cargo build\"}".to_string(),
+                    (0..100)
+                        .map(|line| {
+                            format!("   Compiling crate_{i}_{line} v0.1.0 (/src/crate_{line}.rs)")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => (
+                    "{\"command\": \"cargo test\"}".to_string(),
+                    format!(
+                        "running {} tests\n{}\n{}",
+                        20 + i,
+                        if i % 8 == 3 {
+                            "[exit code 101]\nerror: test failed, to rerun pass '--nocapture'"
+                        } else {
+                            "test result: ok. 20 passed; 0 failed"
+                        },
+                        "test result: ok. 0 measured\n".repeat(50)
+                    ),
+                ),
+            };
+            h.push(ChatMessage::text(
+                "assistant",
+                format!(
+                    "Voy a lanzar el comando.\n<tool_call>{{\"name\": \"bash\", \"arguments\": {args}}}</tool_call>"
+                ),
+            ));
+            h.push(ChatMessage::text("user", format!("[Tool: bash]\n{body}")));
+        }
+        let mut h = vec![ChatMessage::text(
+            "user",
+            "1: borra los repos de prueba que queden y clona otra vez el proyecto",
+        )];
+        for i in 0..29 {
+            step(&mut h, i);
+        }
+        h.push(ChatMessage::text(
+            "user",
+            "2: compila todo con cargo build y corrige lo que falle",
+        ));
+        for i in 29..45 {
+            step(&mut h, i);
+        }
+        h.push(ChatMessage::text(
+            "user",
+            "3: pasa los tests y dime cómo queda el binario",
+        ));
+        // One native pair, the shape a reloaded native session keeps.
+        let mut call = ChatMessage::text("assistant", "Lanzo el último build.");
+        call.tool_calls = Some(vec![blazer_common::llm::NativeToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "cargo build --release"}),
+        }]);
+        h.push(call);
+        let mut result = ChatMessage::text(
+            "tool",
+            format!(
+                "[Tool: bash]\n{}",
+                (0..70)
+                    .map(|line| format!("   Compiling release_{line} v0.1.0 (/src/rel_{line}.rs)"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        );
+        result.tool_call_id = Some("call-1".into());
+        h.push(result);
+        h.push(ChatMessage::text(
+            "assistant",
+            "Listo: compiló y los tests pasan.",
+        ));
+        h
+    }
+
+    /// Every native call in `history` has its result and every result its
+    /// call — the invariant a provider demands of the wire.
+    fn assert_native_pairs_whole(history: &[ChatMessage]) {
+        for (i, message) in history.iter().enumerate() {
+            for call in message.tool_calls.iter().flatten() {
+                assert!(
+                    history[i + 1..].iter().any(|later| {
+                        later.role == "tool"
+                            && later.tool_call_id.as_deref() == Some(call.id.as_str())
+                    }),
+                    "call {} has no result after it",
+                    call.id
+                );
+            }
+            if message.role == "tool" {
+                let id = message.tool_call_id.clone().unwrap_or_default();
+                assert!(
+                    history[..i].iter().any(|earlier| {
+                        earlier
+                            .tool_calls
+                            .as_ref()
+                            .is_some_and(|calls| calls.iter().any(|call| call.id == id))
+                    }),
+                    "result {id} has no call before it"
+                );
+            }
+        }
+    }
+
+    /// Builds an agent holding the synthetic log, compacts it once with a
+    /// scripted summary and returns the agent, the drained events, the log
+    /// as it was and where its kept tail started.
+    async fn compact_synthetic_log(
+        reason: CompactionReason,
+        log: Vec<ChatMessage>,
+    ) -> (Agent, Vec<AgentMessage>, Vec<ChatMessage>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let summary_xml = "<COMPACTION>\n<BRIEF>Se borraron repos, se clonó y se compiló el proyecto.</BRIEF>\n<CURRENT_STATE>Compilado; los tests están por pasar.</CURRENT_STATE>\n<NEXT_STEPS>Pasar cargo test.</NEXT_STEPS>\n<FILES>crates/app.rs — el binario.</FILES>\n<EVENTS>1. rm de repos viejas. 2. git clone. 3. cargo build ok. 4. cargo test con algún fallo.</EVENTS>\n</COMPACTION>";
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: summary_xml.into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                seen_task.lock().unwrap().push(event);
+            }
+        });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("lote-256-synthetic".into())
+            .context_window_tokens(131_072)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let tokens = |m: &ChatMessage| Agent::history_message_tokens(m);
+        let tail_start = crate::agent::compaction_tail_start(
+            &log,
+            crate::compaction::compaction_tail_budget(131_072),
+            &tokens,
+        );
+        agent.history = log.clone();
+        let compacted = agent
+            .force_compaction(reason, crate::session::CompactionTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(compacted, "the scripted summary is accepted");
+        // Let the drain task collect the last events before reading them.
+        for _ in 0..100 {
+            if seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, AgentMessage::Compacted { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let events = seen.lock().unwrap().clone();
+        (agent, events, log, tail_start)
+    }
+
+    /// Lote 256, measurement: what a compaction keeps BESIDE the summary on
+    /// the synthetic log, before and after the run. Prints the figures; the
+    /// rule itself is asserted by the tests below.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_kept_tail_measurement_on_the_synthetic_log() {
+        let log = synthetic_tool_loop_log();
+        assert_eq!(log.len(), 96, "like the real session log");
+        let tokens = |m: &ChatMessage| Agent::history_message_tokens(m);
+        let total: usize = log.iter().map(&tokens).sum();
+        let (agent, _events, log, tail_start) =
+            compact_synthetic_log(CompactionReason::Manual, log).await;
+        let old_tail: usize = log[tail_start..].iter().map(&tokens).sum();
+        let old_tail_results: usize = log[tail_start..]
+            .iter()
+            .filter(|m| m.role == "tool" || m.content.trim_start().starts_with("[Tool:"))
+            .map(&tokens)
+            .sum();
+        let summary_tokens = tokens(&agent.history[0]);
+        let new_tail: usize = agent.history[1..].iter().map(&tokens).sum();
+        let new_tail_results: usize = agent.history[1..]
+            .iter()
+            .filter(|m| m.role == "tool" || m.content.trim_start().starts_with("[Tool:"))
+            .map(&tokens)
+            .sum();
+        println!(
+            "MEASURE synthetic log: {total} tokens in {n} messages; kept tail was {k} messages / ~{old_tail} tokens (~{old_tail_results} of them tool results); now summary ~{summary_tokens} + tail ~{new_tail} tokens (~{new_tail_results} tool results)",
+            n = log.len(),
+            k = log.len() - tail_start,
+        );
+    }
+
+    /// Lote 256: the rule for the tail a compaction keeps beside the summary.
+    /// On the old rule — the tail whole — this test fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compaction_keeps_the_person_whole_and_condenses_old_tool_results() {
+        let (agent, events, log, tail_start) =
+            compact_synthetic_log(CompactionReason::Manual, synthetic_tool_loop_log()).await;
+        let tokens = |m: &ChatMessage| Agent::history_message_tokens(m);
+        let old_tail: usize = log[tail_start..].iter().map(&tokens).sum();
+        let summary_tokens = tokens(&agent.history[0]);
+        let new_tail: usize = agent.history[1..].iter().map(&tokens).sum();
+        // At most 30% of what the old rule left, tail and whole alike.
+        assert!(
+            new_tail * 10 <= old_tail * 3,
+            "the kept tail is ~{new_tail} tokens, the old rule left ~{old_tail}"
+        );
+        assert!(
+            (summary_tokens + new_tail) * 10 <= (summary_tokens + old_tail) * 3,
+            "with the summary: ~{} now vs ~{} before",
+            summary_tokens + new_tail,
+            summary_tokens + old_tail
+        );
+        // Every person message of the kept tail survives word for word.
+        for message in log[tail_start..]
+            .iter()
+            .filter(|m| crate::agent::is_person_message(m))
+        {
+            assert!(
+                agent.history[1..]
+                    .iter()
+                    .any(|m| m.role == message.role && m.content == message.content),
+                "a person message of the tail was not kept whole: {}",
+                message.content
+            );
+        }
+        // No old tool result keeps a big body: one brief line each.
+        for message in &agent.history[1..] {
+            for (_header, body) in crate::compaction::history_tool_sections(&message.content) {
+                assert!(
+                    body.chars().count() <= 300,
+                    "an old tool result survived whole ({} chars): {:.120}",
+                    body.chars().count(),
+                    body
+                );
+            }
+        }
+        // No native call/result pair broken.
+        assert_native_pairs_whole(&agent.history);
+        // The person is told, in both languages, that results were condensed.
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentMessage::SkillNotice { text }
+                    if text.contains("compactación") && text.contains("Compaction")
+            )),
+            "the condensing of the kept tail is noticed in both languages: {:?}",
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentMessage::SkillNotice { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Lote 256: mid-turn (Auto) the last exchange is still in flight and
+    /// stays whole; only the older tool results of the tail are condensed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compaction_mid_turn_keeps_the_last_exchange_whole() {
+        // The same log ending mid-loop: the final answer is never written.
+        let mut log = synthetic_tool_loop_log();
+        log.pop();
+        let native_result = log.last().unwrap().content.clone();
+        let (agent, _events, log, tail_start) =
+            compact_synthetic_log(CompactionReason::Auto, log).await;
+        let tokens = |m: &ChatMessage| Agent::history_message_tokens(m);
+        let old_tail: usize = log[tail_start..].iter().map(&tokens).sum();
+        let new_tail: usize = agent.history[1..].iter().map(&tokens).sum();
+        assert!(
+            new_tail * 10 <= old_tail * 3,
+            "the kept tail is ~{new_tail} tokens, the old rule left ~{old_tail}"
+        );
+        // The in-flight exchange — the native pair at the end — is whole.
+        assert!(
+            agent.history.iter().any(|m| m.content == native_result),
+            "the last exchange, still in flight, is kept whole"
+        );
+        // The older results of the tail are one line each.
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|m| m.content.contains("condensed at compaction")),
+            "the older tool results of the tail are condensed"
+        );
+        for message in log[tail_start..]
+            .iter()
+            .filter(|m| crate::agent::is_person_message(m))
+        {
+            assert!(
+                agent.history[1..]
+                    .iter()
+                    .any(|m| m.role == message.role && m.content == message.content),
+                "a person message of the tail was not kept whole: {}",
+                message.content
+            );
+        }
+        assert_native_pairs_whole(&agent.history);
+    }
+
     // The goal a previous Agent left in the session's state is picked up by
     // the next one (the TUI builds one per message), judged with the
     // session's own model when no oracle is set, and cleared once met.
