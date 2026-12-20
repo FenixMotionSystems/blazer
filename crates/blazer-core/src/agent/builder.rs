@@ -1462,6 +1462,16 @@ impl AgentBuilder {
         // Read once: the switches the prompt is built with are the ones the
         // agent compares against for mid-session changes.
         let connectors_seen = blazer_common::connectors::ConnectorsConfig::load();
+        // The MCP hint is part of the head too, and a surface that rebuilds
+        // the agent every turn decides its presence from a fresh read of its
+        // connectors: a read that fails once must not add or remove the hint —
+        // and the `mcp_call` tool it carries — under a running conversation.
+        // Frozen at the first build, like the memory block and the skills
+        // listing; the absence is frozen too.
+        let mcp_summary_hint = session_frozen_hint(
+            &crate::session::session_state_dir(&base_dir, &sid).join("mcp_summary_hint.md"),
+            mcp_summary_hint,
+        );
         // Before the list is filtered on it: the executor below sets the same
         // flag, but too late for the first agent after a restart.
         if knowledge_search.is_some() {
@@ -1678,23 +1688,57 @@ impl AgentBuilder {
         let (prompt_date, new_day_note) =
             session_prompt_date(&persisted_entries, chrono::Local::now().date_naive());
         // A server's handshake `instructions` are its guide for the model, the
-        // way a native connector's `guide.md` is. They go in here, once, when
-        // the conversation starts: a server that appears later announces
-        // itself through `McpDetectionHook`, because changing this prompt
-        // mid-session would throw away the provider's cached prefix.
-        let system_prompt = match mcp_executor
+        // way a native connector's `guide.md` is. They are frozen at the
+        // conversation's first build, like the memory block and the skills
+        // listing: the surfaces rebuild the agent on every turn and re-read
+        // their connectors each time, so an unfrozen block would rewrite the
+        // cached prefix whenever a server connected late, a connector changed
+        // its guide, or a read failed once. What appears or changes later
+        // rides the tail as a note, the way `McpDetectionHook` announces a
+        // server that appears mid-session. The absence is frozen too: a
+        // conversation born without guides does not gain them in its head.
+        let mut mcp_note = None;
+        let mcp_state_dir = crate::session::session_state_dir(&base_dir, &sid);
+        let mcp_block_file = mcp_state_dir.join("mcp_instructions.md");
+        let live_mcp_block = mcp_executor
             .as_ref()
             .and_then(|executor| executor.live_mcp_instructions())
-        {
-            Some(servers) => {
-                let block = crate::tools::system_prompt::build_mcp_instructions_block(&servers);
-                if block.is_empty() {
+            .map(|servers| crate::tools::system_prompt::build_mcp_instructions_block(&servers));
+        let system_prompt = match live_mcp_block {
+            Some(block) => {
+                let (frozen, note) = session_frozen_block(
+                    &mcp_block_file,
+                    &block,
+                    "MCP connectors that connected or changed their guide since this conversation began:",
+                );
+                // Said once per change, not on every turn: the agent is
+                // rebuilt each turn and would recompute the same note from
+                // the same frozen file.
+                mcp_note = note.and_then(|note| {
+                    once_per_change(&mcp_state_dir.join("mcp_instructions_told"), note)
+                });
+                if frozen.is_empty() {
                     system_prompt
                 } else {
-                    format!("{system_prompt}\n\n{block}")
+                    format!("{system_prompt}\n\n{frozen}")
                 }
             }
-            None => system_prompt,
+            None => match std::fs::read_to_string(&mcp_block_file) {
+                // No live read this turn (no connector with a guide, or a read
+                // that failed): the frozen block stays, so a blip cannot
+                // rewrite the prefix either.
+                Ok(frozen) if !frozen.is_empty() => format!("{system_prompt}\n\n{frozen}"),
+                _ => {
+                    // First build with nothing to freeze: remember the
+                    // absence, so a server that connects on a later turn is
+                    // news at the tail and not a rewrite of the head.
+                    if let Some(parent) = mcp_block_file.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&mcp_block_file, "");
+                    system_prompt
+                }
+            },
         };
         let full_system_prompt = format!(
             "{}\n\n{}",
@@ -1882,6 +1926,7 @@ impl AgentBuilder {
                 .into_iter()
                 .chain(free_lists_note)
                 .chain(memory_note)
+                .chain(mcp_note)
                 .chain(skills_note)
                 .chain(skills_switch_note)
                 .chain(skill_saved_note)
@@ -2204,6 +2249,38 @@ pub(crate) fn session_frozen_block(
         .collect();
     let note = (!added.is_empty()).then(|| format!("{heading}\n{}", added.join("\n")));
     (frozen, note)
+}
+
+/// The MCP hint a conversation was built with, frozen at its first build.
+/// `None` (no hint) is frozen too: an empty file remembers the absence, so a
+/// connector read that fails on a later turn cannot add the hint back under a
+/// running conversation — it would rewrite the cached prefix.
+fn session_frozen_hint(stored: &std::path::Path, live: Option<String>) -> Option<String> {
+    match std::fs::read_to_string(stored) {
+        Ok(text) => (!text.is_empty()).then_some(text),
+        Err(_) => {
+            if let Some(parent) = stored.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(stored, live.as_deref().unwrap_or(""));
+            live
+        }
+    }
+}
+
+/// Gate a tail note so it is said once per change, not on every turn. The
+/// surfaces rebuild the agent each turn and recompute the note from the same
+/// frozen file, so without a marker the same reminder would be injected again
+/// and again. `told` holds the last noted text; a note equal to it is silent.
+fn once_per_change(told_file: &std::path::Path, note: String) -> Option<String> {
+    if std::fs::read_to_string(told_file).ok().as_deref() == Some(note.as_str()) {
+        return None;
+    }
+    if let Some(parent) = told_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(told_file, &note);
+    Some(note)
 }
 
 pub(crate) fn session_prompt_date(
@@ -2777,6 +2854,151 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("los ids son `acc-1`"), "{prompt}");
+    }
+
+    /// Lote 259: the surfaces rebuild the agent on every turn and re-read their
+    /// connectors each time, so a connector that appears between two turns —
+    /// one that finished connecting in the background, one the server just
+    /// published — used to rewrite the system prompt and throw away the
+    /// cached prefix. Now the head stays byte-identical and the news rides the
+    /// tail.
+    #[test]
+    fn a_connector_that_appears_mid_session_is_tail_news_and_not_a_new_head() {
+        let store = tempfile::TempDir::new().unwrap();
+        let build = |guide: Option<&str>| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let mut builder = AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id("mcp-freeze-appears".into());
+            if let Some(guide) = guide {
+                builder = builder.mcp_executor(Arc::new(FakeMcpInstructions(vec![(
+                    "correo".to_string(),
+                    guide.to_string(),
+                )])));
+            }
+            builder.build(event_tx).expect("agent builds")
+        };
+
+        // Turn one: no connector with a guide yet. Turn two: it is up.
+        let first = build(None);
+        let second = build(Some("Busca la cuenta primero."));
+        assert_eq!(
+            first.combined_system_prompt(),
+            second.combined_system_prompt(),
+            "the head does not move when a connector appears mid-session"
+        );
+        assert!(
+            !second.combined_system_prompt().contains("mcp_instructions"),
+            "the new guide stays out of the head: {}",
+            second.combined_system_prompt()
+        );
+        assert!(
+            second
+                .pending_system_reminders
+                .iter()
+                .any(|note| note.contains("Busca la cuenta primero.")),
+            "the new guide is announced at the tail: {:?}",
+            second.pending_system_reminders
+        );
+
+        // Turn three, nothing new: the note is not repeated.
+        let third = build(Some("Busca la cuenta primero."));
+        assert_eq!(first.combined_system_prompt(), third.combined_system_prompt());
+        assert!(
+            !third
+                .pending_system_reminders
+                .iter()
+                .any(|note| note.contains("Busca la cuenta primero.")),
+            "the same news is not told again: {:?}",
+            third.pending_system_reminders
+        );
+    }
+
+    /// A connector that changes its guide between two turns (edited on the
+    /// server, a local server that reconnected) must not rewrite the head
+    /// either: the conversation keeps the guide it started with and hears the
+    /// change at the tail.
+    #[test]
+    fn a_connector_guide_that_changes_mid_session_keeps_the_head() {
+        let store = tempfile::TempDir::new().unwrap();
+        let build = |guide: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id("mcp-freeze-changes".into())
+                .mcp_executor(Arc::new(FakeMcpInstructions(vec![(
+                    "correo".to_string(),
+                    guide.to_string(),
+                )])))
+                .build(event_tx)
+                .expect("agent builds")
+        };
+
+        let first = build("Guía uno.");
+        let second = build("Guía dos.");
+        assert_eq!(
+            first.combined_system_prompt(),
+            second.combined_system_prompt(),
+            "the head does not move when a guide changes mid-session"
+        );
+        assert!(
+            second.combined_system_prompt().contains("Guía uno."),
+            "the conversation keeps the guide it started with"
+        );
+        assert!(
+            !second.combined_system_prompt().contains("Guía dos."),
+            "the new guide stays out of the head"
+        );
+        assert!(
+            second
+                .pending_system_reminders
+                .iter()
+                .any(|note| note.contains("Guía dos.")),
+            "the change is announced at the tail: {:?}",
+            second.pending_system_reminders
+        );
+    }
+
+    /// The hint's presence is part of the head too: a surface that rebuilds
+    /// the agent every turn decides it from a fresh read of its connectors,
+    /// and a read that fails once used to add or remove the hint — and the
+    /// `mcp_call` tool it carries — under a running conversation.
+    #[test]
+    fn the_mcp_hint_is_frozen_at_the_conversations_first_build() {
+        let store = tempfile::TempDir::new().unwrap();
+        let build = |hint: Option<&str>, session: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let mut builder = AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id(session.into());
+            if let Some(hint) = hint {
+                builder = builder.mcp_summary_hint(hint.to_string());
+            }
+            builder.build(event_tx).expect("agent builds")
+        };
+
+        // Born with the hint, a later turn without it (a read that failed)
+        // keeps it.
+        let first = build(Some("## MCP Servers\nMCP servers are configured here."), "hint-born-with");
+        let second = build(None, "hint-born-with");
+        assert_eq!(first.combined_system_prompt(), second.combined_system_prompt());
+        assert!(second.combined_system_prompt().contains("MCP servers are configured here."));
+
+        // Born without it, a later turn with it (the server answered) does not
+        // gain it mid-conversation.
+        let first = build(None, "hint-born-without");
+        let second = build(Some("## MCP Servers\nMCP servers are configured here."), "hint-born-without");
+        assert_eq!(first.combined_system_prompt(), second.combined_system_prompt());
+        assert!(!second.combined_system_prompt().contains("MCP servers are configured here."));
     }
 
     // Design of 01-12, lote 4 task 5: the `mcp` field of a profile decides

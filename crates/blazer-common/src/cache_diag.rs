@@ -24,6 +24,9 @@ use std::hash::{Hash, Hasher};
 pub struct PromptFingerprint {
     tools: u64,
     system: u64,
+    /// `(section name, hash)` for each section of the system prompt: what the
+    /// log names when the head moves, without quoting any content.
+    system_sections: Vec<(String, u64)>,
     /// `(role, hash of the whole serialized message)`.
     messages: Vec<(String, u64)>,
 }
@@ -36,6 +39,105 @@ fn hash_of(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// The sections of a system prompt, as `(name, hash)` pairs.
+///
+/// A section starts at a Markdown heading or at one of the block openers the
+/// prompt is assembled from — the memory block, a server's MCP guide, the
+/// TUI's command list, the date line — so a change is attributed to the block
+/// that moved and not to whatever heading happens to precede it. Only names
+/// and hashes are kept: the log can say which part moved without quoting any
+/// of its content.
+fn system_sections(system: &str) -> Vec<(String, u64)> {
+    let mut sections: Vec<(String, u64)> = Vec::new();
+    let mut start = 0usize;
+    let mut name = "identity".to_string();
+    let mut offset = 0usize;
+    for line in system.split_inclusive('\n') {
+        if let Some(opener) = section_opener(line) {
+            if offset > start {
+                sections.push((name, hash_of(&system[start..offset])));
+            }
+            name = opener;
+            start = offset;
+        }
+        offset += line.len();
+    }
+    if start < system.len() {
+        sections.push((name, hash_of(&system[start..])));
+    }
+    sections
+}
+
+/// The name of the section a line opens, when it opens one.
+///
+/// Headings name themselves. The blocks the prompt is assembled from that
+/// carry no heading of their own are named by what opens them, so a changed
+/// memory block says «memory» instead of the heading it happens to follow. A
+/// server's guide names the server, which is what somebody debugging a lost
+/// cache needs to know. Names are truncated and never carry a section's body.
+fn section_opener(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    // A Markdown heading: `#`..`######` followed by a space or the end.
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.is_empty() || rest.starts_with(' ') {
+            let title = rest.trim();
+            return Some(if title.is_empty() {
+                "heading".to_string()
+            } else {
+                truncate_name(title)
+            });
+        }
+    }
+    const OPENERS: &[(&str, &str)] = &[
+        ("Instructions from ", "memory: instructions file"),
+        ("Memory files are available", "memory: notes index"),
+        ("Project memory:", "memory: project"),
+        ("Commands the person can type", "tui: command list"),
+        ("Órdenes que la persona puede escribir", "tui: command list"),
+        ("Current local date:", "runtime: date"),
+    ];
+    for (opener, name) in OPENERS {
+        if trimmed.starts_with(opener) {
+            return Some(name.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("<mcp_instructions server=\"") {
+        let server = rest.split('"').next().unwrap_or("?");
+        return Some(format!("mcp instructions: {}", truncate_name(server)));
+    }
+    None
+}
+
+fn truncate_name(name: &str) -> String {
+    const MAX: usize = 64;
+    if name.chars().count() <= MAX {
+        name.to_string()
+    } else {
+        format!("{}…", name.chars().take(MAX - 1).collect::<String>())
+    }
+}
+
+/// The names of the sections that differ between two prompts: changed, added
+/// or removed. Names only, never content.
+fn changed_sections(previous: &[(String, u64)], now: &[(String, u64)]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (name, hash) in now {
+        match previous.iter().find(|(before, _)| before == name) {
+            Some((_, before)) if before != hash => changed.push(name.clone()),
+            None => changed.push(format!("{name} (added)")),
+            _ => {}
+        }
+    }
+    for (name, _) in previous {
+        if !now.iter().any(|(after, _)| after == name) {
+            changed.push(format!("{name} (removed)"));
+        }
+    }
+    changed
+}
+
 impl PromptFingerprint {
     /// `tools` and each message are whatever stable serialization the caller
     /// has (JSON works); only equality between two calls matters.
@@ -43,6 +145,7 @@ impl PromptFingerprint {
         Self {
             tools: hash_of(tools),
             system: hash_of(system),
+            system_sections: system_sections(system),
             messages: messages
                 .iter()
                 .map(|(role, body)| (role.clone(), hash_of(body)))
@@ -110,7 +213,13 @@ pub enum MessageChange {
 #[serde(tag = "at", rename_all = "snake_case")]
 pub enum Divergence {
     Tools,
-    System,
+    System {
+        /// The sections of the system prompt that differ from the previous
+        /// call's, by name only. Empty in entries written before the sections
+        /// existed.
+        #[serde(default)]
+        sections: Vec<String>,
+    },
     Message {
         index: u32,
         role: String,
@@ -147,7 +256,12 @@ pub fn compare(previous: Option<&PromptFingerprint>, now: &PromptFingerprint) ->
         return Some(note(0, Some(Divergence::Tools)));
     }
     if previous.system != now.system {
-        return Some(note(0, Some(Divergence::System)));
+        return Some(note(
+            0,
+            Some(Divergence::System {
+                sections: changed_sections(&previous.system_sections, &now.system_sections),
+            }),
+        ));
     }
     let mut shared = 0usize;
     for (before, after) in previous.messages.iter().zip(now.messages.iter()) {
@@ -292,7 +406,13 @@ pub fn describe(note: &CacheNote) -> String {
     let place = match &note.divergence {
         None => "prefix intact".to_string(),
         Some(Divergence::Tools) => "tool definitions changed".to_string(),
-        Some(Divergence::System) => "system prompt changed".to_string(),
+        Some(Divergence::System { sections }) => {
+            if sections.is_empty() {
+                "system prompt changed".to_string()
+            } else {
+                format!("system prompt changed (sections: {})", sections.join(", "))
+            }
+        }
         Some(Divergence::Message {
             index,
             role,
@@ -347,7 +467,113 @@ mod tests {
         let now = fp("t", "s2", &[("user", "a")]);
         assert_eq!(
             compare(Some(&before), &now).unwrap().divergence,
-            Some(Divergence::System)
+            Some(Divergence::System {
+                sections: vec!["identity".to_string()]
+            })
+        );
+    }
+
+    /// Lote 259: «system prompt changed» used to say nothing about what moved,
+    /// and a 97k-token cache was paid again because nobody could tell which
+    /// block had changed between two turns. Now the divergence names the
+    /// sections that moved — by name only, never by content.
+    #[test]
+    fn a_changed_system_prompt_names_the_sections_that_moved() {
+        let head = "You are Blazer.\n\n## How this host works\n\n- be honest\n\n";
+        let memory_a = "Instructions from /home/ana/AGENTS.md (workspace):\n\n- usa jobs=4\n\n";
+        let memory_b = "Instructions from /home/ana/AGENTS.md (workspace):\n\n- usa jobs=8\n\n";
+        let guide_a = "## MCP server instructions\n\n<mcp_instructions server=\"correo\">\nLee la bandeja.\n</mcp_instructions>\n";
+        let guide_b = "## MCP server instructions\n\n<mcp_instructions server=\"correo\">\nLee la bandeja y la papelera.\n</mcp_instructions>\n";
+        let dated_a = "## Runtime Context\nCurrent local date: 2026-12-10\n\n## Environment\nOS: linux\n";
+        let dated_b = "## Runtime Context\nCurrent local date: 2026-12-11\n\n## Environment\nOS: linux\n";
+
+        let sections_of = |before: &str, now: &str| match compare(
+            Some(&fp("t", before, &[])),
+            &fp("t", now, &[]),
+        )
+        .unwrap()
+        .divergence
+        {
+            Some(Divergence::System { sections }) => sections,
+            other => panic!("expected a system divergence with sections, got {other:?}"),
+        };
+
+        // Only the memory moved.
+        assert_eq!(
+            sections_of(&format!("{head}{memory_a}{guide_a}"), &format!("{head}{memory_b}{guide_a}")),
+            vec!["memory: instructions file".to_string()]
+        );
+        // Only the connector's guide moved, and the name says which connector.
+        assert_eq!(
+            sections_of(&format!("{head}{memory_a}{guide_a}"), &format!("{head}{memory_a}{guide_b}")),
+            vec!["mcp instructions: correo".to_string()]
+        );
+        // Only the date moved.
+        assert_eq!(
+            sections_of(dated_a, dated_b),
+            vec!["runtime: date".to_string()]
+        );
+        // A section that appeared is named as added.
+        assert_eq!(
+            sections_of(head, &format!("{head}{memory_a}")),
+            vec!["memory: instructions file (added)".to_string()]
+        );
+    }
+
+    /// The names are structural: a secret inside a section must not reach the
+    /// log through its section's name.
+    #[test]
+    fn section_names_never_carry_content() {
+        let secret = "hunter2";
+        let prompt = format!(
+            "You are Blazer.\n\nInstructions from /x/AGENTS.md (workspace):\n\n- la clave es {secret}\n"
+        );
+        let before = PromptFingerprint::new("t", &prompt, &[]);
+        for (name, _) in &before.system_sections {
+            assert!(!name.contains(secret), "the name leaks content: {name}");
+        }
+        let after = PromptFingerprint::new("t", &prompt.replace(secret, "hunter3"), &[]);
+        match compare(Some(&before), &after).unwrap().divergence {
+            Some(Divergence::System { sections }) => {
+                assert_eq!(sections, vec!["memory: instructions file".to_string()]);
+                assert!(!sections.iter().any(|name| name.contains("hunter")));
+            }
+            other => panic!("expected a system divergence, got {other:?}"),
+        }
+    }
+
+    /// An entry written before the sections existed still reads, and says what
+    /// it always said.
+    #[test]
+    fn an_old_system_divergence_without_sections_still_reads() {
+        let parsed: Divergence =
+            serde_json::from_str(r#"{"at":"system"}"#).expect("old ledger entries still parse");
+        assert_eq!(parsed, Divergence::System {
+            sections: Vec::new()
+        });
+        let note = CacheNote {
+            shared_messages: 0,
+            total_messages: 5,
+            divergence: Some(parsed),
+            gap_ms: None,
+        };
+        assert_eq!(
+            describe(&note),
+            "system prompt changed; 0/5 messages shared with the previous call"
+        );
+    }
+
+    #[test]
+    fn the_log_line_names_the_sections_that_moved() {
+        let note = compare(
+            Some(&fp("t", "You are Blazer.\n\n## A\n\nx\n", &[])),
+            &fp("t", "You are Blazer.\n\n## A\n\ny\n", &[]),
+        )
+        .unwrap();
+        let line = describe(&note);
+        assert!(
+            line.contains("system prompt changed (sections: A)"),
+            "{line}"
         );
     }
 

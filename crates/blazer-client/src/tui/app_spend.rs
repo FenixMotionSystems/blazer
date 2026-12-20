@@ -75,7 +75,7 @@ impl App {
     fn cache_reason(&self, divergence: &Divergence) -> String {
         match divergence {
             Divergence::Tools => tr!(self, "cache-note-tools").to_string(),
-            Divergence::System => tr!(self, "cache-note-system").to_string(),
+            Divergence::System { .. } => tr!(self, "cache-note-system").to_string(),
             Divergence::Message {
                 index,
                 role,
