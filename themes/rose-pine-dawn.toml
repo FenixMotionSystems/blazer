@@ -53,3 +53,5 @@ border_active = "#907aa9"    # Iris
 border_inactive = "#dfdad9"  # Highlight low
 selection = "#dfdad9"        # Highlight low
 cursor = "#575279"           # Text
+list_selected_bg = "#dfdad9" # Highlight low keeps the normal dark text readable (5.25:1)
+list_selected_fg = "#575279" # Normal text on the selected row

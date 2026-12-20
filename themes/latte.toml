@@ -57,3 +57,5 @@ border_active = "#1e66f5"    # Blue for active/focused
 border_inactive = "#ccd0da"  # Surface0 for inactive
 selection = "#1e66f5"        # Blue selection
 cursor = "#dc8a78"           # Rosewater cursor
+list_selected_bg = "#ccd0da" # Surface0 keeps the normal dark text readable (5.17:1)
+list_selected_fg = "#4c4f69" # Normal text on the selected row

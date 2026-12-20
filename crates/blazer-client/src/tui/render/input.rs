@@ -857,10 +857,17 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
         let origin = hit.origin.label(crate::tui::i18n::code(&app.lang));
         let is_sel = visual_idx == selected;
 
-        let (bullet, style_main) = if is_sel {
-            ("●", Style::default().fg(theme.bg).bg(theme.accent))
+        let (bullet, style_main, style_secondary) = if is_sel {
+            let selected = Style::default()
+                .fg(theme.list_selected_fg)
+                .bg(theme.list_selected_bg);
+            ("●", selected, selected)
         } else {
-            ("○", Style::default().fg(theme.fg))
+            (
+                "○",
+                Style::default().fg(theme.fg),
+                Style::default().fg(theme.fg_dim),
+            )
         };
         // The origin, on the right, so "project / blazer / server" is read as a
         // word and not guessed from an icon or a colour.
@@ -876,10 +883,7 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
         if used + origin_len + 2 < menu_width as usize {
             let pad = menu_width as usize - used - origin_len - 2;
             spans.push(Span::raw(" ".repeat(pad)));
-            spans.push(Span::styled(
-                format!("{origin} "),
-                Style::default().fg(theme.fg_dim),
-            ));
+            spans.push(Span::styled(format!("{origin} "), style_secondary));
         }
         lines.push(Line::from(spans));
 
@@ -942,7 +946,12 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
         let is_sel = idx == selected;
 
         let (bullet, style_main) = if is_sel {
-            ("●", Style::default().fg(theme.bg).bg(theme.accent))
+            (
+                "●",
+                Style::default()
+                    .fg(theme.list_selected_fg)
+                    .bg(theme.list_selected_bg),
+            )
         } else {
             ("○", Style::default().fg(theme.fg))
         };
@@ -1000,6 +1009,120 @@ mod input_render_tests {
             top >= 50 - (COMMAND_MENU_ROWS as u16 + 2),
             "the menu starts at row {top}"
         );
+    }
+
+    fn relative_luminance(c: ratatui::style::Color) -> f64 {
+        use ratatui::style::Color;
+        let channel = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        match c {
+            Color::Rgb(r, g, b) => {
+                0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+            }
+            other => panic!("contrast is only defined for RGB colors, got {other:?}"),
+        }
+    }
+
+    fn contrast_ratio(a: ratatui::style::Color, b: ratatui::style::Color) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn find_text_cells(buffer: &ratatui::buffer::Buffer, text: &str) -> Vec<(u16, u16)> {
+        let symbols: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let len = symbols.len() as u16;
+        assert!(len > 0 && len <= buffer.area.width, "text fits on a row");
+        for y in 0..buffer.area.height {
+            for x in 0..=buffer.area.width - len {
+                if symbols.iter().enumerate().all(|(offset, symbol)| {
+                    buffer[(x + offset as u16, y)].symbol() == symbol
+                }) {
+                    return (0..len).map(|offset| (x + offset, y)).collect();
+                }
+            }
+        }
+        panic!("{text:?} is not drawn in the popup");
+    }
+
+    fn assert_selected_text(
+        menu: &str,
+        theme_name: &str,
+        theme: &Theme,
+        buffer: &ratatui::buffer::Buffer,
+        text: &str,
+    ) {
+        for (x, y) in find_text_cells(buffer, text) {
+            let cell = &buffer[(x, y)];
+            assert_eq!(
+                cell.fg, theme.list_selected_fg,
+                "{theme_name}: {menu} secondary text at ({x},{y}) must use list_selected_fg"
+            );
+            assert_eq!(
+                cell.bg, theme.list_selected_bg,
+                "{theme_name}: {menu} secondary text at ({x},{y}) must use list_selected_bg"
+            );
+        }
+        let ratio = contrast_ratio(theme.list_selected_fg, theme.list_selected_bg);
+        assert!(
+            ratio >= 4.5,
+            "{theme_name}: {menu} selected text contrast is only {ratio:.2}:1"
+        );
+    }
+
+    #[test]
+    fn selected_popup_secondary_text_uses_list_colors_in_every_embedded_theme() {
+        for (name, theme) in Theme::catalog(None) {
+            let mut mention_app = App::default();
+            mention_app.lang = crate::tui::i18n::lang_en();
+            mention_app.mention_hits = vec![crate::tui::mentions::MentionHit {
+                label: "src/lib.rs".into(),
+                path: None,
+                origin: crate::tui::mentions::MentionOrigin::Project,
+                remote: None,
+                image: false,
+            }];
+            {
+                let session = mention_app.active_session_mut().expect("default session");
+                session.input = "@".into();
+                session.input_cursor = 1;
+            }
+            mention_app.mention_popup_selected = Some(0);
+            let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            terminal
+                .draw(|f| {
+                    render_mention_popup(f, Rect::new(0, 10, 80, 5), &mut mention_app, &theme)
+                })
+                .unwrap();
+            assert_selected_text(
+                "@ menu origin",
+                &name,
+                &theme,
+                terminal.backend().buffer(),
+                "project",
+            );
+
+            let mut mode_app = App::default();
+            mode_app.lang = crate::tui::i18n::lang_en();
+            mode_app.mode_menu_selected = Some(0);
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal
+                .draw(|f| render_mode_popup(f, Rect::default(), &mut mode_app, &theme))
+                .unwrap();
+            assert_selected_text(
+                "mode menu description",
+                &name,
+                &theme,
+                terminal.backend().buffer(),
+                "UI confirmation",
+            );
+        }
     }
 
     // P5a — the top border of the input box carries a primary→secondary
