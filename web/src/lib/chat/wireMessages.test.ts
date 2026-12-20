@@ -98,3 +98,52 @@ describe('a failed turn the server kept in the transcript', () => {
     expect(messages[1].errorText).toBe('tampoco cabía');
   });
 });
+
+// Lote 257: a reloaded conversation carries its compaction markers and its
+// reasoning in the same wire shape the live path produces — the marker as
+// {content: one-liner, compactionDetail: body} behind a <details>, the
+// reasoning as isThinking/thinkingContent that MessageList paints folded
+// until toggled.
+describe('a reloaded compaction marker and reasoning', () => {
+  test('the marker splits into the folded one-liner and the expandable detail', () => {
+    const messages = mapWireMessages(
+      [
+        wire({
+          role: 'system',
+          content:
+            '[Compactado:auto]\nSesión compactada · resumen · 25.7k → 491 tokens\nresumen largo\n\nMensajes: 90 → 12',
+          kind: 'compaction',
+        }),
+      ],
+      clock,
+      CUT,
+    );
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0].kind).toBe('compaction');
+    expect(messages[0].content).toBe('Sesión compactada · resumen · 25.7k → 491 tokens');
+    expect(messages[0].compactionDetail).toContain('resumen largo');
+    expect(messages[0].compactionDetail).toContain('Mensajes: 90 → 12');
+  });
+
+  test('a reloaded assistant turn carries its reasoning as isThinking + thinkingContent', () => {
+    const messages = mapWireMessages(
+      [
+        wire({ role: 'user', content: 'hola' }),
+        wire({
+          role: 'assistant',
+          content: 'respuesta',
+          thinking: 'pensando en voz alta',
+        }),
+      ],
+      clock,
+      CUT,
+    );
+
+    expect(messages).toHaveLength(2);
+    const answer = messages[1];
+    expect(answer.isThinking).toBe(true);
+    expect(answer.thinkingContent).toBe('pensando en voz alta');
+    expect(answer.done).toBe(true);
+  });
+});

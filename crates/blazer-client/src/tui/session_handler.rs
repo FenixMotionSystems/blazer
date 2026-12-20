@@ -1601,8 +1601,14 @@ impl App {
                     // Exactly one marker entry appended — never a clear,
                     // truncate or replace of `s.messages` (point 2): the
                     // user's visible chat must survive compaction untouched.
+                    let marker_id = format!("compact-part-{part}");
+                    // Lote 257: the marker starts folded — the person sees the
+                    // one-line rung/token summary, not the full summary text,
+                    // and expands it on demand (same mechanism as reasoning
+                    // blocks and tool cards).
+                    s.collapsed_compaction.insert(marker_id.clone());
                     s.messages.push(ChatMessage {
-                        id: format!("compact-part-{part}"),
+                        id: marker_id,
                         role: MessageRole::System,
                         content: marker_content,
                         thinking: None,
@@ -3509,6 +3515,46 @@ mod compaction_same_session_tests {
         );
         let marker = app.active_session().unwrap().messages.last().unwrap();
         assert_eq!(marker.content, "[Compactado]\nsession summary");
+    }
+
+    // Lote 257: a compaction marker is folded by default — the person sees the
+    // one-line rung/token summary, not the full summary text, and expands it
+    // on demand. The Compacted handler must file the marker's id under
+    // `collapsed_compaction` the moment it appends the marker.
+    #[test]
+    fn compacted_marker_starts_folded() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let session_id = app.active_session_id.clone().unwrap();
+        let report = blazer_core::CompactionReport {
+            rung: blazer_core::CompactionLevel::Auto,
+            trigger: blazer_core::CompactionTrigger::Manual,
+            messages_before: 90,
+            messages_after: 12,
+            tokens_before: 25_700,
+            tokens_after: 491,
+            dropped: "78 mensajes reemplazados por un resumen".to_string(),
+            error: None,
+        };
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::Compacted {
+                messages_compacted: 78,
+                tokens_before: 25_700,
+                tokens_after: 491,
+                part: 1,
+                session_id: session_id.clone(),
+                summary: "resumen largo de la conversación".into(),
+                report: Some(report),
+            },
+        );
+        let session = app.active_session().unwrap();
+        let marker = session.messages.last().unwrap();
+        assert!(
+            session.collapsed_compaction.contains(&marker.id),
+            "the marker must start folded: id {} not in collapsed_compaction",
+            marker.id
+        );
     }
 }
 

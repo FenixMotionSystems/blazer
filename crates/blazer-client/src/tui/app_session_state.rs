@@ -4336,4 +4336,94 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+
+    /// Lote 257: reopening a saved conversation must paint every finished
+    /// turn's reasoning folded and every compaction marker folded. The live
+    /// path already folds them when the turn ends; the reload path used to
+    /// leave `collapsed_thinking`/`collapsed_compaction` empty, so everything
+    /// came back expanded.
+    #[test]
+    fn a_reloaded_session_starts_with_reasoning_and_compaction_folded() {
+        let _home = HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = index_entry("folded-reload", "Plegada");
+
+        let mut store = SessionStore::new_in_dir(dir.path(), "folded-reload").expect("store");
+        store.ensure_open().expect("open");
+        store
+            .append(&SessionEntry::User {
+                content: "hola".into(),
+                ts: now(),
+                kind: None,
+            })
+            .expect("user");
+        // A finished turn with reasoning.
+        store
+            .append(&SessionEntry::Assistant {
+                content: "respuesta".into(),
+                thinking: Some("pensando en voz alta".into()),
+                ts: now(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .expect("assistant with thinking");
+        // A compaction marker.
+        store
+            .append(&SessionEntry::Compaction {
+                summary: "resumen".into(),
+                part: 1,
+                ts: now(),
+                rung: Some(blazer_core::CompactionLevel::Auto),
+                trigger: Some(blazer_core::CompactionTrigger::Manual),
+                report: None,
+                replay_history: None,
+            })
+            .expect("compaction");
+        drop(store);
+
+        let mut app = App::default();
+        app.sessions.clear();
+        app.active_session_id = None;
+        app.load_session_from_picker_entry_in_dir(&entry, dir.path())
+            .expect("open the session");
+
+        let session = app.active_session().expect("open");
+        // Every assistant message that carries reasoning must be folded.
+        let thinking_ids: Vec<&str> = session
+            .messages
+            .iter()
+            .filter(|m| m.thinking.as_deref().is_some_and(|t| !t.trim().is_empty()))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(
+            !thinking_ids.is_empty(),
+            "the seeded turn had reasoning; the reload must carry it"
+        );
+        for id in &thinking_ids {
+            assert!(
+                session.collapsed_thinking.contains(*id),
+                "reasoning of a finished turn must start folded on reload: {id}"
+            );
+        }
+        // Every compaction marker must be folded.
+        let compaction_ids: Vec<&str> = session
+            .messages
+            .iter()
+            .filter(|m| m.content.starts_with("[Compactado"))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert!(
+            !compaction_ids.is_empty(),
+            "the seeded compaction must survive the reload"
+        );
+        for id in &compaction_ids {
+            assert!(
+                session.collapsed_compaction.contains(*id),
+                "a compaction marker must start folded on reload: {id}"
+            );
+        }
+    }
 }
